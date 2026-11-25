@@ -1,0 +1,10 @@
+[package]
+name = "nullcoded"
+description = "The Null Code daemon, which runs one machine's agents and serves their threads to clients"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+nullcode-protocol.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }

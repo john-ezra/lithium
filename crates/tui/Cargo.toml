@@ -1,0 +1,11 @@
+[package]
+name = "nullcode"
+description = "The Null Code terminal interface, a client of the daemon"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+nullcode-protocol.workspace = true
+opentui.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "sync", "time"] }

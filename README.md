@@ -2,4 +2,41 @@
 
 Null Code runs coding agents across one person's machines and shows them in a terminal interface. A daemon on each machine owns that machine's agents, state, worktrees, and terminals, and the interface is a client of it.
 
-Null Code is a working name. Nothing here is built yet.
+Null Code is a working name. Today the daemon serves one thread answered by a built-in test agent, which replies to every message with the same text, streamed in pieces.
+
+## Layout
+
+The repository is one Cargo workspace with three crates.
+
+- `crates/protocol` (`nullcode-protocol`) holds the messages the daemon and its clients exchange and how they are framed: one JSON message per line, each side opening with a hello that names its protocol version. It opens no sockets, so another transport can carry the same lines. The crate's documentation describes the conversation in full.
+- `crates/daemon` (`nullcoded`) serves threads over a local Unix socket. Each agent sits behind one `Agent` interface and reports a turn as items that start, receive appended text, and complete. The daemon applies every change to its record of the thread and hands the same change to each connected client, so a client holds a snapshot plus the changes since, never a full copy per update.
+- `crates/tui` (`nullcode`) is the terminal interface, built on OpenTUI. It depends on the protocol crate and on nothing else of the daemon's.
+
+## Building
+
+OpenTUI's Rust crate links a prebuilt native library rather than building it. Fetch it once:
+
+```sh
+bin/fetch-opentui
+```
+
+The script downloads the archive for this machine (Linux x86-64 or macOS on Apple silicon), checks it against the SHA-256 pinned in the script, and unpacks it into `.native/opentui`, which `.cargo/config.toml` points the build at. Nothing is installed outside the repository.
+
+## Running
+
+Start the daemon, then the interface in another terminal:
+
+```sh
+cargo run --bin nullcoded
+cargo run --bin nullcode
+```
+
+They meet at `nullcode/nullcoded.sock` in `$XDG_RUNTIME_DIR`, or in the temporary directory where that is unset. Set `NULLCODE_SOCKET` to use another path. In the interface, Enter sends a message, Shift+Enter or Alt+Enter starts a new line, and Ctrl+C quits.
+
+## Checking
+
+```sh
+bin/check
+```
+
+It fetches the native library if it is missing, then checks formatting, runs Clippy with warnings denied, and runs every test.
