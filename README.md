@@ -31,7 +31,7 @@ cargo run --bin nullcoded
 cargo run --bin nullcode
 ```
 
-They meet at `nullcode/nullcoded.sock` in `$XDG_RUNTIME_DIR`, or at `nullcode-<uid>/nullcoded.sock` in the temporary directory where that is unset. Set `NULLCODE_SOCKET` to use another path. Both refuse a socket directory that another account owns or can enter. In the interface, Enter sends a message, Shift+Enter or Alt+Enter starts a new line, and Ctrl+C quits.
+They meet at `nullcode/nullcoded.sock` in `$XDG_RUNTIME_DIR`, or at `nullcode-<uid>/nullcoded.sock` in the temporary directory where that is unset. Set `NULLCODE_SOCKET` to use another path. Each side asks the kernel who is at the other end of the connection, and refuses anyone but the user's own account. In the interface, Enter sends a message, Shift+Enter or Alt+Enter starts a new line, and Ctrl+C quits.
 
 ## Checking
 

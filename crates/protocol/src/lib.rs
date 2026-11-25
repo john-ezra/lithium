@@ -14,7 +14,7 @@ mod frame;
 mod local;
 
 pub use frame::{DecodeError, decode, encode};
-pub use local::{check_socket_directory, local_socket_path};
+pub use local::{LocalUser, local_socket_path};
 
 use serde::{Deserialize, Serialize};
 

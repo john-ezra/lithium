@@ -1,8 +1,6 @@
 //! The interface's connection to its daemon.
 
-use nullcode_protocol::{
-    ClientMessage, DaemonMessage, Hello, PROTOCOL_VERSION, Thread, check_socket_directory, decode, encode,
-};
+use nullcode_protocol::{ClientMessage, DaemonMessage, Hello, LocalUser, PROTOCOL_VERSION, Thread, decode, encode};
 use opentui::app::{AppProxy, ProxyError};
 use std::io;
 use std::path::Path;
@@ -23,19 +21,31 @@ pub struct Link {
 pub struct Disconnected(pub String);
 
 impl Link {
-    /// Connects to the daemon listening at `path`, unless its directory is not private to this user. The error
-    /// says, for the user, why there is no connection.
+    /// Connects to the daemon listening at `path`, if this user's own account runs it. The error says, for the
+    /// user, why there is no connection.
     pub async fn connect(path: &Path) -> io::Result<Self> {
-        let reach = async {
-            check_socket_directory(path)?;
-            UnixStream::connect(path).await
-        };
-        let stream = reach.await.map_err(|error| match error.kind() {
+        Self::connect_as(path, LocalUser::current()).await
+    }
+
+    async fn connect_as(path: &Path, user: LocalUser) -> io::Result<Self> {
+        let stream = UnixStream::connect(path).await.map_err(|error| match error.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => io::Error::new(
                 error.kind(),
                 format!("no daemon is listening at {}; start one with nullcoded", path.display()),
             ),
-            _ => io::Error::new(error.kind(), format!("cannot connect to {}: {error}", path.display())),
+            _ => error,
+        })?;
+        let peer = stream.peer_cred().map_err(|error| {
+            io::Error::new(error.kind(), format!("cannot tell who serves the socket at {}: {error}", path.display()))
+        })?;
+        user.check_peer(peer.uid()).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "the socket at {} is served by another account, so nullcode will not use it: {error}",
+                    path.display()
+                ),
+            )
         })?;
         let (reader, mut writer) = stream.into_split();
         let mut lines = BufReader::new(reader).lines();
@@ -109,7 +119,8 @@ async fn transmit(mut writer: OwnedWriteHalf, mut queue: mpsc::UnboundedReceiver
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::Read;
+    use std::os::unix::fs::DirBuilderExt;
 
     /// A directory of its own for one test, removed when dropped.
     struct TestDirectory(std::path::PathBuf);
@@ -120,22 +131,30 @@ mod tests {
         }
     }
 
-    /// Whoever owns a directory others can enter may have put the socket there, and would read every message.
+    /// Whoever serves the socket reads every message, so only a daemon of this user's own account may.
     #[test]
-    fn the_interface_will_not_connect_through_a_socket_directory_others_can_enter() {
+    fn the_interface_refuses_a_daemon_of_another_account_without_sending_a_byte() {
         let directory = TestDirectory(std::env::temp_dir().join(format!("nullcode-link-test-{}", std::process::id())));
-        std::fs::create_dir(&directory.0).unwrap();
-        std::fs::set_permissions(&directory.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Private, so that only who serves the socket can be the reason to refuse.
+        std::fs::DirBuilder::new().mode(0o700).create(&directory.0).unwrap();
         let path = directory.0.join("nullcoded.sock");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         listener.set_nonblocking(true).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // Expecting another account makes this process, which runs the listener, the stranger.
+        let expected = LocalUser(LocalUser::current().0.wrapping_add(1));
 
-        // Connecting would wait forever for a hello nothing sends.
-        let link = runtime.block_on(async { tokio::time::timeout(Duration::from_secs(2), Link::connect(&path)).await });
+        // A client that trusted the listener would wait forever for a hello it never sends.
+        let link = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(2), Link::connect_as(&path, expected)).await });
 
         let refused = link.expect("the interface refused at once").err().map(|error| error.kind());
         assert_eq!(refused, Some(io::ErrorKind::PermissionDenied));
-        assert_eq!(listener.accept().err().map(|error| error.kind()), Some(io::ErrorKind::WouldBlock), "it connected");
+        let mut received = Vec::new();
+        if let Ok((mut connection, _)) = listener.accept() {
+            connection.set_nonblocking(false).unwrap();
+            connection.read_to_end(&mut received).unwrap();
+        }
+        assert!(received.is_empty(), "the interface sent {:?}", String::from_utf8_lossy(&received));
     }
 }
