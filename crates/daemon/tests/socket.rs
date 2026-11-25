@@ -187,3 +187,18 @@ async fn a_second_daemon_cannot_take_the_socket_of_a_running_one() {
     let (_client, thread) = Client::join(&path.0).await;
     assert_eq!(thread, Thread::new(thread.id, "Test agent"));
 }
+
+/// Another account could read and replace what a daemon puts in a directory it can enter.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_daemon_refuses_a_socket_directory_others_can_enter() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = SocketPath::new();
+    let directory = path.0.parent().unwrap();
+    std::fs::create_dir(directory).unwrap();
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let socket = LocalSocket::bind(&path.0);
+
+    assert_eq!(socket.err().map(|error| error.kind()), Some(io::ErrorKind::PermissionDenied));
+    assert!(!path.0.exists(), "the daemon listened anyway");
+}

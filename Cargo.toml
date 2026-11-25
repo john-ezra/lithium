@@ -8,6 +8,7 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
+libc = "0.2.191"
 nullcode-protocol = { path = "crates/protocol" }
 opentui = { version = "=0.9.9", features = ["tokio"] }
 serde = { version = "1", features = ["derive"] }
