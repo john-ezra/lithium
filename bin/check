@@ -1,0 +1,9 @@
+#!/bin/sh
+# Checks the repository: formatting, lints with warnings denied, and tests.
+set -eu
+cd "$(dirname "$0")/.."
+
+bin/fetch-opentui
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- --deny warnings
+cargo test --workspace --locked
