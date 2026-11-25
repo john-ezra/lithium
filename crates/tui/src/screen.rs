@@ -93,7 +93,32 @@ struct Screen {
     status: Text,
     conversation: ScrollBox,
     /// Every item in the conversation, each shown by its own widget.
-    items: HashMap<ItemId, Markdown>,
+    items: HashMap<ItemId, ItemView>,
+}
+
+/// The widget that shows one item: what a person typed exactly as typed, and agent text as Markdown.
+enum ItemView {
+    Typed(Text),
+    Markdown(Markdown),
+}
+
+impl ItemView {
+    fn append(&self, text: &str) {
+        match self {
+            Self::Typed(typed) => {
+                typed.set_text(typed.text() + text);
+            }
+            Self::Markdown(markdown) => {
+                markdown.append(text);
+            }
+        }
+    }
+
+    fn complete(&self) {
+        if let Self::Markdown(markdown) = self {
+            markdown.streaming(false);
+        }
+    }
 }
 
 impl Screen {
@@ -118,36 +143,38 @@ impl Screen {
             }
             ThreadEvent::ItemStarted { item, kind, text } => self.add_item(app, *item, *kind, text, false),
             ThreadEvent::TextAppended { item, text } => {
-                if let Some(markdown) = self.items.get(item) {
-                    markdown.append(text);
+                if let Some(view) = self.items.get(item) {
+                    view.append(text);
                 }
             }
             ThreadEvent::ItemCompleted { item } => {
-                if let Some(markdown) = self.items.get(item) {
-                    markdown.streaming(false);
+                if let Some(view) = self.items.get(item) {
+                    view.complete();
                 }
             }
         }
     }
 
     fn add_item(&mut self, app: &App, id: ItemId, kind: ItemKind, text: &str, complete: bool) {
-        let markdown = Markdown::new(app).streaming(!complete).set_markdown(text);
-        match kind {
+        let view = match kind {
             ItemKind::UserMessage => {
-                let theme = app.theme();
+                let typed = Text::new(app, text);
                 let quote = View::new(app)
                     .border(BorderStyle::Heavy)
                     .border_sides(Sides::LEFT)
-                    .border_color(theme.accent)
+                    .border_color(app.theme().accent)
                     .padding_x(1)
-                    .child(&markdown);
+                    .child(&typed);
                 self.conversation.add(&quote);
+                ItemView::Typed(typed)
             }
             ItemKind::AssistantText => {
+                let markdown = Markdown::new(app).streaming(!complete).set_markdown(text);
                 self.conversation.add(&markdown);
+                ItemView::Markdown(markdown)
             }
-        }
-        self.items.insert(id, markdown);
+        };
+        self.items.insert(id, view);
     }
 
     fn refresh_bar(&self) {
@@ -237,6 +264,25 @@ mod tests {
         assert!(positions.is_sorted(), "out of order:\n{partial}");
         assert!(!partial.contains("streamed."), "the second piece showed early:\n{partial}");
         assert!(whole.contains("Pong, streamed."), "the pieces did not join:\n{whole}");
+    }
+
+    #[test]
+    fn a_users_message_shows_exactly_as_typed_even_where_markdown_would_consume_it() {
+        let (app, _) = screen();
+        let typed = ["[docs]: https://example.com", "*stars* and `ticks` stay"];
+        for (id, text) in (2..).zip(typed) {
+            let item = ItemId(id);
+            app.proxy()
+                .send(event(ThreadEvent::ItemStarted { item, kind: ItemKind::UserMessage, text: text.to_owned() }))
+                .unwrap();
+            app.proxy().send(event(ThreadEvent::ItemCompleted { item })).unwrap();
+        }
+
+        let frame = app.render().text();
+
+        for text in typed {
+            assert!(frame.contains(text), "{text:?} is not shown as typed:\n{frame}");
+        }
     }
 
     #[test]
