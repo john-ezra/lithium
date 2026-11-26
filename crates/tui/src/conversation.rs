@@ -3,7 +3,7 @@
 //! client that opens the thread late draws what one that watched every event come draws. It knows nothing of other
 //! threads, and says what the user's keys asked of the daemon rather than send it.
 
-use crate::fit::{columns, cut_end, printable, wrapped, wrapped_within};
+use crate::fit::{columns, cut_end, one_line, printable, wrapped, wrapped_within};
 use crate::page;
 use nullcode_protocol::{Answer, Attachment, ClientMessage, Item, ItemId, ItemKind, ItemState, Thread, ThreadEvent};
 use opentui::input::{KeyEvent, KeyEventKind};
@@ -620,12 +620,12 @@ impl Lines {
         Self { line, under, muted: app.theme().muted }
     }
 
-    /// Shows in a row of `room` columns `mark`, then `text`, from the tool, cut at its end if the row is too short
-    /// for it, then `note`, words of the screen's own, all muted if `muted`.
+    /// Shows in a row of `room` columns `mark`, then `text`, from the tool, as one line, cut at its end if the row
+    /// is too short for it, then `note`, words of the screen's own, all muted if `muted`.
     fn show(&self, app: &App, room: usize, mark: Span<'static>, text: &str, note: &str, muted: bool) {
         // The space after the mark.
         let beside = room.saturating_sub(columns(app, &mark.content) + 1 + columns(app, note));
-        let rest = format!(" {}{note}", cut_end(app, &printable(text), beside));
+        let rest = format!(" {}{note}", cut_end(app, &one_line(text), beside));
         self.line.set_text(vec![mark, if muted { rest.fg(self.muted) } else { rest.into() }]);
     }
 
@@ -1578,6 +1578,28 @@ mod tests {
         let asking = rows.iter().find(|row| row.starts_with("? Write /home/") && row.ends_with("· asking"));
         assert!(asking.is_some_and(|row| row.contains('…')), "{narrow}");
         assert!(wide.contains(&format!("○ {call}")) && wide.contains(&format!("? {WRITE} · asking")), "{wide}");
+    }
+
+    /// A call's or a request's text that holds a line break, as a provider's title may, still shows in one row,
+    /// the break a space.
+    #[test]
+    fn a_calls_or_a_requests_text_with_a_line_break_shows_in_one_row() {
+        let (app, _) = showing(60, 30, earlier());
+        for message in [
+            waiting(2, "Run it"),
+            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+            started(3, ItemKind::ToolCall, "Bash python3\nprint(1)"),
+            asks(4, "Run Python\nwith provided input", Some(ItemId(3)), false),
+            asks(5, "Fetch\nexample.com", None, false),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+
+        let frame = settled(&app);
+
+        let rows = rows(&frame);
+        assert!(rows.contains(&"? Run Python with provided input · asking".to_owned()), "{frame}");
+        assert!(rows.contains(&"┃ ? Fetch example.com · waits its turn".to_owned()), "{frame}");
     }
 
     fn stored(media_type: &str, size: u64, preview: Option<&str>) -> Attachment {
