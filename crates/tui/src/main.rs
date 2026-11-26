@@ -87,6 +87,9 @@ impl Request {
         }
         let folder = std::fs::canonicalize(folder.unwrap_or_else(|| ".".into()))
             .map_err(|error| format!("cannot find the folder: {error}"))?;
+        if !folder.is_dir() {
+            return Err("the path given is not a folder".to_owned());
+        }
         let folder = folder.into_os_string().into_string().map_err(|_| "the folder's path is not UTF-8")?;
         Ok(Some(Self::Start { agent, folder }))
     }
@@ -154,6 +157,22 @@ mod tests {
         let through = directory.0.join("link/project").into_os_string().into_string().unwrap();
 
         assert_eq!(request(&[&through]), Ok(start(None, &resolved)));
+    }
+
+    /// A folder that is not there, or a path that is not a folder, is refused on the command line, before anything
+    /// shows.
+    #[test]
+    fn a_path_that_is_missing_or_not_a_folder_is_refused_on_the_command_line() {
+        let directory = TestDirectory(std::env::temp_dir().join(format!("nullcode-file-test-{}", std::process::id())));
+        std::fs::create_dir_all(&directory.0).unwrap();
+        let file = directory.0.join("notes.txt");
+        std::fs::write(&file, "notes").unwrap();
+        let (file, missing) = (file.to_str().unwrap(), directory.0.join("missing"));
+
+        let refused = request(&[file]).unwrap_err();
+
+        assert!(refused.contains("not a folder"), "{refused}");
+        assert!(request(&[missing.to_str().unwrap()]).unwrap_err().contains("cannot find the folder"));
     }
 
     #[test]
