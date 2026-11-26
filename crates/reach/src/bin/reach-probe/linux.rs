@@ -22,12 +22,11 @@
 //! - `in-child <act>`: does `<act>` in a new process, this program again.
 
 use std::net::{TcpStream, ToSocketAddrs};
-#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 
-fn main() -> ExitCode {
+pub fn main() -> ExitCode {
     let act: Vec<String> = std::env::args().skip(1).collect();
     match perform(&act) {
         Ok(()) => ExitCode::SUCCESS,
@@ -42,29 +41,22 @@ fn main() -> ExitCode {
 fn perform(act: &[String]) -> Result<(), String> {
     match act {
         [verb, address] if verb == "connect" => drop(TcpStream::connect(address)),
-        #[cfg(target_os = "linux")]
         [verb, address] if verb == "send-message" => send_messages(std::slice::from_ref(address), false)?,
-        #[cfg(target_os = "linux")]
         [verb, addresses @ ..] if verb == "send-messages" => send_messages(addresses, true)?,
         [verb, name] if verb == "look-up" => drop((name.as_str(), 80).to_socket_addrs()),
         [verb, path] if verb == "read" => drop(std::fs::read(path)),
         [verb, path] if verb == "look-at" => drop(std::fs::symlink_metadata(path)),
         [verb, path, new] if verb == "hard-link" => drop(std::fs::hard_link(path, new)),
         [verb, path] if verb == "connect-unix" => drop(UnixStream::connect(path)),
-        #[cfg(target_os = "linux")]
         [verb, path, onto] if verb == "unshare-and-mount" => unshare_and_mount(path, onto),
-        #[cfg(target_os = "linux")]
         [verb] if verb == "clone-untraced" => clone_with(libc::CLONE_UNTRACED),
-        #[cfg(target_os = "linux")]
         [verb] if verb == "clone-into-namespace" => clone_with(libc::CLONE_NEWUSER),
-        #[cfg(target_os = "linux")]
         [verb, directory, path] if verb == "open-in-root" => open_in_root(directory, path)?,
         [verb, request] if verb == "control" => {
             let request = parse_number(request)?;
             // SAFETY: a request with no argument; one standard input does not take does nothing but fail.
             unsafe { libc::ioctl(0, request as _, 0) };
         }
-        #[cfg(target_os = "linux")]
         [verb, pid] if verb == "ask-about" => {
             let pid = parse_number(pid)? as libc::pid_t;
             // SAFETY: the set is written by the kernel and sized for the call.
@@ -78,7 +70,6 @@ fn perform(act: &[String]) -> Result<(), String> {
             // SAFETY: a call that takes no arguments; one of an unknown number does nothing but fail.
             unsafe { libc::syscall(number) };
         }
-        #[cfg(target_os = "linux")]
         [verb, act @ ..] if verb == "observe-unable" => return observe_unable(act),
         [verb, act @ ..] if verb == "in-thread" => {
             let act = act.to_vec();
@@ -94,12 +85,10 @@ fn perform(act: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn c_path(path: &str) -> std::ffi::CString {
     std::ffi::CString::new(path).expect("a path has no NUL")
 }
 
-#[cfg(target_os = "linux")]
 fn unshare_and_mount(path: &str, onto: &str) {
     let (path, onto) = (c_path(path), c_path(onto));
     // SAFETY: each call takes flags and valid strings; whether it is permitted does not matter.
@@ -120,7 +109,6 @@ fn parse_number(number: &str) -> Result<u64, String> {
 
 /// Sends one byte over UDP to each of `addresses`, IPv4 all, in one `sendmmsg` if `together`, or else in one
 /// `sendmsg`, which takes only one.
-#[cfg(target_os = "linux")]
 fn send_messages(addresses: &[String], together: bool) -> Result<(), String> {
     let mut byte = [0u8];
     let mut piece = libc::iovec { iov_base: byte.as_mut_ptr().cast(), iov_len: 1 };
@@ -162,7 +150,6 @@ fn send_messages(addresses: &[String], together: bool) -> Result<(), String> {
 }
 
 /// Starts a process with `flags`, which only ends.
-#[cfg(target_os = "linux")]
 fn clone_with(flags: libc::c_int) {
     // SAFETY: a clone with no new stack is a fork; the child only ends, and the parent reaps it.
     unsafe {
@@ -176,7 +163,6 @@ fn clone_with(flags: libc::c_int) {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn open_in_root(directory: &str, path: &str) -> Result<(), String> {
     let directory = std::fs::File::open(directory).map_err(|error| error.to_string())?;
     let path = c_path(path);
@@ -194,7 +180,6 @@ fn open_in_root(directory: &str, path: &str) -> Result<(), String> {
 
 /// Installs a filter under which the kernel refuses to say what a traced program's system call is, then observes
 /// `act` and prints each reach seen once.
-#[cfg(target_os = "linux")]
 fn observe_unable(act: &[String]) -> Result<(), String> {
     use libc::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W, sock_filter};
     let load = |at: u32| sock_filter { code: (BPF_LD | BPF_W | BPF_ABS) as u16, jt: 0, jf: 0, k: at };
