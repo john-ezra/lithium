@@ -45,7 +45,6 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
     // Broken into the rows given it before it is shown.
     let refusal = Text::new(app, "").fg(theme.error).padding_x(1).wrap(WrapMode::None).visible(false);
     let message = Textarea::new(app)
-        .placeholder("Message the agent")
         .bind("enter", EditorAction::Submit)
         .bind("shift+enter", EditorAction::Newline)
         .bind("alt+enter", EditorAction::Newline);
@@ -275,6 +274,9 @@ struct Screen {
 /// The most lines of the message box's text that show at once.
 const MESSAGE_LINES: u16 = 8;
 
+/// What the message box says to type while it is empty.
+const PLACEHOLDER: &str = "Message the agent";
+
 /// The least of a folder the bar shows, cut from its start, rather than none of it.
 const FOLDER_LEAST: usize = 12;
 
@@ -375,7 +377,7 @@ impl Screen {
                 let state = state_word(thread.state(), &self.theme).0;
                 let (folder, agent) = (thread.folder.clone(), thread.agent.clone());
                 let (title, branch) =
-                    (thread.title().into_owned(), branch_shown(thread.head.as_ref(), thread.worktree));
+                    (thread.title().into_owned(), branch_shown(app, thread.head.as_ref(), thread.worktree));
                 (title, folder, branch, agent, state, thread.running_turn.is_some(), conversation.enter_allows())
             }
             Shown::New(New { agent, folder, stage }) => {
@@ -390,9 +392,9 @@ impl Screen {
         };
         // The bar's margins.
         let status = cut_end(app, &status, width.saturating_sub(2));
-        let (title, agent) = (one_line(&title), one_line(&agent));
+        let (title, agent) = (one_line(app, &title), one_line(app, &agent));
         let title = if title.is_empty() { "new thread" } else { &title };
-        let folder = one_line(&folder_as_shown(&folder, self.home.as_deref()));
+        let folder = one_line(app, &folder_as_shown(&folder, self.home.as_deref()));
         // The bar's margins, and a gap before the status.
         let room = width.saturating_sub(4 + columns(app, &status));
         let title = bar(app, title, &folder, &branch, &agent, room);
@@ -451,7 +453,10 @@ impl Screen {
             Shown::New(_) => None,
         };
         // The message box's border and the space on each side of what it holds.
-        let typed = self.message.view().measure(u32::from(width.saturating_sub(4)), u32::from(MESSAGE_LINES));
+        let inside = width.saturating_sub(4);
+        // Cut to one line of the box, so that an empty box, which is measured by it, wants one.
+        self.message.placeholder(cut_end(app, PLACEHOLDER, usize::from(inside)));
+        let typed = self.message.view().measure(u32::from(inside), u32::from(MESSAGE_LINES));
         let rows = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
         let wants = page::Wants {
             request: conversation.and_then(|conversation| conversation.borrow().wants(app)),
@@ -879,6 +884,22 @@ mod tests {
         assert!(in_order(&typed, &["╭", "Line 3", "Line 10", "╰"]) && !typed.contains("Line 2"), "{typed}");
         assert_eq!(inside(&sent), 1, "{sent}");
         assert!(sent.contains("Earlier answer"), "{sent}");
+    }
+
+    /// What the empty message box says to type is one row, cut at its end where the box is too narrow for it, and
+    /// whole again once the terminal is wide enough.
+    #[test]
+    fn the_message_boxs_placeholder_is_one_row_cut_with_an_ellipsis_where_it_is_too_long() {
+        let (app, _) = showing(16, 10, earlier());
+        let inside = |frame: &str| frame.lines().filter(|row| row.trim_start().starts_with('│')).count();
+
+        let narrow = settled(&app);
+        app.resize(80, 10);
+        let wide = settled(&app);
+
+        assert!(narrow.contains("│ Message the… │"), "{narrow}");
+        assert_eq!(inside(&narrow), 1, "{narrow}");
+        assert!(wide.contains("│ Message the agent "), "{wide}");
     }
 
     /// A terminal too short for the message box hides it, and once there is room again the box is back with the

@@ -3,7 +3,7 @@
 //! client that opens the thread late draws what one that watched every event come draws. It knows nothing of other
 //! threads, and says what the user's keys asked of the daemon rather than send it.
 
-use crate::fit::{printable, wrapped, wrapped_within};
+use crate::fit::{columns, cut_end, least, one_line, printable, wrapped, wrapped_within};
 use crate::page;
 use nullcode_protocol::{Answer, Attachment, ClientMessage, Item, ItemId, ItemKind, ItemState, Thread, ThreadEvent};
 use opentui::input::{KeyEvent, KeyEventKind};
@@ -39,6 +39,8 @@ pub struct Conversation {
     showing: bool,
     /// The rows the page gives the conversation and the panel's parts.
     given: page::Rows,
+    /// The terminal's width as the conversation was last drawn for it.
+    width: u16,
     /// The request that asks, as the panel shows it.
     asking: Option<Asking>,
     /// Counts each start of the answer keys' moment, so that only the timer of the latest has them act.
@@ -57,6 +59,9 @@ pub struct Conversation {
     panel: Panel,
     /// The conversation, scrolled, above the panel.
     pub view: View,
+    /// Each item drawn, in the order drawn, for the tests to count.
+    #[cfg(test)]
+    redrawn: Vec<ItemId>,
 }
 
 impl Conversation {
@@ -68,7 +73,9 @@ impl Conversation {
         let column = View::new(app).column().gap(1);
         let waiting = View::new(app).column().gap(1).visible(false);
         // Never focused, so that a click in the conversation leaves the keyboard with the message box.
-        let scroll = ScrollBox::new(app).sticky(true).padding_x(1).content_gap(1).focusable(false);
+        let scroll = ScrollBox::new(app).sticky(true).padding_edge(Edge::Left, 1).content_gap(1).focusable(false);
+        // The content's own margin on the right, which sets it off from the scrollbar at the terminal's edge.
+        scroll.content_view().padding_edge(Edge::Right, 1);
         scroll.add(&column).add(&waiting);
         let panel = Panel::new(app);
         let view = View::new(app).column().child(&scroll).child(&panel.view);
@@ -79,6 +86,7 @@ impl Conversation {
                 reachable,
                 showing: false,
                 given: page::Rows::default(),
+                width: app.size().0,
                 asking: None,
                 arming: 0,
                 theme: app.theme(),
@@ -90,6 +98,8 @@ impl Conversation {
                 scroll: scroll.clone(),
                 panel,
                 view,
+                #[cfg(test)]
+                redrawn: Vec::new(),
             })
         });
         conversation.borrow_mut().draw_afresh(app);
@@ -144,6 +154,9 @@ impl Conversation {
     /// Takes the rows the page gives the conversation, the gap above the panel, and the panel's parts, as `rows`
     /// says, and draws them.
     pub fn fit(&mut self, app: &App, rows: page::Rows) {
+        if self.width != app.size().0 {
+            self.refit(app);
+        }
         let was = self.in_view();
         self.given = rows;
         self.scroll.height(rows.conversation).visible(rows.conversation > 0);
@@ -176,8 +189,32 @@ impl Conversation {
         self.draw_afresh(app);
     }
 
-    /// Draws the thread afresh, in new widgets.
+    /// Draws again, for the terminal's width, what is cut to it: the rows of calls and of requests, in one pass over
+    /// the thread, since a thread may hold thousands of them.
+    fn refit(&mut self, app: &App) {
+        self.width = app.size().0;
+        let (thread, theme, room) = (&self.thread, &self.theme, conversation_room(app));
+        let asking = asking(thread).map(|request| request.id);
+        let mut open: HashMap<ItemId, &Item> = HashMap::new();
+        for item in thread.items.iter().filter(|item| item.state == ItemState::Open) {
+            if let Some(call) = item.request.and_then(|request| request.call) {
+                open.entry(call).or_insert(item);
+            }
+        }
+        for item in &thread.items {
+            if let Some(Shown::Own { body: body @ (Body::Tool(_) | Body::Request { .. }), .. }) =
+                self.items.get(&item.id)
+            {
+                #[cfg(test)]
+                self.redrawn.push(item.id);
+                draw_rows(body, app, room, item, open.get(&item.id).copied(), asking, theme);
+            }
+        }
+    }
+
+    /// Draws the thread afresh, in new widgets, for the terminal's width.
     fn draw_afresh(&mut self, app: &App) {
+        self.width = app.size().0;
         self.column.clear();
         self.items.clear();
         self.drawn = 0;
@@ -284,15 +321,19 @@ impl Conversation {
     fn draw(&mut self, app: &App, id: ItemId) {
         let (thread, theme) = (&self.thread, &self.theme);
         let Some(item) = item(thread, id) else { return };
-        let asks = |request: &Item| asking(thread).is_some_and(|asking| asking.id == request.id);
         let (column, body, attached) = match self.items.get_mut(&id) {
-            Some(Shown::Own { column, body, attached }) => (column, body, attached),
+            Some(Shown::Own { column, body, attached }) => {
+                #[cfg(test)]
+                self.redrawn.push(id);
+                (column, body, attached)
+            }
             Some(Shown::Through(call)) => {
                 let call = *call;
                 return self.draw(app, call);
             }
             None => return,
         };
+        let room = conversation_room(app);
         match body {
             Body::Plain(text) => {
                 text.set_text(item.text.as_str());
@@ -310,23 +351,9 @@ impl Conversation {
                 *held = item.text.len();
                 markdown.streaming(item.state == ItemState::Open);
             }
-            Body::Tool(lines) => match open_request_about(thread, id) {
-                Some(request) => lines.show_request(request, asks(request), theme),
-                None => {
-                    let (mark, color) = match item.state {
-                        ItemState::Open => ("○", theme.muted),
-                        ItemState::Complete => ("✓", theme.success),
-                        ItemState::Failed => ("✗", theme.error),
-                    };
-                    lines.show(mark.fg(color), &item.text, "", false);
-                    let color = if item.state == ItemState::Failed { theme.error } else { theme.muted };
-                    lines.glance(&item.attachments, color);
-                }
-            },
-            Body::Request { line, lines } => {
-                let asks = asks(item);
-                line.border_color(if asks { theme.warning } else { theme.muted });
-                lines.show_request(item, asks, theme);
+            Body::Tool(_) | Body::Request { .. } => {
+                let asking = asking(thread).map(|request| request.id);
+                draw_rows(body, app, room, item, open_request_about(thread, id), asking, theme);
             }
         }
         if let Body::Plain(_) | Body::Note(_) | Body::Failure(_) | Body::Markdown(..) = body {
@@ -403,7 +430,7 @@ impl Conversation {
         let line = wrapped_within(app, &request_line(request), room, usize::from(rows.line)).join("\n");
         let rest = line.strip_prefix('?').unwrap_or(&line).to_owned();
         panel.lines.line.set_text(vec!["?".fg(theme.warning).bold(), rest.into()]).height(rows.line);
-        panel.lines.glance(&request.attachments, theme.muted);
+        panel.lines.glance(app, room, &request.attachments, theme.muted);
         panel.lines.under.height(rows.glance).visible(rows.glance > 0);
         let deliberate = request.request.is_some_and(|request| request.deliberate);
         let named = hint_rows(hints(deliberate, asking.ready), room);
@@ -476,6 +503,40 @@ impl Conversation {
     }
 }
 
+/// Draws the rows of `item`, as `body` shows it, if it shows as a call or a request, cut to `room`: `open` is the
+/// oldest request still open about it, and `asking` the request that asks, if one does.
+fn draw_rows(
+    body: &Body,
+    app: &App,
+    room: usize,
+    item: &Item,
+    open: Option<&Item>,
+    asking: Option<ItemId>,
+    theme: &Theme,
+) {
+    match body {
+        Body::Tool(lines) => match open {
+            Some(request) => lines.show_request(app, room, request, asking == Some(request.id), theme),
+            None => {
+                let (mark, color) = match item.state {
+                    ItemState::Open => ("○", theme.muted),
+                    ItemState::Complete => ("✓", theme.success),
+                    ItemState::Failed => ("✗", theme.error),
+                };
+                lines.show(app, room, mark.fg(color), &item.text, "", false);
+                let color = if item.state == ItemState::Failed { theme.error } else { theme.muted };
+                lines.glance(app, room, &item.attachments, color);
+            }
+        },
+        Body::Request { line, lines } => {
+            let asks = asking == Some(item.id);
+            line.border_color(if asks { theme.warning } else { theme.muted });
+            lines.show_request(app, room.saturating_sub(QUOTED), item, asks, theme);
+        }
+        Body::Plain(_) | Body::Note(_) | Body::Failure(_) | Body::Markdown(..) => {}
+    }
+}
+
 /// The permission request that asks, and where the keys that answer it stand.
 struct Asking {
     request: ItemId,
@@ -515,10 +576,15 @@ impl Panel {
     }
 }
 
-/// The columns inside the panel of `app`'s terminal: its width but for the panel's margins, the line down its left
-/// side, and the space on each side of what it holds.
+/// The columns inside the panel of `app`'s terminal: its width but for the panel's margins and what [`quote`] takes.
 fn panel_room(app: &App) -> usize {
-    usize::from(app.size().0).saturating_sub(5)
+    usize::from(app.size().0).saturating_sub(2 + QUOTED)
+}
+
+/// The columns of `app`'s terminal for what the conversation shows: its width but for the margin on its left, and on
+/// its right the scrollbar and the gap before it, kept whether or not the scrollbar shows.
+fn conversation_room(app: &App) -> usize {
+    usize::from(app.size().0).saturating_sub(3)
 }
 
 /// The line of `request` in the panel, which says what it asks.
@@ -578,6 +644,9 @@ enum Body {
 /// How many lines of each thing a tool returned show under its call, each on one row.
 const GLANCE_LINES: usize = 4;
 
+/// The columns a glance is indented by under its line.
+const GLANCE_INDENT: u16 = 2;
+
 /// How long a request has asked, unchanged, with no answer key pressed, before the answer keys act on it: long
 /// enough that a key meant for something else, or held down, as the request comes is not taken for an answer, and
 /// short enough not to be waited for.
@@ -593,37 +662,43 @@ struct Lines {
 
 impl Lines {
     fn new(app: &App, column: &View) -> Self {
-        let line = Text::new(app, "");
-        let under = Text::new(app, "").padding_edge(Edge::Left, 2).wrap(WrapMode::None).truncate(true).visible(false);
+        // Cut to its row before it is shown.
+        let line = Text::new(app, "").wrap(WrapMode::None);
+        // Each line cut to its row before it is shown.
+        let under = Text::new(app, "").padding_edge(Edge::Left, GLANCE_INDENT).wrap(WrapMode::None).visible(false);
         column.add(&line).add(&under);
         Self { line, under, muted: app.theme().muted }
     }
 
-    /// Shows `mark`, then `text`, from the tool, then `note`, words of the screen's own, all muted if `muted`.
-    fn show(&self, mark: Span<'static>, text: &str, note: &str, muted: bool) {
-        let rest = format!(" {}{note}", printable(text));
+    /// Shows in a row of `room` columns `mark`, then `text`, from the tool, then `note`, words of the screen's own,
+    /// as [`row`] fits them, all muted if `muted`.
+    fn show(&self, app: &App, room: usize, mark: Span<'static>, text: &str, note: &str, muted: bool) {
+        let (mark_shown, rest) = row(app, room, &mark.content, text, note);
+        let mark = Span { content: mark_shown.into(), ..mark };
         self.line.set_text(vec![mark, if muted { rest.fg(self.muted) } else { rest.into() }]);
     }
 
-    /// Shows under the line a glance at each of `attachments`, from the tool, in `color`.
-    fn glance(&self, attachments: &[Attachment], color: Color) {
-        let glance: Vec<String> = attachments.iter().flat_map(glance).collect();
+    /// Shows under the line, in rows of `room` columns, a glance at each of `attachments`, from the tool, in `color`,
+    /// each line of it cut at its end if its row is too short for it.
+    fn glance(&self, app: &App, room: usize, attachments: &[Attachment], color: Color) {
+        let room = room.saturating_sub(GLANCE_INDENT.into());
+        let glance: Vec<String> = attachments.iter().flat_map(glance).map(|line| cut_end(app, &line, room)).collect();
         self.under.set_text(glance.join("\n").fg(color));
         self.under.visible(!glance.is_empty());
     }
 
-    /// Shows the permission request `request` in the conversation: asking if `asking`, else waiting its turn while
-    /// it is open, and once it has ended, how it was answered.
-    fn show_request(&self, request: &Item, asking: bool, theme: &Theme) {
+    /// Shows the permission request `request` in the conversation, in rows of `room` columns: asking if `asking`,
+    /// else waiting its turn while it is open, and once it has ended, how it was answered.
+    fn show_request(&self, app: &App, room: usize, request: &Item, asking: bool, theme: &Theme) {
         match request.state {
             // The panel shows the rest.
             ItemState::Open if asking => {
-                self.show("?".fg(theme.warning).bold(), &request.text, " · asking", false);
-                self.glance(&[], theme.muted);
+                self.show(app, room, "?".fg(theme.warning).bold(), &request.text, "asking", false);
+                self.glance(app, room, &[], theme.muted);
             }
             ItemState::Open => {
-                self.show("?".fg(theme.muted), &request.text, " · waits its turn", true);
-                self.glance(&[], theme.muted);
+                self.show(app, room, "?".fg(theme.muted), &request.text, "waits its turn", true);
+                self.glance(app, room, &[], theme.muted);
             }
             ItemState::Complete | ItemState::Failed => {
                 let answered = match request.request.and_then(|request| request.answer) {
@@ -631,11 +706,50 @@ impl Lines {
                     Some(Answer::Deny) => "Denied:",
                     None => "Not answered:",
                 };
-                self.show(answered.fg(theme.muted), &request.text, "", true);
-                self.glance(&request.attachments, theme.muted);
+                self.show(app, room, answered.fg(theme.muted), &request.text, "", true);
+                self.glance(app, room, &request.attachments, theme.muted);
             }
         }
     }
+}
+
+/// `mark`, then `text`, from outside, as [`one_line`] makes it, then `note`, in a row of `room` columns: what of
+/// `mark` shows, and the rest of the row. The room goes, as far as it does, to the mark, cut at its end if even it is
+/// too long; then to the [`least`] of the text, its first character and an ellipsis; then to the note, whole if it
+/// fits, else cut at its end, if there is room for the least of it; and then to the rest of the text, cut at its end.
+/// So as the room narrows, the text gives way first, down to its least; then the note, down to nothing; then the
+/// text, down to nothing; and the mark last. A space parts the mark from what follows it, and ` · ` the text from
+/// the note; an empty text or note takes no room, and neither does what would part it. Each part starts with a
+/// character of its own, so the row is as wide as its parts together, and fits its room whatever the text holds.
+fn row(app: &App, room: usize, mark: &str, text: &str, note: &str) -> (String, String) {
+    let shown = cut_end(app, mark, room);
+    let text = one_line(app, text);
+    let mut left = room.saturating_sub(columns(app, &shown));
+    // Gives a part, after the `gap` that parts it from what comes before it, the `wanted` columns, or as many as are
+    // left if they are at least `least`; an empty part takes none.
+    let mut give = |gap: usize, least: usize, wanted: usize| {
+        if wanted == 0 || left < gap + least {
+            return 0;
+        }
+        let given = wanted.min(left - gap);
+        left -= gap + given;
+        given
+    };
+    let text_least = least(app, &text);
+    let mut text_room = give(1, text_least, text_least);
+    // Nothing comes after a mark that is cut, or a text without room for its least.
+    if shown != mark || text_room < text_least {
+        return (shown, String::new());
+    }
+    let note_room = give(if text_room > 0 { 3 } else { 1 }, least(app, note), columns(app, note));
+    text_room += give(0, 0, columns(app, &text) - text_room);
+    let parts: Vec<String> = [(text.as_str(), text_room), (note, note_room)]
+        .into_iter()
+        .filter(|&(_, room)| room > 0)
+        .map(|(part, room)| cut_end(app, part, room))
+        .collect();
+    let rest = if parts.is_empty() { String::new() } else { format!(" {}", parts.join(" · ")) };
+    (shown, rest)
 }
 
 /// The opening lines of what a tool returned, then a line for what they leave out, if anything.
@@ -725,6 +839,9 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::HeadChanged { .. } => None,
     }
 }
+
+/// The columns [`quote`] takes beside its child: the line, and a space on each side of the child.
+const QUOTED: usize = 3;
 
 /// `child` set off by a heavy line in `color` down its left side.
 fn quote(app: &App, color: Color, child: &impl Widget) -> View {
@@ -1140,6 +1257,27 @@ mod tests {
         assert_eq!(*sent.borrow(), [answer(32, Answer::Allow)]);
     }
 
+    /// Text that wraps to the edge of the conversation keeps a column clear before the scrollbar, once the
+    /// conversation is long enough to scroll.
+    #[test]
+    fn wrapped_text_keeps_a_gap_before_the_scrollbar() {
+        let mut thread = Thread::new(THREAD, "test", "/home/someone/project");
+        let (text, kind) = ("x".repeat(300), ItemKind::AssistantText);
+        thread.apply(&ThreadEvent::ItemStarted { item: ItemId(2), kind, text });
+        thread.apply(&ThreadEvent::ItemCompleted { item: ItemId(2) });
+        let (app, _) = showing(40, 8, thread);
+
+        let frame = settled(&app);
+
+        let thumb = |char: char| matches!(char, '█' | '▀' | '▄');
+        let bar: Vec<&str> = frame.lines().filter(|row| row.contains(thumb)).collect();
+        assert!(bar.len() > 1, "the conversation does not scroll:\n{frame}");
+        for row in bar {
+            let before = row.chars().take_while(|&char| !thumb(char)).last();
+            assert_eq!(before, Some(' '), "text runs up against the scrollbar: {row:?}\n{frame}");
+        }
+    }
+
     /// On a very short terminal the glance at the input gives way first, then the conversation; the request's line
     /// and its keys stay whole, as does the message box.
     #[test]
@@ -1478,6 +1616,248 @@ mod tests {
 
         assert_eq!(frame.lines().filter(|line| line.contains("xxx")).count(), 1, "{frame}");
         assert!(in_order(&frame, &["✓ Bash cat bundle.min.js", "  xxx", "  second"]), "{frame}");
+    }
+
+    /// A line of a glance too long for its row is cut at its end, which the one ellipsis marks, under a call in the
+    /// conversation and in the panel alike.
+    #[test]
+    fn a_glance_too_long_for_its_row_is_cut_at_its_end_with_an_ellipsis() {
+        let (app, _) = asked();
+        for message in [
+            started(5, ItemKind::ToolCall, "Bash true"),
+            attached(5, inline("(Bash completed with no output)")),
+            event(ThreadEvent::ItemCompleted { item: ItemId(5) }),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+        app.resize(30, 30);
+
+        let frame = settled(&app);
+
+        assert!(!frame.contains("..."), "{frame}");
+        let rows = rows(&frame);
+        assert!(rows.iter().any(|row| row.starts_with("(Bash completed with") && row.ends_with('…')), "{frame}");
+        assert!(rows.iter().any(|row| row.starts_with("┃ file_path: /home/") && row.ends_with('…')), "{frame}");
+    }
+
+    /// A change of the terminal's width redraws only what was cut to the width, the rows of calls and of requests, and
+    /// fitting again at the same width redraws nothing; a thread shown whole at a new width is drawn once.
+    #[test]
+    fn a_change_of_width_redraws_only_what_was_cut_to_it_and_only_once() {
+        let mut thread = earlier();
+        for event in [
+            ThreadEvent::MessageWaiting { item: ItemId(2), text: "Run it".to_owned() },
+            ThreadEvent::TurnStarted { message: ItemId(2) },
+            ThreadEvent::ItemStarted { item: ItemId(3), kind: ItemKind::ToolCall, text: "Bash ls".to_owned() },
+            ThreadEvent::AttachmentAdded { item: ItemId(3), attachment: inline("notes.txt") },
+            ThreadEvent::ItemCompleted { item: ItemId(3) },
+            ThreadEvent::Asked {
+                item: ItemId(4),
+                text: "Fetch".to_owned(),
+                call: None,
+                deliberate: false,
+                input: None,
+            },
+            ThreadEvent::Answered { item: ItemId(4), answer: Answer::Allow },
+            ThreadEvent::ItemStarted { item: ItemId(5), kind: ItemKind::Failure, text: "It broke".to_owned() },
+            ThreadEvent::ItemCompleted { item: ItemId(5) },
+            ThreadEvent::TurnCompleted,
+        ] {
+            thread.apply(&event);
+        }
+        let app = opentui::testing::TestApp::new(80, 30);
+        let conversation = Conversation::new(&app, thread.clone(), true);
+        let rows = page::share(30, page::Wants { message: 1, ..page::Wants::default() });
+        let mut conversation = conversation.borrow_mut();
+        conversation.fit(&app, rows);
+        conversation.redrawn.clear();
+
+        app.resize(79, 30);
+        conversation.fit(&app, rows);
+        let resized = std::mem::take(&mut conversation.redrawn);
+        conversation.fit(&app, rows);
+        let again = std::mem::take(&mut conversation.redrawn);
+        app.resize(78, 30);
+        conversation.show(&app, thread);
+        conversation.fit(&app, rows);
+
+        assert_eq!(resized, [ItemId(3), ItemId(4)]);
+        assert_eq!(again, []);
+        let each_once: Vec<ItemId> = (0..6).map(ItemId).collect();
+        assert_eq!(conversation.redrawn, each_once);
+    }
+
+    /// A tool call's line takes one row however long it is: what came from the tool is cut at its end, the screen's
+    /// own words after it stay, and the cut follows the terminal's width.
+    #[test]
+    fn a_long_tool_calls_line_shortens_to_one_row_rather_than_wrap() {
+        let (app, _) = showing(30, 30, earlier());
+        let call = "Bash cargo test --workspace --all-targets --locked";
+        for message in [
+            waiting(2, "Run the tests"),
+            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+            started(3, ItemKind::ToolCall, call),
+            started(4, ItemKind::ToolCall, WRITE),
+            asks(5, WRITE, Some(ItemId(4)), false),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+
+        let narrow = settled(&app);
+        app.resize(80, 30);
+        let wide = settled(&app);
+
+        let rows = rows(&narrow);
+        let running = rows.iter().find(|row| row.starts_with("○ Bash cargo")).expect(&narrow);
+        assert!(running.ends_with('…'), "{narrow}");
+        assert!(!narrow.contains("locked"), "the line wrapped:\n{narrow}");
+        let asking = rows.iter().find(|row| row.starts_with("? Write /home/") && row.ends_with("· asking"));
+        assert!(asking.is_some_and(|row| row.contains('…')), "{narrow}");
+        assert!(wide.contains(&format!("○ {call}")) && wide.contains(&format!("? {WRITE} · asking")), "{wide}");
+    }
+
+    /// A call's or a request's text that holds a line break, as a provider's title may, still shows in one row,
+    /// the break a space.
+    #[test]
+    fn a_calls_or_a_requests_text_with_a_line_break_shows_in_one_row() {
+        let (app, _) = showing(60, 30, earlier());
+        for message in [
+            waiting(2, "Run it"),
+            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+            started(3, ItemKind::ToolCall, "Bash python3\nprint(1)"),
+            asks(4, "Run Python\nwith provided input", None, false),
+            asks(5, "Fetch\nexample.com", None, false),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+
+        let frame = settled(&app);
+
+        let rows = rows(&frame);
+        assert!(rows.contains(&"○ Bash python3 print(1)".to_owned()), "{frame}");
+        assert!(rows.contains(&"┃ ? Run Python with provided input · asking".to_owned()), "{frame}");
+        assert!(rows.contains(&"┃ ? Fetch example.com · waits its turn".to_owned()), "{frame}");
+    }
+
+    /// Each kind of a call's or a request's row, in rooms of each width: what shows. Whatever the width and the
+    /// text, the row, measured whole, fits its room, and never shows two spaces together, ends in one, or a
+    /// separator with nothing before it.
+    #[test]
+    fn a_rows_mark_text_and_note_give_way_in_order_and_the_row_always_fits_its_room() {
+        let app = opentui::testing::TestApp::new(80, 24);
+        let call = ("○", "Bash cargo test --workspace", "");
+        let asking = ("?", "Write /home/someone/project/notes.txt", "asking");
+        let waits = ("?", "Run ls", "waits its turn");
+        let answered = ("Not answered:", "Fetch example.com", "");
+        let wide = ("?", "修复套接字模块", "asking");
+        let nameless = ("?", "", "asking");
+        let blank = ("?", "\x1b[31m\x1b[0m", "waits its turn");
+        let attached = ("?", "\u{FE0F}x", "asking");
+        let broken = ("?", "\nfoo\n\nbar\n", "asking");
+        #[rustfmt::skip]
+        let table = [
+            (call, 40, "○ Bash cargo test --workspace"),
+            (call, 20, "○ Bash cargo test -…"),
+            (call, 4, "○ B…"),
+            (call, 3, "○"),
+            (call, 0, ""),
+            (asking, 50, "? Write /home/someone/project/notes.txt · asking"),
+            (asking, 30, "? Write /home/someon… · asking"),
+            (asking, 13, "? W… · asking"),
+            (asking, 12, "? W… · aski…"),
+            (asking, 10, "? W… · as…"),
+            (asking, 7, "? Writ…"),
+            (asking, 4, "? W…"),
+            (asking, 3, "?"),
+            (waits, 25, "? Run ls · waits its turn"),
+            (waits, 20, "? R… · waits its tu…"),
+            (answered, 40, "Not answered: Fetch example.com"),
+            (answered, 20, "Not answered: Fetch…"),
+            (answered, 16, "Not answered: F…"),
+            (answered, 15, "Not answered:"),
+            (answered, 10, "Not answe…"),
+            (wide, 13, "? 修… · aski…"),
+            (wide, 7, "? 修复…"),
+            (wide, 5, "? 修…"),
+            (wide, 4, "?"),
+            (nameless, 20, "? asking"),
+            (nameless, 5, "? as…"),
+            (nameless, 3, "?"),
+            (blank, 20, "? waits its turn"),
+            (attached, 12, "? x · asking"),
+            (broken, 20, "? foo bar · asking"),
+        ];
+        for ((mark, text, note), room, expected) in table {
+            let (mark, rest) = row(&app, room, mark, text, note);
+            assert_eq!(format!("{mark}{rest}"), expected, "{room}");
+        }
+        let texts = [
+            "Bash cargo test --workspace",
+            "修复套接字模块",
+            "",
+            "\x07",
+            "\x1b[31m\x1b[0m",
+            "\u{FE0F}x",
+            "\u{FE0F}Bash cargo test",
+            "\u{0301}Bash cargo test",
+            "\u{200D}Bash cargo test",
+            "\nfoo\n\n bar\n",
+        ];
+        for (mark, _, note) in [call, asking, waits, answered] {
+            for text in texts {
+                for room in 0..60 {
+                    let (mark, rest) = row(&app, room, mark, text, note);
+                    let shown = format!("{mark}{rest}");
+                    assert!(columns(&app, &shown) <= room, "{room}: {shown:?}");
+                    assert!(!shown.contains("  ") && !shown.ends_with(' '), "{room}: {shown:?}");
+                    assert!(!rest.starts_with(" ·"), "{room}: {shown:?}");
+                }
+            }
+        }
+    }
+
+    /// A request's text from outside that leaves nothing to show, or that begins with a character attached to none,
+    /// or with line breaks at its ends or together, shows in its row as one tidy line that fits the row.
+    #[test]
+    fn a_requests_text_shows_in_its_row_as_one_line_that_fits_whatever_the_text_holds() {
+        for (width, text, expected) in [
+            (20, "", "? asking"),
+            (20, "\x07", "? asking"),
+            (20, "\x1b[31m\x1b[0m", "? asking"),
+            (15, "\u{FE0F}x", "? x · asking"),
+            (20, "foo\n", "? foo · asking"),
+            (20, "\nfoo", "? foo · asking"),
+            (24, "foo\n\nbar", "? foo bar · asking"),
+        ] {
+            let (app, _) = showing(width, 20, earlier());
+            for message in [
+                waiting(2, "Run it"),
+                event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+                started(3, ItemKind::ToolCall, "Bash ls"),
+                asks(4, text, Some(ItemId(3)), false),
+            ] {
+                app.proxy().send(message).unwrap();
+            }
+
+            let frame = settled(&app);
+
+            let lines: Vec<&str> = frame.lines().map(str::trim).collect();
+            assert!(lines.contains(&expected), "{text:?}:\n{frame}");
+            for line in frame.lines() {
+                assert!(columns(&app, line) <= usize::from(width), "{text:?}: {line:?}");
+            }
+        }
+        let (app, _) = showing(40, 20, earlier());
+        for message in [
+            waiting(2, "Run it"),
+            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+            asks(4, "Run it", None, false),
+            asks(5, "\x07", None, false),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+        let frame = settled(&app);
+        assert!(frame.lines().map(str::trim).any(|line| line == "┃ ? waits its turn"), "{frame}");
     }
 
     fn stored(media_type: &str, size: u64, preview: Option<&str>) -> Attachment {

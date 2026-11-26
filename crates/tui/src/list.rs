@@ -71,9 +71,9 @@ pub fn state_word(state: ThreadState, theme: &Theme) -> (&'static str, Color) {
 /// Where a thread's folder stands in Git, as the list and a thread's bar both name it: its branch, or the commit it is
 /// at off every branch, after `worktree` for a worktree the daemon made, which is named even once Git can say nothing
 /// of it; and nothing for a folder in no repository.
-pub fn branch_shown(head: Option<&Head>, worktree: bool) -> String {
+pub fn branch_shown(app: &App, head: Option<&Head>, worktree: bool) -> String {
     let at = match head {
-        Some(Head::Branch(at) | Head::Detached(at)) => one_line(at),
+        Some(Head::Branch(at) | Head::Detached(at)) => one_line(app, at),
         None => String::new(),
     };
     match (worktree, at.is_empty()) {
@@ -245,7 +245,7 @@ impl List {
             let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
             match row {
                 Row::Folder(folder) => {
-                    let folder = cut_start(app, &one_line(&folder_as_shown(folder, self.home.as_deref())), inside);
+                    let folder = cut_start(app, &one_line(app, &folder_as_shown(folder, self.home.as_deref())), inside);
                     view.add(&Text::new(app, folder).fg(theme.muted).wrap(WrapMode::None));
                 }
                 Row::Thread(thread) => {
@@ -255,7 +255,7 @@ impl List {
                     }
                     let (word, color) = state_word(thread.state, theme);
                     let mut room = inside.saturating_sub(2 + STATE_COLUMNS);
-                    let (title, agent_name) = (one_line(&thread.title), one_line(&thread.agent));
+                    let (title, agent_name) = (one_line(app, &thread.title), one_line(app, &thread.agent));
                     // Each shows whole beside the least of the title, or not at all, and the agent only where the
                     // branch does, which it gives way to.
                     let mut shows = |name: &str| {
@@ -266,7 +266,7 @@ impl List {
                         }
                         shows
                     };
-                    let branch = branch_shown(thread.head.as_ref(), thread.worktree);
+                    let branch = branch_shown(app, thread.head.as_ref(), thread.worktree);
                     let shows_branch = branch.is_empty() || shows(&branch);
                     let shows_agent = shows_branch && shows(&agent_name);
                     let title: Span<'static> = match title.as_str() {

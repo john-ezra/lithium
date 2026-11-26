@@ -57,6 +57,7 @@ pub fn isolated_git() -> Git {
 pub struct Run {
     runtime: tokio::runtime::Runtime,
     store: Store,
+    serving: tokio::task::JoinHandle<std::io::Result<std::convert::Infallible>>,
 }
 
 impl Run {
@@ -64,22 +65,27 @@ impl Run {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let store = Store::open(&path.state()).expect("open the state");
         let socket = runtime.block_on(async { LocalSocket::bind(&path.0) }).expect("bind the socket");
-        runtime.spawn(serve(socket, store.clone(), agents, isolated_git()));
-        Self { runtime, store }
+        let serving = runtime.spawn(serve(socket, store.clone(), agents, isolated_git()));
+        Self { runtime, store, serving }
     }
 
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
         self.runtime.block_on(future)
     }
 
-    /// Stops the daemon as a signal does: what it held back is written, and the disk has it all.
+    /// Stops the daemon as a signal does: it stops serving, letting go of every thread no client holds, and closes
+    /// its store, so what it held back is written, and the disk has it all.
     pub fn stop(self) {
-        self.store.close();
+        self.stop_after(async {});
     }
 
     /// Stops the daemon as [`Self::stop`] does, waiting for `stopping` before the end, as a daemon waits for its
     /// agents to end their programs, and returns what it came to.
     pub fn stop_after<F: Future>(self, stopping: F) -> F::Output {
+        self.serving.abort();
+        // Aborting only asks; waiting for the task is what makes sure the serving has been dropped, as the daemon's is
+        // when a signal comes.
+        let _ = self.runtime.block_on(self.serving);
         self.store.close();
         self.runtime.block_on(stopping)
     }

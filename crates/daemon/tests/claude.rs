@@ -1081,6 +1081,12 @@ while read -r message; do
         started "$!"
     fi
     if first pauses; then started "$$"; fi
+    if first bequeaths; then
+        # Once the stand-in exits after its turn, this holds its input and output open, ignoring being asked to end.
+        trap '' TERM
+        sleep 600 <&0 &
+        started "$!"
+    fi
     if first holds; then
         sleep 600 < /dev/null 2> /dev/null &
         started "$!"
@@ -1122,7 +1128,7 @@ while read -r message; do
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}'
     if first exits; then exec 0<&-; fi
     printf '{"type":"result","subtype":"success","is_error":false,"result":"Partial reply","user_message_uuid":"%s"}\n' "$uuid"
-    if first exits; then exit 0; fi
+    if first exits || first bequeaths; then exit 0; fi
     # Once its turn has ended.
     if first leaves; then sleep 1; exit 0; fi
 done
@@ -1189,6 +1195,57 @@ async fn an_adapter_that_exits_between_turns_is_started_again_and_resumes_the_se
             (AssistantText, "Partial reply", false),
         ]
     );
+    assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
+}
+
+/// Whether the process `pid`, a child of this one, has exited within a few seconds, which leaves it to be reaped.
+async fn exited(pid: libc::pid_t) -> bool {
+    for _ in 0..50 {
+        // SAFETY: an all-zero siginfo_t is a valid one, which waitid fills in if the process has exited.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        // SAFETY: info is a siginfo_t that lives across the call.
+        let asked = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, options) };
+        // Failing, it has been reaped already. macOS also reports a process that was stopped, though only exits were
+        // asked for.
+        if asked != 0 || matches!(info.si_code, libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// A program the daemon starts holds a copy of every descriptor the daemon has until it runs, so one started for
+/// another thread while an adapter is being started holds that adapter's own ends of its pipes, which can keep them
+/// open after the adapter has exited. Whether an adapter has ended is asked of its process, never of its pipes: one
+/// that has exited between turns is replaced before the next message, which goes once, to a new adapter that resumes
+/// the session. Here a process the adapter leaves behind holds its pipes open in that program's place.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_that_exits_between_turns_is_replaced_though_its_pipes_are_held_open() {
+    let path = SocketPath::new();
+    let launches: PathBuf = path.0.with_file_name("launches");
+    start_daemon(&path, stand_in(&launches, "bequeaths"));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    client.exchange(&mut thread, "First").await;
+    let started = started_by(&launches);
+    assert!(exited(started.group).await, "the adapter did not exit");
+
+    client.exchange(&mut thread, "Second").await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "Partial reply", false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Partial reply", false),
+        ]
+    );
+    let sent = std::fs::read_to_string(sent_beside(&launches)).unwrap();
+    assert_eq!(sent.lines().count(), 2, "not each message was sent once");
+    let options_given: Vec<Value> =
+        std::fs::read_to_string(&launches).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
 }
 
@@ -2270,4 +2327,79 @@ async fn an_adapter_that_cannot_start_fails_each_turn_and_the_thread_still_takes
             (Failure, "Claude's adapter would not start"),
         ]
     );
+}
+
+/// Replays the recording of a real turn whose only call the user allowed and then interrupted while it ran, with
+/// `changed` applied first to the lines the adapter wrote after the interrupt, and returns the thread once its turn
+/// has ended.
+async fn replay_interrupted_call(changed: impl FnOnce(&mut Vec<String>)) -> Thread {
+    let mut recording = Recording::read_recorded("nullcode/interrupted_call.jsonl");
+    changed(&mut recording.processes[0][2]);
+    let (prompts, expected) = (recording.prompts(), recording.sent.clone());
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(recording.processes, given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: prompts[0].clone() }).await;
+    allow_the_request(&mut client, &mut thread).await;
+    let answered = |thread: &Thread| thread.items.iter().any(|item| item.request.is_some_and(|r| r.answer.is_some()));
+    client.follow_until(&mut thread, answered).await;
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: thread.running_turn.unwrap() }).await;
+    client.settle(&mut thread).await;
+
+    let launches = given.lock().unwrap().clone();
+    assert_eq!(without_ids(&launches[0][1..]), expected, "the daemon's lines differ from the recording's");
+    thread
+}
+
+/// The call the user interrupted, and what shows under it.
+fn interrupted_call(thread: &Thread) -> (&Item, Vec<String>) {
+    let call = thread.items.iter().find(|item| item.kind == ToolCall).expect("the call");
+    let shown = call
+        .attachments
+        .iter()
+        .map(|attachment| match attachment {
+            Attachment::Inline { text, .. } => text.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    (call, shown)
+}
+
+/// A recorded turn, from Claude Code 2.1.332, in which the user allowed a command and interrupted it two seconds
+/// into its run. Claude Code then ended the call with words of its own to Claude, which its message marks as about
+/// a call that did not run as asked, rejected by the user; nothing of them shows under the call, which shows cut
+/// off, and the turn says the user interrupted it. The recording keeps nothing of the account, the machine, or the
+/// user's configuration: paths, the session's and every message's, call's, and request's identifiers, timestamps,
+/// and usage figures were replaced or left out, as was all but what Null Code reads of `init`, the rate limit, and
+/// the result.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_interrupted_call_shows_nothing_of_what_claude_code_tells_claude_of_it() {
+    let thread = replay_interrupted_call(|_| {}).await;
+
+    let (call, shown) = interrupted_call(&thread);
+    assert_eq!(call.text, "Bash timeout 60 tail -f /dev/null");
+    assert_eq!(call.state, ItemState::Failed);
+    assert_eq!(shown, Vec::<String>::new(), "{thread:#?}");
+    let kinds: Vec<ItemKind> = conversation(&thread).iter().map(|(kind, _, _)| *kind).collect();
+    assert_eq!(kinds, [UserMessage, ToolCall, PermissionRequest, Interruption]);
+}
+
+/// A call that fails for a reason of its own shows why, though the user had asked to interrupt the turn: only
+/// Claude Code's mark says a failure is its word about a call the user stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_fails_by_itself_as_the_user_interrupts_still_shows_why() {
+    let thread = replay_interrupted_call(|lines| {
+        let mut result: Value = serde_json::from_str(&lines[0]).unwrap();
+        result.as_object_mut().unwrap().remove("tool_result_meta");
+        result["tool_use_result"] = json!("Error: cat: missing: No such file or directory");
+        result["message"]["content"][0]["content"] = json!("cat: missing: No such file or directory");
+        lines[0] = result.to_string();
+    })
+    .await;
+
+    let (call, shown) = interrupted_call(&thread);
+    assert_eq!(call.state, ItemState::Failed);
+    assert_eq!(shown, ["cat: missing: No such file or directory"], "{thread:#?}");
 }

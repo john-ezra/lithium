@@ -45,6 +45,9 @@ async fn main() -> ExitCode {
         _ = interrupt.recv() => {}
         _ = terminate.recv() => {}
     }
+    // Stopping goes in this order: no new client, as serving ends; every thread's file written and synced to disk as
+    // the store closes, after which nothing more is recorded; and only then the agents ended, so that a turn they are
+    // cut off in reads back as cut off by the daemon stopping.
     store.close();
     if tokio::time::timeout(STOPPED_WITHIN, claude.stop()).await.is_err() {
         claude.kill_now();
