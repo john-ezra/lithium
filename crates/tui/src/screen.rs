@@ -230,12 +230,13 @@ enum Shown {
     Through(ItemId),
 }
 
-/// What a person typed, shown exactly as typed, and why the agent started a turn by itself or the daemon's account
-/// of an interruption; why a turn failed; agent text and thinking, shown as Markdown, with how much of the item's
-/// text it holds; a tool call; and a permission request about no call the screen shows, set off by a line that draws
-/// the eye while it asks.
+/// What a person typed, shown exactly as typed; the turn's own words, why the agent started it by itself or the
+/// daemon's account of an interruption; why a turn failed; agent text and thinking, shown as Markdown, with how much
+/// of the item's text it holds; a tool call; and a permission request about no call the screen shows, set off by a
+/// line that draws the eye while it asks.
 enum Body {
     Plain(Text),
+    Note(Text),
     Failure(Text),
     Markdown(Markdown, usize),
     Tool(Lines),
@@ -536,7 +537,7 @@ impl Screen {
             ItemKind::Wake | ItemKind::Interruption => {
                 let words = Text::new(app, "").fg(theme.muted);
                 column.add(&quote(app, theme.muted, &words));
-                Body::Plain(words)
+                Body::Note(words)
             }
             ItemKind::Failure => {
                 let failure = Text::new(app, "").fg(theme.error);
@@ -564,6 +565,9 @@ impl Screen {
         match body {
             Body::Plain(text) => {
                 text.set_text(item.text.as_str());
+            }
+            Body::Note(text) => {
+                text.set_text(printable(&item.text));
             }
             Body::Failure(text) => {
                 text.set_text(format!("Turn failed: {}", printable(&item.text)));
@@ -594,7 +598,7 @@ impl Screen {
                 lines.show_request(item, asks, theme);
             }
         }
-        if let Body::Plain(_) | Body::Failure(_) | Body::Markdown(..) = body {
+        if let Body::Plain(_) | Body::Note(_) | Body::Failure(_) | Body::Markdown(..) = body {
             for attachment in &item.attachments[*attached..] {
                 column.add(&Text::new(app, attachment_text(attachment)).fg(theme.muted));
             }
@@ -744,7 +748,8 @@ impl Screen {
         }
     }
 
-    /// The message whose running turn the user can interrupt, if there is one and the daemon can be reached.
+    /// The item that opened the running turn, which the user can interrupt by, if a turn runs and the daemon can be
+    /// reached.
     fn interruptible(&self) -> Option<ItemId> {
         self.thread.running_turn.filter(|_| self.disconnected.is_none())
     }
@@ -1012,6 +1017,23 @@ mod tests {
         assert!(frame.lines().next().unwrap().contains("working"), "the turn does not show as running:\n{frame}");
         assert!(keys(&frame).contains("esc interrupt"), "no interrupt is offered:\n{frame}");
         assert_eq!(*sent.borrow(), [ClientMessage::Interrupt { thread: THREAD, turn: ItemId(2) }]);
+    }
+
+    /// Why the agent started a turn is its own words about a task, which may hold the terminal's codes, and shows
+    /// as a terminal would leave them.
+    #[test]
+    fn why_the_agent_started_a_turn_never_reaches_the_terminal_as_its_codes() {
+        let (app, _) = screen();
+        let why = "Command \x1b[31m\"Wait\"\x1b[0m done\x07\x1b]0;a title\x07";
+        app.proxy().send(event(ThreadEvent::Woke { item: ItemId(2), text: why.to_owned() })).unwrap();
+
+        let frame = settled(&app);
+
+        assert!(frame.contains("Command \"Wait\" done"), "the reason is not shown:\n{frame}");
+        assert!(
+            !frame.contains(['\x1b', '\x07']) && !frame.contains("a title"),
+            "codes reached the screen:\n{frame:?}"
+        );
     }
 
     const WRITE: &str = "Write /home/someone/project/notes.txt";
