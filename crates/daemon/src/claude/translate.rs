@@ -234,8 +234,6 @@ pub struct Translator {
     /// The turn's permission requests, by the adapter's id for each, and the id of the call each is about, if the
     /// turn holds that call.
     requests: HashMap<u64, (Key, Option<String>)>,
-    /// Whether the user has interrupted the turn.
-    interrupted: bool,
     keys: Keys,
 }
 
@@ -336,11 +334,6 @@ impl Translator {
         self.nameless_failure.as_ref()
     }
 
-    /// Takes it that the user has interrupted the turn, after which a call that fails was cut off by the interrupt.
-    pub fn interrupted(&mut self) {
-        self.interrupted = true;
-    }
-
     /// Whether a line naming the messages `named` is of the turn being translated: one that names a message the
     /// turn answers, or, for a turn that answers none, one that names none.
     fn of_this_turn(&self, named: &[String]) -> bool {
@@ -380,10 +373,26 @@ impl Translator {
             Message::User {
                 message: UserMessage { content: UserContent::Blocks(blocks) },
                 parent_tool_use_id: None,
+                tool_result_meta,
             } => {
+                let stopped: Vec<String> = tool_result_meta
+                    .into_iter()
+                    .flat_map(|meta| meta.0)
+                    .filter_map(|meta| match meta {
+                        Maybe::Expected(meta) if meta.non_execution_kind.as_deref() == Some(STOPPED_BY_USER) => {
+                            Some(meta.id)
+                        }
+                        _ => None,
+                    })
+                    .collect();
                 for (_, block) in blocks.read("block", "a user message", &mut steps) {
                     if let UserBlock::ToolResult { tool_use_id, is_error, content } = block {
-                        self.tool_result(&tool_use_id, is_error == Some(true), content, &mut steps);
+                        let ended = match (is_error == Some(true), stopped.contains(&tool_use_id)) {
+                            (true, true) => Ended::Stopped,
+                            (true, false) => Ended::Failed,
+                            (false, _) => Ended::Done,
+                        };
+                        self.tool_result(&tool_use_id, ended, content, &mut steps);
                     }
                 }
             }
@@ -497,17 +506,18 @@ impl Translator {
         }
     }
 
-    /// Attaches what the tool returned to its call, part by part, and ends the call. A failed call's text is why
-    /// it failed, which Claude Code wraps in markup of its own, unless the user has interrupted the turn: then the
-    /// interrupt cut the call off, and the text is Claude Code's word to Claude about it, so nothing is attached.
-    fn tool_result(&mut self, id: &str, failed: bool, content: ToolResultContent, steps: &mut Vec<Step>) {
+    /// Attaches what the tool returned to its call, part by part, and ends the call as it `ended`. A failed call's
+    /// text is why it failed, which Claude Code wraps in markup of its own; a stopped call's is Claude Code's word to
+    /// Claude about the user stopping it, and nothing of it is attached.
+    fn tool_result(&mut self, id: &str, ended: Ended, content: ToolResultContent, steps: &mut Vec<Step>) {
         let Some(key) = self.tools.remove(id) else {
             return;
         };
-        if failed && self.interrupted {
+        if ended == Ended::Stopped {
             steps.push(Step::Fail { key });
             return;
         }
+        let failed = ended == Ended::Failed;
         let parts = match content {
             ToolResultContent::Text(text) => vec![ToolResultPart::Text { text }],
             ToolResultContent::Parts(parts) => {
@@ -563,6 +573,9 @@ enum Message {
     User {
         message: UserMessage,
         parent_tool_use_id: Option<String>,
+        /// What Claude Code says, beside the results the message holds, of how each of their calls ended.
+        #[serde(default, deserialize_with = "lenient")]
+        tool_result_meta: Option<Each<CallMeta>>,
     },
     Result {
         subtype: String,
@@ -777,6 +790,29 @@ impl<T> Each<T> {
 enum UserContent {
     Blocks(Each<UserBlock>),
     Text(#[allow(dead_code, reason = "read only to tell it from blocks")] IgnoredAny),
+}
+
+/// How a call ended, as its result says.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    Done,
+    Failed,
+    /// Stopped by the user, as by interrupting the turn while it ran, by Claude Code's account.
+    Stopped,
+}
+
+/// How Claude Code marks, beside its result, a call the user stopped, as by interrupting the turn while it ran. The
+/// result is then Claude Code's word to Claude about that, not anything the tool did. A call the user denied
+/// permission for is marked otherwise, and its result is the denial, which shows.
+const STOPPED_BY_USER: &str = "user-rejected";
+
+/// What Claude Code says, beside a call's result, of how the call ended.
+#[derive(Deserialize)]
+struct CallMeta {
+    id: String,
+    /// Why the call did not run as asked, if it did not.
+    #[serde(default, deserialize_with = "lenient")]
+    non_execution_kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1518,25 +1554,32 @@ mod tests {
         assert_eq!(result, [], "the call was ended already");
     }
 
-    /// Once the user has interrupted the turn, a call that fails was cut off by the interrupt, and what Claude Code
-    /// returns for it is its word to Claude about the interrupt, not anything the tool did, so the call fails with
-    /// nothing attached. A call that finished still shows what it returned.
+    /// A failed result Claude Code marks as about a call the user stopped is its word to Claude about that, so the
+    /// call fails with nothing attached; one it marks as denied, or does not mark, is why the call failed.
     #[test]
-    fn a_call_the_user_interrupts_fails_without_what_claude_code_tells_claude_of_it() {
-        let mut translator = Translator::default();
-        let lines =
-            [tool_use("toolu_1", json!({"command": "sleep 60"})), tool_use("toolu_2", json!({"command": "ls"}))];
-        let called: Vec<Step> = lines.iter().flat_map(|line| translator.read(&line.to_string()).unwrap()).collect();
-        let [Step::Start { key: cut, .. }, Step::Start { key: done, .. }] = called[..] else { panic!("{called:?}") };
-        let words = "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a \
-                     file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the \
-                     user to tell you how to proceed.";
+    fn a_call_the_user_stopped_fails_without_what_claude_code_tells_claude_of_it() {
+        let marked = |id: &str, kind: &str, text: &str| {
+            let mut line = tool_result(id, true, json!(text));
+            line["tool_result_meta"] = json!([{"id": id, "non_execution_kind": kind}]);
+            line
+        };
+        let lines = [
+            tool_use("a", json!({"command": "sleep 60"})),
+            marked("a", "user-rejected", "The user doesn't want to proceed with this tool use."),
+            tool_use("b", json!({"command": "rm -rf build"})),
+            marked("b", "permission-rule", "The user denied permission to use this tool."),
+            tool_use("c", json!({"command": "cat missing"})),
+            tool_result("c", true, json!("cat: missing: No such file or directory")),
+        ];
 
-        translator.interrupted();
-        let cut_off = translator.read(&tool_result("toolu_1", true, json!(words)).to_string()).unwrap();
-        let finished = translator.read(&tool_result("toolu_2", false, json!("notes.txt")).to_string()).unwrap();
+        let steps = read_all(&lines);
 
-        assert_eq!(cut_off, [Step::Fail { key: cut }]);
-        assert_eq!(finished, [attach(done.0, "text/plain", b"notes.txt"), Step::Complete { key: done }]);
+        let denied = attach(2, "text/plain", b"The user denied permission to use this tool.");
+        let missing = attach(3, "text/plain", b"cat: missing: No such file or directory");
+        let fail = |key| Step::Fail { key: Key(key) };
+        assert_eq!(
+            steps.iter().filter(|step| !matches!(step, Step::Start { .. })).collect::<Vec<_>>(),
+            [&fail(1), &denied, &fail(2), &missing, &fail(3)]
+        );
     }
 }

@@ -2271,3 +2271,78 @@ async fn an_adapter_that_cannot_start_fails_each_turn_and_the_thread_still_takes
         ]
     );
 }
+
+/// Replays the recording of a real turn whose only call the user allowed and then interrupted while it ran, with
+/// `changed` applied first to the lines the adapter wrote after the interrupt, and returns the thread once its turn
+/// has ended.
+async fn replay_interrupted_call(changed: impl FnOnce(&mut Vec<String>)) -> Thread {
+    let mut recording = Recording::read_recorded("nullcode/interrupted_call.jsonl");
+    changed(&mut recording.processes[0][2]);
+    let (prompts, expected) = (recording.prompts(), recording.sent.clone());
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(recording.processes, given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: prompts[0].clone() }).await;
+    allow_the_request(&mut client, &mut thread).await;
+    let answered = |thread: &Thread| thread.items.iter().any(|item| item.request.is_some_and(|r| r.answer.is_some()));
+    client.follow_until(&mut thread, answered).await;
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: thread.running_turn.unwrap() }).await;
+    client.settle(&mut thread).await;
+
+    let launches = given.lock().unwrap().clone();
+    assert_eq!(without_ids(&launches[0][1..]), expected, "the daemon's lines differ from the recording's");
+    thread
+}
+
+/// The call the user interrupted, and what shows under it.
+fn interrupted_call(thread: &Thread) -> (&Item, Vec<String>) {
+    let call = thread.items.iter().find(|item| item.kind == ToolCall).expect("the call");
+    let shown = call
+        .attachments
+        .iter()
+        .map(|attachment| match attachment {
+            Attachment::Inline { text, .. } => text.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    (call, shown)
+}
+
+/// A recorded turn, from Claude Code 2.1.332, in which the user allowed a command and interrupted it two seconds
+/// into its run. Claude Code then ended the call with words of its own to Claude, which its message marks as about
+/// a call that did not run as asked, rejected by the user; nothing of them shows under the call, which shows cut
+/// off, and the turn says the user interrupted it. The recording keeps nothing of the account, the machine, or the
+/// user's configuration: paths, the session's and every message's, call's, and request's identifiers, timestamps,
+/// and usage figures were replaced or left out, as was all but what Null Code reads of `init`, the rate limit, and
+/// the result.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_interrupted_call_shows_nothing_of_what_claude_code_tells_claude_of_it() {
+    let thread = replay_interrupted_call(|_| {}).await;
+
+    let (call, shown) = interrupted_call(&thread);
+    assert_eq!(call.text, "Bash timeout 60 tail -f /dev/null");
+    assert_eq!(call.state, ItemState::Failed);
+    assert_eq!(shown, Vec::<String>::new(), "{thread:#?}");
+    let kinds: Vec<ItemKind> = conversation(&thread).iter().map(|(kind, _, _)| *kind).collect();
+    assert_eq!(kinds, [UserMessage, ToolCall, PermissionRequest, Interruption]);
+}
+
+/// A call that fails for a reason of its own shows why, though the user had asked to interrupt the turn: only
+/// Claude Code's mark says a failure is its word about a call the user stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_fails_by_itself_as_the_user_interrupts_still_shows_why() {
+    let thread = replay_interrupted_call(|lines| {
+        let mut result: Value = serde_json::from_str(&lines[0]).unwrap();
+        result.as_object_mut().unwrap().remove("tool_result_meta");
+        result["tool_use_result"] = json!("Error: cat: missing: No such file or directory");
+        result["message"]["content"][0]["content"] = json!("cat: missing: No such file or directory");
+        lines[0] = result.to_string();
+    })
+    .await;
+
+    let (call, shown) = interrupted_call(&thread);
+    assert_eq!(call.state, ItemState::Failed);
+    assert_eq!(shown, ["cat: missing: No such file or directory"], "{thread:#?}");
+}
