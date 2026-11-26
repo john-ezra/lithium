@@ -263,15 +263,15 @@ const FOLDER_LEAST: usize = 12;
 /// The thread's `title`, `folder`, and `agent`, for a bar with `room` columns for them, as many as fit in that order
 /// of importance: the agent gives way first, then the title and the folder share the room, the folder taking up to
 /// half, cut at its start so that its end stays, and on a bar too narrow for that the title is all there is.
-fn bar(title: &str, folder: &str, agent: &str, room: usize) -> String {
+fn bar(app: &App, title: &str, folder: &str, agent: &str, room: usize) -> String {
     let whole = [title, folder, agent].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
     let without_agent = format!("{title} · {folder}");
-    match [whole, without_agent].into_iter().find(|shown| columns(shown) <= room) {
+    match [whole, without_agent].into_iter().find(|shown| columns(app, shown) <= room) {
         Some(shown) => shown,
-        None if columns(folder).min(room / 2) < FOLDER_LEAST => cut_end(title, room),
+        None if columns(app, folder).min(room / 2) < FOLDER_LEAST => cut_end(app, title, room),
         None => {
-            let folder = cut_start(folder, columns(folder).min(room / 2));
-            format!("{} · {folder}", cut_end(title, room.saturating_sub(3 + columns(&folder))))
+            let folder = cut_start(app, folder, columns(app, folder).min(room / 2));
+            format!("{} · {folder}", cut_end(app, title, room.saturating_sub(3 + columns(app, &folder))))
         }
     }
 }
@@ -333,8 +333,8 @@ impl Screen {
         let title = if title.is_empty() { "new thread" } else { &title };
         let folder = folder_as_shown(&folder, self.home.as_deref());
         // The bar's margins, and a gap before the status.
-        let room = width.saturating_sub(4 + columns(&status));
-        self.title.set_text(bar(title, &folder, &agent, room));
+        let room = width.saturating_sub(4 + columns(app, &status));
+        self.title.set_text(bar(app, title, &folder, &agent, room));
         self.status.set_text(status);
         let refusal = match &self.shown {
             Shown::New(New { stage: Stage::Refused(reason), .. }) => Some(format!("Cannot start the thread: {reason}")),
@@ -353,7 +353,7 @@ impl Screen {
         ];
         let hints: Vec<&str> = hints.into_iter().flatten().collect();
         // The border's two corners, and a stretch of it on each side of the title.
-        self.message_box.bottom_title(fitted(&hints, width.saturating_sub(4)));
+        self.message_box.bottom_title(fitted(app, &hints, width.saturating_sub(4)));
         let others = match self.disconnected {
             Some(_) => 0,
             None => self.list.asking_besides(self.shown_id()),
@@ -365,7 +365,7 @@ impl Screen {
                 vec![format!("{others} other threads are asking · ctrl+t"), format!("{others} others are asking")]
             }
         };
-        let said = says.into_iter().find(|said| columns(said) <= width.saturating_sub(4));
+        let said = says.into_iter().find(|said| columns(app, said) <= width.saturating_sub(4));
         self.others.visible(said.is_some());
         self.others.set_text(said.unwrap_or_default());
     }
@@ -600,9 +600,10 @@ mod tests {
     /// folder down to its end, and at last all but the title.
     #[test]
     fn the_bar_gives_way_to_fit_the_agent_first_then_the_folder_from_its_start_then_all_but_the_title() {
+        let app = TestApp::new(80, 24);
         let (title, folder) = ("Fix the flaky test in the socket module", "~/projects/nullcode/crates/daemon");
         let shown: Vec<String> =
-            [84, 83, 74, 40, 23].into_iter().map(|room| bar(title, folder, "claude", room)).collect();
+            [84, 83, 74, 40, 23].into_iter().map(|room| bar(&app, title, folder, "claude", room)).collect();
 
         let expected = [
             "Fix the flaky test in the socket module · ~/projects/nullcode/crates/daemon · claude",
@@ -612,7 +613,7 @@ mod tests {
             "Fix the flaky test in…",
         ];
         assert_eq!(shown, expected);
-        assert_eq!(bar("new thread", "~/project", "", 80), "new thread · ~/project", "an unnamed agent shows");
+        assert_eq!(bar(&app, "new thread", "~/project", "", 80), "new thread · ~/project", "an unnamed agent shows");
     }
 
     #[test]
@@ -932,5 +933,19 @@ mod tests {
         assert!(rows(&gone).contains(&"Cannot open it: the daemon cannot be reached".to_owned()), "{gone}");
         assert_eq!(*sent.borrow(), [ClientMessage::Open { thread: ThreadId(4) }]);
         assert!(rows(&shown)[0].starts_with("Earlier question · ~/project disconnected"), "{shown}");
+    }
+
+    /// A title of wide characters is cut to the columns the terminal draws it in, so the bar keeps where the thread
+    /// stands in view.
+    #[test]
+    fn a_title_of_wide_characters_is_cut_to_the_columns_it_takes_and_the_bar_keeps_the_state() {
+        let mut thread = Thread::new(THREAD, "test", PROJECT);
+        let text = "修复套接字模块里不稳定的测试然后再提交代码".to_owned();
+        thread.apply(&ThreadEvent::MessageWaiting { item: ItemId(0), text });
+        let (app, _) = showing(40, 24, thread);
+
+        let frame = settled(&app);
+
+        assert_eq!(rows(&frame)[0], "修复套接字模块里不稳定的测试… working", "{frame}");
     }
 }

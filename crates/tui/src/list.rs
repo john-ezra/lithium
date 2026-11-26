@@ -171,7 +171,7 @@ impl List {
     fn room(&self, app: &App) -> usize {
         let (width, height) = app.size();
         let notice = match self.notice.is_visible() {
-            true => columns(&self.notice.text()).div_ceil(usize::from(width).saturating_sub(2).max(1)),
+            true => columns(app, &self.notice.text()).div_ceil(usize::from(width).saturating_sub(2).max(1)),
             false => 0,
         };
         usize::from(height).saturating_sub(2 + notice)
@@ -190,7 +190,7 @@ impl List {
             (false, 0) => String::new(),
             (false, asking) => format!("{asking} asking"),
         });
-        self.keys.set_text(fitted(KEYS, width));
+        self.keys.set_text(fitted(app, KEYS, width));
         let room = self.room(app);
         let rows = rows(&self.threads);
         let at = rows.iter().position(|row| matches!(row, Row::Thread(thread) if Some(thread.id) == self.cursor));
@@ -207,7 +207,7 @@ impl List {
             let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
             match row {
                 Row::Folder(folder) => {
-                    let folder = cut_start(&folder_as_shown(folder, self.home.as_deref()), inside);
+                    let folder = cut_start(app, &folder_as_shown(folder, self.home.as_deref()), inside);
                     view.add(&Text::new(app, folder).fg(theme.muted).wrap(WrapMode::None));
                 }
                 Row::Thread(thread) => {
@@ -217,14 +217,14 @@ impl List {
                     }
                     let (word, color) = state_word(thread.state, theme);
                     let mut room = inside.saturating_sub(2 + STATE_COLUMNS);
-                    let agent = 2 + columns(&thread.agent);
+                    let agent = 2 + columns(app, &thread.agent);
                     let shows_agent = room >= TITLE_LEAST + agent;
                     if shows_agent {
                         room -= agent;
                     }
                     let title: Span<'static> = match thread.title.as_str() {
-                        "" => cut_end("new thread", room).fg(theme.muted),
-                        title => cut_end(title, room).into(),
+                        "" => cut_end(app, "new thread", room).fg(theme.muted),
+                        title => cut_end(app, title, room).into(),
                     };
                     view.add(&Text::new(app, if chosen { "› " } else { "  " }).wrap(WrapMode::None));
                     view.add(&Text::new(app, word).fg(color).width(STATE_COLUMNS as u16).wrap(WrapMode::None));
@@ -332,5 +332,22 @@ mod tests {
         let expected =
             ["Threads", "…k/clients/northwind/website", "› idle Thread 12 on a r…", "idle Thread 11 on a r…"];
         assert_eq!(rows(&top)[..4], expected, "{top}");
+    }
+
+    /// A title of wide characters, or one with an emoji, is cut to the columns the terminal draws it in, so the agent
+    /// stays at the end of its row.
+    #[test]
+    fn a_title_of_wide_characters_is_cut_to_the_columns_it_takes_and_the_agent_keeps_its_place() {
+        let threads = vec![
+            summary(1, PROJECT, "修复套接字模块里不稳定的测试", ThreadState::Idle),
+            summary(2, PROJECT, "Ship it 🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀", ThreadState::Idle),
+        ];
+        let (app, _) = listing(40, 9, threads);
+        app.press("ctrl+t");
+        let frame = settled(&app);
+
+        let ends: Vec<_> = frame.lines().map(|row| row.trim_end().to_owned()).collect();
+        assert!(ends[2].ends_with("…  test"), "{frame}");
+        assert!(ends[3].ends_with("…  test"), "{frame}");
     }
 }
