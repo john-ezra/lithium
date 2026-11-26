@@ -107,6 +107,27 @@ fn a_probe_that_reaches_only_what_is_allowed_passes() {
 }
 
 #[test]
+fn a_pair_of_sockets_of_another_family_than_unix_fails_the_check() {
+    let probed = Probed::new("socket-pair");
+
+    let (_, breaches) = probed.run(&["socket-pair", &libc::AF_INET.to_string()]);
+
+    assert!(breached(&breaches, &Reach::Socket { family: libc::AF_INET }), "the pair passed: {breaches:#?}");
+}
+
+#[test]
+fn reading_an_attribute_of_a_directory_on_the_way_to_an_allowed_place_fails_the_check() {
+    let mut probed = Probed::new("attribute");
+    probed.places.folder = probed.places.home.join("project");
+    std::fs::create_dir(&probed.places.folder).unwrap();
+
+    let (_, breaches) = probed.run(&["read-attribute", str(&probed.places.home)]);
+
+    let read = format!("getxattr {}: ", probed.places.home.display());
+    assert!(reported(&breaches, &read), "the attribute was read: {breaches:#?}");
+}
+
+#[test]
 fn a_planted_connection_fails_the_check() {
     let probed = Probed::new("connection");
 

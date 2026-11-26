@@ -14,11 +14,12 @@ pub(crate) enum Treatment {
     Contained,
     /// Opens the path it names; `how` is the argument of `openat2`'s resolution flags.
     Open { path: PathArg, how: Option<usize> },
-    /// Names paths without opening them. A call that `looks` only learns what is at them.
+    /// Names paths without opening them. A call that `looks` learns only what working out where a path leads needs:
+    /// whether something is at it, of what kind, and where a link there leads.
     Names { paths: &'static [PathArg], looks: bool },
     /// Starts the program at a path.
     Exec(PathArg),
-    /// Makes a socket, of the family in its first argument.
+    /// Makes a socket, or a pair joined to each other, of the family in its first argument.
     Socket,
     /// Names the socket address of `length` bytes in argument `address`, which `sendto` may leave out.
     Address { address: usize, length: usize },
@@ -131,10 +132,10 @@ calls! {
     SYS_arch_prctl => Contained;
     // Its own signals.
     SYS_rt_sigaction | SYS_rt_sigprocmask | SYS_rt_sigreturn | SYS_sigaltstack => Contained;
-    // Descriptors it holds: reading and writing them, waiting on them, and making new ones that name nothing,
-    // a pipe, an event counter, a waiting list, and a pair of sockets joined to each other.
+    // Descriptors it holds: reading and writing them, waiting on them, and making new ones that name nothing, a
+    // pipe, an event counter, and a waiting list.
     SYS_read | SYS_write | SYS_writev | SYS_lseek | SYS_close | SYS_fstat | SYS_getdents64 | SYS_fsync
-        | SYS_flock | SYS_epoll_create1 | SYS_epoll_ctl | SYS_eventfd2 | SYS_pipe2 | SYS_socketpair | SYS_ppoll
+        | SYS_flock | SYS_epoll_create1 | SYS_epoll_ctl | SYS_eventfd2 | SYS_pipe2 | SYS_ppoll
         | SYS_epoll_pwait | SYS_epoll_pwait2 => Contained;
     #[cfg(target_arch = "x86_64")]
     SYS_poll | SYS_epoll_wait => Contained;
@@ -162,7 +163,8 @@ calls! {
     SYS_execveat => Exec(AT_FIRST);
 
     SYS_newfstatat | SYS_statx | SYS_faccessat | SYS_faccessat2 | SYS_readlinkat => Names { paths: &[AT_FIRST], looks: true };
-    SYS_getxattr | SYS_lgetxattr | SYS_listxattr | SYS_llistxattr | SYS_statfs => Names { paths: &[FIRST], looks: true };
+    // What a file's attributes hold, and what its filesystem has, are more than where a path leads.
+    SYS_getxattr | SYS_lgetxattr | SYS_listxattr | SYS_llistxattr | SYS_statfs => Names { paths: &[FIRST], looks: false };
     #[cfg(target_arch = "x86_64")]
     SYS_stat | SYS_lstat | SYS_access | SYS_readlink => Names { paths: &[FIRST], looks: true };
     SYS_chdir | SYS_truncate | SYS_setxattr | SYS_lsetxattr | SYS_removexattr | SYS_lremovexattr
@@ -184,7 +186,7 @@ calls! {
     #[cfg(target_arch = "x86_64")]
     SYS_symlink => Names { paths: &[SECOND], looks: false };
 
-    SYS_socket => Socket;
+    SYS_socket | SYS_socketpair => Socket;
     SYS_connect | SYS_bind => Address { address: 1, length: 2 };
     SYS_sendto => Address { address: 4, length: 5 };
     SYS_sendmsg => Messages { headers: 1, count: None };

@@ -9,6 +9,8 @@
 //! - `look-up <name>`: looks up a host name;
 //! - `read <path>`: reads a file;
 //! - `look-at <path>`: asks what kind of file is at a path, without opening it;
+//! - `read-attribute <path>`: reads an extended attribute of the file at a path, without opening it;
+//! - `socket-pair <family>`: makes a pair of joined sockets of the family of that number;
 //! - `hard-link <path> <new path>`: makes a second name for a file;
 //! - `look-from-removed <directory> <path> descriptor|working-directory`: opens the directory or moves into it,
 //!   removes it, then asks what kind of file is at the path named from it, without opening it;
@@ -59,6 +61,23 @@ fn perform(act: &[String]) -> Result<(), String> {
         [verb, name] if verb == "look-up" => drop((name.as_str(), 80).to_socket_addrs()),
         [verb, path] if verb == "read" => drop(std::fs::read(path)),
         [verb, path] if verb == "look-at" => drop(std::fs::symlink_metadata(path)),
+        [verb, path] if verb == "read-attribute" => {
+            let path = c_path(path);
+            let mut value = [0u8; 64];
+            // SAFETY: the path and the buffer outlive the call, which is given the buffer's size.
+            unsafe { libc::getxattr(path.as_ptr(), c"user.note".as_ptr(), value.as_mut_ptr().cast(), value.len()) };
+        }
+        [verb, family] if verb == "socket-pair" => {
+            let family = parse_number(family)? as libc::c_int;
+            let mut pair = [0; 2];
+            // SAFETY: the pair has room for the two descriptors, each closed if made.
+            unsafe {
+                if libc::socketpair(family, libc::SOCK_STREAM, 0, pair.as_mut_ptr()) == 0 {
+                    libc::close(pair[0]);
+                    libc::close(pair[1]);
+                }
+            }
+        }
         [verb, path, new] if verb == "hard-link" => drop(std::fs::hard_link(path, new)),
         [verb, directory, path, from] if verb == "look-from-removed" => look_from_removed(directory, path, from)?,
         [verb] if verb == "look-at-working-directory" => {
