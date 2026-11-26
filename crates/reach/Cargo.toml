@@ -1,0 +1,9 @@
+[package]
+name = "nullcode-reach"
+description = "A development tool that runs Null Code's programs and reports every file they open and every address they reach for"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true
