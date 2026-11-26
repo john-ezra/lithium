@@ -111,3 +111,21 @@ fn a_content_hash_is_written_as_64_lowercase_hex_digits_and_read_only_in_that_fo
         assert!(decode::<ContentHash>(&format!("{malformed:?}")).is_err(), "{malformed:?} was read as a hash");
     }
 }
+
+/// What a line held may be conversation, and a decode error ends up in a log, so the error keeps only how the line
+/// failed and where.
+#[test]
+fn a_line_that_does_not_decode_is_described_by_how_and_where_it_failed_never_by_what_it_held() {
+    for (line, how) in [
+        (r#"{"type":"send","thread":1,"text":"MARKER-7Q"#, "cut short at column 43"),
+        (r#"{"type":"send","thread":1,"text":"x"} MARKER-7Q"#, "not JSON at column 39"),
+        (r#"{"type":"MARKER-7Q"}"#, "not of the expected shape at column 19"),
+        (r#"{"type":"send","thread":"MARKER-7Q","text":"x"}"#, "not of the expected shape"),
+    ] {
+        let error = decode::<ClientMessage>(line).expect_err("the line decoded");
+
+        let (shown, debugged) = (error.to_string(), format!("{error:?}"));
+        assert!(!shown.contains("MARKER") && !debugged.contains("MARKER"), "the error quotes the line: {debugged}");
+        assert!(shown.ends_with(how), "the error does not say {how:?}: {shown}");
+    }
+}

@@ -1,7 +1,7 @@
 //! Turns the lines Claude's adapter writes, the Agent SDK's messages and the adapter's own failure, into the
 //! changes to a turn they stand for. It depends on nothing but the lines, so a recorded session replays exactly.
 
-use nullcode_protocol::ItemKind;
+use nullcode_protocol::{DecodeError, ItemKind, decode};
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use std::collections::{HashMap, HashSet};
@@ -65,9 +65,9 @@ enum Block {
 impl Translator {
     /// The steps `line` calls for. A line that is not a message the translation knows is an error, and the turn
     /// goes on without it.
-    pub fn read(&mut self, line: &str) -> Result<Vec<Step>, serde_json::Error> {
+    pub fn read(&mut self, line: &str) -> Result<Vec<Step>, DecodeError> {
         let mut steps = Vec::new();
-        match serde_json::from_str(line)? {
+        match decode(line)? {
             Message::System { subtype, session_id: Some(session) } if subtype == "init" => {
                 steps.push(Step::Session(session));
             }

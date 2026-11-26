@@ -1,6 +1,8 @@
 //! The interface's connection to its daemon.
 
-use nullcode_protocol::{ClientMessage, DaemonMessage, Hello, LocalUser, PROTOCOL_VERSION, Thread, decode, encode};
+use nullcode_protocol::{
+    ClientMessage, DaemonMessage, DecodeError, Hello, LocalUser, PROTOCOL_VERSION, Thread, decode, encode,
+};
 use opentui::app::{AppProxy, ProxyError};
 use std::io;
 use std::path::Path;
@@ -13,6 +15,8 @@ use tokio::sync::mpsc;
 /// A connection to the daemon that has exchanged hellos.
 pub struct Link {
     lines: Lines<BufReader<OwnedReadHalf>>,
+    /// How many lines the daemon has sent, its hello included.
+    received: u64,
     writer: OwnedWriteHalf,
 }
 
@@ -50,21 +54,23 @@ impl Link {
         let mut lines = BufReader::new(reader).lines();
 
         writer.write_all(&encode(&Hello::current())).await?;
-        let hello: Hello = decode(&next_line(&mut lines).await?)?;
+        let hello: Hello = decode(&next_line(&mut lines).await?).map_err(|error| unreadable(1, error))?;
         if !hello.is_compatible() {
             return Err(io::Error::other(format!(
                 "the daemon speaks protocol {}, and this nullcode speaks {PROTOCOL_VERSION}",
                 hello.protocol
             )));
         }
-        Ok(Self { lines, writer })
+        Ok(Self { lines, received: 1, writer })
     }
 
     /// Sends `request`, a [`ClientMessage::Start`] or [`ClientMessage::Open`], and returns the thread the daemon
     /// opens for it. The error says, for the user, why there is none.
     pub async fn open(&mut self, request: ClientMessage) -> io::Result<Thread> {
         self.writer.write_all(&encode(&request)).await?;
-        match decode(&next_line(&mut self.lines).await?)? {
+        let line = next_line(&mut self.lines).await?;
+        self.received += 1;
+        match decode(&line).map_err(|error| unreadable(self.received, error))? {
             DaemonMessage::Opened { thread } => Ok(thread),
             DaemonMessage::Refused { reason } => Err(io::Error::other(format!("the daemon refused: {reason}"))),
             _ => Err(io::Error::new(io::ErrorKind::InvalidData, "the daemon did not answer")),
@@ -76,7 +82,7 @@ impl Link {
     /// the daemon in order.
     pub fn carry(self, proxy: AppProxy) -> mpsc::UnboundedSender<ClientMessage> {
         let (outbox, queue) = mpsc::unbounded_channel();
-        tokio::spawn(receive(self.lines, proxy));
+        tokio::spawn(receive(self.lines, self.received, proxy));
         tokio::spawn(transmit(self.writer, queue));
         outbox
     }
@@ -89,13 +95,22 @@ async fn next_line(lines: &mut Lines<BufReader<OwnedReadHalf>>) -> io::Result<St
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "the daemon closed the connection"))
 }
 
-async fn receive(mut lines: Lines<BufReader<OwnedReadHalf>>, proxy: AppProxy) {
+/// The failure of the daemon's line `number`, counting its hello as the first, which says where and how it failed
+/// but not what it held, since the failure can reach stderr.
+fn unreadable(number: u64, error: DecodeError) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("the daemon's line {number} is {error}"))
+}
+
+async fn receive(mut lines: Lines<BufReader<OwnedReadHalf>>, mut received: u64, proxy: AppProxy) {
     let reason = loop {
         let message = match lines.next_line().await {
-            Ok(Some(line)) => match decode::<DaemonMessage>(&line) {
-                Ok(message) => message,
-                Err(error) => break format!("the daemon sent something unreadable: {error}"),
-            },
+            Ok(Some(line)) => {
+                received += 1;
+                match decode::<DaemonMessage>(&line) {
+                    Ok(message) => message,
+                    Err(error) => break unreadable(received, error).to_string(),
+                }
+            }
             Ok(None) => break "the daemon closed the connection".to_owned(),
             Err(error) => break format!("the connection to the daemon failed: {error}"),
         };

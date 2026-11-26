@@ -15,7 +15,7 @@ mod journal;
 pub(crate) use journal::Journal;
 
 use content::Content;
-use nullcode_protocol::{Attachment, Thread, ThreadEvent, ThreadId, encode};
+use nullcode_protocol::{Attachment, Thread, ThreadEvent, ThreadId, decode, encode};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
@@ -230,10 +230,9 @@ impl Store {
         let mut lines = text.lines();
 
         let first = lines.next().ok_or_else(|| refuse("it has no header".to_owned()))?;
-        let identity: Identity =
-            serde_json::from_str(first).map_err(|error| refuse(format!("its header is unreadable: {error}")))?;
+        let identity: Identity = decode(first).map_err(|error| refuse(format!("its header, line 1, is {error}")))?;
         if identity.format != FORMAT {
-            return Err(refuse(format!("it is a {:?} file, not a Null Code thread", identity.format)));
+            return Err(refuse("its header, line 1, names a format other than a Null Code thread's".to_owned()));
         }
         if identity.version != VERSION {
             return Err(refuse(format!(
@@ -241,8 +240,7 @@ impl Store {
                 identity.version
             )));
         }
-        let header: Header =
-            serde_json::from_str(first).map_err(|error| refuse(format!("its header is unreadable: {error}")))?;
+        let header: Header = decode(first).map_err(|error| refuse(format!("its header, line 1, is {error}")))?;
         if header.id != id {
             return Err(refuse(format!("its header names thread {}", header.id.0)));
         }
@@ -250,8 +248,7 @@ impl Store {
         let mut thread = Thread::new(id, header.agent, header.folder);
         let mut kept = None;
         for (number, line) in (2..).zip(lines) {
-            let change: Change = serde_json::from_str(line)
-                .map_err(|error| refuse(format!("line {number} is not a change this nullcoded knows: {error}")))?;
+            let change: Change = decode(line).map_err(|error| refuse(format!("line {number} is {error}")))?;
             match change {
                 Change::Thread(ThreadEvent::ItemStarted { item, .. }) if item.0 > MAX_ID => {
                     return Err(refuse(format!(
@@ -465,6 +462,36 @@ pub(crate) mod tests {
 
     /// Only the last line can be torn by a crash; any other line that cannot be read means the file is not what
     /// this daemon wrote, and replaying around it would misread the thread.
+    /// The refusal goes to the daemon's log, which holds no conversation content, so it says what kind of line
+    /// could not be read and where, never what the line held.
+    #[test]
+    fn a_refused_file_is_reported_by_where_and_how_it_is_unreadable_never_by_what_it_holds() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (changes, _) = one_exchange();
+        let damaged = [
+            (r#"{"format":"nullcode-thread","version":2,"id":"MARKER-7Q","agent":"test","folder":"/"}"#, 1),
+            (r#"{"format":"MARKER-7Q","version":2,"id":1,"agent":"test","folder":"/"}"#, 1),
+            (&format!("{}{{\"type\":\"item_started\",\"item\":\"MARKER-7Q\"}}", header(1, VERSION)), 2),
+            (&format!("{}{{\"type\":\"MARKER-7Q\"}}", header(1, VERSION)), 2),
+            (&format!("{}{{\"type\":\"turn_started\" MARKER-7Q}}", header(1, VERSION)), 2),
+        ];
+        let mut wrong = Vec::new();
+        for (lines, number) in damaged {
+            std::fs::write(directory.thread_file(1), format!("{lines}\n{changes}")).unwrap();
+
+            let error = store.load(ThreadId(1)).err().expect("the file was refused");
+
+            for logged in [error.to_string(), format!("{error:?}")] {
+                let named = logged.contains("1.jsonl") && logged.contains(&format!("line {number}"));
+                if logged.contains("MARKER") || !named {
+                    wrong.push(logged);
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "these quote the file or do not say where:\n{}", wrong.join("\n"));
+    }
+
     #[test]
     fn a_file_with_an_unreadable_line_before_its_last_is_refused_and_left_as_it_is() {
         let directory = TestDirectory::new();
