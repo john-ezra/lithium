@@ -117,6 +117,13 @@ struct PermissionRequestFrame<'a> {
 const DENIED: &str = "The user denied permission to use this tool.";
 
 #[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RecordedLine<'a> {
+    Sent(Value),
+    Written(#[serde(borrow)] &'a RawValue),
+}
+
+#[derive(Deserialize)]
 struct TranscriptLine<'a> {
     #[serde(rename = "type")]
     kind: &'a str,
@@ -182,6 +189,36 @@ impl Recording {
                     turns.last_mut().unwrap().push(frame);
                 }
                 _ => {}
+            }
+        }
+        recording
+    }
+
+    /// Reads the session at `path`, under the fixtures, as Null Code records one: each line is either `sent`, a line
+    /// the daemon sent its one adapter after the options, or `written`, a line the adapter wrote, in the order they
+    /// passed.
+    fn read_recorded(path: &str) -> Self {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude").join(path);
+        let recorded = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        let mut recording = Self { sent: Vec::new(), processes: vec![Vec::new()] };
+        let mut message_uuid = None;
+        for line in recorded.lines() {
+            match serde_json::from_str(line).unwrap() {
+                RecordedLine::Sent(mut sent) => {
+                    if let Some(uuid) = sent.as_object_mut().unwrap().remove("uuid") {
+                        message_uuid = Some(uuid.as_str().unwrap().to_owned());
+                    }
+                    recording.sent.push(sent);
+                    recording.processes[0].push(Vec::new());
+                }
+                RecordedLine::Written(line) => {
+                    let line = match &message_uuid {
+                        Some(uuid) => line.get().replace(uuid.as_str(), MESSAGE_UUID),
+                        None => line.get().to_owned(),
+                    };
+                    let turns = &mut recording.processes[0];
+                    turns.last_mut().expect("the adapter wrote before it was sent a message").push(line);
+                }
             }
         }
         recording
@@ -1466,6 +1503,100 @@ async fn a_turn_claude_starts_by_itself_is_interrupted_by_naming_what_opened_it(
     );
     let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
     assert_eq!(launches, [vec![options(None), user("First"), json!({"type": "interrupt"}), user("Second")]]);
+}
+
+/// Follows `thread` until a request asks, and allows it.
+async fn allow_the_request(client: &mut Client, thread: &mut Thread) {
+    let asking = |thread: &Thread| {
+        thread
+            .items
+            .iter()
+            .find(|item| item.kind == PermissionRequest && item.state == ItemState::Open)
+            .map(|item| item.id)
+    };
+    client.follow_until(thread, |thread| asking(thread).is_some()).await;
+    let item = asking(thread).unwrap();
+    client.send(ClientMessage::Answer { thread: thread.id, item, answer: Answer::Allow }).await;
+}
+
+/// Whether the turn running in `thread` is one the agent started by itself.
+fn woken(thread: &Thread) -> bool {
+    let opened = |turn| thread.items.iter().any(|item| item.id == turn && item.kind == Wake);
+    thread.running_turn.is_some_and(opened)
+}
+
+/// A real session with Claude, recorded by tapping the lines between the daemon and its adapter, in a throwaway
+/// conversation in a scratch folder: Claude runs a command in the background and stops, and wakes by itself when it
+/// finishes; again, with a message sent while the turn it woke for runs; and again, with that turn interrupted. Each
+/// turn's items replay in their own turn, the waiting message is answered once, by its own turn, and the interrupt
+/// reaches Claude. The recording keeps nothing of the account, the machine, or the user's configuration: paths, the
+/// session's and every message's and call's identifiers, and all but what Null Code reads of `init`, the rate limit,
+/// and each result, were replaced or left out, and each tool's streamed input was joined into one piece.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_session_in_which_claude_wakes_by_itself_replays_each_turn_in_its_own_turn() {
+    let recording = Recording::read_recorded("nullcode/self_started_turns.jsonl");
+    let (prompts, expected) = (recording.prompts(), recording.sent.clone());
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(recording.processes, given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    let send = |text: &String| ClientMessage::Send { thread: thread.id, text: text.clone() };
+    let (wait, again, ok, last) = (send(&prompts[0]), send(&prompts[1]), send(&prompts[2]), send(&prompts[3]));
+
+    client.send(wait).await;
+    allow_the_request(&mut client, &mut thread).await;
+    client.follow_until(&mut thread, woken).await;
+    client.settle(&mut thread).await;
+    client.send(again).await;
+    allow_the_request(&mut client, &mut thread).await;
+    client.follow_until(&mut thread, woken).await;
+    client.send(ok).await;
+    client.settle(&mut thread).await;
+    client.send(last).await;
+    allow_the_request(&mut client, &mut thread).await;
+    client.follow_until(&mut thread, woken).await;
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: thread.running_turn.unwrap() }).await;
+    client.settle(&mut thread).await;
+
+    let bash = "Bash timeout 20 tail -f /dev/null; echo marker-done";
+    let waiting = "The command is running in the background. I'm waiting for its completion notification and will not \
+                   check on it in the meantime.";
+    let woke = "Background command \"Wait 20 seconds, then print a marker\" completed (exit code 0)";
+    let asked = |prompt: &str| {
+        [(UserMessage, prompt.to_owned()), (ToolCall, bash.to_owned()), (PermissionRequest, bash.to_owned())]
+            .into_iter()
+            .chain([(AssistantText, waiting.to_owned()), (Wake, woke.to_owned())])
+    };
+    let mut turns: Vec<(ItemKind, String)> = asked(&prompts[0]).collect();
+    turns.extend([
+        (ToolCall, "Read /tmp/claude/tasks/task1.output".to_owned()),
+        (
+            AssistantText,
+            "The background command finished: `timeout` ended the `tail` after 20 seconds, then `echo` printed \
+             `marker-done`, and the whole thing exited with code 0."
+                .to_owned(),
+        ),
+    ]);
+    turns.extend(asked(&prompts[1]));
+    turns.extend([
+        (ToolCall, "Read /tmp/claude/tasks/task2.output".to_owned()),
+        (
+            AssistantText,
+            "The second run finished the same way: `timeout` ended the `tail` after 20 seconds, `echo` printed \
+             `marker-done`, and it exited with code 0."
+                .to_owned(),
+        ),
+        (UserMessage, "Reply with the single word ok.".to_owned()),
+        (AssistantText, "ok".to_owned()),
+    ]);
+    turns.extend(asked(&prompts[3]));
+    turns.push((Interruption, "You interrupted this turn.".to_owned()));
+    let conversation = conversation(&thread);
+    let shown: Vec<_> = conversation.iter().map(|&(kind, text, _)| (kind, text.to_owned())).collect();
+    assert_eq!(shown, turns);
+    assert!(conversation.iter().all(|&(_, _, failed)| !failed), "{conversation:#?}");
+    let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
+    assert_eq!(launches, [[vec![options(None)], expected].concat()], "the daemon's lines differ from the recording's");
 }
 
 /// Set for the copy of a test whose daemon's stderr the test reads.
