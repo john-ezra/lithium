@@ -331,7 +331,7 @@ impl Conversation {
                     };
                     lines.show(app, room, mark.fg(color), &item.text, "", false);
                     let color = if item.state == ItemState::Failed { theme.error } else { theme.muted };
-                    lines.glance(&item.attachments, color);
+                    lines.glance(app, room, &item.attachments, color);
                 }
             },
             Body::Request { line, lines } => {
@@ -414,7 +414,7 @@ impl Conversation {
         let line = wrapped_within(app, &request_line(request), room, usize::from(rows.line)).join("\n");
         let rest = line.strip_prefix('?').unwrap_or(&line).to_owned();
         panel.lines.line.set_text(vec!["?".fg(theme.warning).bold(), rest.into()]).height(rows.line);
-        panel.lines.glance(&request.attachments, theme.muted);
+        panel.lines.glance(app, room, &request.attachments, theme.muted);
         panel.lines.under.height(rows.glance).visible(rows.glance > 0);
         let deliberate = request.request.is_some_and(|request| request.deliberate);
         let named = hint_rows(hints(deliberate, asking.ready), room);
@@ -594,6 +594,9 @@ enum Body {
 /// How many lines of each thing a tool returned show under its call, each on one row.
 const GLANCE_LINES: usize = 4;
 
+/// The columns a glance is indented by under its line.
+const GLANCE_INDENT: u16 = 2;
+
 /// How long a request has asked, unchanged, with no answer key pressed, before the answer keys act on it: long
 /// enough that a key meant for something else, or held down, as the request comes is not taken for an answer, and
 /// short enough not to be waited for.
@@ -611,7 +614,8 @@ impl Lines {
     fn new(app: &App, column: &View) -> Self {
         // Cut to its row before it is shown.
         let line = Text::new(app, "").wrap(WrapMode::None);
-        let under = Text::new(app, "").padding_edge(Edge::Left, 2).wrap(WrapMode::None).truncate(true).visible(false);
+        // Each line cut to its row before it is shown.
+        let under = Text::new(app, "").padding_edge(Edge::Left, GLANCE_INDENT).wrap(WrapMode::None).visible(false);
         column.add(&line).add(&under);
         Self { line, under, muted: app.theme().muted }
     }
@@ -625,9 +629,11 @@ impl Lines {
         self.line.set_text(vec![mark, if muted { rest.fg(self.muted) } else { rest.into() }]);
     }
 
-    /// Shows under the line a glance at each of `attachments`, from the tool, in `color`.
-    fn glance(&self, attachments: &[Attachment], color: Color) {
-        let glance: Vec<String> = attachments.iter().flat_map(glance).collect();
+    /// Shows under the line, in rows of `room` columns, a glance at each of `attachments`, from the tool, in `color`,
+    /// each line of it cut at its end if its row is too short for it.
+    fn glance(&self, app: &App, room: usize, attachments: &[Attachment], color: Color) {
+        let room = room.saturating_sub(GLANCE_INDENT.into());
+        let glance: Vec<String> = attachments.iter().flat_map(glance).map(|line| cut_end(app, &line, room)).collect();
         self.under.set_text(glance.join("\n").fg(color));
         self.under.visible(!glance.is_empty());
     }
@@ -639,11 +645,11 @@ impl Lines {
             // The panel shows the rest.
             ItemState::Open if asking => {
                 self.show(app, room, "?".fg(theme.warning).bold(), &request.text, " · asking", false);
-                self.glance(&[], theme.muted);
+                self.glance(app, room, &[], theme.muted);
             }
             ItemState::Open => {
                 self.show(app, room, "?".fg(theme.muted), &request.text, " · waits its turn", true);
-                self.glance(&[], theme.muted);
+                self.glance(app, room, &[], theme.muted);
             }
             ItemState::Complete | ItemState::Failed => {
                 let answered = match request.request.and_then(|request| request.answer) {
@@ -652,7 +658,7 @@ impl Lines {
                     None => "Not answered:",
                 };
                 self.show(app, room, answered.fg(theme.muted), &request.text, "", true);
-                self.glance(&request.attachments, theme.muted);
+                self.glance(app, room, &request.attachments, theme.muted);
             }
         }
     }
@@ -1521,6 +1527,28 @@ mod tests {
 
         assert_eq!(frame.lines().filter(|line| line.contains("xxx")).count(), 1, "{frame}");
         assert!(in_order(&frame, &["✓ Bash cat bundle.min.js", "  xxx", "  second"]), "{frame}");
+    }
+
+    /// A line of a glance too long for its row is cut at its end, which the one ellipsis marks, under a call in the
+    /// conversation and in the panel alike.
+    #[test]
+    fn a_glance_too_long_for_its_row_is_cut_at_its_end_with_an_ellipsis() {
+        let (app, _) = asked();
+        for message in [
+            started(5, ItemKind::ToolCall, "Bash true"),
+            attached(5, inline("(Bash completed with no output)")),
+            event(ThreadEvent::ItemCompleted { item: ItemId(5) }),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+        app.resize(30, 30);
+
+        let frame = settled(&app);
+
+        assert!(!frame.contains("..."), "{frame}");
+        let rows = rows(&frame);
+        assert!(rows.iter().any(|row| row.starts_with("(Bash completed with") && row.ends_with('…')), "{frame}");
+        assert!(rows.iter().any(|row| row.starts_with("┃ file_path: /home/") && row.ends_with('…')), "{frame}");
     }
 
     /// A tool call's line takes one row however long it is: what came from the tool is cut at its end, the screen's
