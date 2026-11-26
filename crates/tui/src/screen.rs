@@ -230,7 +230,8 @@ enum Shown {
     Through(ItemId),
 }
 
-/// What a person typed, shown exactly as typed, and the daemon's account of an interruption; why a turn failed;
+/// What a person typed, shown exactly as typed, and why the agent started a turn by itself or the daemon's account
+/// of an interruption; why a turn failed;
 /// agent text and thinking, shown as Markdown, with how much of the item's text it holds; a tool call; and a
 /// permission request about no call the screen shows, set off by a line that draws the eye while it asks.
 enum Body {
@@ -415,6 +416,7 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::Answered { item, .. } => Some(*item),
         ThreadEvent::MessageWaiting { .. }
         | ThreadEvent::TurnStarted { .. }
+        | ThreadEvent::Woke { .. }
         | ThreadEvent::TurnCompleted
         | ThreadEvent::ItemStarted { .. }
         | ThreadEvent::Asked { .. } => None,
@@ -530,10 +532,11 @@ impl Screen {
                 column.add(&line);
                 Body::Request { line, lines }
             }
-            ItemKind::Interruption => {
-                let interruption = Text::new(app, "").fg(theme.muted);
-                column.add(&quote(app, theme.muted, &interruption));
-                Body::Plain(interruption)
+            // Words of the turn's own, about why it began or how it ended, which the agent did not say.
+            ItemKind::Wake | ItemKind::Interruption => {
+                let words = Text::new(app, "").fg(theme.muted);
+                column.add(&quote(app, theme.muted, &words));
+                Body::Plain(words)
             }
             ItemKind::Failure => {
                 let failure = Text::new(app, "").fg(theme.error);
@@ -986,6 +989,28 @@ mod tests {
         assert!(!keys(&idle).contains("esc"), "offered with no turn running:\n{idle}");
         assert!(sent_while_idle.is_empty(), "escape sent {sent_while_idle:?} with no turn running");
         assert!(keys(&running).contains("esc interrupt"), "not offered while a turn runs:\n{running}");
+        assert_eq!(*sent.borrow(), [ClientMessage::Interrupt { thread: THREAD, turn: ItemId(2) }]);
+    }
+
+    /// A turn the agent starts by itself answers no message, so its reason stands where a message would, setting the
+    /// turn apart from the one before; it runs as any turn does, and escape interrupts it by naming that reason.
+    #[test]
+    fn a_turn_the_agent_starts_by_itself_shows_why_above_what_it_says_and_escape_interrupts_it() {
+        let (app, sent) = screen();
+        let why = "Background command \"Wait\" completed (exit code 0)";
+        for message in [
+            event(ThreadEvent::Woke { item: ItemId(2), text: why.to_owned() }),
+            started(3, ItemKind::AssistantText, "The command printed marker-done."),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+
+        let frame = settled(&app);
+        app.press("escape");
+
+        assert!(in_order(&frame, &["Earlier answer", why, "The command printed marker-done."]), "{frame}");
+        assert!(frame.lines().next().unwrap().contains("working"), "the turn does not show as running:\n{frame}");
+        assert!(keys(&frame).contains("esc interrupt"), "no interrupt is offered:\n{frame}");
         assert_eq!(*sent.borrow(), [ClientMessage::Interrupt { thread: THREAD, turn: ItemId(2) }]);
     }
 
@@ -1447,6 +1472,10 @@ mod tests {
             ThreadEvent::TurnStarted { message: item(3) },
             ThreadEvent::ItemStarted { item: item(18), kind: ItemKind::Failure, text: text("It \x1b[31mbroke\x1b[0m") },
             ThreadEvent::ItemCompleted { item: item(18) },
+            ThreadEvent::TurnCompleted,
+            ThreadEvent::Woke { item: item(19), text: text("A background task finished.") },
+            ThreadEvent::ItemStarted { item: item(20), kind: ItemKind::AssistantText, text: text("It passed.") },
+            ThreadEvent::ItemCompleted { item: item(20) },
             ThreadEvent::TurnCompleted,
         ];
         let mut thread = earlier();

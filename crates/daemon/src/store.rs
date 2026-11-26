@@ -30,7 +30,7 @@ const FORMAT: &str = "nullcode-thread";
 
 /// The version of the thread file's shape. Any change this daemon's readers would misread raises it, including a
 /// change to how the protocol writes a `ThreadEvent`, which is how the file writes each change clients see.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 /// The largest id a thread or an item may have, and so the largest a file may name. It is the largest integer a
 /// JavaScript number holds exactly, so a web client reads every id right, and counting on from it cannot reach the
@@ -278,6 +278,7 @@ impl Store {
                 Change::Thread(
                     ThreadEvent::ItemStarted { item, .. }
                     | ThreadEvent::Asked { item, .. }
+                    | ThreadEvent::Woke { item, .. }
                     | ThreadEvent::MessageWaiting { item, .. },
                 ) if item.0 > MAX_ID => {
                     return Err(refuse(format!(
@@ -592,9 +593,11 @@ pub(crate) mod tests {
         std::fs::create_dir_all(directory.0.join("threads")).unwrap();
         let (changes, thread) = one_exchange();
         let top_item = r#"{"type":"item_started","item":18446744073709551615,"kind":"user_message","text":"Hi"}"#;
+        let top_wake = r#"{"type":"woke","item":18446744073709551615,"text":"A task finished."}"#;
         let files = [
             (1, header(1, VERSION) + &changes),
             (2, header(2, VERSION) + top_item + "\n"),
+            (3, header(3, VERSION) + top_wake + "\n"),
             (u64::MAX, header(u64::MAX, VERSION)),
         ];
         for (id, contents) in &files {
@@ -609,7 +612,7 @@ pub(crate) mod tests {
             assert!(error.contains("largest"), "the refusal does not say why: {error}");
             assert_eq!(&std::fs::read_to_string(directory.thread_file(*id)).unwrap(), contents);
         }
-        assert_eq!(store.create("test", "/").unwrap().thread.id, ThreadId(3));
+        assert_eq!(store.create("test", "/").unwrap().thread.id, ThreadId(4));
     }
 
     /// A thread's file is found by its id's own name, so another spelling of the same number would be a second file
