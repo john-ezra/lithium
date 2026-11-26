@@ -4,12 +4,12 @@
 
 mod client;
 
-use ItemKind::{AssistantText, ToolCall, UserMessage};
+use ItemKind::{AssistantText, Failure, ToolCall, UserMessage};
 use agent_client_protocol_schema::v1::InitializeRequest;
-use client::{Client, SocketPath, temp_folder};
+use client::{Client, Run, SocketPath, temp_folder};
 use nullcode_protocol::{ItemKind, ItemState, Thread};
 use nullcoded::{Adapter, Agents, Antigravity};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -24,8 +24,12 @@ const RECORDED_FOLDER: &str = "/tmp/nullcode-recording";
 enum Step {
     /// Reads a line, which the daemon should have written as this one.
     Expect(Value),
+    /// Reads a line, whatever it is.
+    Take,
     /// Writes this line.
     Write(String),
+    /// Closes its input and output, as a process that exits does.
+    Exit,
 }
 
 /// What a stand-in was started with: the folder, and every line the daemon wrote to it, in order.
@@ -75,7 +79,7 @@ async fn play(steps: Vec<Step>, input: DuplexStream, mut output: DuplexStream, g
     };
     for step in steps {
         match step {
-            Step::Expect(_) => {
+            Step::Expect(_) | Step::Take => {
                 if !read(&mut lines).await {
                     return;
                 }
@@ -85,6 +89,7 @@ async fn play(steps: Vec<Step>, input: DuplexStream, mut output: DuplexStream, g
                     return;
                 }
             }
+            Step::Exit => return,
         }
     }
     while read(&mut lines).await {}
@@ -211,6 +216,45 @@ async fn null_code_offers_antigravity_neither_the_users_files_nor_a_terminal() {
     assert_eq!(initialize["params"].get("clientInfo"), None);
 }
 
+/// A daemon that stops and comes back resumes the thread's session in a new `agy`, which answers knowing what was
+/// said before, and the conversation shows each reply once: resuming replays nothing.
+#[test]
+fn a_session_resumes_in_a_new_agy_after_the_daemon_restarts_and_its_history_is_not_shown_again() {
+    let [first, second]: [Vec<Step>; 2] = recorded("resume_after_restart.jsonl").try_into().unwrap();
+    let (prompts, expected) = ([prompts(&first), prompts(&second)].concat(), expected(&second));
+    let path = SocketPath::new();
+
+    let (antigravity, _) = scripted(vec![first]);
+    let running = Run::start(&path, agents(&antigravity));
+    let thread = running.block_on(converse(&path.0, &prompts[..1]));
+    running.stop();
+    let (antigravity, given) = scripted(vec![second]);
+    let running = Run::start(&path, agents(&antigravity));
+    let thread = running.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        let mut thread = client.open(thread.id).await;
+        client.exchange(&mut thread, &prompts[1]).await;
+        thread
+    });
+    running.stop();
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "Reply with exactly one word: ready", false),
+            (AssistantText, "ready", false),
+            (
+                UserMessage,
+                "What single word did you reply with in your previous message? Answer with only that word.",
+                false
+            ),
+            (AssistantText, "ready", false),
+        ]
+    );
+    assert_eq!(sent(&given, 0), expected, "the daemon's lines differ from the recording's");
+    assert_eq!(expected[1]["method"], "session/resume");
+}
+
 /// Antigravity's `schedule` waits within the turn that asked for it, and what the schedule runs comes in that same
 /// turn, the reply going on beside the call: Antigravity starts no turn by itself.
 #[tokio::test(flavor = "multi_thread")]
@@ -229,4 +273,129 @@ async fn a_recorded_schedule_runs_within_the_turn_that_asked_for_it() {
         ]
     );
     assert_eq!(sent(&given, 0), expected, "the daemon's lines differ from the recording's");
+}
+
+// Scripted processes, for what no recording shows. Their session is "s".
+
+const SESSION: &str = "s";
+
+fn answer(id: i64, result: Value) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string()
+}
+
+fn refusal(id: i64, code: i64, message: &str) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}).to_string()
+}
+
+fn update(session: &str, update: Value) -> String {
+    json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session, "update": update}})
+        .to_string()
+}
+
+fn chunk(session: &str, text: &str) -> String {
+    update(session, json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}))
+}
+
+fn ended(id: i64, reason: &str) -> String {
+    answer(id, json!({"stopReason": reason}))
+}
+
+/// What `agy` answers to `initialize`: it speaks version `version`, and resumes sessions.
+fn initialized(version: u64) -> String {
+    answer(
+        0,
+        json!({"protocolVersion": version, "agentCapabilities": {"loadSession": true, "sessionCapabilities": {"resume": {}}}}),
+    )
+}
+
+/// A process that opens a new session, or resumes one if `resumes`.
+fn ready(resumes: bool) -> Vec<Step> {
+    let opened = if resumes { answer(1, json!({})) } else { answer(1, json!({"sessionId": SESSION})) };
+    vec![Step::Take, Step::Write(initialized(1)), Step::Take, Step::Write(opened)]
+}
+
+/// A turn that answers the prompt with the id `id` by replying `text`.
+fn turn(id: i64, text: &str) -> Vec<Step> {
+    vec![Step::Take, Step::Write(chunk(SESSION, text)), Step::Write(ended(id, "end_turn"))]
+}
+
+/// The methods of the lines the daemon wrote to its `launch`th process, or what it answered.
+fn methods(given: &Given, launch: usize) -> Vec<String> {
+    let lines = given.lock().unwrap()[launch].sent.clone();
+    lines
+        .iter()
+        .map(|line| line["method"].as_str().map_or_else(|| format!("answer to {}", line["id"]), str::to_owned))
+        .collect()
+}
+
+/// A session Antigravity no longer has is forgotten, and the next message opens a new one; one it fails to resume
+/// for any other reason is kept, and the next message tries it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_antigravity_no_longer_has_is_replaced_and_one_it_failed_to_resume_is_tried_again() {
+    let resumed = |code, message| {
+        vec![Step::Take, Step::Write(initialized(1)), Step::Take, Step::Write(refusal(1, code, message))]
+    };
+    let processes = vec![
+        [ready(false), turn(2, "One"), vec![Step::Exit]].concat(),
+        resumed(-32603, "Internal error"),
+        resumed(-32002, "Session not found: s"),
+        [ready(false), turn(2, "Four")].concat(),
+    ];
+    let (antigravity, given) = scripted(processes);
+
+    let thread = conversed(&antigravity, &["First", "Second", "Third", "Fourth"]).await;
+
+    let lost = "Antigravity no longer has this thread's session, so this message was not sent. Send it again to carry \
+                on in a new session, which will not know what was said before.";
+    assert_eq!(
+        conversation(&thread)[2..],
+        [
+            (UserMessage, "Second", false),
+            (
+                Failure,
+                "Antigravity could not resume this thread's session, so this message was not sent. It said: Internal error",
+                false
+            ),
+            (UserMessage, "Third", false),
+            (Failure, lost, false),
+            (UserMessage, "Fourth", false),
+            (AssistantText, "Four", false),
+        ]
+    );
+    let opened: Vec<_> = (0..4).map(|launch| methods(&given, launch)[1].clone()).collect();
+    assert_eq!(opened, ["session/new", "session/resume", "session/resume", "session/new"]);
+}
+
+/// An `agy` that only loads sessions replays the session's history as it loads it, which the thread already shows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_loaded_rather_than_resumed_replays_nothing_into_the_conversation() {
+    let loads = answer(0, json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}));
+    let replayed =
+        update(SESSION, json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "First"}}));
+    let second = [
+        vec![
+            Step::Take,
+            Step::Write(loads),
+            Step::Take,
+            Step::Write(replayed),
+            Step::Write(chunk(SESSION, "One")),
+            Step::Write(answer(1, json!({}))),
+        ],
+        turn(2, "Two"),
+    ]
+    .concat();
+    let (antigravity, given) = scripted(vec![[ready(false), turn(2, "One"), vec![Step::Exit]].concat(), second]);
+
+    let thread = conversed(&antigravity, &["First", "Second"]).await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "One", false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Two", false)
+        ]
+    );
+    assert_eq!(methods(&given, 1), ["initialize", "session/load", "session/prompt"]);
 }

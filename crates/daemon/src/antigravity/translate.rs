@@ -229,13 +229,18 @@ fn parts(content: Each<ToolContent>, steps: &mut Vec<Step>) -> Vec<(String, Vec<
 pub(crate) struct Agreed {
     /// The version of the protocol it speaks.
     pub version: u64,
+    /// Whether it resumes a session without replaying it, or else loads one, replaying it.
+    pub resume: bool,
+    pub load: bool,
 }
 
 /// What the result of `initialize` says, or `None` if it does not say which version of the protocol Antigravity
 /// speaks.
 pub(crate) fn initialized(result: &RawValue) -> Option<Agreed> {
     let answer: InitializeAnswer = serde_json::from_str(result.get()).ok()?;
-    Some(Agreed { version: answer.protocol_version })
+    let capabilities = answer.agent_capabilities.unwrap_or_default();
+    let resume = capabilities.session_capabilities.is_some_and(|session| session.resume.is_some());
+    Some(Agreed { version: answer.protocol_version, resume, load: capabilities.load_session.unwrap_or(false) })
 }
 
 /// The session the result of `session/new` names, if it names one.
@@ -267,6 +272,23 @@ pub(crate) fn turn_ended(result: &RawValue) -> Result<(), &'static str> {
 #[serde(rename_all = "camelCase")]
 struct InitializeAnswer {
     protocol_version: u64,
+    #[serde(default, deserialize_with = "lenient")]
+    agent_capabilities: Option<AgentCapabilities>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentCapabilities {
+    #[serde(default, deserialize_with = "lenient")]
+    load_session: Option<bool>,
+    #[serde(default, deserialize_with = "lenient")]
+    session_capabilities: Option<SessionCapabilities>,
+}
+
+#[derive(Deserialize)]
+struct SessionCapabilities {
+    #[serde(default)]
+    resume: Option<IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -525,14 +547,14 @@ mod tests {
 
     /// How Antigravity speaks the protocol is read as far as Null Code needs it, whatever else the answer holds.
     #[test]
-    fn the_answer_to_initialize_says_the_version_or_else_nothing() {
+    fn the_answer_to_initialize_says_the_version_and_how_a_session_is_resumed_or_else_nothing() {
         let read = |answer: Value| initialized(&raw(&answer));
 
         let resumes = json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true,
             "sessionCapabilities": {"resume": {}, "made_up": 7}}, "authMethods": [{"made": "up"}]});
-        assert_eq!(read(resumes), Some(Agreed { version: 1 }));
+        assert_eq!(read(resumes), Some(Agreed { version: 1, resume: true, load: true }));
         let odd = json!({"protocolVersion": 2, "agentCapabilities": {"loadSession": "yes", "sessionCapabilities": 7}});
-        assert_eq!(read(odd), Some(Agreed { version: 2 }));
+        assert_eq!(read(odd), Some(Agreed { version: 2, resume: false, load: false }));
         assert_eq!(read(json!({"protocolVersion": "1"})), None);
         assert_eq!(read(json!({})), None);
     }

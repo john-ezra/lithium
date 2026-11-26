@@ -12,8 +12,8 @@ use crate::claude::Adapter;
 use crate::claude::group::Groups;
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
-    ContentBlock, ErrorCode, InitializeRequest, NewSessionRequest, PromptRequest, RequestPermissionOutcome,
-    RequestPermissionResponse, TextContent,
+    ContentBlock, ErrorCode, InitializeRequest, LoadSessionRequest, NewSessionRequest, PromptRequest,
+    RequestPermissionOutcome, RequestPermissionResponse, ResumeSessionRequest, TextContent,
 };
 use nullcode_protocol::ThreadId;
 use rpc::{Calls, Incoming, Refusal, Unreadable};
@@ -83,16 +83,24 @@ impl Antigravity {
         self.groups.kill_all();
     }
 
-    /// An agent for a thread whose folder is `folder`, an absolute path. Each `agy` it starts opens a new session.
-    pub fn agent(&self, folder: &Path, _kept: Option<String>) -> AntigravityAgent {
-        AntigravityAgent { antigravity: self.clone(), folder: folder.to_owned(), connection: None }
+    /// An agent for a thread whose folder is `folder`, an absolute path, resuming `kept`, the identifier of the
+    /// thread's session, if it has one.
+    pub fn agent(&self, folder: &Path, kept: Option<String>) -> AntigravityAgent {
+        AntigravityAgent {
+            antigravity: self.clone(),
+            folder: folder.to_owned(),
+            session: kept.filter(|session| !session.is_empty()),
+            connection: None,
+        }
     }
 }
 
-/// Antigravity, answering one thread.
+/// Antigravity, answering one thread in one session, whose identifier is kept in the thread's record, so that an
+/// `agy` started again for the thread, by this daemon or a later one, resumes the same conversation.
 pub struct AntigravityAgent {
     antigravity: Antigravity,
     folder: PathBuf,
+    session: Option<String>,
     /// The `agy` of the last turn, kept only when that turn ended as Antigravity said it did.
     connection: Option<Connection>,
 }
@@ -113,6 +121,10 @@ const SIGN_IN: &str = "Antigravity is not signed in, so this message was not sen
 /// opening of the protocol.
 const UNFOLLOWABLE: &str = "Antigravity did not answer as the Agent Client Protocol says, so Null Code cannot follow \
                             it, and this message was not sent.";
+
+/// How a turn fails when the session the thread had is gone, which the next message replaces.
+const LOST: &str = "Antigravity no longer has this thread's session, so this message was not sent. Send it again to \
+                    carry on in a new session, which will not know what was said before.";
 
 /// How a turn fails when `agy` stops before it is sent the message.
 const NOT_SENT: &str = "Antigravity stopped before it was sent this message, so it did not reach Antigravity.";
@@ -239,7 +251,8 @@ impl AntigravityAgent {
         }
     }
 
-    /// Starts `agy`, agrees how to speak the protocol with it, and opens a new session in it, kept for the thread.
+    /// Starts `agy`, agrees how to speak the protocol with it, and opens the thread's session in it: a new one, kept
+    /// for the thread, or else the thread's own, resumed.
     async fn connect(&mut self, turn: &mut Turn) -> Result<Connection, TurnFailed> {
         let adapter = (self.antigravity.launch)(turn.thread(), self.folder.clone())
             .await
@@ -249,8 +262,8 @@ impl AntigravityAgent {
             Ok(result) => result,
             Err(unanswered) => return Err(Self::unanswered(&mut connection, unanswered, "would not start").await),
         };
-        match translate::initialized(&initialized) {
-            Some(agreed) if agreed.version == 1 => {}
+        let agreed = match translate::initialized(&initialized) {
+            Some(agreed) if agreed.version == 1 => agreed,
             Some(agreed) => {
                 return Err(TurnFailed(format!(
                     "Antigravity speaks version {} of the Agent Client Protocol, and Null Code speaks only version \
@@ -260,19 +273,41 @@ impl AntigravityAgent {
             }
             None => return Err(TurnFailed(UNFOLLOWABLE.to_owned())),
         };
-        let params = NewSessionRequest::new(self.folder.clone());
-        let opened = match connection.call("session/new", params, turn).await {
-            Ok(result) => result,
-            Err(unanswered) => {
-                return Err(Self::unanswered(&mut connection, unanswered, "would not open a session").await);
+        let Some(session) = self.session.clone() else {
+            let params = NewSessionRequest::new(self.folder.clone());
+            let opened = match connection.call("session/new", params, turn).await {
+                Ok(result) => result,
+                Err(unanswered) => {
+                    return Err(Self::unanswered(&mut connection, unanswered, "would not open a session").await);
+                }
+            };
+            let Some(session) = translate::opened(&opened) else {
+                return Err(TurnFailed(UNFOLLOWABLE.to_owned()));
+            };
+            turn.keep(&session);
+            self.session = Some(session.clone());
+            connection.session = session;
+            return Ok(connection);
+        };
+        let resumed = if agreed.resume {
+            connection
+                .call("session/resume", ResumeSessionRequest::new(session.clone(), self.folder.clone()), turn)
+                .await
+        } else if agreed.load {
+            connection.call("session/load", LoadSessionRequest::new(session.clone(), self.folder.clone()), turn).await
+        } else {
+            return Err(self.lost(turn));
+        };
+        match resumed {
+            Ok(_) => {
+                connection.session = session;
+                Ok(connection)
             }
-        };
-        let Some(session) = translate::opened(&opened) else {
-            return Err(TurnFailed(UNFOLLOWABLE.to_owned()));
-        };
-        turn.keep(&session);
-        connection.session = session;
-        Ok(connection)
+            Err(Unanswered::Refused(Refusal { code: ErrorCode::ResourceNotFound, .. })) => Err(self.lost(turn)),
+            Err(unanswered) => {
+                Err(Self::unanswered(&mut connection, unanswered, "could not resume this thread's session").await)
+            }
+        }
     }
 
     /// Why the turn failed when a call made before the message was sent went unanswered, in words for the user.
@@ -286,6 +321,14 @@ impl AntigravityAgent {
             Unanswered::Interrupted => "Interrupted before this message was sent.".to_owned(),
             Unanswered::Unfollowable => UNFOLLOWABLE.to_owned(),
         })
+    }
+
+    /// Forgets the thread's session, which Antigravity no longer has or cannot resume, so that the next message opens
+    /// a new one.
+    fn lost(&mut self, turn: &mut Turn) -> TurnFailed {
+        self.session = None;
+        turn.keep("");
+        TurnFailed(LOST.to_owned())
     }
 
     /// Reports the turn that answers the prompt `prompt` until Antigravity answers it, which keeps `agy` for the
