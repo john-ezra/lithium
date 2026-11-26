@@ -37,11 +37,11 @@ pub enum Step {
     Ended(Result<(), String>),
 }
 
-/// The translation of one turn's notifications.
-#[derive(Default)]
+/// The translation of one turn's notifications, once Codex has named the turn.
 pub struct Translator {
-    /// Codex's id for the turn, once its answer to `turn/start` has given it.
-    turn: Option<String>,
+    /// Codex's ids for the conversation and for the turn.
+    conversation: String,
+    turn: String,
     texts: HashMap<String, Text>,
     /// The tool calls started and not yet ended, each with the title it was started with and what it held then.
     calls: HashMap<String, (String, Vec<String>)>,
@@ -98,50 +98,49 @@ impl Text {
 const PARTS: &str = "\n\n";
 
 impl Translator {
-    /// The turn is the one Codex named `turn` in answer to `turn/start`.
-    pub fn named(&mut self, turn: String) {
-        self.turn = Some(turn);
+    /// The translation of the turn Codex named `turn` in the conversation it calls `conversation`.
+    pub fn new(conversation: String, turn: String) -> Self {
+        Self { conversation, turn, texts: HashMap::new(), calls: HashMap::new(), error: None }
     }
 
-    pub fn turn(&self) -> Option<&str> {
-        self.turn.as_deref()
+    pub fn turn(&self) -> &str {
+        &self.turn
     }
 
-    /// Whether a notification of the turn `turn` is of this one: it is, until Codex has named this one, since Codex
-    /// runs no other turn of the thread meanwhile.
-    fn ours(&self, turn: &str) -> bool {
-        self.turn.as_deref().is_none_or(|ours| ours == turn)
+    /// Whether what Codex wrote of the conversation `conversation`, and of the turn `turn` if it is of a turn, is of
+    /// this turn. Codex names both in everything it writes of a turn, and a turn's id alone is not known to be
+    /// Codex's for one turn of all its conversations.
+    pub fn ours(&self, conversation: &str, turn: Option<&str>) -> bool {
+        conversation == self.conversation && turn.is_none_or(|turn| turn == self.turn)
     }
 
     pub fn read(&mut self, notification: Notification) -> Vec<Step> {
         let mut steps = Vec::new();
+        if let Some((conversation, turn)) = notification.scope()
+            && !self.ours(conversation, turn)
+        {
+            eprintln!("nullcoded: passed over what Codex wrote of another turn or conversation");
+            return steps;
+        }
         match notification {
-            Notification::ItemStarted(ItemNotification { item, turn_id }) if self.ours(&turn_id) => {
-                self.started(item, &mut steps);
-            }
-            Notification::ItemCompleted(ItemNotification { item, turn_id }) if self.ours(&turn_id) => {
-                self.completed(item, &mut steps);
-            }
-            Notification::AgentMessageDelta(delta) if self.ours(&delta.turn_id) => {
+            Notification::ItemStarted(ItemNotification { item, .. }) => self.started(item, &mut steps),
+            Notification::ItemCompleted(ItemNotification { item, .. }) => self.completed(item, &mut steps),
+            Notification::AgentMessageDelta(delta) => {
                 let text =
                     self.texts.entry(delta.item_id.clone()).or_insert_with(|| Text::new(ItemKind::AssistantText));
                 text.show(&delta.item_id, &delta.delta, &mut steps);
             }
-            Notification::ReasoningSummaryPartAdded(part) if self.ours(&part.turn_id) && part.summary_index > 0 => {
+            Notification::ReasoningSummaryPartAdded(part) if part.summary_index > 0 => {
                 let text = self.texts.entry(part.item_id.clone()).or_insert_with(|| Text::new(ItemKind::Thinking));
                 text.show(&part.item_id, PARTS, &mut steps);
             }
-            Notification::ReasoningSummaryTextDelta(delta) if self.ours(&delta.turn_id) => {
+            Notification::ReasoningSummaryTextDelta(delta) => {
                 let text = self.texts.entry(delta.item_id.clone()).or_insert_with(|| Text::new(ItemKind::Thinking));
                 text.show(&delta.item_id, &delta.delta, &mut steps);
             }
-            Notification::Error(error) if self.ours(&error.turn_id) && !error.will_retry => {
-                self.error = Some(error.error.message);
-            }
+            Notification::Error(error) if !error.will_retry => self.error = Some(error.error.message),
             Notification::ServerRequestResolved(resolved) => steps.push(Step::Resolved(resolved.request_id)),
-            Notification::TurnCompleted(completed) if self.turn.as_ref() == Some(&completed.turn.id) => {
-                steps.push(Step::Ended(self.ended(completed.turn)));
-            }
+            Notification::TurnCompleted(completed) => steps.push(Step::Ended(self.ended(completed.turn))),
             _ => {}
         }
         steps
@@ -318,9 +317,7 @@ mod tests {
     }
 
     fn named() -> Translator {
-        let mut translator = Translator::default();
-        translator.named("turn".to_owned());
-        translator
+        Translator::new("thread".to_owned(), "turn".to_owned())
     }
 
     fn read_all(translator: &mut Translator, notifications: Vec<Notification>) -> Vec<Step> {
@@ -546,20 +543,20 @@ mod tests {
         );
     }
 
-    /// Codex names its turn in its answer to `turn/start`, and only that turn's end is this turn's.
+    /// Only the end of the turn Codex named, in this turn's conversation, ends this turn.
     #[test]
     fn only_the_turn_codex_named_ends_this_one_and_its_reason_says_why_it_failed() {
-        let completed = |id: &str, status: &str, error: Value| {
+        let ending = |thread: &str, id: &str, status: &str, error: Value| {
             notification(
                 "turn/completed",
-                json!({"threadId": "thread", "turn": {"id": id, "items": [], "status": status, "error": error}}),
+                json!({"threadId": thread, "turn": {"id": id, "items": [], "status": status, "error": error}}),
             )
         };
-        let mut translator = Translator::default();
-        assert_eq!(translator.read(completed("turn", "completed", Value::Null)), []);
-        translator.named("turn".to_owned());
+        let completed = |id: &str, status: &str, error: Value| ending("thread", id, status, error);
+        let mut translator = named();
 
         assert_eq!(translator.read(completed("other", "completed", Value::Null)), []);
+        assert_eq!(translator.read(ending("elsewhere", "turn", "completed", Value::Null)), []);
         assert_eq!(translator.read(completed("turn", "completed", Value::Null)), [Step::Ended(Ok(()))]);
         assert_eq!(
             translator.read(completed("turn", "failed", json!({"message": "The model is overloaded."}))),
@@ -585,13 +582,18 @@ mod tests {
     }
 
     #[test]
-    fn items_of_another_turn_are_passed_over() {
+    fn what_is_of_another_turn_or_conversation_is_passed_over() {
         let mut translator = named();
-        let other = notification(
-            "item/started",
-            json!({"threadId": "thread", "turnId": "other", "item": command("inProgress", None)}),
-        );
+        let of = |thread: &str, turn: &str| {
+            notification(
+                "item/started",
+                json!({"threadId": thread, "turnId": turn, "item": command("inProgress", None)}),
+            )
+        };
+        let resolved = notification("serverRequest/resolved", json!({"threadId": "elsewhere", "requestId": 0}));
 
-        assert_eq!(translator.read(other), []);
+        assert_eq!(translator.read(of("thread", "other")), []);
+        assert_eq!(translator.read(of("elsewhere", "turn")), []);
+        assert_eq!(translator.read(resolved), []);
     }
 }

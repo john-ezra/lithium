@@ -500,8 +500,19 @@ async fn answering(exchanges: Vec<Exchange>, prompts: &[&str], answer: Option<An
         client.send(ClientMessage::Answer { thread: thread.id, item: asked, answer }).await;
         client.settle(&mut thread).await;
     }
-    let given = given.lock().unwrap()[0][3..].to_vec();
-    (thread, given)
+    (thread, played(&given).await[0][3..].to_vec())
+}
+
+/// What each app-server of a [`scripted`] Codex was sent, once the last has played all it was given to play, or has
+/// stopped.
+async fn played(given: &Mutex<Vec<Vec<Value>>>) -> Vec<Vec<Value>> {
+    for _ in 0..100 {
+        if !given.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    given.lock().unwrap().clone()
 }
 
 /// The request shows what Codex asked to run, and why; denied, the command never runs and Codex carries on.
@@ -667,6 +678,115 @@ async fn a_message_codex_will_not_take_fails_with_its_reason_and_the_next_goes_t
         ]
     );
     assert_eq!(given, [turn_start(2, "conversation", "One"), turn_start(3, "conversation", "Two")]);
+}
+
+/// `line`, a notification or request of Codex's, as Codex would write it of the conversation `conversation`.
+fn of_conversation(mut line: Value, conversation: &str) -> Value {
+    line["params"]["threadId"] = json!(conversation);
+    line
+}
+
+/// Codex tells that the turn `turn` started.
+fn turn_began(turn: &str) -> Value {
+    json!({
+        "method": "turn/started",
+        "params": {"threadId": "conversation", "turn": {"id": turn, "items": [], "status": "inProgress", "error": null}}
+    })
+}
+
+/// What Codex writes of an earlier turn after the next has been sent, and before Codex names the next, is not the
+/// next turn's: the item is passed over, and the request declined.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_codex_writes_of_the_last_turn_before_naming_the_next_is_not_the_next_turns() {
+    let late = json!({"type": "agentMessage", "id": "late", "text": "A late word."});
+    let exchanges = vec![
+        exchange(json!({"id": 2, "method": "turn/start"}), {
+            let [replied, completed] = reply("one", "First reply.");
+            [turn_started(2, "one"), replied, completed]
+        }),
+        exchange(
+            json!({"id": 3, "method": "turn/start"}),
+            [told("item/completed", "one", late), asks_to_run(5, "one"), turn_started(3, "two")],
+        ),
+        exchange(decided(5, "decline"), reply("two", "Second reply.")),
+    ];
+
+    let (thread, given) = answering(exchanges, &["One", "Two"], None).await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "One", false),
+            (AssistantText, "First reply.", false),
+            (UserMessage, "Two", false),
+            (AssistantText, "Second reply.", false),
+        ]
+    );
+    let sent = [turn_start(2, "conversation", "One"), turn_start(3, "conversation", "Two"), decided(5, "decline")];
+    assert_eq!(given, sent);
+}
+
+/// Codex may end a turn before it answers `turn/start`, or name the turn by `turn/started` first; either way the turn
+/// ends as Codex ends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_codex_ends_before_answering_turn_start_ends_as_codex_ended_it() {
+    let early = vec![exchange(json!({"id": 2, "method": "turn/start"}), {
+        let [replied, completed] = reply("turn", "Quick.");
+        [replied, completed, turn_started(2, "turn")]
+    })];
+    let named_first = vec![exchange(json!({"id": 2, "method": "turn/start"}), {
+        let [replied, completed] = reply("turn", "Quick.");
+        [turn_began("turn"), replied, completed, turn_started(2, "turn")]
+    })];
+
+    for exchanges in [early, named_first] {
+        let answered = answering(exchanges, &["Go"], None);
+        let (thread, _) = tokio::time::timeout(Duration::from_secs(10), answered).await.unwrap();
+
+        assert_eq!(conversation(&thread), [(UserMessage, "Go", false), (AssistantText, "Quick.", false)]);
+    }
+}
+
+/// Everything Codex writes of a turn names its conversation too, and what is of another conversation is not this
+/// turn's, even with this turn's id: the item and the end are passed over, and the request declined.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_codex_writes_of_another_conversation_is_not_this_turns() {
+    let elsewhere = |line: Value| of_conversation(line, "elsewhere");
+    let stray = json!({"type": "agentMessage", "id": "stray", "text": "Not yours."});
+    let exchanges = vec![
+        exchange(
+            json!({"id": 2, "method": "turn/start"}),
+            [
+                turn_started(2, "turn"),
+                elsewhere(told("item/completed", "turn", stray)),
+                elsewhere(asks_to_run(4, "turn")),
+            ],
+        ),
+        exchange(decided(4, "decline"), {
+            let [replied, completed] = reply("turn", "Mine.");
+            [elsewhere(turn_completed("turn", "completed")), replied, completed]
+        }),
+    ];
+
+    let (thread, given) = answering(exchanges, &["Go"], None).await;
+
+    assert_eq!(conversation(&thread), [(UserMessage, "Go", false), (AssistantText, "Mine.", false)]);
+    assert_eq!(given, [turn_start(2, "conversation", "Go"), decided(4, "decline")]);
+}
+
+/// A request Codex made before refusing the message is declined, so that nothing of Codex's waits on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_made_before_codex_refuses_the_message_is_declined() {
+    let refused = json!({"id": 2, "error": {"code": -32603, "message": "The thread is busy."}});
+    let exchanges = vec![
+        exchange(json!({"id": 2, "method": "turn/start"}), [asks_to_run(0, "turn"), refused]),
+        exchange(decided(0, "decline"), []),
+    ];
+
+    let (thread, given) = answering(exchanges, &["Go"], None).await;
+
+    assert_eq!(conversation(&thread)[1], (Failure, "Codex did not take this message: The thread is busy.", false));
+    assert_eq!(given, [turn_start(2, "conversation", "Go"), decided(0, "decline")]);
 }
 
 /// A recorded request to run a command shows the command it is about, and allowed, the command runs.

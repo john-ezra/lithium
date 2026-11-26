@@ -22,7 +22,7 @@ use protocol::{
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use serde_json::value::RawValue;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -345,12 +345,20 @@ impl CodexAgent {
 
 /// A turn being followed: its app-server, which is the turn's alone until Codex ends the turn, so that dropping the
 /// turn ends it, and what Codex has said of the turn so far.
+///
+/// Codex names the turn in its answer to `turn/start`, or in `turn/started`, whichever comes first. Until it has,
+/// nothing Codex writes is known to be of this turn, so all of it is held, in order, and judged once the turn is
+/// named. Then what names this turn's conversation and this turn is the turn's; anything else is passed over, and a
+/// request declined, so that nothing of Codex's waits on it.
 struct Following<'t> {
     server: Server,
     turn: &'t mut Turn,
     /// The id of the request that started the turn.
     started: RequestId,
-    translator: Translator,
+    /// What Codex wrote before it named the turn, in order, not yet judged.
+    held: VecDeque<Incoming>,
+    /// The translation of the turn, once Codex has named it.
+    translator: Option<Translator>,
     items: HashMap<String, OpenItem>,
     /// The requests put to the user that Codex waits on, by Codex's id for each: the request's item, and what it
     /// asks.
@@ -367,82 +375,167 @@ struct Followed {
     outcome: Result<(), Unfinished>,
 }
 
+/// How a turn ended, and whether its app-server is still well.
+struct Ending {
+    well: bool,
+    outcome: Result<(), Unfinished>,
+}
+
 impl Following<'_> {
     /// Follows the turn until Codex ends it or the app-server fails, passing on the user's interrupt and answers,
     /// and keeping `conversation`, once Codex has taken the message.
     async fn run(mut self, conversation: &mut Option<String>) -> Followed {
         loop {
-            let line = tokio::select! {
-                line = self.server.adapter.line() => line,
-                action = self.turn.from_user() => {
-                    self.act(action);
-                    continue;
-                }
+            let held = if self.translator.is_some() { self.held.pop_front() } else { None };
+            let incoming = match held {
+                Some(incoming) => incoming,
+                None => match self.next().await {
+                    Ok(Some(incoming)) => incoming,
+                    Ok(None) => continue,
+                    Err(ending) => return self.end(ending),
+                },
             };
-            let line = match line {
-                Ok(Some(line)) => line,
-                Ok(None) | Err(_) => {
-                    let taken = self.translator.turn().is_some();
-                    let words = match taken {
-                        true => "Codex stopped before the turn finished.",
-                        false => "Codex stopped before it said it took this message.",
-                    };
-                    let why = self.server.adapter.stopped(Some(words.to_owned())).await;
-                    return Followed { server: None, outcome: Err(Unfinished::Stopped { why, taken }) };
-                }
-            };
-            match Incoming::read(&line) {
-                Ok(Incoming::Notification(notification)) => {
-                    for step in self.translator.read(notification) {
-                        if let Some(outcome) = self.take(step).await {
-                            return Followed { server: Some(self.server), outcome };
-                        }
-                    }
-                }
-                Ok(Incoming::Response { id, outcome }) if id == self.started => {
-                    let started = match outcome {
-                        Ok(result) => serde_json::from_str::<TurnStartResponse>(result.get()),
-                        Err(error) => {
-                            let mut why = format!("Codex did not take this message: {}", error.message);
-                            if PROTOCOL_ERRORS.contains(&error.code) {
-                                why = format!("{why} {}", versions(self.server.version.as_deref()));
-                            }
-                            let outcome = Err(Unfinished::Failed(TurnFailed(why)));
-                            return Followed { server: Some(self.server), outcome };
-                        }
-                    };
-                    let Ok(started) = started else { return self.unfollowable() };
-                    // Not before: Codex cannot resume a conversation that has no turn yet.
-                    if conversation.as_ref() != Some(&self.server.conversation) {
-                        self.turn.keep(&self.server.conversation);
-                        *conversation = Some(self.server.conversation.clone());
-                    }
-                    if self.interrupted {
-                        self.interrupt = Some(self.server.interrupt(&started.turn.id));
-                    }
-                    self.translator.named(started.turn.id);
-                }
-                Ok(Incoming::Response { id, outcome: Err(_) }) if Some(&id) == self.interrupt.as_ref() => {
-                    eprintln!("nullcoded: Codex refused to interrupt a turn");
-                }
-                Ok(Incoming::Response { .. }) => {}
-                Ok(Incoming::Request { id, request }) => self.ask(id, request).await,
-                Err(Unreadable::Line(error)) => eprintln!("nullcoded: skipped a line from Codex, which is {error}"),
-                Err(Unreadable::Message(error)) => {
-                    eprintln!("nullcoded: Codex wrote a message Null Code cannot follow, which is {error}");
-                    return self.unfollowable();
-                }
+            if let Some(ending) = self.judge(incoming, conversation).await {
+                return self.end(ending);
             }
         }
     }
 
-    /// Ends the turn as one Null Code cannot follow, dropping the app-server, which ends it.
-    fn unfollowable(self) -> Followed {
+    fn end(self, ending: Ending) -> Followed {
+        Followed { server: ending.well.then_some(self.server), outcome: ending.outcome }
+    }
+
+    /// The next message Codex writes, having passed on meanwhile what the user did; `None` if what came was the
+    /// user's, or a line passed over; or how the turn ends, if the app-server stopped or wrote what Null Code cannot
+    /// follow.
+    async fn next(&mut self) -> Result<Option<Incoming>, Ending> {
+        let line = tokio::select! {
+            line = self.server.adapter.line() => line,
+            action = self.turn.from_user() => {
+                self.act(action);
+                return Ok(None);
+            }
+        };
+        let line = match line {
+            Ok(Some(line)) => line,
+            Ok(None) | Err(_) => {
+                let taken = self.translator.is_some();
+                let words = match taken {
+                    true => "Codex stopped before the turn finished.",
+                    false => "Codex stopped before it said it took this message.",
+                };
+                let why = self.server.adapter.stopped(Some(words.to_owned())).await;
+                return Err(Ending { well: false, outcome: Err(Unfinished::Stopped { why, taken }) });
+            }
+        };
+        match Incoming::read(&line) {
+            Ok(incoming) => Ok(Some(incoming)),
+            Err(Unreadable::Line(error)) => {
+                eprintln!("nullcoded: skipped a line from Codex, which is {error}");
+                Ok(None)
+            }
+            Err(Unreadable::Message(error)) => {
+                eprintln!("nullcoded: Codex wrote a message Null Code cannot follow, which is {error}");
+                Err(self.unfollowable())
+            }
+        }
+    }
+
+    /// The turn ends as one Null Code cannot follow, and its app-server is dropped, which ends it.
+    fn unfollowable(&self) -> Ending {
         let why = format!(
             "Codex wrote what Null Code cannot follow, so this turn was stopped. {}",
             versions(self.server.version.as_deref())
         );
-        Followed { server: None, outcome: Err(Unfinished::Failed(TurnFailed(why))) }
+        Ending { well: false, outcome: Err(Unfinished::Failed(TurnFailed(why))) }
+    }
+
+    /// Judges what Codex wrote, returning how the turn ended if it did.
+    async fn judge(&mut self, incoming: Incoming, conversation: &mut Option<String>) -> Option<Ending> {
+        match incoming {
+            Incoming::Response { id, outcome } if id == self.started => return self.answered(outcome, conversation),
+            Incoming::Response { id, outcome: Err(_) } if Some(&id) == self.interrupt.as_ref() => {
+                eprintln!("nullcoded: Codex refused to interrupt a turn");
+            }
+            Incoming::Notification(Notification::TurnStarted(started))
+                if self.translator.is_none() && started.thread_id == self.server.conversation =>
+            {
+                self.name(started.turn.id, conversation);
+            }
+            incoming => {
+                let Some(translator) = &mut self.translator else {
+                    self.held.push_back(incoming);
+                    return None;
+                };
+                match incoming {
+                    Incoming::Notification(notification) => {
+                        for step in translator.read(notification) {
+                            if let Some(outcome) = self.take(step).await {
+                                return Some(Ending { well: true, outcome });
+                            }
+                        }
+                    }
+                    Incoming::Request { id, request } => self.ask(id, request).await,
+                    Incoming::Response { .. } => {}
+                }
+            }
+        }
+        None
+    }
+
+    /// Takes Codex's answer to `turn/start`, returning how the turn ended if it did.
+    fn answered(
+        &mut self,
+        outcome: Result<Box<RawValue>, RpcError>,
+        conversation: &mut Option<String>,
+    ) -> Option<Ending> {
+        let started = match outcome {
+            Ok(result) => serde_json::from_str::<TurnStartResponse>(result.get()),
+            Err(error) => {
+                let mut why = format!("Codex did not take this message: {}", error.message);
+                if PROTOCOL_ERRORS.contains(&error.code) {
+                    why = format!("{why} {}", versions(self.server.version.as_deref()));
+                }
+                self.close();
+                return Some(Ending { well: true, outcome: Err(Unfinished::Failed(TurnFailed(why))) });
+            }
+        };
+        let Ok(started) = started else { return Some(self.unfollowable()) };
+        match &self.translator {
+            None => self.name(started.turn.id, conversation),
+            Some(translator) if translator.turn() == started.turn.id => {}
+            Some(_) => {
+                eprintln!("nullcoded: Codex named one turn by two ids");
+                return Some(self.unfollowable());
+            }
+        }
+        None
+    }
+
+    /// The turn is the one Codex named `turn`, so Codex has taken the message: the conversation is kept, an
+    /// interrupt the user already asked for is sent, and what was held is judged next.
+    fn name(&mut self, turn: String, conversation: &mut Option<String>) {
+        // Not before: Codex cannot resume a conversation that has no turn yet.
+        if conversation.as_ref() != Some(&self.server.conversation) {
+            self.turn.keep(&self.server.conversation);
+            *conversation = Some(self.server.conversation.clone());
+        }
+        if self.interrupted {
+            self.interrupt = Some(self.server.interrupt(&turn));
+        }
+        self.translator = Some(Translator::new(self.server.conversation.clone(), turn));
+    }
+
+    /// Answers every request still open, held or put to the user, as denied, so that nothing of Codex's waits on one.
+    fn close(&mut self) {
+        for incoming in self.held.drain(..) {
+            if let Incoming::Request { id, request } = incoming {
+                turn_away(&mut self.server.adapter, &id, &request);
+            }
+        }
+        for (id, (_, asked)) in self.asked.drain() {
+            self.server.adapter.send(&protocol::answer(&id, &asked.result(Answer::Deny)));
+        }
     }
 
     /// Passes on what the user did. Once the user has interrupted, the requests still open can no longer be answered,
@@ -451,8 +544,7 @@ impl Following<'_> {
         match action {
             FromUser::Interrupt => {
                 self.interrupted = true;
-                if let Some(turn) = self.translator.turn() {
-                    let turn = turn.to_owned();
+                if let Some(turn) = self.translator.as_ref().map(|translator| translator.turn().to_owned()) {
                     self.interrupt = Some(self.server.interrupt(&turn));
                 }
                 for (id, (_, asked)) in self.asked.drain() {
@@ -504,23 +596,28 @@ impl Following<'_> {
             Step::Ended(outcome) => {
                 // Codex has resolved every request of the turn by now; any still open is answered all the same, so
                 // that nothing of Codex's could wait on it.
-                for (id, (_, asked)) in self.asked.drain() {
+                if !self.asked.is_empty() {
                     eprintln!("nullcoded: denied a request still open when Codex's turn ended");
-                    self.server.adapter.send(&protocol::answer(&id, &asked.result(Answer::Deny)));
                 }
+                self.close();
                 return Some(outcome.map_err(|why| Unfinished::Failed(TurnFailed(why))));
             }
         }
         None
     }
 
-    /// Puts Codex's request `id` to the user, or turns it away: one Null Code does not answer, one about another
-    /// turn, and any once the user has interrupted the turn.
+    /// Puts Codex's request `id` to the user, or turns it away: one Null Code does not answer, one of another turn or
+    /// conversation, and any once the user has interrupted the turn.
     async fn ask(&mut self, id: RequestId, request: ServerRequest) {
-        let Some((call, text, detail)) = self.question(&request) else {
-            return turn_away(&mut self.server.adapter, &id, &request);
+        let ours = match (request.scope(), &self.translator) {
+            (Some((conversation, turn)), Some(translator)) => translator.ours(conversation, Some(turn)),
+            _ => false,
         };
-        let Some(asked) = Asked::of(&request).filter(|_| !self.interrupted) else {
+        if request.scope().is_some() && !ours {
+            eprintln!("nullcoded: denied a request of Codex's about another turn or conversation");
+        }
+        let question = self.translator.as_ref().filter(|_| ours).and_then(|translator| question(translator, &request));
+        let (Some((call, text, detail)), Some(asked), false) = (question, Asked::of(&request), self.interrupted) else {
             return turn_away(&mut self.server.adapter, &id, &request);
         };
         let detail = detail.join("\n");
@@ -528,48 +625,44 @@ impl Following<'_> {
         let item = self.turn.ask(&text, call, false, (!detail.is_empty()).then_some(detail.as_str())).await;
         self.asked.insert(id, (item, asked));
     }
+}
 
-    /// What the user is asked of `request`: the tool call it is about, by Codex's id for it, the request in one line,
-    /// and the lines that give it whole; or `None` for a request that is not of this turn, or not put to the user.
-    fn question(&self, request: &ServerRequest) -> Option<(String, String, Vec<String>)> {
-        let ours = |turn: &str| self.translator.turn().is_none_or(|ours| ours == turn);
-        let reason = |reason: &Option<String>| reason.iter().map(|reason| format!("reason: {reason}")).collect();
-        Some(match request {
-            ServerRequest::CommandApproval(asked) if ours(&asked.turn_id) => {
-                let text = match (self.translator.call(&asked.item_id), &asked.command) {
-                    (Some((title, _)), _) => title.to_owned(),
-                    (None, Some(command)) => format!("Run {}", first_line(command)),
-                    (None, None) => "Run a command".to_owned(),
-                };
-                let mut detail: Vec<String> = [("command", &asked.command), ("cwd", &asked.cwd)]
-                    .into_iter()
-                    .filter_map(|(name, value)| Some(format!("{name}: {}", value.as_ref()?)))
-                    .collect();
-                detail.extend::<Vec<_>>(reason(&asked.reason));
-                (asked.item_id.clone(), text, detail)
-            }
-            ServerRequest::FileChangeApproval(asked) if ours(&asked.turn_id) => {
-                let (text, mut detail) = match self.translator.call(&asked.item_id) {
-                    Some((title, changes)) => (title.to_owned(), changes.to_vec()),
-                    None => ("Edit files".to_owned(), Vec::new()),
-                };
-                detail.extend::<Vec<_>>(reason(&asked.reason));
-                (asked.item_id.clone(), text, detail)
-            }
-            ServerRequest::PermissionsApproval(asked) if ours(&asked.turn_id) => {
-                let text = asked.reason.as_deref().map_or("Give Codex more access".to_owned(), first_line);
-                let granted: Value = serde_json::from_str(asked.permissions.get()).expect("read as JSON");
-                let mut detail = vec![format!("permissions: {granted:#}")];
-                detail.extend::<Vec<_>>(reason(&asked.reason));
-                (asked.item_id.clone(), text, detail)
-            }
-            ServerRequest::Other => return None,
-            _ => {
-                eprintln!("nullcoded: denied a request of Codex's about another turn");
-                return None;
-            }
-        })
-    }
+/// What the user is asked of `request`, a request of the turn `translator` translates: the tool call it is about,
+/// by Codex's id for it, the request in one line, and the lines that give it whole; or `None` for a request not put
+/// to the user.
+fn question(translator: &Translator, request: &ServerRequest) -> Option<(String, String, Vec<String>)> {
+    let reason = |reason: &Option<String>| reason.iter().map(|reason| format!("reason: {reason}")).collect();
+    Some(match request {
+        ServerRequest::CommandApproval(asked) => {
+            let text = match (translator.call(&asked.item_id), &asked.command) {
+                (Some((title, _)), _) => title.to_owned(),
+                (None, Some(command)) => format!("Run {}", first_line(command)),
+                (None, None) => "Run a command".to_owned(),
+            };
+            let mut detail: Vec<String> = [("command", &asked.command), ("cwd", &asked.cwd)]
+                .into_iter()
+                .filter_map(|(name, value)| Some(format!("{name}: {}", value.as_ref()?)))
+                .collect();
+            detail.extend::<Vec<_>>(reason(&asked.reason));
+            (asked.item_id.clone(), text, detail)
+        }
+        ServerRequest::FileChangeApproval(asked) => {
+            let (text, mut detail) = match translator.call(&asked.item_id) {
+                Some((title, changes)) => (title.to_owned(), changes.to_vec()),
+                None => ("Edit files".to_owned(), Vec::new()),
+            };
+            detail.extend::<Vec<_>>(reason(&asked.reason));
+            (asked.item_id.clone(), text, detail)
+        }
+        ServerRequest::PermissionsApproval(asked) => {
+            let text = asked.reason.as_deref().map_or("Give Codex more access".to_owned(), first_line);
+            let granted: Value = serde_json::from_str(asked.permissions.get()).expect("read as JSON");
+            let mut detail = vec![format!("permissions: {granted:#}")];
+            detail.extend::<Vec<_>>(reason(&asked.reason));
+            (asked.item_id.clone(), text, detail)
+        }
+        ServerRequest::Other => return None,
+    })
 }
 
 /// Hands `item` the text `content`, or else says in its place why the daemon could not keep it.
@@ -592,7 +685,8 @@ impl Agent for CodexAgent {
                 server,
                 turn,
                 started,
-                translator: Translator::default(),
+                held: VecDeque::new(),
+                translator: None,
                 items: HashMap::new(),
                 asked: HashMap::new(),
                 interrupted: false,
@@ -624,7 +718,7 @@ impl Agent for CodexAgent {
                         eprintln!("nullcoded: turned away a request Codex made while no turn ran");
                         turn_away(&mut server.adapter, &id, &request);
                     }
-                    Ok(Incoming::Notification(Notification::TurnStarted)) => {
+                    Ok(Incoming::Notification(Notification::TurnStarted(_))) => {
                         eprintln!("nullcoded: passed over a turn Codex started by itself");
                     }
                     Ok(_) => {}

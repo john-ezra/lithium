@@ -273,6 +273,16 @@ pub enum ServerRequest {
 }
 
 impl ServerRequest {
+    /// The conversation and the turn the request is of, by Codex's ids for them, if it is one Null Code reads.
+    pub fn scope(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::CommandApproval(asked) => Some((&asked.thread_id, &asked.turn_id)),
+            Self::FileChangeApproval(asked) => Some((&asked.thread_id, &asked.turn_id)),
+            Self::PermissionsApproval(asked) => Some((&asked.thread_id, &asked.turn_id)),
+            Self::Other => None,
+        }
+    }
+
     fn read(method: &str, given: Option<&RawValue>) -> Result<Self, DecodeError> {
         Ok(match method {
             "item/commandExecution/requestApproval" => Self::CommandApproval(params(given)?),
@@ -288,8 +298,9 @@ impl ServerRequest {
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct CommandApprovalParams {
-    pub item_id: String,
+    pub thread_id: String,
     pub turn_id: String,
+    pub item_id: String,
     #[serde(default)]
     pub command: Option<String>,
     #[serde(default)]
@@ -304,8 +315,9 @@ pub struct CommandApprovalParams {
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct FileChangeApprovalParams {
-    pub item_id: String,
+    pub thread_id: String,
     pub turn_id: String,
+    pub item_id: String,
     #[serde(default)]
     pub reason: Option<String>,
 }
@@ -315,8 +327,9 @@ pub struct FileChangeApprovalParams {
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct PermissionsApprovalParams {
-    pub item_id: String,
+    pub thread_id: String,
     pub turn_id: String,
+    pub item_id: String,
     #[serde(default)]
     pub reason: Option<String>,
     /// What Codex asks to be granted, which allowing it grants as asked.
@@ -359,9 +372,9 @@ pub enum Scope {
 #[cfg_attr(test, derive(Serialize))]
 #[cfg_attr(test, serde(tag = "method", content = "params"))]
 pub enum Notification {
-    /// Codex began a turn, which Null Code learns of from the answer to `turn/start` when it is one Null Code began.
+    /// Codex began a turn, which names it, as the answer to `turn/start` does when it is one Null Code began.
     #[cfg_attr(test, serde(rename = "turn/started"))]
-    TurnStarted,
+    TurnStarted(TurnNotification),
     #[cfg_attr(test, serde(rename = "turn/completed"))]
     TurnCompleted(TurnNotification),
     #[cfg_attr(test, serde(rename = "item/started"))]
@@ -383,9 +396,25 @@ pub enum Notification {
 }
 
 impl Notification {
+    /// The conversation the notification is of, and the turn, if it is of one, by Codex's ids for them; or `None` if
+    /// it changes nothing in the conversation.
+    pub fn scope(&self) -> Option<(&str, Option<&str>)> {
+        Some(match self {
+            Self::TurnStarted(told) | Self::TurnCompleted(told) => (&told.thread_id, Some(&told.turn.id)),
+            Self::ItemStarted(told) | Self::ItemCompleted(told) => (&told.thread_id, Some(&told.turn_id)),
+            Self::AgentMessageDelta(told) | Self::ReasoningSummaryTextDelta(told) => {
+                (&told.thread_id, Some(&told.turn_id))
+            }
+            Self::ReasoningSummaryPartAdded(told) => (&told.thread_id, Some(&told.turn_id)),
+            Self::Error(told) => (&told.thread_id, Some(&told.turn_id)),
+            Self::ServerRequestResolved(told) => (&told.thread_id, None),
+            Self::Other => return None,
+        })
+    }
+
     fn read(method: &str, given: Option<&RawValue>) -> Result<Self, DecodeError> {
         Ok(match method {
-            "turn/started" => Self::TurnStarted,
+            "turn/started" => Self::TurnStarted(params(given)?),
             "turn/completed" => Self::TurnCompleted(params(given)?),
             "item/started" => Self::ItemStarted(params(given)?),
             "item/completed" => Self::ItemCompleted(params(given)?),
@@ -399,10 +428,12 @@ impl Notification {
     }
 }
 
-/// Definition `v2/TurnCompletedNotification`.
+/// Definitions `v2/TurnStartedNotification` and `v2/TurnCompletedNotification`.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
 pub struct TurnNotification {
+    pub thread_id: String,
     pub turn: Turn,
 }
 
@@ -441,8 +472,9 @@ pub struct TurnError {
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct ItemNotification {
-    pub item: ThreadItem,
+    pub thread_id: String,
     pub turn_id: String,
+    pub item: ThreadItem,
 }
 
 /// Definition `v2/ThreadItem`, of which Null Code shows these kinds.
@@ -546,8 +578,9 @@ impl McpResult {
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct DeltaNotification {
-    pub item_id: String,
+    pub thread_id: String,
     pub turn_id: String,
+    pub item_id: String,
     pub delta: String,
 }
 
@@ -556,8 +589,9 @@ pub struct DeltaNotification {
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct SummaryPartNotification {
-    pub item_id: String,
+    pub thread_id: String,
     pub turn_id: String,
+    pub item_id: String,
     pub summary_index: i64,
 }
 
@@ -566,8 +600,9 @@ pub struct SummaryPartNotification {
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct ErrorNotification {
-    pub error: TurnError,
+    pub thread_id: String,
     pub turn_id: String,
+    pub error: TurnError,
     /// Whether Codex is trying again, so that the turn goes on.
     pub will_retry: bool,
 }
@@ -577,6 +612,7 @@ pub struct ErrorNotification {
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedNotification {
+    pub thread_id: String,
     pub request_id: RequestId,
 }
 
@@ -890,7 +926,7 @@ mod tests {
 
     /// Every message Null Code reads, with every member it reads, of every kind and status it tells apart.
     fn read() -> Vec<(&'static str, Value, Reader)> {
-        let turn = || "turn".to_owned();
+        let (thread, turn) = (|| "thread".to_owned(), || "turn".to_owned());
         let user_agent = "nullcode/0.172.0 (Linux)".to_owned();
         let mut read: Vec<(&str, Value, Reader)> = vec![
             ("InitializeResponse", value(InitializeResponse { user_agent }), typed::<InitializeResponse>),
@@ -907,20 +943,23 @@ mod tests {
         let reason = || Some("Codex's reason".to_owned());
         let requests = [
             ServerRequest::CommandApproval(CommandApprovalParams {
-                item_id: "item".to_owned(),
+                thread_id: thread(),
                 turn_id: turn(),
+                item_id: "item".to_owned(),
                 command: Some("ls".to_owned()),
                 cwd: Some("/work".to_owned()),
                 reason: reason(),
             }),
             ServerRequest::FileChangeApproval(FileChangeApprovalParams {
-                item_id: "item".to_owned(),
+                thread_id: thread(),
                 turn_id: turn(),
+                item_id: "item".to_owned(),
                 reason: reason(),
             }),
             ServerRequest::PermissionsApproval(PermissionsApprovalParams {
-                item_id: "item".to_owned(),
+                thread_id: thread(),
                 turn_id: turn(),
+                item_id: "item".to_owned(),
                 reason: reason(),
                 permissions: raw(r#"{"network":{"enabled":true}}"#),
             }),
@@ -963,7 +1002,8 @@ mod tests {
         }
         let mut notifications = Vec::new();
         for item in items {
-            let started = value(Notification::ItemStarted(ItemNotification { item, turn_id: turn() }));
+            let started =
+                value(Notification::ItemStarted(ItemNotification { thread_id: thread(), turn_id: turn(), item }));
             let mut completed = started.clone();
             completed["method"] = json!("item/completed");
             notifications.extend([started, completed]);
@@ -971,34 +1011,41 @@ mod tests {
         for status in [TurnStatus::Completed, TurnStatus::Interrupted, TurnStatus::Failed, TurnStatus::InProgress] {
             let error = Some(TurnError { message: "Failed".to_owned() });
             let turn = || Turn { id: "turn".to_owned(), status, error: error.clone() };
-            notifications.push(value(Notification::TurnCompleted(TurnNotification { turn: turn() })));
+            notifications
+                .push(value(Notification::TurnCompleted(TurnNotification { thread_id: thread(), turn: turn() })));
+            notifications
+                .push(value(Notification::TurnStarted(TurnNotification { thread_id: thread(), turn: turn() })));
         }
         let (item_id, delta) = (|| "item".to_owned(), || "Hi".to_owned());
         notifications.extend([
             value(Notification::AgentMessageDelta(DeltaNotification {
-                item_id: item_id(),
+                thread_id: thread(),
                 turn_id: turn(),
+                item_id: item_id(),
                 delta: delta(),
             })),
-            value(Notification::TurnStarted),
             value(Notification::ReasoningSummaryTextDelta(DeltaNotification {
-                item_id: item_id(),
+                thread_id: thread(),
                 turn_id: turn(),
+                item_id: item_id(),
                 delta: delta(),
             })),
             value(Notification::ReasoningSummaryPartAdded(SummaryPartNotification {
-                item_id: item_id(),
+                thread_id: thread(),
                 turn_id: turn(),
+                item_id: item_id(),
                 summary_index: 1,
             })),
             value(Notification::Error(ErrorNotification {
-                error: TurnError { message: "Failed".to_owned() },
+                thread_id: thread(),
                 turn_id: turn(),
+                error: TurnError { message: "Failed".to_owned() },
                 will_retry: false,
             })),
         ]);
         for request_id in [RequestId::Number(0), RequestId::Text("zero".to_owned())] {
-            notifications.push(value(Notification::ServerRequestResolved(ResolvedNotification { request_id })));
+            let resolved = ResolvedNotification { thread_id: thread(), request_id };
+            notifications.push(value(Notification::ServerRequestResolved(resolved)));
         }
         read.extend(
             notifications.into_iter().map(|notification| ("ServerNotification", notification, incoming as Reader)),
