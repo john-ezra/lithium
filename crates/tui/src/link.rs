@@ -12,6 +12,9 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
 
+/// How long the daemon has to say hello once it accepts the connection, which it does at once.
+const HELLO_WITHIN: Duration = Duration::from_secs(5);
+
 /// A connection to the daemon that has exchanged hellos.
 pub struct Link {
     lines: Lines<BufReader<OwnedReadHalf>>,
@@ -27,10 +30,10 @@ impl Link {
     /// Connects to the daemon listening at `path`, if this user's own account runs it. The error says, for the
     /// user, why there is no connection.
     pub async fn connect(path: &Path) -> io::Result<Self> {
-        Self::connect_as(path, LocalUser::current()).await
+        Self::connect_as(path, LocalUser::current(), HELLO_WITHIN).await
     }
 
-    async fn connect_as(path: &Path, user: LocalUser) -> io::Result<Self> {
+    async fn connect_as(path: &Path, user: LocalUser, hello_within: Duration) -> io::Result<Self> {
         let stream = UnixStream::connect(path).await.map_err(|error| match error.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => io::Error::new(
                 error.kind(),
@@ -53,8 +56,21 @@ impl Link {
         let (reader, mut writer) = stream.into_split();
         let mut lines = BufReader::new(reader).lines();
 
-        writer.write_all(&encode(&Hello::current())).await?;
-        let hello: Hello = decode(&next_line(&mut lines).await?).map_err(|error| unreadable(1, error))?;
+        let exchange = async {
+            writer.write_all(&encode(&Hello::current())).await?;
+            next_line(&mut lines).await
+        };
+        let line = tokio::time::timeout(hello_within, exchange).await.map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "the program listening at {} did not say hello within {} seconds, as a daemon does at once",
+                    path.display(),
+                    hello_within.as_secs_f32()
+                ),
+            )
+        })??;
+        let hello: Hello = decode(&line).map_err(|error| unreadable(1, error))?;
         if !hello.is_compatible() {
             return Err(io::Error::other(format!(
                 "the daemon speaks protocol {}, and this nullcode speaks {PROTOCOL_VERSION}",
@@ -167,8 +183,9 @@ mod tests {
         let expected = LocalUser(LocalUser::current().0.wrapping_add(1));
 
         // A client that trusted the listener would wait forever for a hello it never sends.
-        let link = runtime
-            .block_on(async { tokio::time::timeout(Duration::from_secs(2), Link::connect_as(&path, expected)).await });
+        let link = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), Link::connect_as(&path, expected, HELLO_WITHIN)).await
+        });
 
         let refused = link.expect("the interface refused at once").err().map(|error| error.kind());
         assert_eq!(refused, Some(io::ErrorKind::PermissionDenied));
@@ -178,5 +195,26 @@ mod tests {
             connection.read_to_end(&mut received).unwrap();
         }
         assert!(received.is_empty(), "the interface sent {:?}", String::from_utf8_lossy(&received));
+    }
+
+    /// A daemon says hello as soon as it accepts, so a listener that accepts and says nothing is stuck or no daemon,
+    /// and waiting on it would leave the interface hanging with nothing on the screen.
+    #[test]
+    fn the_interface_gives_up_on_a_listener_that_accepts_and_never_says_hello_and_says_so() {
+        let directory = TestDirectory(std::env::temp_dir().join(format!("nullcode-hello-test-{}", std::process::id())));
+        std::fs::DirBuilder::new().mode(0o700).create(&directory.0).unwrap();
+        let path = directory.0.join("nullcoded.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let within = Duration::from_millis(200);
+
+        let link = runtime.block_on(async {
+            tokio::time::timeout(within * 10, Link::connect_as(&path, LocalUser::current(), within)).await
+        });
+        drop(listener);
+
+        let error = link.expect("the interface gave up in time").err().expect("the interface took the listener");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+        assert!(error.to_string().contains("did not say hello within 0.2 seconds"), "{error}");
     }
 }
