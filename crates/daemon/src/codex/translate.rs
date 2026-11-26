@@ -77,10 +77,16 @@ impl Text {
     }
 
     /// Shows the rest of `whole`, the item's whole text, and ends it. A whole text that does not go on from what was
-    /// shown cannot be shown by adding to it, and then what was shown stands.
+    /// streamed is shown whole if nothing was shown yet; once something was, it cannot be shown by adding to it, and
+    /// what was shown stands.
     fn settle(mut self, key: &str, whole: &str, steps: &mut Vec<Step>) {
-        if let Some(rest) = whole.strip_prefix(self.shown.as_str()) {
-            self.show(key, rest, steps);
+        match whole.strip_prefix(self.shown.as_str()) {
+            Some(rest) => self.show(key, rest, steps),
+            None if !self.started => {
+                self.shown.clear();
+                self.show(key, whole, steps);
+            }
+            None => eprintln!("nullcoded: kept what Codex streamed of an item whose whole text differs from it"),
         }
         if self.started {
             steps.push(Step::Complete { key: key.to_owned() });
@@ -360,6 +366,32 @@ mod tests {
         );
 
         assert_eq!(steps, []);
+    }
+
+    /// What streamed of an item is only a draft of its whole text. Whitespace alone was never shown, so the whole text
+    /// is; text that was shown stands, since what is shown is only ever added to.
+    #[test]
+    fn a_whole_text_that_does_not_go_on_from_what_streamed_is_shown_if_nothing_was_and_else_left_as_shown() {
+        let mut translator = named();
+        let steps = read_all(
+            &mut translator,
+            vec![
+                delta("item/agentMessage/delta", "m", "\n "),
+                item("item/completed", json!({"type": "agentMessage", "id": "m", "text": "Hello"})),
+                delta("item/reasoning/summaryTextDelta", "r", "**Planning**"),
+                item("item/completed", json!({"type": "reasoning", "id": "r", "summary": ["**Plan**"]})),
+            ],
+        );
+
+        assert_eq!(
+            steps,
+            [
+                start("m", ItemKind::AssistantText, "Hello"),
+                complete("m"),
+                start("r", ItemKind::Thinking, "**Planning**"),
+                complete("r")
+            ]
+        );
     }
 
     /// Each part of a reasoning summary follows the last after a blank line, in one item of thinking.
