@@ -32,21 +32,21 @@ fn main() -> ExitCode {
     };
     let root = parent.join(format!("nullcode-measure-{}", std::process::id()));
     println!("Bytes written to disk are {}.\n", counter::DESCRIPTION);
-    let loads: [(&str, &str, Box<dyn Fn() -> Box<dyn Agent>>, usize); 2] = [
-        (
-            "built-in",
-            "The built-in test agent, 100 turns of its one short reply streamed a word every 40 ms",
-            Box::new(|| Box::new(TestAgent::default())),
-            100,
-        ),
-        (
-            "working",
-            "A working agent, 40 turns of long replies streamed at 65 pieces a second, with long outputs every third turn, short ones every fourth, and one of three screenshots every fifth",
-            Box::new(|| Box::new(Working::default())),
-            40,
-        ),
+    let loads = [
+        Load {
+            name: "built-in",
+            description: "The built-in test agent, 100 turns of its one short reply streamed a word every 40 ms",
+            agent: || Box::new(TestAgent::default()),
+            turns: 100,
+        },
+        Load {
+            name: "working",
+            description: "A working agent, 40 turns of long replies streamed at 65 pieces a second, with long outputs every third turn, short ones every fourth, and one of three screenshots every fifth",
+            agent: || Box::new(Working::default()),
+            turns: 40,
+        },
     ];
-    for (name, description, agent, turns) in loads {
+    for Load { name, description, agent, turns } in loads {
         let directory = root.join(name);
         let measured = measure(&directory, agent(), turns);
         let _ = std::fs::remove_dir_all(&directory);
@@ -61,6 +61,13 @@ fn main() -> ExitCode {
     }
     let _ = std::fs::remove_dir_all(&root);
     ExitCode::SUCCESS
+}
+
+struct Load {
+    name: &'static str,
+    description: &'static str,
+    agent: fn() -> Box<dyn Agent>,
+    turns: usize,
 }
 
 struct Measurement {
