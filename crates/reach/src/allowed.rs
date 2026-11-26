@@ -5,8 +5,9 @@
 //! the program wrote it, by where it really leads, and by where each link the kernel reads on the way lies. An open
 //! is judged a fourth way, by the file the kernel opened. A call that only looks at a path may also look at any
 //! directory on the way to a place a rule allows, and at nothing else there. Everything else a program can reach is
-//! judged by [`Allowed::judge`] alone: Unix sockets, and of their addresses only the daemon's own; no other program;
-//! no call the call table refuses; and nothing the observer cannot see.
+//! judged by [`Allowed::judge`] alone: Unix sockets, and of their addresses only the daemon's own; no other program
+//! than those the daemon [starts](Places::started); no call the call table refuses; and nothing the observer cannot
+//! see.
 
 use crate::reach::{Address, Named, Opened, Reach};
 use std::collections::HashSet;
@@ -28,6 +29,8 @@ pub struct Places {
     pub folder: PathBuf,
     /// The programs observed.
     pub programs: Vec<PathBuf>,
+    /// The programs the daemon starts, where it finds them: the user's own `git`.
+    pub started: Vec<PathBuf>,
 }
 
 pub struct Allowed {
@@ -35,6 +38,8 @@ pub struct Allowed {
     /// Every directory on the way to a place a rule allows.
     on_the_way: HashSet<PathBuf>,
     socket: PathBuf,
+    /// Where each program the daemon starts really is.
+    started: Vec<PathBuf>,
 }
 
 struct Rule {
@@ -87,11 +92,27 @@ impl Allowed {
     /// in are read from the system.
     pub fn new(places: &Places) -> io::Result<Self> {
         let mut libraries = Vec::new();
-        for program in &places.programs {
+        for program in places.programs.iter().chain(&places.started) {
             libraries.extend(libraries_of(program)?);
         }
-        let programs = places.programs.iter().flat_map(|program| on_the_way_to(program)).collect();
+        let programs =
+            places.programs.iter().chain(&places.started).flat_map(|program| on_the_way_to(program)).collect();
+        let started = places
+            .started
+            .iter()
+            .map(|program| crate::observe::walk(std::process::id() as libc::pid_t, program).0)
+            .collect();
         let group = control_group()?;
+        // Where git looks for them when no setting says otherwise, and, for each there, every link on the way to it
+        // and where it leads.
+        let git_settings = [".gitconfig", ".config/git/config", ".config/git/ignore", ".config/git/attributes"]
+            .map(|file| places.home.join(file))
+            .into_iter()
+            .flat_map(|file| match file.canonicalize() {
+                Ok(_) => on_the_way_to(&file),
+                Err(_) => vec![file],
+            })
+            .collect();
         let mut socket = vec![places.socket.clone()];
         socket.extend(places.socket.parent().map(Path::to_owned));
         let rules = vec![
@@ -113,7 +134,13 @@ impl Allowed {
             Rule {
                 covers: Covers::Each(programs),
                 verdict: Verdict::Allowed,
-                reason: "the programs themselves, which the kernel maps to run them",
+                reason: "the programs themselves, and those the daemon starts, which the kernel maps to run them",
+            },
+            Rule {
+                covers: Covers::Each(git_settings),
+                verdict: Verdict::Allowed,
+                reason: "the user's own settings for git, and the files of names it ignores and of attributes it gives \
+                         paths, which the daemon's git reads as the user's git does",
             },
             Rule {
                 covers: Covers::Under(places.home.clone()),
@@ -125,6 +152,27 @@ impl Allowed {
                 covers: Covers::Each(libraries),
                 verdict: Verdict::Allowed,
                 reason: "the shared libraries the programs are linked against, as the dynamic loader finds them",
+            },
+            Rule {
+                covers: Covers::Each(vec!["/dev/null".into()]),
+                verdict: Verdict::Allowed,
+                reason: "the empty device, which the daemon gives git as its input, having none to give",
+            },
+            Rule {
+                covers: Covers::Each(vec!["/etc/gitconfig".into(), "/etc/gitattributes".into()]),
+                verdict: Verdict::Allowed,
+                reason: "the system's settings for git, and its file of the attributes git gives paths, which git \
+                         reads before the user's",
+            },
+            Rule {
+                covers: Covers::Each(on_the_way_to(Path::new("/etc/localtime"))),
+                verdict: Verdict::Allowed,
+                reason: "the system's time zone, which git reads to say in a branch's log when it was made",
+            },
+            Rule {
+                covers: Covers::Each(vec!["/usr/share/locale".into()]),
+                verdict: Verdict::Looks,
+                reason: "where git's translations are, which it looks for as it starts",
             },
             Rule {
                 covers: Covers::Each(vec!["/etc/ld.so.cache".into()]),
@@ -166,7 +214,7 @@ impl Allowed {
                 reason: "which processors are online, which glibc reads when it counts them",
             },
         ];
-        let mut allowed = Self { rules, on_the_way: HashSet::new(), socket: places.socket.clone() };
+        let mut allowed = Self { rules, on_the_way: HashSet::new(), socket: places.socket.clone(), started };
         let places: Vec<PathBuf> = allowed
             .rules
             .iter()
@@ -200,7 +248,8 @@ impl Allowed {
                 self.judge_links(path)
             }
             Reach::Address { .. } => Some("the only address allowed is the daemon's own socket".to_owned()),
-            Reach::Exec { .. } => Some("the conversation starts no other program".to_owned()),
+            Reach::Exec { path } if self.started.contains(&path.leads_to) => self.judge_named(path, false),
+            Reach::Exec { .. } => Some("the conversation starts no other program than the daemon's git".to_owned()),
             Reach::Refused { why, .. } => Some((*why).to_owned()),
             Reach::Unseen { .. } => Some("what it reached cannot be seen, so it cannot be allowed".to_owned()),
         }
@@ -358,6 +407,7 @@ mod tests {
             socket: "/run/test/nullcoded.sock".into(),
             folder: folder.into(),
             programs: Vec::new(),
+            started: Vec::new(),
         })
         .unwrap()
     }
@@ -398,6 +448,20 @@ mod tests {
         assert!(allowed.judge(&open(plain("/home/user/Projects/other/notes"))).is_some());
     }
 
+    /// The daemon's git reads the user's own settings for git, as the user's git does, and nothing else beside them.
+    #[test]
+    fn the_users_git_settings_are_allowed_in_the_home_directory_and_nothing_beside_them_is() {
+        let allowed = allowed("/home/user", "/home/user/.local/state/nullcode", "/srv/project");
+
+        for settings in ["/home/user/.gitconfig", "/home/user/.config/git/config", "/home/user/.config/git/ignore"] {
+            assert_eq!(allowed.judge(&open(plain(settings))), None, "{settings}");
+        }
+        for beside in ["/home/user/.git-credentials", "/home/user/.config/git/credentials", "/home/user/.config/git"] {
+            let why = allowed.judge(&open(plain(beside)));
+            assert!(why.as_ref().is_some_and(|why| why.contains("home directory")), "{beside} was judged {why:?}");
+        }
+    }
+
     #[test]
     fn a_path_is_judged_by_where_it_leads_and_each_link_on_its_way_as_well_as_by_its_name() {
         let allowed = allowed("/home/user", "/var/state", "/srv/project");
@@ -420,7 +484,7 @@ mod tests {
             assert_eq!(allowed.judge(&look(on_the_way)), None, "{on_the_way}");
         }
         assert!(allowed.judge(&open(plain("/home/user"))).is_some());
-        assert!(allowed.judge(&look("/home/user/.config")).is_some());
+        assert!(allowed.judge(&look("/home/user/.ssh")).is_some());
         let made = Reach::Path { call: "mkdir", path: plain("/home/user/.local"), looks: false };
         assert!(allowed.judge(&made).is_some());
     }
@@ -440,6 +504,7 @@ mod tests {
             socket: "/run/test/nullcoded.sock".into(),
             folder: "/srv/project".into(),
             programs: vec![named.clone()],
+            started: Vec::new(),
         })
         .unwrap();
         let (leads_to, links) = crate::observe::walk(std::process::id() as libc::pid_t, &named);

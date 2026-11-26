@@ -1,5 +1,5 @@
 use nullcode_protocol::{local_socket_path, log_panics_by_place_only};
-use nullcoded::{Agents, Claude, LocalSocket, Store, TestAgent, serve, state_directory};
+use nullcoded::{Agents, Claude, Git, LocalSocket, Store, TestAgent, serve, state_directory};
 use std::process::ExitCode;
 use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
@@ -37,7 +37,7 @@ async fn main() -> ExitCode {
     };
     let claude = Claude::installed();
     tokio::select! {
-        result = serve(socket, store.clone(), agents(&claude)) => {
+        result = serve(socket, store.clone(), agents(&claude), Git::installed()) => {
             let Err(error) = result;
             eprintln!("nullcoded: cannot read the stored threads: {error}");
             return ExitCode::FAILURE;

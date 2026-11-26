@@ -1,8 +1,8 @@
 //! Every system call Null Code's programs may make, and how each is judged. A call this table does not list is
 //! refused, whatever it is, so a call the kernel adds later is refused until a rule here says what it does.
 //!
-//! The calls allowed outright are the ones the daemon and the interface are seen to make in a conversation, each
-//! listed for what it does: it reaches nothing outside what the process already holds. Every call that names a path
+//! The calls allowed outright are the ones the daemon, the interface, and the git the daemon starts are seen to make
+//! in a conversation, each listed for what it does: it reaches nothing outside what the process already holds. Every call that names a path
 //! or an address is listed to be judged by what it names, against the rules in `allowed.rs`.
 
 use libc::c_long;
@@ -30,6 +30,8 @@ pub(crate) enum Treatment {
     Start(Flags),
     /// Acts on the process or thread in argument `pid`: allowed for this process and its own threads.
     OwnProcess { pid: usize },
+    /// Acts on the process in argument `pid`: allowed for a process this one started.
+    OwnChild { pid: usize },
     /// Makes the request in its second argument of the descriptor in its first: allowed only for those [`REQUESTS`]
     /// lists, which are a terminal's, and only of a terminal, as the descriptor really is, since the same number
     /// can mean another thing to another device.
@@ -88,10 +90,15 @@ pub(crate) const REQUESTS: &[u32] = &[
     libc::TIOCGWINSZ as u32,
 ];
 
+/// The requests by which a C library asks whether a descriptor is a terminal, which only read its settings: allowed
+/// of a pipe too, which has none and says so, as git asks of the pipes the daemon gives it for its output.
+pub(crate) const ASKS_IF_TERMINAL: &[u32] = &[libc::TCGETS as u32, libc::TCGETS2 as u32];
+
 /// The commands allowed of a descriptor the program holds.
 const COMMANDS: &[u32] = &[
-    // Reads whether the descriptor is closed when a program starts.
+    // Reads and changes whether the descriptor is closed when a program starts.
     libc::F_GETFD as u32,
+    libc::F_SETFD as u32,
     // Reads and changes how it is read and written, as without waiting. Asking there to be signalled when it is
     // ready signals no process until one is named, which only the refused `F_SETOWN` and `F_SETOWN_EX` do.
     libc::F_GETFL as u32,
@@ -134,8 +141,8 @@ calls! {
         => Contained;
     #[cfg(target_arch = "x86_64")]
     SYS_arch_prctl => Contained;
-    // Its own signals.
-    SYS_rt_sigaction | SYS_rt_sigprocmask | SYS_rt_sigreturn | SYS_sigaltstack => Contained;
+    // Its own signals, and a timer that signals it, as git's to say how far a long checkout has come.
+    SYS_rt_sigaction | SYS_rt_sigprocmask | SYS_rt_sigreturn | SYS_sigaltstack | SYS_setitimer => Contained;
     // Descriptors it holds: reading and writing them, syncing them to disk, waiting on them, and making new ones
     // that name nothing, a pipe, an event counter, and a waiting list.
     SYS_read | SYS_write | SYS_writev | SYS_lseek | SYS_close | SYS_fstat | SYS_getdents64 | SYS_fsync
@@ -143,14 +150,24 @@ calls! {
         | SYS_epoll_pwait | SYS_epoll_pwait2 => Contained;
     #[cfg(target_arch = "x86_64")]
     SYS_poll | SYS_epoll_wait => Contained;
+    // Descriptors it holds, again under another number, as a process about to start git sets its input and output.
+    SYS_dup | SYS_dup3 => Contained;
+    #[cfg(target_arch = "x86_64")]
+    SYS_dup2 => Contained;
     // Sockets it holds: listening and accepting on one bound already, and receiving, and its options. Listening on
     // one not yet bound gives an Internet socket an address of the kernel's choosing, but making one is refused.
     SYS_listen | SYS_accept4 | SYS_recvfrom | SYS_getsockopt | SYS_shutdown => Contained;
     // Time, randomness, and which user it runs as.
     SYS_clock_nanosleep | SYS_getrandom | SYS_geteuid => Contained;
+    // The directory it works in, which git asks for as it finds its repository, and its own process's number.
+    SYS_getcwd | SYS_getpid => Contained;
 
     // Which processors it may run on, and its own limits.
     SYS_sched_getaffinity | SYS_prlimit64 => OwnProcess { pid: 0 };
+    // A descriptor that stands for a process it started, git, by which it learns when that ends.
+    SYS_pidfd_open => OwnChild { pid: 0 };
+    // Waiting for a process it started to end, as no process can wait for one it did not.
+    SYS_wait4 | SYS_waitid => Contained;
     SYS_ioctl => TerminalRequest;
     SYS_fcntl => Listed { argument: 1, what: "command", listed: COMMANDS };
     SYS_prctl => Listed { argument: 0, what: "option", listed: OPTIONS };

@@ -51,9 +51,11 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                 };
                 number += 1;
                 let opened = match decode(&line).map_err(|error| unreadable(number, error))? {
-                    ClientMessage::Start { agent, folder } => daemon.start(agent.as_deref(), &folder).await,
+                    ClientMessage::Start { agent, folder, worktree } => {
+                        daemon.start(agent.as_deref(), &folder, worktree.as_ref()).await
+                    }
                     ClientMessage::Open { thread: id } => {
-                        daemon.thread(id).ok_or_else(|| format!("this daemon has no thread {}", id.0))
+                        daemon.open_thread(id).ok_or_else(|| format!("this daemon has no thread {}", id.0))
                     }
                     ClientMessage::List => {
                         let answer = if listing {
@@ -62,6 +64,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                             listing = true;
                             let (threads, changes) = daemon.list();
                             followed.spawn(follow_list(daemon.clone(), changes, outbox.clone()));
+                            daemon.read_heads();
                             DaemonMessage::List { agents: daemon.agents(), threads }
                         };
                         writer.write_all(&encode(&answer)).await?;
@@ -169,7 +172,8 @@ mod tests {
     #[tokio::test]
     async fn a_client_line_that_cannot_be_read_is_reported_by_where_and_how_never_by_what_it_holds() {
         let directory = TestDirectory::new();
-        let daemon = Arc::new(Daemon::open(Store::open(&directory.0).unwrap(), Agents::new()).unwrap());
+        let git = crate::git::Git::with_settings("/dev/null");
+        let daemon = Arc::new(Daemon::open(Store::open(&directory.0).unwrap(), Agents::new(), git).unwrap());
         let damaged = [
             r#"{"type":"MARKER-7Q"}"#,
             r#"{"type":"send","thread":"MARKER-7Q","text":"x"}"#,

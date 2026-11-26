@@ -5,7 +5,7 @@
 use nullcode_protocol::{
     ClientMessage, DaemonMessage, Hello, Thread, ThreadEvent, ThreadId, ThreadSummary, decode, encode,
 };
-use nullcoded::{Agents, LocalSocket, Store, serve};
+use nullcoded::{Agents, Git, LocalSocket, Store, serve};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -44,7 +44,12 @@ impl Drop for SocketPath {
 pub fn start_daemon(path: &SocketPath, agents: Agents) {
     let socket = LocalSocket::bind(&path.0).expect("bind the socket");
     let store = Store::open(&path.state()).expect("open the state");
-    tokio::spawn(serve(socket, store, agents));
+    tokio::spawn(serve(socket, store, agents, isolated_git()));
+}
+
+/// The `git` a test's daemon runs, which reads no one's settings, so that no test reads or depends on the user's.
+pub fn isolated_git() -> Git {
+    Git::with_settings("/dev/null")
 }
 
 /// A daemon in a runtime of its own, so that ending the run ends everything the daemon started, as the end of its
@@ -59,7 +64,7 @@ impl Run {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let store = Store::open(&path.state()).expect("open the state");
         let socket = runtime.block_on(async { LocalSocket::bind(&path.0) }).expect("bind the socket");
-        runtime.spawn(serve(socket, store.clone(), agents));
+        runtime.spawn(serve(socket, store.clone(), agents, isolated_git()));
         Self { runtime, store }
     }
 
@@ -116,7 +121,8 @@ impl Client {
 
     /// Starts a thread on this connection.
     pub async fn start(&mut self, agent: &str, folder: &str) -> Thread {
-        self.send(ClientMessage::Start { agent: Some(agent.to_owned()), folder: folder.to_owned() }).await;
+        self.send(ClientMessage::Start { agent: Some(agent.to_owned()), folder: folder.to_owned(), worktree: None })
+            .await;
         self.opened().await
     }
 

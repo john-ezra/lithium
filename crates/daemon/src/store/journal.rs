@@ -324,7 +324,7 @@ mod tests {
 
     /// Thread 1's journal over a file whose writes go wrong as `faults` say.
     fn failing_journal(directory: &TestDirectory, store: &Store, faults: Vec<Fault>) -> (Journal, Shared) {
-        drop(store.create("test", "/").unwrap());
+        drop(store.create("test", "/", None).unwrap());
         let path = directory.thread_file(1);
         let file = File::options().append(true).open(&path).unwrap();
         let whole = file.metadata().unwrap().len();
@@ -442,7 +442,7 @@ mod tests {
     async fn appends_to_one_item_are_stored_as_one_change_never_one_per_append_or_a_copy_of_the_item() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let journal = store.create("test", "/").unwrap().journal;
+        let journal = store.create("test", "/", None).unwrap().journal;
         let pieces: Vec<String> = (0..40).map(|n| format!("piece{n} ")).collect();
 
         journal.record(&ThreadEvent::ItemStarted {
@@ -470,7 +470,7 @@ mod tests {
     async fn a_long_stream_reaches_the_file_a_run_at_a_time_while_it_streams() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let journal = store.create("test", "/").unwrap().journal;
+        let journal = store.create("test", "/", None).unwrap().journal;
 
         // A piece every 300 milliseconds for three seconds, so no piece falls due with a run's end.
         for n in 0..10 {
@@ -487,7 +487,7 @@ mod tests {
     async fn appends_to_another_item_end_the_run_before_them() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let journal = store.create("test", "/").unwrap().journal;
+        let journal = store.create("test", "/", None).unwrap().journal;
 
         for event in [appended(0, "a"), appended(0, "b"), appended(1, "c"), appended(0, "d")] {
             journal.record(&event);
@@ -501,7 +501,7 @@ mod tests {
     async fn closing_the_store_writes_what_was_held_back_and_records_nothing_after() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let journal = store.create("test", "/").unwrap().journal;
+        let journal = store.create("test", "/", None).unwrap().journal;
         journal.record(&appended(0, "held back"));
 
         store.close();

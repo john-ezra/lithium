@@ -24,6 +24,7 @@
 //! - `open-in-root <directory> <path>`: opens a path resolved as if the directory were the root;
 //! - `control <request>`: makes the device request of that number of standard input;
 //! - `ask-about <pid>`: asks which processors the process numbered `pid` may run on;
+//! - `pidfd-open <pid>`: makes a descriptor that stands for the process numbered `pid`;
 //! - `fcntl <command>`: gives standard input the descriptor command of that number, with 0;
 //! - `wait-without-poll`: waits on nothing, without waiting, with the calls 64-bit ARM has in place of `poll` and
 //!   `epoll_wait`;
@@ -35,7 +36,6 @@
 //! - `in-thread <act>`: does `<act>` on a new thread;
 //! - `in-child <act>`: does `<act>` in a new process, this program again.
 
-use std::io::Read;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
@@ -101,6 +101,11 @@ fn perform(act: &[String]) -> Result<(), String> {
             // SAFETY: a request with no argument; one standard input does not take does nothing but fail.
             unsafe { libc::ioctl(0, request as _, 0) };
         }
+        [verb, pid] if verb == "pidfd-open" => {
+            let pid = parse_number(pid)? as libc::pid_t;
+            // SAFETY: a call with no pointers, whose descriptor, if it makes one, ends with the program.
+            unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        }
         [verb, pid] if verb == "ask-about" => {
             let pid = parse_number(pid)? as libc::pid_t;
             // SAFETY: the set is written by the kernel and sized for the call.
@@ -152,21 +157,8 @@ fn perform(act: &[String]) -> Result<(), String> {
             return std::thread::spawn(move || perform(&act)).join().map_err(|_| "the thread panicked")?;
         }
         [verb, act @ ..] if verb == "in-child" => {
-            // Waiting for a process, and moving a descriptor onto another, are calls no rule lists, and the observer
-            // would end the child at either before the child acts. So the child keeps the end of a pipe it inherits
-            // as it is, and the pipe ends when the child does.
-            let mut ends = [0; 2];
-            // SAFETY: the call writes the two descriptors it makes.
-            if unsafe { libc::pipe2(ends.as_mut_ptr(), 0) } != 0 {
-                return Err(std::io::Error::last_os_error().to_string());
-            }
-            // SAFETY: both descriptors were just made and nothing else owns them.
-            let (mut read, written) =
-                unsafe { (std::fs::File::from_raw_fd(ends[0]), std::fs::File::from_raw_fd(ends[1])) };
             let program = std::env::current_exe().map_err(|error| error.to_string())?;
-            std::process::Command::new(program).args(act).spawn().map_err(|error| error.to_string())?;
-            drop(written);
-            read.read_to_end(&mut Vec::new()).map_err(|error| error.to_string())?;
+            std::process::Command::new(program).args(act).status().map_err(|error| error.to_string())?;
         }
         _ => return Err(format!("no such act: {act:?}")),
     }

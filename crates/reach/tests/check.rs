@@ -41,6 +41,7 @@ impl Probed {
             socket: directory.join("run/nullcoded.sock"),
             folder: directory.join("folder"),
             programs: vec![PROBE.into()],
+            started: Vec::new(),
         };
         Self { places, directory, secret }
     }
@@ -226,13 +227,15 @@ fn a_planted_look_at_a_file_in_the_home_directory_fails_the_check() {
 #[test]
 fn looking_at_a_working_directory_in_the_home_directory_by_an_empty_path_fails_the_check() {
     let probed = Probed::new("empty-path");
+    // The home directory itself is on the way to the user's settings for git, which may be looked at.
+    let inner = probed.places.home.join("inner");
+    std::fs::create_dir(&inner).unwrap();
 
     let mut looking = probe(&["look-at-working-directory"]);
-    looking.current_dir(&probed.places.home);
+    looking.current_dir(&inner);
     let (_, breaches) = probed.observe(looking);
 
-    let home = probed.places.home.display();
-    assert!(reported(&breaches, &format!("statx {home}: ")), "the look passed: {breaches:#?}");
+    assert!(reported(&breaches, &format!("statx {}: ", inner.display())), "the look passed: {breaches:#?}");
 }
 
 #[test]
@@ -487,6 +490,31 @@ fn asking_about_another_process_fails_the_check() {
     let (_, breaches) = probed.run(&["ask-about", "1"]);
 
     assert!(reported(&breaches, "sched_getaffinity on process 1"), "asking about process 1 passed: {breaches:#?}");
+}
+
+#[test]
+fn a_descriptor_for_a_process_the_program_did_not_start_fails_the_check() {
+    let probed = Probed::new("pidfd");
+
+    let (_, breaches) = probed.run(&["pidfd-open", "1"]);
+
+    assert!(reported(&breaches, "pidfd_open on process 1"), "the descriptor for process 1 passed: {breaches:#?}");
+}
+
+/// A C library asks whether a descriptor is a terminal by reading its settings, as git does of the pipe its output
+/// goes to; of a pipe, that is all a terminal's request may do.
+#[test]
+fn asking_whether_a_pipe_is_a_terminal_passes_and_any_other_terminal_request_of_it_fails() {
+    let probed = Probed::new("pipe");
+    let mut breaches = Vec::new();
+    for request in [libc::TCGETS, libc::TCGETS2, libc::TIOCGWINSZ] {
+        let mut asking = probe(&["control", &format!("{request:#x}")]);
+        asking.stdin(std::process::Stdio::piped());
+        breaches.push(probed.observe(asking).1);
+    }
+
+    assert!(breaches[0].is_empty() && breaches[1].is_empty(), "asking was refused: {breaches:#?}");
+    assert!(reported(&breaches[2], "not a terminal"), "the size of a pipe was asked: {:#?}", breaches[2]);
 }
 
 #[test]

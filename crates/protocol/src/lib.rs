@@ -2,8 +2,9 @@
 //!
 //! A connection carries one JSON message per line in each direction ([`encode`], [`decode`]). Each side's first
 //! line is a [`Hello`] naming its protocol version, and a side that cannot speak the other's version closes the
-//! connection. After that the client sends [`ClientMessage`]s. A [`ClientMessage::Start`] asks for a new thread
-//! and a [`ClientMessage::Open`] for one the daemon already has, and the daemon answers either with the thread as
+//! connection. After that the client sends [`ClientMessage`]s. A [`ClientMessage::Start`] asks for a new thread, in
+//! its folder or in a new Git worktree the daemon makes for it, and a [`ClientMessage::Open`] for one the daemon
+//! already has, and the daemon answers either with the thread as
 //! [`DaemonMessage::Opened`], then a [`DaemonMessage::Event`] for each change to it; applying those events in order
 //! with [`Thread::apply`] keeps a copy of the thread equal to the daemon's. A message the user sends waits in
 //! [`Thread::waiting`] until the turns before it complete, and joins the conversation when its own turn starts, so
@@ -18,7 +19,7 @@
 //! daemon may send a fresh [`DaemonMessage::Snapshot`] of a thread at any time, which replaces the client's copy.
 //!
 //! A [`ClientMessage::List`] asks for every thread the daemon has, each as a [`ThreadSummary`]: what it is about, where
-//! it works, on which agent, and where it stands. The daemon answers with the list as [`DaemonMessage::List`], which
+//! it works, on which agent and which branch, and where it stands. The daemon answers with the list as [`DaemonMessage::List`], which
 //! also names the agents a thread can start on, then a
 //! [`DaemonMessage::Listed`] for each thread that starts and each change to a thread's summary, so a client keeps a
 //! list of hundreds of threads current without following any of them.
@@ -42,7 +43,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,8 +69,15 @@ pub enum ClientMessage {
     /// Starts a thread answered by the agent the daemon knows by the name `agent`, or by the daemon's first agent
     /// if it names none, working in `folder`, an absolute path on the daemon's machine. The daemon answers each
     /// start, open, and list, in the order they were sent, with [`DaemonMessage::Opened`] or [`DaemonMessage::List`],
-    /// or with [`DaemonMessage::Refused`].
-    Start { agent: Option<String>, folder: String },
+    /// or with [`DaemonMessage::Refused`]. With `worktree`, the thread works in a new worktree of the repository
+    /// `folder` is in, which the daemon makes for it, and a start that cannot make one is refused, leaving nothing
+    /// behind.
+    Start {
+        agent: Option<String>,
+        folder: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<NewWorktree>,
+    },
     /// Follows the thread the daemon has as `thread`, as a start follows the thread it starts. A connection follows
     /// a thread once: opening one it already follows is refused, and its events go on arriving once each.
     Open { thread: ThreadId },
@@ -91,6 +99,23 @@ pub enum ClientMessage {
     /// answer: the answer reaches the agent and every client, as [`ThreadEvent::Answered`]. An answer to a request
     /// that has ended, or whose turn the user has interrupted, changes nothing.
     Answer { thread: ThreadId, item: ItemId, answer: Answer },
+}
+
+/// A new Git worktree for a thread to start in, on a new branch from the commit the folder's repository is at.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewWorktree {
+    /// The new branch's name, or `None` for one the daemon picks that no branch of the repository has.
+    pub branch: Option<String>,
+}
+
+/// Where a folder stands in Git, as Git says.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Head {
+    /// On the branch of this name.
+    Branch(String),
+    /// On no branch, at the commit of this short id.
+    Detached(String),
 }
 
 /// The user's answer to an agent's request for permission.
@@ -143,6 +168,10 @@ pub struct ThreadSummary {
     /// What the thread is about, as [`Thread::title`] gives it.
     pub title: String,
     pub state: ThreadState,
+    /// As [`Thread::head`] gives it.
+    pub head: Option<Head>,
+    /// As [`Thread::worktree`] gives it.
+    pub worktree: bool,
 }
 
 /// Where a thread stands, as [`Thread::state`] gives it.
@@ -222,6 +251,10 @@ pub enum ThreadEvent {
         answer: Answer,
     },
     TurnCompleted,
+    /// Git now says the thread's folder stands at `head`, or says nothing of it, as of a folder in no repository.
+    HeadChanged {
+        head: Option<Head>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -248,6 +281,12 @@ pub struct Thread {
     /// The item that opened the running turn, if a turn is running: the user's message it answers, or the agent's
     /// [`ItemKind::Wake`].
     pub running_turn: Option<ItemId>,
+    /// Where the folder stands in Git, as Git last said when the daemon asked, which it does when a client opens the
+    /// thread or lists the daemon's threads and when a turn ends; `None` before it has said, and for a folder in no
+    /// repository.
+    pub head: Option<Head>,
+    /// Whether the folder is in a worktree the daemon made for the thread when it started.
+    pub worktree: bool,
 }
 
 /// A message the user sent that waits for its turn. It keeps its id when it joins the conversation.
@@ -335,6 +374,8 @@ impl Thread {
             items: Vec::new(),
             waiting: Vec::new(),
             running_turn: None,
+            head: None,
+            worktree: false,
         }
     }
 
@@ -371,6 +412,7 @@ impl Thread {
                 });
             }
             ThreadEvent::TurnCompleted => self.running_turn = None,
+            ThreadEvent::HeadChanged { head } => self.head = head.clone(),
             ThreadEvent::ItemStarted { item, kind, text } => {
                 self.items.push(Item {
                     id: *item,
@@ -463,6 +505,8 @@ impl Thread {
             folder: self.folder.clone(),
             title: self.title().into_owned(),
             state: self.state(),
+            head: self.head.clone(),
+            worktree: self.worktree,
         }
     }
 }
@@ -511,6 +555,20 @@ mod tests {
         assert_eq!(thread(&[waits(0, "  ")]).title(), "");
         assert_eq!(thread(&[waits(0, &"é".repeat(TITLE_LIMIT))]).title(), "é".repeat(TITLE_LIMIT));
         assert_eq!(thread(&[waits(0, &long)]).title(), format!("{}…", &long[..TITLE_LIMIT]));
+    }
+
+    /// What Git says of the folder replaces what it said before, and the list shows it with the thread.
+    #[test]
+    fn a_thread_stands_where_git_last_said_and_its_summary_says_so() {
+        let on = |name: &str| ThreadEvent::HeadChanged { head: Some(Head::Branch(name.to_owned())) };
+        let mut thread = thread(&[on("main"), on("feat/login")]);
+        thread.worktree = true;
+
+        assert_eq!(thread.head, Some(Head::Branch("feat/login".to_owned())));
+        let summary = thread.summary();
+        assert_eq!((summary.head, summary.worktree), (Some(Head::Branch("feat/login".to_owned())), true));
+        thread.apply(&ThreadEvent::HeadChanged { head: None });
+        assert_eq!(thread.summary().head, None);
     }
 
     #[test]

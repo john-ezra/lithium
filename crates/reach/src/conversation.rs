@@ -1,5 +1,6 @@
-//! The check: a conversation through the interface with the daemon's built-in test agent, every program in it
-//! observed, and everything they reached judged.
+//! The check: a conversation through the interface with the daemon's built-in test agent, in a thread started in a
+//! new worktree of a repository, every program in it observed, the git the daemon starts among them, and everything
+//! they reached judged.
 
 use crate::terminal::Terminal;
 use nullcode_protocol::{Hello, ItemKind, ItemState, Thread, ThreadEvent, ThreadId, decode};
@@ -35,6 +36,7 @@ enum Expected {
     Bind(PathBuf),
     Connect(PathBuf),
     Open(PathBuf),
+    Exec(PathBuf),
 }
 
 impl Expected {
@@ -45,6 +47,7 @@ impl Expected {
                 path.written == *socket
             }
             (Self::Open(file), Reach::Open { opened: Opened::File(opened), .. }) => opened == file,
+            (Self::Exec(program), Reach::Exec { path }) => path.written == *program,
             _ => false,
         })
     }
@@ -56,6 +59,7 @@ impl fmt::Display for Expected {
             Self::Bind(socket) => write!(formatter, "bind its socket at {}", socket.display()),
             Self::Connect(socket) => write!(formatter, "connect to the socket at {}", socket.display()),
             Self::Open(file) => write!(formatter, "open {}", file.display()),
+            Self::Exec(program) => write!(formatter, "start {}", program.display()),
         }
     }
 }
@@ -153,6 +157,9 @@ fn places(scratch: &Scratch, daemon: &Path, interface: &Path) -> Result<Places, 
     let canonical = |path: &Path| std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()));
     let folder = scratch.0.join("folder");
     std::fs::create_dir(&folder).map_err(|error| format!("cannot make the thread's folder: {error}"))?;
+    repository(&folder)?;
+    let git = found_on_path("git").ok_or("git is not on PATH, and the daemon runs it")?;
+    let exec_path = git_exec_path(&git)?;
     let run = scratch.0.join("run");
     std::fs::DirBuilder::new()
         .mode(0o700)
@@ -166,6 +173,58 @@ fn places(scratch: &Scratch, daemon: &Path, interface: &Path) -> Result<Places, 
         socket,
         folder,
         programs: vec![canonical(daemon)?, canonical(interface)?],
+        started: vec![git.clone(), exec_path.join("git")],
+    })
+}
+
+/// Makes `folder` a Git repository on `main` with one commit, as a project is, by the `git` on `PATH`, unobserved,
+/// with no settings but its own.
+fn repository(folder: &Path) -> Result<(), String> {
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(folder)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|error| format!("cannot run git to make the thread's repository: {error}"))?;
+        match status.success() {
+            true => Ok(()),
+            false => Err(format!("git {} ended with {status}, making the thread's repository", args.join(" "))),
+        }
+    };
+    git(&["init", "--quiet", "--initial-branch=main"])?;
+    git(&["config", "user.name", "Null Code"])?;
+    git(&["config", "user.email", "check@nullcode.invalid"])?;
+    std::fs::write(folder.join("README.md"), "A project.\n").map_err(|error| format!("cannot write: {error}"))?;
+    git(&["add", "README.md"])?;
+    git(&["commit", "--quiet", "--message", "Begin"])
+}
+
+/// Where `git` keeps the programs it starts itself, its own among them, which it finds there first.
+fn git_exec_path(git: &Path) -> Result<PathBuf, String> {
+    let output = Command::new(git)
+        .arg("--exec-path")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("cannot ask git where its programs are: {error}"))?;
+    let path = String::from_utf8(output.stdout).map_err(|_| "git's programs are at a path that is not UTF-8")?;
+    match output.status.success() {
+        true => Ok(PathBuf::from(path.trim_end())),
+        false => Err(format!("git --exec-path ended with {}", output.status)),
+    }
+}
+
+/// The first `name` in a directory of `PATH`, as a program started by that name is found.
+fn found_on_path(name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|directory| directory.join(name)).find(|program| {
+        program.metadata().is_ok_and(|found| found.is_file() && found.permissions().mode() & 0o111 != 0)
     })
 }
 
@@ -184,21 +243,33 @@ fn converse(places: &Places, log: &Path, runs: &RefCell<Vec<Run>>) -> Result<(),
     // The bar names the folder of the new thread, and says it is idle after it, once the interface has connected.
     terminal.wait_for(&places.folder.to_string_lossy(), WAIT)?;
     terminal.wait_for("idle", WAIT)?;
-    terminal.type_keys(format!("{MESSAGE}\r").as_bytes()).map_err(|error| format!("cannot type: {error}"))?;
+    // The thread starts in a new worktree, on a branch the daemon names: enter leaves the branch empty.
+    terminal.type_keys(CONTROL_G).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.wait_for("worktree on branch", WAIT)?;
+    terminal.type_keys(format!("\r{MESSAGE}\r").as_bytes()).map_err(|error| format!("cannot type: {error}"))?;
     terminal.wait_for(reply_ends, WAIT)?;
     terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
     starting.finish(connects())?;
     first.signal(libc::SIGTERM)?;
     let (thread, file) = stored_thread(&places.state)?;
-    let keeps = || vec![Expected::Bind(places.socket.clone()), Expected::Open(file.clone())];
-    first.finish(keeps())?;
+    let git = places.started.clone().into_iter().map(Expected::Exec);
+    let made =
+        vec![Expected::Bind(places.socket.clone()), Expected::Open(file.clone())].into_iter().chain(git).collect();
+    first.finish(made)?;
     recorded(&file)?;
+    let worktree = places.state.join("worktrees/folder").join(BRANCH);
+    if !worktree.join("README.md").is_file() {
+        return Err(format!("the thread's worktree is not at {}, with the repository's commit", worktree.display()));
+    }
+    let keeps = || vec![Expected::Bind(places.socket.clone()), Expected::Open(file.clone())];
 
     let second = Running::new("nullcoded, second run", start_daemon(places, daemon, log)?, runs);
     second.until_it_answers(&places.socket)?;
     let (opening, mut terminal) = start_interface(places, interface, &["--thread".as_ref(), thread.as_ref()])?;
     let opening = Running::new("nullcode, opening the thread again", opening, runs);
-    // Each word of the reply, in order, as the interface draws it from the thread the daemon read back.
+    // The bar names the worktree's branch, then each word of the reply, in order, as the interface draws it from the
+    // thread the daemon read back.
+    terminal.wait_for(&format!("worktree {BRANCH}"), WAIT)?;
     for word in drawn_words(nullcoded::REPLY) {
         terminal.wait_for(&word, WAIT)?;
     }
@@ -301,6 +372,12 @@ impl Drop for Running<'_> {
 /// What the interface quits on.
 const CONTROL_C: &[u8] = b"\x03";
 
+/// What chooses, on a new thread's page, to start it in a new worktree.
+const CONTROL_G: &[u8] = b"\x07";
+
+/// The branch the daemon names the first worktree's.
+const BRANCH: &str = "nullcode-1";
+
 /// `program` set to run in an environment of only what the conversation needs, with the user's own home directory,
 /// so that whatever a program would read there is reached for where it really is.
 fn command(places: &Places, program: &Path) -> Command {
@@ -311,8 +388,10 @@ fn command(places: &Places, program: &Path) -> Command {
         .env("TERM", "xterm-256color")
         .env("NULLCODE_STATE_DIR", &places.state)
         .env("NULLCODE_SOCKET", &places.socket);
-    if let Some(path) = std::env::var_os("PATH") {
-        command.env("PATH", path);
+    // Only where the daemon's git is, so that its search for git reaches into no other directory of the user's
+    // PATH, some of which lie in the home directory.
+    if let Some(git) = places.started.first().and_then(|git| git.parent()) {
+        command.env("PATH", git);
     }
     command
 }
@@ -341,7 +420,7 @@ fn answers(socket: &Path, deadline: Instant) -> bool {
 
 /// The interface at `program`, observed, in a terminal of its own.
 fn start_interface(places: &Places, program: &Path, args: &[&OsStr]) -> Result<(Observed, Terminal), String> {
-    let mut terminal = Terminal::open(100, 30).map_err(|error| format!("cannot open a terminal: {error}"))?;
+    let mut terminal = Terminal::open(160, 30).map_err(|error| format!("cannot open a terminal: {error}"))?;
     let mut interface = command(places, program);
     interface.args(args);
     terminal.attach(&mut interface).map_err(|error| format!("cannot open a terminal: {error}"))?;

@@ -4,6 +4,9 @@
 //! lock                   held by the one daemon using the directory
 //! threads/<id>.jsonl     each thread: a header line, then the changes that made it, one per line, only appended
 //! content/<sha256>       an image or a long output, kept once however many conversations refer to it
+//! worktrees/<repository>/<branch>
+//!                        each Git worktree the daemon made for a thread, by its repository's name and its branch's,
+//!                        each slash a hyphen
 //! ```
 //!
 //! A thread's file is its only copy. Loading a thread replays its changes, and every later change is appended,
@@ -30,7 +33,7 @@ const FORMAT: &str = "nullcode-thread";
 
 /// The version of the thread file's shape. Any change this daemon's readers would misread raises it, including a
 /// change to how the protocol writes a `ThreadEvent`, which is how the file writes each change clients see.
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 
 /// The largest id a thread or an item may have, and so the largest a file may name. It is the largest integer a
 /// JavaScript number holds exactly, so a web client reads every id right, and counting on from it cannot reach the
@@ -67,6 +70,7 @@ pub struct Store(Arc<Inner>);
 
 struct Inner {
     threads: PathBuf,
+    worktrees: PathBuf,
     content: Content,
     next_thread: AtomicU64,
     journals: Mutex<Vec<journal::Shared>>,
@@ -98,6 +102,18 @@ pub(crate) struct StoredThread {
     pub journal: Journal,
 }
 
+/// A worktree the daemon made for a thread when it started, as the thread's file records it, so that the daemon knows
+/// what it made and may undo.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Worktree {
+    /// The worktree's top folder.
+    pub path: String,
+    /// The branch the daemon made for it.
+    pub branch: String,
+    /// The Git directory of the repository it is a worktree of, which all its worktrees share.
+    pub repository: String,
+}
+
 /// A thread file this daemon cannot read, and why. The file is left as it is.
 #[derive(Debug)]
 pub(crate) struct LoadError {
@@ -121,6 +137,9 @@ struct Header {
     id: ThreadId,
     agent: String,
     folder: String,
+    /// The worktree `folder` is in, if the daemon made it for the thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worktree: Option<Worktree>,
 }
 
 /// The part of a header every version shares, read first so that a file of another version is named as one.
@@ -169,6 +188,7 @@ impl Store {
         let content = Content::open(directory.join("content"))?;
         Ok(Self(Arc::new(Inner {
             threads,
+            worktrees: directory.join("worktrees"),
             content,
             next_thread: AtomicU64::new(next_thread),
             journals: Mutex::new(Vec::new()),
@@ -199,9 +219,14 @@ impl Store {
         thread_ids(&self.0.threads)
     }
 
-    /// Starts a new, empty thread answered by the agent registered as `agent`, working in `folder`, with an id no
-    /// thread has had.
-    pub(crate) fn create(&self, agent: &str, folder: &str) -> io::Result<StoredThread> {
+    /// Where the daemon makes the worktrees it makes for threads, which may not exist yet.
+    pub(crate) fn worktrees(&self) -> &Path {
+        &self.0.worktrees
+    }
+
+    /// Starts a new, empty thread answered by the agent registered as `agent`, working in `folder`, which is in
+    /// `worktree` if the daemon made one for it, with an id no thread has had.
+    pub(crate) fn create(&self, agent: &str, folder: &str, worktree: Option<&Worktree>) -> io::Result<StoredThread> {
         let _open = self.writing()?;
         loop {
             let id = ThreadId(self.0.next_thread.fetch_add(1, Ordering::Relaxed));
@@ -219,6 +244,7 @@ impl Store {
                 id,
                 agent: agent.to_owned(),
                 folder: folder.to_owned(),
+                worktree: worktree.cloned(),
             };
             // The thread is used only once its file is on disk, so it is never recorded into a file that is lost.
             let written = (&file).write_all(&encode(&header)).and_then(|()| file.sync_all());
@@ -229,7 +255,7 @@ impl Store {
             }
             let whole = encode(&header).len() as u64;
             return Ok(StoredThread {
-                thread: Thread::new(id, agent, folder),
+                thread: Thread { worktree: worktree.is_some(), ..Thread::new(id, agent, folder) },
                 next_item: 0,
                 kept: None,
                 journal: self.journal(path, file, whole, false),
@@ -270,7 +296,8 @@ impl Store {
             return Err(refuse(format!("its header names thread {}", header.id.0)));
         }
 
-        let mut thread = Thread::new(id, header.agent, header.folder);
+        let worktree = header.worktree.is_some();
+        let mut thread = Thread { worktree, ..Thread::new(id, header.agent, header.folder) };
         let mut kept = None;
         for (number, line) in (2..).zip(lines) {
             let change: Change = decode(line).map_err(|error| refuse(format!("line {number} is {error}")))?;
@@ -410,6 +437,8 @@ pub(crate) mod tests {
             ],
             waiting: Vec::new(),
             running_turn: None,
+            head: None,
+            worktree: false,
         };
         (lines.map(|line| format!("{line}\n")).concat(), thread)
     }
@@ -445,7 +474,7 @@ pub(crate) mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let (changes, thread) = one_exchange();
-        let journal = store.create("test", "/").unwrap().journal;
+        let journal = store.create("test", "/", None).unwrap().journal;
         for line in changes.lines() {
             journal.record(&serde_json::from_str(line).unwrap());
             if line.contains("turn_started") {
@@ -468,7 +497,7 @@ pub(crate) mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
 
-        let created = store.create("test", "/").unwrap();
+        let created = store.create("test", "/", None).unwrap();
         store.close();
         drop(store);
 
@@ -574,15 +603,15 @@ pub(crate) mod tests {
         let directory = TestDirectory::new();
         {
             let store = Store::open(&directory.0).unwrap();
-            assert_eq!(store.create("test", "/").unwrap().thread.id, ThreadId(1));
+            assert_eq!(store.create("test", "/", None).unwrap().thread.id, ThreadId(1));
             store.close();
         }
         std::fs::write(directory.thread_file(7), "not a thread").unwrap();
 
         let store = Store::open(&directory.0).unwrap();
 
-        assert_eq!(store.create("test", "/").unwrap().thread.id, ThreadId(8));
-        assert_eq!(store.create("test", "/").unwrap().thread.id, ThreadId(9));
+        assert_eq!(store.create("test", "/", None).unwrap().thread.id, ThreadId(8));
+        assert_eq!(store.create("test", "/", None).unwrap().thread.id, ThreadId(9));
     }
 
     /// An id read from disk is never trusted to have room after it: one bad file must not stop the daemon, and
@@ -612,7 +641,7 @@ pub(crate) mod tests {
             assert!(error.contains("largest"), "the refusal does not say why: {error}");
             assert_eq!(&std::fs::read_to_string(directory.thread_file(*id)).unwrap(), contents);
         }
-        assert_eq!(store.create("test", "/").unwrap().thread.id, ThreadId(4));
+        assert_eq!(store.create("test", "/", None).unwrap().thread.id, ThreadId(4));
     }
 
     /// A thread's file is found by its id's own name, so another spelling of the same number would be a second file

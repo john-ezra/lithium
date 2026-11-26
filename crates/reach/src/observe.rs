@@ -454,6 +454,14 @@ fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6
                 vec![refused(format!("{call} on process {pid}"), calls::OTHER_PROCESSES)]
             }
         }
+        Treatment::OwnChild { pid } => {
+            let pid = args[pid] as pid_t;
+            if pid > 0 && parent_of(pid).is_some_and(|parent| Some(parent) == process_of(thread)) {
+                Vec::new()
+            } else {
+                vec![refused(format!("{call} on process {pid}"), calls::OTHER_PROCESSES)]
+            }
+        }
         Treatment::TerminalRequest => {
             // The kernel takes the request as an int.
             let request = args[1] as u32;
@@ -463,6 +471,9 @@ fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6
                 let descriptor = args[0] as c_int;
                 match is_terminal(thread, descriptor) {
                     Ok(true) => Vec::new(),
+                    Ok(false) if calls::ASKS_IF_TERMINAL.contains(&request) && is_pipe(thread, descriptor) => {
+                        Vec::new()
+                    }
                     Ok(false) => {
                         let what = format!("{call} request {request:#x} of descriptor {descriptor}, not a terminal");
                         vec![refused(what, "is a terminal's request, which may mean another thing to another device")]
@@ -538,6 +549,11 @@ fn is_terminal(thread: pid_t, fd: c_int) -> io::Result<bool> {
     }
     let (major, minor) = (libc::major(device.rdev()), libc::minor(device.rdev()));
     Ok(major == 4 || (major, minor) == (5, 0) || (136..=143).contains(&major))
+}
+
+/// Whether the descriptor `fd` of `thread` is a pipe.
+fn is_pipe(thread: pid_t, fd: c_int) -> bool {
+    std::fs::metadata(format!("/proc/{thread}/fd/{fd}")).is_ok_and(|pipe| pipe.file_type().is_fifo())
 }
 
 /// Whether `first` and `second` lead to the same file.
@@ -657,8 +673,17 @@ fn as_seen_by(thread: pid_t, path: &Path) -> PathBuf {
 
 /// The process the thread `thread` belongs to.
 fn process_of(thread: pid_t) -> Option<pid_t> {
+    status_field(thread, "Tgid:")
+}
+
+/// The process that started the process `process`.
+fn parent_of(process: pid_t) -> Option<pid_t> {
+    status_field(process, "PPid:")
+}
+
+fn status_field(thread: pid_t, field: &str) -> Option<pid_t> {
     let status = std::fs::read_to_string(format!("/proc/{thread}/status")).ok()?;
-    status.lines().find_map(|line| line.strip_prefix("Tgid:"))?.trim().parse().ok()
+    status.lines().find_map(|line| line.strip_prefix(field))?.trim().parse().ok()
 }
 
 /// The socket address of `length` bytes at `address`, named by `call`.
