@@ -466,9 +466,8 @@ mod tests {
             "{\"format\":\"nullcode-thread\",\"version\":1,\"id\":1,\"agent\":\"test\",\"folder\":\"/\"}\n",
         );
         for event in [
-            ThreadEvent::TurnStarted,
-            ThreadEvent::ItemStarted { item: message, kind: ItemKind::UserMessage, text: MESSAGE.to_owned() },
-            ThreadEvent::ItemCompleted { item: message },
+            ThreadEvent::MessageWaiting { item: message, text: MESSAGE.to_owned() },
+            ThreadEvent::TurnStarted { message },
             ThreadEvent::ItemStarted { item: answer, kind: ItemKind::AssistantText, text: String::new() },
             ThreadEvent::TextAppended { item: answer, text: reply.to_owned() },
             ThreadEvent::ItemCompleted { item: answer },
