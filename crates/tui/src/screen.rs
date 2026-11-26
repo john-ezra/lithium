@@ -1,7 +1,7 @@
 //! The session screen: a session bar, the conversation, and a message box.
 
 use crate::link::Disconnected;
-use nullcode_protocol::{ClientMessage, DaemonMessage, ItemId, ItemKind, Thread, ThreadEvent, ThreadId};
+use nullcode_protocol::{Attachment, ClientMessage, DaemonMessage, ItemId, ItemKind, Thread, ThreadEvent, ThreadId};
 use opentui::prelude::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -96,29 +96,63 @@ struct Screen {
     items: HashMap<ItemId, ItemView>,
 }
 
-/// The widget that shows one item: what a person typed exactly as typed, and agent text as Markdown.
-enum ItemView {
+/// The widgets that show one item: its body, and under it each of its attachments, in the item's own column.
+struct ItemView {
+    body: Body,
+    column: View,
+}
+
+/// What a person typed, shown exactly as typed, or agent text, shown as Markdown.
+enum Body {
     Typed(Text),
     Markdown(Markdown),
 }
 
 impl ItemView {
     fn append(&self, text: &str) {
-        match self {
-            Self::Typed(typed) => {
+        match &self.body {
+            Body::Typed(typed) => {
                 typed.set_text(typed.text() + text);
             }
-            Self::Markdown(markdown) => {
+            Body::Markdown(markdown) => {
                 markdown.append(text);
             }
         }
     }
 
+    /// Shows an inline attachment as its text, and stored content as what it is and how large, under its preview.
+    fn attach(&self, app: &App, attachment: &Attachment) {
+        let shown = match attachment {
+            Attachment::Inline { text, .. } => text.clone(),
+            Attachment::Stored { media_type, size, preview, .. } => {
+                let label = format!("{media_type} · {}", size_in_words(*size));
+                preview.as_ref().map_or_else(|| label.clone(), |preview| format!("{preview}\n… {label}"))
+            }
+        };
+        self.column.add(&Text::new(app, shown).fg(app.theme().muted));
+    }
+
     fn complete(&self) {
-        if let Self::Markdown(markdown) = self {
+        if let Body::Markdown(markdown) = &self.body {
             markdown.streaming(false);
         }
     }
+}
+
+/// `bytes` in decimal units, as `812 B` or `48.2 kB`.
+fn size_in_words(bytes: u64) -> String {
+    if bytes < 1000 {
+        return format!("{bytes} B");
+    }
+    let mut size = bytes as f64 / 1000.0;
+    for unit in ["kB", "MB", "GB"] {
+        // Rounded to one place, anything from 999.95 up would read as 1000.0.
+        if size < 999.95 {
+            return format!("{size:.1} {unit}");
+        }
+        size /= 1000.0;
+    }
+    format!("{size:.1} TB")
 }
 
 impl Screen {
@@ -131,6 +165,9 @@ impl Screen {
         self.items.clear();
         for item in thread.items {
             self.add_item(app, item.id, item.kind, &item.text, item.complete);
+            for attachment in &item.attachments {
+                self.items[&item.id].attach(app, attachment);
+            }
         }
         self.refresh_bar();
     }
@@ -147,6 +184,11 @@ impl Screen {
                     view.append(text);
                 }
             }
+            ThreadEvent::AttachmentAdded { item, attachment } => {
+                if let Some(view) = self.items.get(item) {
+                    view.attach(app, attachment);
+                }
+            }
             ThreadEvent::ItemCompleted { item } => {
                 if let Some(view) = self.items.get(item) {
                     view.complete();
@@ -156,7 +198,8 @@ impl Screen {
     }
 
     fn add_item(&mut self, app: &App, id: ItemId, kind: ItemKind, text: &str, complete: bool) {
-        let view = match kind {
+        let column = View::new(app).column();
+        let body = match kind {
             ItemKind::UserMessage => {
                 let typed = Text::new(app, text);
                 let quote = View::new(app)
@@ -165,16 +208,17 @@ impl Screen {
                     .border_color(app.theme().accent)
                     .padding_x(1)
                     .child(&typed);
-                self.conversation.add(&quote);
-                ItemView::Typed(typed)
+                column.add(&quote);
+                Body::Typed(typed)
             }
             ItemKind::AssistantText => {
                 let markdown = Markdown::new(app).streaming(!complete).set_markdown(text);
-                self.conversation.add(&markdown);
-                ItemView::Markdown(markdown)
+                column.add(&markdown);
+                Body::Markdown(markdown)
             }
         };
-        self.items.insert(id, view);
+        self.conversation.add(&column);
+        self.items.insert(id, ItemView { body, column });
     }
 
     fn refresh_bar(&self) {
@@ -190,7 +234,7 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nullcode_protocol::Item;
+    use nullcode_protocol::{Attachment, ContentHash, Item};
     use opentui::testing::TestApp;
 
     const THREAD: ThreadId = ThreadId(1);
@@ -206,12 +250,14 @@ mod tests {
                     id: ItemId(0),
                     kind: ItemKind::UserMessage,
                     text: "Earlier question".to_owned(),
+                    attachments: Vec::new(),
                     complete: true,
                 },
                 Item {
                     id: ItemId(1),
                     kind: ItemKind::AssistantText,
                     text: "Earlier answer".to_owned(),
+                    attachments: Vec::new(),
                     complete: true,
                 },
             ],
@@ -297,5 +343,73 @@ mod tests {
         let frame = app.render().text();
         assert!(frame.contains("Are you there?"), "the message left the box:\n{frame}");
         assert!(frame.contains("disconnected"), "the screen does not say the daemon is gone:\n{frame}");
+    }
+
+    fn inline(text: &str) -> Attachment {
+        Attachment::Inline { media_type: "text/plain".to_owned(), text: text.to_owned() }
+    }
+
+    fn stored(media_type: &str, size: u64, preview: Option<&str>) -> Attachment {
+        let preview = preview.map(str::to_owned);
+        Attachment::Stored { media_type: media_type.to_owned(), sha256: ContentHash([1; 32]), size, preview }
+    }
+
+    /// Whether each of `texts` is in `frame`, in order.
+    fn in_order(frame: &str, texts: &[&str]) -> bool {
+        let positions: Vec<_> = texts.iter().map(|text| frame.find(text)).collect();
+        positions.iter().all(Option::is_some) && positions.is_sorted()
+    }
+
+    #[test]
+    fn an_attachment_shows_under_its_item_as_its_text_or_as_what_the_daemon_kept() {
+        let (app, _) = screen();
+        let attached = |item, attachment| event(ThreadEvent::AttachmentAdded { item: ItemId(item), attachment });
+        for message in [
+            event(ThreadEvent::ItemStarted {
+                item: ItemId(2),
+                kind: ItemKind::AssistantText,
+                text: "Ran it.".to_owned(),
+            }),
+            attached(2, inline("exit 0")),
+            attached(2, stored("text/plain", 48_213, Some("running 12 tests"))),
+            attached(2, stored("image/png", 2_048, None)),
+            event(ThreadEvent::ItemCompleted { item: ItemId(2) }),
+            event(ThreadEvent::ItemStarted { item: ItemId(3), kind: ItemKind::UserMessage, text: "Thanks".to_owned() }),
+            attached(1, inline("a late note")),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+
+        let frame = app.render().text();
+
+        let order = [
+            "Earlier answer",
+            "a late note",
+            "Ran it.",
+            "exit 0",
+            "running 12 tests",
+            "text/plain · 48.2 kB",
+            "image/png · 2.0 kB",
+            "Thanks",
+        ];
+        assert!(in_order(&frame, &order), "not each under its item:\n{frame}");
+    }
+
+    #[test]
+    fn a_snapshot_shows_each_items_attachments() {
+        let (app, _) = screen();
+        let mut thread = Thread::new(THREAD, "Test agent");
+        for event in [
+            ThreadEvent::ItemStarted { item: ItemId(0), kind: ItemKind::AssistantText, text: "Look:".to_owned() },
+            ThreadEvent::AttachmentAdded { item: ItemId(0), attachment: stored("image/png", 999, None) },
+            ThreadEvent::ItemCompleted { item: ItemId(0) },
+        ] {
+            thread.apply(&event);
+        }
+
+        app.proxy().send(DaemonMessage::Snapshot { thread }).unwrap();
+
+        let frame = app.render().text();
+        assert!(in_order(&frame, &["Look:", "image/png · 999 B"]), "the attachment is missing:\n{frame}");
     }
 }

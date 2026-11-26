@@ -1,9 +1,10 @@
 //! The daemon and its test agent, served over a real Unix socket and driven as a client drives them.
 
 use nullcode_protocol::{
-    ClientMessage, DaemonMessage, Hello, Item, ItemId, ItemKind, Thread, ThreadEvent, ThreadId, decode, encode,
+    Attachment, ClientMessage, DaemonMessage, Hello, Item, ItemId, ItemKind, Thread, ThreadEvent, ThreadId, decode,
+    encode,
 };
-use nullcoded::{Agent, LocalSocket, REPLY, Store, TestAgent, serve};
+use nullcoded::{Agent, LocalSocket, REPLY, Store, TestAgent, Turn, TurnFuture, serve};
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -136,8 +137,20 @@ fn after_one_exchange(thread: &Thread, message: &str) -> Thread {
         id: thread.id,
         agent: "Test agent".to_owned(),
         items: vec![
-            Item { id: ItemId(0), kind: ItemKind::UserMessage, text: message.to_owned(), complete: true },
-            Item { id: ItemId(1), kind: ItemKind::AssistantText, text: REPLY.to_owned(), complete: true },
+            Item {
+                id: ItemId(0),
+                kind: ItemKind::UserMessage,
+                text: message.to_owned(),
+                attachments: Vec::new(),
+                complete: true,
+            },
+            Item {
+                id: ItemId(1),
+                kind: ItemKind::AssistantText,
+                text: REPLY.to_owned(),
+                attachments: Vec::new(),
+                complete: true,
+            },
         ],
         turn_running: false,
     }
@@ -324,4 +337,76 @@ fn a_thread_file_the_daemon_cannot_read_is_left_as_it_is_and_a_new_thread_is_ser
 
     assert_eq!(thread, Thread::new(ThreadId(2), "Test agent"));
     assert_eq!(std::fs::read_to_string(threads.join("1.jsonl")).unwrap(), contents);
+}
+
+/// An agent that hands each turn the same screenshot, a long output of the turn's own, and a short output.
+struct Attaching {
+    turns: usize,
+}
+
+impl Agent for Attaching {
+    fn name(&self) -> &str {
+        "Attaching agent"
+    }
+
+    fn run_turn<'a>(&'a mut self, _prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
+        Box::pin(async move {
+            self.turns += 1;
+            let item = turn.start_item(ItemKind::AssistantText);
+            let screenshot: Vec<u8> = (0..50_000u32).map(|n| (n % 251) as u8).collect();
+            let output = format!("turn {} output\n", self.turns).repeat(1_000);
+            for (media_type, content) in [("image/png", screenshot), ("text/plain", output.into_bytes())] {
+                turn.attach(&item, media_type, content).await.expect("keep the content");
+            }
+            turn.attach(&item, "text/plain", b"exit 0".to_vec()).await.expect("keep the content");
+            turn.complete(item);
+        })
+    }
+}
+
+#[test]
+fn content_an_agent_hands_over_is_referred_to_from_the_conversation_and_the_same_content_is_one_file() {
+    let path = SocketPath::new();
+    let first = Run::start(&path, Attaching { turns: 0 });
+    let before = first.block_on(async {
+        let (mut client, mut thread) = Client::join(&path.0).await;
+        for text in ["One", "Two"] {
+            client.send(ClientMessage::Send { thread: thread.id, text: text.to_owned() }).await;
+            for event in client.events_until_turn_completes(thread.id).await {
+                thread.apply(&event);
+            }
+        }
+        thread
+    });
+    first.stop();
+    let second = Run::start(&path, Attaching { turns: 0 });
+    let (_client, after) = second.block_on(Client::join(&path.0));
+
+    assert_eq!(after, before);
+    let [first_reply, second_reply] = [&after.items[1].attachments, &after.items[3].attachments];
+    assert!(matches!(
+        &first_reply[..],
+        [Attachment::Stored { .. }, Attachment::Stored { .. }, Attachment::Inline { .. }]
+    ));
+    assert_eq!(first_reply[0], second_reply[0], "the same screenshot is referred to differently");
+    assert_ne!(first_reply[1], second_reply[1]);
+    let stored = |attachments: &[Attachment]| -> Vec<String> {
+        attachments
+            .iter()
+            .filter_map(|attachment| match attachment {
+                Attachment::Stored { sha256, .. } => Some(sha256.to_string()),
+                Attachment::Inline { .. } => None,
+            })
+            .collect()
+    };
+    let mut expected = [stored(first_reply), stored(second_reply)].concat();
+    expected.sort();
+    expected.dedup();
+    let mut files: Vec<String> = std::fs::read_dir(path.state().join("content"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    assert_eq!(files, expected, "not one file for each distinct content");
+    assert_eq!(files.len(), 3);
 }

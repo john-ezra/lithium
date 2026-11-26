@@ -31,7 +31,7 @@ pub async fn serve(socket: LocalSocket, store: Store, agent: Box<dyn Agent>) -> 
         Some(stored) => stored,
         None => store.create(agent.name())?,
     };
-    let thread = Arc::new(Thread::start(stored, agent));
+    let thread = Arc::new(Thread::start(stored, store, agent));
     loop {
         match socket.accept().await {
             Ok(stream) => {

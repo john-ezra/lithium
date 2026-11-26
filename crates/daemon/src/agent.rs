@@ -1,8 +1,10 @@
 //! The interface every agent sits behind, the built-in test agent and each provider alike.
 
+use crate::store::Store;
 use crate::thread::Record;
 use nullcode_protocol::{ItemId, ItemKind, ThreadEvent};
 use std::future::Future;
+use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -22,6 +24,7 @@ pub type TurnFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 /// A turn in progress. Each report reaches the thread's record and every client as it is made.
 pub struct Turn {
     record: Arc<Record>,
+    store: Store,
     open: Vec<ItemId>,
 }
 
@@ -30,8 +33,8 @@ pub struct Turn {
 pub struct OpenItem(ItemId);
 
 impl Turn {
-    pub(crate) fn new(record: Arc<Record>) -> Self {
-        Self { record, open: Vec::new() }
+    pub(crate) fn new(record: Arc<Record>, store: Store) -> Self {
+        Self { record, store, open: Vec::new() }
     }
 
     pub fn start_item(&mut self, kind: ItemKind) -> OpenItem {
@@ -42,6 +45,18 @@ impl Turn {
 
     pub fn append(&mut self, item: &OpenItem, text: &str) {
         self.record.publish(ThreadEvent::TextAppended { item: item.0, text: text.to_owned() });
+    }
+
+    /// Hands `item` content whose media type is `media_type`, such as a tool's output or an image. The daemon keeps
+    /// text of up to 8 KiB in the conversation whole; anything else it keeps once, in a file named by the content's
+    /// hash, and the conversation refers to that file. The error says why the content could not be kept, and the
+    /// item is then left without it.
+    pub async fn attach(&mut self, item: &OpenItem, media_type: &str, content: Vec<u8>) -> io::Result<()> {
+        let (store, media_type) = (self.store.clone(), media_type.to_owned());
+        let kept = tokio::task::spawn_blocking(move || store.keep(&media_type, content)).await;
+        let attachment = kept.map_err(io::Error::other)??;
+        self.record.publish(ThreadEvent::AttachmentAdded { item: item.0, attachment });
+        Ok(())
     }
 
     pub fn complete(&mut self, item: OpenItem) {

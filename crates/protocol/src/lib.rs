@@ -5,21 +5,24 @@
 //! connection. After that the client sends [`ClientMessage`]s. The daemon sends a [`DaemonMessage::Snapshot`] of
 //! the thread, then a [`DaemonMessage::Event`] for each change to it; applying those events in order with
 //! [`Thread::apply`] keeps a copy of the thread equal to the daemon's. A reply streams as
-//! [`ThreadEvent::TextAppended`] changes to its item, never as copies of the whole item. The daemon may send a
-//! fresh snapshot at any time, which replaces the client's copy.
+//! [`ThreadEvent::TextAppended`] changes to its item, never as copies of the whole item. An image or a large output
+//! reaches an item as an [`Attachment`] that refers to content the daemon keeps once, by the content's hash. The
+//! daemon may send a fresh snapshot at any time, which replaces the client's copy.
 //!
 //! Nothing here opens a socket, so any transport that carries lines can carry the protocol.
 
+mod attachment;
 mod frame;
 mod local;
 
+pub use attachment::{Attachment, ContentHash};
 pub use frame::{DecodeError, decode, encode};
 pub use local::{LocalUser, local_socket_path};
 
 use serde::{Deserialize, Serialize};
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,13 +63,15 @@ pub enum DaemonMessage {
     },
 }
 
-/// A change to a thread. A turn starts, items start, receive appended text, and complete, and the turn completes.
+/// A change to a thread. A turn starts, items start, receive appended text and attachments, and complete, and the
+/// turn completes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ThreadEvent {
     TurnStarted,
     ItemStarted { item: ItemId, kind: ItemKind, text: String },
     TextAppended { item: ItemId, text: String },
+    AttachmentAdded { item: ItemId, attachment: Attachment },
     ItemCompleted { item: ItemId },
     TurnCompleted,
 }
@@ -98,6 +103,8 @@ pub struct Item {
     pub kind: ItemKind,
     /// Markdown, complete or as far as it has streamed.
     pub text: String,
+    /// In the order they were added.
+    pub attachments: Vec<Attachment>,
     pub complete: bool,
 }
 
@@ -119,11 +126,22 @@ impl Thread {
             ThreadEvent::TurnStarted => self.turn_running = true,
             ThreadEvent::TurnCompleted => self.turn_running = false,
             ThreadEvent::ItemStarted { item, kind, text } => {
-                self.items.push(Item { id: *item, kind: *kind, text: text.clone(), complete: false });
+                self.items.push(Item {
+                    id: *item,
+                    kind: *kind,
+                    text: text.clone(),
+                    attachments: Vec::new(),
+                    complete: false,
+                });
             }
             ThreadEvent::TextAppended { item, text } => {
                 if let Some(item) = self.item_mut(*item) {
                     item.text.push_str(text);
+                }
+            }
+            ThreadEvent::AttachmentAdded { item, attachment } => {
+                if let Some(item) = self.item_mut(*item) {
+                    item.attachments.push(attachment.clone());
                 }
             }
             ThreadEvent::ItemCompleted { item } => {

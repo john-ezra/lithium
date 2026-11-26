@@ -3,16 +3,19 @@
 //! ```text
 //! lock                   held by the one daemon using the directory
 //! threads/<id>.jsonl     each thread: a header line, then the changes that made it, one per line, only appended
+//! content/<sha256>       an image or a long output, kept once however many conversations refer to it
 //! ```
 //!
 //! A thread's file is its only copy. Loading a thread replays its changes, and every later change is appended,
 //! so nothing on disk is ever rewritten.
 
+mod content;
 mod journal;
 
 pub(crate) use journal::Journal;
 
-use nullcode_protocol::{Thread, ThreadEvent, ThreadId, encode};
+use content::Content;
+use nullcode_protocol::{Attachment, Thread, ThreadEvent, ThreadId, encode};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
@@ -58,6 +61,7 @@ pub struct Store(Arc<Inner>);
 
 struct Inner {
     threads: PathBuf,
+    content: Content,
     next_thread: AtomicU64,
     journals: Mutex<Vec<journal::Shared>>,
     /// Held only for its lock, which the kernel releases however the process ends.
@@ -130,8 +134,10 @@ impl Store {
         let threads = directory.join("threads");
         DirBuilder::new().recursive(true).mode(0o700).create(&threads)?;
         let next_thread = thread_ids(&threads)?.last().map_or(1, |id| id.0 + 1);
+        let content = Content::open(directory.join("content"))?;
         Ok(Self(Arc::new(Inner {
             threads,
+            content,
             next_thread: AtomicU64::new(next_thread),
             journals: Mutex::new(Vec::new()),
             _lock: lock,
@@ -224,6 +230,15 @@ impl Store {
         Ok(StoredThread { thread, next_item, journal: self.journal(path, file, torn_after) })
     }
 
+    /// Keeps `bytes`, whose media type is `media_type`, for an item to refer to. Text of up to
+    /// [`content::INLINE_LIMIT`] bytes stays in the conversation whole. Anything else is kept in a file named by its
+    /// SHA-256, written under another name and renamed into place once it is on disk, so a file under a real name is
+    /// always whole; content already kept is not written again. Longer text keeps its opening as a preview. Blocks
+    /// on the disk.
+    pub(crate) fn keep(&self, media_type: &str, bytes: Vec<u8>) -> io::Result<Attachment> {
+        self.0.content.keep(media_type, bytes)
+    }
+
     fn thread_path(&self, id: ThreadId) -> PathBuf {
         self.0.threads.join(format!("{}.jsonl", id.0))
     }
@@ -302,8 +317,20 @@ pub(crate) mod tests {
             id: ThreadId(1),
             agent: "Test agent".to_owned(),
             items: vec![
-                Item { id: ItemId(0), kind: ItemKind::UserMessage, text: "Hi".to_owned(), complete: true },
-                Item { id: ItemId(1), kind: ItemKind::AssistantText, text: "Hello there.".to_owned(), complete: true },
+                Item {
+                    id: ItemId(0),
+                    kind: ItemKind::UserMessage,
+                    text: "Hi".to_owned(),
+                    attachments: Vec::new(),
+                    complete: true,
+                },
+                Item {
+                    id: ItemId(1),
+                    kind: ItemKind::AssistantText,
+                    text: "Hello there.".to_owned(),
+                    attachments: Vec::new(),
+                    complete: true,
+                },
             ],
             turn_running: false,
         };

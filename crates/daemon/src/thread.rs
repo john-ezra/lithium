@@ -1,5 +1,5 @@
 use crate::agent::{Agent, Turn};
-use crate::store::{Journal, StoredThread};
+use crate::store::{Journal, Store, StoredThread};
 use nullcode_protocol::{ItemId, ItemKind, Thread as Snapshot, ThreadEvent, ThreadId};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{broadcast, mpsc};
@@ -17,11 +17,11 @@ pub struct Thread {
 impl Thread {
     /// Starts answering the stored thread's messages with `agent`, first ending any turn the daemon was stopped in
     /// the middle of. Must be called inside a Tokio runtime; the agent runs until the thread is dropped.
-    pub fn start(stored: StoredThread, agent: Box<dyn Agent>) -> Self {
+    pub fn start(stored: StoredThread, store: Store, agent: Box<dyn Agent>) -> Self {
         let id = stored.thread.id;
         let record = Arc::new(Record::open(stored));
         let (prompts, queue) = mpsc::unbounded_channel();
-        tokio::spawn(answer(record.clone(), agent, queue));
+        tokio::spawn(answer(record.clone(), store, agent, queue));
         Self { id, record, prompts }
     }
 
@@ -41,12 +41,17 @@ impl Thread {
     }
 }
 
-async fn answer(record: Arc<Record>, mut agent: Box<dyn Agent>, mut prompts: mpsc::UnboundedReceiver<String>) {
+async fn answer(
+    record: Arc<Record>,
+    store: Store,
+    mut agent: Box<dyn Agent>,
+    mut prompts: mpsc::UnboundedReceiver<String>,
+) {
     while let Some(prompt) = prompts.recv().await {
         record.publish(ThreadEvent::TurnStarted);
         let message = record.start_item(ItemKind::UserMessage, prompt.clone());
         record.publish(ThreadEvent::ItemCompleted { item: message });
-        let mut turn = Turn::new(record.clone());
+        let mut turn = Turn::new(record.clone(), store.clone());
         agent.run_turn(&prompt, &mut turn).await;
         turn.finish();
         record.publish(ThreadEvent::TurnCompleted);
