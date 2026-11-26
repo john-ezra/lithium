@@ -48,7 +48,8 @@ fn main() -> ExitCode {
 /// The thread the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
 enum Request {
-    /// A new thread, on the daemon's first agent if it names none, its folder an absolute path.
+    /// A new thread, on the daemon's first agent if it names none, its folder an absolute path with every link in it
+    /// resolved, which is how the daemon names a thread's folder.
     Start { agent: Option<String>, folder: String },
     /// A thread the daemon has.
     Open(ThreadId),
@@ -84,9 +85,11 @@ impl Request {
             }
             return Ok(Some(Self::Open(thread)));
         }
-        let folder = folder
-            .map_or_else(std::env::current_dir, std::path::absolute)
-            .map_err(|error| format!("cannot tell where the folder is: {error}"))?;
+        let folder = std::fs::canonicalize(folder.unwrap_or_else(|| ".".into()))
+            .map_err(|error| format!("cannot find the folder: {error}"))?;
+        if !folder.is_dir() {
+            return Err("the path given is not a folder".to_owned());
+        }
         let folder = folder.into_os_string().into_string().map_err(|_| "the folder's path is not UTF-8")?;
         Ok(Some(Self::Start { agent, folder }))
     }
@@ -118,6 +121,7 @@ fn run(request: Request) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::TestDirectory;
 
     fn request(args: &[&str]) -> Result<Option<Request>, String> {
         Request::from_args(args.iter().map(OsString::from))
@@ -132,10 +136,43 @@ mod tests {
         let here = std::env::current_dir().unwrap().into_os_string().into_string().unwrap();
 
         assert_eq!(request(&[]), Ok(start(None, &here)));
-        assert_eq!(request(&["--agent", "test", "/srv/project"]), Ok(start(Some("test"), "/srv/project")));
-        assert_eq!(request(&["work"]), Ok(start(None, &format!("{here}/work"))));
+        assert_eq!(request(&["--agent", "test", "/"]), Ok(start(Some("test"), "/")));
+        assert_eq!(request(&["src"]), Ok(start(None, &format!("{here}/src"))));
+        assert!(request(&["no such folder"]).is_err());
         assert_eq!(request(&["--help"]), Ok(None));
         assert!(request(&["--agent"]).is_err() && request(&["a", "b"]).is_err() && request(&["--model"]).is_err());
+    }
+
+    /// A folder is named with every link in its path resolved, as the daemon names a thread's folder, so that a new
+    /// thread shows the folder it has once it starts.
+    #[test]
+    fn the_folder_is_named_with_every_link_in_its_path_resolved() {
+        let directory =
+            TestDirectory(std::env::temp_dir().join(format!("nullcode-folder-test-{}", std::process::id())));
+        let real = directory.0.join("real");
+        std::fs::create_dir_all(real.join("project")).unwrap();
+        std::os::unix::fs::symlink(&real, directory.0.join("link")).unwrap();
+        let resolved = std::fs::canonicalize(real.join("project")).unwrap().into_os_string().into_string().unwrap();
+
+        let through = directory.0.join("link/project").into_os_string().into_string().unwrap();
+
+        assert_eq!(request(&[&through]), Ok(start(None, &resolved)));
+    }
+
+    /// A folder that is not there, or a path that is not a folder, is refused on the command line, before anything
+    /// shows.
+    #[test]
+    fn a_path_that_is_missing_or_not_a_folder_is_refused_on_the_command_line() {
+        let directory = TestDirectory(std::env::temp_dir().join(format!("nullcode-file-test-{}", std::process::id())));
+        std::fs::create_dir_all(&directory.0).unwrap();
+        let file = directory.0.join("notes.txt");
+        std::fs::write(&file, "notes").unwrap();
+        let (file, missing) = (file.to_str().unwrap(), directory.0.join("missing"));
+
+        let refused = request(&[file]).unwrap_err();
+
+        assert!(refused.contains("not a folder"), "{refused}");
+        assert!(request(&[missing.to_str().unwrap()]).unwrap_err().contains("cannot find the folder"));
     }
 
     #[test]

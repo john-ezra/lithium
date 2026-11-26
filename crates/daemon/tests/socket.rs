@@ -778,6 +778,58 @@ fn a_stored_thread_whose_agent_is_not_registered_is_left_as_it_is_and_the_others
     assert_eq!(answered.items.last().unwrap().text, REPLY);
 }
 
+/// A line cut short is dropped only from a thread the daemon goes on recording, so that alone is reported dropped; a
+/// thread left as it is, for want of its agent, keeps its file as it is, line and all. This runs the daemon itself, as
+/// only it reports to its own stderr.
+#[test]
+fn only_a_thread_the_daemon_goes_on_recording_is_reported_to_drop_its_line_cut_short() {
+    let path = SocketPath::new();
+    let first =
+        Run::start(&path, agents(Duration::ZERO).register("gone", |_, _| Box::new(TestAgent::new(Duration::ZERO))));
+    let [served, left] = first.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        [client.start("test", &temp_folder()).await.id, client.start("gone", &temp_folder()).await.id]
+    });
+    first.stop();
+    let file = |id: ThreadId| path.state().join("threads").join(format!("{}.jsonl", id.0));
+    for id in [served, left] {
+        let mut contents = std::fs::read_to_string(file(id)).unwrap();
+        contents.push_str("{\"type\":\"turn_comp");
+        std::fs::write(file(id), contents).unwrap();
+    }
+
+    let mut daemon = std::process::Command::new(env!("CARGO_BIN_EXE_nullcoded"))
+        .env("NULLCODE_STATE_DIR", path.state())
+        .env("NULLCODE_SOCKET", &path.0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The daemon says hello once it accepts a client, which it does only once it has loaded its threads.
+    let connected = std::time::Instant::now();
+    let stream = loop {
+        match std::os::unix::net::UnixStream::connect(&path.0) {
+            Ok(stream) => break stream,
+            Err(_) if connected.elapsed() < Duration::from_secs(10) => std::thread::sleep(Duration::from_millis(5)),
+            Err(error) => panic!("the daemon did not listen: {error}"),
+        }
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut hello = String::new();
+    io::BufRead::read_line(&mut io::BufReader::new(&stream), &mut hello).unwrap();
+    // SAFETY: kill takes integers and touches no memory, and the daemon is this test's child, not yet reaped.
+    unsafe { libc::kill(daemon.id() as libc::pid_t, libc::SIGTERM) };
+    let ended = daemon.wait().unwrap();
+    let mut stderr = String::new();
+    io::Read::read_to_string(&mut daemon.stderr.take().unwrap(), &mut stderr).unwrap();
+
+    assert!(ended.success(), "the daemon ended with {ended}: {stderr}");
+    let reported: Vec<_> = stderr.lines().filter(|line| line.contains("cut short")).collect();
+    let expected = format!("nullcoded: {} ends in a line cut short, which is dropped", file(served).display());
+    assert_eq!(reported, [expected.as_str()], "the whole log:\n{stderr}");
+}
+
 #[test]
 fn a_daemon_killed_mid_reply_comes_back_with_the_turn_failed_and_what_it_wrote_kept_and_answers_again() {
     let path = SocketPath::new();
