@@ -167,11 +167,17 @@ impl Store {
     /// While the store is open no other may open the same directory; trying is a `WouldBlock` error. However many
     /// threads it holds, it keeps no more of their files open at once than [`open_files::most_open`] says.
     pub fn open(directory: &Path) -> io::Result<Self> {
-        Self::open_holding(directory, open_files::most_open()?)
+        Self::open_with(directory, OpenFiles::new(open_files::most_open()?))
     }
 
     /// Opens the state in `directory` as [`Self::open`] does, holding at most `most` thread files open at once.
+    #[cfg(test)]
     fn open_holding(directory: &Path, most: usize) -> io::Result<Self> {
+        Self::open_with(directory, OpenFiles::new(most))
+    }
+
+    /// Opens the state in `directory` as [`Self::open`] does, holding thread files open in `files`.
+    fn open_with(directory: &Path, files: OpenFiles) -> io::Result<Self> {
         DirBuilder::new().recursive(true).mode(0o700).create(directory)?;
         std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
         let lock =
@@ -193,7 +199,7 @@ impl Store {
             content,
             next_thread: AtomicU64::new(next_thread),
             journals: Mutex::new(Vec::new()),
-            files: Arc::new(OpenFiles::new(most)),
+            files: Arc::new(files),
             open: RwLock::new(true),
             lock,
         })))
@@ -202,14 +208,16 @@ impl Store {
     /// Writes what every thread the store has opened holds back, whether or not the thread is still held, and waits
     /// until the disk has every thread's file, syncing each this daemon has changed since it was last synced, and
     /// closes them. Nothing more is written afterwards. Another daemon may open the directory once every clone of the
-    /// store is gone.
-    pub fn close(&self) {
+    /// store is gone. Returns whether the disk has every change the store recorded; each it lacks is said on stderr.
+    pub fn close(&self) -> bool {
         let mut open = self.0.open.write().expect("the store's state is consistent");
         let journals = std::mem::take(&mut *self.0.journals.lock().expect("the list of journals is consistent"));
-        for journal in journals {
-            journal.close();
-        }
+        // Those whose files are open close first, so that each frees a descriptor for one of the rest to sync with,
+        // and the store needs none to spare however many it holds open.
+        let (open_first, closed): (Vec<_>, Vec<_>) = journals.into_iter().partition(journal::Shared::is_open);
+        let saved = open_first.iter().chain(&closed).fold(true, |saved, journal| journal.close() & saved);
         *open = false;
+        saved
     }
 
     /// The store, kept open until the guard is dropped, or the error that it has closed.

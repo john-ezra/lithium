@@ -45,15 +45,20 @@ async fn main() -> ExitCode {
         _ = interrupt.recv() => {}
         _ = terminate.recv() => {}
     }
-    // Stopping goes in this order: no new client, as serving ends; every thread's file written and synced to disk as
-    // the store closes, after which nothing more is recorded; and only then the agents ended, so that a turn they are
-    // cut off in reads back as cut off by the daemon stopping.
-    store.close();
+    // Stopping goes in this order: no new client, as serving ends; every thread file the daemon changed written and
+    // synced to disk as the store closes, after which nothing more is recorded; and only then the agents ended, so
+    // that a turn they are cut off in reads back as cut off by the daemon stopping.
+    let saved = store.close();
     if tokio::time::timeout(STOPPED_WITHIN, claude.stop()).await.is_err() {
         claude.kill_now();
         eprintln!("nullcoded: stopped without waiting any longer for its agents to end what they started");
         // Returning would wait for the runtime's tasks, which are what has not ended.
         std::process::exit(1);
+    }
+    if !saved {
+        // Which changes the disk lacks has been said already, a line for each thread's file.
+        eprintln!("nullcoded: stopped before every change it made was on disk");
+        return ExitCode::FAILURE;
     }
     eprintln!("nullcoded: stopped");
     ExitCode::SUCCESS

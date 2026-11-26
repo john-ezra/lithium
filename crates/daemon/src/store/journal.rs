@@ -3,8 +3,9 @@ use super::{Change, Kept};
 use nullcode_protocol::{ItemId, ThreadEvent, encode};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
@@ -206,12 +207,6 @@ impl Journal {
     pub(crate) fn behind(&self) -> Option<String> {
         lock(&self.0).behind.clone()
     }
-
-    /// Whether the journal has changed its file since it was last synced to disk.
-    #[cfg(test)]
-    fn unsynced(&self) -> bool {
-        lock(&self.0).unsynced
-    }
 }
 
 impl Shared {
@@ -219,6 +214,12 @@ impl Shared {
     #[cfg(test)]
     pub(super) fn path(&self) -> PathBuf {
         lock(&self.0).path.clone()
+    }
+
+    /// Whether the journal's file is open.
+    pub(super) fn is_open(&self) -> bool {
+        let open = lock(&self.0);
+        open.files.holds(open.key)
     }
 
     /// Ends the journal's recording before it has written anything, for a store that closed before it was made.
@@ -229,25 +230,27 @@ impl Shared {
     }
 
     /// Writes what the journal holds back, syncs its file to disk if the journal has changed it since it was last
-    /// synced, opening it again for that if it was closed, and ends its recording, closing the file.
-    pub(super) fn close(&self) {
+    /// synced, opening it again for that if it was closed, and ends its recording, closing the file. Returns whether
+    /// the disk has every change the journal recorded.
+    pub(super) fn close(&self) -> bool {
         let mut open = lock(&self.0);
         if open.closed {
-            return;
+            return true;
         }
         open.closed = true;
         open.end_run();
-        open.write_pending();
+        let written = open.write_pending();
         if open.unsynced {
             match open.file().and_then(|file| file.sync()) {
                 Ok(()) => open.unsynced = false,
                 Err(error) => eprintln!("nullcoded: cannot sync {} to disk: {error}", open.path.display()),
             }
         }
-        if open.behind.is_some() {
+        if !written {
             eprintln!("nullcoded: stopping before the last changes to {} could be written", open.path.display());
         }
         open.files.release(open.key);
+        written && !open.unsynced
     }
 }
 
@@ -258,15 +261,25 @@ impl Open {
         if let Some(file) = self.files.get(self.key) {
             return Ok(file);
         }
-        let file = OpenOptions::new().append(true).open(&self.path)?;
+        let replaced = || io::Error::other("the thread's file has been replaced by another");
+        let file = match reopen(&self.path) {
+            Ok(file) => file,
+            // What opening refuses may be what was put in its place, such as a pipe no one reads, a socket, a
+            // directory, or a link.
+            Err(error) => match std::fs::symlink_metadata(&self.path) {
+                Ok(there) if FileId::of(&there) != self.file_id => return Err(replaced()),
+                _ => return Err(error),
+            },
+        };
         let metadata = file.metadata()?;
         if FileId::of(&metadata) != self.file_id {
-            return Err(io::Error::other("the thread's file has been replaced by another"));
+            return Err(replaced());
         }
         if metadata.len() != self.length {
             return Err(io::Error::other("the thread's file has been changed by something other than the daemon"));
         }
-        let file: Arc<dyn Target> = Arc::new(file);
+        set_blocking(&file)?;
+        let file = self.files.reopened(file, &self.path);
         self.files.hold(self.key, file.clone());
         Ok(file)
     }
@@ -329,6 +342,24 @@ impl Open {
     }
 }
 
+/// Opens the thread file at `path` again for appending, whatever has been put there since. Opening waits on nothing,
+/// as a pipe with no reader would have it wait, and follows no link, so that only what is at the path itself is
+/// opened, and anything but a regular file there opens, if at all, as what the daemon never wrote, and is refused.
+fn reopen(path: &Path) -> io::Result<File> {
+    OpenOptions::new().append(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(path)
+}
+
+/// Has writes to `file` wait as writes to any file the daemon opened do, undoing the opening's not waiting.
+fn set_blocking(file: &File) -> io::Result<()> {
+    let descriptor = file.as_raw_fd();
+    // SAFETY: both calls only read and change the flags of a descriptor the file holds open.
+    let set = unsafe {
+        let flags = libc::fcntl(descriptor, libc::F_GETFL);
+        flags != -1 && libc::fcntl(descriptor, libc::F_SETFL, flags & !libc::O_NONBLOCK) != -1
+    };
+    if set { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
 /// Writes what `open` has pending, and if that fails, has it tried again before long.
 fn catch_up(journal: &Weak<Mutex<Open>>, open: &mut Open) {
     if open.closed || open.write_pending() || open.retrying {
@@ -363,12 +394,14 @@ fn lock(open: &Mutex<Open>) -> MutexGuard<'_, Open> {
 #[cfg(test)]
 mod tests {
     use super::{COMBINE_FOR, FileId, Journal, Target, ThreadFile, Unwritten};
+    use crate::store::open_files::OpenFiles;
     use crate::store::tests::{TestDirectory, header, held_open};
     use crate::store::{LoadedThread, Store, VERSION};
     use nullcode_protocol::{ItemId, ItemKind, Thread, ThreadEvent, ThreadId};
     use std::collections::VecDeque;
     use std::fs::File;
     use std::io::{self, Write};
+    use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -635,27 +668,146 @@ mod tests {
         assert_eq!(std::fs::read_to_string(directory.thread_file(2)).unwrap(), header(2, VERSION) + foreign);
     }
 
-    /// Closing the store syncs every thread file this daemon has changed since it was last synced, opening again each
-    /// that was closed to make room, and no other: a file loaded and left as it was holds nothing of this daemon's
-    /// for the disk to lack.
+    /// Does `act` on a thread of its own, inside this test's runtime, and gives what it came to if it ended within
+    /// five seconds, so that a test of something that must not wait fails rather than waits with it.
+    fn within_seconds<T: Send + 'static>(act: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (runtime, (done, ended)) = (tokio::runtime::Handle::current(), std::sync::mpsc::channel());
+        std::thread::spawn(move || {
+            let _entered = runtime.enter();
+            let _ = done.send(act());
+        });
+        ended.recv_timeout(Duration::from_secs(5)).ok()
+    }
+
+    /// Something put at `path` in place of a thread's file, and how to take it away again.
+    type Put = (&'static str, fn(&Path, &Path), fn(&Path));
+
+    /// What could be put at a thread file's path that opening could wait on or act on: each is made at the path it is
+    /// given, the second path being the thread's own file, moved aside.
+    const PUT: [Put; 5] = [
+        ("a pipe no one reads", |path, _| make_fifo(path), remove),
+        ("a socket", |path, _| drop(std::os::unix::net::UnixListener::bind(path).unwrap()), remove),
+        ("a directory", |path, _| std::fs::create_dir(path).unwrap(), |path| std::fs::remove_dir(path).unwrap()),
+        ("a link to the thread's own file", |path, aside| std::os::unix::fs::symlink(aside, path).unwrap(), remove),
+        ("a link to a device", |path, _| std::os::unix::fs::symlink("/dev/null", path).unwrap(), remove),
+    ];
+
+    fn make_fifo(path: &Path) {
+        let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: the path is a C string that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0, "{}", io::Error::last_os_error());
+    }
+
+    fn remove(path: &Path) {
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Whatever is put at a closed file's path in its place, the thread opens nothing there that could make it wait
+    /// or act on being opened. Each is refused in the words a file put in its place is, and once the thread's own
+    /// file is back, the thread is saved again, losing nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn whatever_is_put_at_a_closed_files_path_is_refused_without_waiting_and_the_thread_recovers() {
+        let directory = TestDirectory::new();
+        let store = Store::open_holding(&directory.0, 1).unwrap();
+        let journal = Arc::new(store.create("test", "/").unwrap().journal);
+        let _last = store.create("test", "/").unwrap().journal;
+        let (path, aside) = (directory.thread_file(1), directory.0.join("aside"));
+        std::fs::rename(&path, &aside).unwrap();
+
+        let mut refused = Vec::new();
+        for (n, (what, put, take_away)) in PUT.into_iter().enumerate() {
+            put(&path, &aside);
+            let journal = journal.clone();
+            let why = within_seconds(move || {
+                journal.record(&waiting(n as u64, what));
+                journal.behind().unwrap_or_default()
+            });
+            // A thread that waits holds its journal, so nothing more can be asked of it.
+            let why = why.unwrap_or_else(|| panic!("the thread waited on {what} at its file's path"));
+            take_away(&path);
+            refused.push((what, why));
+        }
+        std::fs::rename(&aside, &path).unwrap();
+        journal.record(&waiting(PUT.len() as u64, "Back"));
+        let saved = journal.behind().is_none();
+        store.close();
+
+        let words = "the thread's file has been replaced by another";
+        let wrong: Vec<_> = refused.iter().filter(|(_, why)| why != words).collect();
+        assert!(wrong.is_empty(), "these were refused in other words: {wrong:?}");
+        assert!(saved, "the thread was not saved again once its file was back");
+        let lines = PUT.iter().enumerate().map(|(n, (what, ..))| waiting_line(n as u64, what));
+        assert_eq!(directory.changes(1), lines.chain([waiting_line(PUT.len() as u64, "Back")]).collect::<Vec<_>>());
+    }
+
+    /// A stop with a pipe no one reads at a changed file's path neither waits on it nor syncs it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_with_a_pipe_at_a_changed_files_path_finishes() {
+        let directory = TestDirectory::new();
+        let store = Store::open_holding(&directory.0, 1).unwrap();
+        let journal = store.create("test", "/").unwrap().journal;
+        journal.record(&ThreadEvent::TurnCompleted);
+        let _last = store.create("test", "/").unwrap().journal;
+        std::fs::rename(directory.thread_file(1), directory.0.join("aside")).unwrap();
+        make_fifo(&directory.thread_file(1));
+
+        let stopped = within_seconds(move || store.close());
+
+        assert_eq!(stopped, Some(false), "the stop waited on the pipe, or said it synced the file");
+    }
+
+    /// A thread file opened again, which counts, by its path, how many times it is synced to disk.
+    struct Counted {
+        file: File,
+        path: std::path::PathBuf,
+        syncs: Syncs,
+    }
+
+    /// How many times each thread file opened again has been synced, by its path.
+    type Syncs = Arc<Mutex<std::collections::BTreeMap<std::path::PathBuf, usize>>>;
+
+    impl Target for Counted {
+        fn cut(&self, length: u64) -> io::Result<()> {
+            self.file.cut(length)
+        }
+
+        fn append(&self, bytes: &[u8]) -> Result<(), Unwritten> {
+            self.file.append(bytes)
+        }
+
+        fn sync(&self) -> io::Result<()> {
+            self.file.sync()?;
+            *self.syncs.lock().unwrap().entry(self.path.clone()).or_default() += 1;
+            Ok(())
+        }
+    }
+
+    /// Closing the store syncs every thread file this daemon has changed since it was last synced, once, opening
+    /// again each that was closed to make room, and no other: a file loaded and left as it was holds nothing of this
+    /// daemon's for the disk to lack, whether its file is still open or was closed.
     #[tokio::test]
     async fn closing_the_store_syncs_each_file_it_changed_though_closed_and_no_other() {
         let directory = TestDirectory::new();
-        let store = Store::open_holding(&directory.0, 2).unwrap();
+        let syncs = Syncs::default();
+        let files = OpenFiles::new(1).standing_in(Box::new({
+            let syncs = syncs.clone();
+            move |file, path| Arc::new(Counted { file, path: path.to_owned(), syncs: syncs.clone() })
+        }));
+        let store = Store::open_with(&directory.0, files).unwrap();
         std::fs::write(directory.thread_file(1), header(1, VERSION)).unwrap();
-        let unchanged = store.resume(store.load(ThreadId(1)).unwrap()).journal;
+        let _unchanged_and_closed = store.resume(store.load(ThreadId(1)).unwrap()).journal;
         let changed: Vec<Journal> = (0..4).map(|_| store.create("test", "/").unwrap().journal).collect();
         for journal in &changed {
             journal.record(&ThreadEvent::TurnCompleted);
         }
-        let journals: Vec<&Journal> = [&unchanged].into_iter().chain(&changed).collect();
-        let unsynced = || journals.iter().map(|journal| journal.unsynced()).collect::<Vec<_>>();
+        let (_unchanged_and_open, open_synced) = failing_journal(&directory, &store, 6, vec![]);
 
-        let before = unsynced();
-        store.close();
+        let saved = store.close();
 
-        assert_eq!(before, [false, true, true, true, true]);
-        assert_eq!(unsynced(), [false; 5], "a changed file was not synced");
+        let expected: Vec<_> = (2..=5).map(|id| (directory.thread_file(id), 1)).collect();
+        assert_eq!(syncs.lock().unwrap().clone().into_iter().collect::<Vec<_>>(), expected);
+        assert!(!open_synced.load(Ordering::SeqCst), "a file left as it was, and open, was synced");
+        assert!(saved, "the store did not say the disk has every change");
         for id in 2..=5 {
             assert_eq!(directory.changes(id), [r#"{"type":"turn_completed"}"#]);
         }

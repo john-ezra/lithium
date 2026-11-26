@@ -13,7 +13,8 @@ use std::io;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
 use tokio::process::Command;
 
 /// The most files this process may have open while a test runs, which the threads outnumber.
@@ -169,9 +170,10 @@ fn reading_a_long_file() -> Claude {
 }
 
 /// Running out of descriptors for another reason than the threads' files, as when many clients connect, costs only
-/// what needed one: a client is accepted once one is free, a thread is not started, a message to a thread whose
+/// what needed one: a client that connects while none is free is not served, a thread is not started, a message to a thread whose
 /// file is closed waits unanswered, an adapter does not start, and an output is not kept, each saying why in
-/// words for the user, and the daemon goes on serving, catching every file up once descriptors are free again.
+/// words for the user, and the daemon goes on serving, greeting the next client and catching every file up once
+/// descriptors are free again.
 #[test]
 fn running_out_of_descriptors_fails_only_what_needed_one_and_says_why_and_the_daemon_serves_on() {
     let _alone = limit_open_files();
@@ -210,13 +212,23 @@ fn running_out_of_descriptors_fails_only_what_needed_one_and_says_why_and_the_da
         }
         let mut exhausted = Exhausted::new();
 
-        // One descriptor is enough for a client to connect, and none is left for the daemon to accept it.
+        // One descriptor is enough for a client to connect, and none is left for the daemon to accept it with. Linux
+        // keeps the client waiting to be accepted and macOS drops it, which the client may see as it connects or as it
+        // reads, so none of these is being greeted. The client is kept to the end, since Linux would accept it once a
+        // descriptor is free, and its closing would free one whenever the daemon came to it.
         exhausted.free(1);
-        let mut waiting = Client::connect(&path.0).await;
-        let greeted_early = tokio::time::timeout(Duration::from_millis(500), waiting.line()).await.is_ok();
-        exhausted.free(1);
-        waiting.write(&nullcode_protocol::encode(&nullcode_protocol::Hello::current())).await;
-        waiting.line().await.expect("the daemon greeted the client once it could accept it");
+        let mut early = UnixStream::connect(&path.0).await.ok();
+        let greeted_early = match &mut early {
+            Some(early) => {
+                let mut greeting = [0; 1];
+                let read = tokio::time::timeout(Duration::from_millis(500), early.read(&mut greeting)).await;
+                matches!(read, Ok(Ok(read)) if read > 0)
+            }
+            None => false,
+        };
+        // Enough for the next client's end and the daemon's ends of both.
+        exhausted.free(3);
+        let mut late = Client::join(&path.0).await;
         exhausted.again();
 
         client.send(ClientMessage::Start { agent: Some("test".to_owned()), folder: temp_folder() }).await;
@@ -228,9 +240,9 @@ fn running_out_of_descriptors_fails_only_what_needed_one_and_says_why_and_the_da
             client.exchange(thread, text).await;
         }
 
-        drop(exhausted);
+        drop((exhausted, early));
         client.exchange(&mut threads[0], "Saved").await;
-        let listed = waiting.list().await.len();
+        let listed = late.list().await.len();
         (greeted_early, refused, threads, listed)
     });
     run.stop();
@@ -256,4 +268,110 @@ fn running_out_of_descriptors_fails_only_what_needed_one_and_says_why_and_the_da
     assert_eq!(answered, [(ItemKind::UserMessage, "Saved"), (ItemKind::AssistantText, REPLY)]);
     assert_eq!(listed, (LIMIT / 4 + 6) as usize, "the daemon stopped serving its threads");
     assert_eq!(reloaded, threads[0], "the file of the thread it could not save did not catch up");
+}
+
+/// A stop that could not sync a file the daemon changed is no clean stop, so the daemon says so where it would say it
+/// stopped, and ends with a failing status. This runs the daemon itself, which inherits this process's limit, and
+/// so holds at most a quarter of it open.
+#[test]
+fn a_stop_that_cannot_sync_a_changed_file_says_so_and_ends_failing() {
+    let _alone = limit_open_files();
+    let path = SocketPath::new();
+    let threads = LIMIT / 4 + 1;
+    let first = Run::start(&path, Agents::new().register("test", |_, _| Box::new(quick())));
+    first.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        for _ in 0..threads {
+            client.start("test", &temp_folder()).await;
+        }
+    });
+    first.stop();
+
+    let mut daemon = std::process::Command::new(env!("CARGO_BIN_EXE_nullcoded"))
+        .env("NULLCODE_STATE_DIR", path.state())
+        .env("NULLCODE_SOCKET", &path.0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let listening = std::time::Instant::now();
+        while !path.0.exists() {
+            assert!(listening.elapsed() < Duration::from_secs(10), "the daemon did not listen");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Thread 1 changes first, and then every other, so its file is the one closed to make room.
+        let mut client = Client::join(&path.0).await;
+        let mut first = client.open(ThreadId(1)).await;
+        client.exchange(&mut first, "Changed").await;
+        for id in 2..=threads {
+            client.open(ThreadId(id)).await;
+        }
+        for id in 2..=threads {
+            client.send(ClientMessage::Send { thread: ThreadId(id), text: "Also".to_owned() }).await;
+        }
+        let mut completed = 1;
+        while completed < threads {
+            if let Some(DaemonMessage::Event { event: nullcode_protocol::ThreadEvent::TurnCompleted, .. }) =
+                client.message().await
+            {
+                completed += 1;
+            }
+        }
+    });
+    let file = path.state().join("threads").join("1.jsonl");
+    let staged = path.state().join("copy");
+    std::fs::copy(&file, &staged).unwrap();
+    std::fs::rename(&staged, &file).unwrap();
+    // SAFETY: kill takes integers and touches no memory, and the daemon is this test's child, not yet reaped.
+    unsafe { libc::kill(daemon.id() as libc::pid_t, libc::SIGTERM) };
+    let ended = daemon.wait().unwrap();
+    let mut stderr = String::new();
+    io::Read::read_to_string(&mut daemon.stderr.take().unwrap(), &mut stderr).unwrap();
+
+    assert!(!ended.success(), "the daemon ended as if it had stopped cleanly: {stderr}");
+    let last = stderr.lines().last().unwrap_or_default();
+    assert_eq!(last, "nullcoded: stopped before every change it made was on disk", "the whole log:\n{stderr}");
+    let unsynced = format!("nullcoded: cannot sync {} to disk", file.display());
+    assert!(stderr.lines().any(|line| line.starts_with(&unsynced)), "the whole log:\n{stderr}");
+}
+
+/// Stopping needs no descriptor to spare: the files still open are synced and closed first, and each closed one
+/// frees the descriptor that opening a changed file closed earlier takes again to sync it.
+#[test]
+fn a_stop_with_no_descriptor_to_spare_syncs_every_changed_file_though_closed() {
+    let _alone = limit_open_files();
+    let path = SocketPath::new();
+    let threads = LIMIT / 4 + 4;
+    let agents = || Agents::new().register("test", |_, _| Box::new(quick()));
+    let first = Run::start(&path, agents());
+    first.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        for _ in 0..threads {
+            client.start("test", &temp_folder()).await;
+        }
+    });
+    first.stop();
+
+    // The first threads change first, and then every other, so their files are the ones closed to make room.
+    let run = Run::start(&path, agents());
+    let changed: Vec<Thread> = run.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        let mut changed = Vec::new();
+        for id in 1..=threads {
+            let mut thread = client.open(ThreadId(id)).await;
+            client.exchange(&mut thread, "Changed").await;
+            changed.push(thread);
+        }
+        changed
+    });
+    let mut exhausted = Exhausted::new();
+    let saved = run.stop_doing(|| exhausted.again());
+    drop(exhausted);
+    let reloaded = Run::start(&path, agents()).block_on(async { Client::join(&path.0).await.open(ThreadId(1)).await });
+
+    assert!(saved, "the stop did not sync every changed file");
+    assert_eq!(reloaded, changed[0]);
 }
