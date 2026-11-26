@@ -125,6 +125,11 @@ impl Shown {
     }
 }
 
+/// Whether `line` is the adapter's report of its own failure, whatever turn it falls in.
+pub fn reports_failure(line: &str) -> bool {
+    matches!(decode(line), Ok(Message::AdapterError { .. }))
+}
+
 impl Translator {
     /// The steps `line` calls for. A line that is not a message the translation knows is an error, and the turn
     /// goes on without it.

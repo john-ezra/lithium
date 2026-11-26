@@ -350,20 +350,21 @@ const STAND_IN: &str = r#"
 read -r options
 printf '%s\n' "$options" >> "$LAUNCHES"
 launch=$(($(wc -l < "$LAUNCHES")))
+first() { [ "$launch" = 1 ] && [ "$FIRST" = "$1" ]; }
 read=0
 while read -r message; do
     read=$((read + 1))
-    if [ "$launch" = 1 ] && [ "$FIRST" = swallows ] && [ "$read" = 2 ]; then exit 0; fi
+    if first swallows && [ "$read" = 2 ]; then exit 0; fi
     printf '%s\n' '{"type":"system","subtype":"init","session_id":"session-1"}'
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"m"}}}'
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Partial"}}}'
-    if [ "$launch" = 1 ] && [ "$FIRST" = dies ]; then exit 3; fi
+    if first dies; then exit 3; fi
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" reply"}}}'
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}'
-    if [ "$launch" = 1 ] && [ "$FIRST" = exits ]; then exec 0<&-; fi
+    if first exits; then exec 0<&-; fi
     printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"Partial reply"}'
-    if [ "$launch" = 1 ] && { [ "$FIRST" = exits ] || [ "$FIRST" = quits ]; }; then exit 0; fi
+    if first exits || first quits; then exit 0; fi
 done
 "#;
 
@@ -427,6 +428,85 @@ async fn a_message_to_an_adapter_whose_query_ended_is_answered_by_a_new_one_that
         assert_eq!(conversation(&thread), [answered, again].concat(), "when the first adapter {first}");
         assert_eq!(options_given, [options(None), options(Some("session-1"))], "when the first adapter {first}");
     }
+}
+
+/// The lines of a turn in session `s` whose reply is `text`, sent whole.
+fn reply(text: &str) -> Vec<String> {
+    let message = json!({"id": text, "content": [{"type": "text", "text": text}]});
+    [
+        json!({"type": "system", "subtype": "init", "session_id": "s"}),
+        json!({"type": "assistant", "parent_tool_use_id": null, "message": message}),
+        json!({"type": "result", "subtype": "success", "is_error": false, "result": text}),
+    ]
+    .map(|line| line.to_string())
+    .to_vec()
+}
+
+/// The line of an adapter that reports its own failure.
+fn failure() -> String {
+    json!({"type": "adapter_error", "message": "the script failed"}).to_string()
+}
+
+/// The conversation of two turns answered "One" and "Two".
+const ANSWERED: [(ItemKind, &str, bool); 4] = [
+    (UserMessage, "First", false),
+    (AssistantText, "One", false),
+    (UserMessage, "Second", false),
+    (AssistantText, "Two", false),
+];
+
+/// An adapter that fails after its turn has ended must not fail the turn after it, which belongs to a new adapter
+/// that resumes the session: the message never reaches the one that failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_that_fails_between_turns_is_replaced_before_the_next_message_reaches_it() {
+    let given = Arc::new(Mutex::new(Vec::new()));
+    // The first adapter answers, fails, and reports what it is sent after that once the daemon lets it go.
+    let (report, late) = tokio::sync::oneshot::channel();
+    let failing = Mutex::new(Some(report));
+    let launch = {
+        let given = given.clone();
+        move || {
+            let (daemon_input, input) = tokio::io::duplex(1 << 16);
+            let (mut output, daemon_output) = tokio::io::duplex(1 << 16);
+            match failing.lock().unwrap().take() {
+                Some(report) => drop(tokio::spawn(async move {
+                    let mut lines = BufReader::new(input).lines();
+                    let _options_and_message = (next(&mut lines).await, next(&mut lines).await);
+                    write(&mut output, &[reply("One"), vec![failure()]].concat()).await;
+                    let mut late = Vec::new();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        late.push(line);
+                    }
+                    let _ = report.send(late);
+                })),
+                None => drop(tokio::spawn(play(vec![reply("Two")], input, output, given.clone()))),
+            }
+            Ok(Adapter::from_pipes(daemon_input, daemon_output))
+        }
+    };
+    let path = SocketPath::new();
+    start_daemon(&path, Claude::new(launch, Some(PROGRAM.to_owned())));
+
+    let (thread, _) = converse(&path.0, &["First".to_owned(), "Second".to_owned()]).await;
+
+    assert_eq!(conversation(&thread), ANSWERED);
+    assert_eq!(given.lock().unwrap()[0][0], options(Some("s")), "the second adapter does not resume the session");
+    assert_eq!(late.await.unwrap(), Vec::<String>::new(), "the adapter that failed was sent the message");
+}
+
+/// An adapter may report its failure just after the next message was sent to it, when it is too late to replace
+/// it first. Its failure is still not the turn's: the message goes to a new adapter that resumes the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_adapter_that_fails_as_the_message_reaches_it_is_replaced_and_the_message_sent_again() {
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![reply("One"), vec![failure()]], vec![reply("Two")]], given.clone()));
+
+    let (thread, _) = converse(&path.0, &["First".to_owned(), "Second".to_owned()]).await;
+
+    assert_eq!(conversation(&thread), ANSWERED);
+    let launches: Vec<Value> = given.lock().unwrap().iter().map(|launch| launch[0].clone()).collect();
+    assert_eq!(launches, [options(None), options(Some("s"))]);
 }
 
 /// The agents of a daemon whose `claude` runs [`STAND_IN`] processes that record their options in `launches`.

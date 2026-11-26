@@ -1,6 +1,9 @@
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::io;
+use std::pin::Pin;
 use std::process::Stdio;
+use std::task::Poll;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, Command};
@@ -12,6 +15,8 @@ const EXIT_GRACE: Duration = Duration::from_secs(2);
 pub struct Adapter {
     input: Box<dyn AsyncWrite + Send + Unpin>,
     output: Lines<BufReader<Box<dyn AsyncRead + Send + Unpin>>>,
+    /// Lines [`written`](Self::written) read ahead, oldest first.
+    unread: VecDeque<String>,
     /// Killed when the adapter is dropped.
     process: Option<Child>,
 }
@@ -29,6 +34,7 @@ impl Adapter {
         Ok(Self {
             input: Box::new(input),
             output: BufReader::new(Box::new(output) as Box<_>).lines(),
+            unread: VecDeque::new(),
             process: Some(process),
         })
     }
@@ -38,7 +44,12 @@ impl Adapter {
         input: impl AsyncWrite + Send + Unpin + 'static,
         output: impl AsyncRead + Send + Unpin + 'static,
     ) -> Self {
-        Self { input: Box::new(input), output: BufReader::new(Box::new(output) as Box<_>).lines(), process: None }
+        Self {
+            input: Box::new(input),
+            output: BufReader::new(Box::new(output) as Box<_>).lines(),
+            unread: VecDeque::new(),
+            process: None,
+        }
     }
 
     /// Writes `message` as one line. It fails if the adapter has stopped reading, as one that has exited has.
@@ -51,7 +62,28 @@ impl Adapter {
 
     /// The next line the adapter wrote, or `None` once its output has ended.
     pub(crate) async fn line(&mut self) -> io::Result<Option<String>> {
-        self.output.next_line().await
+        match self.unread.pop_front() {
+            Some(line) => Ok(Some(line)),
+            None => self.output.next_line().await,
+        }
+    }
+
+    /// The lines the adapter has written that [`line`](Self::line) has not yet returned, read without waiting for
+    /// more, or `None` if its output has ended after them. `line` still returns each.
+    pub(crate) async fn written(&mut self) -> Option<impl Iterator<Item = &str>> {
+        loop {
+            let ready = std::future::poll_fn(|context| {
+                Poll::Ready(match Pin::new(&mut self.output).poll_next_line(context) {
+                    Poll::Ready(line) => Some(line),
+                    Poll::Pending => None,
+                })
+            });
+            match ready.await {
+                None => return Some(self.unread.iter().map(String::as_str)),
+                Some(Ok(Some(line))) => self.unread.push_back(line),
+                Some(Ok(None) | Err(_)) => return None,
+            }
+        }
     }
 
     /// Why the adapter's output ended, in words for the user, once it has.
