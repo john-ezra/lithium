@@ -111,6 +111,30 @@ fn a_planted_connection_fails_the_check() {
     assert!(breached(&breaches, &Reach::Socket { family: libc::AF_INET }), "the socket passed: {breaches:#?}");
 }
 
+fn sent(call: &'static str, address: &str) -> Reach {
+    Reach::Address { call, address: Address::Inet(address.parse().unwrap()) }
+}
+
+#[test]
+fn a_planted_message_sent_with_sendmsg_fails_the_check() {
+    let probed = Probed::new("sendmsg");
+
+    let (_, breaches) = probed.run(&["send-message", REFUSED]);
+
+    assert!(breached(&breaches, &sent("sendmsg", REFUSED)), "the message passed: {breaches:#?}");
+}
+
+#[test]
+fn each_planted_message_sent_with_one_sendmmsg_fails_the_check() {
+    let probed = Probed::new("sendmmsg");
+
+    let (_, breaches) = probed.run(&["send-messages", REFUSED, "127.0.0.1:10"]);
+
+    for address in [REFUSED, "127.0.0.1:10"] {
+        assert!(breached(&breaches, &sent("sendmmsg", address)), "the message to {address} passed: {breaches:#?}");
+    }
+}
+
 #[test]
 fn a_planted_read_under_the_home_directory_fails_the_check() {
     let probed = Probed::new("home");

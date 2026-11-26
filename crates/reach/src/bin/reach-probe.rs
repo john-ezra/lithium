@@ -2,6 +2,8 @@
 //!
 //! `reach-probe <act>`, where `<act>` is one of:
 //! - `connect <address:port>`: attempts a TCP connection;
+//! - `send-message <address:port>`: sends a UDP message with `sendmsg`;
+//! - `send-messages <address:port>...`: sends one UDP message to each address with one `sendmmsg`;
 //! - `look-up <name>`: looks up a host name;
 //! - `read <path>`: reads a file;
 //! - `look-at <path>`: asks what kind of file is at a path, without opening it;
@@ -40,6 +42,10 @@ fn main() -> ExitCode {
 fn perform(act: &[String]) -> Result<(), String> {
     match act {
         [verb, address] if verb == "connect" => drop(TcpStream::connect(address)),
+        #[cfg(target_os = "linux")]
+        [verb, address] if verb == "send-message" => send_messages(std::slice::from_ref(address), false)?,
+        #[cfg(target_os = "linux")]
+        [verb, addresses @ ..] if verb == "send-messages" => send_messages(addresses, true)?,
         [verb, name] if verb == "look-up" => drop((name.as_str(), 80).to_socket_addrs()),
         [verb, path] if verb == "read" => drop(std::fs::read(path)),
         [verb, path] if verb == "look-at" => drop(std::fs::symlink_metadata(path)),
@@ -110,6 +116,49 @@ fn parse_number(number: &str) -> Result<u64, String> {
         None => number.parse(),
     }
     .map_err(|_| format!("{number} is not a number"))
+}
+
+/// Sends one byte over UDP to each of `addresses`, IPv4 all, in one `sendmmsg` if `together`, or else in one
+/// `sendmsg`, which takes only one.
+#[cfg(target_os = "linux")]
+fn send_messages(addresses: &[String], together: bool) -> Result<(), String> {
+    let mut byte = [0u8];
+    let mut piece = libc::iovec { iov_base: byte.as_mut_ptr().cast(), iov_len: 1 };
+    let mut to = Vec::new();
+    for address in addresses {
+        let address: std::net::SocketAddrV4 = address.parse().map_err(|_| format!("{address} is not an address"))?;
+        // SAFETY: a zeroed address is valid, and every field that matters is set.
+        let mut socket_address: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        socket_address.sin_family = libc::AF_INET as libc::sa_family_t;
+        socket_address.sin_port = address.port().to_be();
+        socket_address.sin_addr.s_addr = u32::from(*address.ip()).to_be();
+        to.push(socket_address);
+    }
+    // SAFETY: every pointer in the headers is to memory that outlives the calls, sized as the header says.
+    unsafe {
+        let socket = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+        if socket < 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let mut headers: Vec<libc::mmsghdr> = to
+            .iter_mut()
+            .map(|to| {
+                let mut header: libc::msghdr = std::mem::zeroed();
+                header.msg_name = (to as *mut libc::sockaddr_in).cast();
+                header.msg_namelen = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+                header.msg_iov = &mut piece;
+                header.msg_iovlen = 1;
+                libc::mmsghdr { msg_hdr: header, msg_len: 0 }
+            })
+            .collect();
+        if together {
+            libc::sendmmsg(socket, headers.as_mut_ptr(), headers.len() as libc::c_uint, 0);
+        } else if let Some(first) = headers.first() {
+            libc::sendmsg(socket, &first.msg_hdr, 0);
+        }
+        libc::close(socket);
+    }
+    Ok(())
 }
 
 /// Starts a process with `flags`, which only ends.
