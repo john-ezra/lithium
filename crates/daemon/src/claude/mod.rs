@@ -152,6 +152,15 @@ impl ClaudeAgent {
                             turn.fail(item);
                         }
                     }
+                    Step::Attach { key, media_type, content } => {
+                        if let Some(item) = items.get(&key)
+                            && let Err(error) = turn.attach(item, &media_type, content).await
+                        {
+                            // Short text stays in the conversation, which keeping it there cannot fail.
+                            let missing = format!("The daemon could not keep this {media_type}: {error}");
+                            let _ = turn.attach(item, "text/plain", missing.into_bytes()).await;
+                        }
+                    }
                     Step::Session(session) => {
                         if self.session.as_ref() != Some(&session) {
                             turn.keep(&session);

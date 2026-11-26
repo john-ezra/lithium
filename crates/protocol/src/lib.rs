@@ -147,8 +147,8 @@ pub enum ItemKind {
     AssistantText,
     /// The agent's reasoning on the way to its reply, in Markdown.
     Thinking,
-    /// A tool the agent ran: on the first line its name and a one-line summary of its input, and below that, for
-    /// a call that failed, why.
+    /// A tool the agent ran: its name and a one-line summary of its input. What the tool returned comes as the
+    /// item's attachments, which for a call that failed say why.
     ToolCall,
     /// Why the turn ended in failure, in words for the user. The thread takes messages again after it.
     Failure,

@@ -5,7 +5,7 @@ mod client;
 
 use ItemKind::{AssistantText, Failure, Thinking, ToolCall, UserMessage};
 use client::{Client, Run, SocketPath, temp_folder};
-use nullcode_protocol::{ClientMessage, ItemKind, ItemState, Thread, ThreadEvent};
+use nullcode_protocol::{Attachment, ClientMessage, ItemKind, ItemState, Thread, ThreadEvent};
 use nullcoded::{Adapter, Agents, Claude};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -122,21 +122,8 @@ impl Recording {
     async fn replay(self) -> (Thread, Vec<ThreadEvent>, Vec<Vec<Value>>) {
         let path = SocketPath::new();
         let prompts = self.prompts();
-        let processes = Arc::new(Mutex::new(VecDeque::from(self.processes)));
         let given = Arc::new(Mutex::new(Vec::new()));
-        let launch = {
-            let given = given.clone();
-            move || {
-                let Some(turns) = processes.lock().unwrap().pop_front() else {
-                    return Err(io::Error::other("the recording has no more adapter processes"));
-                };
-                let (daemon_input, input) = tokio::io::duplex(1 << 16);
-                let (output, daemon_output) = tokio::io::duplex(1 << 16);
-                tokio::spawn(play(turns, input, output, given.clone()));
-                Ok(Adapter::from_pipes(daemon_input, daemon_output))
-            }
-        };
-        start_daemon(&path, Claude::new(launch, Some(PROGRAM.to_owned())));
+        start_daemon(&path, scripted(self.processes, given.clone()));
 
         let (thread, events) = converse(&path.0, &prompts).await;
 
@@ -145,6 +132,22 @@ impl Recording {
         assert_eq!(sent, self.sent, "the daemon's user messages differ from the recording's");
         (thread, events, given)
     }
+}
+
+/// A Claude whose adapters each play the next of `processes`, as [`play`] plays one, noting in `given` what each
+/// was given.
+fn scripted(processes: Vec<Vec<Vec<String>>>, given: Arc<Mutex<Vec<Vec<Value>>>>) -> Claude {
+    let processes = Mutex::new(VecDeque::from(processes));
+    let launch = move || {
+        let Some(turns) = processes.lock().unwrap().pop_front() else {
+            return Err(io::Error::other("the script has no more adapter processes"));
+        };
+        let (daemon_input, input) = tokio::io::duplex(1 << 16);
+        let (output, daemon_output) = tokio::io::duplex(1 << 16);
+        tokio::spawn(play(turns, input, output, given.clone()));
+        Ok(Adapter::from_pipes(daemon_input, daemon_output))
+    };
+    Claude::new(launch, Some(PROGRAM.to_owned()))
 }
 
 /// Plays one recorded adapter process: it reads the options, then answers each message with the next turn's
@@ -249,6 +252,11 @@ async fn recorded_tool_calls_show_what_ran_and_complete_with_their_results() {
             (AssistantText, "read only tool fixture complete", false),
         ]
     );
+    let returned: Vec<_> = thread.items[3..5].iter().map(|item| &item.attachments[..]).collect();
+    let [[Attachment::Inline { text: package, .. }], [Attachment::Inline { text: tsconfig, .. }]] = returned[..] else {
+        panic!("each call does not hold what it returned: {returned:#?}");
+    };
+    assert!(package.contains("claude-read-only-fixture") && tsconfig.contains("compilerOptions"));
 }
 
 /// With partial messages on, text streams in pieces, and the whole copies the SDK sends after add nothing.
@@ -299,6 +307,37 @@ async fn a_recorded_turn_that_claude_failed_says_why_and_the_next_turn_answers()
         ]
     );
     assert_eq!(given.len(), 1, "the adapter was started again");
+}
+
+/// A file read twice in one turn is one file on disk, however many calls returned it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_tool_result_is_kept_once_in_a_content_file_that_each_call_returning_it_refers_to() {
+    let long = "a line of a file longer than the conversation keeps whole\n".repeat(200);
+    let read = |id: &str| json!({"type": "tool_use", "id": id, "name": "Read", "input": {"file_path": "/long.txt"}});
+    let result = |id: &str| json!({"type": "tool_result", "tool_use_id": id, "content": long});
+    let turn = [
+        json!({"type": "system", "subtype": "init", "session_id": "s"}),
+        json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "m", "content": [read("a"), read("b")]}}),
+        json!({"type": "user", "parent_tool_use_id": null, "message": {"content": [result("a"), result("b")]}}),
+        json!({"type": "result", "subtype": "success", "is_error": false, "result": ""}),
+    ];
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![turn.map(|line| line.to_string()).to_vec()]], Arc::default()));
+
+    let (thread, _) = converse(&path.0, &["Read it twice".to_owned()]).await;
+
+    let calls: Vec<_> = thread.items.iter().filter(|item| item.kind == ToolCall).collect();
+    let [first, second] = &calls[..] else { panic!("not two tool calls: {thread:#?}") };
+    let [Attachment::Stored { media_type, sha256, size, preview: Some(preview) }] = &first.attachments[..] else {
+        panic!("the result was not kept in a file: {first:#?}");
+    };
+    assert_eq!((media_type.as_str(), *size), ("text/plain", long.len() as u64));
+    assert!(long.starts_with(preview.as_str()) && !preview.is_empty());
+    assert_eq!(second.attachments, first.attachments, "the second call does not refer to the same file");
+    let files: Vec<_> =
+        std::fs::read_dir(path.state().join("content")).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(files, [path.state().join("content").join(sha256.to_string())]);
+    assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), long);
 }
 
 /// A shell script that stands in for the adapter. It writes each set of options it is given to the file

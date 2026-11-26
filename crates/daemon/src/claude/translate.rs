@@ -29,6 +29,12 @@ pub enum Step {
     Fail {
         key: Key,
     },
+    /// Content for the item, such as what a tool returned.
+    Attach {
+        key: Key,
+        media_type: String,
+        content: Vec<u8>,
+    },
     /// The session's identifier, by which a later adapter resumes it.
     Session(String),
     /// Claude ended the turn, successfully or with the reason it failed, in words for the user. The adapter is
@@ -178,25 +184,39 @@ impl Translator {
         }
     }
 
+    /// Attaches what the tool returned to its call, part by part, and ends the call. A failed call's text is why
+    /// it failed, which Claude Code wraps in markup of its own.
     fn tool_result(&mut self, id: &str, failed: bool, content: ToolResultContent, steps: &mut Vec<Step>) {
         let Some(key) = self.tools.remove(id) else {
             return;
         };
-        if !failed {
-            steps.push(Step::Complete { key });
-            return;
+        let parts = match content {
+            ToolResultContent::Text(text) => vec![ToolResultPart::Text { text }],
+            ToolResultContent::Parts(parts) => parts,
+            ToolResultContent::None => Vec::new(),
+        };
+        for part in parts {
+            let (media_type, content) = match part {
+                ToolResultPart::Text { text } if failed => {
+                    let text = text.trim();
+                    let reason =
+                        text.strip_prefix("<tool_use_error>").and_then(|text| text.strip_suffix("</tool_use_error>"));
+                    ("text/plain".to_owned(), reason.unwrap_or(text).trim().as_bytes().to_vec())
+                }
+                ToolResultPart::Text { text } => ("text/plain".to_owned(), text.into_bytes()),
+                ToolResultPart::Image { source: ImageSource::Base64 { media_type, data } } => {
+                    let Some(image) = decode_base64(&data) else {
+                        continue;
+                    };
+                    (media_type, image)
+                }
+                ToolResultPart::Image { source: ImageSource::Other } | ToolResultPart::Other => continue,
+            };
+            if !content.is_empty() {
+                steps.push(Step::Attach { key, media_type, content });
+            }
         }
-        let reason = content.text();
-        let reason = reason.trim();
-        let reason = reason
-            .strip_prefix("<tool_use_error>")
-            .and_then(|reason| reason.strip_suffix("</tool_use_error>"))
-            .unwrap_or(reason)
-            .trim();
-        if let Some(line) = reason.lines().next() {
-            steps.push(Step::Append { key, text: format!("\n{line}") });
-        }
-        steps.push(Step::Fail { key });
+        steps.push(if failed { Step::Fail { key } } else { Step::Complete { key } });
     }
 }
 
@@ -339,25 +359,54 @@ enum ToolResultPart {
     Text {
         text: String,
     },
+    Image {
+        source: ImageSource,
+    },
     #[serde(other)]
     Other,
 }
 
-impl ToolResultContent {
-    fn text(self) -> String {
-        match self {
-            Self::Text(text) => text,
-            Self::Parts(parts) => parts
-                .into_iter()
-                .filter_map(|part| match part {
-                    ToolResultPart::Text { text } => Some(text),
-                    ToolResultPart::Other => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-            Self::None => String::new(),
-        }
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ImageSource {
+    Base64 {
+        media_type: String,
+        data: String,
+    },
+    #[serde(other)]
+    Other,
+}
+
+/// The bytes `text` holds in standard, padded base64, as the Messages API writes an image, or `None` if it is not
+/// that.
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    let value = |digit: u8| match digit {
+        b'A'..=b'Z' => Some(digit - b'A'),
+        b'a'..=b'z' => Some(digit - b'a' + 26),
+        b'0'..=b'9' => Some(digit - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    let (quads, rest) = text.as_bytes().as_chunks::<4>();
+    if !rest.is_empty() {
+        return None;
     }
+    let mut bytes = Vec::with_capacity(quads.len() * 3);
+    for (number, quad) in quads.iter().enumerate() {
+        // Padding only ends the text: two at most, at the end of the last four digits.
+        let padding = quad.iter().rev().take_while(|digit| **digit == b'=').count();
+        if padding > 2 || (padding > 0 && number + 1 < quads.len()) {
+            return None;
+        }
+        let mut word = 0u32;
+        for digit in &quad[..4 - padding] {
+            word = word << 6 | u32::from(value(*digit)?);
+        }
+        word <<= 6 * padding as u32;
+        bytes.extend_from_slice(&word.to_be_bytes()[1..4 - padding]);
+    }
+    Some(bytes)
 }
 
 /// What a tool call is about, in one line: the first line of the first text among its input's fields, in the
@@ -424,22 +473,67 @@ mod tests {
         assert_eq!(texts, ["Bash cargo test", "Bash"]);
     }
 
-    #[test]
-    fn a_failed_tool_call_says_why_in_one_line_without_claude_codes_markup() {
-        let result = json!({"type": "user", "parent_tool_use_id": null, "message": {"content": [{
-            "type": "tool_result", "tool_use_id": "a", "is_error": true,
-            "content": [{"type": "text", "text": "<tool_use_error>This command requires approval\nmore</tool_use_error>"}]
-        }]}});
+    fn tool_result(id: &str, is_error: bool, content: serde_json::Value) -> serde_json::Value {
+        json!({"type": "user", "parent_tool_use_id": null, "message": {"content": [{
+            "type": "tool_result", "tool_use_id": id, "is_error": is_error, "content": content
+        }]}})
+    }
 
-        let steps = read_all(&[tool_use("a", json!({"command": "rm -rf build"})), result]);
+    fn attach(key: u64, media_type: &str, content: &[u8]) -> Step {
+        Step::Attach { key: Key(key), media_type: media_type.to_owned(), content: content.to_vec() }
+    }
+
+    #[test]
+    fn what_a_tool_returns_is_attached_to_its_call_part_by_part_images_decoded() {
+        let parts = json!([
+            {"type": "text", "text": "first part"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+            {"type": "text", "text": ""},
+            {"type": "document", "source": {}}
+        ]);
+
+        let steps = read_all(&[
+            tool_use("a", json!({"command": "ls"})),
+            tool_use("b", json!({"file_path": "/x.png"})),
+            tool_result("a", false, json!("one string")),
+            tool_result("b", false, parts),
+        ]);
+
+        assert_eq!(
+            steps[2..],
+            [
+                attach(1, "text/plain", b"one string"),
+                Step::Complete { key: Key(1) },
+                attach(2, "text/plain", b"first part"),
+                attach(2, "image/png", b"\x89PNG\r\n\x1a\n"),
+                Step::Complete { key: Key(2) },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_tool_call_is_given_why_without_claude_codes_markup() {
+        let why =
+            json!([{"type": "text", "text": "<tool_use_error>This command requires approval\nmore</tool_use_error>"}]);
+
+        let steps = read_all(&[tool_use("a", json!({"command": "rm -rf build"})), tool_result("a", true, why)]);
 
         assert_eq!(
             steps[1..],
-            [
-                Step::Append { key: Key(1), text: "\nThis command requires approval".to_owned() },
-                Step::Fail { key: Key(1) },
-            ]
+            [attach(1, "text/plain", b"This command requires approval\nmore"), Step::Fail { key: Key(1) }]
         );
+    }
+
+    #[test]
+    fn base64_reads_back_as_the_bytes_it_was_made_from_and_anything_else_is_refused() {
+        for (text, bytes) in
+            [("", &b""[..]), ("Zg==", b"f"), ("Zm8=", b"fo"), ("Zm9v", b"foo"), ("+/+/", b"\xfb\xff\xbf")]
+        {
+            assert_eq!(decode_base64(text).as_deref(), Some(bytes), "{text}");
+        }
+        for malformed in ["Zg", "Zg=", "Z===", "Zm9v!", "Zg==Zg=="] {
+            assert_eq!(decode_base64(malformed), None, "{malformed}");
+        }
     }
 
     /// A subagent works inside one tool call of the main conversation, which shows that call alone.
