@@ -33,6 +33,7 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
     let title = Text::new(app, "").fg(theme.highlight_fg).bold();
     let status = Text::new(app, "").fg(theme.highlight_fg);
     let bar = View::new(app)
+        .shrink(0.0)
         .row()
         .justify(Justify::SpaceBetween)
         .padding_x(1)
@@ -48,13 +49,20 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
         .bind("shift+enter", EditorAction::Newline)
         .bind("alt+enter", EditorAction::Newline);
     let message_box = View::new(app)
+        .shrink(1.0)
         .border(BorderStyle::Rounded)
         .border_color(theme.border)
         .bottom_title_alignment(Alignment::Right)
         .padding_x(1)
         .child(&message);
     let others = Text::new(app, "").fg(theme.warning).padding_x(2).wrap(WrapMode::None).visible(false);
-    let body = View::new(app).column().grow(1.0);
+    // On a short terminal what gives way, first to last, is the glance at a request's input, which takes rows
+    // only beyond those the rest needs; the conversation, which has only the rows left over; the notice of other
+    // threads that ask; and the message box, down to one line. The bar and the request's line and keys never do,
+    // so whatever answers a request is on screen while it acts. Layout shares a shortfall among what may shrink by
+    // how readily each does, so the notice shrinks a hundred times as readily as the box, to be gone first.
+    others.shrink(100.0).overflow(Overflow::Hidden);
+    let body = View::new(app).column().grow(1.0).basis(Length::Auto).shrink(0.0);
     let page =
         View::new(app).column().grow(1.0).child(&bar).child(&refusal).child(&body).child(&others).child(&message_box);
     let list = List::new(app, home.clone());
@@ -998,5 +1006,30 @@ mod tests {
         let frame = settled(&app);
 
         assert_eq!(rows(&frame)[0], "修复套接字模块里不稳定的测试… working", "{frame}");
+    }
+
+    /// On a short terminal the request's line and the keys that answer it stay on screen whenever they act: the
+    /// notice of another thread that asks gives way, and so does the message box, down to a line.
+    #[test]
+    fn on_a_short_terminal_the_notice_and_the_message_box_give_way_to_the_keys_that_answer() {
+        let (app, sent) = asked();
+        app.resize(30, 9);
+        let alone = settled(&app);
+        app.proxy().send(listed(summary(5, PROJECT, "Write the notes", ThreadState::Asking))).unwrap();
+        let noticed = settled(&app);
+        app.type_text("One");
+        for line in ["Two", "Three"] {
+            app.press("shift+enter");
+            app.type_text(line);
+        }
+        let typed = settled(&app);
+        app.press("ctrl+n");
+
+        for frame in [&alone, &noticed, &typed] {
+            assert!(in_order(frame, &["? Write", "ctrl+y allow", "ctrl+n deny", "╰"]), "{frame}");
+            assert_eq!(frame.lines().count(), 9, "{frame}");
+        }
+        let deny = ClientMessage::Answer { thread: THREAD, item: ItemId(4), answer: Answer::Deny };
+        assert_eq!(sent.borrow()[..], [deny]);
     }
 }

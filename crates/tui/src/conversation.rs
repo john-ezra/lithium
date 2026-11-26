@@ -65,7 +65,8 @@ impl Conversation {
         let scroll = ScrollBox::new(app).grow(1.0).sticky(true).padding_x(1).content_gap(1).focusable(false);
         scroll.add(&column).add(&waiting);
         let panel = Panel::new(app);
-        let view = View::new(app).column().grow(1.0).child(&scroll).child(&panel.view);
+        // As tall as the panel at least, so that a page too short for both gives the panel its rows.
+        let view = View::new(app).column().grow(1.0).basis(Length::Auto).shrink(0.0).child(&scroll).child(&panel.view);
         let conversation = Rc::new_cyclic(|me| {
             RefCell::new(Self {
                 me: me.clone(),
