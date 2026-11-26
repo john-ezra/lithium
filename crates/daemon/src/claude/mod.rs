@@ -36,15 +36,25 @@ const ADAPTER_ENVIRONMENT: &[&str] = &[
 #[derive(Clone)]
 pub struct Claude {
     launch: Arc<dyn Fn(ThreadId) -> io::Result<Adapter> + Send + Sync>,
-    program: Option<String>,
+    program: Program,
     environment: Option<Map<String, Value>>,
+}
+
+/// Which `claude` the SDK drives.
+#[derive(Clone)]
+enum Program {
+    /// This one, or the SDK's own copy if there is none.
+    Given(Option<String>),
+    /// The one on `PATH` as a turn starts, or the SDK's own copy if there is none, so that nothing is looked for
+    /// until a thread needs it.
+    OnPath,
 }
 
 impl Claude {
     /// Reaches Claude through the adapters `launch` makes, each driving `program`, or the SDK's own copy of
     /// `claude` if there is none, in the environment the adapter has.
     pub fn new(launch: impl Fn() -> io::Result<Adapter> + Send + Sync + 'static, program: Option<String>) -> Self {
-        Self { launch: Arc::new(move |_| launch()), program, environment: None }
+        Self { launch: Arc::new(move |_| launch()), program: Program::Given(program), environment: None }
     }
 
     /// Reaches Claude through adapter processes, each started from the command `command` makes with only the
@@ -65,7 +75,7 @@ impl Claude {
         // As Node reads an environment that is not UTF-8.
         let claudes =
             environment.iter().map(|(name, value)| (name.to_string_lossy().into(), value.to_string_lossy().into()));
-        Self { launch: Arc::new(launch), program, environment: Some(claudes.collect()) }
+        Self { launch: Arc::new(launch), program: Program::Given(program), environment: Some(claudes.collect()) }
     }
 
     /// The adapter in this repository, run by the `node` on `PATH`, driving the `claude` on `PATH`, whose login it
@@ -76,7 +86,7 @@ impl Claude {
             node.arg(ADAPTER);
             node
         };
-        Self::spawning(node, std::env::vars_os(), find_program("claude"))
+        Self { program: Program::OnPath, ..Self::spawning(node, std::env::vars_os(), None) }
     }
 
     /// An agent for a thread whose folder is `folder`, an absolute path that is valid UTF-8, resuming `session`, the
@@ -121,7 +131,11 @@ impl ClaudeAgent {
             // With no permission callback, Claude Code refuses whatever would ask.
             "permissionMode": "default",
         });
-        if let Some(program) = &self.claude.program {
+        let program = match &self.claude.program {
+            Program::Given(program) => program.clone(),
+            Program::OnPath => find_program("claude"),
+        };
+        if let Some(program) = program {
             options["pathToClaudeCodeExecutable"] = json!(program);
         }
         if let Some(session) = &self.session {
