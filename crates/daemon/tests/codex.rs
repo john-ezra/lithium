@@ -1369,6 +1369,34 @@ async fn an_app_server_that_dies_mid_turn_fails_the_turn_saying_why_and_the_next
     assert_eq!(sent_to(&launches, 2), launch(Some("conversation-1"), [turn_start(3, "conversation-1", "Second")]));
 }
 
+/// Set for the copy of a test whose daemon's stderr the test reads.
+const LOGGING: &str = "NULLCODE_TEST_LOGGING";
+
+/// What an app-server writes to its stderr may quote the conversation, so it never reaches the daemon's log, which
+/// says only that the app-server wrote there, naming it as what it is.
+#[test]
+fn an_app_servers_stderr_never_reaches_the_daemons_log_which_says_codex_wrote_there() {
+    if std::env::var_os(LOGGING).is_some() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let (thread, _path, _) = runtime.block_on(through_processes("dies", &["First"]));
+        assert_eq!(conversation(&thread)[2].0, Failure);
+        return;
+    }
+
+    let name = "an_app_servers_stderr_never_reaches_the_daemons_log_which_says_codex_wrote_there";
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(LOGGING, "1")
+        .output()
+        .unwrap();
+
+    let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "the copy failed:\n{stdout}\n{stderr}");
+    assert!(!stderr.contains("MARKER"), "the app-server's stderr reached the daemon's log:\n{stderr}");
+    let noted = "nullcoded: Codex's app-server for thread 1 wrote to its stderr, which is left out of the log\n";
+    assert_eq!(stderr.matches(noted).count(), 1, "the log does not say so once:\n{stderr}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_app_server_that_exits_between_turns_is_started_again_and_resumes_the_conversation() {
     let (thread, _path, launches) = through_processes("exits", &["First", "Second"]).await;
