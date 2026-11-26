@@ -1065,9 +1065,9 @@ read -r _
 sleep 607 < /dev/null > /dev/null 2>&1 &
 printf '%s %s %s\n' "$$" "$!" "$(pwd)" > "$OUT.part"
 mv "$OUT.part" "$OUT"
+trap 'echo asked > "$OUT.asked"; exit 0' TERM
 printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Partial"}}}}'
 if [ "$MODE" = dies ]; then echo 'agy: MARKER-7Q went wrong' >&2; exit 3; fi
-trap 'echo asked > "$OUT.asked"; exit 0' TERM
 while :; do sleep 1; done
 "#;
 
