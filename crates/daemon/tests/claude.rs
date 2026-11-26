@@ -777,9 +777,13 @@ while read -r message; do
         started "$!"
     fi
     if first abandons; then
-        # On being asked to end, it says whether the stand-in, which has exited, was still unreaped then.
+        # On being asked to end, it says whether the stand-in, which has exited, was still unreaped then. The stand-in
+        # waits for it to be ready to be asked, since asked before, it would end without saying.
+        mkfifo "$LAUNCHES.ready"
         LEADER=$$ sh -c 'trap "if kill -0 $LEADER 2> /dev/null; then echo unreaped; else echo reaped; fi > \"\$0\"; exit" TERM
-            while :; do sleep 1; done' "$LAUNCHES.asked" < /dev/null > /dev/null 2>&1 &
+            echo > "$1"
+            while :; do sleep 1; done' "$LAUNCHES.asked" "$LAUNCHES.ready" < /dev/null > /dev/null 2>&1 &
+        read -r _ < "$LAUNCHES.ready"
         started "$!"
     fi
     if first holds; then
