@@ -4,7 +4,7 @@
 use nullcode_protocol::{DecodeError, ItemKind, decode};
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, Deserializer, IgnoredAny, MapAccess, Visitor};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 
 /// Names an item of the turn being translated.
@@ -49,19 +49,80 @@ pub enum Step {
 /// The translation of one turn: feed it each line the adapter writes, in order.
 #[derive(Default)]
 pub struct Translator {
-    /// Messages whose text and thinking came as stream events, which their whole copies then repeat.
-    streamed: HashSet<String>,
-    /// The text and thinking blocks of the message streaming now, by index.
-    blocks: HashMap<usize, Block>,
+    /// What the stream has shown of the message streaming now.
+    streaming: Option<Streaming>,
     /// The turn's tool calls, by the id their results name.
     tools: HashMap<String, Key>,
-    last_key: u64,
+    keys: Keys,
 }
 
-/// A streamed block, which becomes an item only once it has text, since thinking often has none.
-enum Block {
-    Waiting(ItemKind),
-    Shown(Key),
+#[derive(Default)]
+struct Keys(u64);
+
+impl Keys {
+    fn next(&mut self) -> Key {
+        self.0 += 1;
+        Key(self.0)
+    }
+}
+
+/// A message as far as its stream has shown it. Its whole copy is the message itself, and shows only what the
+/// stream did not.
+struct Streaming {
+    id: String,
+    /// Its text and thinking blocks, by index.
+    blocks: HashMap<usize, Shown>,
+    /// How many of its blocks have come whole, which is the index of the next to come: Claude Code sends each
+    /// block whole in a message of its own, and a message sent whole instead of streamed has them all.
+    whole: usize,
+}
+
+/// A block of text or thinking as far as it has been shown. It becomes an item only once it holds more than
+/// whitespace, so neither blank lines before a tool call nor thinking with no text make one.
+struct Shown {
+    kind: ItemKind,
+    text: String,
+    item: Option<Key>,
+    ended: bool,
+}
+
+impl Shown {
+    fn new(kind: ItemKind) -> Self {
+        Self { kind, text: String::new(), item: None, ended: false }
+    }
+
+    /// Shows `text` after what the block holds.
+    fn show(&mut self, text: &str, keys: &mut Keys, steps: &mut Vec<Step>) {
+        if self.ended || text.is_empty() {
+            return;
+        }
+        self.text.push_str(text);
+        match self.item {
+            Some(key) => steps.push(Step::Append { key, text: text.to_owned() }),
+            None if !self.text.trim().is_empty() => {
+                let key = keys.next();
+                self.item = Some(key);
+                steps.push(Step::Start { key, kind: self.kind, text: self.text.clone() });
+            }
+            None => {}
+        }
+    }
+
+    /// Shows the rest of `whole`, the block's whole text, and ends the block.
+    fn settle(&mut self, whole: &str, keys: &mut Keys, steps: &mut Vec<Step>) {
+        // A whole text that does not go on from what streamed has nothing to add to it.
+        if let Some(rest) = whole.strip_prefix(self.text.as_str()) {
+            self.show(rest, keys, steps);
+        }
+        self.end(steps);
+    }
+
+    fn end(&mut self, steps: &mut Vec<Step>) {
+        if let (Some(key), false) = (self.item, self.ended) {
+            steps.push(Step::Complete { key });
+        }
+        self.ended = true;
+    }
 }
 
 impl Translator {
@@ -74,17 +135,12 @@ impl Translator {
                 steps.push(Step::Session(session));
             }
             Message::StreamEvent { event, parent_tool_use_id: None } => self.stream(event, &mut steps),
-            Message::Assistant { message, parent_tool_use_id: None } => {
-                let streamed = self.streamed.contains(&message.id);
-                for block in message.content.read("block", "an assistant message", &mut steps) {
-                    self.whole(block, streamed, &mut steps);
-                }
-            }
+            Message::Assistant { message, parent_tool_use_id: None } => self.whole(message, &mut steps),
             Message::User {
                 message: UserMessage { content: UserContent::Blocks(blocks) },
                 parent_tool_use_id: None,
             } => {
-                for block in blocks.read("block", "a user message", &mut steps) {
+                for (_, block) in blocks.read("block", "a user message", &mut steps) {
                     if let UserBlock::ToolResult { tool_use_id, is_error, content } = block {
                         self.tool_result(&tool_use_id, is_error == Some(true), content, &mut steps);
                     }
@@ -111,17 +167,18 @@ impl Translator {
         Ok(steps)
     }
 
-    fn key(&mut self) -> Key {
-        self.last_key += 1;
-        Key(self.last_key)
-    }
-
     fn stream(&mut self, event: StreamEvent, steps: &mut Vec<Step>) {
-        match event {
-            StreamEvent::MessageStart { message } => {
-                self.streamed.insert(message.id);
-                self.blocks.clear();
+        if let StreamEvent::MessageStart { message } = event {
+            if let Some(ended) = self.streaming.as_mut() {
+                ended.blocks.values_mut().for_each(|block| block.end(steps));
             }
+            self.streaming = Some(Streaming { id: message.id, blocks: HashMap::new(), whole: 0 });
+            return;
+        }
+        let Some(streaming) = self.streaming.as_mut() else {
+            return;
+        };
+        match event {
             StreamEvent::ContentBlockStart { index, content_block } => {
                 let (kind, text) = match content_block {
                     ContentBlock::Text { text } => (ItemKind::AssistantText, text),
@@ -129,60 +186,58 @@ impl Translator {
                     // A tool call is shown once its input is whole, from the whole message.
                     _ => return,
                 };
-                self.blocks.insert(index, Block::Waiting(kind));
-                self.stream_text(index, text, steps);
+                streaming.blocks.entry(index).or_insert_with(|| Shown::new(kind)).show(&text, &mut self.keys, steps);
             }
-            StreamEvent::ContentBlockDelta { index, delta } => match delta {
-                Delta::Text { text } | Delta::Thinking { thinking: text } => {
-                    self.stream_text(index, text, steps);
+            StreamEvent::ContentBlockDelta {
+                index,
+                delta: Delta::Text { text } | Delta::Thinking { thinking: text },
+            } => {
+                if let Some(block) = streaming.blocks.get_mut(&index) {
+                    block.show(&text, &mut self.keys, steps);
                 }
-                Delta::Other => {}
-            },
+            }
             StreamEvent::ContentBlockStop { index } => {
-                if let Some(Block::Shown(key)) = self.blocks.remove(&index) {
-                    steps.push(Step::Complete { key });
+                if let Some(block) = streaming.blocks.get_mut(&index) {
+                    block.end(steps);
                 }
             }
-            StreamEvent::Other => {}
+            _ => {}
         }
     }
 
-    fn stream_text(&mut self, index: usize, text: String, steps: &mut Vec<Step>) {
-        if text.is_empty() {
-            return;
-        }
-        match self.blocks.get(&index) {
-            Some(Block::Shown(key)) => steps.push(Step::Append { key: *key, text }),
-            Some(Block::Waiting(kind)) => {
-                let (kind, key) = (*kind, self.key());
-                self.blocks.insert(index, Block::Shown(key));
-                steps.push(Step::Start { key, kind, text });
+    /// A whole assistant message, or some of its blocks, showing what its stream, if it streamed, did not.
+    fn whole(&mut self, message: AssistantMessage, steps: &mut Vec<Step>) {
+        let count = message.content.0.len();
+        let blocks = message.content.read("block", "an assistant message", steps);
+        let (first, mut streamed) = match self.streaming.as_mut().filter(|streaming| streaming.id == message.id) {
+            Some(streaming) => {
+                streaming.whole += count;
+                (streaming.whole - count, Some(&mut streaming.blocks))
             }
-            None => {}
-        }
-    }
-
-    /// A block of a whole assistant message. Its text and thinking already came as stream events if `streamed`.
-    fn whole(&mut self, block: ContentBlock, streamed: bool, steps: &mut Vec<Step>) {
-        let (kind, text) = match block {
-            ContentBlock::Text { text } if !streamed => (ItemKind::AssistantText, text),
-            ContentBlock::Thinking { thinking } if !streamed => (ItemKind::Thinking, thinking),
-            ContentBlock::ToolUse { id, name, input: Gist(gist) } => {
-                let key = self.key();
-                self.tools.insert(id, key);
-                let text = match gist {
-                    Some(gist) => format!("{name} {gist}"),
-                    None => name,
-                };
-                steps.push(Step::Start { key, kind: ItemKind::ToolCall, text });
-                return;
-            }
-            _ => return,
+            None => (0, None),
         };
-        if !text.trim().is_empty() {
-            let key = self.key();
-            steps.push(Step::Start { key, kind, text });
-            steps.push(Step::Complete { key });
+        for (position, block) in blocks {
+            let (kind, text) = match block {
+                ContentBlock::Text { text } => (ItemKind::AssistantText, text),
+                ContentBlock::Thinking { thinking } => (ItemKind::Thinking, thinking),
+                ContentBlock::ToolUse { id, name, input: Gist(gist) } => {
+                    let key = self.keys.next();
+                    self.tools.insert(id, key);
+                    let text = match gist {
+                        Some(gist) => format!("{name} {gist}"),
+                        None => name,
+                    };
+                    steps.push(Step::Start { key, kind: ItemKind::ToolCall, text });
+                    continue;
+                }
+                ContentBlock::Other => continue,
+            };
+            let mut unstreamed = Shown::new(kind);
+            let shown = match streamed.as_deref_mut() {
+                Some(blocks) => blocks.entry(first + position).or_insert(unstreamed),
+                None => &mut unstreamed,
+            };
+            shown.settle(&text, &mut self.keys, steps);
         }
     }
 
@@ -194,7 +249,9 @@ impl Translator {
         };
         let parts = match content {
             ToolResultContent::Text(text) => vec![ToolResultPart::Text { text }],
-            ToolResultContent::Parts(parts) => parts.read("part", "a tool result", steps),
+            ToolResultContent::Parts(parts) => {
+                parts.read("part", "a tool result", steps).into_iter().map(|(_, part)| part).collect()
+            }
             ToolResultContent::None => Vec::new(),
         };
         for part in parts {
@@ -337,13 +394,14 @@ impl<'de, T: DeserializeOwned> Deserialize<'de> for Each<T> {
 }
 
 impl<T> Each<T> {
-    /// The items that could be read. Each that could not is a [`Step::Skipped`], named as the `item` of `list` it
-    /// was, counting from 1.
-    fn read(self, item: &str, list: &str, steps: &mut Vec<Step>) -> Vec<T> {
+    /// The items that could be read, each with its position in the list, from 0. Each that could not is a
+    /// [`Step::Skipped`], named as the `item` of `list` it was, counting from 1.
+    fn read(self, item: &str, list: &str, steps: &mut Vec<Step>) -> Vec<(usize, T)> {
         let mut read = Vec::new();
-        for (number, result) in (1..).zip(self.0) {
+        for (position, result) in self.0.into_iter().enumerate() {
+            let number = position + 1;
             match result {
-                Ok(value) => read.push(value),
+                Ok(value) => read.push((position, value)),
                 // Read from JSON already parsed, it can only be of a shape the types do not expect.
                 Err(_) => {
                     steps.push(Step::Skipped(format!("{item} {number} of {list}, which is not of the expected shape")))
@@ -571,6 +629,106 @@ mod tests {
         assert_eq!(steps[3..], [attach(1, "text/plain", b"still read"), Step::Complete { key: Key(1) }]);
         assert!(block.contains("block 1 of a user message") && part.contains("part 1 of a tool result"), "{steps:?}");
         assert!(!format!("{steps:?}").contains("MARKER"), "a skipped block is quoted: {steps:?}");
+    }
+
+    /// The texts of the items `steps` make, in the order they start.
+    fn item_texts(steps: &[Step]) -> Vec<String> {
+        let mut texts: Vec<(Key, String)> = Vec::new();
+        for step in steps {
+            match step {
+                Step::Start { key, text, .. } => texts.push((*key, text.clone())),
+                Step::Append { key, text } => texts.iter_mut().find(|(item, _)| item == key).unwrap().1.push_str(text),
+                _ => {}
+            }
+        }
+        texts.into_iter().map(|(_, text)| text).collect()
+    }
+
+    /// A conversation never holds an item of nothing but whitespace, such as the blank lines Claude writes before a
+    /// tool call, whether its text came streamed in pieces or whole.
+    #[test]
+    fn streamed_text_makes_the_same_items_as_the_whole_message_and_none_of_only_whitespace() {
+        for pieces in [&["\n\n"][..], &["", " ", "\n"], &["\n", "Hi"], &["", "  ", "Hi", " there"]] {
+            let event =
+                |event: serde_json::Value| json!({"type": "stream_event", "parent_tool_use_id": null, "event": event});
+            let mut streamed = vec![
+                event(json!({"type": "message_start", "message": {"id": "m"}})),
+                event(
+                    json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                ),
+            ];
+            for piece in pieces {
+                let delta = json!({"type": "text_delta", "text": piece});
+                streamed.push(event(json!({"type": "content_block_delta", "index": 0, "delta": delta})));
+            }
+            streamed.push(event(json!({"type": "content_block_stop", "index": 0})));
+            let whole = json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "w",
+                "content": [{"type": "text", "text": pieces.concat()}]}});
+
+            let (streamed, whole) = (item_texts(&read_all(&streamed)), item_texts(&read_all(&[whole])));
+
+            assert_eq!(streamed, whole, "streamed in pieces {pieces:?}");
+            assert!(whole.iter().all(|text| !text.trim().is_empty()), "an item of only whitespace: {whole:?}");
+        }
+    }
+
+    fn stream_event(event: serde_json::Value) -> serde_json::Value {
+        json!({"type": "stream_event", "parent_tool_use_id": null, "event": event})
+    }
+
+    fn text_delta(index: usize, text: &str) -> serde_json::Value {
+        stream_event(
+            json!({"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text}}),
+        )
+    }
+
+    fn whole_text(id: &str, text: &str) -> serde_json::Value {
+        json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": id,
+            "content": [{"type": "text", "text": text}]}})
+    }
+
+    /// Claude Code can fall back from streaming a reply to sending it whole, and the stream may stop short of the
+    /// whole message. The whole message is the reply; what the stream showed of it is not shown again.
+    #[test]
+    fn a_whole_message_shows_what_its_stream_did_not_and_nothing_twice() {
+        let start = stream_event(json!({"type": "message_start", "message": {"id": "m"}}));
+        let block = stream_event(
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        );
+
+        let fell_back = read_all(&[start.clone(), whole_text("m", "The whole reply.")]);
+        let cut_short =
+            read_all(&[start.clone(), block.clone(), text_delta(0, "The whole"), whole_text("m", "The whole reply.")]);
+        let streamed = read_all(&[
+            start,
+            block,
+            text_delta(0, "The whole"),
+            text_delta(0, " reply."),
+            whole_text("m", "The whole reply."),
+            stream_event(json!({"type": "content_block_stop", "index": 0})),
+        ]);
+
+        for (steps, how) in [(&fell_back, "sent whole"), (&cut_short, "cut short"), (&streamed, "streamed")] {
+            assert_eq!(item_texts(steps), ["The whole reply."], "{how}: {steps:?}");
+            let completed = steps.iter().filter(|step| matches!(step, Step::Complete { .. })).count();
+            assert_eq!(completed, 1, "{how}: not completed once: {steps:?}");
+        }
+    }
+
+    /// A message that starts while a block of the one before is still open ends that block, which nothing else
+    /// would end before the turn does.
+    #[test]
+    fn a_new_message_ends_the_blocks_the_one_before_left_open() {
+        let steps = read_all(&[
+            stream_event(json!({"type": "message_start", "message": {"id": "m"}})),
+            stream_event(
+                json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            ),
+            text_delta(0, "Left open"),
+            stream_event(json!({"type": "message_start", "message": {"id": "n"}})),
+        ]);
+
+        assert_eq!(steps.last(), Some(&Step::Complete { key: Key(1) }), "{steps:?}");
     }
 
     #[test]
