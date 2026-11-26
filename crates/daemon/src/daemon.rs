@@ -134,3 +134,110 @@ fn resolve_folder(folder: &str) -> Result<String, String> {
     }
     resolved.into_os_string().into_string().map_err(|_| format!("the folder {folder} has a name that is not UTF-8"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::{Turn, TurnFuture};
+    use crate::store::tests::TestDirectory;
+    use crate::test_agent::TestAgent;
+    use nullcode_protocol::ThreadState;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// A client that takes the list as a thread starts is told of that thread, in the list or after it, so that a
+    /// list followed from any moment holds every thread there is.
+    #[test]
+    fn a_list_taken_as_a_thread_starts_is_told_of_that_thread() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
+        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents).unwrap();
+        let folder = directory.0.to_str().unwrap();
+        // A thread joins in a window of a few instructions, which a list taken over and over meets in enough rounds.
+        for round in 0..100 {
+            let taking = AtomicBool::new(true);
+            let (started, taken) = std::thread::scope(|scope| {
+                let lister = scope.spawn(|| {
+                    let mut taken = Vec::new();
+                    while taking.load(Ordering::Relaxed) {
+                        // Each round starts one thread more, so a list holds this round's when it is one longer.
+                        let (threads, changes) = daemon.list();
+                        taken.push((threads.len() > round, changes));
+                    }
+                    taken
+                });
+                let started = runtime.block_on(daemon.start(None, folder)).unwrap().id();
+                taking.store(false, Ordering::Relaxed);
+                (started, lister.join().unwrap())
+            });
+
+            for (holds_it, mut changes) in taken {
+                let told =
+                    holds_it || std::iter::from_fn(|| changes.try_recv().ok()).any(|thread| thread.id == started);
+                assert!(told, "round {round}: a list taken as thread {} started was never told of it", started.0);
+            }
+        }
+    }
+
+    /// An agent whose every turn ends at once, having done nothing.
+    struct Quiet;
+
+    impl Agent for Quiet {
+        fn run_turn<'a>(&'a mut self, _prompt: &'a str, _turn: &'a mut Turn) -> TurnFuture<'a> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// A client that takes the list as a thread changes ends, once it has taken every change after the list, with
+    /// the thread as it stands, never as it stood before a change it was not told of.
+    #[test]
+    fn a_list_taken_as_a_thread_changes_ends_with_the_thread_as_it_stands() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let agents = Agents::new().register("quiet", |_, _| -> Box<dyn Agent> { Box::new(Quiet) });
+        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents).unwrap();
+        let thread = runtime.block_on(daemon.start(None, directory.0.to_str().unwrap())).unwrap();
+        // Each turn changes the thread to working and back to idle, in a window of a few instructions that lists
+        // taken over and over, by several clients at once, meet in enough turns.
+        const LISTERS: usize = 4;
+        for turn in 0..2000 {
+            let (taking, listing) = (AtomicBool::new(true), Barrier::new(LISTERS + 1));
+            let taken: Vec<_> = std::thread::scope(|scope| {
+                let listers: Vec<_> = (0..LISTERS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            listing.wait();
+                            let mut taken = Vec::new();
+                            while taking.load(Ordering::Relaxed) {
+                                taken.push(daemon.list());
+                            }
+                            taken
+                        })
+                    })
+                    .collect();
+                listing.wait();
+                thread.send(format!("message {turn}"));
+                let ended = Instant::now() + Duration::from_secs(10);
+                while thread.summary().state != ThreadState::Idle {
+                    assert!(Instant::now() < ended, "turn {turn} did not end within ten seconds");
+                    std::thread::yield_now();
+                }
+                taking.store(false, Ordering::Relaxed);
+                listers.into_iter().flat_map(|lister| lister.join().unwrap()).collect()
+            });
+
+            let now = thread.summary();
+            for (threads, mut changes) in taken {
+                let mut last = threads.into_iter().next_back();
+                while let Ok(change) = changes.try_recv() {
+                    last = Some(change);
+                }
+                assert_eq!(last.as_ref(), Some(&now), "turn {turn}: a list ended with the thread as it stood before");
+            }
+        }
+    }
+}
