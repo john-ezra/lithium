@@ -50,8 +50,13 @@ impl Probed {
 
     /// What the probe reached for doing `act`, and what of it is not allowed.
     fn run(&self, act: &[&str]) -> (Vec<Reach>, Vec<Breach>) {
+        self.run_in(&std::env::current_dir().unwrap(), act)
+    }
+
+    /// What the probe reached for doing `act` in the working directory `directory`, and what of it is not allowed.
+    fn run_in(&self, directory: &Path, act: &[&str]) -> (Vec<Reach>, Vec<Breach>) {
         let mut probe = Command::new(PROBE);
-        probe.args(act).env_clear();
+        probe.args(act).env_clear().current_dir(directory);
         let observation = Observed::start(probe).unwrap().finish(Duration::from_secs(10)).unwrap();
         assert!(observation.status.success(), "the probe failed doing {act:?}");
         let breaches = Allowed::new(&self.places).unwrap().breaches(&observation.reaches);
@@ -166,6 +171,16 @@ fn a_planted_look_at_a_file_in_the_home_directory_fails_the_check() {
     let (_, breaches) = probed.run(&["look-at", str(&probed.secret)]);
 
     assert!(reported(&breaches, str(&probed.secret)), "the look passed: {breaches:#?}");
+}
+
+#[test]
+fn looking_at_a_working_directory_in_the_home_directory_by_an_empty_path_fails_the_check() {
+    let probed = Probed::new("empty-path");
+
+    let (_, breaches) = probed.run_in(&probed.places.home, &["look-at-working-directory"]);
+
+    let home = probed.places.home.display();
+    assert!(reported(&breaches, &format!("statx {home}: ")), "the look passed: {breaches:#?}");
 }
 
 #[test]

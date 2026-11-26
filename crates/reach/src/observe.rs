@@ -433,19 +433,20 @@ fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6
     })
 }
 
-/// The path `arg` of a call entered with `args`, or `None` when it names none: a null pointer, or an empty path,
-/// which names the directory descriptor itself, but which only a program's start uses to name a file.
+/// The path `arg` of a call entered with `args`, or `None` when it names none. A null pointer names nothing, and
+/// so does an empty path, except where it names the file of the directory descriptor beside it: the working
+/// directory, which the program never opened, and, for a program's start, any.
 fn path_arg(thread: pid_t, call: &str, arg: PathArg, args: &[u64; 6], exec: bool) -> Result<Option<Named>, Reach> {
     if args[arg.path] == 0 {
         return Ok(None);
     }
     let path =
         read_c_string(thread, args[arg.path]).map_err(|error| unread(format!("the path {call} names"), error))?;
-    if path.is_empty() && !exec {
+    let directory = arg.directory.map(|at| args[at] as c_int);
+    if path.is_empty() && !exec && directory != Some(libc::AT_FDCWD) {
         return Ok(None);
     }
-    let directory = arg.directory.map_or(libc::AT_FDCWD, |at| args[at] as c_int);
-    name(thread, call, directory, path).map(Some)
+    name(thread, call, directory.unwrap_or(libc::AT_FDCWD), path).map(Some)
 }
 
 /// `path`, as `call` names it from the directory open as `directory`, and where it leads.
