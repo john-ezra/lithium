@@ -20,10 +20,19 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::process::Command;
-use translate::{Between, Step, Translator};
+use translate::{Between, NamelessFailure, Step, Translator};
 
 /// What Claude is told when the user denies it permission.
 const DENIED: &str = "The user denied permission to use this tool.";
+
+/// What Claude is told of a permission request that comes when no turn is running to ask it in, as one a subagent
+/// of Claude's makes in the background, or that is still open when Claude ends its turn.
+const UNASKABLE: &str = "The user cannot be asked while no turn is running.";
+
+/// The answer to the adapter's permission request `id` that denies it, telling Claude `why`.
+fn denial(id: u64, why: &str) -> Value {
+    json!({"type": "permission_result", "id": id, "result": {"behavior": "deny", "message": why}})
+}
 
 /// The adapter in this repository.
 const ADAPTER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../adapters/claude/main.js");
@@ -263,11 +272,11 @@ impl ClaudeAgent {
                             let Some((id, input)) = asked.remove(&request) else {
                                 continue;
                             };
-                            let result = match answer {
-                                Answer::Allow => json!({"behavior": "allow", "updatedInput": input}),
-                                Answer::Deny => json!({"behavior": "deny", "message": DENIED}),
-                            };
-                            json!({"type": "permission_result", "id": id, "result": result})
+                            match answer {
+                                Answer::Allow => json!({"type": "permission_result", "id": id,
+                                    "result": {"behavior": "allow", "updatedInput": input}}),
+                                Answer::Deny => denial(id, DENIED),
+                            }
                         }
                     };
                     // An adapter that cannot take it has stopped, and its output ends.
@@ -277,10 +286,7 @@ impl ClaudeAgent {
             };
             let line = match line {
                 Ok(Some(line)) => line,
-                Ok(None) | Err(_) => {
-                    let why = TurnFailed(adapter.stopped(None).await);
-                    return Err(Unfinished { why, taken: translator.taken() });
-                }
+                Ok(None) | Err(_) => return Err(Unfinished::stopped(adapter.stopped(None).await, &translator)),
             };
             let steps = translator.read(&line).unwrap_or_else(|error| {
                 eprintln!("nullcoded: skipped a line from Claude's adapter, which is {error}");
@@ -325,12 +331,18 @@ impl ClaudeAgent {
                         }
                     }
                     Step::TurnEnded(outcome) => {
+                        // A request still open, as one a subagent of Claude's makes in the background, can no longer
+                        // be asked, and what made it would wait for an answer for ever.
+                        for (id, _) in asked.into_values() {
+                            eprintln!("nullcoded: denied a permission request still open when Claude's turn ended");
+                            let _ = adapter.send(&denial(id, UNASKABLE)).await;
+                        }
                         self.adapter = Some(adapter);
-                        return outcome.map_err(|why| Unfinished { why: TurnFailed(why), taken: translator.taken() });
+                        let taken = translator.taken();
+                        return outcome.map_err(|why| Unfinished { why: TurnFailed(why), taken, nameless: None });
                     }
                     Step::AdapterFailed(reason) => {
-                        let why = TurnFailed(adapter.stopped(Some(reason)).await);
-                        return Err(Unfinished { why, taken: translator.taken() });
+                        return Err(Unfinished::stopped(adapter.stopped(Some(reason)).await, &translator));
                     }
                     Step::Skipped(what) => eprintln!("nullcoded: skipped {what} from Claude's adapter"),
                 }
@@ -348,10 +360,12 @@ async fn attach(turn: &mut Turn, item: &OpenItem, media_type: &str, content: Vec
     }
 }
 
-/// A turn whose adapter stopped before Claude ended it: why, and whether Claude had said it took the message.
+/// A turn that ended before Claude ended it well: why, whether Claude had said it took the message, and what Claude
+/// Code said of a failure of its own, in a result that names no message, before its adapter stopped.
 struct Unfinished {
     why: TurnFailed,
     taken: bool,
+    nameless: Option<NamelessFailure>,
 }
 
 /// How a turn fails when its adapter stopped after it was sent the message and before Claude said it took it.
@@ -359,9 +373,25 @@ struct Unfinished {
 const UNANSWERED: &str = "Claude's adapter stopped before answering. This message may or may not have reached Claude; \
                           if no answer appears, send it again.";
 
+/// How a turn fails when Claude Code refused to start, which it does before it reads a message.
+const REFUSED: &str = "Claude Code did not start, so this message did not reach Claude.";
+
 impl Unfinished {
+    /// A turn whose adapter stopped, as its adapter says `why`, once `translator` had read what it wrote.
+    fn stopped(why: String, translator: &Translator) -> Self {
+        Self { why: TurnFailed(why), taken: translator.taken(), nameless: translator.nameless_failure().cloned() }
+    }
+
     /// Why the turn failed, in words for the user, its adapter having been `kept` from the turn before or not.
+    /// What Claude Code said of its own failure says more than how its adapter stopped.
     fn reason(self, kept: bool) -> TurnFailed {
+        if let Some(NamelessFailure { reason, refused }) = self.nameless {
+            return TurnFailed(match (refused, self.taken) {
+                (true, _) => format!("{REFUSED}\n\n{reason}"),
+                (false, true) => reason,
+                (false, false) => format!("{UNANSWERED}\n\n{reason}"),
+            });
+        }
         match (self.taken, kept) {
             (true, _) => self.why,
             // What a kept adapter says of why it stopped may be about the turn before.
@@ -415,6 +445,13 @@ impl Agent for ClaudeAgent {
                         continue;
                     }
                     Between::Notified(why) => self.notified.push(why),
+                    Between::Asked(id) => {
+                        adapter.skip();
+                        eprintln!("nullcoded: denied a permission request Claude's adapter made while no turn ran");
+                        // An adapter that cannot take it has stopped, and its output ends.
+                        let _ = adapter.send(&denial(id, UNASKABLE)).await;
+                        continue;
+                    }
                     Between::Nothing => {}
                     Between::Skipped(what) => {
                         eprintln!("nullcoded: skipped {what} from Claude's adapter between turns")

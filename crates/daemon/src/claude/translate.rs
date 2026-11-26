@@ -86,6 +86,14 @@ impl fmt::Display for Passed {
     }
 }
 
+/// A failure Claude Code reported in a result that names no message: why, in words for the user, and whether it
+/// refused to start, which it does before it reads any message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamelessFailure {
+    pub reason: String,
+    pub refused: bool,
+}
+
 /// What a line Claude's adapter writes between turns means.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Between {
@@ -95,15 +103,17 @@ pub enum Between {
     Notified(String),
     /// The adapter failed, and is ending.
     Failed,
+    /// The adapter asks the user's permission, as its request with this id, which no turn is running to ask in.
+    Asked(u64),
     /// Nothing for the conversation.
     Nothing,
     /// A line passed over, as the daemon describes it, never by anything it held, not even its kind.
     Skipped(&'static str),
 }
 
-/// The kinds of line, by their type, that come only within a turn, which the system's `init` begins.
-const OF_A_TURN: &[&str] =
-    &["stream_event", "assistant", "user", "result", "permission_request", "permission_withdrawn"];
+/// The kinds of line, by their type, that come only within a turn, which the system's `init` begins. A permission
+/// request may come at any time, from a subagent of Claude's working in the background.
+const OF_A_TURN: &[&str] = &["stream_event", "assistant", "user", "result", "permission_withdrawn"];
 
 /// The kinds of the SDK's messages, by their type, that change nothing in the conversation. `command_lifecycle`,
 /// which follows a message sent with an identifier through Claude Code's queue, is not one the SDK declares, but
@@ -159,7 +169,8 @@ const NOTHING_OF_THE_SYSTEM: &[&str] = &[
 /// What `line`, which the adapter wrote between turns, means. Claude Code begins each turn with the system's
 /// `init`, so that alone begins one; any other line of a turn's can only be of one that has ended.
 pub fn between(line: &str) -> Between {
-    let Ok(Kind { kind, subtype, summary, skip_transcript, parent_tool_use_id }) = serde_json::from_str(line) else {
+    let Ok(Kind { kind, subtype, summary, skip_transcript, parent_tool_use_id, id }) = serde_json::from_str(line)
+    else {
         return Between::Skipped("a line that is not a message");
     };
     match (kind.as_str(), subtype.as_deref()) {
@@ -174,6 +185,10 @@ pub fn between(line: &str) -> Between {
         ("system", Some(subtype)) if NOTHING_OF_THE_SYSTEM.contains(&subtype) => Between::Nothing,
         ("system", _) => Between::Skipped("a system message of a subtype the daemon does not know"),
         ("adapter_error", _) => Between::Failed,
+        ("permission_request", _) => match id {
+            Some(id) => Between::Asked(id),
+            None => Between::Skipped("a permission request of no id"),
+        },
         (kind, _) if OF_A_TURN.contains(&kind) => Between::Skipped("a line of a turn that had ended"),
         (kind, _) if NOTHING.contains(&kind) => Between::Nothing,
         _ => Between::Skipped("a message of a type the daemon does not know"),
@@ -193,6 +208,9 @@ struct Kind {
     skip_transcript: Option<bool>,
     #[serde(default, deserialize_with = "lenient")]
     parent_tool_use_id: Option<String>,
+    /// A permission request's id.
+    #[serde(default, deserialize_with = "lenient")]
+    id: Option<u64>,
 }
 
 /// The translation of one turn: feed it each line the adapter writes, in order.
@@ -203,6 +221,8 @@ pub struct Translator {
     answers: Option<Vec<String>>,
     /// Whether Claude has named a message the turn answers, and so has taken it.
     taken: bool,
+    /// The last failure Claude Code reported in a result that names no message.
+    nameless_failure: Option<NamelessFailure>,
     /// What the stream has shown of the message streaming now.
     streaming: Option<Streaming>,
     /// The turn's tool calls, by the id their results name.
@@ -303,6 +323,13 @@ impl Translator {
         self.taken
     }
 
+    /// The last failure Claude Code reported, while the turn ran, in a result that names no message, such as one that
+    /// refused to start or a worker that crashed: no turn's own end, but why the turn failed if the adapter stops
+    /// before that.
+    pub fn nameless_failure(&self) -> Option<&NamelessFailure> {
+        self.nameless_failure.as_ref()
+    }
+
     /// Whether a line naming the messages `named` is of the turn being translated: one that names a message the
     /// turn answers, or, for a turn that answers none, one that names none.
     fn of_this_turn(&self, named: &[String]) -> bool {
@@ -341,19 +368,18 @@ impl Translator {
                 }
             }
             // A result of another turn's ends nothing here: one Claude started by itself before it took the message,
-            // or one an earlier turn left.
-            Message::Result { .. } if !self.of_this_turn(&named) => {}
-            Message::Result { subtype, is_error, result, errors } => {
-                let ended = if subtype == "success" && !is_error {
-                    Ok(())
-                } else if let Some(result) = result.filter(|result| !result.trim().is_empty()) {
-                    Err(result)
-                } else if !errors.is_empty() {
-                    Err(errors.join("\n"))
-                } else {
-                    Err(format!("Claude ended the turn early ({subtype})."))
-                };
-                steps.push(Step::TurnEnded(ended));
+            // or one an earlier turn left. One of no message's may be Claude Code's account of its own failure,
+            // which is why the turn failed should the adapter stop before the turn's own result.
+            Message::Result { subtype, is_error, result, errors, startup_failure_reason }
+                if !self.of_this_turn(&named) =>
+            {
+                if let (true, Err(reason)) = (named.is_empty(), outcome(&subtype, is_error, result, errors)) {
+                    let refused = startup_failure_reason.is_some();
+                    self.nameless_failure = Some(NamelessFailure { reason, refused });
+                }
+            }
+            Message::Result { subtype, is_error, result, errors, .. } => {
+                steps.push(Step::TurnEnded(outcome(&subtype, is_error, result, errors)));
             }
             Message::PermissionRequest { id, tool_name, input, options } => {
                 let key = self.keys.next();
@@ -518,6 +544,9 @@ enum Message {
         result: Option<String>,
         #[serde(default)]
         errors: Vec<String>,
+        /// Why Claude Code refused to start, on the result it writes before it exits for that.
+        #[serde(default, deserialize_with = "lenient")]
+        startup_failure_reason: Option<String>,
     },
     /// The adapter's own lines, not the SDK's.
     AdapterError {
@@ -535,6 +564,19 @@ enum Message {
     },
     #[serde(other)]
     Other,
+}
+
+/// How a result says the turn it ends went: well, or else why not, in words for the user.
+fn outcome(subtype: &str, is_error: bool, result: Option<String>, errors: Vec<String>) -> Result<(), String> {
+    if subtype == "success" && !is_error {
+        Ok(())
+    } else if let Some(result) = result.filter(|result| !result.trim().is_empty()) {
+        Err(result)
+    } else if !errors.is_empty() {
+        Err(errors.join("\n"))
+    } else {
+        Err(format!("Claude ended the turn early ({subtype})."))
+    }
 }
 
 /// The messages a line names, by the identifiers they were sent with: a line of a turn names those the turn
@@ -1262,8 +1304,8 @@ mod tests {
         }
     }
 
-    /// Between turns, the system's `init` means Claude has begun a turn by itself; any other line of a turn's is of
-    /// one that has ended; a task's end may start one, and says why, unless the task is one Claude is never told of;
+    /// Between turns, the system's `init` means Claude has begun a turn by itself; a permission request is one no
+    /// turn is running to ask; any other line of a turn's is of one that has ended; a task's end may start one, and says why, unless the task is one Claude is never told of;
     /// the adapter's failure ends it; and every other kind the SDK has is nothing for the conversation, by name. A
     /// line passed over is described by the daemon, never by its kind.
     #[test]
@@ -1285,12 +1327,15 @@ mod tests {
             json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "m", "content": []}}),
             json!({"type": "user", "parent_tool_use_id": null, "message": {"role": "user", "content": "Go on"}}),
             json!({"type": "result", "subtype": "success"}),
-            json!({"type": "permission_request", "id": 1, "tool_name": "Bash", "input": {}}),
             json!({"type": "permission_withdrawn", "id": 1}),
         ];
         for line in of_a_turn {
             assert_eq!(between(&line.to_string()), Between::Skipped("a line of a turn that had ended"), "{line}");
         }
+        let asked = json!({"type": "permission_request", "id": 7, "tool_name": "Bash", "input": {}});
+        assert_eq!(between(&asked.to_string()), Between::Asked(7));
+        let unnumbered = json!({"type": "permission_request", "id": "MARKER-7Q", "tool_name": "Bash", "input": {}});
+        assert_eq!(between(&unnumbered.to_string()), Between::Skipped("a permission request of no id"));
         // A subagent works inside a tool call, so its messages are part of a task, which may run between turns.
         let subagent = [
             json!({"type": "stream_event", "parent_tool_use_id": "task", "event": {"type": "message_start"}}),

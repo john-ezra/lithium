@@ -1561,7 +1561,8 @@ async fn a_line_of_a_turn_that_has_ended_begins_no_turn() {
         ]);
         let given = Arc::new(Mutex::new(Vec::new()));
         let path = SocketPath::new();
-        start_daemon(&path, scripted(vec![vec![first, reply("Two")]], given.clone()));
+        // The request still open as the turn ends is denied, and the denial is a line the adapter reads.
+        start_daemon(&path, scripted(vec![vec![first, vec![], reply("Two")]], given.clone()));
 
         let thread = converse_in_time(&path.0, &["First", "Second"]).await;
 
@@ -1579,8 +1580,134 @@ async fn a_line_of_a_turn_that_has_ended_begins_no_turn() {
             "when Claude writes {line} after the turn"
         );
         let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
-        assert_eq!(launches, [vec![options(None), user("First"), user("Second")]]);
+        assert_eq!(launches, [vec![options(None), user("First"), unaskable(1), user("Second")]]);
     }
+}
+
+/// What Claude Code says of a failure in a result that names no message: `why`, and whether it refused to start.
+fn nameless_failure(why: &str, refused: bool) -> String {
+    let mut result = json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "errors": [why]});
+    if refused {
+        result["startup_failure_reason"] = json!("org_config_refused");
+    }
+    result.to_string()
+}
+
+/// The line of an adapter whose query failed on the error result before it, as the SDK then says.
+fn returned_an_error(why: &str) -> String {
+    json!({"type": "adapter_error", "message": format!("Claude Code returned an error result: {why}")}).to_string()
+}
+
+/// How a turn fails when Claude Code refused to start, which then never took the message.
+const REFUSED: &str = "Claude Code did not start, so this message did not reach Claude.";
+
+/// Claude Code that refuses to start says why in a result that names no message, and never took the message, so the
+/// turn says both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_claude_code_refuses_fails_the_turn_with_its_reason_and_says_the_message_did_not_reach_claude() {
+    let why = "Your organization does not allow Claude Code for this account.";
+    let path = SocketPath::new();
+    start_daemon(
+        &path,
+        scripted(vec![vec![vec![nameless_failure(why, true), returned_an_error(why)]]], Arc::default()),
+    );
+
+    let thread = converse_in_time(&path.0, &["First"]).await;
+
+    let failed = format!("{REFUSED}\n\n{why}");
+    assert_eq!(conversation(&thread), [(UserMessage, "First", false), (Failure, failed.as_str(), false)]);
+}
+
+/// A result that names no message ends no turn, but what it says of a failure is why the turn failed if the adapter
+/// then stops before the turn's own result: as Claude said it, if Claude had taken the message, and else with the
+/// words that it may not have reached Claude.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nameless_failure_before_the_adapter_stops_is_why_the_turn_failed() {
+    let why = "The worker stopped.";
+    let begun = reply("Two")[0].clone();
+    let unanswered = format!("{UNANSWERED}\n\n{why}");
+    let cases = [(vec![begun, nameless_failure(why, false)], why), (vec![nameless_failure(why, false)], &unanswered)];
+    for (lines, failed) in cases {
+        let path = SocketPath::new();
+        start_daemon(&path, scripted(vec![vec![reply("One"), lines.clone()]], Arc::default()));
+
+        let thread = converse_in_time(&path.0, &["First", "Second"]).await;
+
+        let shown = conversation(&thread);
+        assert_eq!(shown[2..], [(UserMessage, "Second", false), (Failure, failed, false)], "after {lines:?}");
+    }
+}
+
+/// A failure in a result that names no message changes nothing once the turn's own result comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nameless_failure_followed_by_the_turns_own_result_changes_nothing() {
+    let second = [vec![nameless_failure("The worker stopped.", false)], reply("Two")].concat();
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![reply("One"), second]], Arc::default()));
+
+    let thread = converse_in_time(&path.0, &["First", "Second"]).await;
+
+    assert_eq!(conversation(&thread), ANSWERED);
+}
+
+/// How Null Code denies a permission request it cannot put to the user.
+const UNASKABLE: &str = "The user cannot be asked while no turn is running.";
+
+/// Null Code's denial of the adapter's request `id`, since no turn is running to ask it in.
+fn unaskable(id: u64) -> Value {
+    json!({"type": "permission_result", "id": id, "result": {"behavior": "deny", "message": UNASKABLE}})
+}
+
+/// The adapter's request `id` for the user's permission to run `ls`, as a subagent of Claude's asks it.
+fn asks_for_ls(id: u64) -> String {
+    json!({"type": "permission_request", "id": id, "tool_name": "Bash", "input": {"command": "ls"},
+        "options": {"toolUseID": "toolu_sub", "agentID": "agent-1"}})
+    .to_string()
+}
+
+/// A request for permission that comes while no turn is running has no turn to be asked in, and what asked it, as
+/// a subagent of Claude's working in the background, would wait for ever, so it is denied at once, and Claude is
+/// told why. The conversation records nothing of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_permission_request_between_turns_is_denied_at_once() {
+    let mut first = reply("One");
+    first.push(asks_for_ls(1));
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![first, vec![], reply("Two")]], given.clone()));
+
+    let thread = converse_in_time(&path.0, &["First", "Second"]).await;
+
+    assert_eq!(conversation(&thread), ANSWERED);
+    let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
+    assert_eq!(launches, [vec![options(None), user("First"), unaskable(1), user("Second")]]);
+}
+
+/// A request still open when Claude ends its turn, as one a subagent of Claude's asked in the background, can no
+/// longer be asked: it ends unanswered in the conversation, and is denied, so that what asked it does not wait for
+/// ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_permission_request_still_open_when_claudes_turn_ends_is_denied() {
+    let mut first = reply("One");
+    first.insert(2, asks_for_ls(1));
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![first, vec![], reply("Two")]], given.clone()));
+
+    let thread = converse_in_time(&path.0, &["First", "Second"]).await;
+
+    let kinds: Vec<_> = conversation(&thread).iter().map(|&(kind, text, _)| (kind, text)).collect();
+    let expected = [
+        (UserMessage, "First"),
+        (AssistantText, "One"),
+        (PermissionRequest, "Bash ls"),
+        (UserMessage, "Second"),
+        (AssistantText, "Two"),
+    ];
+    assert_eq!(kinds, expected);
+    assert_eq!(thread.items[2].request.as_ref().and_then(|request| request.answer), None);
+    let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
+    assert_eq!(launches, [vec![options(None), user("First"), unaskable(1), user("Second")]]);
 }
 
 /// A turn Claude started by itself ends at a result that, like the line that began it, names no message. One that
