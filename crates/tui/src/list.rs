@@ -28,7 +28,7 @@ pub struct List {
     pub view: View,
     status: Text,
     rows: View,
-    /// What the daemon would not do of what the list asked, and why, until the next key.
+    /// Why the daemon would not open the thread chosen, until the next key.
     notice: Text,
     keys: Text,
     threads: HashMap<ThreadId, ThreadSummary>,
@@ -116,9 +116,9 @@ impl List {
         self.notice.visible(false);
     }
 
-    /// Says, until the next key or until the list is next shown, `what` the daemon would not do, and why.
-    pub fn refuse(&mut self, what: &str) {
-        self.notice.set_text(what);
+    /// Says, until the next key, why the daemon would not open the thread chosen.
+    pub fn refuse(&mut self, reason: &str) {
+        self.notice.set_text(format!("Cannot open it: {reason}"));
         self.notice.visible(true);
     }
 
