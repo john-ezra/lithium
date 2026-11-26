@@ -310,27 +310,11 @@ impl Claude {
     /// SDK is not installed. Installed at another version than its lockfile pins, it is not the SDK to observe.
     fn installed(scratch: &Scratch, places: &Places, stand_in: &Path) -> Result<Option<Self>, String> {
         let directory = adapter_directory();
-        let package = directory.join(SDK).join("package.json");
-        let installed = match std::fs::read_to_string(&package) {
-            Ok(text) => version(&text, &["version"]),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(format!("cannot read {}: {error}", package.display())),
-        };
-        let lock = directory.join("package-lock.json");
-        let locked =
-            std::fs::read_to_string(&lock).map_err(|error| format!("cannot read {}: {error}", lock.display()))?;
-        let locked = version(&locked, &["packages", SDK, "version"]);
-        if installed.is_none() || installed != locked {
-            return Err(format!(
-                "the Agent SDK installed in {} is not the version its lockfile pins, {}; \
-                 `(cd adapters/claude && npm ci)` installs that",
-                directory.display(),
-                locked.as_deref().unwrap_or("which it does not say"),
-            ));
+        if pinned_sdk(&directory)?.is_none() {
+            return Ok(None);
         }
-        let found = std::env::var_os("PATH").and_then(|path| {
-            std::env::split_paths(&path).map(|folder| folder.join("node")).find(|node| is_executable(node))
-        });
+        let here = std::env::current_dir().map_err(|error| format!("cannot learn the working directory: {error}"))?;
+        let found = std::env::var_os("PATH").and_then(|path| first_on(&path, "node", &here));
         let node = found.ok_or("the Agent SDK is installed, but no `node` is on PATH to run its adapter")?;
         let canonical =
             |path: &Path| std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()));
@@ -358,10 +342,39 @@ impl Claude {
     }
 }
 
+/// The version of the Agent SDK installed in the adapter's `directory`, or `None` if none is. Installed at another
+/// version than its lockfile pins, it is not the SDK to observe; and without the lockfile, which installing it needs,
+/// whatever is installed, the check fails.
+fn pinned_sdk(directory: &Path) -> Result<Option<String>, String> {
+    let lock = directory.join("package-lock.json");
+    let locked = std::fs::read_to_string(&lock).map_err(|error| format!("cannot read {}: {error}", lock.display()))?;
+    let locked = version(&locked, &["packages", SDK, "version"])
+        .ok_or_else(|| format!("{} pins no version of the Agent SDK", lock.display()))?;
+    let package = directory.join(SDK).join("package.json");
+    let installed = match std::fs::read_to_string(&package) {
+        Ok(text) => version(&text, &["version"]),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot read {}: {error}", package.display())),
+    };
+    if installed.as_ref() != Some(&locked) {
+        return Err(format!(
+            "the Agent SDK installed in {} is not the version its lockfile pins, {locked}; \
+             `(cd adapters/claude && npm ci)` installs that",
+            directory.display(),
+        ));
+    }
+    Ok(installed)
+}
+
 /// The string at `at` in the JSON `text`, if it is one.
 fn version(text: &str, at: &[&str]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
     at.iter().try_fold(&value, |value, key| value.get(key))?.as_str().map(str::to_owned)
+}
+
+/// The first executable file called `name` in a folder on `path`, a folder named relatively taken from `here`.
+fn first_on(path: &OsStr, name: &str, here: &Path) -> Option<PathBuf> {
+    std::env::split_paths(path).map(|folder| here.join(folder).join(name)).find(|program| is_executable(program))
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -659,6 +672,75 @@ mod tests {
         assert!(holds_the_exchange(&(thread_file(reply) + "arrives.\n"), reply).is_err(), "a line not a change");
         let kept = thread_file(reply) + "{\"type\":\"agent_kept\",\"kept\":\"session\"}\n";
         assert_eq!(holds_the_exchange(&kept, reply), Ok(()), "what the agent keeps for itself");
+    }
+
+    /// An adapter's directory of the test's own, removed with everything in it when dropped.
+    struct AdapterDirectory(PathBuf);
+
+    impl AdapterDirectory {
+        fn new(test: &str) -> Self {
+            let directory = std::env::temp_dir().join(format!("nullcode-reach-sdk-{test}-{}", std::process::id()));
+            std::fs::create_dir_all(&directory).unwrap();
+            Self(directory)
+        }
+
+        fn lock(&self, version: &str) {
+            let lock = serde_json::json!({"packages": {SDK: {"version": version}}});
+            std::fs::write(self.0.join("package-lock.json"), lock.to_string()).unwrap();
+        }
+
+        fn install(&self, version: &str) {
+            std::fs::create_dir_all(self.0.join(SDK)).unwrap();
+            let package = serde_json::json!({"version": version});
+            std::fs::write(self.0.join(SDK).join("package.json"), package.to_string()).unwrap();
+        }
+    }
+
+    impl Drop for AdapterDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn the_sdk_is_observed_only_at_the_version_its_lockfile_pins_and_without_a_lockfile_the_check_fails() {
+        let (pinned, absent, other, unlocked, bare) = (
+            AdapterDirectory::new("pinned"),
+            AdapterDirectory::new("absent"),
+            AdapterDirectory::new("other"),
+            AdapterDirectory::new("unlocked"),
+            AdapterDirectory::new("bare"),
+        );
+        let unpinned = AdapterDirectory::new("unpinned");
+        std::fs::write(unpinned.0.join("package-lock.json"), "{\"packages\": {}}").unwrap();
+        pinned.lock("0.3.332");
+        pinned.install("0.3.332");
+        absent.lock("0.3.332");
+        other.lock("0.3.332");
+        other.install("0.3.331");
+        unlocked.install("0.3.332");
+
+        assert_eq!(pinned_sdk(&pinned.0), Ok(Some("0.3.332".to_owned())));
+        assert_eq!(pinned_sdk(&absent.0), Ok(None), "an SDK not installed");
+        assert!(pinned_sdk(&other.0).is_err(), "an SDK of another version");
+        assert!(pinned_sdk(&unlocked.0).is_err(), "an SDK installed with no lockfile");
+        assert!(pinned_sdk(&bare.0).is_err(), "no SDK and no lockfile, which `npm ci` needs");
+        assert!(pinned_sdk(&unpinned.0).is_err(), "no SDK and a lockfile that pins none");
+    }
+
+    #[test]
+    fn a_program_on_path_is_found_where_it_is_however_its_folder_is_named() {
+        let base = AdapterDirectory::new("path");
+        std::fs::create_dir(base.0.join("bin")).unwrap();
+        std::fs::write(base.0.join("bin/node"), "").unwrap();
+        let mut permissions = std::fs::metadata(base.0.join("bin/node")).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+        std::fs::set_permissions(base.0.join("bin/node"), permissions).unwrap();
+
+        let found = first_on(OsStr::new("nowhere:bin"), "node", &base.0);
+
+        assert_eq!(found, Some(base.0.join("bin/node")), "a folder on PATH named relatively");
+        assert_eq!(first_on(OsStr::new("nowhere"), "node", &base.0), None);
     }
 
     #[test]

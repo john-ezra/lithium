@@ -574,8 +574,10 @@ fn signalling_is_held_and_allowed_only_to_a_child_of_its_own_or_the_group_one_le
     let refused = [
         (["group", "10"], "kill with signal 10"),
         (["1", "15"], "kill of process 1, not a child of its own"),
-        (["0", "15"], "kill of process 0, not a child of its own"),
+        (["0", "15"], "kill of its own group, not a child of its own"),
         (["-2", "15"], "kill of group 2, not a child of its own"),
+        // The group whose id has no negation an id can hold.
+        (["-2147483648", "15"], "kill of group 2147483648, not a child of its own"),
     ];
     for (arguments, words) in refused {
         let (_, breaches) = with_child(&probed, libc::SYS_kill, &arguments);
@@ -619,6 +621,20 @@ fn waiting_for_a_child_is_held() {
 
     let waits = Reach::Held { call: "wait4", held: Held::WaitsForChildren };
     assert!(reached.contains(&waits), "it was not held: {reached:#?}");
+}
+
+/// A link the observer cannot read leaves where the path leads unknown, whatever the rules allow.
+#[test]
+fn a_path_through_a_link_the_observer_cannot_read_fails_the_check_as_unseen() {
+    let probed = Probed::new("unread-link");
+    // Process 1's working directory is a link only its own user may read.
+    assert!(std::fs::read_link("/proc/1/cwd").is_err(), "the test needs a link it cannot read, so not to run as root");
+
+    let (reached, breaches) = probed.run(&["look-at", "/proc/1/cwd/etc"]);
+
+    let unseen = |reach: &Reach| matches!(reach, Reach::Unseen { what } if what.contains("the link at /proc/1/cwd"));
+    assert!(reached.iter().any(unseen), "the link was taken as read: {reached:#?}");
+    assert!(reported(&breaches, "cannot be seen"), "the path passed: {breaches:#?}");
 }
 
 #[test]

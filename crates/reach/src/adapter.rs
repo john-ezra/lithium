@@ -43,7 +43,7 @@ impl Allowed {
             program: adapter.daemon.clone(),
             rules: vec![
                 Rule {
-                    covers: Covers::Each(on_the_way_to(&adapter.claude)),
+                    covers: Covers::Each(on_the_way_to(&adapter.claude)?),
                     verdict: Verdict::Looks,
                     reason: "the `claude` on the daemon's `PATH`, which it looks for to name it to the SDK",
                 },
@@ -61,7 +61,7 @@ impl Allowed {
                              kernel, asked whether anything is in the group, always says it is",
                 },
             ],
-            starts: vec![Start::by(&adapter.node)],
+            starts: vec![Start::by(&adapter.node)?],
             makes: vec![
                 // The adapter, in the moment between its start and its running Node, which gives itself its standard
                 // streams, the daemon's pipes to it, by their numbers.
@@ -86,7 +86,7 @@ impl Allowed {
                     "the shared libraries Node is linked against, as the dynamic loader finds them",
                 ),
                 each(
-                    on_the_way_to(&node),
+                    on_the_way_to(&node)?,
                     "Node's own program, which V8 maps again beside the code it compiles, so that calls from that code \
                      into V8's own are short",
                 ),
@@ -106,18 +106,9 @@ impl Allowed {
                      learn whether the kernel's io_uring is one it uses",
                 ),
                 each(
-                    vec!["/proc/self/maps".into()],
-                    "the process's own memory map, which glibc reads to find the main thread's stack when V8 asks \
-                     where it is, to guard against its overflow",
-                ),
-                each(
-                    vec!["/proc/self/cgroup".into()],
-                    "the process's own control group, which libuv reads to find the group's memory limits",
-                ),
-                each(
                     in_group("memory.max").into_iter().chain(in_group("memory.high")).collect(),
-                    "the memory limits of that control group, which libuv reads so that Node sizes V8's heap within \
-                     them",
+                    "the memory limits of the control group the process is in, which libuv reads, once it has read the \
+                     group from `/proc/self/cgroup`, so that Node sizes V8's heap within them",
                 ),
                 each(vec!["/proc/meminfo".into()], "the system's memory, which libuv reads for Node to size V8's heap"),
                 each(
@@ -128,7 +119,7 @@ impl Allowed {
                     vec![directory.join("package.json")],
                     "the adapter's package.json, by which Node learns that the adapter is an ES module",
                 ),
-                each(on_the_way_to(&program), "the adapter's program, which Node runs"),
+                each(on_the_way_to(&program)?, "the adapter's program, which Node runs"),
                 each(
                     vec![sdk.join("package.json"), sdk.join("sdk.mjs")],
                     "the Agent SDK, at the version the adapter's lockfile pins: its package.json, by which Node finds \
@@ -149,7 +140,7 @@ impl Allowed {
                      streams",
                 ),
             ],
-            starts: vec![Start::by(&adapter.claude)],
+            starts: vec![Start::by(&adapter.claude)?],
             makes: vec![
                 // Node's own process's id, which Node, V8, and libuv read as they start and as Node raises a signal at
                 // itself, and its parent's, which Node reads once.
@@ -221,7 +212,7 @@ mod tests {
 
     /// `path` as the observer sees it named: followed from here, through every link on the way.
     fn named(path: &Path) -> Named {
-        let (leads_to, links) = crate::observe::walk(std::process::id() as libc::pid_t, path);
+        let (leads_to, links) = crate::observe::walk(std::process::id() as libc::pid_t, path).unwrap();
         Named { written: path.to_owned(), leads_to, links }
     }
 

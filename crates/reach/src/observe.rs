@@ -321,12 +321,13 @@ impl Tracer {
         self.stopped_once.remove(&thread);
     }
 
-    /// Forgets the number `thread` had before it ran a new program, and the program it ran. The thread that runs one
-    /// takes the number of its process's first thread, and its own number is gone without an end of its own being
-    /// reported.
+    /// Forgets the number `thread` had before it ran a new program, and what the tracer held of the program it ran
+    /// and of the thread whose number it takes. The thread that runs one takes the number of its process's first
+    /// thread, and its own number is gone without an end of its own being reported.
     fn forget_former(&mut self, thread: pid_t) {
         self.opening.remove(&thread);
         self.programs.remove(&thread);
+        self.denying.remove(&thread);
         let mut former: libc::c_ulong = 0;
         if ptrace(libc::PTRACE_GETEVENTMSG, thread, 0, &raw mut former as usize).is_ok() && former as pid_t != thread {
             self.forget(former as pid_t);
@@ -538,11 +539,19 @@ fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6
             // process there is.
             let reached = match pid {
                 1.. => is_own_child(thread, pid),
-                ..-1 => is_own_child(thread, -pid) && group_of(-pid) == Some(-pid),
+                // The lowest id has no negation an id can hold, and so names no group.
+                ..-1 => pid
+                    .checked_neg()
+                    .is_some_and(|leader| is_own_child(thread, leader) && group_of(leader) == Some(leader)),
                 _ => false,
             };
             if !reached {
-                let whom = if pid < 0 { format!("group {}", -pid) } else { format!("process {pid}") };
+                let whom = match pid {
+                    0 => "its own group".to_owned(),
+                    -1 => "every process".to_owned(),
+                    ..0 => format!("group {}", -i64::from(pid)),
+                    _ => format!("process {pid}"),
+                };
                 let what = format!("{call} of {whom}, not a child of its own or the group one leads");
                 vec![refused(what, calls::OTHER_PROCESSES)]
             } else if !signals.contains(&signal) {
@@ -633,7 +642,8 @@ fn name(thread: pid_t, call: &str, directory: c_int, path: Vec<u8>) -> Result<Na
             Err(error) => return Err(unread(what(), error)),
         }
     };
-    let (leads_to, links) = walk(thread, &path);
+    let (leads_to, links) = walk(thread, &path)
+        .map_err(|unread| unread_link(&unread, format_args!("on the way along the path {call} names")))?;
     Ok(Named {
         written: as_seen_by(thread, &path),
         leads_to: as_seen_by(thread, &leads_to),
@@ -673,14 +683,27 @@ fn same_file(first: &Path, second: &Path) -> bool {
     }
 }
 
+/// A link the walk found on the way along a path and could not read, so that where the path leads is unknown.
+#[derive(Debug)]
+pub(crate) struct UnreadLink {
+    pub at: PathBuf,
+    pub error: io::Error,
+}
+
+/// That the observer could not read the link `unread`, `where` it lay.
+fn unread_link(link: &UnreadLink, place: impl fmt::Display) -> Reach {
+    unread(format!("the link at {} {place}", link.at.display()), &link.error)
+}
+
 /// The most links the kernel follows in resolving one path.
 const MOST_LINKS: usize = 40;
 
 /// Where the absolute `path` leads, followed from here as the kernel follows it for `thread`, and where each link
 /// read on the way lies. Each `..` goes up from where the walk has got to. The walk ends at the first part that is
 /// missing, past which the kernel goes no further, as it ends at a link it will not follow: one too many, or one in
-/// a process's entry in `/proc` that names no path, as one to a socket does.
-pub(crate) fn walk(thread: pid_t, path: &Path) -> (PathBuf, Vec<PathBuf>) {
+/// a process's entry in `/proc` that names no path, as one to a socket does. A link it cannot read leaves where the
+/// path leads unknown, and is what it returns instead.
+pub(crate) fn walk(thread: pid_t, path: &Path) -> Result<(PathBuf, Vec<PathBuf>), UnreadLink> {
     let mut at = PathBuf::from("/");
     let mut links = Vec::new();
     let mut rest: Vec<OsString> = parts(path);
@@ -697,7 +720,7 @@ pub(crate) fn walk(thread: pid_t, path: &Path) -> (PathBuf, Vec<PathBuf>) {
         if links.len() == MOST_LINKS {
             break;
         }
-        let Ok(target) = std::fs::read_link(&at) else { break };
+        let target = std::fs::read_link(&at).map_err(|error| UnreadLink { at: at.clone(), error })?;
         links.push(at.clone());
         if target.is_absolute() {
             at = PathBuf::from("/");
@@ -708,7 +731,7 @@ pub(crate) fn walk(thread: pid_t, path: &Path) -> (PathBuf, Vec<PathBuf>) {
         }
         rest.extend(parts(&target));
     }
-    (at, links)
+    Ok((at, links))
 }
 
 /// The names in `path`, last first, with each `..` kept and each `.` dropped.
@@ -1047,6 +1070,22 @@ mod tests {
         assert_eq!(tracer.next(101, stopped(libc::SIGTRAP | 0x80)), Next::Call);
     }
 
+    /// The thread that runs a new program takes the number of its process's first thread, which may have been in the
+    /// middle of a call the tracer was making fail: the new program's next call is not that one.
+    #[test]
+    fn a_thread_that_runs_a_new_program_is_in_the_middle_of_no_call_the_tracer_makes_fail() {
+        // No such thread, so the kernel names no former number for it.
+        let thread = pid_t::MAX;
+        let mut tracer = Tracer::new(100);
+        tracer.denying.insert(thread);
+        tracer.opening.insert(thread, 0);
+
+        tracer.forget_former(thread);
+
+        assert!(!tracer.denying.contains(&thread), "the call it made before is still to be made fail");
+        assert!(!tracer.opening.contains_key(&thread));
+    }
+
     #[test]
     fn the_walk_ends_at_a_missing_part_and_never_goes_on_by_name_past_it() {
         let place = std::env::temp_dir().join(format!("nullcode-reach-walk-{}", std::process::id()));
@@ -1055,8 +1094,8 @@ mod tests {
         let place = std::fs::canonicalize(&place).unwrap();
         let me = std::process::id() as pid_t;
 
-        let (missing, _) = walk(me, &place.join("gone/../escape"));
-        let (followed, links) = walk(me, &place.join("kept/../escape"));
+        let (missing, _) = walk(me, &place.join("gone/../escape")).unwrap();
+        let (followed, links) = walk(me, &place.join("kept/../escape")).unwrap();
         std::fs::remove_dir_all(&place).unwrap();
 
         assert_eq!(missing, place.join("gone"));

@@ -88,9 +88,9 @@ pub(crate) struct Start {
 }
 
 impl Start {
-    pub fn by(name: &Path) -> Self {
-        let (leads_to, links) = crate::observe::walk(std::process::id() as libc::pid_t, name);
-        Self { named: Named { written: name.to_owned(), leads_to, links } }
+    pub fn by(name: &Path) -> io::Result<Self> {
+        let (leads_to, links) = walked(name)?;
+        Ok(Self { named: Named { written: name.to_owned(), leads_to, links } })
     }
 }
 
@@ -135,7 +135,8 @@ impl Allowed {
         for program in &places.programs {
             libraries.extend(libraries_of(program)?);
         }
-        let programs = places.programs.iter().flat_map(|program| on_the_way_to(program)).collect();
+        let programs = places.programs.iter().map(|program| on_the_way_to(program)).collect::<io::Result<Vec<_>>>()?;
+        let programs = programs.into_iter().flatten().collect();
         let group = control_group()?;
         let mut socket = vec![places.socket.clone()];
         socket.extend(places.socket.parent().map(Path::to_owned));
@@ -185,14 +186,14 @@ impl Allowed {
             Rule {
                 covers: Covers::Each(vec!["/proc/self/maps".into()]),
                 verdict: Verdict::Allowed,
-                reason: "the program's own memory map, which glibc reads to find the main thread's stack when Rust \
-                         asks where it is, to guard against its overflow",
+                reason: "the program's own memory map, which glibc reads to find the main thread's stack when Rust, \
+                         or V8 in Node, asks where it is, to guard against its overflow",
             },
             Rule {
                 covers: Covers::Each(vec!["/proc/self/cgroup".into()]),
                 verdict: Verdict::Allowed,
                 reason: "the program's own control group, which Rust reads when the daemon's runtime asks how many \
-                         processors it may use",
+                         processors it may use, and libuv in Node to find the group's memory limits",
             },
             Rule {
                 covers: Covers::Each(group.iter().map(|group| group.join("cgroup.controllers")).collect()),
@@ -338,9 +339,21 @@ fn as_at(role: &str, path: &Path, why: &str) -> String {
 
 /// `path`, every link the kernel reads on the way along it, and where it leads, as the observer follows each path a
 /// program names, so that a file allowed by its name is allowed however the observer finds it reached.
-pub(crate) fn on_the_way_to(path: &Path) -> Vec<PathBuf> {
-    let (leads_to, links) = crate::observe::walk(std::process::id() as libc::pid_t, path);
-    [path.to_owned()].into_iter().chain(links).chain([leads_to]).collect()
+pub(crate) fn on_the_way_to(path: &Path) -> io::Result<Vec<PathBuf>> {
+    let (leads_to, links) = walked(path)?;
+    Ok([path.to_owned()].into_iter().chain(links).chain([leads_to]).collect())
+}
+
+/// Where `path` leads, followed from here, and the links on the way, or why a link on the way cannot be read.
+fn walked(path: &Path) -> io::Result<(PathBuf, Vec<PathBuf>)> {
+    crate::observe::walk(std::process::id() as libc::pid_t, path).map_err(|unread| {
+        io::Error::other(format!(
+            "cannot read the link at {} on the way to {}: {}",
+            unread.at.display(),
+            path.display(),
+            unread.error
+        ))
+    })
 }
 
 /// The shared libraries `program` is linked against, as the system's own dynamic loader finds them, by the names it
@@ -355,7 +368,8 @@ pub(crate) fn libraries_of(program: &Path) -> io::Result<Vec<PathBuf>> {
     let listing = listed(Command::new(&loader).arg("--list").arg(program).env_clear()).map_err(|error| {
         io::Error::other(format!("{LOADER} cannot list the libraries of {}: {error}", program.display()))
     })?;
-    Ok(listed_libraries(&listing).into_iter().chain([loader]).flat_map(|library| on_the_way_to(&library)).collect())
+    let found = listed_libraries(&listing).into_iter().chain([loader]).map(|library| on_the_way_to(&library));
+    Ok(found.collect::<io::Result<Vec<_>>>()?.into_iter().flatten().collect())
 }
 
 /// The paths of the libraries in the loader's `listing`.
@@ -524,7 +538,7 @@ mod tests {
             programs: vec![named.clone()],
         })
         .unwrap();
-        let (leads_to, links) = crate::observe::walk(std::process::id() as libc::pid_t, &named);
+        let (leads_to, links) = walked(&named).unwrap();
         std::fs::remove_dir_all(&base).unwrap();
 
         assert_eq!(links.len(), 2, "the layout is not as the test means it: {links:?}");
