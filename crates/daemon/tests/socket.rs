@@ -80,7 +80,7 @@ struct Asking {
 impl Agent for Asking {
     fn run_turn<'a>(&'a mut self, _prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
-            let request = turn.ask("Write notes.txt", None, true);
+            let request = turn.ask("Write notes.txt", None, true, None).await;
             if !self.waits {
                 return Ok(());
             }
@@ -105,7 +105,7 @@ struct HoldingOn;
 impl Agent for HoldingOn {
     fn run_turn<'a>(&'a mut self, _prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
-            let mut asked = vec![turn.ask("Write notes.txt", None, false)];
+            let mut asked = vec![turn.ask("Write notes.txt", None, false, None).await];
             loop {
                 match turn.from_user().await {
                     FromUser::Answer { answer, .. } => {
@@ -113,7 +113,7 @@ impl Agent for HoldingOn {
                         turn.complete(reply);
                         return Ok(());
                     }
-                    FromUser::Interrupt => asked.push(turn.ask("Write more.txt", None, false)),
+                    FromUser::Interrupt => asked.push(turn.ask("Write more.txt", None, false, None).await),
                 }
             }
         })

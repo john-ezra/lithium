@@ -899,7 +899,7 @@ mod tests {
     }
 
     fn asks(item: u64, text: &str, call: Option<ItemId>, deliberate: bool) -> DaemonMessage {
-        event(ThreadEvent::Asked { item: ItemId(item), text: text.to_owned(), call, deliberate })
+        event(ThreadEvent::Asked { item: ItemId(item), text: text.to_owned(), call, deliberate, input: None })
     }
 
     /// A screen whose running turn asks permission to write notes, as the item 4, about the call it shows as the
@@ -1155,6 +1155,7 @@ mod tests {
             text: text.to_owned(),
             call,
             deliberate,
+            input: None,
         };
         let input = |id, text: &str| ThreadEvent::AttachmentAdded { item: ItemId(id), attachment: inline(text) };
         let events = [

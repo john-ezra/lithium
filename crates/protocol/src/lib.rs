@@ -140,12 +140,15 @@ pub enum ThreadEvent {
         item: ItemId,
     },
     /// The agent asks the user's permission to use a tool, as the [`ItemKind::PermissionRequest`] `item`, which
-    /// starts open. See [`Request`] for `call` and `deliberate`.
+    /// starts open. See [`Request`] for `call` and `deliberate`. `input`, the input the tool would run with, is the
+    /// item's first attachment: it comes with the request, so that no one is ever asked without it.
     Asked {
         item: ItemId,
         text: String,
         call: Option<ItemId>,
         deliberate: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<Attachment>,
     },
     /// The user answered the permission request `item`, which completes with the answer. It is what the user
     /// answered, not what came of it: the agent may have withdrawn the request just as the answer reached it, and
@@ -298,12 +301,12 @@ impl Thread {
                     request: None,
                 });
             }
-            ThreadEvent::Asked { item, text, call, deliberate } => {
+            ThreadEvent::Asked { item, text, call, deliberate, input } => {
                 self.items.push(Item {
                     id: *item,
                     kind: ItemKind::PermissionRequest,
                     text: text.clone(),
-                    attachments: Vec::new(),
+                    attachments: input.iter().cloned().collect(),
                     state: ItemState::Open,
                     request: Some(Request { call: *call, deliberate: *deliberate, answer: None }),
                 });

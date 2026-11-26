@@ -5,7 +5,9 @@ mod client;
 
 use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Thinking, ToolCall, UserMessage};
 use client::{Client, Run, SocketPath, temp_folder};
-use nullcode_protocol::{Answer, Attachment, ClientMessage, ItemId, ItemKind, ItemState, Request, Thread, ThreadEvent};
+use nullcode_protocol::{
+    Answer, Attachment, ClientMessage, Item, ItemId, ItemKind, ItemState, Request, Thread, ThreadEvent,
+};
 use nullcoded::{Adapter, Agents, Claude};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -410,7 +412,8 @@ async fn a_recorded_interrupt_mid_tool_call_ends_the_turn_and_the_next_message_r
 
 /// Replays a recording of one turn in which Claude asked permission once, answering the request as `answer`, and
 /// returns the thread, after checking the daemon sent the recording's lines.
-async fn replay_answering(path: &str, answer: Answer) -> Thread {
+/// The thread is returned with its request as a client first saw it.
+async fn replay_answering(path: &str, answer: Answer) -> (Thread, Item) {
     let recording = Recording::read(path);
     let (prompt, expected) = (recording.prompts().remove(0), recording.sent.clone());
     let given = Arc::new(Mutex::new(Vec::new()));
@@ -421,19 +424,20 @@ async fn replay_answering(path: &str, answer: Answer) -> Thread {
     client.send(ClientMessage::Send { thread: thread.id, text: prompt }).await;
     let asked = |thread: &Thread| thread.items.iter().any(|item| item.kind == PermissionRequest);
     client.follow_until(&mut thread, asked).await;
-    let request = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().id;
-    client.send(ClientMessage::Answer { thread: thread.id, item: request, answer }).await;
+    let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().clone();
+    client.send(ClientMessage::Answer { thread: thread.id, item: asked.id, answer }).await;
     client.settle(&mut thread).await;
 
     let launches = given.lock().unwrap().clone();
     assert_eq!(launches[0][1..], expected, "the daemon's lines differ from the recording's");
-    thread
+    (thread, asked)
 }
 
-/// The request shows what Claude asked to do, with its whole input, and holds the answer; allowed, the call runs.
+/// The request shows what Claude asked to do, with its whole input from the moment it asks, and holds the answer;
+/// allowed, the call runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_request_the_user_allows_lets_the_call_run() {
-    let thread =
+    let (thread, asked) =
         replay_answering("t3code/tool_call_read_only_on_request/claude_transcript.ndjson", Answer::Allow).await;
 
     let command = "Bash printf 'codex app-server approval fixture' > .codex-probe-write-action.txt";
@@ -459,12 +463,13 @@ async fn a_recorded_request_the_user_allows_lets_the_call_run() {
         "command: printf 'codex app-server approval fixture' > .codex-probe-write-action.txt\ndescription: Write \
          exact text to .codex-probe-write-action.txt"
     );
+    assert_eq!(asked.attachments, request.attachments, "the request was asked without its input");
 }
 
 /// Denied, the call fails, and Claude carries on in the same turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_request_the_user_denies_fails_the_call_and_claude_carries_on() {
-    let thread = replay_answering("t3code/tool_call_denied_write/claude_transcript.ndjson", Answer::Deny).await;
+    let (thread, _) = replay_answering("t3code/tool_call_denied_write/claude_transcript.ndjson", Answer::Deny).await;
 
     let write = "Write /tmp/claude-replay-tool_call_denied_write/.claude-denied-write.txt";
     assert_eq!(

@@ -83,8 +83,14 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::AttachmentAdded { item, attachment: attachments[2].clone() },
         ThreadEvent::ItemCompleted { item },
         ThreadEvent::ItemFailed { item },
-        ThreadEvent::Asked { item, text: text.clone(), call: Some(ItemId(2)), deliberate: true },
-        ThreadEvent::Asked { item, text: text.clone(), call: None, deliberate: false },
+        ThreadEvent::Asked {
+            item,
+            text: text.clone(),
+            call: Some(ItemId(2)),
+            deliberate: true,
+            input: Some(attachments[0].clone()),
+        },
+        ThreadEvent::Asked { item, text: text.clone(), call: None, deliberate: false, input: None },
         ThreadEvent::Answered { item, answer: Answer::Allow },
         ThreadEvent::TurnCompleted,
     ] {
@@ -194,6 +200,7 @@ fn a_request_holds_the_call_it_is_about_how_it_may_be_allowed_and_then_its_answe
         text: "Write notes.txt".to_owned(),
         call,
         deliberate,
+        input: None,
     };
     for event in [
         asked(1, Some(ItemId(0)), false),

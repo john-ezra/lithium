@@ -1,7 +1,7 @@
 use crate::agent::{self, Agent, Ending, FromUser, Turn, TurnFailed};
 use crate::store::{Journal, Store, StoredThread};
 use nullcode_protocol::{
-    Answer, Item, ItemId, ItemKind, ItemState, Thread as Snapshot, ThreadEvent, ThreadId, WaitingMessage,
+    Answer, Attachment, Item, ItemId, ItemKind, ItemState, Thread as Snapshot, ThreadEvent, ThreadId, WaitingMessage,
 };
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -281,10 +281,16 @@ impl Record {
     }
 
     /// Starts a permission request, which ends unanswered at once if the user has interrupted its turn.
-    pub(crate) fn ask(&self, text: String, call: Option<ItemId>, deliberate: bool) -> ItemId {
+    pub(crate) fn ask(
+        &self,
+        text: String,
+        call: Option<ItemId>,
+        deliberate: bool,
+        input: Option<Attachment>,
+    ) -> ItemId {
         let mut state = self.lock();
         let item = state.next_id();
-        Self::publish_locked(&mut state, ThreadEvent::Asked { item, text, call, deliberate });
+        Self::publish_locked(&mut state, ThreadEvent::Asked { item, text, call, deliberate, input });
         if Self::interrupted(&state) {
             Self::publish_locked(&mut state, ThreadEvent::ItemFailed { item });
         }
@@ -506,7 +512,7 @@ mod tests {
     impl Agent for Listening {
         fn run_turn<'a>(&'a mut self, _prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
             Box::pin(async move {
-                let _request = turn.ask("Bash ls", None, false);
+                let _request = turn.ask("Bash ls", None, false, None).await;
                 loop {
                     let action = turn.from_user().await;
                     self.heard.lock().unwrap().push(action);

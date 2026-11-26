@@ -2,7 +2,7 @@
 
 use crate::store::Store;
 use crate::thread::Record;
-use nullcode_protocol::{Answer, ItemId, ItemKind, ThreadEvent, ThreadId};
+use nullcode_protocol::{Answer, Attachment, ItemId, ItemKind, ThreadEvent, ThreadId};
 use std::any::Any;
 use std::future::Future;
 use std::io;
@@ -127,12 +127,26 @@ impl Turn {
     }
 
     /// Asks the user's permission to use a tool, in the one line `text`, about the tool call `call` if the agent has
-    /// started it, and only to be allowed deliberately if `deliberate`, as [`ItemKind::PermissionRequest`] says. The
-    /// request is an item that stays open until the user's answer comes from [`Self::from_user`]; an agent that no
-    /// longer needs the answer fails it, and a request still open when the turn ends fails with it. A request asked
-    /// after the user interrupted the turn is never answered, and ends at once.
-    pub fn ask(&mut self, text: &str, call: Option<&OpenItem>, deliberate: bool) -> OpenItem {
-        OpenItem(self.record.ask(text.to_owned(), call.map(OpenItem::id), deliberate))
+    /// started it, and only to be allowed deliberately if `deliberate`, as [`ItemKind::PermissionRequest`] says,
+    /// showing `input`, the input the tool would run with, as text, if the agent has it to show. The request is an
+    /// item that stays open until the user's answer comes from [`Self::from_user`]; an agent that no longer needs the
+    /// answer fails it, and a request still open when the turn ends fails with it. A request asked after the user
+    /// interrupted the turn is never answered, and ends at once.
+    pub async fn ask(
+        &mut self,
+        text: &str,
+        call: Option<&OpenItem>,
+        deliberate: bool,
+        input: Option<&str>,
+    ) -> OpenItem {
+        let input = match input {
+            Some(input) => Some(self.kept("text/plain", input.as_bytes().to_vec()).await.unwrap_or_else(|error| {
+                let missing = format!("The daemon could not keep the input this would run with: {error}");
+                Attachment::Inline { media_type: "text/plain".to_owned(), text: missing }
+            })),
+            None => None,
+        };
+        OpenItem(self.record.ask(text.to_owned(), call.map(OpenItem::id), deliberate, input))
     }
 
     /// The thread the turn is in.
@@ -155,11 +169,15 @@ impl Turn {
     /// hash, and the conversation refers to that file. The error says why the content could not be kept, and the
     /// item is then left without it.
     pub async fn attach(&mut self, item: &OpenItem, media_type: &str, content: Vec<u8>) -> io::Result<()> {
-        let (store, media_type) = (self.store.clone(), media_type.to_owned());
-        let kept = tokio::task::spawn_blocking(move || store.keep(&media_type, content)).await;
-        let attachment = kept.map_err(io::Error::other)??;
+        let attachment = self.kept(media_type, content).await?;
         self.record.publish(ThreadEvent::AttachmentAdded { item: item.0, attachment });
         Ok(())
+    }
+
+    /// `content`, whose media type is `media_type`, as the daemon keeps it, which [`Self::attach`] describes.
+    async fn kept(&self, media_type: &str, content: Vec<u8>) -> io::Result<Attachment> {
+        let (store, media_type) = (self.store.clone(), media_type.to_owned());
+        tokio::task::spawn_blocking(move || store.keep(&media_type, content)).await.map_err(io::Error::other)?
     }
 
     /// Keeps `kept` in the thread's record for the thread's agent, in place of whatever it kept before, such as the
