@@ -236,6 +236,36 @@ fn a_link_in_the_home_directory_read_on_the_way_to_an_allowed_file_fails_the_che
     );
 }
 
+/// A directory in the state directory, and beside it `escape`, a link to the file in the home directory.
+fn removable_with_an_escape_beside_it(probed: &Probed) -> PathBuf {
+    let directory = probed.places.state.join("sub");
+    std::fs::create_dir(&directory).unwrap();
+    std::os::unix::fs::symlink(&probed.secret, probed.places.state.join("escape")).unwrap();
+    directory
+}
+
+#[test]
+fn a_path_named_from_a_removed_directory_held_open_fails_the_check() {
+    let probed = Probed::new("removed-descriptor");
+    let directory = removable_with_an_escape_beside_it(&probed);
+
+    let (_, breaches) = probed.run(&["look-from-removed", str(&directory), "../escape", "descriptor"]);
+
+    assert!(!directory.exists(), "the probe removed nothing, so this tests nothing");
+    assert!(reported(&breaches, "could not read the directory newfstatat names its path from"), "{breaches:#?}");
+}
+
+#[test]
+fn a_path_named_from_a_removed_working_directory_fails_the_check() {
+    let probed = Probed::new("removed-working");
+    let directory = removable_with_an_escape_beside_it(&probed);
+
+    let (_, breaches) = probed.run(&["look-from-removed", str(&directory), "../escape", "working-directory"]);
+
+    assert!(!directory.exists(), "the probe removed nothing, so this tests nothing");
+    assert!(reported(&breaches, "could not read the directory newfstatat names its path from"), "{breaches:#?}");
+}
+
 #[test]
 fn new_namespaces_and_a_bind_mount_fail_the_check() {
     let probed = Probed::new("unshare");

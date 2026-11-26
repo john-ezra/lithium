@@ -8,6 +8,9 @@
 //! - `read <path>`: reads a file;
 //! - `look-at <path>`: asks what kind of file is at a path, without opening it;
 //! - `hard-link <path> <new path>`: makes a second name for a file;
+//! - `look-from-removed <directory> <path> descriptor|working-directory`: opens the directory or moves into it,
+//!   removes it, then asks what kind of file is at the path named from it, without opening it;
+//! - `look-at-working-directory`: asks what kind of file the working directory is, by an empty path;
 //! - `connect-unix <path>`: attempts a connection to a Unix socket;
 //! - `unshare-and-mount <path> <onto>`: enters new user and mount namespaces and mounts a file over another;
 //! - `clone-untraced`: starts a process that asks not to be traced;
@@ -47,6 +50,14 @@ fn perform(act: &[String]) -> Result<(), String> {
         [verb, path] if verb == "read" => drop(std::fs::read(path)),
         [verb, path] if verb == "look-at" => drop(std::fs::symlink_metadata(path)),
         [verb, path, new] if verb == "hard-link" => drop(std::fs::hard_link(path, new)),
+        [verb, directory, path, from] if verb == "look-from-removed" => look_from_removed(directory, path, from)?,
+        [verb] if verb == "look-at-working-directory" => {
+            // SAFETY: the structure is written by the kernel, and the path is an empty string.
+            unsafe {
+                let mut status: libc::statx = std::mem::zeroed();
+                libc::statx(libc::AT_FDCWD, c"".as_ptr(), libc::AT_EMPTY_PATH, libc::STATX_TYPE, &mut status);
+            }
+        }
         [verb, path] if verb == "connect-unix" => drop(UnixStream::connect(path)),
         [verb, path, onto] if verb == "unshare-and-mount" => unshare_and_mount(path, onto),
         [verb] if verb == "clone-untraced" => clone_with(libc::CLONE_UNTRACED),
@@ -87,6 +98,29 @@ fn perform(act: &[String]) -> Result<(), String> {
 
 fn c_path(path: &str) -> std::ffi::CString {
     std::ffi::CString::new(path).expect("a path has no NUL")
+}
+
+/// Opens `directory`, or moves into it, removes it, then looks at `path` named from it.
+fn look_from_removed(directory: &str, path: &str, from: &str) -> Result<(), String> {
+    let path = c_path(path);
+    // SAFETY: the structure is written by the kernel.
+    let mut status: libc::stat = unsafe { std::mem::zeroed() };
+    match from {
+        "descriptor" => {
+            let held = std::fs::File::open(directory).map_err(|error| error.to_string())?;
+            std::fs::remove_dir(directory).map_err(|error| error.to_string())?;
+            // SAFETY: the path and the structure outlive the call.
+            unsafe { libc::fstatat(held.as_raw_fd(), path.as_ptr(), &mut status, 0) };
+        }
+        "working-directory" => {
+            std::env::set_current_dir(directory).map_err(|error| error.to_string())?;
+            std::fs::remove_dir(directory).map_err(|error| error.to_string())?;
+            // SAFETY: the path and the structure outlive the call.
+            unsafe { libc::stat(path.as_ptr(), &mut status) };
+        }
+        other => return Err(format!("no way to name a path from: {other}")),
+    }
+    Ok(())
 }
 
 fn unshare_and_mount(path: &str, onto: &str) {

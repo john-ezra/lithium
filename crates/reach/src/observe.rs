@@ -27,6 +27,7 @@ use std::mem::{MaybeUninit, size_of};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -453,13 +454,17 @@ fn name(thread: pid_t, call: &str, directory: c_int, path: Vec<u8>) -> Result<Na
     let path = if path.is_absolute() {
         path
     } else {
-        let from = match directory {
-            libc::AT_FDCWD => std::fs::read_link(format!("/proc/{thread}/cwd")),
-            directory => std::fs::read_link(format!("/proc/{thread}/fd/{directory}")),
+        let held = match directory {
+            libc::AT_FDCWD => format!("/proc/{thread}/cwd"),
+            directory => format!("/proc/{thread}/fd/{directory}"),
         };
         let what = || format!("the directory {call} names its path from");
-        match from {
-            Ok(from) if from.is_absolute() => from.join(path),
+        match std::fs::read_link(&held) {
+            Ok(from) if from.is_absolute() && same_file(Path::new(&held), &from) => from.join(path),
+            Ok(from) if from.is_absolute() => {
+                let why = format_args!("{} was removed or moved, so where it leads is unknown", from.display());
+                return Err(unread(what(), why));
+            }
             Ok(from) => return Err(unread(what(), format_args!("it is {}, not a directory", from.display()))),
             Err(error) => return Err(unread(what(), error)),
         }
@@ -472,47 +477,44 @@ fn name(thread: pid_t, call: &str, directory: c_int, path: Vec<u8>) -> Result<Na
     })
 }
 
+/// Whether `first` and `second` lead to the same file.
+fn same_file(first: &Path, second: &Path) -> bool {
+    match (std::fs::metadata(first), std::fs::metadata(second)) {
+        (Ok(first), Ok(second)) => (first.dev(), first.ino()) == (second.dev(), second.ino()),
+        _ => false,
+    }
+}
+
 /// The most links the kernel follows in resolving one path.
 const MOST_LINKS: usize = 40;
 
 /// Where the absolute `path` leads, followed from here as the kernel follows it for `thread`, and where each link
-/// read on the way lies. Each `..` goes up from where the walk has got to; once a part is missing, the rest is taken
-/// by name. A link in a process's entry in `/proc` that names no path, as one to a socket does, ends the walk there.
-fn walk(thread: pid_t, path: &Path) -> (PathBuf, Vec<PathBuf>) {
+/// read on the way lies. Each `..` goes up from where the walk has got to. The walk ends at the first part that is
+/// missing, past which the kernel goes no further, as it ends at a link it will not follow: one too many, or one in
+/// a process's entry in `/proc` that names no path, as one to a socket does.
+pub(crate) fn walk(thread: pid_t, path: &Path) -> (PathBuf, Vec<PathBuf>) {
     let mut at = PathBuf::from("/");
     let mut links = Vec::new();
     let mut rest: Vec<OsString> = parts(path);
-    let mut missing = false;
     while let Some(part) = rest.pop() {
         if part == ".." {
             at.pop();
             continue;
         }
-        at.push(&part);
-        if missing {
-            continue;
-        }
-        at = own_entry(thread, at);
-        let Ok(metadata) = std::fs::symlink_metadata(&at) else {
-            missing = true;
-            continue;
-        };
+        at = own_entry(thread, at.join(&part));
+        let Ok(metadata) = std::fs::symlink_metadata(&at) else { break };
         if !metadata.file_type().is_symlink() {
             continue;
         }
         let target = match std::fs::read_link(&at) {
             Ok(target) if links.len() < MOST_LINKS => target,
-            _ => {
-                missing = true;
-                continue;
-            }
+            _ => break,
         };
         links.push(at.clone());
         if target.is_absolute() {
             at = PathBuf::from("/");
         } else if is_in_process_entry(&at) {
-            missing = true;
-            continue;
+            break;
         } else {
             at.pop();
         }
@@ -794,5 +796,21 @@ mod tests {
         assert_eq!(tracer.next(101, stopped(libc::SIGSTOP)), Next::Resume(0));
         assert_eq!(tracer.next(101, stopped(libc::SIGSTOP)), Next::Resume(libc::SIGSTOP));
         assert_eq!(tracer.next(101, stopped(libc::SIGTRAP | 0x80)), Next::Call);
+    }
+
+    #[test]
+    fn the_walk_ends_at_a_missing_part_and_never_goes_on_by_name_past_it() {
+        let place = std::env::temp_dir().join(format!("nullcode-reach-walk-{}", std::process::id()));
+        std::fs::create_dir_all(place.join("kept")).unwrap();
+        std::os::unix::fs::symlink("/nowhere/file", place.join("escape")).unwrap();
+        let place = std::fs::canonicalize(&place).unwrap();
+        let me = std::process::id() as pid_t;
+
+        let (missing, _) = walk(me, &place.join("gone/../escape"));
+        let (followed, links) = walk(me, &place.join("kept/../escape"));
+        std::fs::remove_dir_all(&place).unwrap();
+
+        assert_eq!(missing, place.join("gone"));
+        assert_eq!((followed, links), (PathBuf::from("/nowhere"), vec![place.join("escape")]));
     }
 }
