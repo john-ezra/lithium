@@ -4,7 +4,7 @@ use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// The longest text, in bytes, kept whole in a conversation. Longer text, and content that is not text, is kept
 /// in a file of its own. A file costs a filesystem block or more and a lookup to read, which is not worth paying
@@ -20,7 +20,9 @@ const INCOMING: &str = ".incoming-";
 /// Content kept once each, in files named by the content's SHA-256.
 pub(super) struct Content {
     directory: PathBuf,
-    incoming: AtomicU64,
+    /// Held from finding that a content's file is missing until the file is on disk under its name, so a keep that
+    /// finds the file there knows a conversation may refer to it. Holds the number of the next incoming file.
+    writing: Mutex<u64>,
 }
 
 impl Content {
@@ -34,7 +36,7 @@ impl Content {
                 std::fs::remove_file(entry.path())?;
             }
         }
-        Ok(Self { directory, incoming: AtomicU64::new(0) })
+        Ok(Self { directory, writing: Mutex::new(0) })
     }
 
     /// Keeps `bytes`, whose media type is `media_type`, and returns how a conversation refers to them. Blocks on
@@ -49,8 +51,11 @@ impl Content {
         };
         let sha256 = ContentHash(Sha256::digest(&bytes).into());
         let path = self.directory.join(sha256.to_string());
-        if !path.exists() {
-            self.write(&path, &bytes)?;
+        {
+            let mut next = self.writing.lock().expect("the content store is consistent");
+            if !path.exists() {
+                self.write(&mut next, &path, &bytes)?;
+            }
         }
         let preview = is_text.then(|| opening(&bytes)).filter(|preview| !preview.is_empty()).map(str::to_owned);
         Ok(Attachment::Stored { media_type, sha256, size: bytes.len() as u64, preview })
@@ -59,8 +64,9 @@ impl Content {
     /// Writes `bytes` to `path` so that `path` never names less than all of them, and is on disk before any
     /// conversation refers to it, even across a power cut. Unlike a thread's file, a content file is written once,
     /// so the sync this costs is paid once for each content, however often it is kept.
-    fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        let incoming = self.directory.join(format!("{INCOMING}{}", self.incoming.fetch_add(1, Ordering::Relaxed)));
+    fn write(&self, next: &mut u64, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        let incoming = self.directory.join(format!("{INCOMING}{next}"));
+        *next += 1;
         let written = OpenOptions::new()
             .write(true)
             .create(true)
