@@ -56,7 +56,9 @@ impl Content {
         Ok(Attachment::Stored { media_type, sha256, size: bytes.len() as u64, preview })
     }
 
-    /// Writes `bytes` to `path` so that `path` never names less than all of them, even after a power cut.
+    /// Writes `bytes` to `path` so that `path` never names less than all of them, and is on disk before any
+    /// conversation refers to it, even across a power cut. Unlike a thread's file, a content file is written once,
+    /// so the sync this costs is paid once for each content, however often it is kept.
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         let incoming = self.directory.join(format!("{INCOMING}{}", self.incoming.fetch_add(1, Ordering::Relaxed)));
         let written = OpenOptions::new()

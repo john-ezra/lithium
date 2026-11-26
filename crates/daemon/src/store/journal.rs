@@ -12,6 +12,12 @@ use std::time::Duration;
 pub(crate) const COMBINE_FOR: Duration = Duration::from_secs(1);
 
 /// A thread's file, open for appending the thread's changes.
+///
+/// Each change is written as it is recorded, bar held-back appends, so a crash of the daemon loses nothing else:
+/// the kernel has it. The file is synced to disk only when the store closes. A sync costs the filesystem a fixed
+/// amount whatever it syncs, measured at 64 KiB counted and about 140 KB on the device on btrfs, so syncing each
+/// turn would write many times what a short turn keeps; between closes, the filesystem's own writeback brings the
+/// file to disk within its interval, 30 seconds by default on Linux.
 pub(crate) struct Journal(Arc<Mutex<Open>>);
 
 /// The store's hold on a journal, so it can close the journal without keeping its thread alive.
@@ -20,7 +26,7 @@ pub(super) struct Shared(Weak<Mutex<Open>>);
 struct Open {
     path: PathBuf,
     /// `None` once the store has closed, or a write has failed: nothing more is written.
-    file: Option<Arc<File>>,
+    file: Option<File>,
     /// Where the file's whole lines end, while a line cut short by a crash follows them.
     torn_after: Option<u64>,
     /// Text appended to one item and not yet written.
@@ -36,15 +42,14 @@ struct Run {
 
 impl Journal {
     pub(super) fn new(path: PathBuf, file: File, torn_after: Option<u64>) -> (Self, Shared) {
-        let open = Arc::new(Mutex::new(Open { path, file: Some(Arc::new(file)), torn_after, run: None, runs: 0 }));
+        let open = Arc::new(Mutex::new(Open { path, file: Some(file), torn_after, run: None, runs: 0 }));
         let shared = Shared(Arc::downgrade(&open));
         (Self(open), shared)
     }
 
     /// Records `event` in the file. Consecutive appends to one item are held back and written as one change: when
     /// any other change is recorded, once [`COMBINE_FOR`] has passed since the first of them, or when the store
-    /// closes. The end of a turn is then synced to disk, off this caller's thread. Must be called inside a Tokio
-    /// runtime.
+    /// closes. Must be called inside a Tokio runtime.
     pub(crate) fn record(&self, event: &ThreadEvent) {
         let mut open = lock(&self.0);
         if let ThreadEvent::TextAppended { item, text } = event {
@@ -62,9 +67,6 @@ impl Journal {
         let mut lines = open.take_run();
         lines.extend(encode(&Change::Thread(event.clone())));
         open.write(&lines);
-        if *event == ThreadEvent::TurnCompleted {
-            open.sync_later();
-        }
     }
 
     fn end_run_later(&self, run: u64) {
@@ -113,12 +115,12 @@ impl Open {
     }
 
     fn write(&mut self, lines: &[u8]) {
-        let Some(file) = self.file.as_deref().filter(|_| !lines.is_empty()) else {
+        let Some(file) = self.file.as_mut().filter(|_| !lines.is_empty()) else {
             return;
         };
         let written = match self.torn_after.take() {
-            Some(whole) => file.set_len(whole).and_then(|()| (&*file).write_all(lines)),
-            None => (&*file).write_all(lines),
+            Some(whole) => file.set_len(whole).and_then(|()| file.write_all(lines)),
+            None => file.write_all(lines),
         };
         if let Err(error) = written {
             // Writing on after a failure could leave a broken line inside the file, where it cannot be told from
@@ -126,18 +128,6 @@ impl Open {
             eprintln!("nullcoded: cannot write to {}, so this thread is no longer saved: {error}", self.path.display());
             self.file = None;
         }
-    }
-
-    fn sync_later(&self) {
-        let Some(file) = self.file.clone() else {
-            return;
-        };
-        let path = self.path.clone();
-        tokio::task::spawn_blocking(move || {
-            if let Err(error) = file.sync_data() {
-                eprintln!("nullcoded: cannot sync {} to disk: {error}", path.display());
-            }
-        });
     }
 }
 
