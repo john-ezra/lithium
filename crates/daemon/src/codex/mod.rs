@@ -6,21 +6,23 @@
 //! kept from turn to turn while it is well. One that is not resumes the thread's conversation by Codex's id for it,
 //! which the thread's record keeps.
 
+mod ask;
 mod protocol;
 mod translate;
 
 use crate::agent::{Agent, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
 use crate::claude::Adapter;
 use crate::claude::group::Groups;
+use ask::{Asked, Question, Unasked};
+use nullcode_protocol::DecodeError;
 use nullcode_protocol::{Answer, ThreadId};
 use protocol::{
-    AskForApproval, ClientInfo, ClientRequest, Decision, DecisionResponse, Incoming, InitializeParams,
-    InitializeResponse, Notification, PROTOCOL_ERRORS, PermissionsResponse, RequestId, RpcError, SCHEMA_OF, Scope,
-    ServerRequest, ThreadResponse, ThreadResumeParams, ThreadStartParams, TurnInterruptParams, TurnStartParams,
-    TurnStartResponse, Unreadable, UserInput,
+    AskForApproval, ClientInfo, ClientRequest, INVALID_PARAMS, Incoming, InitializeParams, InitializeResponse,
+    METHOD_NOT_FOUND, Notification, PROTOCOL_ERRORS, RequestId, RpcError, SCHEMA_OF, ServerRequest, ThreadResponse,
+    ThreadResumeParams, ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnStartResponse, Unreadable,
+    UserInput,
 };
 use serde::de::DeserializeOwned;
-use serde_json::Value;
 use serde_json::value::RawValue;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
@@ -29,13 +31,16 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::process::Command;
-use translate::{Step, Translator, first_line};
+use translate::{Step, Translator};
 
 /// Codex asks before running anything it does not know to be safe, and before every edit, and the user answers.
 const POLICY: AskForApproval = AskForApproval::Untrusted;
 
 /// What Codex is told of a request that Null Code does not put to the user.
 const UNANSWERABLE: &str = "Null Code does not answer this request.";
+
+/// What Codex is told of a request whose parameters Null Code cannot read.
+const UNREADABLE: &str = "Null Code cannot read this request.";
 
 /// Starts an app-server for a thread.
 type Launch = dyn Fn(ThreadId) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>> + Send + Sync;
@@ -150,50 +155,21 @@ fn versions(met: Option<&str>) -> String {
     }
 }
 
-/// What a request of Codex's that the user answers asks.
-enum Asked {
-    /// To run a command or make an edit, which Codex then does or does without.
-    Decision,
-    /// To be granted more access, as Codex asks for it.
-    Permissions(Box<RawValue>),
-}
-
-impl Asked {
-    /// What `request` asks, or `None` if Null Code does not answer it.
-    fn of(request: &ServerRequest) -> Option<Self> {
-        match request {
-            ServerRequest::CommandApproval(_) | ServerRequest::FileChangeApproval(_) => Some(Self::Decision),
-            ServerRequest::PermissionsApproval(asked) => Some(Self::Permissions(asked.permissions.clone())),
-            ServerRequest::Other => None,
-        }
-    }
-
-    /// The result that answers the request as `answer` says: a denied request for access grants none.
-    fn result(&self, answer: Answer) -> Value {
-        let result = match (self, answer) {
-            (Self::Decision, Answer::Allow) => serde_json::to_value(DecisionResponse { decision: Decision::Accept }),
-            (Self::Decision, Answer::Deny) => serde_json::to_value(DecisionResponse { decision: Decision::Decline }),
-            (Self::Permissions(asked), Answer::Allow) => {
-                serde_json::to_value(PermissionsResponse { permissions: asked, scope: Scope::Turn })
-            }
-            (Self::Permissions(_), Answer::Deny) => {
-                let none = RawValue::from_string("{}".to_owned()).expect("an empty object is JSON");
-                serde_json::to_value(PermissionsResponse { permissions: &none, scope: Scope::Turn })
-            }
-        };
-        result.expect("an answer is plain data")
-    }
-}
-
 /// Answers Codex's request `id`, `request`, as denied, or refuses it if Null Code does not answer it.
 fn turn_away(adapter: &mut Adapter, id: &RequestId, request: &ServerRequest) {
     match Asked::of(request) {
         Some(asked) => adapter.send(&protocol::answer(id, &asked.result(Answer::Deny))),
         None => {
             eprintln!("nullcoded: refused a request of Codex's that Null Code does not answer");
-            adapter.send(&protocol::refusal(id, UNANSWERABLE));
+            adapter.send(&protocol::refusal(id, METHOD_NOT_FOUND, UNANSWERABLE));
         }
     }
+}
+
+/// Refuses Codex's request `id`, whose parameters Null Code cannot read, as `error` says.
+fn refuse_unreadable(adapter: &mut Adapter, id: &RequestId, error: &DecodeError) {
+    eprintln!("nullcoded: refused a request of Codex's that Null Code cannot read, which is {error}");
+    adapter.send(&protocol::refusal(id, INVALID_PARAMS, UNREADABLE));
 }
 
 /// Why a request of the handshake has no answer to go on with.
@@ -226,6 +202,7 @@ async fn call<T: DeserializeOwned>(adapter: &mut Adapter, id: i64, request: Clie
             }
             Ok(Incoming::Request { id, request }) => turn_away(adapter, &id, &request),
             Ok(_) => {}
+            Err(Unreadable::Request { id, error }) => refuse_unreadable(adapter, &id, &error),
             Err(Unreadable::Line(error)) => eprintln!("nullcoded: skipped a line from Codex, which is {error}"),
             Err(Unreadable::Message(error)) => {
                 eprintln!("nullcoded: Codex wrote a message Null Code cannot follow, which is {error}");
@@ -434,6 +411,10 @@ impl Following<'_> {
                 eprintln!("nullcoded: skipped a line from Codex, which is {error}");
                 Ok(None)
             }
+            Err(Unreadable::Request { id, error }) => {
+                refuse_unreadable(&mut self.server.adapter, &id, &error);
+                Ok(None)
+            }
             Err(Unreadable::Message(error)) => {
                 eprintln!("nullcoded: Codex wrote a message Null Code cannot follow, which is {error}");
                 Err(self.unfollowable())
@@ -606,63 +587,31 @@ impl Following<'_> {
         None
     }
 
-    /// Puts Codex's request `id` to the user, or turns it away: one Null Code does not answer, one of another turn or
-    /// conversation, and any once the user has interrupted the turn.
+    /// Puts Codex's request `id` to the user, or turns it away: one Null Code does not answer or cannot show, one of
+    /// another turn or conversation, and any once the user has interrupted the turn.
     async fn ask(&mut self, id: RequestId, request: ServerRequest) {
-        let ours = match (request.scope(), &self.translator) {
-            (Some((conversation, turn)), Some(translator)) => translator.ours(conversation, Some(turn)),
-            _ => false,
+        let translator = match (request.scope(), &self.translator) {
+            (Some((conversation, turn)), Some(translator)) if translator.ours(conversation, Some(turn)) => translator,
+            (None, _) => return turn_away(&mut self.server.adapter, &id, &request),
+            _ => {
+                eprintln!("nullcoded: denied a request of Codex's about another turn or conversation");
+                return turn_away(&mut self.server.adapter, &id, &request);
+            }
         };
-        if request.scope().is_some() && !ours {
-            eprintln!("nullcoded: denied a request of Codex's about another turn or conversation");
-        }
-        let question = self.translator.as_ref().filter(|_| ours).and_then(|translator| question(translator, &request));
-        let (Some((call, text, detail)), Some(asked), false) = (question, Asked::of(&request), self.interrupted) else {
-            return turn_away(&mut self.server.adapter, &id, &request);
+        let question = match ask::question(translator, &request) {
+            Ok(question) if !self.interrupted => question,
+            Ok(_) | Err(Unasked::Unanswered) => return turn_away(&mut self.server.adapter, &id, &request),
+            Err(Unasked::Unshown(why)) => {
+                eprintln!("nullcoded: declined a request of Codex's that Null Code cannot show, as {why}");
+                return turn_away(&mut self.server.adapter, &id, &request);
+            }
         };
+        let Question { call, text, detail, deliberate, asked } = question;
         let detail = detail.join("\n");
         let call = self.items.get(&call);
-        let item = self.turn.ask(&text, call, false, (!detail.is_empty()).then_some(detail.as_str())).await;
+        let item = self.turn.ask(&text, call, deliberate, (!detail.is_empty()).then_some(detail.as_str())).await;
         self.asked.insert(id, (item, asked));
     }
-}
-
-/// What the user is asked of `request`, a request of the turn `translator` translates: the tool call it is about,
-/// by Codex's id for it, the request in one line, and the lines that give it whole; or `None` for a request not put
-/// to the user.
-fn question(translator: &Translator, request: &ServerRequest) -> Option<(String, String, Vec<String>)> {
-    let reason = |reason: &Option<String>| reason.iter().map(|reason| format!("reason: {reason}")).collect();
-    Some(match request {
-        ServerRequest::CommandApproval(asked) => {
-            let text = match (translator.call(&asked.item_id), &asked.command) {
-                (Some((title, _)), _) => title.to_owned(),
-                (None, Some(command)) => format!("Run {}", first_line(command)),
-                (None, None) => "Run a command".to_owned(),
-            };
-            let mut detail: Vec<String> = [("command", &asked.command), ("cwd", &asked.cwd)]
-                .into_iter()
-                .filter_map(|(name, value)| Some(format!("{name}: {}", value.as_ref()?)))
-                .collect();
-            detail.extend::<Vec<_>>(reason(&asked.reason));
-            (asked.item_id.clone(), text, detail)
-        }
-        ServerRequest::FileChangeApproval(asked) => {
-            let (text, mut detail) = match translator.call(&asked.item_id) {
-                Some((title, changes)) => (title.to_owned(), changes.to_vec()),
-                None => ("Edit files".to_owned(), Vec::new()),
-            };
-            detail.extend::<Vec<_>>(reason(&asked.reason));
-            (asked.item_id.clone(), text, detail)
-        }
-        ServerRequest::PermissionsApproval(asked) => {
-            let text = asked.reason.as_deref().map_or("Give Codex more access".to_owned(), first_line);
-            let granted: Value = serde_json::from_str(asked.permissions.get()).expect("read as JSON");
-            let mut detail = vec![format!("permissions: {granted:#}")];
-            detail.extend::<Vec<_>>(reason(&asked.reason));
-            (asked.item_id.clone(), text, detail)
-        }
-        ServerRequest::Other => return None,
-    })
 }
 
 /// Hands `item` the text `content`, or else says in its place why the daemon could not keep it.
@@ -722,6 +671,7 @@ impl Agent for CodexAgent {
                         eprintln!("nullcoded: passed over a turn Codex started by itself");
                     }
                     Ok(_) => {}
+                    Err(Unreadable::Request { id, error }) => refuse_unreadable(&mut server.adapter, &id, &error),
                     Err(Unreadable::Line(error)) => {
                         eprintln!("nullcoded: skipped a line from Codex between turns, which is {error}");
                     }

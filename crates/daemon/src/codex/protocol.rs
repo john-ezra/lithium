@@ -11,7 +11,9 @@
 use nullcode_protocol::{DecodeError, decode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use serde_json::value::RawValue;
+use std::collections::BTreeMap;
 
 /// The Codex whose schema `schema.json` holds, as `codex --version` names it.
 pub const SCHEMA_OF: &str = "codex-cli 0.172.0";
@@ -51,9 +53,12 @@ pub struct RpcError {
 /// The error code JSON-RPC gives a method the receiver does not have.
 pub const METHOD_NOT_FOUND: i64 = -32601;
 
+/// The error code JSON-RPC gives parameters the receiver cannot read.
+pub const INVALID_PARAMS: i64 = -32602;
+
 /// The error codes JSON-RPC gives a request whose shape the receiver does not take, which are about the protocol
 /// rather than what was asked: an invalid request, an unknown method, and invalid parameters.
-pub const PROTOCOL_ERRORS: [i64; 3] = [-32600, METHOD_NOT_FOUND, -32602];
+pub const PROTOCOL_ERRORS: [i64; 3] = [-32600, METHOD_NOT_FOUND, INVALID_PARAMS];
 
 /// The members of a line by which it is told apart, before its parameters are read.
 #[derive(Deserialize)]
@@ -71,28 +76,35 @@ struct Envelope<'a> {
 pub enum Unreadable {
     /// The line is no JSON-RPC message.
     Line(DecodeError),
-    /// The line is a message Null Code reads, whose parameters are not of the shape it reads them in.
+    /// The line is a notification Null Code reads, whose parameters are not of the shape it reads them in.
     Message(DecodeError),
+    /// The line is a request Null Code answers, whose parameters it cannot read, which it refuses by `id`.
+    Request { id: RequestId, error: DecodeError },
 }
 
 impl Incoming {
     /// What `line` is.
     pub fn read(line: &str) -> Result<Self, Unreadable> {
         // How a line that is no envelope fails is said as the protocol crate says it of any line.
-        let no_message = || Unreadable::Line(decode::<Never>(line).unwrap_err());
+        let no_message = || match decode::<Never>(line) {
+            Err(error) => Unreadable::Line(error),
+            Ok(never) => match never {},
+        };
         let envelope: Envelope = serde_json::from_str(line).map_err(|_| no_message())?;
         let Envelope { id, method, params, result, error } = envelope;
         Ok(match (id, method) {
             (Some(id), None) => {
                 let outcome = match (error, result) {
                     (Some(error), _) => Err(error),
-                    (None, result) => Ok(result.unwrap_or_else(|| RawValue::from_string("null".to_owned()).unwrap())),
+                    (None, Some(result)) => Ok(result),
+                    (None, None) => Ok(RawValue::NULL.to_owned()),
                 };
                 Self::Response { id, outcome }
             }
-            (Some(id), Some(method)) => {
-                Self::Request { id, request: ServerRequest::read(&method, params).map_err(Unreadable::Message)? }
-            }
+            (Some(id), Some(method)) => match ServerRequest::read(&method, params) {
+                Ok(request) => Self::Request { id, request },
+                Err(error) => return Err(Unreadable::Request { id, error }),
+            },
             (None, Some(method)) => {
                 Self::Notification(Notification::read(&method, params).map_err(Unreadable::Message)?)
             }
@@ -143,9 +155,9 @@ pub fn answer(id: &RequestId, result: &impl Serialize) -> serde_json::Value {
     serde_json::json!({"id": id, "result": result})
 }
 
-/// The line that refuses Codex's request `id`, saying `why`. Definition `JSONRPCError`.
-pub fn refusal(id: &RequestId, why: &str) -> serde_json::Value {
-    serde_json::json!({"id": id, "error": RpcError { code: METHOD_NOT_FOUND, message: why.to_owned() }})
+/// The line that refuses Codex's request `id`, with the error code `code`, saying `why`. Definition `JSONRPCError`.
+pub fn refusal(id: &RequestId, code: i64, why: &str) -> serde_json::Value {
+    serde_json::json!({"id": id, "error": RpcError { code, message: why.to_owned() }})
 }
 
 /// Definition `InitializeParams`.
@@ -293,6 +305,20 @@ impl ServerRequest {
     }
 }
 
+/// The members of a message that its type does not name, by name, so that what a request asks beyond what Null Code
+/// knows of it is never left unread.
+#[derive(Debug, Default, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(transparent)]
+pub struct Others(BTreeMap<String, Value>);
+
+impl Others {
+    /// Whether a member other than those named `passed_over` says anything.
+    pub fn any_but(&self, passed_over: &[&str]) -> bool {
+        self.0.iter().any(|(name, value)| !value.is_null() && !passed_over.contains(&name.as_str()))
+    }
+}
+
 /// Definition `CommandExecutionRequestApprovalParams`.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
@@ -300,14 +326,64 @@ impl ServerRequest {
 pub struct CommandApprovalParams {
     pub thread_id: String,
     pub turn_id: String,
+    /// The call the request is of, which may run more than the command asked about.
     pub item_id: String,
+    /// Set when the request is about one of several commands a call runs, or input for one already running.
+    #[serde(default)]
+    pub approval_id: Option<String>,
+    #[serde(default)]
+    pub kind: CommandKind,
     #[serde(default)]
     pub command: Option<String>,
     #[serde(default)]
+    pub command_actions: Option<Vec<CommandAction>>,
+    #[serde(default)]
     pub cwd: Option<String>,
+    /// Where the command runs, when it is not where Codex itself does.
+    #[serde(default)]
+    pub environment_id: Option<String>,
+    /// The host the command asks to reach, when it is that which is asked.
+    #[serde(default)]
+    pub network_approval_context: Option<NetworkContext>,
     /// Codex's own words for why it asks.
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(flatten)]
+    pub others: Others,
+}
+
+/// Definition `CommandExecutionApprovalKind`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub enum CommandKind {
+    #[default]
+    Command,
+    /// Input to send to a command already running.
+    WriteStdin,
+    #[serde(other)]
+    Other,
+}
+
+/// Definition `NetworkApprovalContext`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct NetworkContext {
+    pub host: String,
+    pub protocol: NetworkProtocol,
+}
+
+/// Definition `v2/NetworkApprovalProtocol`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub enum NetworkProtocol {
+    Http,
+    Https,
+    Socks5Tcp,
+    Socks5Udp,
+    #[serde(other)]
+    Other,
 }
 
 /// Definition `FileChangeRequestApprovalParams`.
@@ -318,8 +394,13 @@ pub struct FileChangeApprovalParams {
     pub thread_id: String,
     pub turn_id: String,
     pub item_id: String,
+    /// A folder under which Codex asks to write anything for the rest of the session.
+    #[serde(default)]
+    pub grant_root: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(flatten)]
+    pub others: Others,
 }
 
 /// Definition `PermissionsRequestApprovalParams`.
@@ -330,10 +411,97 @@ pub struct PermissionsApprovalParams {
     pub thread_id: String,
     pub turn_id: String,
     pub item_id: String,
+    /// The folder against which the paths asked for are resolved.
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub environment_id: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
-    /// What Codex asks to be granted, which allowing it grants as asked.
-    pub permissions: Box<RawValue>,
+    /// What Codex asks to be granted, which allowing it grants as asked, and which [`PermissionProfile`] reads.
+    pub permissions: Value,
+    #[serde(flatten)]
+    pub others: Others,
+}
+
+/// Definition `v2/RequestPermissionProfile`, read whole: a member it does not name is one Null Code cannot show.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PermissionProfile {
+    #[serde(default)]
+    pub file_system: Option<FileSystemPermissions>,
+    #[serde(default)]
+    pub network: Option<NetworkPermissions>,
+}
+
+/// Definition `v2/AdditionalFileSystemPermissions`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FileSystemPermissions {
+    #[serde(default)]
+    pub read: Option<Vec<String>>,
+    #[serde(default)]
+    pub write: Option<Vec<String>>,
+    #[serde(default)]
+    pub entries: Option<Vec<FileSystemEntry>>,
+    /// How many folders deep Codex looks for files that match a pattern.
+    #[serde(default)]
+    pub glob_scan_max_depth: Option<u64>,
+}
+
+/// Definition `v2/AdditionalNetworkPermissions`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(deny_unknown_fields)]
+pub struct NetworkPermissions {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+/// Definition `v2/FileSystemSandboxEntry`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(deny_unknown_fields)]
+pub struct FileSystemEntry {
+    pub access: Access,
+    pub path: FileSystemPath,
+}
+
+/// Definition `v2/FileSystemAccessMode`.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub enum Access {
+    Read,
+    Write,
+    Deny,
+}
+
+/// Definition `v2/FileSystemPath`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FileSystemPath {
+    Path { path: String },
+    GlobPattern { pattern: String },
+    Special { value: SpecialPath },
+}
+
+/// Definition `v2/FileSystemSpecialPath`, but for the kind it calls unknown, which Null Code cannot show.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SpecialPath {
+    Root,
+    Minimal,
+    ProjectRoots {
+        #[serde(default)]
+        subpath: Option<String>,
+    },
+    Tmpdir,
+    SlashTmp,
 }
 
 /// Definitions `CommandExecutionRequestApprovalResponse` and `FileChangeRequestApprovalResponse`.
@@ -355,7 +523,7 @@ pub enum Decision {
 /// Definition `PermissionsRequestApprovalResponse`: the permissions granted, for this turn alone.
 #[derive(Debug, Serialize)]
 pub struct PermissionsResponse<'a> {
-    pub permissions: &'a RawValue,
+    pub permissions: &'a Value,
     pub scope: Scope,
 }
 
@@ -806,10 +974,6 @@ mod tests {
         }
     }
 
-    fn raw(json: &str) -> Box<RawValue> {
-        RawValue::from_string(json.to_owned()).unwrap()
-    }
-
     fn value(serializable: impl Serialize) -> Value {
         serde_json::to_value(serializable).unwrap()
     }
@@ -841,14 +1005,14 @@ mod tests {
             written.push(("CommandExecutionRequestApprovalResponse", response.clone()));
             written.push(("FileChangeRequestApprovalResponse", response));
         }
-        for asked in [r#"{"fileSystem":{"write":["/work/out"]},"network":{"enabled":true}}"#, "{}"] {
-            let response = value(PermissionsResponse { permissions: &raw(asked), scope: Scope::Turn });
+        for asked in [json!({"fileSystem": {"write": ["/work/out"]}, "network": {"enabled": true}}), json!({})] {
+            let response = value(PermissionsResponse { permissions: &asked, scope: Scope::Turn });
             written.push(("PermissionsRequestApprovalResponse", response));
         }
         for id in [RequestId::Number(3), RequestId::Text("three".to_owned())] {
             let answered = answer(&id, &DecisionResponse { decision: Decision::Accept });
             assert_eq!(answered["id"], value(&id));
-            written.push(("JSONRPCError", refusal(&id, "Null Code does not answer this.")));
+            written.push(("JSONRPCError", refusal(&id, METHOD_NOT_FOUND, "Null Code does not answer this.")));
         }
         written
     }
@@ -940,30 +1104,72 @@ mod tests {
             let response = ThreadResponse { thread: ThreadRef { id: "thread".to_owned() } };
             read.push((name, value(response), typed::<ThreadResponse>));
         }
-        let reason = || Some("Codex's reason".to_owned());
-        let requests = [
-            ServerRequest::CommandApproval(CommandApprovalParams {
-                thread_id: thread(),
-                turn_id: turn(),
-                item_id: "item".to_owned(),
-                command: Some("ls".to_owned()),
-                cwd: Some("/work".to_owned()),
-                reason: reason(),
-            }),
+        let (reason, some) = (|| Some("Codex's reason".to_owned()), |text: &str| Some(text.to_owned()));
+        let protocols =
+            [NetworkProtocol::Http, NetworkProtocol::Https, NetworkProtocol::Socks5Tcp, NetworkProtocol::Socks5Udp];
+        let mut requests: Vec<_> = protocols
+            .into_iter()
+            .zip([CommandKind::Command, CommandKind::WriteStdin].into_iter().cycle())
+            .map(|(protocol, kind)| {
+                ServerRequest::CommandApproval(CommandApprovalParams {
+                    thread_id: thread(),
+                    turn_id: turn(),
+                    item_id: "item".to_owned(),
+                    approval_id: some("approval"),
+                    kind,
+                    command: some("ls"),
+                    command_actions: Some(vec![CommandAction { command: "ls".to_owned() }]),
+                    cwd: some("/work"),
+                    environment_id: some("local"),
+                    network_approval_context: Some(NetworkContext { host: "crates.io".to_owned(), protocol }),
+                    reason: reason(),
+                    others: Others::default(),
+                })
+            })
+            .collect();
+        requests.extend([
             ServerRequest::FileChangeApproval(FileChangeApprovalParams {
                 thread_id: thread(),
                 turn_id: turn(),
                 item_id: "item".to_owned(),
+                grant_root: some("/work"),
                 reason: reason(),
+                others: Others::default(),
             }),
             ServerRequest::PermissionsApproval(PermissionsApprovalParams {
                 thread_id: thread(),
                 turn_id: turn(),
                 item_id: "item".to_owned(),
+                cwd: some("/work"),
+                environment_id: some("local"),
                 reason: reason(),
-                permissions: raw(r#"{"network":{"enabled":true}}"#),
+                permissions: json!({"network": {"enabled": true}}),
+                others: Others::default(),
             }),
+        ]);
+        let path = |path: &str| FileSystemPath::Path { path: path.to_owned() };
+        let special = |value: SpecialPath| FileSystemPath::Special { value };
+        let places = [
+            path("/work/out"),
+            FileSystemPath::GlobPattern { pattern: "**/*.rs".to_owned() },
+            special(SpecialPath::Root),
+            special(SpecialPath::Minimal),
+            special(SpecialPath::ProjectRoots { subpath: some("src") }),
+            special(SpecialPath::Tmpdir),
+            special(SpecialPath::SlashTmp),
         ];
+        let accesses = [Access::Read, Access::Write, Access::Deny].into_iter().cycle();
+        let entries = accesses.zip(places).map(|(access, path)| FileSystemEntry { access, path }).collect();
+        let profile = PermissionProfile {
+            file_system: Some(FileSystemPermissions {
+                read: Some(vec!["/work".to_owned()]),
+                write: Some(vec!["/work/out".to_owned()]),
+                entries: Some(entries),
+                glob_scan_max_depth: Some(3),
+            }),
+            network: Some(NetworkPermissions { enabled: Some(true) }),
+        };
+        read.push(("v2/RequestPermissionProfile", value(profile), typed::<PermissionProfile>));
         for request in requests {
             let mut line = value(request);
             line["id"] = json!(0);

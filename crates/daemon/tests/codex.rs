@@ -243,7 +243,10 @@ async fn take(
 /// Writes `lines`, each answer to a request by the id the daemon sent that request with.
 async fn write(output: &mut DuplexStream, lines: &[String], ids: &HashMap<Value, Value>) {
     for line in lines {
-        let mut written: Value = serde_json::from_str(line).unwrap();
+        let Ok(mut written) = serde_json::from_str::<Value>(line) else {
+            output.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+            continue;
+        };
         let line = match ids.get(&written["id"]) {
             Some(id) if written.get("method").is_none() => {
                 written["id"] = id.clone();
@@ -475,7 +478,8 @@ fn asks_to_run(id: i64, turn: &str) -> Value {
         "id": id, "method": "item/commandExecution/requestApproval",
         "params": {
             "threadId": "conversation", "turnId": turn, "itemId": "call", "command": "/bin/bash -lc 'rm draft.txt'",
-            "cwd": "/work", "reason": "Removing a file needs your approval."
+            "commandActions": [{"type": "unknown", "command": "rm draft.txt"}], "cwd": "/work",
+            "reason": "Removing a file needs your approval."
         }
     })
 }
@@ -569,7 +573,9 @@ async fn more_access_the_user_allows_is_granted_as_asked_for_the_turn() {
 
     let (thread, given) = answering(exchanges, &["Fetch it"], Some(Answer::Allow)).await;
 
-    assert_eq!(conversation(&thread)[1].1, "Fetching the crate needs the network.");
+    let detail =
+        "Codex may, for this turn:\n- use the network\ncwd: /work\nreason: Fetching the crate needs the network.";
+    assert_eq!(request_shown(&thread), ("Let Codex use the network for this turn", true, detail));
     assert_eq!(given, [turn_start(2, "conversation", "Fetch it"), granted]);
 }
 
@@ -789,6 +795,201 @@ async fn a_request_made_before_codex_refuses_the_message_is_declined() {
     assert_eq!(given, [turn_start(2, "conversation", "Go"), decided(0, "decline")]);
 }
 
+/// Codex's request `request`, made as its request 0 in a turn after it wrote `before`, and answered with `answered`,
+/// which the user's `answer` sends, or which Null Code sends by itself when it does not put the request to the user.
+/// Returns the thread and what Codex was sent after the turn's start.
+async fn put(before: Vec<Value>, request: Value, answer: Option<Answer>, answered: Value) -> (Thread, Vec<Value>) {
+    let written = [turn_started(2, "turn")].into_iter().chain(before).chain([request]);
+    let exchanges =
+        vec![exchange(json!({"id": 2, "method": "turn/start"}), written), exchange(answered, reply("turn", "Done."))];
+    let (thread, given) = answering(exchanges, &["Go"], answer).await;
+    (thread, given[1..].to_vec())
+}
+
+/// Codex's request to run a command, with the members `params` besides those that place it in this turn and the call
+/// `call`.
+fn asks_command(params: Value) -> Value {
+    let mut params = params;
+    params["threadId"] = json!("conversation");
+    params["turnId"] = json!("turn");
+    params["itemId"] = json!("call");
+    params["startedAtMs"] = json!(0);
+    json!({"id": 0, "method": "item/commandExecution/requestApproval", "params": params})
+}
+
+/// The request the user was asked: its line, whether allowing it must be deliberate, and its detail.
+fn request_shown(thread: &Thread) -> (&str, bool, &str) {
+    let request = thread.items.iter().find(|item| item.kind == PermissionRequest).expect("a request was put");
+    let detail = match &request.attachments[..] {
+        [Attachment::Inline { text, .. }] => text.as_str(),
+        _ => "",
+    };
+    (request.text.as_str(), request.request.as_ref().unwrap().deliberate, detail)
+}
+
+/// A request to reach a host over the network shows the host and the protocol, whatever call it is of.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_to_reach_a_host_shows_the_host_and_the_protocol() {
+    let request = asks_command(json!({
+        "networkApprovalContext": {"host": "crates.io", "protocol": "https"}, "reason": "Fetching needs the network."
+    }));
+    let before = vec![told("item/started", "turn", command("inProgress"))];
+
+    let (thread, given) = put(before, request, Some(Answer::Allow), decided(0, "accept")).await;
+
+    let detail = "network: crates.io over HTTPS\nreason: Fetching needs the network.";
+    assert_eq!(request_shown(&thread), ("Reach crates.io over HTTPS", false, detail));
+    assert_eq!(given, [decided(0, "accept")]);
+}
+
+/// A request to edit files that also asks to write anywhere under a folder for the rest of the session says so, and
+/// must be allowed deliberately, since allowing it grants more than the one edit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_to_write_under_a_folder_for_the_session_says_so_and_must_be_allowed_deliberately() {
+    let request = json!({
+        "id": 0, "method": "item/fileChange/requestApproval",
+        "params": {
+            "threadId": "conversation", "turnId": "turn", "itemId": "edit", "startedAtMs": 0, "grantRoot": "/work",
+            "reason": "The build writes here."
+        }
+    });
+
+    let (thread, given) = put(Vec::new(), request, Some(Answer::Allow), decided(0, "accept")).await;
+
+    let detail = "for the rest of this session: write anything under /work\nreason: The build writes here.";
+    assert_eq!(request_shown(&thread), ("Write anything under /work for the rest of this session", true, detail));
+    assert_eq!(given, [decided(0, "accept")]);
+}
+
+/// Input for a command already running, and one command of the several a call runs, are each shown as themselves, not
+/// as the call they belong to.
+#[tokio::test(flavor = "multi_thread")]
+async fn input_for_a_running_command_and_a_command_within_a_call_show_themselves() {
+    let before = || vec![told("item/started", "turn", command("inProgress"))];
+    let input =
+        asks_command(json!({"kind": "writeStdin", "command": "write_stdin --session-id 3 'y'", "cwd": "/work"}));
+    let within = asks_command(json!({"approvalId": "sub-1", "command": "/bin/rm -rf build", "cwd": "/work"}));
+
+    let (thread, _) = put(before(), input, Some(Answer::Deny), decided(0, "decline")).await;
+    let detail = "command: write_stdin --session-id 3 'y'\ncwd: /work";
+    assert_eq!(request_shown(&thread), ("Send input to a running command", false, detail));
+
+    let (thread, _) = put(before(), within, Some(Answer::Deny), decided(0, "decline")).await;
+    assert_eq!(request_shown(&thread), ("Run /bin/rm -rf build", false, "command: /bin/rm -rf build\ncwd: /work"));
+}
+
+/// A command or a reason that begins with a blank line is shown by its first line with something on it, and an empty
+/// reason is left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_is_shown_by_the_first_line_of_it_with_something_on_it() {
+    let request = asks_command(json!({"command": "\n\n  ls -a\n", "reason": ""}));
+
+    let (thread, _) = put(Vec::new(), request, Some(Answer::Deny), decided(0, "decline")).await;
+
+    assert_eq!(request_shown(&thread), ("Run ls -a", false, "command: \n\n  ls -a\n"));
+}
+
+/// A request that holds what Null Code does not know how to show, or holds nothing to show, is declined without being
+/// put to the user, rather than shown as something it may not be.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_null_code_cannot_show_is_declined_without_being_put_to_the_user() {
+    let edit = |params: Value| {
+        let mut params = params;
+        params["threadId"] = json!("conversation");
+        params["turnId"] = json!("turn");
+        params["startedAtMs"] = json!(0);
+        json!({"id": 0, "method": "item/fileChange/requestApproval", "params": params})
+    };
+    let access = |permissions: Value| {
+        json!({
+            "id": 0, "method": "item/permissions/requestApproval",
+            "params": {
+                "threadId": "conversation", "turnId": "turn", "itemId": "call", "startedAtMs": 0, "cwd": "/work",
+                "permissions": permissions
+            }
+        })
+    };
+    let none = json!({"id": 0, "result": {"permissions": {}, "scope": "turn"}});
+    let cases = [
+        (asks_command(json!({"command": "ls", "futureGrant": {"everything": true}})), decided(0, "decline")),
+        (asks_command(json!({"kind": "humanCommand", "command": "ls"})), decided(0, "decline")),
+        (asks_command(json!({"approvalId": "sub-1"})), decided(0, "decline")),
+        (
+            asks_command(json!({"networkApprovalContext": {"host": "crates.io", "protocol": "quic"}})),
+            decided(0, "decline"),
+        ),
+        (edit(json!({"itemId": "unseen"})), decided(0, "decline")),
+        (access(json!({})), none.clone()),
+        (
+            access(
+                json!({"fileSystem": {"entries": [{"access": "write", "path": {"type": "special", "value": {"kind": "unknown", "path": "~"}}}]}}),
+            ),
+            none,
+        ),
+    ];
+
+    for (request, declined) in cases {
+        let (thread, given) = put(Vec::new(), request.clone(), None, declined.clone()).await;
+
+        assert_eq!(conversation(&thread)[1..], [(AssistantText, "Done.", false)], "{request}");
+        assert_eq!(given, [declined], "{request}");
+    }
+}
+
+/// More access is shown as each thing it lets Codex do, in words, for this turn alone, and must be allowed
+/// deliberately; allowed, it is granted as asked for the turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn more_access_is_shown_in_words_and_must_be_allowed_deliberately() {
+    let permissions = json!({
+        "network": {"enabled": true},
+        "fileSystem": {
+            "write": ["/work/out"],
+            "entries": [
+                {"access": "read", "path": {"type": "special", "value": {"kind": "tmpdir"}}},
+                {"access": "write", "path": {"type": "glob_pattern", "pattern": "**/*.rs"}}
+            ],
+            "globScanMaxDepth": 3
+        }
+    });
+    let request = json!({
+        "id": 0, "method": "item/permissions/requestApproval",
+        "params": {
+            "threadId": "conversation", "turnId": "turn", "itemId": "call", "startedAtMs": 0, "cwd": "/work",
+            "reason": "\nThe build needs these.", "permissions": permissions
+        }
+    });
+    let granted = json!({"id": 0, "result": {"permissions": permissions, "scope": "turn"}});
+
+    let (thread, given) = put(Vec::new(), request, Some(Answer::Allow), granted.clone()).await;
+
+    let text = "Let Codex use the network, write /work/out, read the temporary folder and write anything matching \
+                **/*.rs for this turn";
+    let detail = "Codex may, for this turn:\n- use the network\n- write /work/out\n- read the temporary folder\n- write \
+                  anything matching **/*.rs\nlooking for matching files at most 3 folders deep\ncwd: /work\nreason: \nThe \
+                  build needs these.";
+    assert_eq!(request_shown(&thread), (text, true, detail));
+    assert_eq!(given, [granted]);
+}
+
+/// A request Null Code cannot read, such as one nested deeper than it reads, is refused in JSON-RPC's own terms, and
+/// the turn goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_null_code_cannot_read_is_refused_and_the_turn_goes_on() {
+    let deep = format!("{}{}", "[".repeat(150), "]".repeat(150));
+    let request = format!(
+        r#"{{"id":0,"method":"item/permissions/requestApproval","params":{{"threadId":"conversation","turnId":"turn","itemId":"call","startedAtMs":0,"cwd":"/work","permissions":{{"fileSystem":{{"read":{deep}}}}}}}}}"#
+    );
+    let refused = json!({"id": 0, "error": {"code": -32602, "message": "Null Code cannot read this request."}});
+    let mut started = exchange(json!({"id": 2, "method": "turn/start"}), [turn_started(2, "turn")]);
+    started.written.push(request);
+    let exchanges = vec![started, exchange(refused.clone(), reply("turn", "Done."))];
+
+    let (thread, given) = answering(exchanges, &["Go"], None).await;
+
+    assert_eq!(conversation(&thread)[1..], [(AssistantText, "Done.", false)]);
+    assert_eq!(given[1..], [refused]);
+}
+
 /// A recorded request to run a command shows the command it is about, and allowed, the command runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_command_the_user_allows_runs() {
@@ -885,8 +1086,8 @@ fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_th
     let [Attachment::Inline { text, .. }] = &request.attachments[..] else { panic!("{request:#?}") };
     assert_eq!(
         text,
-        "command: /usr/bin/bash -lc \"printf 'hi\\\\n' > note.txt\"\ncwd: /tmp/codex-replay/work\nreason: May I create \
-         note.txt in the current folder? The sandbox is read-only."
+        "command: /usr/bin/bash -lc \"printf 'hi\\\\n' > note.txt\"\ncwd: /tmp/codex-replay/work\nenvironment: local\nreason: \
+         May I create note.txt in the current folder? The sandbox is read-only."
     );
     let conversation = "01a219e2-cf2d-7902-a0c1-f420c2eafcc8";
     assert_eq!(
