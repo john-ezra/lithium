@@ -1,12 +1,13 @@
 //! The messages of Codex's app-server protocol that Null Code speaks, written by hand against the schema that
-//! `codex app-server generate-json-schema` prints. Each type reads or writes only what Null Code uses. `schema.json`
-//! holds the schema's definitions of these messages as the Codex named in [`SCHEMA_OF`] printed them, and a test
-//! holds every type here to it; `bin/codex-schema` makes the file again from the `codex` on `PATH`, and says
-//! whether these types still match what that Codex prints.
+//! `codex app-server generate-json-schema` prints. Each type reads or writes only what Null Code uses.
+//! `schema/schema.json` holds the schema's definitions of these messages as the Codex named in [`SCHEMA_OF`] printed
+//! them, and a test holds every type here to it; `bin/codex-schema` makes the file again from the `codex` on `PATH`,
+//! and says whether these types still match what that Codex prints.
 //!
 //! The protocol is JSON-RPC, one message per line, without the `jsonrpc` member. What Codex sends is read
 //! leniently: a field Null Code does not read is left unread, and a kind of item or a status it does not know reads
-//! as `Other`, so a newer Codex that adds them is still followed.
+//! as `Other`, so a newer Codex that adds them is still followed. A request Null Code puts to the user is the
+//! exception: every member of it is read, since what it asks beyond what Null Code knows must not go unseen.
 
 use nullcode_protocol::{DecodeError, decode};
 use serde::de::DeserializeOwned;
@@ -15,7 +16,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 
-/// The Codex whose schema `schema.json` holds, as `codex --version` names it.
+/// The Codex whose schema `schema/schema.json` holds, as `codex --version` names it.
 pub const SCHEMA_OF: &str = "codex-cli 0.172.0";
 
 /// The id of a request, which Codex gives as a number or as text, and an answer gives back as it came.
@@ -790,12 +791,12 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::BTreeSet;
 
-    /// The schema the types are held to: `schema.json`, or the file `NULLCODE_CODEX_SCHEMA` names, as
+    /// The schema the types are held to: `schema/schema.json`, or the file `NULLCODE_CODEX_SCHEMA` names, as
     /// `bin/codex-schema --check` names one it has just made from a newer Codex.
     fn schema() -> Value {
         let text = match std::env::var_os("NULLCODE_CODEX_SCHEMA") {
             Some(path) => std::fs::read_to_string(path).expect("the schema named can be read"),
-            None => include_str!("schema.json").to_owned(),
+            None => include_str!("schema/schema.json").to_owned(),
         };
         serde_json::from_str(&text).expect("the schema is JSON")
     }
@@ -1274,10 +1275,10 @@ mod tests {
 
     #[test]
     fn the_checked_in_schema_is_of_the_codex_the_types_name() {
-        let schema: Value = serde_json::from_str(include_str!("schema.json")).unwrap();
+        let schema: Value = serde_json::from_str(include_str!("schema/schema.json")).unwrap();
         assert_eq!(
             schema["codex"], SCHEMA_OF,
-            "bin/codex-schema made schema.json from another Codex; say so in SCHEMA_OF"
+            "bin/codex-schema made schema/schema.json from another Codex; say so in SCHEMA_OF"
         );
     }
 

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Makes crates/daemon/src/codex/schema.json again from the codex on PATH: the part of the schema that
+# Makes crates/daemon/src/codex/schema/schema.json again from the codex on PATH: the part of the schema that
 # `codex app-server generate-json-schema` prints which Null Code speaks, against which a test holds the daemon's
 # types for Codex's protocol. Then run the daemon's tests, and set SCHEMA_OF in crates/daemon/src/codex/protocol.rs
 # to the version this names.
@@ -15,7 +15,7 @@ cd "$(dirname "$0")/.."
 
 check=no
 [ "${1:-}" = --check ] && check=yes
-schema=crates/daemon/src/codex/schema.json
+schema=crates/daemon/src/codex/schema/schema.json
 target=${CARGO_TARGET_DIR:-target}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
