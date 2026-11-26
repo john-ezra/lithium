@@ -2,9 +2,10 @@
 
 use crate::link::Disconnected;
 use nullcode_protocol::{
-    Answer, Attachment, ClientMessage, DaemonMessage, ItemId, ItemKind, ItemState, Thread, ThreadEvent, ThreadId,
-    WaitingMessage,
+    Answer, Attachment, ClientMessage, DaemonMessage, ItemId, ItemKind, ItemState, Request, Thread, ThreadEvent,
+    ThreadId, WaitingMessage,
 };
+use opentui::input::KeyEventKind;
 use opentui::prelude::*;
 use opentui::widget::MarkdownColors;
 use std::cell::RefCell;
@@ -55,6 +56,7 @@ pub fn build(app: &App, thread: Thread, send: impl FnMut(ClientMessage) + 'stati
         waiting,
         waiting_messages: Vec::new(),
         requests: Vec::new(),
+        ready: None,
         asking_through: HashMap::new(),
         message: message.clone(),
         message_box,
@@ -85,16 +87,36 @@ pub fn build(app: &App, thread: Thread, send: impl FnMut(ClientMessage) + 'stati
     app.on_key_capture({
         let screen = screen.clone();
         move |cx, key| {
+            if key.kind == KeyEventKind::Release {
+                return;
+            }
             let mut screen = screen.borrow_mut();
-            let thread = screen.thread;
-            let message = match (screen.interruptible(), screen.asking()) {
-                (Some(turn), _) if key.matches("escape") => ClientMessage::Interrupt { thread, turn },
-                (_, Some(item)) if key.matches("y") => ClientMessage::Answer { thread, item, answer: Answer::Allow },
-                (_, Some(item)) if key.matches("n") => ClientMessage::Answer { thread, item, answer: Answer::Deny },
-                _ => return,
+            let (thread, asking) = (screen.thread, screen.asking());
+            let answer = |item, answer| ClientMessage::Answer { thread, item, answer };
+            // A request to be allowed deliberately is made ready by y and allowed by the enter right after it.
+            let ready = asking.filter(|request| request.deliberate && key.matches("y")).map(|request| request.id);
+            let message = match (screen.interruptible(), asking) {
+                (Some(turn), _) if key.matches("escape") => Some(ClientMessage::Interrupt { thread, turn }),
+                (_, Some(request)) if key.matches("n") => Some(answer(request.id, Answer::Deny)),
+                (_, Some(request)) if !request.deliberate && key.matches("y") => {
+                    Some(answer(request.id, Answer::Allow))
+                }
+                (_, Some(request)) if screen.ready == Some(request.id) && key.matches("enter") => {
+                    Some(answer(request.id, Answer::Allow))
+                }
+                _ => None,
             };
-            (screen.send)(message);
-            cx.stop_propagation();
+            if screen.ready != ready {
+                screen.ready = ready;
+                screen.refresh_status(cx.app());
+            }
+            let handled = message.is_some() || ready.is_some();
+            if let Some(message) = message {
+                (screen.send)(message);
+            }
+            if handled {
+                cx.stop_propagation();
+            }
         }
     });
     message.on_submit({
@@ -132,7 +154,9 @@ struct Screen {
     /// The messages that wait, oldest first, each with the widget that shows it.
     waiting_messages: Vec<(WaitingMessage, View)>,
     /// The permission requests still open, oldest first. The oldest takes the keyboard until it is answered.
-    requests: Vec<ItemId>,
+    requests: Vec<Pending>,
+    /// The request to be allowed deliberately that the key just pressed made ready to allow, if it did.
+    ready: Option<ItemId>,
     /// The open requests that show as the calls they are about, asking, each with its call. Such a request has no
     /// widget of its own, and once it ends shows nothing: what became of its call says how it was answered.
     asking_through: HashMap<ItemId, ItemId>,
@@ -140,6 +164,14 @@ struct Screen {
     /// Whose border names the keys that work now.
     message_box: View,
     send: Box<dyn FnMut(ClientMessage)>,
+}
+
+/// A permission request that waits for an answer.
+#[derive(Clone, Copy)]
+struct Pending {
+    id: ItemId,
+    /// Whether allowing it takes y and then enter, rather than y alone.
+    deliberate: bool,
 }
 
 /// The widgets that show one item: its body, and under it each of its attachments, in the item's own column.
@@ -419,7 +451,7 @@ impl Screen {
         }
         for item in thread.items {
             match item.request {
-                Some(request) => self.add_request(app, item.id, &item.text, request.call, item.state),
+                Some(request) => self.add_request(app, item.id, &item.text, request, item.state),
                 None => self.add_item(app, item.id, item.kind, &item.text, item.state),
             }
             for attachment in &item.attachments {
@@ -452,7 +484,10 @@ impl Screen {
                 self.refresh_status(app);
             }
             ThreadEvent::ItemStarted { item, kind, text } => self.add_item(app, *item, *kind, text, ItemState::Open),
-            ThreadEvent::Asked { item, text, call, .. } => self.add_request(app, *item, text, *call, ItemState::Open),
+            ThreadEvent::Asked { item, text, call, deliberate } => {
+                let request = Request { call: *call, deliberate: *deliberate, answer: None };
+                self.add_request(app, *item, text, request, ItemState::Open);
+            }
             ThreadEvent::TextAppended { item, text } => match self.asked_through(*item) {
                 Some(call) => call.change_asking(|asking| asking.text.push_str(text)),
                 None => {
@@ -485,7 +520,7 @@ impl Screen {
         } else if let Some(view) = self.items.get_mut(&item) {
             view.end(state, answer);
         }
-        if let Some(position) = self.requests.iter().position(|request| *request == item) {
+        if let Some(position) = self.requests.iter().position(|request| request.id == item) {
             self.requests.remove(position);
             self.refresh_status(app);
         }
@@ -515,7 +550,10 @@ impl Screen {
                 Body::Markdown(markdown)
             }
             ItemKind::ToolCall => Body::Tool(ToolView::new(app, &column, text, state)),
-            ItemKind::PermissionRequest => return self.add_request(app, id, text, None, state),
+            ItemKind::PermissionRequest => {
+                let request = Request { call: None, deliberate: false, answer: None };
+                return self.add_request(app, id, text, request, state);
+            }
             ItemKind::Interruption => {
                 let interruption = Text::new(app, text).fg(theme.muted);
                 column.add(&quote(app, theme.muted, &interruption));
@@ -531,11 +569,11 @@ impl Screen {
         self.items.insert(id, ItemView { body, column });
     }
 
-    /// Adds the permission request `id`, about the call `call`, to the conversation. An open request about a call
-    /// the screen shows asks through that call, and one that has ended shows nothing; any other asks by itself.
-    fn add_request(&mut self, app: &App, id: ItemId, text: &str, call: Option<ItemId>, state: ItemState) {
+    /// Adds the permission request `id` to the conversation. An open request about a call the screen shows asks
+    /// through that call, and one that has ended shows nothing; any other asks by itself.
+    fn add_request(&mut self, app: &App, id: ItemId, text: &str, request: Request, state: ItemState) {
         let open = state == ItemState::Open;
-        let shown = call.and_then(|call| match self.items.get_mut(&call) {
+        let shown = request.call.and_then(|call| match self.items.get_mut(&call) {
             Some(ItemView { body: Body::Tool(tool), .. }) => Some((call, tool)),
             _ => None,
         });
@@ -554,7 +592,7 @@ impl Screen {
             }
         }
         if open {
-            self.requests.push(id);
+            self.requests.push(Pending { id, deliberate: request.deliberate });
             self.refresh_status(app);
         }
     }
@@ -587,7 +625,7 @@ impl Screen {
 
     /// The oldest open permission request, which the user answers next, if there is one and the daemon can be
     /// reached.
-    fn asking(&self) -> Option<ItemId> {
+    fn asking(&self) -> Option<Pending> {
         self.requests.first().copied().filter(|_| self.disconnected.is_none())
     }
 
@@ -603,6 +641,10 @@ impl Screen {
         });
         let interrupt = if self.interruptible().is_some() { "esc interrupt · " } else { "" };
         let keys = match self.asking() {
+            Some(request) if self.ready == Some(request.id) => {
+                format!(" enter allow · n deny · {interrupt}ctrl+c quit ")
+            }
+            Some(request) if request.deliberate => format!(" y then enter allow · n deny · {interrupt}ctrl+c quit "),
             Some(_) => format!(" y allow · n deny · {interrupt}ctrl+c quit "),
             None => format!(" enter send · shift+enter new line · {interrupt}ctrl+c quit "),
         };
@@ -624,6 +666,7 @@ fn quote(app: &App, color: Color, child: &impl Widget) -> View {
 mod tests {
     use super::*;
     use nullcode_protocol::{Answer, Attachment, ContentHash, Item};
+    use opentui::input::{Event, KeyEvent, KeyEventKind};
     use opentui::testing::TestApp;
 
     const THREAD: ThreadId = ThreadId(1);
@@ -812,14 +855,14 @@ mod tests {
     const INPUT: &str = "file_path: /home/someone/project/notes.txt\ncontent: Two\nlines";
 
     /// A screen whose running turn calls a tool, as the item 3, and asks permission for it as the item 4, about
-    /// the call `call`.
-    fn asked_about(call: Option<ItemId>) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+    /// the call `call`, to be allowed only deliberately if `deliberate`.
+    fn asked_with(call: Option<ItemId>, deliberate: bool) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let (app, sent) = screen_of_height(30);
         for message in [
             waiting(2, "Take notes"),
             event(ThreadEvent::TurnStarted { message: ItemId(2) }),
             started(3, ItemKind::ToolCall, WRITE),
-            event(ThreadEvent::Asked { item: ItemId(4), text: WRITE.to_owned(), call, deliberate: false }),
+            event(ThreadEvent::Asked { item: ItemId(4), text: WRITE.to_owned(), call, deliberate }),
             attached(4, inline(INPUT)),
         ] {
             app.proxy().send(message).unwrap();
@@ -832,7 +875,37 @@ mod tests {
     /// A screen whose running turn asks permission to write notes, as the item 4, about the call it shows as the
     /// item 3.
     fn asked() -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
-        asked_about(Some(ItemId(3)))
+        asked_with(Some(ItemId(3)), false)
+    }
+
+    /// A request the agent says a stray keystroke must not allow takes two keys to allow, and the keys say which;
+    /// any other key pressed between them starts it over, though a key let go, which some terminals report, does not.
+    /// Denying it still takes one.
+    #[test]
+    fn a_request_to_be_allowed_deliberately_takes_y_then_enter_and_n_still_denies_at_once() {
+        let allow = ClientMessage::Answer { thread: THREAD, item: ItemId(4), answer: Answer::Allow };
+        let (app, sent) = asked_with(Some(ItemId(3)), true);
+        let pending = app.render().text();
+        app.press("enter");
+        app.press("y");
+        app.event(Event::Key(KeyEvent { kind: KeyEventKind::Release, ..KeyEvent::from_shortcut("y").unwrap() }));
+        let after_y = app.render().text();
+        let sent_after_y = sent.borrow().clone();
+        app.press("x");
+        app.press("enter");
+        let sent_after_x = sent.borrow().clone();
+        app.press("y");
+        app.press("enter");
+
+        assert!(keys(&pending).contains(" y then enter allow · n deny · esc interrupt"), "{pending}");
+        assert!(sent_after_y.is_empty(), "y alone sent {sent_after_y:?}");
+        assert!(keys(&after_y).contains(" enter allow · n deny · esc interrupt"), "{after_y}");
+        assert!(sent_after_x.is_empty(), "enter after another key sent {sent_after_x:?}");
+        assert_eq!(*sent.borrow(), [allow]);
+
+        let (app, sent) = asked_with(Some(ItemId(3)), true);
+        app.press("n");
+        assert_eq!(*sent.borrow(), [ClientMessage::Answer { thread: THREAD, item: ItemId(4), answer: Answer::Deny }]);
     }
 
     /// A request reads at a glance as its call asking: one line for what would run, marked as a question, the
@@ -889,7 +962,7 @@ mod tests {
     #[test]
     fn a_request_about_no_call_shown_asks_by_itself_and_says_how_it_was_answered() {
         for call in [None, Some(ItemId(99))] {
-            let (app, _) = asked_about(call);
+            let (app, _) = asked_with(call, false);
 
             let pending = app.render().text();
             app.proxy().send(event(ThreadEvent::Answered { item: ItemId(4), answer: Answer::Deny })).unwrap();
