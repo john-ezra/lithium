@@ -1,6 +1,7 @@
 //! The user's own `git`, which the daemon runs to learn where a thread's folder stands and to make a worktree for a
-//! thread. It is found on the daemon's `PATH` and runs as the user's own tool would: in the daemon's environment, with
-//! its arguments passed as a list and never through a shell, and with nothing to read on its input. No command here
+//! thread. It is found on the daemon's `PATH` and runs as the user's own tool would: in the daemon's environment, but
+//! for the variables that would name another repository than the folder's, with its arguments passed as a list and
+//! never through a shell, and with nothing to read on its input. No command here
 //! contacts a remote, so a new branch starts from the commit the repository is at. What `git` prints is content: it
 //! reaches the user in a refusal and nowhere else, never the daemon's log.
 
@@ -15,6 +16,28 @@ use tokio::process::Command;
 /// The prefix of the branches the daemon names itself, each followed by a number. It has no slash, so that no one
 /// branch can stand in the way of every number, as a branch `nullcode` would of every `nullcode/<number>`.
 const BRANCHES: &str = "nullcode-";
+
+/// The variables of Git's environment that are local to a repository, as `git rev-parse --local-env-vars` lists
+/// them: which repository Git acts on and how it reads it. Each is taken out of the environment of every `git` the
+/// daemon runs, so that the repository is always the one the thread's folder is in, even for a daemon started where
+/// they are set, as inside a Git hook. The user's own settings for Git are kept.
+const LOCAL_VARIABLES: [&str; 15] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+];
 
 /// How the daemon runs `git`.
 #[derive(Clone, Debug, Default)]
@@ -154,20 +177,28 @@ impl Git {
 
     /// Runs `git` in `folder` with `args`, to its end. The error says, for the user, why it could not run.
     async fn run(&self, folder: &Path, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<Ran, String> {
-        let mut command = Command::new("git");
-        // Started in the folder, rather than told of it, as Git also looks at the folder it was started in.
-        command.current_dir(folder).args(args);
-        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        if let Some(settings) = &self.settings {
-            command.env("GIT_CONFIG_GLOBAL", settings).env("GIT_CONFIG_SYSTEM", settings);
-        }
-        let output = command.output().await.map_err(|error| match error.kind() {
+        let output = self.command(folder, args).output().await.map_err(|error| match error.kind() {
             io::ErrorKind::NotFound if !folder.is_dir() => format!("{} is not there", folder.display()),
             io::ErrorKind::NotFound => "git is not installed, or not on the daemon's PATH".to_owned(),
             _ => format!("git cannot be run: {error}"),
         })?;
         let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
         Ok(Ran { code: output.status.code(), stdout: text(output.stdout), stderr: text(output.stderr) })
+    }
+
+    /// `git`, to run in `folder` with `args`, in the daemon's environment but for the variables local to a repository.
+    fn command(&self, folder: &Path, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Command {
+        let mut command = Command::new("git");
+        // Started in the folder, rather than told of it, as Git also looks at the folder it was started in.
+        command.current_dir(folder).args(args);
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        for variable in LOCAL_VARIABLES {
+            command.env_remove(variable);
+        }
+        if let Some(settings) = &self.settings {
+            command.env("GIT_CONFIG_GLOBAL", settings).env("GIT_CONFIG_SYSTEM", settings);
+        }
+        command
     }
 }
 
@@ -263,6 +294,40 @@ mod tests {
         assert_eq!(repository_name("/srv/git/site.git"), "site");
         assert_eq!(repository_name("/srv/git/plain"), "plain");
         assert_eq!(repository_name("/.git"), "repository");
+    }
+
+    /// The variables taken out of `git`'s environment are the ones Git itself lists as local to a repository, so a
+    /// Git that lists another fails this, rather than the daemon's leaving it in.
+    #[tokio::test]
+    async fn the_variables_taken_out_of_gits_environment_are_those_git_lists_as_local_to_a_repository() {
+        let directory = TestDirectory::new();
+        std::fs::create_dir_all(&directory.0).unwrap();
+
+        let listed = Git::with_settings("/dev/null").run(&directory.0, ["rev-parse", "--local-env-vars"]).await;
+
+        let mut listed: Vec<String> = listed.unwrap().stdout.lines().map(str::to_owned).collect();
+        let mut taken = LOCAL_VARIABLES.map(str::to_owned).to_vec();
+        listed.sort();
+        taken.sort();
+        assert_eq!(taken, listed);
+    }
+
+    /// Of the daemon's environment, `git` is given all but the variables local to a repository: nothing else is taken
+    /// out, so the user's own settings for Git, such as who they are, how to reach a remote, or a pager, are kept.
+    #[test]
+    fn git_runs_in_the_daemons_environment_but_for_the_variables_local_to_a_repository() {
+        let command = Git::installed().command(Path::new("/"), ["status"]);
+
+        let mut taken: Vec<&OsStr> =
+            command.as_std().get_envs().filter(|(_, value)| value.is_none()).map(|(name, _)| name).collect();
+        let mut local: Vec<&OsStr> = LOCAL_VARIABLES.iter().map(OsStr::new).collect();
+        taken.sort();
+        local.sort();
+        assert_eq!(taken, local);
+        assert!(
+            command.as_std().get_envs().all(|(_, value)| value.is_none()),
+            "git is given a variable of the daemon's"
+        );
     }
 
     /// A folder in no repository is no failure: Git has nothing to say of it.

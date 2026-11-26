@@ -8,7 +8,8 @@ use client::{Client, Run, SocketPath, start_daemon};
 use nullcode_protocol::{ClientMessage, DaemonMessage, Head, ItemKind, NewWorktree, Thread, ThreadSummary};
 use nullcoded::{Agent, Agents, Start, Turn, TurnFuture};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// An agent that answers every message with the folder it was made for.
 struct Where(PathBuf);
@@ -393,4 +394,58 @@ async fn a_thread_whose_worktree_was_deleted_by_hand_says_so_and_sends_the_agent
     );
     assert_eq!(said, [(ItemKind::UserMessage, "Hi"), (ItemKind::Failure, why.as_str())]);
     assert!(thread.worktree, "the thread forgot the daemon made its worktree");
+}
+
+/// The daemon itself, `nullcoded`, serving at `path` with its state beside the socket, in this test's environment and
+/// `environment` besides, reading no one's Git settings; ended when dropped.
+struct Daemon(std::process::Child);
+
+impl Daemon {
+    fn start(path: &SocketPath, environment: &[(&str, &Path)]) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nullcoded"));
+        command.env("NULLCODE_STATE_DIR", path.state()).env("NULLCODE_SOCKET", &path.0);
+        command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null");
+        command.envs(environment.iter().copied());
+        let daemon = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let listening = std::time::Instant::now();
+        while std::os::unix::net::UnixStream::connect(&path.0).is_err() {
+            assert!(listening.elapsed() < Duration::from_secs(10), "the daemon did not listen");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Self(daemon)
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The repository `git` acts on is the one the thread's folder is in, whatever the daemon's environment says: a
+/// daemon started where `GIT_DIR` names another, as from inside a Git hook, still makes the worktree, and reads the
+/// branch, of the folder's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_whose_environment_names_another_repository_still_makes_the_worktree_in_the_folders_own() {
+    let path = SocketPath::new();
+    let (project, other) = (repository(&path, "project"), repository(&path, "other"));
+    let _daemon = Daemon::start(&path, &[("GIT_DIR", &other.join(".git"))]);
+    let mut client = Client::join(&path.0).await;
+
+    let worktree = Some(NewWorktree { branch: Some("feat/here".to_owned()) });
+    let folder = text(&project).to_owned();
+    client.send(ClientMessage::Start { agent: Some("test".to_owned()), folder, worktree }).await;
+    let mut thread = match client.message().await {
+        Some(DaemonMessage::Opened { thread }) => thread,
+        other => panic!("the daemon did not start the thread: {other:?}"),
+    };
+
+    assert_eq!(thread.folder, text(&worktrees(&path, "project").join("feat-here")));
+    let repository = git(Path::new(&thread.folder), &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    assert_eq!(repository, text(&project.join(".git")));
+    let branches = |repository: &Path| git(repository, &["branch", "--format=%(refname:short)"]);
+    assert_eq!(branches(&project), "feat/here\nmain");
+    assert_eq!(branches(&other), "main", "the other repository was given the branch");
+    until_on(&mut client, &mut thread, branch("feat/here")).await;
 }
