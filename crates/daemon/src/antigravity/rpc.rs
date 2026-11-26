@@ -61,10 +61,16 @@ struct Envelope {
     method: Option<String>,
     #[serde(default)]
     params: Option<Box<RawValue>>,
-    #[serde(default)]
+    /// Present whatever it holds, `null` included, which the protocol allows of some results.
+    #[serde(default, deserialize_with = "present")]
     result: Option<Box<RawValue>>,
     #[serde(default)]
     error: Option<Box<RawValue>>,
+}
+
+/// A member that is there, whatever it holds.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Box<RawValue>>, D::Error> {
+    Box::<RawValue>::deserialize(deserializer).map(Some)
 }
 
 impl Calls {
@@ -158,6 +164,20 @@ mod tests {
         assert!(matches!(again, Incoming::Stray), "{again:?}");
         assert!(matches!(unknown, Incoming::Stray), "{unknown:?}");
         assert!(matches!(named, Incoming::Stray), "an id Null Code never issues matched: {named:?}");
+    }
+
+    /// A result of `null` is an answer, as the protocol allows of `session/load` and `session/resume`, and not a line
+    /// with no result.
+    #[test]
+    fn an_answer_whose_result_is_null_is_an_answer() {
+        let mut calls = Calls::default();
+        calls.call("session/resume", json!({}));
+
+        let answer = calls.read(r#"{"jsonrpc":"2.0","result":null,"id":0}"#).unwrap();
+
+        let Incoming::Answer { id: 0, outcome: Ok(result) } = answer else { panic!("{answer:?}") };
+        assert_eq!(result.get(), "null");
+        assert_eq!(calls.read(r#"{"jsonrpc":"2.0","id":1}"#).unwrap_err(), Unreadable);
     }
 
     #[test]
