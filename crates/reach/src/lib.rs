@@ -19,5 +19,21 @@ pub use calls::Held;
 pub use observe::{Observation, Observed};
 pub use reach::{Address, Named, Opened, Reach, Reached};
 
-/// What `reach-claude`, the check's stand-in for `claude`, replies to every message.
-pub const STAND_IN_REPLY: &str = "Hello from the stand-in for claude, through the Agent SDK.";
+/// What the check's conversation with Claude says to `reach-claude`, its stand-in for `claude`, and what the stand-in
+/// does and says for each, so that the conversation takes each path the daemon takes with Claude.
+pub mod stand_in {
+    /// The session the stand-in says every turn is of, which it resumes when asked to.
+    pub const SESSION: &str = "00000000-0000-4000-8000-000000000000";
+    /// A message the stand-in answers by calling a tool, which it asks permission for, and then by replying
+    /// [`RAN`] if it was allowed, or [`REFUSED`] if not.
+    pub const CALL_A_TOOL: &str = "Run a command.";
+    pub const RAN: &str = "The command ran.";
+    pub const REFUSED: &str = "The command was refused.";
+    /// A message the stand-in answers by beginning a reply, [`WAITING`], and then running until it is interrupted.
+    pub const WAIT: &str = "Wait to be interrupted.";
+    pub const WAITING: &str = "Waiting to be interrupted.";
+    /// What the stand-in replies to any other message, in a session of its own.
+    pub const REPLY: &str = "Hello from the stand-in for claude, through the Agent SDK.";
+    /// What it replies to any other message in the session it resumed.
+    pub const RESUMED: &str = "Hello again from the stand-in for claude, in the session it resumed.";
+}

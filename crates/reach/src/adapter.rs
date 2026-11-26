@@ -49,16 +49,17 @@ impl Allowed {
                 },
                 each(
                     vec!["/proc".into()],
-                    "the list of every process on the system, which the daemon reads as it ends an adapter, to find \
-                     what is left of the adapter's process group",
+                    "the list of every process on the system, which the daemon reads as it ends an adapter, to learn \
+                     whether anything is left of the adapter's process group",
                 ),
                 Rule {
                     covers: Covers::OfEachProcess("stat"),
                     verdict: Verdict::Allowed,
-                    reason: "each process's `stat` line, of which the daemon reads the process's state and group as \
-                             it ends an adapter, to find what is left of the adapter's process group: the adapter, the \
-                             group's leader, is left unreaped so that no other group can be given its id, so the \
-                             kernel, asked whether anything is in the group, always says it is",
+                    reason: "the `stat` line of each process but the adapter's own, of which the daemon reads the \
+                             state and the group as it ends an adapter, process by process until it finds one still in \
+                             the adapter's process group: the adapter, the group's leader, is left unreaped so that no \
+                             other group can be given its id, so the kernel, asked whether anything is in the group, \
+                             always says it is",
                 },
             ],
             starts: vec![Start::by(&adapter.node)?],
