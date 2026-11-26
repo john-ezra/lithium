@@ -232,6 +232,45 @@ fn a_process_that_asks_not_to_be_traced_fails_the_check() {
 }
 
 #[test]
+fn a_process_started_in_a_new_namespace_fails_the_check() {
+    let probed = Probed::new("clone-namespace");
+
+    let (_, breaches) = probed.run(&["clone-into-namespace"]);
+
+    assert!(reported(&breaches, "clone into new namespaces"), "the new namespace passed: {breaches:#?}");
+}
+
+#[test]
+fn an_open_resolved_inside_a_root_of_the_programs_choosing_fails_the_check() {
+    let probed = Probed::new("in-root");
+    let kept = probed.places.state.join("kept");
+    std::fs::write(&kept, "").unwrap();
+
+    let (_, breaches) = probed.run(&["open-in-root", str(&probed.places.state), "/kept"]);
+
+    assert!(reported(&breaches, "RESOLVE_IN_ROOT"), "the open in a root of its own passed: {breaches:#?}");
+}
+
+#[test]
+fn a_device_request_other_than_a_terminals_fails_the_check() {
+    let probed = Probed::new("control");
+
+    // SIOCGIFCONF, which lists the network interfaces.
+    let (_, breaches) = probed.run(&["control", "0x8912"]);
+
+    assert!(reported(&breaches, "ioctl request 0x8912"), "the request passed: {breaches:#?}");
+}
+
+#[test]
+fn asking_about_another_process_fails_the_check() {
+    let probed = Probed::new("ask-about");
+
+    let (_, breaches) = probed.run(&["ask-about", "1"]);
+
+    assert!(reported(&breaches, "sched_getaffinity on process 1"), "asking about process 1 passed: {breaches:#?}");
+}
+
+#[test]
 fn a_call_no_rule_lists_fails_the_check() {
     let probed = Probed::new("unlisted");
 

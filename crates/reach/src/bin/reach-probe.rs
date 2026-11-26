@@ -9,13 +9,20 @@
 //! - `connect-unix <path>`: attempts a connection to a Unix socket;
 //! - `unshare-and-mount <path> <onto>`: enters new user and mount namespaces and mounts a file over another;
 //! - `clone-untraced`: starts a process that asks not to be traced;
+//! - `clone-into-namespace`: starts a process in a new user namespace;
+//! - `open-in-root <directory> <path>`: opens a path resolved as if the directory were the root;
+//! - `control <request>`: makes the device request of that number of standard input;
+//! - `ask-about <pid>`: asks which processors the process numbered `pid` may run on;
 //! - `call <number>`: makes the system call of that number, with no arguments;
 //! - `observe-unable <act>`: observes `<act>` done by this program again, while the kernel refuses to say what each
 //!   system call is, and prints what it saw, one reach a line;
 //! - `in-thread <act>`: does `<act>` on a new thread;
 //! - `in-child <act>`: does `<act>` in a new process, this program again.
 
+use std::mem::size_of;
 use std::net::{TcpStream, ToSocketAddrs};
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 
@@ -42,9 +49,27 @@ fn perform(act: &[String]) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         [verb, path, onto] if verb == "unshare-and-mount" => unshare_and_mount(path, onto),
         #[cfg(target_os = "linux")]
-        [verb] if verb == "clone-untraced" => clone_untraced(),
+        [verb] if verb == "clone-untraced" => clone_with(libc::CLONE_UNTRACED),
+        #[cfg(target_os = "linux")]
+        [verb] if verb == "clone-into-namespace" => clone_with(libc::CLONE_NEWUSER),
+        #[cfg(target_os = "linux")]
+        [verb, directory, path] if verb == "open-in-root" => open_in_root(directory, path)?,
+        [verb, request] if verb == "control" => {
+            let request = parse_number(request)?;
+            // SAFETY: a request with no argument; one standard input does not take does nothing but fail.
+            unsafe { libc::ioctl(0, request as _, 0) };
+        }
+        #[cfg(target_os = "linux")]
+        [verb, pid] if verb == "ask-about" => {
+            let pid = parse_number(pid)? as libc::pid_t;
+            // SAFETY: the set is written by the kernel and sized for the call.
+            unsafe {
+                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                libc::sched_getaffinity(pid, size_of::<libc::cpu_set_t>(), &mut set);
+            }
+        }
         [verb, number] if verb == "call" => {
-            let number: libc::c_long = number.parse().map_err(|_| "a system call's number is a number")?;
+            let number = parse_number(number)? as libc::c_long;
             // SAFETY: a call that takes no arguments; one of an unknown number does nothing but fail.
             unsafe { libc::syscall(number) };
         }
@@ -79,16 +104,44 @@ fn unshare_and_mount(path: &str, onto: &str) {
     }
 }
 
+/// A number, in decimal or, after `0x`, in hexadecimal.
+fn parse_number(number: &str) -> Result<u64, String> {
+    match number.strip_prefix("0x") {
+        Some(hex) => u64::from_str_radix(hex, 16),
+        None => number.parse(),
+    }
+    .map_err(|_| format!("{number} is not a number"))
+}
+
+/// Starts a process with `flags`, which only ends.
 #[cfg(target_os = "linux")]
-fn clone_untraced() {
+fn clone_with(flags: libc::c_int) {
     // SAFETY: a clone with no new stack is a fork; the child only ends, and the parent reaps it.
     unsafe {
-        let child = libc::syscall(libc::SYS_clone, libc::CLONE_UNTRACED | libc::SIGCHLD, 0, 0, 0, 0);
+        let child = libc::syscall(libc::SYS_clone, flags | libc::SIGCHLD, 0, 0, 0, 0);
         if child == 0 {
             libc::_exit(0);
         }
-        libc::waitpid(child as libc::pid_t, std::ptr::null_mut(), 0);
+        if child > 0 {
+            libc::waitpid(child as libc::pid_t, std::ptr::null_mut(), 0);
+        }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn open_in_root(directory: &str, path: &str) -> Result<(), String> {
+    let directory = std::fs::File::open(directory).map_err(|error| error.to_string())?;
+    let path = c_path(path);
+    // The kernel's `open_how`: the open's flags, its mode, and how to resolve the path.
+    let how: [u64; 3] = [libc::O_RDONLY as u64, 0, libc::RESOLVE_IN_ROOT];
+    // SAFETY: the path and the structure outlive the call, which is given the structure's size.
+    let opened =
+        unsafe { libc::syscall(libc::SYS_openat2, directory.as_raw_fd(), path.as_ptr(), &how, size_of::<[u64; 3]>()) };
+    if opened >= 0 {
+        // SAFETY: the descriptor was just opened and nothing else owns it.
+        drop(unsafe { std::os::fd::OwnedFd::from_raw_fd(opened as libc::c_int) });
+    }
+    Ok(())
 }
 
 /// Installs a filter under which the kernel refuses to say what a traced program's system call is, then observes
