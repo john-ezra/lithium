@@ -1,5 +1,6 @@
 #!/bin/sh
-# Checks the repository: formatting, lints with warnings denied, and tests.
+# Checks the repository: formatting, lints with warnings denied, the tests, and the Claude adapter against a
+# stand-in for the Agent SDK, which needs neither the SDK installed nor a network.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -7,3 +8,4 @@ bin/fetch-opentui
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- --deny warnings
 cargo test --workspace --locked
+node --test adapters/claude/test/

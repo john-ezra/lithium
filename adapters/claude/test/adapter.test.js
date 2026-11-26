@@ -1,0 +1,67 @@
+// Runs the adapter as the daemon does, a process fed lines on stdin, with the SDK replaced by a stand-in.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { test } from "node:test";
+
+const adapter = new URL("../main.js", import.meta.url).pathname;
+const standIn = new URL("./use-stand-in.js", import.meta.url).pathname;
+
+/** Writes `lines` to a fresh adapter, closes its input, and resolves to what it wrote and how it exited. */
+function run(lines) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["--import", standIn, adapter], { stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+    child.stdin.end(lines.map((line) => line + "\n").join(""));
+  });
+}
+
+const options = { cwd: "/home/someone/project", nested: { list: [1, "two", null] }, flag: false };
+const message = (content) => ({ type: "user", message: { role: "user", content }, parent_tool_use_id: null });
+
+test("the options and every message reach the SDK whole, and each message it yields is one line", async () => {
+  const first = message("Line one\nline two, with   and \"quotes\"");
+  const second = message([{ type: "text", text: "Blocks too" }]);
+
+  const { code, stdout, stderr } = await run([options, first, second].map((line) => JSON.stringify(line)));
+
+  assert.equal(code, 0, stderr);
+  assert.ok(stdout.endsWith("\n"));
+  assert.deepEqual(
+    stdout.trimEnd().split("\n").map((line) => JSON.parse(line)),
+    [
+      { type: "stand_in_options", options },
+      { type: "stand_in_echo", message: first },
+      { type: "stand_in_echo", message: second },
+    ],
+  );
+});
+
+test("a failure of the SDK is reported as one line and ends the adapter", async () => {
+  const { code, stdout } = await run([JSON.stringify(options), JSON.stringify(message("throw"))]);
+
+  const lines = stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+  assert.notEqual(code, 0);
+  assert.equal(lines.at(-1).type, "adapter_error");
+  assert.match(lines.at(-1).message, /the stand-in SDK failed/);
+});
+
+test("a line that is not JSON is reported as one line and ends the adapter", async () => {
+  const { code, stdout } = await run([JSON.stringify(options), "{not json"]);
+
+  const lines = stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+  assert.notEqual(code, 0);
+  assert.equal(lines.at(-1).type, "adapter_error");
+  assert.match(lines.at(-1).message, /\{not json/);
+});
+
+test("an adapter whose input closes before any options ends quietly", async () => {
+  const { code, stdout } = await run([]);
+
+  assert.equal(code, 0);
+  assert.equal(stdout, "");
+});

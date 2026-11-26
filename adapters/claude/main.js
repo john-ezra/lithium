@@ -1,0 +1,58 @@
+// Hosts Anthropic's Agent SDK for the Null Code daemon, which holds every decision. The first line on stdin is the
+// options for one query(), passed on untouched; each later line is a user message for its prompt. Every message
+// the SDK yields goes to stdout whole, one line each. A failure of the adapter itself is one line,
+// {"type":"adapter_error","message":...}, and then the adapter exits. Diagnostics go to stderr.
+import { query } from "@anthropic-ai/claude-agent-sdk";
+
+// Not node:readline, which also ends a line at U+2028 and U+2029, both of which JSON leaves unescaped.
+async function* readLines(stream) {
+  let buffered = "";
+  stream.setEncoding("utf8");
+  for await (const chunk of stream) {
+    buffered += chunk;
+    for (let end = buffered.indexOf("\n"); end !== -1; end = buffered.indexOf("\n")) {
+      yield buffered.slice(0, end);
+      buffered = buffered.slice(end + 1);
+    }
+  }
+  if (buffered !== "") yield buffered;
+}
+
+const lines = readLines(process.stdin);
+
+function write(message) {
+  process.stdout.write(JSON.stringify(message) + "\n");
+}
+
+function fail(message) {
+  // Exits once the line is written, after every line before it.
+  process.stdout.write(JSON.stringify({ type: "adapter_error", message }) + "\n", () => process.exit(1));
+}
+
+/** The message on `line`, or undefined once its failure is reported. */
+function parse(line) {
+  try {
+    return JSON.parse(line);
+  } catch (error) {
+    // The SDK would swallow this as an abort if the prompt threw it.
+    fail(`not a line of JSON (${error.message}): ${line}`);
+  }
+}
+
+async function* prompt() {
+  for await (const line of lines) {
+    const message = parse(line);
+    if (message === undefined) return;
+    yield message;
+  }
+}
+
+const first = await lines.next();
+const options = first.done ? undefined : parse(first.value);
+if (options !== undefined) {
+  try {
+    for await (const message of query({ prompt: prompt(), options })) write(message);
+  } catch (error) {
+    fail(error?.stack ?? String(error));
+  }
+}
