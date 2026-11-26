@@ -28,8 +28,8 @@ pub trait Agent: Send + 'static {
     /// too.
     fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a>;
 
-    /// Waits, between turns, until the agent starts a turn by itself, as Claude does when a background task of its
-    /// own finishes, and returns why, in words for the user, which open that turn in the conversation. The thread then
+    /// Waits, between turns, until the agent starts a turn by itself, as it may when a background task of its own
+    /// finishes, and returns why, in words for the user, which open that turn in the conversation. The thread then
     /// hands the turn to [`Self::run_turn`] as [`Start::Woke`]. The thread drops the future whenever a message is to
     /// be answered first, so dropping it must lose nothing. An agent that panics here is not asked again until it has
     /// taken a turn. By default an agent never starts a turn by itself.

@@ -231,9 +231,9 @@ enum Shown {
 }
 
 /// What a person typed, shown exactly as typed, and why the agent started a turn by itself or the daemon's account
-/// of an interruption; why a turn failed;
-/// agent text and thinking, shown as Markdown, with how much of the item's text it holds; a tool call; and a
-/// permission request about no call the screen shows, set off by a line that draws the eye while it asks.
+/// of an interruption; why a turn failed; agent text and thinking, shown as Markdown, with how much of the item's
+/// text it holds; a tool call; and a permission request about no call the screen shows, set off by a line that draws
+/// the eye while it asks.
 enum Body {
     Plain(Text),
     Failure(Text),

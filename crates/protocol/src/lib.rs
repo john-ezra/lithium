@@ -8,9 +8,9 @@
 //! with [`Thread::apply`] keeps a copy of the thread equal to the daemon's. A message the user sends waits in
 //! [`Thread::waiting`] until the turns before it complete, and joins the conversation when its own turn starts, so
 //! every client sees it from the moment it is sent. An agent may also start a turn by itself, with no message to
-//! answer, as Claude does when a background task of its own finishes: that turn opens with the agent's reason for it,
-//! [`ThreadEvent::Woke`], and the messages sent while it runs wait behind it as behind any turn. Each turn is named
-//! by the item that opened it, the user's message or the agent's reason, in [`Thread::running_turn`] and in a
+//! answer, as when a background task of its own finishes: that turn opens with the agent's reason for it,
+//! [`ThreadEvent::Woke`], and the messages sent while it runs wait behind it as behind any turn. Each turn is named by
+//! the item that opened it, the user's message or the agent's reason, in [`Thread::running_turn`] and in a
 //! [`ClientMessage::Interrupt`]. An agent's request for the user's permission is an item too, a
 //! [`ItemKind::PermissionRequest`] that any client may answer with a [`ClientMessage::Answer`]. A reply streams as
 //! [`ThreadEvent::TextAppended`] changes to its item, never as copies of the whole item. An image or a large output
@@ -69,10 +69,11 @@ pub enum ClientMessage {
     /// own to answer it.
     Send { thread: ThreadId, text: String },
     /// Interrupts the turn that the item `turn` opened, the message it answers or the agent's [`ItemKind::Wake`], if
-    /// that turn is running when the daemon receives the interrupt: its agent is asked to stop, the permission requests still open end unanswered at once, as does any
-    /// it asks after, and the turn ends as interrupted, keeping what it had done, with a [`ItemKind::Interruption`]
-    /// that says so. The messages that wait are then answered in order. An interrupt of a turn that is not running
-    /// then, one that has ended or has yet to start, changes nothing, then or later.
+    /// that turn is running when the daemon receives the interrupt: its agent is asked to stop, the permission
+    /// requests still open end unanswered at once, as does any it asks after, and the turn ends as interrupted,
+    /// keeping what it had done, with a [`ItemKind::Interruption`] that says so. The messages that wait are then
+    /// answered in order. An interrupt of a turn that is not running then, one that has ended or has yet to start,
+    /// changes nothing, then or later.
     Interrupt { thread: ThreadId, turn: ItemId },
     /// Answers the agent's [`ItemKind::PermissionRequest`] `item`, if it is still open when the daemon receives the
     /// answer: the answer reaches the agent and every client, as [`ThreadEvent::Answered`]. An answer to a request
