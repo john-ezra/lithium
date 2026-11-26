@@ -28,6 +28,8 @@ type Output = Lines<BufReader<Box<dyn AsyncRead + Send + Unpin>>>;
 /// A running Claude adapter, or a stand-in for one: lines of JSON go in, and lines of JSON come out.
 pub struct Adapter {
     input: Box<dyn AsyncWrite + Send + Unpin>,
+    /// What [`send`](Self::send) has yet to write, which a send dropped partway leaves for the next to write first.
+    unsent: Vec<u8>,
     output: Output,
     /// Lines [`written`](Self::written) read ahead, oldest first.
     unread: VecDeque<String>,
@@ -155,6 +157,7 @@ impl Adapter {
         let reading = Reading(tokio::spawn(keep_the_end(stderr, thread, Arc::clone(&tail))));
         Ok(Self {
             input: Box::new(input),
+            unsent: Vec::new(),
             output: lines(output),
             unread: VecDeque::new(),
             process: Some(Process {
@@ -175,14 +178,26 @@ impl Adapter {
         input: impl AsyncWrite + Send + Unpin + 'static,
         output: impl AsyncRead + Send + Unpin + 'static,
     ) -> Self {
-        Self { input: Box::new(input), output: lines(output), unread: VecDeque::new(), process: None }
+        Self {
+            input: Box::new(input),
+            unsent: Vec::new(),
+            output: lines(output),
+            unread: VecDeque::new(),
+            process: None,
+        }
     }
 
-    /// Writes `message` as one line. It fails if the adapter has stopped reading, as one that has exited has.
+    /// Writes `message` as one line. It fails if the adapter has stopped reading, as one that has exited has. A
+    /// send dropped partway loses nothing: the rest of its line goes ahead of the next one sent.
     pub(crate) async fn send(&mut self, message: &impl Serialize) -> io::Result<()> {
-        let mut line = serde_json::to_vec(message)?;
-        line.push(b'\n');
-        self.input.write_all(&line).await?;
+        self.unsent.extend(serde_json::to_vec(message)?);
+        self.unsent.push(b'\n');
+        while !self.unsent.is_empty() {
+            match self.input.write(&self.unsent).await? {
+                0 => return Err(io::ErrorKind::WriteZero.into()),
+                written => drop(self.unsent.drain(..written)),
+            }
+        }
         self.input.flush().await
     }
 
@@ -325,6 +340,29 @@ impl Tail {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    /// A send dropped partway, as the thread drops its wait for Claude to start a turn whenever a message is to be
+    /// answered first, loses nothing: the rest of its line goes ahead of the next one sent.
+    #[tokio::test]
+    async fn a_send_dropped_partway_loses_nothing_and_its_line_goes_first() {
+        let (daemon_input, mut input) = tokio::io::duplex(8);
+        let (_output, daemon_output) = tokio::io::duplex(8);
+        let mut adapter = Adapter::from_pipes(daemon_input, daemon_output);
+        let (first, next) = (json!({"type": "permission_result", "id": 1}), json!({"type": "interrupt"}));
+
+        let cut = tokio::time::timeout(Duration::from_millis(20), adapter.send(&first)).await;
+        let reading = tokio::spawn(async move {
+            let mut read = String::new();
+            input.read_to_string(&mut read).await.unwrap();
+            read
+        });
+        adapter.send(&next).await.unwrap();
+        drop(adapter);
+
+        assert!(cut.is_err(), "the first send was not cut short");
+        assert_eq!(reading.await.unwrap(), format!("{first}\n{next}\n"));
+    }
 
     fn kept(written: &[u8]) -> Option<String> {
         let mut tail = Tail::default();
