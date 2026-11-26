@@ -6,7 +6,7 @@ use nullcode_protocol::{
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::Instant;
 
 /// The most events a client may fall behind by before it is sent a fresh snapshot instead.
@@ -19,17 +19,8 @@ pub(crate) const STOP_WITHIN: Duration = Duration::from_secs(5);
 pub struct Thread {
     id: ThreadId,
     record: Arc<Record>,
-    inbox: mpsc::UnboundedSender<Inbox>,
-}
-
-/// What reaches the task that answers the thread's messages.
-enum Inbox {
-    /// A message waits in the record.
-    MessageWaiting,
-    /// The user interrupted the turn that answers this message.
-    Interrupt(ItemId),
-    /// The user answered the permission request `item`.
-    Answer { item: ItemId, answer: Answer },
+    /// Tells the task that answers the thread's messages that a message waits.
+    waiting: mpsc::UnboundedSender<()>,
 }
 
 impl Thread {
@@ -44,9 +35,9 @@ impl Thread {
                 "The daemon stopped during this turn, so it ended here.".to_owned(),
             )));
         }
-        let (inbox, received) = mpsc::unbounded_channel();
-        tokio::spawn(answer(record.clone(), store, agent, received));
-        Self { id, record, inbox }
+        let (waiting, waits) = mpsc::unbounded_channel();
+        tokio::spawn(answer(record.clone(), store, agent, waits));
+        Self { id, record, waiting }
     }
 
     pub fn id(&self) -> ThreadId {
@@ -62,42 +53,31 @@ impl Thread {
     pub fn send(&self, text: String) {
         self.record.wait(text);
         // Fails only once the runtime is shutting down, which ends the thread's task.
-        let _ = self.inbox.send(Inbox::MessageWaiting);
+        let _ = self.waiting.send(());
     }
 
     /// Interrupts the turn that answers the message `turn`, if that turn is running now: an interrupt of a turn
     /// that has ended, or has yet to start, changes nothing, then or later.
     pub fn interrupt(&self, turn: ItemId) {
-        if self.record.interrupt(turn) {
-            let _ = self.inbox.send(Inbox::Interrupt(turn));
-        }
+        self.record.interrupt(turn);
     }
 
     /// Answers the permission request `item`, if it is open now and its turn has not been interrupted.
     pub fn answer(&self, item: ItemId, answer: Answer) {
-        if self.record.answer(item, answer) {
-            let _ = self.inbox.send(Inbox::Answer { item, answer });
-        }
+        self.record.answer(item, answer);
     }
 }
 
 /// Answers each message that waits in `record`, oldest first, one turn at a time.
-async fn answer(
-    record: Arc<Record>,
-    store: Store,
-    mut agent: Box<dyn Agent>,
-    mut inbox: mpsc::UnboundedReceiver<Inbox>,
-) {
+async fn answer(record: Arc<Record>, store: Store, mut agent: Box<dyn Agent>, mut waits: mpsc::UnboundedReceiver<()>) {
     loop {
         let Some(message) = record.first_waiting() else {
-            // The record says what waits, and an interrupt or an answer that arrives with no turn running is late.
-            match inbox.recv().await {
-                Some(_) => continue,
+            match waits.recv().await {
+                Some(()) => continue,
                 None => return,
             }
         };
-        let (to_turn, from_user) = mpsc::unbounded_channel();
-        let Some(mut turn) = Turn::begin(record.clone(), store.clone(), message.id, from_user) else {
+        let Some((mut turn, interrupted)) = Turn::begin(record.clone(), store.clone(), message.id) else {
             return;
         };
         // Beginning the turn tried the file again, so a thread is refused only while writing it still fails.
@@ -108,21 +88,16 @@ async fn answer(
             ))),
             None => {
                 let running = agent::run_turn(agent.as_mut(), &message.text, &mut turn);
-                run(running, message.id, &mut inbox, to_turn).await
+                run(running, interrupted).await
             }
         };
         turn.finish(ending);
     }
 }
 
-/// Runs the turn that answers the message `message` until it ends, passing on what the user does meanwhile. An
-/// agent that has not stopped [`STOP_WITHIN`] after being interrupted is dropped with its turn's future.
-async fn run(
-    running: impl Future<Output = Result<(), TurnFailed>>,
-    message: ItemId,
-    inbox: &mut mpsc::UnboundedReceiver<Inbox>,
-    to_turn: mpsc::UnboundedSender<FromUser>,
-) -> Ending {
+/// Runs a turn until it ends. An agent that has not stopped [`STOP_WITHIN`] after the user `interrupted` the turn
+/// is dropped with its turn's future.
+async fn run(running: impl Future<Output = Result<(), TurnFailed>>, mut interrupted: oneshot::Receiver<()>) -> Ending {
     let mut running = pin!(running);
     let mut deadline = None;
     loop {
@@ -133,6 +108,10 @@ async fn run(
             }
         };
         tokio::select! {
+            // The record signals an interrupt before the agent hears of it, so a turn that ends because the user
+            // interrupted it is seen as interrupted, by this coming first.
+            biased;
+            Ok(()) = &mut interrupted, if deadline.is_none() => deadline = Some(Instant::now() + STOP_WITHIN),
             outcome = &mut running => {
                 return match (deadline, outcome) {
                     (Some(_), _) => Ending::Interrupted("You interrupted this turn.".to_owned()),
@@ -147,20 +126,6 @@ async fn run(
                      ended the turn without it, and is stopping the agent.",
                     STOP_WITHIN.as_secs()
                 ));
-            }
-            Some(received) = inbox.recv() => {
-                // Each was decided against the record as it came, so one meant for a turn that has ended since is
-                // all that is passed over here. The turn holds the other end until it ends.
-                match received {
-                    Inbox::Interrupt(turn) if turn == message && deadline.is_none() => {
-                        deadline = Some(Instant::now() + STOP_WITHIN);
-                        let _ = to_turn.send(FromUser::Interrupt);
-                    }
-                    Inbox::Answer { item, answer } => {
-                        let _ = to_turn.send(FromUser::Answer { request: item, answer });
-                    }
-                    Inbox::MessageWaiting | Inbox::Interrupt(_) => {}
-                }
             }
         }
     }
@@ -178,8 +143,16 @@ struct State {
     next_item: u64,
     journal: Journal,
     events: broadcast::Sender<ThreadEvent>,
-    /// Whether the user has interrupted the running turn.
-    interrupted: bool,
+    /// The turn that is running, if one is that this daemon started.
+    turn: Option<Running>,
+}
+
+/// A running turn, as the record hands it what the user does. What the record takes in, it hands over under the same
+/// lock, so the agent hears in the record's order, and hears nothing the record refused.
+struct Running {
+    to_agent: mpsc::UnboundedSender<FromUser>,
+    /// Fired as the user interrupts the turn, and `None` once the user has.
+    interrupt: Option<oneshot::Sender<()>>,
 }
 
 impl State {
@@ -194,7 +167,7 @@ impl Record {
     fn open(stored: StoredThread) -> Self {
         let StoredThread { thread, next_item, journal, .. } = stored;
         let (events, _) = broadcast::channel(EVENT_BACKLOG);
-        Self { state: Mutex::new(State { thread, next_item, journal, events, interrupted: false }) }
+        Self { state: Mutex::new(State { thread, next_item, journal, events, turn: None }) }
     }
 
     pub(crate) fn id(&self) -> ThreadId {
@@ -216,11 +189,31 @@ impl Record {
         Self::publish_locked(&mut self.lock(), event)
     }
 
-    /// Starts the turn that answers the waiting message `message`, if the file can still be told.
-    pub(crate) fn begin_turn(&self, message: ItemId) -> bool {
+    /// Starts the turn that answers the waiting message `message`, if the file can still be told, and returns what
+    /// the user does for the agent to act on, and the moment the user interrupts the turn.
+    pub(crate) fn begin_turn(
+        &self,
+        message: ItemId,
+    ) -> Option<(mpsc::UnboundedReceiver<FromUser>, oneshot::Receiver<()>)> {
         let mut state = self.lock();
-        state.interrupted = false;
-        Self::publish_locked(&mut state, ThreadEvent::TurnStarted { message })
+        if !Self::publish_locked(&mut state, ThreadEvent::TurnStarted { message }) {
+            return None;
+        }
+        let ((to_agent, from_user), (interrupt, interrupted)) = (mpsc::unbounded_channel(), oneshot::channel());
+        state.turn = Some(Running { to_agent, interrupt: Some(interrupt) });
+        Some((from_user, interrupted))
+    }
+
+    /// Ends the running turn, after which nothing the user does reaches its agent.
+    pub(crate) fn end_turn(&self) {
+        let mut state = self.lock();
+        state.turn = None;
+        Self::publish_locked(&mut state, ThreadEvent::TurnCompleted);
+    }
+
+    /// Whether the user has interrupted the running turn.
+    fn interrupted(state: &State) -> bool {
+        state.turn.as_ref().is_some_and(|turn| turn.interrupt.is_none())
     }
 
     /// Publishes `event`, which ends `item`, if the item is still open.
@@ -253,26 +246,38 @@ impl Record {
     }
 
     /// Records that the user interrupted the turn that answers the message `turn`, if that turn is running and has
-    /// not been interrupted already, and says whether it did. The requests still open end unanswered then.
-    fn interrupt(&self, turn: ItemId) -> bool {
+    /// not been interrupted already, and tells its agent. The requests still open end unanswered then.
+    fn interrupt(&self, turn: ItemId) {
         let mut state = self.lock();
-        if state.thread.running_turn != Some(turn) || state.interrupted {
-            return false;
+        if state.thread.running_turn != Some(turn) {
+            return;
         }
-        state.interrupted = true;
+        let Some(interrupt) = state.turn.as_mut().and_then(|running| running.interrupt.take()) else {
+            return;
+        };
         for item in Self::open_requests(&state) {
             Self::publish_locked(&mut state, ThreadEvent::ItemFailed { item });
         }
-        true
+        // An agent whose turn is ending as this comes no longer listens, and its turn ends as it would have.
+        let _ = interrupt.send(());
+        if let Some(running) = &state.turn {
+            let _ = running.to_agent.send(FromUser::Interrupt);
+        }
     }
 
     /// Records the user's answer to the permission request `item`, if it is open and its turn has not been
-    /// interrupted, and says whether it did.
-    fn answer(&self, item: ItemId, answer: Answer) -> bool {
+    /// interrupted, and hands it to the turn's agent.
+    fn answer(&self, item: ItemId, answer: Answer) {
         let mut state = self.lock();
-        !state.interrupted
-            && Self::open_requests(&state).contains(&item)
-            && Self::publish_locked(&mut state, ThreadEvent::Answered { item, answer })
+        if Self::interrupted(&state)
+            || !Self::open_requests(&state).contains(&item)
+            || !Self::publish_locked(&mut state, ThreadEvent::Answered { item, answer })
+        {
+            return;
+        }
+        if let Some(running) = &state.turn {
+            let _ = running.to_agent.send(FromUser::Answer { request: item, answer });
+        }
     }
 
     /// Starts a permission request, which ends unanswered at once if the user has interrupted its turn.
@@ -280,7 +285,7 @@ impl Record {
         let mut state = self.lock();
         let item = state.next_id();
         Self::publish_locked(&mut state, ThreadEvent::Asked { item, text, call, deliberate });
-        if state.interrupted {
+        if Self::interrupted(&state) {
             Self::publish_locked(&mut state, ThreadEvent::ItemFailed { item });
         }
         item
@@ -491,6 +496,75 @@ mod tests {
         let reopened = Store::open(&directory.0).unwrap();
         let waiting = reopened.load(thread.id()).unwrap().thread.waiting;
         assert_eq!(waiting.iter().map(|message| message.text.as_str()).collect::<Vec<_>>(), ["Second"]);
+    }
+
+    /// An agent whose every turn asks once and then notes what the user does, in `heard`, until the user interrupts.
+    struct Listening {
+        heard: Arc<Mutex<Vec<FromUser>>>,
+    }
+
+    impl Agent for Listening {
+        fn run_turn<'a>(&'a mut self, _prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
+            Box::pin(async move {
+                let _request = turn.ask("Bash ls", None, false);
+                loop {
+                    let action = turn.from_user().await;
+                    self.heard.lock().unwrap().push(action);
+                    if action == FromUser::Interrupt {
+                        return Ok(());
+                    }
+                }
+            })
+        }
+    }
+
+    /// Two clients act at once, one answering and one interrupting. Whichever the record has first, the agent hears
+    /// first, and it hears nothing the record refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_agent_hears_what_the_user_did_in_the_order_the_record_has_it() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let agent = Listening { heard: heard.clone() };
+        let thread = Arc::new(Thread::start(store.create("test", "/").unwrap(), store.clone(), Box::new(agent)));
+        let (_, mut events) = thread.subscribe();
+
+        // The two meet in a window of a few instructions, which enough rounds are all but certain to hit.
+        for _ in 0..3000 {
+            thread.send("List".to_owned());
+            let (mut turn, mut request) = (None, None);
+            while request.is_none() {
+                match events.recv().await.unwrap() {
+                    ThreadEvent::TurnStarted { message } => turn = Some(message),
+                    ThreadEvent::Asked { item, .. } => request = Some(item),
+                    _ => {}
+                }
+            }
+            let (turn, request) = (turn.unwrap(), request.unwrap());
+            heard.lock().unwrap().clear();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let answering = std::thread::spawn({
+                let (thread, barrier) = (thread.clone(), barrier.clone());
+                move || {
+                    barrier.wait();
+                    thread.answer(request, Answer::Allow);
+                }
+            });
+            barrier.wait();
+            thread.interrupt(turn);
+            answering.join().unwrap();
+            while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+
+            let items = thread.subscribe().0.items;
+            let answered = items.iter().any(|item| item.id == request && item.state == ItemState::Complete);
+            let heard = heard.lock().unwrap().clone();
+            let expected: &[FromUser] = if answered {
+                &[FromUser::Answer { request, answer: Answer::Allow }, FromUser::Interrupt]
+            } else {
+                &[FromUser::Interrupt]
+            };
+            assert_eq!(heard, expected, "the agent heard otherwise than the record has it");
+        }
     }
 
     /// The user can only mean the turn that was running when the interrupt came. One that names a message still

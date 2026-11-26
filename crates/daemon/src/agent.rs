@@ -11,7 +11,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// An agent that answers a thread's messages. The thread runs one turn at a time and never asks which agent it
 /// holds.
@@ -101,16 +101,13 @@ impl OpenItem {
 }
 
 impl Turn {
-    /// Starts the turn that answers the waiting message `message`, which joins the conversation, or `None` if the
-    /// thread's file can no longer be written, as once the store has closed: a turn the file never heard of would
-    /// give the agent a message that is still waiting once the daemon comes back.
-    pub(crate) fn begin(
-        record: Arc<Record>,
-        store: Store,
-        message: ItemId,
-        from_user: mpsc::UnboundedReceiver<FromUser>,
-    ) -> Option<Self> {
-        record.begin_turn(message).then_some(Self { record, store, from_user })
+    /// Starts the turn that answers the waiting message `message`, which joins the conversation, with what fires as
+    /// the user interrupts it; or `None` if the thread's file can no longer be written, as once the store has
+    /// closed: a turn the file never heard of would give the agent a message that is still waiting once the daemon
+    /// comes back.
+    pub(crate) fn begin(record: Arc<Record>, store: Store, message: ItemId) -> Option<(Self, oneshot::Receiver<()>)> {
+        let (from_user, interrupted) = record.begin_turn(message)?;
+        Some((Self { record, store, from_user }, interrupted))
     }
 
     /// The turn a daemon that stopped left running in the thread, if there is one.
@@ -198,6 +195,6 @@ impl Turn {
             let item = self.record.start(|item| ThreadEvent::ItemStarted { item, kind, text: why });
             self.record.publish(ThreadEvent::ItemCompleted { item });
         }
-        self.record.publish(ThreadEvent::TurnCompleted);
+        self.record.end_turn();
     }
 }
