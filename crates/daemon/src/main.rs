@@ -1,5 +1,5 @@
 use nullcode_protocol::local_socket_path;
-use nullcoded::{Agents, LocalSocket, TestAgent, serve};
+use nullcoded::{Agents, Claude, LocalSocket, TestAgent, serve};
 use std::process::ExitCode;
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -30,5 +30,8 @@ async fn main() -> ExitCode {
 
 /// The agents a client can start threads on, by name. Each provider is registered here and nowhere else.
 fn agents() -> Agents {
-    Agents::new().register("test", |_| Box::new(TestAgent::default()))
+    let claude = Claude::installed();
+    Agents::new()
+        .register("claude", move |folder| Box::new(claude.agent(folder)))
+        .register("test", |_| Box::new(TestAgent::default()))
 }

@@ -53,6 +53,7 @@ if (options !== undefined) {
   try {
     for await (const message of query({ prompt: prompt(), options })) write(message);
   } catch (error) {
-    fail(error?.stack ?? String(error));
+    console.error(error);
+    fail(error?.message ?? String(error));
   }
 }

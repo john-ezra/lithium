@@ -7,6 +7,7 @@
 //! same way and never asks which one it holds.
 
 mod agent;
+mod claude;
 mod connection;
 mod daemon;
 mod socket;
@@ -14,6 +15,7 @@ mod test_agent;
 mod thread;
 
 pub use agent::{Agent, Constructor, OpenItem, Turn, TurnFailed, TurnFuture};
+pub use claude::{Adapter, Claude, ClaudeAgent};
 pub use daemon::Agents;
 pub use socket::LocalSocket;
 pub use test_agent::{REPLY, TestAgent};

@@ -1,0 +1,178 @@
+//! Claude, reached through a thin adapter that hosts Anthropic's Agent SDK and passes its messages on as lines of
+//! JSON. Everything Null Code decides about Claude is decided here: the options the adapter hands the SDK, and
+//! what each SDK message means for the conversation.
+
+mod adapter;
+mod translate;
+
+pub use adapter::Adapter;
+
+use crate::agent::{Agent, OpenItem, Turn, TurnFailed, TurnFuture};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::process::Command;
+use translate::{Step, Translator};
+
+/// The adapter in this repository.
+const ADAPTER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../adapters/claude/main.js");
+
+/// How the daemon reaches Claude: how it starts an adapter, and which `claude` program the SDK drives.
+#[derive(Clone)]
+pub struct Claude {
+    launch: Arc<dyn Fn() -> io::Result<Adapter> + Send + Sync>,
+    program: Option<String>,
+}
+
+impl Claude {
+    /// Reaches Claude through the adapters `launch` starts, each driving `program`, or the SDK's own copy of
+    /// `claude` if there is none.
+    pub fn new(launch: impl Fn() -> io::Result<Adapter> + Send + Sync + 'static, program: Option<String>) -> Self {
+        Self { launch: Arc::new(launch), program }
+    }
+
+    /// The adapter in this repository, run by the `node` on `PATH`, driving the `claude` on `PATH`, whose login it
+    /// reuses.
+    pub fn installed() -> Self {
+        Self::new(|| Adapter::spawn(Command::new("node").arg(ADAPTER)), find_program("claude"))
+    }
+
+    /// An agent for a thread whose folder is `folder`, an absolute path that is valid UTF-8.
+    pub fn agent(&self, folder: &Path) -> ClaudeAgent {
+        ClaudeAgent { claude: self.clone(), folder: folder.to_owned(), session: None, adapter: None }
+    }
+}
+
+/// The first executable file called `name` in a folder on `PATH`.
+fn find_program(name: &str) -> Option<String> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|folder| folder.join(name))
+        .find(|path| {
+            std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
+        })?
+        .into_os_string()
+        .into_string()
+        .ok()
+}
+
+/// Claude, answering one thread in one session. The session's identifier is kept, so that an adapter started
+/// again for the thread resumes the same conversation.
+pub struct ClaudeAgent {
+    claude: Claude,
+    folder: PathBuf,
+    session: Option<String>,
+    /// The adapter of the last turn, kept only when that turn ended as Claude said it did.
+    adapter: Option<Adapter>,
+}
+
+impl ClaudeAgent {
+    /// The options for the SDK's `query()`, which the adapter passes on untouched.
+    fn options(&self) -> Value {
+        let mut options = json!({
+            "cwd": self.folder,
+            "includePartialMessages": true,
+            // As `claude` itself behaves in the folder: its own prompt, and the user's, project's and local settings.
+            "systemPrompt": {"type": "preset", "preset": "claude_code"},
+            "settingSources": ["user", "project", "local"],
+            // With no permission callback, Claude Code refuses whatever would ask.
+            "permissionMode": "default",
+        });
+        if let Some(program) = &self.claude.program {
+            options["pathToClaudeCodeExecutable"] = json!(program);
+        }
+        if let Some(session) = &self.session {
+            options["resume"] = json!(session);
+        }
+        options
+    }
+
+    /// An adapter that has taken `message`: the one kept from the last turn, unless it has exited since, or else
+    /// a new one, which resumes the session if there is one.
+    async fn deliver(&mut self, message: &Value) -> Result<Adapter, TurnFailed> {
+        if let Some(mut adapter) = self.adapter.take()
+            && adapter.send(message).await.is_ok()
+        {
+            return Ok(adapter);
+        }
+        let mut adapter =
+            (self.claude.launch)().map_err(|error| TurnFailed(format!("Claude's adapter would not start: {error}")))?;
+        let options = self.options();
+        match async {
+            adapter.send(&options).await?;
+            adapter.send(message).await
+        }
+        .await
+        {
+            Ok(()) => Ok(adapter),
+            Err(_) => Err(TurnFailed(adapter.ended().await)),
+        }
+    }
+
+    /// Reports the turn `adapter`'s lines describe, until Claude ends it, which keeps the adapter for the next turn,
+    /// or the adapter fails.
+    async fn follow(&mut self, mut adapter: Adapter, turn: &mut Turn) -> Result<(), TurnFailed> {
+        let mut translator = Translator::default();
+        let mut items: HashMap<_, OpenItem> = HashMap::new();
+        loop {
+            let line = match adapter.line().await {
+                Ok(Some(line)) => line,
+                Ok(None) | Err(_) => return Err(TurnFailed(adapter.ended().await)),
+            };
+            let steps = match translator.read(&line) {
+                Ok(steps) => steps,
+                Err(error) => {
+                    eprintln!(
+                        "nullcoded: skipped a line from Claude's adapter that is not a message ({error}): {line}"
+                    );
+                    continue;
+                }
+            };
+            for step in steps {
+                match step {
+                    Step::Start { key, kind, text } => {
+                        items.insert(key, turn.start_item(kind, &text));
+                    }
+                    Step::Append { key, text } => {
+                        if let Some(item) = items.get(&key) {
+                            turn.append(item, &text);
+                        }
+                    }
+                    Step::Complete { key } => {
+                        if let Some(item) = items.remove(&key) {
+                            turn.complete(item);
+                        }
+                    }
+                    Step::Fail { key } => {
+                        if let Some(item) = items.remove(&key) {
+                            turn.fail(item);
+                        }
+                    }
+                    Step::Session(session) => self.session = Some(session),
+                    Step::TurnEnded(outcome) => {
+                        self.adapter = Some(adapter);
+                        return outcome.map_err(TurnFailed);
+                    }
+                    Step::AdapterFailed(reason) => return Err(TurnFailed(reason)),
+                }
+            }
+        }
+    }
+}
+
+impl Agent for ClaudeAgent {
+    fn name(&self) -> &str {
+        "Claude"
+    }
+
+    fn run_turn<'a>(&'a mut self, prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
+        Box::pin(async move {
+            let message =
+                json!({"type": "user", "message": {"role": "user", "content": prompt}, "parent_tool_use_id": null});
+            let adapter = self.deliver(&message).await?;
+            self.follow(adapter, turn).await
+        })
+    }
+}

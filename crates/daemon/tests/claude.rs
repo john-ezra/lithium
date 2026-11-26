@@ -1,0 +1,390 @@
+//! Claude's agent, driven over the daemon's real socket. Recorded sessions replay through stand-ins for the
+//! adapter, and small shell scripts stand in for an adapter process that dies.
+
+mod client;
+
+use ItemKind::{AssistantText, Failure, Thinking, ToolCall, UserMessage};
+use client::{Client, SocketPath, temp_folder};
+use nullcode_protocol::{ClientMessage, ItemKind, Thread, ThreadEvent};
+use nullcoded::{Adapter, Agents, Claude, LocalSocket, serve};
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines};
+use tokio::process::Command;
+
+/// The `claude` program the daemon is told to drive in these tests, which none of them runs.
+const PROGRAM: &str = "/opt/claude/bin/claude";
+
+/// Serves a daemon whose `claude` agent is `claude`, until the test's runtime ends.
+fn start_daemon(path: &Path, claude: Claude) {
+    let socket = LocalSocket::bind(path).expect("bind the socket");
+    tokio::spawn(serve(socket, Agents::new().register("claude", move |folder| Box::new(claude.agent(folder)))));
+}
+
+/// Starts a thread on Claude and sends it `prompts` one turn apart, returning the thread after them and every
+/// event that built it.
+async fn converse(path: &Path, prompts: &[String]) -> (Thread, Vec<ThreadEvent>) {
+    let (mut client, mut thread) = Client::with_thread(path, "claude", &temp_folder()).await;
+    let mut events = Vec::new();
+    for prompt in prompts {
+        client.send(ClientMessage::Send { thread: thread.id, text: prompt.clone() }).await;
+        for event in client.events_until_turn_completes(thread.id).await {
+            thread.apply(&event);
+            events.push(event);
+        }
+    }
+    (thread, events)
+}
+
+/// The options the daemon sends a new adapter for a thread in the temporary directory, resuming `session` if
+/// given.
+fn options(session: Option<&str>) -> Value {
+    let mut options = json!({
+        "cwd": temp_folder(),
+        "includePartialMessages": true,
+        "systemPrompt": {"type": "preset", "preset": "claude_code"},
+        "settingSources": ["user", "project", "local"],
+        "permissionMode": "default",
+        "pathToClaudeCodeExecutable": PROGRAM,
+    });
+    if let Some(session) = session {
+        options["resume"] = json!(session);
+    }
+    options
+}
+
+/// The conversation as kinds, texts, and whether each item failed, after checking every item is complete.
+fn conversation(thread: &Thread) -> Vec<(ItemKind, &str, bool)> {
+    assert!(!thread.turn_running && thread.items.iter().all(|item| item.complete), "{thread:#?}");
+    thread.items.iter().map(|item| (item.kind, item.text.as_str(), item.failed)).collect()
+}
+
+/// A session recorded at the level of the SDK's messages.
+struct Recording {
+    /// The user messages the recording's client sent, in order, without any identifier it chose for them.
+    sent: Vec<Value>,
+    /// For each adapter process in turn, for each message it was sent, the lines it wrote in answer, exactly as
+    /// recorded.
+    processes: Vec<Vec<Vec<String>>>,
+}
+
+#[derive(Deserialize)]
+struct TranscriptLine<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    #[serde(default)]
+    label: &'a str,
+    #[serde(borrow)]
+    frame: Option<&'a RawValue>,
+}
+
+impl Recording {
+    /// Reads the transcript at `path`, under the fixtures, in T3 Code's format.
+    fn read(path: &str) -> Self {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude").join(path);
+        let transcript = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        let mut recording = Self { sent: Vec::new(), processes: Vec::new() };
+        for line in transcript.lines() {
+            let line: TranscriptLine = serde_json::from_str(line).unwrap();
+            let frame = line.frame.map(RawValue::get);
+            match (line.kind, line.label.split(':').next().unwrap()) {
+                ("expect_outbound", "query.open") => recording.processes.push(Vec::new()),
+                ("expect_outbound", "prompt.offer") => {
+                    let mut offer: Value = serde_json::from_str(frame.unwrap()).unwrap();
+                    // An identifier T3 Code's client chose for its message, which Null Code leaves to the SDK.
+                    offer["message"].as_object_mut().unwrap().remove("uuid");
+                    recording.sent.push(offer["message"].take());
+                    recording.processes.last_mut().unwrap().push(Vec::new());
+                }
+                ("emit_inbound", _) => {
+                    let turns = recording.processes.last_mut().unwrap();
+                    turns.last_mut().unwrap().push(frame.unwrap().to_owned());
+                }
+                _ => {}
+            }
+        }
+        recording
+    }
+
+    fn prompts(&self) -> Vec<String> {
+        self.sent.iter().map(|message| message["message"]["content"].as_str().unwrap().to_owned()).collect()
+    }
+
+    /// Replays the recording through the daemon, checking that it sent the recording's user messages, and returns
+    /// the thread, its events, and what each adapter it started was given, options first.
+    async fn replay(self) -> (Thread, Vec<ThreadEvent>, Vec<Vec<Value>>) {
+        let path = SocketPath::new();
+        let prompts = self.prompts();
+        let processes = Arc::new(Mutex::new(VecDeque::from(self.processes)));
+        let given = Arc::new(Mutex::new(Vec::new()));
+        let launch = {
+            let given = given.clone();
+            move || {
+                let Some(turns) = processes.lock().unwrap().pop_front() else {
+                    return Err(io::Error::other("the recording has no more adapter processes"));
+                };
+                let (daemon_input, input) = tokio::io::duplex(1 << 16);
+                let (output, daemon_output) = tokio::io::duplex(1 << 16);
+                tokio::spawn(play(turns, input, output, given.clone()));
+                Ok(Adapter::from_pipes(daemon_input, daemon_output))
+            }
+        };
+        start_daemon(&path.0, Claude::new(launch, Some(PROGRAM.to_owned())));
+
+        let (thread, events) = converse(&path.0, &prompts).await;
+
+        let given = given.lock().unwrap().clone();
+        let sent: Vec<Value> = given.iter().flat_map(|launch: &Vec<Value>| launch[1..].iter().cloned()).collect();
+        assert_eq!(sent, self.sent, "the daemon's user messages differ from the recording's");
+        (thread, events, given)
+    }
+}
+
+/// Plays one recorded adapter process: it reads the options, then answers each message with the next turn's
+/// lines. Its input closes before the last turn's lines, as a process that has exited stops reading, so that a
+/// daemon that writes to it again sees it gone.
+async fn play(
+    turns: Vec<Vec<String>>,
+    input: DuplexStream,
+    mut output: DuplexStream,
+    given: Arc<Mutex<Vec<Vec<Value>>>>,
+) {
+    let (last, earlier) = turns.split_last().expect("a recorded process answers at least one message");
+    let mut lines = BufReader::new(input).lines();
+    let mut launch = vec![next(&mut lines).await];
+    for turn in earlier {
+        launch.push(next(&mut lines).await);
+        write(&mut output, turn).await;
+    }
+    launch.push(next(&mut lines).await);
+    drop(lines);
+    given.lock().unwrap().push(launch);
+    write(&mut output, last).await;
+}
+
+async fn next(lines: &mut Lines<BufReader<DuplexStream>>) -> Value {
+    serde_json::from_str(&lines.next_line().await.unwrap().expect("the daemon sent a line")).unwrap()
+}
+
+async fn write(output: &mut DuplexStream, lines: &[String]) {
+    for line in lines {
+        output.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_turn_replays_as_the_users_message_and_claudes_reply() {
+    let (thread, _, given) = Recording::read("t3code/simple/claude_transcript.ndjson").replay().await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "Respond with the following text: fixture simple ok", false),
+            (AssistantText, "fixture simple ok", false),
+        ]
+    );
+    assert_eq!(given.len(), 1);
+    assert_eq!(given[0][0], options(None));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recorded_turns_replay_in_one_session_of_one_adapter() {
+    let (thread, _, given) = Recording::read("t3code/multi_turn/claude_transcript.ndjson").replay().await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "Respond with exactly: first fixture turn complete", false),
+            (AssistantText, "first fixture turn complete", false),
+            (UserMessage, "Respond with exactly: second fixture turn complete", false),
+            (AssistantText, "second fixture turn complete", false),
+        ]
+    );
+    assert_eq!(given.len(), 1, "the adapter was started again");
+}
+
+/// The recording's first adapter process exits after the first turn, and the next resumes the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_after_the_adapter_exited_starts_another_that_resumes_the_session() {
+    let (thread, _, given) = Recording::read("t3code/multi_turn_restart/claude_transcript.ndjson").replay().await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "Respond with exactly: first fixture turn complete", false),
+            (AssistantText, "first fixture turn complete", false),
+            (UserMessage, "Respond with exactly: second fixture turn complete", false),
+            (AssistantText, "second fixture turn complete", false),
+        ]
+    );
+    let started: Vec<&Value> = given.iter().map(|launch| &launch[0]).collect();
+    assert_eq!(started, [&options(None), &options(Some("a9b9a331-6bf3-4753-93dd-b14ff7130f3f"))]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recorded_tool_calls_show_what_ran_and_complete_with_their_results() {
+    let (thread, _, _) = Recording::read("t3code/tool_call_read_only/claude_transcript.ndjson").replay().await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (
+                UserMessage,
+                "Read /tmp/claude-replay-tool_call_read_only/package.json and \
+                 /tmp/claude-replay-tool_call_read_only/tsconfig.json, then answer exactly: read only tool fixture \
+                 complete",
+                false
+            ),
+            (Thinking, "Let me read both files simultaneously.", false),
+            (AssistantText, "I'll read both files simultaneously!", false),
+            (ToolCall, "Read /tmp/claude-replay-tool_call_read_only/package.json", false),
+            (ToolCall, "Read /tmp/claude-replay-tool_call_read_only/tsconfig.json", false),
+            (AssistantText, "read only tool fixture complete", false),
+        ]
+    );
+}
+
+/// With partial messages on, text streams in pieces, and the whole copies the SDK sends after add nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_streamed_turn_replays_as_pieces_shown_once() {
+    let (thread, events, _) =
+        Recording::read("t3code/command_output_streaming/claude_transcript.ndjson").replay().await;
+
+    assert_eq!(
+        conversation(&thread)[1..],
+        [
+            (
+                Thinking,
+                "The user wants me to run a specific shell command in the foreground and wait for it to finish, then \
+                 respond with a specific message.",
+                false
+            ),
+            (AssistantText, "Running the specified command now.", false),
+            (
+                ToolCall,
+                "Bash for i in 1 2 3 4; do printf '\\033[32mstream line %s\\033[0m\\n' $i; sleep 1; done; printf \
+                 'progress 50%%\\rprogress 100%%\\n'",
+                false
+            ),
+            (AssistantText, "command output fixture complete", false),
+        ]
+    );
+    let reply = thread.items[2].id;
+    let pieces =
+        events.iter().filter(|event| matches!(event, ThreadEvent::TextAppended { item, .. } if *item == reply));
+    assert_eq!(pieces.count(), 2, "the reply did not stream in its recorded pieces");
+}
+
+/// Claude reports a failed turn, here a lost login, as a result; the session goes on in the same adapter.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_turn_that_claude_failed_says_why_and_the_next_turn_answers() {
+    let (thread, _, given) = Recording::read("t3code/claude_result_is_error/claude_transcript.ndjson").replay().await;
+
+    let lost = "Failed to authenticate. API Error: 401 Invalid authentication credentials";
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "Say hello before the credentials expire.", false),
+            (AssistantText, lost, false),
+            (Failure, lost, false),
+            (UserMessage, "Try again now that auth is back.", false),
+            (AssistantText, "claude result is_error fixture recovered", false),
+        ]
+    );
+    assert_eq!(given.len(), 1, "the adapter was started again");
+}
+
+/// A shell script that stands in for the adapter. It writes each set of options it is given to the file
+/// `$LAUNCHES`, and answers each message with a session's first reply. Its first launch stops as `$FIRST` says:
+/// `dies` exits partway through the reply, and `exits` exits once it has replied, having already stopped reading.
+const STAND_IN: &str = r#"
+read -r options
+printf '%s\n' "$options" >> "$LAUNCHES"
+launch=$(wc -l < "$LAUNCHES")
+while read -r message; do
+    printf '%s\n' '{"type":"system","subtype":"init","session_id":"session-1"}'
+    printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"m"}}}'
+    printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'
+    printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Partial"}}}'
+    if [ "$launch" = 1 ] && [ "$FIRST" = dies ]; then exit 3; fi
+    printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" reply"}}}'
+    printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}'
+    if [ "$launch" = 1 ] && [ "$FIRST" = exits ]; then exec 0<&-; fi
+    printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"Partial reply"}'
+    if [ "$launch" = 1 ] && [ "$FIRST" = exits ]; then exit 0; fi
+done
+"#;
+
+/// Holds a conversation of two turns with Claude through [`STAND_IN`] processes whose first launch stops as
+/// `first` says, and returns the thread and each launch's options.
+async fn two_turns_through_processes(first: &str) -> (Thread, Vec<Value>) {
+    let path = SocketPath::new();
+    let launches: PathBuf = path.0.with_file_name("launches");
+    let launch = {
+        let (launches, first) = (launches.clone(), first.to_owned());
+        move || {
+            Adapter::spawn(Command::new("sh").args(["-c", STAND_IN]).env("LAUNCHES", &launches).env("FIRST", &first))
+        }
+    };
+    start_daemon(&path.0, Claude::new(launch, Some(PROGRAM.to_owned())));
+
+    let (thread, _) = converse(&path.0, &["First".to_owned(), "Second".to_owned()]).await;
+
+    let given = std::fs::read_to_string(&launches).unwrap();
+    (thread, given.lines().map(|line| serde_json::from_str(line).unwrap()).collect())
+}
+
+/// An adapter process that dies must not leave the thread working forever, or swallow the messages after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_that_dies_mid_turn_fails_the_turn_and_the_next_turn_resumes_the_session() {
+    let (thread, options_given) = two_turns_through_processes("dies").await;
+
+    let conversation = conversation(&thread);
+    assert_eq!(conversation[..2], [(UserMessage, "First", false), (AssistantText, "Partial", true)]);
+    assert_eq!(conversation[2].0, Failure);
+    assert!(conversation[2].1.contains("exit status: 3"), "{:?}", conversation[2].1);
+    assert_eq!(conversation[3..], [(UserMessage, "Second", false), (AssistantText, "Partial reply", false)]);
+    assert_eq!(options_given, [options(None), options(Some("session-1"))]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_that_exits_between_turns_is_started_again_and_resumes_the_session() {
+    let (thread, options_given) = two_turns_through_processes("exits").await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "Partial reply", false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Partial reply", false),
+        ]
+    );
+    assert_eq!(options_given, [options(None), options(Some("session-1"))]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_that_cannot_start_fails_each_turn_and_the_thread_still_takes_messages() {
+    let path = SocketPath::new();
+    let launch = || Adapter::spawn(&mut Command::new("/no/such/adapter"));
+    start_daemon(&path.0, Claude::new(launch, None));
+
+    let (thread, _) = converse(&path.0, &["First".to_owned(), "Second".to_owned()]).await;
+
+    let kinds: Vec<_> =
+        conversation(&thread).into_iter().map(|(kind, text, _)| (kind, text.split(':').next().unwrap())).collect();
+    assert_eq!(
+        kinds,
+        [
+            (UserMessage, "First"),
+            (Failure, "Claude's adapter would not start"),
+            (UserMessage, "Second"),
+            (Failure, "Claude's adapter would not start"),
+        ]
+    );
+}

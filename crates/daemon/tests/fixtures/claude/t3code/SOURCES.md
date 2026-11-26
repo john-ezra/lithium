@@ -1,0 +1,15 @@
+# Sources
+
+These recorded Claude sessions are copied unmodified from T3 Code, `github.com/pingdotgg/t3code`, at commit `dc5ae5ce632b47ece3faee01b46bd226911bd2e6`, and keep its MIT notice, which is in `LICENSE` beside this file.
+
+| File here | Source path in T3 Code |
+| --- | --- |
+| `simple/claude_transcript.ndjson` | `apps/server/src/orchestration-v2/testkit/fixtures/simple/claude_transcript.ndjson` |
+| `multi_turn/claude_transcript.ndjson` | `apps/server/src/orchestration-v2/testkit/fixtures/multi_turn/claude_transcript.ndjson` |
+| `multi_turn_restart/claude_transcript.ndjson` | `apps/server/src/orchestration-v2/testkit/fixtures/multi_turn_restart/claude_transcript.ndjson` |
+| `tool_call_read_only/claude_transcript.ndjson` | `apps/server/src/orchestration-v2/testkit/fixtures/tool_call_read_only/claude_transcript.ndjson` |
+| `command_output_streaming/claude_transcript.ndjson` | `apps/server/src/orchestration-v2/testkit/fixtures/command_output_streaming/claude_transcript.ndjson` |
+| `claude_result_is_error/claude_transcript.ndjson` | `apps/server/src/orchestration-v2/testkit/fixtures/claude_result_is_error/claude_transcript.ndjson` |
+| `LICENSE` | `LICENSE` |
+
+Each transcript is lines of JSON. The first names the provider, the protocol, and the version; the rest are `emit_inbound` lines, the SDK's messages, and `expect_outbound` lines, what T3 Code's client sent. Null Code replays the inbound messages and checks the user messages it sends against T3 Code's, leaving out the `uuid` some of T3 Code's carry, an identifier its client chose. The options T3 Code sent are its own and are not compared.
