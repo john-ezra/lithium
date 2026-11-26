@@ -1,9 +1,16 @@
+mod conversation;
+mod fit;
 mod link;
+mod list;
+mod page;
 mod screen;
+#[cfg(test)]
+mod testing;
 
 use link::Link;
 use nullcode_protocol::{ClientMessage, ThreadId, local_socket_path, log_panics_by_place_only};
 use opentui::prelude::*;
+use screen::Start;
 use std::ffi::OsString;
 use std::process::ExitCode;
 
@@ -11,8 +18,9 @@ const USAGE: &str = "\
 usage: nullcode [--agent <name>] [<folder>]
        nullcode --thread <id>
 
-Starts a thread on the agent the daemon knows as <name>, or on the daemon's first agent, working in <folder>, the
-current directory unless given. With --thread, opens the daemon's thread <id> instead, as the top bar names it.";
+Shows a new thread on the agent the daemon knows as <name>, or on the daemon's first agent, working in <folder>, the
+current directory unless given, which starts with the first message sent to it. With --thread, opens the daemon's
+thread <id> instead. Either way, ctrl+t lists every thread the daemon has, to open another or start one.";
 
 fn main() -> ExitCode {
     // Set before the interface takes the terminal, whose own hook restores it and then calls this one.
@@ -88,18 +96,19 @@ fn run(request: Request) -> Result<(), Box<dyn std::error::Error>> {
     // The interface owns the runtime and enters it, so the app's own tasks run on it too.
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
     let _entered = runtime.enter();
-    // Opening the thread before the app takes the terminal leaves any failure readable in the shell.
+    // Connecting, and opening a thread asked for by its id, before the app takes the terminal leaves any failure
+    // readable in the shell.
     let mut link = runtime.block_on(Link::connect(&local_socket_path()))?;
-    let message = match request {
-        Request::Start { agent, folder } => ClientMessage::Start { agent, folder },
-        Request::Open(thread) => ClientMessage::Open { thread },
+    let start = match request {
+        Request::Start { agent, folder } => Start::New { agent, folder },
+        Request::Open(thread) => Start::Thread(runtime.block_on(link.open(thread))?),
     };
-    let thread = runtime.block_on(link.open(message))?;
 
     let app = App::new(AppOptions::default().with_title("Null Code"))?;
     let outbox = link.carry(app.proxy());
-    screen::build(&app, thread, move |message| {
-        // A closed outbox means the link is gone, and the screen already says so.
+    // A closed outbox means the link is gone, and the screen says so once the app runs.
+    let _ = outbox.send(ClientMessage::List);
+    screen::build(&app, start, std::env::var("HOME").ok(), move |message| {
         let _ = outbox.send(message);
     });
     app.run()?;

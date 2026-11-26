@@ -1,7 +1,8 @@
 use crate::agent::{self, Agent, Ending, FromUser, Opening, Start, Turn, TurnFailed};
 use crate::store::{Journal, Store, StoredThread};
 use nullcode_protocol::{
-    Answer, Attachment, Item, ItemId, ItemKind, ItemState, Thread as Snapshot, ThreadEvent, ThreadId, WaitingMessage,
+    Answer, Attachment, Item, ItemId, ItemKind, ItemState, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary,
+    WaitingMessage,
 };
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -11,6 +12,9 @@ use tokio::time::Instant;
 
 /// The most events a client may fall behind by before it is sent a fresh snapshot instead.
 const EVENT_BACKLOG: usize = 1024;
+
+/// Where threads send their summaries, to every client that follows the daemon's list.
+pub(crate) type Listing = broadcast::Sender<ThreadSummary>;
 
 /// How long an interrupted agent has to stop before the daemon ends its turn without it.
 pub(crate) const STOP_WITHIN: Duration = Duration::from_secs(5);
@@ -25,11 +29,11 @@ pub struct Thread {
 
 impl Thread {
     /// Starts answering the stored thread's messages with `agent`, first failing any turn the daemon was stopped in
-    /// the middle of, and then answering the messages that wait. Must be called inside a Tokio runtime; the agent
-    /// runs until the thread is dropped.
-    pub fn start(stored: StoredThread, store: Store, agent: Box<dyn Agent>) -> Self {
+    /// the middle of, and then answering the messages that wait. The thread's summary goes to `list` now and again
+    /// whenever it changes. Must be called inside a Tokio runtime; the agent runs until the thread is dropped.
+    pub fn start(stored: StoredThread, store: Store, agent: Box<dyn Agent>, list: Listing) -> Self {
         let id = stored.thread.id;
-        let record = Arc::new(Record::open(stored));
+        let record = Arc::new(Record::open(stored, list));
         if let Some(turn) = Turn::left_running(record.clone(), store.clone()) {
             turn.finish(Ending::Failed(TurnFailed(
                 "The daemon stopped during this turn, so it ended here.".to_owned(),
@@ -47,6 +51,12 @@ impl Thread {
     /// The thread as it stands, and every event that changes it from then on.
     pub fn subscribe(&self) -> (Snapshot, broadcast::Receiver<ThreadEvent>) {
         self.record.subscribe()
+    }
+
+    /// The thread as a list shows it now, held so: no change to it is made, and so none sent to the list, until
+    /// the hold is let go.
+    pub fn hold_summary(&self) -> HeldSummary<'_> {
+        HeldSummary(self.record.lock())
     }
 
     /// Adds the user's message to the thread, where it waits until the turns before it complete.
@@ -157,6 +167,15 @@ async fn run(running: impl Future<Output = Result<(), TurnFailed>>, mut interrup
     }
 }
 
+/// A thread's summary, which stays as it is while this lives.
+pub struct HeldSummary<'a>(MutexGuard<'a, State>);
+
+impl HeldSummary<'_> {
+    pub fn summary(&self) -> &ThreadSummary {
+        &self.0.summary
+    }
+}
+
 /// The thread as the daemon holds it, its file, and the feed of changes to it. Every change passes through here
 /// under one lock, so the file records changes in the order they were made, and a subscriber's snapshot and the
 /// events it then receives never overlap or leave a gap.
@@ -169,6 +188,9 @@ struct State {
     next_item: u64,
     journal: Journal,
     events: broadcast::Sender<ThreadEvent>,
+    /// The thread's summary as last sent to `list`.
+    summary: ThreadSummary,
+    list: Listing,
     /// The turn that is running, if one is that this daemon started.
     turn: Option<Running>,
 }
@@ -190,10 +212,13 @@ impl State {
 }
 
 impl Record {
-    fn open(stored: StoredThread) -> Self {
+    fn open(stored: StoredThread, list: Listing) -> Self {
         let StoredThread { thread, next_item, journal, .. } = stored;
         let (events, _) = broadcast::channel(EVENT_BACKLOG);
-        Self { state: Mutex::new(State { thread, next_item, journal, events, turn: None }) }
+        let summary = thread.summary();
+        // No one following the list is not a failure.
+        let _ = list.send(summary.clone());
+        Self { state: Mutex::new(State { thread, next_item, journal, events, summary, list, turn: None }) }
     }
 
     pub(crate) fn id(&self) -> ThreadId {
@@ -371,6 +396,12 @@ impl Record {
         state.thread.apply(&event);
         // No subscribers is not a failure: the record still holds the change.
         let _ = state.events.send(event);
+        // Most changes, such as appended text, leave the summary as it was, and are told apart from those that do
+        // without building one.
+        if state.thread.state() != state.summary.state || state.thread.title() != state.summary.title {
+            state.summary = state.thread.summary();
+            let _ = state.list.send(state.summary.clone());
+        }
         true
     }
 }
@@ -381,6 +412,11 @@ mod tests {
     use crate::agent::TurnFuture;
     use crate::store::Store;
     use crate::store::tests::TestDirectory;
+
+    /// A listing no one follows.
+    fn unlisted() -> Listing {
+        broadcast::channel(1).0
+    }
 
     /// An agent whose first turn starts a tool call and then never ends, and heeds no interrupt; its later turns
     /// answer at once.
@@ -410,7 +446,8 @@ mod tests {
     async fn a_turn_whose_agent_does_not_stop_when_interrupted_is_ended_by_the_daemon_in_time() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let thread = Thread::start(store.create("test", "/").unwrap(), store.clone(), Box::new(Stuck { turns: 0 }));
+        let agent = Box::new(Stuck { turns: 0 });
+        let thread = Thread::start(store.create("test", "/").unwrap(), store.clone(), agent, unlisted());
         let (_, mut events) = thread.subscribe();
         thread.send("First".to_owned());
         thread.send("Second".to_owned());
@@ -450,7 +487,7 @@ mod tests {
     async fn a_change_made_after_the_store_closes_is_neither_applied_nor_sent() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let record = Record::open(store.create("test", "/").unwrap());
+        let record = Record::open(store.create("test", "/").unwrap(), unlisted());
         let (_, mut events) = record.subscribe();
 
         store.close();
@@ -493,7 +530,7 @@ mod tests {
     fn gated(store: &Store) -> (Thread, Arc<tokio::sync::Notify>, Arc<Mutex<Vec<String>>>) {
         let (gate, prompts) = (Arc::new(tokio::sync::Notify::new()), Arc::new(Mutex::new(Vec::new())));
         let agent = Gated { gate: gate.clone(), prompts: prompts.clone() };
-        (Thread::start(store.create("test", "/").unwrap(), store.clone(), Box::new(agent)), gate, prompts)
+        (Thread::start(store.create("test", "/").unwrap(), store.clone(), Box::new(agent), unlisted()), gate, prompts)
     }
 
     /// The id of the message `text` once it waits.
@@ -585,7 +622,11 @@ mod tests {
     fn ringing(store: &Store) -> (Thread, [Arc<tokio::sync::Notify>; 2], Opened) {
         let (gate, bell, opened) = (Arc::default(), Arc::default(), Arc::default());
         let agent = Ringing { gate: Arc::clone(&gate), bell: Arc::clone(&bell), opened: Arc::clone(&opened) };
-        (Thread::start(store.create("test", "/").unwrap(), store.clone(), Box::new(agent)), [gate, bell], opened)
+        (
+            Thread::start(store.create("test", "/").unwrap(), store.clone(), Box::new(agent), unlisted()),
+            [gate, bell],
+            opened,
+        )
     }
 
     /// The agent woke while a message waited, both behind the same turn. What the agent has started already comes
@@ -683,7 +724,7 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let asked = Arc::<std::sync::atomic::AtomicUsize>::default();
         let agent = Panicking { asked: Arc::clone(&asked) };
-        let thread = Thread::start(store.create("test", "/").unwrap(), store.clone(), Box::new(agent));
+        let thread = Thread::start(store.create("test", "/").unwrap(), store.clone(), Box::new(agent), unlisted());
         let (_, mut events) = thread.subscribe();
         let asked_at_least = |times| {
             let asked = Arc::clone(&asked);
@@ -754,7 +795,8 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let heard = Arc::new(Mutex::new(Vec::new()));
         let agent = Listening { heard: heard.clone(), fails_when_interrupted };
-        let thread = Arc::new(Thread::start(store.create("test", "/").unwrap(), store.clone(), Box::new(agent)));
+        let stored = store.create("test", "/").unwrap();
+        let thread = Arc::new(Thread::start(stored, store.clone(), Box::new(agent), unlisted()));
         let (_, mut events) = thread.subscribe();
 
         // The two meet in a window of a few instructions, which enough rounds are all but certain to hit.

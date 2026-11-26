@@ -1,6 +1,6 @@
 use nullcode_protocol::{
     Answer, Attachment, ClientMessage, ContentHash, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Request,
-    Thread, ThreadEvent, ThreadId, WaitingMessage, decode, encode,
+    Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, WaitingMessage, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -73,6 +73,13 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::Answer { thread, item, answer: Answer::Deny });
     round_trip(&DaemonMessage::Opened { thread: snapshot.clone() });
     round_trip(&DaemonMessage::Refused { reason: text.clone() });
+    round_trip(&ClientMessage::List);
+    let summaries = [ThreadState::Idle, ThreadState::Working, ThreadState::Asking, ThreadState::Failed]
+        .map(|state| ThreadSummary { state, title: text.clone(), ..snapshot.summary() });
+    let agents = vec!["claude".to_owned(), "test".to_owned()];
+    round_trip(&DaemonMessage::List { agents, threads: summaries.to_vec() });
+    round_trip(&DaemonMessage::List { agents: Vec::new(), threads: Vec::new() });
+    round_trip(&DaemonMessage::Listed { thread: summaries[2].clone() });
     round_trip(&DaemonMessage::Snapshot { thread: snapshot });
     for event in [
         ThreadEvent::MessageWaiting { item, text: text.clone() },

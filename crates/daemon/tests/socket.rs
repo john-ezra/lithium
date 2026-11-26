@@ -6,7 +6,7 @@ use ItemState::{Complete, Failed};
 use client::{Client, Run, SocketPath, start_daemon, temp_folder};
 use nullcode_protocol::{
     Answer, Attachment, ClientMessage, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Request, Thread,
-    ThreadEvent, ThreadId, decode, encode,
+    ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode, encode,
 };
 use nullcoded::{
     Agent, Agents, FromUser, LocalSocket, REPLY, Start, TestAgent, Turn, TurnFailed, TurnFuture, WakeFuture,
@@ -543,6 +543,25 @@ async fn a_start_that_names_no_agent_starts_the_thread_on_the_first_one_register
     }
 }
 
+/// A client shows which agent a new thread will start on without naming one, so the daemon says which that is.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_names_the_agents_the_one_a_start_that_names_none_is_on_first() {
+    let path = SocketPath::new();
+    let agents = Agents::new()
+        .register("panics", |folder, _| Box::new(Flaky::new(Break::Panics, folder)))
+        .register("fails", |folder, _| Box::new(Flaky::new(Break::Fails, folder)))
+        .register("asks", |_, _| Box::new(Asking { waits: true }));
+    start_daemon(&path, agents);
+    let mut client = Client::join(&path.0).await;
+
+    client.send(ClientMessage::List).await;
+
+    match client.message().await {
+        Some(DaemonMessage::List { agents, .. }) => assert_eq!(agents, ["panics", "asks", "fails"]),
+        other => panic!("the daemon did not list its threads: {other:?}"),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connection_goes_on() {
     let path = SocketPath::new();
@@ -963,6 +982,103 @@ impl Agent for Waking {
     }
 }
 
+/// A folder of its own beside the daemon's socket, removed with it, as the daemon names it.
+fn folder_beside(path: &SocketPath, name: &str) -> String {
+    let folder = path.0.parent().unwrap().join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::canonicalize(folder).unwrap().into_os_string().into_string().unwrap()
+}
+
+fn summary(thread: &Thread, title: &str, state: ThreadState) -> ThreadSummary {
+    ThreadSummary {
+        id: thread.id,
+        agent: thread.agent.clone(),
+        folder: thread.folder.clone(),
+        title: title.to_owned(),
+        state,
+    }
+}
+
+/// A client picks one thread out of many, and sees which want the user, without following any of them: the list
+/// says what each is about, where, on which agent, and where it stands, and is told of each change.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_names_each_threads_title_folder_agent_and_state_and_follows_every_change_to_them() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents(Duration::ZERO));
+    let elsewhere = folder_beside(&path, "elsewhere");
+    let mut client = Client::join(&path.0).await;
+    let mut idle = client.start("test", &temp_folder()).await;
+    client.exchange(&mut idle, "\n  Say hello  \nand more").await;
+    let mut failed = client.start("fails", &temp_folder()).await;
+    client.exchange(&mut failed, "Break").await;
+    let mut asking = client.start("asks", &elsewhere).await;
+    client.send(ClientMessage::Send { thread: asking.id, text: "Take notes".to_owned() }).await;
+    client.follow_until(&mut asking, |thread| pending(thread).is_some()).await;
+
+    let mut watcher = Client::join(&path.0).await;
+    let listed = watcher.list().await;
+    watcher.send(ClientMessage::List).await;
+    let again = watcher.message().await;
+    let mut fresh = client.start("test", &elsewhere).await;
+    client.exchange(&mut fresh, "Another").await;
+    let request = pending(&asking).unwrap();
+    client.send(ClientMessage::Answer { thread: asking.id, item: request, answer: Answer::Allow }).await;
+    client.settle(&mut asking).await;
+    let mut changes = Vec::new();
+    for _ in 0..5 {
+        changes.push(watcher.listed().await);
+    }
+
+    assert_eq!(
+        listed,
+        [
+            summary(&idle, "Say hello", ThreadState::Idle),
+            summary(&failed, "Break", ThreadState::Failed),
+            summary(&asking, "Take notes", ThreadState::Asking),
+        ]
+    );
+    let Some(DaemonMessage::Refused { reason }) = again else { panic!("the list was followed twice: {again:?}") };
+    assert!(reason.contains("already follows the list"), "{reason}");
+    assert_eq!(
+        changes,
+        [
+            summary(&fresh, "", ThreadState::Idle),
+            summary(&fresh, "Another", ThreadState::Working),
+            summary(&fresh, "Another", ThreadState::Idle),
+            summary(&asking, "Take notes", ThreadState::Working),
+            summary(&asking, "Take notes", ThreadState::Idle),
+        ]
+    );
+}
+
+/// An agent whose turn takes [`RELAY_STEPS`] steps, each appended to its reply only once the agent of another thread
+/// has taken its step before, so that two such turns end only if both run at once, each making progress while the
+/// other is mid-turn.
+struct Relay {
+    leads: bool,
+    from_other: tokio::sync::mpsc::UnboundedReceiver<()>,
+    to_other: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+const RELAY_STEPS: usize = 6;
+
+impl Agent for Relay {
+    fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        Box::pin(async move {
+            let reply = turn.start_item(ItemKind::AssistantText, "");
+            for step in 0..RELAY_STEPS {
+                if step > 0 || !self.leads {
+                    self.from_other.recv().await.expect("the other agent goes on");
+                }
+                turn.append(&reply, &format!("{step} "));
+                let _ = self.to_other.send(());
+            }
+            turn.complete(reply);
+            Ok(())
+        })
+    }
+}
+
 /// The agents `wakes` and `wakes and fails`, [`Waking`] agents that wake each time `bell` rings.
 fn waking(bell: &Arc<Notify>) -> Agents {
     let (rings, rings_too) = (bell.clone(), bell.clone());
@@ -1056,6 +1172,71 @@ async fn a_turn_the_agent_starts_by_itself_that_fails_says_why() {
     );
 }
 
+/// Allows the request that `thread`'s running turn asks, once it asks, and follows the thread until the turn ends.
+async fn allow_and_settle(client: &mut Client, thread: &mut Thread) {
+    asking(client, thread).await;
+    let item = pending(thread).unwrap();
+    client.send(ClientMessage::Answer { thread: thread.id, item, answer: Answer::Allow }).await;
+    client.settle(thread).await;
+}
+
+/// A turn the agent starts by itself moves its thread in the list as any turn does: to working as it opens, to
+/// asking while it waits on the user, and back, or to failed if it fails; a client that follows only the list is
+/// told of each move. The thread's title is the opening line of its first message, whatever wakes come before it
+/// or after.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_follows_each_turn_the_agent_starts_by_itself_and_keeps_the_first_messages_title() {
+    use ThreadState::{Asking, Failed, Idle, Working};
+    let (path, bell) = (SocketPath::new(), Arc::new(Notify::new()));
+    start_daemon(&path, waking(&bell));
+    let mut watcher = Client::join(&path.0).await;
+    assert_eq!(watcher.list().await, []);
+    let (mut client, mut thread) = Client::with_thread(&path.0, "wakes", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: "\n  Ring the bell  \nand more".to_owned() }).await;
+    allow_and_settle(&mut client, &mut thread).await;
+    bell.notify_one();
+    allow_and_settle(&mut client, &mut thread).await;
+    let mut changes = Vec::new();
+    for _ in 0..9 {
+        changes.push(watcher.listed().await);
+    }
+
+    let title = "Ring the bell";
+    let moves = [(Working, title), (Asking, title), (Working, title), (Idle, title)];
+    let expected: Vec<_> = [(Idle, "")]
+        .into_iter()
+        .chain(moves)
+        .chain(moves)
+        .map(|(state, title)| summary(&thread, title, state))
+        .collect();
+    assert_eq!(changes, expected, "the woken turn did not move the thread in the list as a message's turn does");
+
+    let (path, bell) = (SocketPath::new(), Arc::new(Notify::new()));
+    start_daemon(&path, waking(&bell));
+    let mut watcher = Client::join(&path.0).await;
+    watcher.list().await;
+    let (mut client, mut thread) = Client::with_thread(&path.0, "wakes and fails", &temp_folder()).await;
+
+    bell.notify_one();
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+    client.settle(&mut thread).await;
+    client.send(ClientMessage::Send { thread: thread.id, text: "After the wake".to_owned() }).await;
+    allow_and_settle(&mut client, &mut thread).await;
+    let mut changes = Vec::new();
+    for _ in 0..7 {
+        changes.push(watcher.listed().await);
+    }
+
+    let title = "After the wake";
+    let expected: Vec<_> = [(Idle, ""), (Working, ""), (Failed, "")]
+        .into_iter()
+        .chain([(Working, title), (Asking, title), (Working, title), (Idle, title)])
+        .map(|(state, title)| summary(&thread, title, state))
+        .collect();
+    assert_eq!(changes, expected, "a woken turn that failed did not show as failed, or took the title");
+}
+
 /// The agent wakes whether or not anyone is watching, and the turn it starts is kept as any turn is: a client that
 /// opens the thread later finds it as it stands, and a daemon stopped in the middle of it comes back with it cut off
 /// there.
@@ -1087,4 +1268,113 @@ fn a_turn_the_agent_starts_with_no_client_watching_is_kept_and_one_the_daemon_st
         ]
     );
     assert_eq!(thread.running_turn, None);
+}
+
+/// Two relays, each the other's, handed out in turn to the threads started on `relay`.
+fn relays() -> Agents {
+    let ((to_led, from_lead), (to_lead, from_led)) =
+        (tokio::sync::mpsc::unbounded_channel(), tokio::sync::mpsc::unbounded_channel());
+    let halves = std::sync::Mutex::new(vec![
+        Relay { leads: false, from_other: from_lead, to_other: to_lead },
+        Relay { leads: true, from_other: from_led, to_other: to_led },
+    ]);
+    Agents::new().register("relay", move |_, _| Box::new(halves.lock().unwrap().pop().expect("two relays")))
+}
+
+/// Reads the events of `threads`, applying each to its thread, until `until` holds of all of them.
+async fn follow_all_until(client: &mut Client, threads: &mut [&mut Thread], until: impl Fn(&Thread) -> bool) {
+    while !threads.iter().all(|thread| until(thread)) {
+        match client.message().await {
+            Some(DaemonMessage::Event { thread: id, event }) => {
+                let thread = threads.iter_mut().find(|thread| thread.id == id).expect("an event of a thread followed");
+                thread.apply(&event);
+            }
+            other => panic!("expected an event, got {other:?}"),
+        }
+    }
+}
+
+/// The daemon runs threads at once, none waiting on another: two turns that can each finish only while the other is
+/// mid-turn both finish, seen by a client that follows both and by one that opens each in turn as they run.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_threads_run_turns_at_once_each_making_progress_while_the_other_is_mid_turn() {
+    let path = SocketPath::new();
+    start_daemon(&path, relays());
+    let mut client = Client::join(&path.0).await;
+    let mut first = client.start("relay", &temp_folder()).await;
+    let mut second = client.start("relay", &temp_folder()).await;
+
+    for thread in [&first, &second] {
+        client.send(ClientMessage::Send { thread: thread.id, text: "Relay".to_owned() }).await;
+    }
+    let mut switching = Client::join(&path.0).await;
+    let mut opened_first = switching.open(first.id).await;
+    switching.send(ClientMessage::Open { thread: second.id }).await;
+    let mut opened_second = loop {
+        match switching.message().await {
+            Some(DaemonMessage::Event { thread, event }) if thread == first.id => opened_first.apply(&event),
+            Some(DaemonMessage::Opened { thread }) => break thread,
+            other => panic!("expected the first thread's events, then the second thread, got {other:?}"),
+        }
+    };
+    let answered = |thread: &Thread| thread.items.len() == 2 && thread.running_turn.is_none();
+    follow_all_until(&mut client, &mut [&mut first, &mut second], answered).await;
+    follow_all_until(&mut switching, &mut [&mut opened_first, &mut opened_second], answered).await;
+
+    let reply: String = (0..RELAY_STEPS).map(|step| format!("{step} ")).collect();
+    for thread in [&first, &second] {
+        let items: Vec<_> = thread.items.iter().map(|item| (item.kind, item.text.as_str(), item.state)).collect();
+        assert_eq!(items, [(ItemKind::UserMessage, "Relay", Complete), (ItemKind::AssistantText, &*reply, Complete)]);
+    }
+    assert_eq!([opened_first, opened_second], [first, second], "the client that switched holds them otherwise");
+}
+
+/// After a restart the list is as the daemon left it, bar the turns it stopped in, which failed there, and a thread
+/// opened from it carries on.
+#[test]
+fn after_a_restart_the_list_is_as_it_was_and_a_thread_opened_from_it_carries_on() {
+    let path = SocketPath::new();
+    let elsewhere = folder_beside(&path, "elsewhere");
+    let first = Run::start(&path, agents(Duration::from_millis(40)));
+    let before = first.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        let mut idle = client.start("test", &temp_folder()).await;
+        client.exchange(&mut idle, "First").await;
+        let mut failed = client.start("fails", &elsewhere).await;
+        client.exchange(&mut failed, "Break").await;
+        let mut asking = client.start("asks", &elsewhere).await;
+        client.send(ClientMessage::Send { thread: asking.id, text: "Take notes".to_owned() }).await;
+        client.follow_until(&mut asking, |thread| pending(thread).is_some()).await;
+        let mut working = client.start("test", &temp_folder()).await;
+        client.send(ClientMessage::Send { thread: working.id, text: "Stream".to_owned() }).await;
+        client.follow_until(&mut working, |thread| thread.items.len() == 2).await;
+        Client::join(&path.0).await.list().await
+    });
+    first.stop();
+
+    let second = Run::start(&path, agents(Duration::ZERO));
+    let (after, carried_on, listed) = second.block_on(async {
+        let mut watcher = Client::join(&path.0).await;
+        let after = watcher.list().await;
+        let mut client = Client::join(&path.0).await;
+        let mut thread = client.open(after[0].id).await;
+        client.exchange(&mut thread, "Again").await;
+        let listed = [watcher.listed().await, watcher.listed().await];
+        (after, thread, listed)
+    });
+
+    let states: Vec<ThreadState> = before.iter().map(|thread| thread.state).collect();
+    use ThreadState::{Asking, Failed, Idle, Working};
+    assert_eq!(states, [Idle, Failed, Asking, Working], "the first run did not leave each state: {before:#?}");
+    let stopped_in = |summary: &ThreadSummary| match summary.state {
+        Asking | Working => ThreadSummary { state: Failed, ..summary.clone() },
+        _ => summary.clone(),
+    };
+    assert_eq!(after, before.iter().map(stopped_in).collect::<Vec<_>>());
+    assert_eq!(
+        carried_on.items.iter().map(|item| item.text.as_str()).collect::<Vec<_>>(),
+        ["First", REPLY, "Again", REPLY]
+    );
+    let carrying_on = [ThreadSummary { state: Working, ..after[0].clone() }, after[0].clone()];
+    assert_eq!(listed, carrying_on, "the list did not follow the thread carrying on");
 }

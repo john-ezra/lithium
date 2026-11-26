@@ -17,6 +17,12 @@
 //! reaches an item as an [`Attachment`] that refers to content the daemon keeps once, by the content's hash. The
 //! daemon may send a fresh [`DaemonMessage::Snapshot`] of a thread at any time, which replaces the client's copy.
 //!
+//! A [`ClientMessage::List`] asks for every thread the daemon has, each as a [`ThreadSummary`]: what it is about, where
+//! it works, on which agent, and where it stands. The daemon answers with the list as [`DaemonMessage::List`], which
+//! also names the agents a thread can start on, then a
+//! [`DaemonMessage::Listed`] for each thread that starts and each change to a thread's summary, so a client keeps a
+//! list of hundreds of threads current without following any of them.
+//!
 //! Nothing here opens a socket, so any transport that carries lines can carry the protocol.
 //!
 //! Both sides' logs hold no conversation content, so a [`DecodeError`] describes a line by how and where it fails,
@@ -33,9 +39,10 @@ pub use local::{LocalUser, local_socket_path};
 pub use log::log_panics_by_place_only;
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,11 +67,16 @@ impl Hello {
 pub enum ClientMessage {
     /// Starts a thread answered by the agent the daemon knows by the name `agent`, or by the daemon's first agent
     /// if it names none, working in `folder`, an absolute path on the daemon's machine. The daemon answers each
-    /// start and open, in the order they were sent, with [`DaemonMessage::Opened`] or [`DaemonMessage::Refused`].
+    /// start, open, and list, in the order they were sent, with [`DaemonMessage::Opened`] or [`DaemonMessage::List`],
+    /// or with [`DaemonMessage::Refused`].
     Start { agent: Option<String>, folder: String },
     /// Follows the thread the daemon has as `thread`, as a start follows the thread it starts. A connection follows
     /// a thread once: opening one it already follows is refused, and its events go on arriving once each.
     Open { thread: ThreadId },
+    /// Follows the list of the daemon's threads: the daemon answers with [`DaemonMessage::List`], then sends a
+    /// [`DaemonMessage::Listed`] for each thread that starts and each change to a thread's summary. A connection
+    /// follows the list once: asking again is refused.
+    List,
     /// Adds the user's message to the thread, where it waits for the turns before it, and then gets a turn of its
     /// own to answer it.
     Send { thread: ThreadId, text: String },
@@ -96,8 +108,8 @@ pub enum DaemonMessage {
     Opened {
         thread: Thread,
     },
-    /// A [`ClientMessage::Start`] or [`ClientMessage::Open`] the daemon will not carry out, and why, in words for
-    /// the user.
+    /// A [`ClientMessage::Start`], [`ClientMessage::Open`], or [`ClientMessage::List`] the daemon will not carry out,
+    /// and why, in words for the user.
     Refused {
         reason: String,
     },
@@ -109,7 +121,47 @@ pub enum DaemonMessage {
         thread: ThreadId,
         event: ThreadEvent,
     },
+    /// Every thread the daemon has, in increasing order of id, which replaces the client's list, and the names of the
+    /// agents it can start threads on, the first being the one a [`ClientMessage::Start`] that names none starts on.
+    /// It answers a [`ClientMessage::List`], and may come again at any time.
+    List {
+        agents: Vec<String>,
+        threads: Vec<ThreadSummary>,
+    },
+    /// A thread that started, or whose summary changed, which replaces any summary of it the client's list holds.
+    Listed {
+        thread: ThreadSummary,
+    },
 }
+
+/// A thread as a list shows it, kept by the daemon as the thread changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSummary {
+    pub id: ThreadId,
+    pub agent: String,
+    pub folder: String,
+    /// What the thread is about, as [`Thread::title`] gives it.
+    pub title: String,
+    pub state: ThreadState,
+}
+
+/// Where a thread stands, as [`Thread::state`] gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadState {
+    /// No turn runs or waits, and the last turn did not fail.
+    Idle,
+    /// A turn runs, or a message waits for one.
+    Working,
+    /// The running turn waits for the user to answer a permission request.
+    Asking,
+    /// No turn runs or waits, and the last turn failed.
+    Failed,
+}
+
+/// The most characters of its first message's opening line a thread's title holds, beyond which it is cut and ends in
+/// an ellipsis, so that a list stays small whatever was pasted.
+pub const TITLE_LIMIT: usize = 200;
 
 /// A change to a thread. The user's message waits, and its turn starts, or the agent starts a turn by itself; items
 /// start, receive appended text and attachments, and complete, fail, or are answered; and the turn completes.
@@ -373,5 +425,108 @@ impl Thread {
     fn item_mut(&mut self, id: ItemId) -> Option<&mut Item> {
         // Events almost always concern the newest items.
         self.items.iter_mut().rev().find(|item| item.id == id)
+    }
+
+    /// What the thread is about: the first line of its first message that holds more than spaces, without the
+    /// spaces around it, and cut to [`TITLE_LIMIT`] characters and an ellipsis if longer; empty before any message.
+    pub fn title(&self) -> Cow<'_, str> {
+        let first = self.items.iter().find(|item| item.kind == ItemKind::UserMessage).map(|item| &item.text);
+        let first = first.or(self.waiting.first().map(|message| &message.text));
+        let line = first.and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty())).unwrap_or("");
+        match line.char_indices().nth(TITLE_LIMIT) {
+            Some((cut, _)) => Cow::Owned(format!("{}…", &line[..cut])),
+            None => Cow::Borrowed(line),
+        }
+    }
+
+    /// Where the thread stands. A request is open only while its turn runs, so only that turn's items are looked
+    /// at, and the state costs no more to tell in a long thread than in a short one.
+    pub fn state(&self) -> ThreadState {
+        let Some(turn) = self.running_turn else {
+            return match self.items.last() {
+                _ if !self.waiting.is_empty() => ThreadState::Working,
+                Some(last) if last.kind == ItemKind::Failure => ThreadState::Failed,
+                _ => ThreadState::Idle,
+            };
+        };
+        let open = |item: &Item| item.kind == ItemKind::PermissionRequest && item.state == ItemState::Open;
+        match self.items.iter().rev().take_while(|item| item.id != turn).any(open) {
+            true => ThreadState::Asking,
+            false => ThreadState::Working,
+        }
+    }
+
+    pub fn summary(&self) -> ThreadSummary {
+        ThreadSummary {
+            id: self.id,
+            agent: self.agent.clone(),
+            folder: self.folder.clone(),
+            title: self.title().into_owned(),
+            state: self.state(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thread(events: &[ThreadEvent]) -> Thread {
+        let mut thread = Thread::new(ThreadId(1), "test", "/");
+        for event in events {
+            thread.apply(event);
+        }
+        thread
+    }
+
+    fn waits(item: u64, text: &str) -> ThreadEvent {
+        ThreadEvent::MessageWaiting { item: ItemId(item), text: text.to_owned() }
+    }
+
+    fn turn(message: u64) -> ThreadEvent {
+        ThreadEvent::TurnStarted { message: ItemId(message) }
+    }
+
+    fn started(item: u64, kind: ItemKind) -> ThreadEvent {
+        ThreadEvent::ItemStarted { item: ItemId(item), kind, text: "Why".to_owned() }
+    }
+
+    fn asks(item: u64) -> ThreadEvent {
+        ThreadEvent::Asked {
+            item: ItemId(item),
+            text: "Bash ls".to_owned(),
+            call: None,
+            deliberate: false,
+            input: None,
+        }
+    }
+
+    #[test]
+    fn a_thread_is_about_the_opening_line_of_its_first_message_whether_it_waits_or_has_joined_the_conversation() {
+        let long = "x".repeat(TITLE_LIMIT + 1);
+
+        assert_eq!(thread(&[]).title(), "");
+        assert_eq!(thread(&[waits(0, "\n  \n  Fix the test  \nIt fails")]).title(), "Fix the test");
+        assert_eq!(thread(&[waits(0, "First"), turn(0), waits(1, "Second")]).title(), "First");
+        assert_eq!(thread(&[waits(0, "  ")]).title(), "");
+        assert_eq!(thread(&[waits(0, &"é".repeat(TITLE_LIMIT))]).title(), "é".repeat(TITLE_LIMIT));
+        assert_eq!(thread(&[waits(0, &long)]).title(), format!("{}…", &long[..TITLE_LIMIT]));
+    }
+
+    #[test]
+    fn a_thread_is_working_while_a_turn_runs_or_waits_asking_while_a_request_is_open_and_failed_after_a_failure() {
+        use ThreadState::{Asking, Failed, Idle, Working};
+        let answered = ThreadEvent::Answered { item: ItemId(1), answer: Answer::Allow };
+        let failure = [waits(0, "Hi"), turn(0), started(1, ItemKind::Failure), ThreadEvent::TurnCompleted];
+        let interrupted = [waits(0, "Hi"), turn(0), started(1, ItemKind::Interruption), ThreadEvent::TurnCompleted];
+
+        assert_eq!(thread(&[]).state(), Idle);
+        assert_eq!(thread(&[waits(0, "Hi")]).state(), Working);
+        assert_eq!(thread(&[waits(0, "Hi"), turn(0)]).state(), Working);
+        assert_eq!(thread(&[waits(0, "Hi"), turn(0), asks(1), started(2, ItemKind::ToolCall)]).state(), Asking);
+        assert_eq!(thread(&[waits(0, "Hi"), turn(0), asks(1), answered]).state(), Working);
+        assert_eq!(thread(&failure).state(), Failed);
+        assert_eq!(thread(&[&failure[..], &[waits(2, "Again")]].concat()).state(), Working);
+        assert_eq!(thread(&interrupted).state(), Idle);
     }
 }

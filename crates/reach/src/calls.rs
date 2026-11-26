@@ -136,10 +136,10 @@ calls! {
     SYS_arch_prctl => Contained;
     // Its own signals.
     SYS_rt_sigaction | SYS_rt_sigprocmask | SYS_rt_sigreturn | SYS_sigaltstack => Contained;
-    // Descriptors it holds: reading and writing them, waiting on them, and making new ones that name nothing, a
-    // pipe, an event counter, and a waiting list.
+    // Descriptors it holds: reading and writing them, syncing them to disk, waiting on them, and making new ones
+    // that name nothing, a pipe, an event counter, and a waiting list.
     SYS_read | SYS_write | SYS_writev | SYS_lseek | SYS_close | SYS_fstat | SYS_getdents64 | SYS_fsync
-        | SYS_flock | SYS_epoll_create1 | SYS_epoll_ctl | SYS_eventfd2 | SYS_pipe2 | SYS_ppoll
+        | SYS_fdatasync | SYS_flock | SYS_epoll_create1 | SYS_epoll_ctl | SYS_eventfd2 | SYS_pipe2 | SYS_ppoll
         | SYS_epoll_pwait | SYS_epoll_pwait2 => Contained;
     #[cfg(target_arch = "x86_64")]
     SYS_poll | SYS_epoll_wait => Contained;
@@ -207,4 +207,18 @@ calls! {
         => Refused(UNSEEN_OPENS);
     #[cfg(target_arch = "x86_64")]
     SYS_uselib => Refused(UNSEEN_OPENS);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The daemon syncs each thread's file to disk as its store closes, on a descriptor it holds already, and how it
+    /// syncs reaches nothing more than the file.
+    #[test]
+    fn syncing_a_file_the_program_holds_to_disk_reaches_nothing_more() {
+        for call in [libc::SYS_fsync, libc::SYS_fdatasync] {
+            assert_eq!(treatment(call).map(|(_, treatment)| treatment), Some(Treatment::Contained), "call {call}");
+        }
+    }
 }

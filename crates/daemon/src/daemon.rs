@@ -1,11 +1,15 @@
 use crate::agent::{Agent, Constructor};
 use crate::store::Store;
-use crate::thread::Thread;
-use nullcode_protocol::ThreadId;
+use crate::thread::{HeldSummary, Listing, Thread};
+use nullcode_protocol::{ThreadId, ThreadSummary};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
+use tokio::sync::broadcast;
+
+/// The most changes to the list a client may fall behind by before it is sent the whole list again instead.
+const LIST_BACKLOG: usize = 1024;
 
 /// The agents a daemon can start threads on, each under the name a client asks for it by.
 #[derive(Default)]
@@ -32,13 +36,22 @@ impl Agents {
         self.constructors.insert(name, Box::new(constructor));
         self
     }
+
+    /// The agents' names: the first registered, then the others by name.
+    fn names(&self) -> Vec<String> {
+        let others = self.constructors.keys().filter(|name| self.first.as_ref() != Some(*name));
+        self.first.iter().chain(others).cloned().collect()
+    }
 }
 
 /// The threads a daemon serves, kept in its store, and the agents it can start them on.
 pub(crate) struct Daemon {
     agents: Agents,
     store: Store,
+    /// Held while a thread joins it and while the list is taken, so that a client that asks for the list is told
+    /// of every thread, as it stands or as it joins.
     threads: Mutex<HashMap<ThreadId, Arc<Thread>>>,
+    list: Listing,
 }
 
 impl Daemon {
@@ -47,6 +60,7 @@ impl Daemon {
     /// runtime; the error is the failure to list the store's threads.
     pub(crate) fn open(store: Store, agents: Agents) -> io::Result<Self> {
         let mut threads = HashMap::new();
+        let (list, _) = broadcast::channel(LIST_BACKLOG);
         for id in store.thread_ids()? {
             let mut stored = match store.load(id) {
                 Ok(stored) => stored,
@@ -63,9 +77,9 @@ impl Daemon {
                 continue;
             };
             let agent = constructor(Path::new(&stored.thread.folder), stored.kept.take());
-            threads.insert(id, Arc::new(Thread::start(stored, store.clone(), agent)));
+            threads.insert(id, Arc::new(Thread::start(stored, store.clone(), agent, list.clone())));
         }
-        Ok(Self { agents, store, threads: Mutex::new(threads) })
+        Ok(Self { agents, store, threads: Mutex::new(threads), list })
     }
 
     /// Starts a thread on the agent registered as `agent`, or on the first registered if `agent` is `None`, working
@@ -85,14 +99,35 @@ impl Daemon {
             .map_err(io::Error::other)
             .flatten()
             .map_err(|error| format!("the daemon cannot keep a new thread: {error}"))?;
-        let id = stored.thread.id;
-        let thread = Arc::new(Thread::start(stored, self.store.clone(), constructor(Path::new(&folder), None)));
-        self.lock().insert(id, thread.clone());
+        let (id, agent) = (stored.thread.id, constructor(Path::new(&folder), None));
+        let mut threads = self.lock();
+        let thread = Arc::new(Thread::start(stored, self.store.clone(), agent, self.list.clone()));
+        threads.insert(id, thread.clone());
         Ok(thread)
     }
 
     pub(crate) fn thread(&self, id: ThreadId) -> Option<Arc<Thread>> {
         self.lock().get(&id).cloned()
+    }
+
+    /// The names of the agents threads start on, the first being the one a start that names none is on.
+    pub(crate) fn agents(&self) -> Vec<String> {
+        self.agents.names()
+    }
+
+    /// Every thread's summary, in increasing order of id, and every summary sent from then on: each thread's that
+    /// starts, and each thread's whose summary changes. A summary may come again unchanged, but never after a later
+    /// one of its thread's, so a list that takes each as it comes ends as every thread stands.
+    pub(crate) fn list(&self) -> (Vec<ThreadSummary>, broadcast::Receiver<ThreadSummary>) {
+        let threads = self.lock();
+        // Each summary is held as the list is followed, so that each change is either in the summary read or among
+        // those that follow it, never both.
+        let held: Vec<HeldSummary> = threads.values().map(|thread| thread.hold_summary()).collect();
+        let changes = self.list.subscribe();
+        let mut summaries: Vec<ThreadSummary> = held.iter().map(|held| held.summary().clone()).collect();
+        drop(held);
+        summaries.sort_unstable_by_key(|summary| summary.id.0);
+        (summaries, changes)
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<ThreadId, Arc<Thread>>> {
@@ -113,4 +148,168 @@ fn resolve_folder(folder: &str) -> Result<String, String> {
         return Err(format!("{folder} is not a folder"));
     }
     resolved.into_os_string().into_string().map_err(|_| format!("the folder {folder} has a name that is not UTF-8"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::{Start, Turn, TurnFuture};
+    use crate::store::tests::TestDirectory;
+    use crate::test_agent::TestAgent;
+    use nullcode_protocol::ThreadState;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// A client that takes the list as a thread starts is told of that thread, in the list or after it, so that a
+    /// list followed from any moment holds every thread there is.
+    #[test]
+    fn a_list_taken_as_a_thread_starts_is_told_of_that_thread() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
+        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents).unwrap();
+        let folder = directory.0.to_str().unwrap();
+        // A thread joins in a window of a few instructions, which a list taken over and over meets in enough rounds.
+        for round in 0..100 {
+            let taking = AtomicBool::new(true);
+            let (started, taken) = std::thread::scope(|scope| {
+                let lister = scope.spawn(|| {
+                    let mut taken = Vec::new();
+                    while taking.load(Ordering::Relaxed) {
+                        // Each round starts one thread more, so a list holds this round's when it is one longer.
+                        let (threads, changes) = daemon.list();
+                        taken.push((threads.len() > round, changes));
+                    }
+                    taken
+                });
+                let started = runtime.block_on(daemon.start(None, folder)).unwrap().id();
+                taking.store(false, Ordering::Relaxed);
+                (started, lister.join().unwrap())
+            });
+
+            for (holds_it, mut changes) in taken {
+                let told =
+                    holds_it || std::iter::from_fn(|| changes.try_recv().ok()).any(|thread| thread.id == started);
+                assert!(told, "round {round}: a list taken as thread {} started was never told of it", started.0);
+            }
+        }
+    }
+
+    /// An agent whose every turn ends at once, having done nothing.
+    struct Quiet;
+
+    impl Agent for Quiet {
+        fn run_turn<'a>(&'a mut self, _start: Start<'a>, _turn: &'a mut Turn) -> TurnFuture<'a> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// A client that takes the list as a thread changes ends, once it has taken every change after the list, with
+    /// the thread as it stands, never as it stood before a change it was not told of.
+    #[test]
+    fn a_list_taken_as_a_thread_changes_ends_with_the_thread_as_it_stands() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let agents = Agents::new().register("quiet", |_, _| -> Box<dyn Agent> { Box::new(Quiet) });
+        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents).unwrap();
+        let thread = runtime.block_on(daemon.start(None, directory.0.to_str().unwrap())).unwrap();
+        // Each turn changes the thread to working and back to idle, in a window of a few instructions that lists
+        // taken over and over, by several clients at once, meet in enough turns.
+        const LISTERS: usize = 4;
+        for turn in 0..2000 {
+            let (taking, listing) = (AtomicBool::new(true), Barrier::new(LISTERS + 1));
+            let taken: Vec<_> = std::thread::scope(|scope| {
+                let listers: Vec<_> = (0..LISTERS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            listing.wait();
+                            let mut taken = Vec::new();
+                            while taking.load(Ordering::Relaxed) {
+                                taken.push(daemon.list());
+                            }
+                            taken
+                        })
+                    })
+                    .collect();
+                listing.wait();
+                thread.send(format!("message {turn}"));
+                let ended = Instant::now() + Duration::from_secs(10);
+                while thread.hold_summary().summary().state != ThreadState::Idle {
+                    assert!(Instant::now() < ended, "turn {turn} did not end within ten seconds");
+                    std::thread::yield_now();
+                }
+                taking.store(false, Ordering::Relaxed);
+                listers.into_iter().flat_map(|lister| lister.join().unwrap()).collect()
+            });
+
+            let now = thread.hold_summary().summary().clone();
+            for (threads, mut changes) in taken {
+                let mut last = threads.into_iter().next_back();
+                while let Ok(change) = changes.try_recv() {
+                    last = Some(change);
+                }
+                assert_eq!(last.as_ref(), Some(&now), "turn {turn}: a list ended with the thread as it stood before");
+            }
+        }
+    }
+
+    /// A list taken as a thread changes is never told of a summary older than one it has: what it takes, the list
+    /// and then each change, follows the thread forward.
+    #[test]
+    fn a_list_taken_as_a_thread_changes_is_never_told_of_it_as_it_stood_before() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let agents = Agents::new().register("quiet", |_, _| -> Box<dyn Agent> { Box::new(Quiet) });
+        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents).unwrap();
+        const LISTERS: usize = 4;
+        for round in 0..500 {
+            // A new thread's summaries each differ from the last: untitled and idle, working on its first message,
+            // and idle under that message's title.
+            let thread = runtime.block_on(daemon.start(None, directory.0.to_str().unwrap())).unwrap();
+            let title = format!("message {round}");
+            let (taking, listing) = (AtomicBool::new(true), Barrier::new(LISTERS + 1));
+            let taken: Vec<_> = std::thread::scope(|scope| {
+                let listers: Vec<_> = (0..LISTERS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            listing.wait();
+                            let mut taken = Vec::new();
+                            while taking.load(Ordering::Relaxed) {
+                                taken.push(daemon.list());
+                            }
+                            taken
+                        })
+                    })
+                    .collect();
+                listing.wait();
+                thread.send(title.clone());
+                let ended = Instant::now() + Duration::from_secs(10);
+                while thread.hold_summary().summary().state != ThreadState::Idle {
+                    assert!(Instant::now() < ended, "round {round}: the turn did not end within ten seconds");
+                    std::thread::yield_now();
+                }
+                taking.store(false, Ordering::Relaxed);
+                listers.into_iter().flat_map(|lister| lister.join().unwrap()).collect()
+            });
+
+            let stage = |summary: &ThreadSummary| match (summary.title.is_empty(), summary.state) {
+                (true, _) => 0,
+                (false, ThreadState::Working) => 1,
+                (false, _) => 2,
+            };
+            for (threads, mut changes) in taken {
+                let mut seen: Vec<_> = threads.iter().filter(|listed| listed.id == thread.id()).map(stage).collect();
+                while let Ok(change) = changes.try_recv() {
+                    if change.id == thread.id() {
+                        seen.push(stage(&change));
+                    }
+                }
+                assert!(seen.is_sorted(), "round {round}: a list was told of the thread going back: {seen:?}");
+            }
+        }
+    }
 }
