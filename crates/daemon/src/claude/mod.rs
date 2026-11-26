@@ -174,6 +174,7 @@ impl ClaudeAgent {
                 Vec::new()
             });
             for step in steps {
+                answered |= step.answers();
                 match step {
                     Step::Start { key, kind, text } => {
                         items.insert(key, turn.start_item(kind, &text));
@@ -218,13 +219,12 @@ impl ClaudeAgent {
                     Step::Skipped(what) => eprintln!("nullcoded: skipped {what} from Claude's adapter"),
                 }
             }
-            answered = true;
         }
     }
 }
 
-/// A turn whose adapter stopped before Claude ended it: why, and whether the adapter had written anything for it
-/// before it said it stopped.
+/// A turn whose adapter stopped before Claude ended it: why, and whether anything that can only answer the message
+/// had come back for it.
 struct Unfinished {
     why: TurnFailed,
     answered: bool,

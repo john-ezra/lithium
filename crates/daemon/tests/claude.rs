@@ -545,6 +545,36 @@ async fn an_adapter_that_ends_between_turns_is_replaced_before_the_next_message_
     }
 }
 
+/// An adapter may report its failure only after the next message was written to it, too late to be replaced first.
+/// Lines that belong to no turn are no answer to the message, so the turn fails as one its adapter stopped before
+/// answering, never with the failure, which may be about the turn before; and the message is not sent again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_adapter_that_fails_after_the_message_is_written_fails_the_turn_as_unanswered() {
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    let first = vec![reply("One"), vec![status(), failure()]];
+    start_daemon(&path, scripted(vec![first, vec![reply("Two")]], given.clone()));
+
+    let prompts = ["First", "Second", "Third"].map(str::to_owned);
+    let (thread, _) = converse(&path.0, &prompts).await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "One", false),
+            (UserMessage, "Second", false),
+            (Failure, UNANSWERED, false),
+            (UserMessage, "Third", false),
+            (AssistantText, "Two", false),
+        ]
+    );
+    let user =
+        |text: &str| json!({"type": "user", "message": {"role": "user", "content": text}, "parent_tool_use_id": null});
+    let launches = given.lock().unwrap().clone();
+    assert_eq!(launches, [vec![options(None), user("First"), user("Second")], vec![options(Some("s")), user("Third")]]);
+}
+
 /// A new adapter that stops before answering the message it was started for may also have passed it on, and what
 /// it says of why can only be about this turn.
 #[tokio::test(flavor = "multi_thread")]

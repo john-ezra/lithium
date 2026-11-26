@@ -46,6 +46,14 @@ pub enum Step {
     Skipped(String),
 }
 
+impl Step {
+    /// Whether the step can only come in answer to the message the turn is for: not the session's identifier, which
+    /// an adapter may report whenever it likes, nor a part passed over, nor the adapter's own failure.
+    pub fn answers(&self) -> bool {
+        !matches!(self, Step::Session(_) | Step::Skipped(_) | Step::AdapterFailed(_))
+    }
+}
+
 /// The translation of one turn: feed it each line the adapter writes, in order.
 #[derive(Default)]
 pub struct Translator {
