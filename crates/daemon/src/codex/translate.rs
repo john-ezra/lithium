@@ -2,7 +2,7 @@
 //! items. Nothing here reads or writes the pipes, so a session's notifications can be checked in order, alone.
 
 use super::protocol::{
-    CommandAction, FileChange, ItemNotification, McpContent, Notification, RequestId, ThreadItem, ToolStatus, Turn,
+    CommandAction, FileChange, ItemNotification, McpResult, Notification, RequestId, ThreadItem, ToolStatus, Turn,
     TurnStatus,
 };
 use nullcode_protocol::ItemKind;
@@ -269,14 +269,7 @@ fn contents(item: &ThreadItem) -> Vec<String> {
         }
         ThreadItem::FileChange { changes, .. } => changes_text(changes),
         ThreadItem::McpToolCall { result, error, .. } => {
-            let mut contents: Vec<String> = result
-                .iter()
-                .flat_map(|result| &result.content)
-                .filter_map(|content| match content {
-                    McpContent::Text { text } => Some(text.clone()),
-                    McpContent::Other => None,
-                })
-                .collect();
+            let mut contents: Vec<String> = result.iter().flat_map(McpResult::texts).map(str::to_owned).collect();
             contents.extend(error.iter().map(|error| error.message.clone()));
             contents
         }
@@ -456,6 +449,67 @@ mod tests {
                 Step::Attach { key: "e".to_owned(), content: "/work/a.txt\nnew\n".to_owned() },
                 Step::Attach { key: "e".to_owned(), content: "/work/b.txt\nold\n".to_owned() },
                 complete("e")
+            ]
+        );
+    }
+
+    /// An MCP tool call shows as the server and the tool, and ends holding the text the tool returned, or failed,
+    /// holding why; blocks that are not text are left out.
+    #[test]
+    fn an_mcp_tool_call_shows_its_server_and_tool_and_ends_holding_its_text_or_why_it_failed() {
+        let call = |status: &str, result: Value, error: Value| {
+            json!({
+                "type": "mcpToolCall", "id": "m", "server": "docs", "tool": "search", "arguments": {"q": "rust"},
+                "status": status, "result": result, "error": error
+            })
+        };
+        let found = json!({"content": [{"type": "text", "text": "Found"}, {"type": "image", "data": "", "mimeType": "image/png"}]});
+        let mut translator = named();
+        let steps = read_all(
+            &mut translator,
+            vec![
+                item("item/started", call("inProgress", Value::Null, Value::Null)),
+                item("item/completed", call("completed", found, Value::Null)),
+            ],
+        );
+        assert_eq!(
+            steps,
+            [
+                start("m", ItemKind::ToolCall, "docs/search"),
+                Step::Attach { key: "m".to_owned(), content: "Found".to_owned() },
+                complete("m")
+            ]
+        );
+
+        let steps =
+            named().read(item("item/completed", call("failed", Value::Null, json!({"message": "No such page."}))));
+        assert_eq!(
+            steps,
+            [
+                start("m", ItemKind::ToolCall, "docs/search"),
+                Step::Attach { key: "m".to_owned(), content: "No such page.".to_owned() },
+                Step::Fail { key: "m".to_owned() }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_web_search_shows_what_it_searched_for_and_an_image_view_the_image_it_looked_at() {
+        let search = json!({"type": "webSearch", "id": "w", "query": "rust edition", "action": null});
+        let view = json!({"type": "imageView", "id": "i", "path": "/work/a.png"});
+        let mut translator = named();
+        let steps = read_all(
+            &mut translator,
+            vec![item("item/started", search.clone()), item("item/completed", search), item("item/completed", view)],
+        );
+
+        assert_eq!(
+            steps,
+            [
+                start("w", ItemKind::ToolCall, "Search rust edition"),
+                complete("w"),
+                start("i", ItemKind::ToolCall, "View /work/a.png"),
+                complete("i")
             ]
         );
     }

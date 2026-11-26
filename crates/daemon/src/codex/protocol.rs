@@ -530,19 +530,15 @@ pub struct FileChange {
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 pub struct McpResult {
-    pub content: Vec<McpContent>,
+    /// The tool's content blocks, which the schema leaves open, and of which Null Code keeps text.
+    pub content: Vec<serde_json::Value>,
 }
 
-/// An MCP tool's content block, of which Null Code keeps text.
-#[derive(Debug, Deserialize)]
-#[cfg_attr(test, derive(Serialize))]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub enum McpContent {
-    Text {
-        text: String,
-    },
-    #[serde(other)]
-    Other,
+impl McpResult {
+    /// The text of each block of text, in order.
+    pub fn texts(&self) -> impl Iterator<Item = &str> {
+        self.content.iter().filter(|block| block["type"] == "text").filter_map(|block| block["text"].as_str())
+    }
 }
 
 /// Definitions `v2/AgentMessageDeltaNotification` and `v2/ReasoningSummaryTextDeltaNotification`.
@@ -601,10 +597,11 @@ mod tests {
     }
 
     /// Whether a value is what Codex writes, so that only what Null Code reads of it need be there, or what Null
-    /// Code writes, which must hold everything the schema requires.
+    /// Code writes, which must hold everything the schema requires. A value read may be asked of one member alone,
+    /// by its path, whether the schema requires it.
     #[derive(Clone, Copy, PartialEq)]
-    enum Direction {
-        Read,
+    enum Direction<'p> {
+        Read(Option<&'p str>),
         Written,
     }
 
@@ -666,17 +663,22 @@ mod tests {
         for union in ["anyOf", "oneOf"] {
             let Some(branches) = schema.get(union).and_then(Value::as_array) else { continue };
             let mut failures = Vec::new();
-            let mut matched = false;
+            let mut matched = 0;
             for branch in branches {
                 match fits(root, branch, value, direction, path) {
                     Ok(names) => {
-                        matched = true;
+                        matched += 1;
                         known.add(names);
                     }
                     Err(failure) => failures.push(failure),
                 }
             }
-            if !matched {
+            // What Null Code reads holds only what it reads, which may fit several branches; whether a branch lets
+            // what it reads be absent or null is what `read_check` asks.
+            if union == "oneOf" && direction == Direction::Written && matched > 1 {
+                return Err(format!("{path}: matches {matched} branches of a oneOf, which must match one alone"));
+            }
+            if matched == 0 {
                 // The branch whose tag the value carries says best why it does not match.
                 let tagged = branches.iter().zip(&failures).find(|(branch, _)| {
                     ["type", "method"].iter().any(|tag| {
@@ -738,12 +740,14 @@ mod tests {
                     (None, None) => {}
                 }
             }
-            if direction == Direction::Written {
-                for required in schema.get("required").and_then(Value::as_array).into_iter().flatten() {
-                    let required = required.as_str().unwrap();
-                    if !members.contains_key(required) {
-                        return Err(format!("{path}: the schema requires {required}, which is not written"));
-                    }
+            for required in schema.get("required").and_then(Value::as_array).into_iter().flatten() {
+                let required = required.as_str().unwrap();
+                let asked = match direction {
+                    Direction::Written => true,
+                    Direction::Read(focus) => focus == Some(format!("{path}.{required}").as_str()),
+                };
+                if asked && !members.contains_key(required) {
+                    return Err(format!("{path}: the schema requires {required}, which is not there"));
                 }
             }
         }
@@ -755,14 +759,13 @@ mod tests {
         Ok(known)
     }
 
-    /// Checks `value` against the definition `name` of the schema, collecting the failure in `failures`.
-    fn holds(failures: &mut Vec<String>, name: &str, value: &Value, direction: Direction) {
-        let root = schema();
+    /// Checks `value` against the definition `name` of the schema `root`, collecting the failure in `failures`.
+    fn holds(root: &Value, failures: &mut Vec<String>, name: &str, value: &Value, direction: Direction) {
         let Some(definition) = root.pointer(&format!("/definitions/{name}")) else {
             failures.push(format!("{name} is not in the schema; add it to examples/codex-schema.rs"));
             return;
         };
-        if let Err(failure) = check(&root, definition, value, direction, name) {
+        if let Err(failure) = check(root, definition, value, direction, name) {
             failures.push(failure);
         }
     }
@@ -814,15 +817,92 @@ mod tests {
         written
     }
 
+    /// How Null Code reads a line of a message: what it read, written again as the test-only `Serialize` writes it,
+    /// or why it could not.
+    type Reader = fn(&str) -> Result<Value, String>;
+
+    /// A line read as Null Code reads what Codex writes, through [`Incoming::read`].
+    fn incoming(line: &str) -> Result<Value, String> {
+        match Incoming::read(line) {
+            Ok(Incoming::Request { id, request }) => {
+                let mut read = value(request);
+                read["id"] = value(id);
+                Ok(read)
+            }
+            Ok(Incoming::Notification(notification)) => Ok(value(notification)),
+            Ok(response) => Err(format!("read as {response:?}")),
+            Err(unreadable) => Err(format!("{unreadable:?}")),
+        }
+    }
+
+    /// A line read as Null Code reads an answer, or a part of a message, of the type `T`.
+    fn typed<T: DeserializeOwned + Serialize>(line: &str) -> Result<Value, String> {
+        serde_json::from_str::<T>(line).map(value).map_err(|error| error.to_string())
+    }
+
+    /// Every member within `value`, at `path` as `check` names it and `pointer` points to it: the pointer to the
+    /// object that holds it, its name, and its path.
+    fn members(value: &Value, pointer: &str, path: &str, found: &mut Vec<(String, String, String)>) {
+        match value {
+            Value::Object(members) => {
+                for (name, member) in members {
+                    let inner = format!("{pointer}/{}", name.replace('~', "~0").replace('/', "~1"));
+                    found.push((pointer.to_owned(), name.clone(), format!("{path}.{name}")));
+                    self::members(member, &inner, &format!("{path}.{name}"), found);
+                }
+            }
+            Value::Array(values) => {
+                for (index, item) in values.iter().enumerate() {
+                    self::members(item, &format!("{pointer}/{index}"), &format!("{path}[{index}]"), found);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Checks `line`, a message of the definition `name` that Null Code reads with `reader`, against `root`: that the
+    /// schema has every member of it, that the real reader reads it back as it was written, and that wherever the
+    /// schema lets one of its members be absent or null, Null Code still reads the message.
+    fn read_check(root: &Value, failures: &mut Vec<String>, name: &str, line: &Value, reader: Reader) {
+        holds(root, failures, name, line, Direction::Read(None));
+        match reader(&line.to_string()) {
+            Ok(read) if read == *line => {}
+            Ok(read) => failures.push(format!("{name}: {line} reads back as {read}")),
+            Err(why) => failures.push(format!("{name}: {line} cannot be read: {why}")),
+        }
+        let Some(definition) = root.pointer(&format!("/definitions/{name}")) else { return };
+        let mut found = Vec::new();
+        members(line, "", name, &mut found);
+        for (holder, member, path) in found {
+            let mut absent = line.clone();
+            absent.pointer_mut(&holder).and_then(Value::as_object_mut).unwrap().remove(&member);
+            let mut null = line.clone();
+            null.pointer_mut(&holder).and_then(Value::as_object_mut).unwrap()[&member] = Value::Null;
+            for (mutant, how) in [(absent, "absent"), (null, "null")] {
+                let allowed = check(root, definition, &mutant, Direction::Read(Some(&path)), name).is_ok();
+                if allowed && let Err(why) = reader(&mutant.to_string()) {
+                    failures
+                        .push(format!("{path}: the schema lets it be {how}, and Null Code cannot read it so: {why}"));
+                }
+            }
+        }
+    }
+
     /// Every message Null Code reads, with every member it reads, of every kind and status it tells apart.
-    fn read() -> Vec<(&'static str, Value)> {
+    fn read() -> Vec<(&'static str, Value, Reader)> {
         let turn = || "turn".to_owned();
-        let mut read = vec![
-            ("InitializeResponse", value(InitializeResponse { user_agent: "nullcode/0.172.0 (Linux)".to_owned() })),
-            ("v2/TurnStartResponse", value(TurnStartResponse { turn: TurnRef { id: turn() } })),
+        let user_agent = "nullcode/0.172.0 (Linux)".to_owned();
+        let mut read: Vec<(&str, Value, Reader)> = vec![
+            ("InitializeResponse", value(InitializeResponse { user_agent }), typed::<InitializeResponse>),
+            (
+                "v2/TurnStartResponse",
+                value(TurnStartResponse { turn: TurnRef { id: turn() } }),
+                typed::<TurnStartResponse>,
+            ),
         ];
         for name in ["v2/ThreadStartResponse", "v2/ThreadResumeResponse"] {
-            read.push((name, value(ThreadResponse { thread: ThreadRef { id: "thread".to_owned() } })));
+            let response = ThreadResponse { thread: ThreadRef { id: "thread".to_owned() } };
+            read.push((name, value(response), typed::<ThreadResponse>));
         }
         let reason = || Some("Codex's reason".to_owned());
         let requests = [
@@ -848,7 +928,7 @@ mod tests {
         for request in requests {
             let mut line = value(request);
             line["id"] = json!(0);
-            read.push(("ServerRequest", line));
+            read.push(("ServerRequest", line, incoming));
         }
         let mut items = vec![
             ThreadItem::AgentMessage { id: "item".to_owned(), text: "Hi".to_owned() },
@@ -877,7 +957,7 @@ mod tests {
                 server: "docs".to_owned(),
                 tool: "search".to_owned(),
                 status: *status,
-                result: Some(McpResult { content: vec![McpContent::Text { text: "Found".to_owned() }] }),
+                result: Some(McpResult { content: vec![json!({"type": "text", "text": "Found"})] }),
                 error: Some(TurnError { message: "Failed".to_owned() }),
             });
         }
@@ -920,7 +1000,9 @@ mod tests {
         for request_id in [RequestId::Number(0), RequestId::Text("zero".to_owned())] {
             notifications.push(value(Notification::ServerRequestResolved(ResolvedNotification { request_id })));
         }
-        read.extend(notifications.into_iter().map(|notification| ("ServerNotification", notification)));
+        read.extend(
+            notifications.into_iter().map(|notification| ("ServerNotification", notification, incoming as Reader)),
+        );
         read
     }
 
@@ -929,13 +1011,11 @@ mod tests {
     /// apart.
     #[test]
     fn every_message_null_code_speaks_is_held_to_codexs_schema() {
-        let mut failures = Vec::new();
+        let (root, mut failures) = (schema(), Vec::new());
         for (name, value) in written() {
-            holds(&mut failures, name, &value, Direction::Written);
+            holds(&root, &mut failures, name, &value, Direction::Written);
         }
-        for (name, value) in read() {
-            holds(&mut failures, name, &value, Direction::Read);
-        }
+        failures.extend(read_failures(&root));
         assert!(failures.is_empty(), "the types no longer match Codex's schema:\n{}", failures.join("\n"));
     }
 
@@ -957,22 +1037,32 @@ mod tests {
             (
                 "ServerNotification",
                 started(json!({"type": "agentMessage", "id": "a", "txt": "Hi"})),
-                Direction::Read,
+                Direction::Read(None),
                 "ServerNotification.params.item.txt: the schema has no such member",
             ),
             (
                 "ServerNotification",
                 started(json!({"type": "agentMessage", "id": "a", "text": 7})),
-                Direction::Read,
+                Direction::Read(None),
                 "ServerNotification.params.item.text: 7 is not of type",
             ),
-            ("ServerNotification", started(json!({"type": "dream", "id": "a"})), Direction::Read, "matches none of"),
-            ("ServerNotification", json!({"method": "turn/dreamt", "params": {}}), Direction::Read, "matches none of"),
+            (
+                "ServerNotification",
+                started(json!({"type": "dream", "id": "a"})),
+                Direction::Read(None),
+                "matches none of",
+            ),
+            (
+                "ServerNotification",
+                json!({"method": "turn/dreamt", "params": {}}),
+                Direction::Read(None),
+                "matches none of",
+            ),
             (
                 "ClientRequest",
                 json!({"id": 1, "method": "turn/interrupt", "params": {"threadId": "t"}}),
                 Direction::Written,
-                "ClientRequest.params: the schema requires turnId",
+                "ClientRequest.params: the schema requires turnId, which is not there",
             ),
             (
                 "CommandExecutionRequestApprovalResponse",
@@ -983,9 +1073,58 @@ mod tests {
         ];
         for (name, value, direction, why) in cases {
             let mut failures = Vec::new();
-            holds(&mut failures, name, &value, direction);
+            holds(&schema(), &mut failures, name, &value, direction);
             assert!(matches!(&failures[..], [failure] if failure.contains(why)), "{value}: {failures:?}");
         }
+    }
+
+    /// The failures of every message Null Code reads, held to `root`.
+    fn read_failures(root: &Value) -> Vec<String> {
+        let mut failures = Vec::new();
+        for (name, line, reader) in read() {
+            read_check(root, &mut failures, name, &line, reader);
+        }
+        failures
+    }
+
+    /// The schema with its `agentMessage` item changed by `change`.
+    fn with_agent_message(change: impl FnOnce(&mut Value, &mut Vec<Value>)) -> Value {
+        let mut root = schema();
+        let branches = root.pointer_mut("/definitions/v2/ThreadItem/oneOf").and_then(Value::as_array_mut).unwrap();
+        let index =
+            branches.iter().position(|branch| branch["properties"]["type"]["enum"][0] == "agentMessage").unwrap();
+        let mut branch = branches[index].clone();
+        let mut added = Vec::new();
+        change(&mut branch, &mut added);
+        branches[index] = branch;
+        branches.extend(added);
+        root
+    }
+
+    /// A schema that lets a member Null Code reads be null, or absent, or that gives a kind of message Null Code reads
+    /// a second shape without it, is one Null Code cannot follow, so the check fails against it.
+    #[test]
+    fn the_check_fails_where_codex_may_leave_out_what_null_code_reads() {
+        let nullable = with_agent_message(|branch, _| branch["properties"]["text"]["type"] = json!(["string", "null"]));
+        let optional = with_agent_message(|branch, _| {
+            branch["required"].as_array_mut().unwrap().retain(|name| name != "text");
+        });
+        let second = with_agent_message(|branch, added| {
+            let mut without = branch.clone();
+            without["properties"].as_object_mut().unwrap().remove("text");
+            without["required"].as_array_mut().unwrap().retain(|name| name != "text");
+            added.push(without);
+        });
+        let missed: Vec<_> = [(nullable, "null"), (optional, "absent"), (second, "absent")]
+            .into_iter()
+            .filter(|(schema, why)| {
+                !read_failures(schema)
+                    .iter()
+                    .any(|failure| failure.contains("params.item.text") && failure.contains(why))
+            })
+            .map(|(_, why)| why)
+            .collect();
+        assert!(missed.is_empty(), "the check let these through: {missed:?}");
     }
 
     #[test]
