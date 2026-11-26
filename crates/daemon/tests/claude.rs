@@ -3,9 +3,9 @@
 
 mod client;
 
-use ItemKind::{AssistantText, Failure, Interruption, Thinking, ToolCall, UserMessage};
+use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Thinking, ToolCall, UserMessage};
 use client::{Client, Run, SocketPath, temp_folder};
-use nullcode_protocol::{Attachment, ClientMessage, ItemId, ItemKind, ItemState, Thread, ThreadEvent};
+use nullcode_protocol::{Answer, Attachment, ClientMessage, ItemId, ItemKind, ItemState, Thread, ThreadEvent};
 use nullcoded::{Adapter, Agents, Claude};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -79,12 +79,27 @@ fn conversation(thread: &Thread) -> Vec<(ItemKind, &str, bool)> {
 /// A session recorded at the level of the SDK's messages.
 struct Recording {
     /// The lines the recording's client sent after the options, in order, as the daemon writes them: its user
-    /// messages, without any identifier it chose for them, and its interrupts.
+    /// messages, without any identifier it chose for them, its interrupts, and its answers to permission requests,
+    /// as Null Code answers.
     sent: Vec<Value>,
     /// For each adapter process in turn, for each line it was sent after the options, the lines it wrote in answer,
     /// exactly as recorded.
     processes: Vec<Vec<Vec<String>>>,
 }
+
+/// T3 Code's line for a request of the SDK's permission callback.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PermissionRequestFrame<'a> {
+    tool_name: &'a str,
+    #[serde(borrow)]
+    input: &'a RawValue,
+    #[serde(borrow)]
+    options: &'a RawValue,
+}
+
+/// The message Null Code's answer carries when the user denies a request.
+const DENIED: &str = "The user denied permission to use this tool.";
 
 #[derive(Deserialize)]
 struct TranscriptLine<'a> {
@@ -102,6 +117,7 @@ impl Recording {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude").join(path);
         let transcript = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         let mut recording = Self { sent: Vec::new(), processes: Vec::new() };
+        let mut requests = 0;
         for line in transcript.lines() {
             let line: TranscriptLine = serde_json::from_str(line).unwrap();
             let frame = line.frame.map(RawValue::get);
@@ -116,6 +132,28 @@ impl Recording {
                 }
                 ("expect_outbound", "query.interrupt") => {
                     recording.sent.push(json!({"type": "interrupt"}));
+                    recording.processes.last_mut().unwrap().push(Vec::new());
+                }
+                ("emit_inbound", "permission.request") => {
+                    let request: PermissionRequestFrame = serde_json::from_str(frame.unwrap()).unwrap();
+                    requests += 1;
+                    // Written out, so that the input keeps the order of its fields.
+                    let line = format!(
+                        r#"{{"type":"permission_request","id":{requests},"tool_name":{},"input":{},"options":{}}}"#,
+                        json!(request.tool_name),
+                        request.input.get(),
+                        request.options.get()
+                    );
+                    let turns = recording.processes.last_mut().unwrap();
+                    turns.last_mut().unwrap().push(line);
+                }
+                ("expect_outbound", "permission.response") => {
+                    let response: Value = serde_json::from_str(frame.unwrap()).unwrap();
+                    let result = match response["result"]["behavior"].as_str().unwrap() {
+                        "allow" => json!({"behavior": "allow", "updatedInput": response["result"]["updatedInput"]}),
+                        _ => json!({"behavior": "deny", "message": DENIED}),
+                    };
+                    recording.sent.push(json!({"type": "permission_result", "id": requests, "result": result}));
                     recording.processes.last_mut().unwrap().push(Vec::new());
                 }
                 ("emit_inbound", _) => {
@@ -366,6 +404,71 @@ async fn a_recorded_interrupt_mid_tool_call_ends_the_turn_and_the_next_message_r
     let launches = given.lock().unwrap().clone();
     assert_eq!(launches[0][1..], expected, "the daemon's lines differ from the recording's");
     assert_eq!(launches[1], [options(Some("7d29f78b-4ff3-4147-b35f-4d0f89c5d7f5")), user("Next")]);
+}
+
+/// Replays a recording of one turn in which Claude asked permission once, answering the request as `answer`, and
+/// returns the thread, after checking the daemon sent the recording's lines.
+async fn replay_answering(path: &str, answer: Answer) -> Thread {
+    let recording = Recording::read(path);
+    let (prompt, expected) = (recording.prompts().remove(0), recording.sent.clone());
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let socket = SocketPath::new();
+    start_daemon(&socket, scripted(recording.processes, given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&socket.0, "claude", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: prompt }).await;
+    let asked = |thread: &Thread| thread.items.iter().any(|item| item.kind == PermissionRequest);
+    client.follow_until(&mut thread, asked).await;
+    let request = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().id;
+    client.send(ClientMessage::Answer { thread: thread.id, item: request, answer }).await;
+    client.settle(&mut thread).await;
+
+    let launches = given.lock().unwrap().clone();
+    assert_eq!(launches[0][1..], expected, "the daemon's lines differ from the recording's");
+    thread
+}
+
+/// The request shows what Claude asked to do, with its whole input, and holds the answer; allowed, the call runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_request_the_user_allows_lets_the_call_run() {
+    let thread =
+        replay_answering("t3code/tool_call_read_only_on_request/claude_transcript.ndjson", Answer::Allow).await;
+
+    let command = "Bash printf 'codex app-server approval fixture' > .codex-probe-write-action.txt";
+    let conversation = conversation(&thread);
+    let kinds: Vec<_> = conversation.iter().map(|(kind, _, failed)| (*kind, *failed)).collect();
+    assert_eq!(
+        kinds,
+        [
+            (UserMessage, false),
+            (Thinking, false),
+            (ToolCall, false),
+            (PermissionRequest, false),
+            (AssistantText, false)
+        ]
+    );
+    assert_eq!((conversation[2].1, conversation[3].1), (command, command));
+    let request = &thread.items[3];
+    assert_eq!(request.answer, Some(Answer::Allow));
+    let [Attachment::Inline { text, .. }] = &request.attachments[..] else { panic!("{request:#?}") };
+    assert_eq!(
+        text,
+        "command: printf 'codex app-server approval fixture' > .codex-probe-write-action.txt\ndescription: Write \
+         exact text to .codex-probe-write-action.txt"
+    );
+}
+
+/// Denied, the call fails, and Claude carries on in the same turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_request_the_user_denies_fails_the_call_and_claude_carries_on() {
+    let thread = replay_answering("t3code/tool_call_denied_write/claude_transcript.ndjson", Answer::Deny).await;
+
+    let write = "Write /tmp/claude-replay-tool_call_denied_write/.claude-denied-write.txt";
+    assert_eq!(
+        conversation(&thread)[1..],
+        [(ToolCall, write, true), (PermissionRequest, write, false), (AssistantText, "write permission denied", false)]
+    );
+    assert_eq!(thread.items[2].answer, Some(Answer::Deny));
 }
 
 /// The lines of a turn in session `s` that has streamed "Partial" so far.

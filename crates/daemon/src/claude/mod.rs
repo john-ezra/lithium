@@ -8,7 +8,7 @@ mod translate;
 pub use adapter::Adapter;
 
 use crate::agent::{Agent, FromUser, OpenItem, Turn, TurnFailed, TurnFuture};
-use nullcode_protocol::ThreadId;
+use nullcode_protocol::{Answer, ThreadId};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -18,6 +18,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::process::Command;
 use translate::{Step, Translator};
+
+/// What Claude is told when the user denies it permission.
+const DENIED: &str = "The user denied permission to use this tool.";
 
 /// The adapter in this repository.
 const ADAPTER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../adapters/claude/main.js");
@@ -118,7 +121,7 @@ impl ClaudeAgent {
             // As `claude` itself behaves in the folder: its own prompt, and the user's, project's and local settings.
             "systemPrompt": {"type": "preset", "preset": "claude_code"},
             "settingSources": ["user", "project", "local"],
-            // With no permission callback, Claude Code refuses whatever would ask.
+            // Claude Code asks, through the adapter's permission callback, before whatever its settings do not allow.
             "permissionMode": "default",
         });
         if let Some(program) = &self.claude.program {
@@ -158,19 +161,34 @@ impl ClaudeAgent {
     }
 
     /// Reports the turn `adapter`'s lines describe, until Claude ends it, which keeps the adapter for the next turn,
-    /// or the adapter fails, passing on the user's interrupt. Until then the adapter is this future's alone, so that
-    /// dropping the future ends it.
+    /// or the adapter fails, passing on the user's interrupt and answers. Until then the adapter is this future's
+    /// alone, so that dropping the future ends it.
     async fn follow(&mut self, mut adapter: Adapter, turn: &mut Turn) -> Result<(), Unfinished> {
         let mut translator = Translator::default();
         let mut items: HashMap<_, OpenItem> = HashMap::new();
+        // The requests the user has yet to answer: the adapter's id for each, and the input Claude asked to use.
+        let mut asked = HashMap::new();
         let mut answered = false;
         let failed = |why| Unfinished { why: TurnFailed(why), answered: true };
         loop {
             let line = tokio::select! {
                 line = adapter.line() => line,
-                FromUser::Interrupt = turn.from_user() => {
+                action = turn.from_user() => {
+                    let line = match action {
+                        FromUser::Interrupt => json!({"type": "interrupt"}),
+                        FromUser::Answer { request, answer } => {
+                            let Some((id, input)) = asked.remove(&request) else {
+                                continue;
+                            };
+                            let result = match answer {
+                                Answer::Allow => json!({"behavior": "allow", "updatedInput": input}),
+                                Answer::Deny => json!({"behavior": "deny", "message": DENIED}),
+                            };
+                            json!({"type": "permission_result", "id": id, "result": result})
+                        }
+                    };
                     // An adapter that cannot take it has stopped, and its output ends.
-                    let _ = adapter.send(&json!({"type": "interrupt"})).await;
+                    let _ = adapter.send(&line).await;
                     continue;
                 }
             };
@@ -204,13 +222,16 @@ impl ClaudeAgent {
                         }
                     }
                     Step::Attach { key, media_type, content } => {
-                        if let Some(item) = items.get(&key)
-                            && let Err(error) = turn.attach(item, &media_type, content).await
-                        {
-                            // Short text stays in the conversation, which keeping it there cannot fail.
-                            let missing = format!("The daemon could not keep this {media_type}: {error}");
-                            let _ = turn.attach(item, "text/plain", missing.into_bytes()).await;
+                        if let Some(item) = items.get(&key) {
+                            attach(turn, item, &media_type, content).await;
                         }
+                    }
+                    Step::Ask { key, request, text, detail, input } => {
+                        let item = turn.ask(&text);
+                        attach(turn, &item, "text/plain", detail.into_bytes()).await;
+                        asked.insert(item.id(), (request, input));
+                        // Failed if Claude withdraws it, which changes nothing once it is answered.
+                        items.insert(key, item);
                     }
                     Step::Session(session) => {
                         if self.session.as_ref() != Some(&session) {
@@ -229,6 +250,15 @@ impl ClaudeAgent {
                 }
             }
         }
+    }
+}
+
+/// Hands `item` the content, or else says in its place why the daemon could not keep it.
+async fn attach(turn: &mut Turn, item: &OpenItem, media_type: &str, content: Vec<u8>) {
+    if let Err(error) = turn.attach(item, media_type, content).await {
+        // Short text stays in the conversation, which keeping it there cannot fail.
+        let missing = format!("The daemon could not keep this {media_type}: {error}");
+        let _ = turn.attach(item, "text/plain", missing.into_bytes()).await;
     }
 }
 

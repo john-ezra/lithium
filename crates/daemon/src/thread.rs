@@ -1,6 +1,8 @@
 use crate::agent::{self, Agent, Ending, FromUser, Turn, TurnFailed};
 use crate::store::{Journal, Store, StoredThread};
-use nullcode_protocol::{ItemId, ItemKind, ItemState, Thread as Snapshot, ThreadEvent, ThreadId, WaitingMessage};
+use nullcode_protocol::{
+    Answer, ItemId, ItemKind, ItemState, Thread as Snapshot, ThreadEvent, ThreadId, WaitingMessage,
+};
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -26,6 +28,8 @@ enum Inbox {
     MessageWaiting,
     /// The user interrupted the turn that answers this message.
     Interrupt(ItemId),
+    /// The user answered the permission request `item`.
+    Answer { item: ItemId, answer: Answer },
 }
 
 impl Thread {
@@ -65,6 +69,11 @@ impl Thread {
     pub fn interrupt(&self, turn: ItemId) {
         let _ = self.inbox.send(Inbox::Interrupt(turn));
     }
+
+    /// Answers the permission request `item`, if it is still open.
+    pub fn answer(&self, item: ItemId, answer: Answer) {
+        let _ = self.inbox.send(Inbox::Answer { item, answer });
+    }
 }
 
 /// Answers each message that waits in `record`, oldest first, one turn at a time.
@@ -76,7 +85,7 @@ async fn answer(
 ) {
     loop {
         let Some(message) = record.first_waiting() else {
-            // The record says what waits, and an interrupt that arrives with no turn running is of none.
+            // The record says what waits, and an interrupt or an answer that arrives with no turn running is late.
             match inbox.recv().await {
                 Some(_) => continue,
                 None => return,
@@ -132,13 +141,16 @@ async fn run(
                 ));
             }
             Some(received) = inbox.recv() => {
-                if let Inbox::Interrupt(turn) = received
-                    && turn == message
-                    && deadline.is_none()
-                {
-                    deadline = Some(Instant::now() + STOP_WITHIN);
-                    // The turn holds the other end until it ends.
-                    let _ = to_turn.send(FromUser::Interrupt);
+                // The turn holds the other end until it ends.
+                match received {
+                    Inbox::Interrupt(turn) if turn == message && deadline.is_none() => {
+                        deadline = Some(Instant::now() + STOP_WITHIN);
+                        let _ = to_turn.send(FromUser::Interrupt);
+                    }
+                    Inbox::Answer { item, answer } => {
+                        let _ = to_turn.send(FromUser::Answer { request: item, answer });
+                    }
+                    Inbox::MessageWaiting | Inbox::Interrupt(_) => {}
                 }
             }
         }

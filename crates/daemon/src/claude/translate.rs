@@ -29,6 +29,15 @@ pub enum Step {
     Fail {
         key: Key,
     },
+    /// Claude asks the user's permission to use a tool, as the adapter's request `request`: the request is the item
+    /// `key`, which `text` sums up and `detail` gives whole, and `input` is the tool's input as Claude gave it.
+    Ask {
+        key: Key,
+        request: u64,
+        text: String,
+        detail: String,
+        input: serde_json::Value,
+    },
     /// Content for the item, such as what a tool returned.
     Attach {
         key: Key,
@@ -61,6 +70,8 @@ pub struct Translator {
     streaming: Option<Streaming>,
     /// The turn's tool calls, by the id their results name.
     tools: HashMap<String, Key>,
+    /// The turn's permission requests, by the adapter's id for each.
+    requests: HashMap<u64, Key>,
     keys: Keys,
 }
 
@@ -173,6 +184,17 @@ impl Translator {
                 };
                 steps.push(Step::TurnEnded(ended));
             }
+            Message::PermissionRequest { id, tool_name, input } => {
+                let key = self.keys.next();
+                self.requests.insert(id, key);
+                let (text, detail) = (input.summary(tool_name), input.detail());
+                steps.push(Step::Ask { key, request: id, text, detail, input: input.into_value() });
+            }
+            Message::PermissionWithdrawn { id } => {
+                if let Some(key) = self.requests.remove(&id) {
+                    steps.push(Step::Fail { key });
+                }
+            }
             Message::AdapterError { message } => {
                 steps.push(Step::AdapterFailed(format!("Claude's adapter failed: {message}")));
             }
@@ -230,14 +252,10 @@ impl Translator {
             let (kind, text) = match block {
                 ContentBlock::Text { text } => (ItemKind::AssistantText, text),
                 ContentBlock::Thinking { thinking } => (ItemKind::Thinking, thinking),
-                ContentBlock::ToolUse { id, name, input: Gist(gist) } => {
+                ContentBlock::ToolUse { id, name, input } => {
                     let key = self.keys.next();
                     self.tools.insert(id, key);
-                    let text = match gist {
-                        Some(gist) => format!("{name} {gist}"),
-                        None => name,
-                    };
-                    steps.push(Step::Start { key, kind: ItemKind::ToolCall, text });
+                    steps.push(Step::Start { key, kind: ItemKind::ToolCall, text: input.summary(name) });
                     continue;
                 }
                 ContentBlock::Other => continue,
@@ -324,9 +342,17 @@ enum Message {
         #[serde(default)]
         errors: Vec<String>,
     },
-    /// The adapter's own line, not the SDK's.
+    /// The adapter's own lines, not the SDK's.
     AdapterError {
         message: String,
+    },
+    PermissionRequest {
+        id: u64,
+        tool_name: String,
+        input: Input,
+    },
+    PermissionWithdrawn {
+        id: u64,
     },
     #[serde(other)]
     Other,
@@ -385,7 +411,7 @@ enum ContentBlock {
     ToolUse {
         id: String,
         name: String,
-        input: Gist,
+        input: Input,
     },
     #[serde(other)]
     Other,
@@ -513,30 +539,52 @@ fn decode_base64(text: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// What a tool call is about, in one line: the first line of the first text among its input's fields, in the
-/// order the model wrote them. That is the path, command, pattern, or address for most tools, so no tool needs
-/// naming here.
-struct Gist(Option<String>);
+/// A tool's input: its fields in the order the model wrote them.
+struct Input(Vec<(String, serde_json::Value)>);
 
-impl<'de> Deserialize<'de> for Gist {
+impl Input {
+    /// The tool named `name` and what this input of its is about, in one line: the first line of the first text
+    /// among its fields. That is the path, command, pattern, or address for most tools, so no tool needs naming
+    /// here.
+    fn summary(&self, name: String) -> String {
+        let text = self.0.iter().find_map(|(_, value)| value.as_str());
+        match text.and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty())) {
+            Some(gist) => format!("{name} {gist}"),
+            None => name,
+        }
+    }
+
+    /// Each field on lines of its own, as its name and its text, or its JSON if it is not text.
+    fn detail(&self) -> String {
+        let fields = self.0.iter().map(|(name, value)| match value {
+            serde_json::Value::String(text) => format!("{name}: {text}"),
+            value => format!("{name}: {value}"),
+        });
+        fields.collect::<Vec<_>>().join("\n")
+    }
+
+    fn into_value(self) -> serde_json::Value {
+        serde_json::Value::Object(self.0.into_iter().collect())
+    }
+}
+
+impl<'de> Deserialize<'de> for Input {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Fields;
 
         impl<'de> Visitor<'de> for Fields {
-            type Value = Gist;
+            type Value = Input;
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 formatter.write_str("a tool's input")
             }
 
-            fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Gist, A::Error> {
-                let mut gist = None;
-                while let Some((IgnoredAny, value)) = fields.next_entry::<IgnoredAny, serde_json::Value>()? {
-                    if let (None, serde_json::Value::String(text)) = (&gist, value) {
-                        gist = text.lines().map(str::trim).find(|line| !line.is_empty()).map(str::to_owned);
-                    }
+            fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Input, A::Error> {
+                let mut read = Vec::new();
+                while let Some(field) = fields.next_entry()? {
+                    read.push(field);
                 }
-                Ok(Gist(gist))
+                Ok(Input(read))
             }
         }
 
@@ -839,5 +887,27 @@ mod tests {
 
         assert!(translator.read("not json").is_err());
         assert_eq!(translator.read(r#"{"type": "rate_limit_event", "rate_limit_info": {}}"#).unwrap(), []);
+    }
+
+    /// A request reads as its tool call does, with the whole input under it, and a request withdrawn before it is
+    /// answered ends unanswered.
+    #[test]
+    fn a_permission_request_is_asked_with_its_input_whole_and_one_withdrawn_fails() {
+        // Written out, since the fields' order matters, which a JSON object built here would not keep.
+        let input = r#"{"file_path":"/notes.txt","content":"Two\nlines","mode":420}"#;
+        let request =
+            format!(r#"{{"type":"permission_request","id":7,"tool_name":"Write","input":{input},"options":{{}}}}"#);
+        let mut translator = Translator::default();
+
+        let asked = translator.read(&request).unwrap();
+        let withdrawn = translator.read(r#"{"type":"permission_withdrawn","id":7}"#).unwrap();
+
+        let [Step::Ask { key, request: 7, text, detail, input: given }] = &asked[..] else {
+            panic!("not asked: {asked:?}");
+        };
+        assert_eq!(text, "Write /notes.txt");
+        assert_eq!(detail, "file_path: /notes.txt\ncontent: Two\nlines\nmode: 420");
+        assert_eq!(given, &serde_json::from_str::<serde_json::Value>(input).unwrap());
+        assert_eq!(withdrawn, [Step::Fail { key: *key }]);
     }
 }

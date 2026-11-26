@@ -400,6 +400,7 @@ pub(crate) mod tests {
                     text: "Hi".to_owned(),
                     attachments: Vec::new(),
                     state: ItemState::Complete,
+                    answer: None,
                 },
                 Item {
                     id: ItemId(1),
@@ -407,6 +408,7 @@ pub(crate) mod tests {
                     text: "Hello there.".to_owned(),
                     attachments: Vec::new(),
                     state: ItemState::Complete,
+                    answer: None,
                 },
             ],
             waiting: Vec::new(),

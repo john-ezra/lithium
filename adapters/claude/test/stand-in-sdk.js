@@ -1,8 +1,10 @@
 // Stands in for the Agent SDK's query(): it yields the options it was given, then each prompt message back, and
 // {"type":"stand_in_interrupted"} whenever it is interrupted. On a message whose content is "throw" it throws, and on
 // "end" it ends, as a query does once claude exits. On "throw elsewhere" it throws outside the query, as an SDK's own
-// event handler might, with the message's text in the error. As the SDK does, it reads the prompt apart from the
-// query, so a query that ends leaves the prompt being read.
+// event handler might, with the message's text in the error. On "ask" it asks the permission callback, as Claude Code
+// asks before a tool runs, and yields {"type":"stand_in_permission","result":...} with what the callback returned;
+// on "ask and withdraw" it asks and then aborts the request, as when the turn is interrupted. As the SDK does, it
+// reads the prompt apart from the query, so a query that ends leaves the prompt being read.
 export function query({ prompt, options }) {
   const messages = prompt[Symbol.asyncIterator]();
   let interrupt;
@@ -23,6 +25,17 @@ export function query({ prompt, options }) {
       const message = woken.value;
       if (message.message?.content === "throw") throw new Error("the stand-in SDK failed");
       if (message.message?.content === "end") return;
+      if (message.message?.content === "ask") {
+        const asking = { signal: new AbortController().signal, ...ASKING };
+        yield { type: "stand_in_permission", result: await options.canUseTool(TOOL, INPUT, asking) };
+        continue;
+      }
+      if (message.message?.content === "ask and withdraw") {
+        const withdrawing = new AbortController();
+        options.canUseTool(TOOL, INPUT, { signal: withdrawing.signal, ...ASKING });
+        withdrawing.abort();
+        continue;
+      }
       if (message.message?.content === "throw elsewhere") {
         setImmediate(() => {
           throw new Error(`the stand-in SDK could not handle ${JSON.stringify(message)}`);
@@ -34,3 +47,12 @@ export function query({ prompt, options }) {
   conversation.interrupt = async () => interrupt();
   return conversation;
 }
+
+// What the stand-in asks permission for: a tool, its input, and the options the callback is given besides its signal.
+export const TOOL = "Write";
+export const INPUT = { file_path: "/home/someone/project/notes.txt", content: "Two\nlines" };
+export const ASKING = {
+  suggestions: [{ type: "setMode", mode: "acceptEdits", destination: "session" }],
+  displayName: "Write",
+  toolUseID: "toolu_1",
+};

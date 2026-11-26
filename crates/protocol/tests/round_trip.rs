@@ -1,5 +1,5 @@
 use nullcode_protocol::{
-    Attachment, ClientMessage, ContentHash, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Thread,
+    Answer, Attachment, ClientMessage, ContentHash, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Thread,
     ThreadEvent, ThreadId, WaitingMessage, decode, encode,
 };
 use serde::Serialize;
@@ -41,6 +41,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             ItemKind::ToolCall,
             ItemKind::Failure,
             ItemKind::Interruption,
+            ItemKind::PermissionRequest,
         ]
         .into_iter()
         .zip(0..)
@@ -50,6 +51,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             text: text.clone(),
             attachments: if id == 3 { attachments.clone() } else { Vec::new() },
             state: [ItemState::Open, ItemState::Complete, ItemState::Failed][id as usize % 3],
+            answer: (kind == ItemKind::PermissionRequest).then_some(Answer::Deny),
         })
         .collect(),
         waiting: vec![WaitingMessage { id: ItemId(5), text: text.clone() }],
@@ -62,6 +64,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::Send { thread, text: text.clone() });
     round_trip(&ClientMessage::Open { thread });
     round_trip(&ClientMessage::Interrupt { thread, turn: item });
+    round_trip(&ClientMessage::Answer { thread, item, answer: Answer::Allow });
+    round_trip(&ClientMessage::Answer { thread, item, answer: Answer::Deny });
     round_trip(&DaemonMessage::Opened { thread: snapshot.clone() });
     round_trip(&DaemonMessage::Refused { reason: text.clone() });
     round_trip(&DaemonMessage::Snapshot { thread: snapshot });
@@ -75,6 +79,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::AttachmentAdded { item, attachment: attachments[2].clone() },
         ThreadEvent::ItemCompleted { item },
         ThreadEvent::ItemFailed { item },
+        ThreadEvent::Answered { item, answer: Answer::Allow },
         ThreadEvent::TurnCompleted,
     ] {
         round_trip(&DaemonMessage::Event { thread, event });
@@ -171,4 +176,21 @@ fn a_line_that_does_not_decode_is_described_by_how_and_where_it_failed_never_by_
         assert!(!shown.contains("MARKER") && !debugged.contains("MARKER"), "the error quotes the line: {debugged}");
         assert!(shown.ends_with(how), "the error does not say {how:?}: {shown}");
     }
+}
+
+/// A request stays open until it is answered, and then holds the answer, so a client that comes later sees it.
+#[test]
+fn an_answered_request_completes_holding_its_answer() {
+    let mut thread = Thread::new(ThreadId(1), "Test agent", "/");
+    let request = |item: u64| ThreadEvent::ItemStarted {
+        item: ItemId(item),
+        kind: ItemKind::PermissionRequest,
+        text: "Write notes.txt".to_owned(),
+    };
+    for event in [request(0), request(1), ThreadEvent::Answered { item: ItemId(0), answer: Answer::Deny }] {
+        thread.apply(&event);
+    }
+
+    let requests: Vec<_> = thread.items.iter().map(|item| (item.state, item.answer)).collect();
+    assert_eq!(requests, [(ItemState::Complete, Some(Answer::Deny)), (ItemState::Open, None)]);
 }

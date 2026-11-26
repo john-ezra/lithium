@@ -5,19 +5,22 @@ mod client;
 use ItemState::{Complete, Failed};
 use client::{Client, Run, SocketPath, start_daemon, temp_folder};
 use nullcode_protocol::{
-    Attachment, ClientMessage, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Thread, ThreadEvent, ThreadId,
-    decode, encode,
+    Answer, Attachment, ClientMessage, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Thread, ThreadEvent,
+    ThreadId, decode, encode,
 };
-use nullcoded::{Agent, Agents, LocalSocket, REPLY, TestAgent, Turn, TurnFailed, TurnFuture};
+use nullcoded::{Agent, Agents, FromUser, LocalSocket, REPLY, TestAgent, Turn, TurnFailed, TurnFuture};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// The agents most tests serve: `test`, whose test agent waits `piece_delay` before each piece, and `fails` and
-/// `panics`, each a [`Flaky`] agent that breaks as it says.
+/// The agents most tests serve: `test`, whose test agent waits `piece_delay` before each piece; `fails` and
+/// `panics`, each a [`Flaky`] agent that breaks as it says; and `asks` and `asks and leaves`, [`Asking`] agents
+/// that wait for the answer and that do not.
 fn agents(piece_delay: Duration) -> Agents {
     Agents::new()
         .register("test", move |_, _| Box::new(TestAgent::new(piece_delay)))
+        .register("asks", |_, _| Box::new(Asking { waits: true }))
+        .register("asks and leaves", |_, _| Box::new(Asking { waits: false }))
         .register("fails", |folder, _| Box::new(Flaky::new(Break::Fails, folder)))
         .register("panics", |folder, _| Box::new(Flaky::new(Break::Panics, folder)))
         .register("panics at once", |folder, _| Box::new(Flaky::new(Break::PanicsAtOnce, folder)))
@@ -67,8 +70,165 @@ impl Agent for Flaky {
     }
 }
 
+/// An agent that asks to write a file in each turn and, if it `waits`, replies with the answer it was given, or
+/// stops where it is when interrupted; if it does not, it ends the turn at once.
+struct Asking {
+    waits: bool,
+}
+
+impl Agent for Asking {
+    fn run_turn<'a>(&'a mut self, _prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
+        Box::pin(async move {
+            let request = turn.ask("Write notes.txt");
+            if !self.waits {
+                return Ok(());
+            }
+            let answer = loop {
+                match turn.from_user().await {
+                    FromUser::Answer { request: answered, answer } if answered == request.id() => break answer,
+                    FromUser::Answer { .. } => {}
+                    FromUser::Interrupt => return Ok(()),
+                }
+            };
+            let reply = turn.start_item(ItemKind::AssistantText, &format!("{answer:?}"));
+            turn.complete(reply);
+            Ok(())
+        })
+    }
+}
+
+/// The items as kinds, texts, states, and answers.
+fn answered(thread: &Thread) -> Vec<(ItemKind, &str, ItemState, Option<Answer>)> {
+    thread.items.iter().map(|item| (item.kind, item.text.as_str(), item.state, item.answer)).collect()
+}
+
+/// The open permission request of `thread`'s, if it has one.
+fn pending(thread: &Thread) -> Option<ItemId> {
+    let request = |item: &&Item| item.kind == ItemKind::PermissionRequest && item.state == ItemState::Open;
+    thread.items.iter().find(request).map(|item| item.id)
+}
+
+/// A request waits on the user, who may be at any client, so it is part of the thread like any item: every client
+/// sees it, one that opens the thread later sees it still pending, and the answer reaches the agent and them all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_permission_request_is_seen_by_every_client_and_the_answer_reaches_the_agent_and_every_client() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents(Duration::ZERO));
+    let (mut first, mut thread) = Client::with_thread(&path.0, "asks", &temp_folder()).await;
+    first.send(ClientMessage::Send { thread: thread.id, text: "Take notes".to_owned() }).await;
+    first.follow_until(&mut thread, |thread| pending(thread).is_some()).await;
+
+    let mut late = Client::join(&path.0).await;
+    let opened_late = late.open(thread.id).await;
+    let mut seen_late = opened_late.clone();
+    let request = pending(&thread).unwrap();
+    late.send(ClientMessage::Answer { thread: thread.id, item: request, answer: Answer::Deny }).await;
+    first.settle(&mut thread).await;
+    late.settle(&mut seen_late).await;
+
+    assert_eq!(answered(&opened_late)[1..], [(ItemKind::PermissionRequest, "Write notes.txt", ItemState::Open, None)]);
+    assert_eq!(
+        answered(&thread),
+        [
+            (ItemKind::UserMessage, "Take notes", Complete, None),
+            (ItemKind::PermissionRequest, "Write notes.txt", Complete, Some(Answer::Deny)),
+            (ItemKind::AssistantText, "Deny", Complete, None),
+        ]
+    );
+    assert_eq!(seen_late, thread, "the clients do not agree");
+}
+
+/// A request whose turn is interrupted can no longer be answered, so it ends unanswered, and an answer that comes
+/// after that, from a client that had not yet heard, answers nothing: not it, nor the next turn's request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_pending_when_its_turn_is_interrupted_ends_unanswered_and_a_late_answer_changes_nothing() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents(Duration::ZERO));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "asks", &temp_folder()).await;
+    client.send(ClientMessage::Send { thread: thread.id, text: "Take notes".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| pending(thread).is_some()).await;
+    let first = pending(&thread).unwrap();
+
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+    client.send(ClientMessage::Answer { thread: thread.id, item: first, answer: Answer::Allow }).await;
+    client.send(ClientMessage::Send { thread: thread.id, text: "Again".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| pending(thread).is_some_and(|request| request != first)).await;
+    let second = pending(&thread).unwrap();
+    client.send(ClientMessage::Answer { thread: thread.id, item: first, answer: Answer::Allow }).await;
+    client.send(ClientMessage::Answer { thread: thread.id, item: second, answer: Answer::Deny }).await;
+    client.settle(&mut thread).await;
+
+    assert_eq!(
+        answered(&thread),
+        [
+            (ItemKind::UserMessage, "Take notes", Complete, None),
+            (ItemKind::PermissionRequest, "Write notes.txt", Failed, None),
+            (ItemKind::Interruption, "You interrupted this turn.", Complete, None),
+            (ItemKind::UserMessage, "Again", Complete, None),
+            (ItemKind::PermissionRequest, "Write notes.txt", Complete, Some(Answer::Deny)),
+            (ItemKind::AssistantText, "Deny", Complete, None),
+        ]
+    );
+}
+
+/// A request no one answered is not complete, however its turn ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_still_open_when_its_turn_completes_ends_unanswered() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents(Duration::ZERO));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "asks and leaves", &temp_folder()).await;
+
+    client.exchange(&mut thread, "Take notes").await;
+
+    assert_eq!(answered(&thread)[1..], [(ItemKind::PermissionRequest, "Write notes.txt", Failed, None)]);
+}
+
+/// Only a request takes an answer; any other item a client names as one is left as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_to_an_item_that_is_not_a_request_changes_nothing() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents(Duration::from_millis(5)));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
+    client.send(ClientMessage::Send { thread: thread.id, text: "Hi".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| thread.items.len() == 2).await;
+
+    client.send(ClientMessage::Answer { thread: thread.id, item: ItemId(1), answer: Answer::Allow }).await;
+    client.settle(&mut thread).await;
+
+    assert_eq!(answered(&thread)[1..], [(ItemKind::AssistantText, REPLY, Complete, None)]);
+}
+
+/// A daemon that stops while a request waits can no longer pass its answer on, so the request comes back
+/// unanswered, with the turn it was in.
+#[test]
+fn a_request_pending_when_the_daemon_stops_comes_back_unanswered() {
+    let path = SocketPath::new();
+    let first = Run::start(&path, agents(Duration::ZERO));
+    let id = first.block_on(async {
+        let (mut client, mut thread) = Client::with_thread(&path.0, "asks", &temp_folder()).await;
+        client.send(ClientMessage::Send { thread: thread.id, text: "Take notes".to_owned() }).await;
+        client.follow_until(&mut thread, |thread| pending(thread).is_some()).await;
+        thread.id
+    });
+    first.stop();
+
+    let second = Run::start(&path, agents(Duration::ZERO));
+    let thread = second.block_on(async { Client::join(&path.0).await.open(id).await });
+
+    let kinds: Vec<_> = answered(&thread).into_iter().map(|(kind, _, state, answer)| (kind, state, answer)).collect();
+    assert_eq!(
+        kinds,
+        [
+            (ItemKind::UserMessage, Complete, None),
+            (ItemKind::PermissionRequest, Failed, None),
+            (ItemKind::Failure, Complete, None),
+        ]
+    );
+}
+
 fn item(id: u64, kind: ItemKind, text: &str, state: ItemState) -> Item {
-    Item { id: ItemId(id), kind, text: text.to_owned(), attachments: Vec::new(), state }
+    Item { id: ItemId(id), kind, text: text.to_owned(), attachments: Vec::new(), state, answer: None }
 }
 
 /// The thread after one exchange: the user's message, and the test agent's reply in full.
@@ -342,7 +502,7 @@ async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connecti
     std::fs::remove_file(&file).unwrap();
 
     let expected = [
-        "no agent named \"codex\"; it has fails, panics, panics at once, test",
+        "no agent named \"codex\"; it has asks, asks and leaves, fails, panics, panics at once, test",
         "is not an absolute path",
         "cannot open the folder /no/such/folder/anywhere",
         "is not a folder",

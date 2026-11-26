@@ -59,6 +59,10 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Daemon) -> io::R
                         daemon.thread(id).ok_or_else(|| unknown(id))?.interrupt(turn);
                         continue;
                     }
+                    ClientMessage::Answer { thread: id, item, answer } => {
+                        daemon.thread(id).ok_or_else(|| unknown(id))?.answer(item, answer);
+                        continue;
+                    }
                 };
                 let answer = match opened {
                     Ok(thread) if following.contains(&thread.id()) => DaemonMessage::Refused {

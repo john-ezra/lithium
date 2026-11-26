@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { test } from "node:test";
+import { ASKING, INPUT, TOOL } from "./stand-in-sdk.js";
 
 const adapter = new URL("../main.js", import.meta.url).pathname;
 const standIn = new URL("./use-stand-in.js", import.meta.url).pathname;
@@ -122,6 +123,75 @@ test("an interrupt line interrupts the query and never reaches its prompt", asyn
     stdout.trimEnd().split("\n").map((line) => JSON.parse(line)),
     [{ type: "stand_in_options", options }, { type: "stand_in_interrupted" }],
   );
+});
+
+/**
+ * A fresh adapter, to be fed lines one at a time and read one line at a time, as the daemon does. Reading past the
+ * last line of an adapter that has ended fails.
+ */
+function start() {
+  const child = spawn(process.execPath, ["--import", standIn, adapter], { stdio: ["pipe", "pipe", "pipe"] });
+  const written = [];
+  let wake = () => {};
+  let ended = false;
+  let buffered = "";
+  child.on("close", () => {
+    ended = true;
+    wake();
+  });
+  child.stdout.on("data", (chunk) => {
+    buffered += chunk;
+    for (let end = buffered.indexOf("\n"); end !== -1; end = buffered.indexOf("\n")) {
+      written.push(JSON.parse(buffered.slice(0, end)));
+      buffered = buffered.slice(end + 1);
+    }
+    wake();
+  });
+  return {
+    send: (message) => child.stdin.write(JSON.stringify(message) + "\n"),
+    async next() {
+      while (written.length === 0) {
+        if (ended) throw new Error("the adapter ended");
+        await new Promise((resolve) => (wake = resolve));
+      }
+      return written.shift();
+    },
+    end: () => child.kill(),
+  };
+}
+
+test("a permission request goes to the daemon as a line, and its answer goes back to the SDK whole", async () => {
+  const running = start();
+  running.send(options);
+  running.send(message("ask"));
+  assert.deepEqual(await running.next(), { type: "stand_in_options", options });
+
+  const request = await running.next();
+  const result = { behavior: "deny", message: "The user said no.", interrupt: false };
+  running.send({ type: "permission_result", id: request.id, result });
+  const answered = await running.next();
+  running.end();
+
+  assert.deepEqual(request, { type: "permission_request", id: request.id, tool_name: TOOL, input: INPUT, options: ASKING });
+  assert.deepEqual(answered, { type: "stand_in_permission", result });
+});
+
+test("a request the SDK withdraws is withdrawn from the daemon, and a late answer to it is passed over", async () => {
+  const running = start();
+  running.send(options);
+  running.send(message("ask and withdraw"));
+  await running.next();
+
+  const request = await running.next();
+  const withdrawn = await running.next();
+  running.send({ type: "permission_result", id: request.id, result: { behavior: "allow" } });
+  running.send(message("After"));
+  const after = await running.next();
+  running.end();
+
+  assert.equal(request.type, "permission_request");
+  assert.deepEqual(withdrawn, { type: "permission_withdrawn", id: request.id });
+  assert.deepEqual(after, { type: "stand_in_echo", message: message("After") });
 });
 
 // The daemon keeps an adapter's input open between turns, so only the adapter's ending tells it the query is over.

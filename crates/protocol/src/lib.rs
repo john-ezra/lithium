@@ -7,7 +7,8 @@
 //! [`DaemonMessage::Opened`], then a [`DaemonMessage::Event`] for each change to it; applying those events in order
 //! with [`Thread::apply`] keeps a copy of the thread equal to the daemon's. A message the user sends waits in
 //! [`Thread::waiting`] until the turns before it complete, and joins the conversation when its own turn starts, so
-//! every client sees it from the moment it is sent. A reply streams as
+//! every client sees it from the moment it is sent. An agent's request for the user's permission is an item too, a
+//! [`ItemKind::PermissionRequest`] that any client may answer with a [`ClientMessage::Answer`]. A reply streams as
 //! [`ThreadEvent::TextAppended`] changes to its item, never as copies of the whole item. An image or a large output
 //! reaches an item as an [`Attachment`] that refers to content the daemon keeps once, by the content's hash. The
 //! daemon may send a fresh [`DaemonMessage::Snapshot`] of a thread at any time, which replaces the client's copy.
@@ -68,6 +69,17 @@ pub enum ClientMessage {
     /// so. The messages that wait are then answered in order. An interrupt of a turn that is not running changes
     /// nothing.
     Interrupt { thread: ThreadId, turn: ItemId },
+    /// Answers the agent's [`ItemKind::PermissionRequest`] `item`, if it is still open: the answer reaches the
+    /// agent and every client, as [`ThreadEvent::Answered`]. An answer to a request that has ended changes nothing.
+    Answer { thread: ThreadId, item: ItemId, answer: Answer },
+}
+
+/// The user's answer to an agent's request for permission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Answer {
+    Allow,
+    Deny,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,7 +105,7 @@ pub enum DaemonMessage {
 }
 
 /// A change to a thread. The user's message waits, and its turn starts; items start, receive appended text and
-/// attachments, and complete or fail; and the turn completes.
+/// attachments, and complete, fail, or are answered; and the turn completes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ThreadEvent {
@@ -124,6 +136,11 @@ pub enum ThreadEvent {
     },
     ItemFailed {
         item: ItemId,
+    },
+    /// The user answered the permission request `item`, which completes with the answer.
+    Answered {
+        item: ItemId,
+        answer: Answer,
     },
     TurnCompleted,
 }
@@ -171,6 +188,9 @@ pub struct Item {
     /// In the order they were added.
     pub attachments: Vec<Attachment>,
     pub state: ItemState,
+    /// The user's answer, for a permission request that has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<Answer>,
 }
 
 /// Where an item stands. An item starts open, and ends once, complete or failed.
@@ -202,6 +222,10 @@ pub enum ItemKind {
     /// That the user interrupted the turn, which ended there, in words for the user. It is no failure of the
     /// agent's, and the thread takes messages again after it.
     Interruption,
+    /// The agent asks the user's permission to use a tool: the tool's name and a one-line summary of its input, as
+    /// for a [`ItemKind::ToolCall`], and the whole input as an attachment. It stays open until the user answers it,
+    /// when it completes with [`Item::answer`], or until its turn ends without an answer, when it fails.
+    PermissionRequest,
 }
 
 impl Thread {
@@ -233,6 +257,7 @@ impl Thread {
                         text,
                         attachments: Vec::new(),
                         state: ItemState::Complete,
+                        answer: None,
                     });
                 }
             }
@@ -244,6 +269,7 @@ impl Thread {
                     text: text.clone(),
                     attachments: Vec::new(),
                     state: ItemState::Open,
+                    answer: None,
                 });
             }
             ThreadEvent::TextAppended { item, text } => {
@@ -264,6 +290,12 @@ impl Thread {
             ThreadEvent::ItemFailed { item } => {
                 if let Some(item) = self.item_mut(*item) {
                     item.state = ItemState::Failed;
+                }
+            }
+            ThreadEvent::Answered { item, answer } => {
+                if let Some(item) = self.item_mut(*item) {
+                    item.state = ItemState::Complete;
+                    item.answer = Some(*answer);
                 }
             }
         }

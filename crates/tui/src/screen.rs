@@ -2,7 +2,7 @@
 
 use crate::link::Disconnected;
 use nullcode_protocol::{
-    Attachment, ClientMessage, DaemonMessage, ItemId, ItemKind, ItemState, Thread, ThreadEvent, ThreadId,
+    Answer, Attachment, ClientMessage, DaemonMessage, ItemId, ItemKind, ItemState, Thread, ThreadEvent, ThreadId,
     WaitingMessage,
 };
 use opentui::prelude::*;
@@ -54,6 +54,8 @@ pub fn build(app: &App, thread: Thread, send: impl FnMut(ClientMessage) + 'stati
         items: HashMap::new(),
         waiting,
         waiting_messages: Vec::new(),
+        requests: Vec::new(),
+        message: message.clone(),
         message_box,
         send: Box::new(send),
     }));
@@ -73,23 +75,25 @@ pub fn build(app: &App, thread: Thread, send: impl FnMut(ClientMessage) + 'stati
     });
     app.on_message({
         let screen = screen.clone();
-        move |_cx, Disconnected(reason): &Disconnected| {
+        move |cx, Disconnected(reason): &Disconnected| {
             let mut screen = screen.borrow_mut();
             screen.disconnected = Some(reason.clone());
-            screen.refresh_status();
+            screen.refresh_status(cx.app());
         }
     });
     app.on_key_capture({
         let screen = screen.clone();
         move |cx, key| {
             let mut screen = screen.borrow_mut();
-            if let Some(turn) = screen.interruptible()
-                && key.matches("escape")
-            {
-                let thread = screen.thread;
-                (screen.send)(ClientMessage::Interrupt { thread, turn });
-                cx.stop_propagation();
-            }
+            let thread = screen.thread;
+            let message = match (screen.interruptible(), screen.asking()) {
+                (Some(turn), _) if key.matches("escape") => ClientMessage::Interrupt { thread, turn },
+                (_, Some(item)) if key.matches("y") => ClientMessage::Answer { thread, item, answer: Answer::Allow },
+                (_, Some(item)) if key.matches("n") => ClientMessage::Answer { thread, item, answer: Answer::Deny },
+                _ => return,
+            };
+            (screen.send)(message);
+            cx.stop_propagation();
         }
     });
     message.on_submit({
@@ -126,6 +130,9 @@ struct Screen {
     waiting: View,
     /// The messages that wait, oldest first, each with the widget that shows it.
     waiting_messages: Vec<(WaitingMessage, View)>,
+    /// The permission requests still open, oldest first. The oldest takes the keyboard until it is answered.
+    requests: Vec<ItemId>,
+    message: Textarea,
     /// Whose border names the keys that work now.
     message_box: View,
     send: Box<dyn FnMut(ClientMessage)>,
@@ -137,12 +144,13 @@ struct ItemView {
     column: View,
 }
 
-/// What a person typed, shown exactly as typed, agent text and thinking, shown as Markdown, and a tool call or a
-/// failure, shown as plain lines marked by how they stand.
+/// What a person typed, shown exactly as typed, agent text and thinking, shown as Markdown, and a tool call, a
+/// permission request, or a failure, shown as plain lines marked by how they stand.
 enum Body {
     Typed(Text),
     Markdown(Markdown),
     Tool(ToolView),
+    Request(RequestView),
 }
 
 /// How many lines of each thing a tool returned show under its call.
@@ -184,6 +192,46 @@ impl ToolView {
         let color = if self.state == ItemState::Failed { self.theme.error } else { self.theme.muted };
         self.output.set_text(self.glance.join("\n").fg(color));
         self.output.visible(!self.glance.is_empty());
+    }
+}
+
+/// A permission request: what the agent asks to do, and indented under that a glance at the tool's input, set off
+/// by a line that draws the eye until the request is answered; then how it was answered.
+struct RequestView {
+    line: View,
+    asked: Text,
+    input: Text,
+    text: String,
+    glance: Vec<String>,
+    state: ItemState,
+    answer: Option<Answer>,
+    theme: Theme,
+}
+
+impl RequestView {
+    /// A view of the request `text`, standing as `state`, added to `column`.
+    fn new(app: &App, column: &View, text: &str, state: ItemState) -> Self {
+        let (asked, input) = (Text::new(app, ""), Text::new(app, "").padding_edge(Edge::Left, 2).visible(false));
+        let line = quote(app, app.theme().warning, &View::new(app).column().child(&asked).child(&input));
+        column.add(&line);
+        let theme = app.theme();
+        let view = Self { line, asked, input, text: text.to_owned(), glance: Vec::new(), state, answer: None, theme };
+        view.draw();
+        view
+    }
+
+    fn draw(&self) {
+        let open = self.state == ItemState::Open;
+        let asked = match (open, self.answer) {
+            (true, _) => format!("Allow {}?", self.text),
+            (false, Some(Answer::Allow)) => format!("Allowed: {}", self.text),
+            (false, Some(Answer::Deny)) => format!("Denied: {}", self.text),
+            (false, None) => format!("Not answered: {}", self.text),
+        };
+        self.line.border_color(if open { self.theme.warning } else { self.theme.muted });
+        self.asked.set_text(if open { asked.into() } else { asked.fg(self.theme.muted) });
+        self.input.set_text(self.glance.join("\n").fg(self.theme.muted));
+        self.input.visible(!self.glance.is_empty());
     }
 }
 
@@ -243,6 +291,10 @@ fn printable(text: &str) -> String {
 impl ItemView {
     fn append(&mut self, text: &str) {
         match &mut self.body {
+            Body::Request(request) => {
+                request.text.push_str(text);
+                request.draw();
+            }
             Body::Typed(typed) => {
                 typed.set_text(typed.text() + text);
             }
@@ -259,9 +311,13 @@ impl ItemView {
     /// Shows an inline attachment as its text, and stored content as what it is and how large, under its preview;
     /// a tool call shows a glance at each.
     fn attach(&mut self, app: &App, attachment: &Attachment) {
-        if let Body::Tool(tool) = &mut self.body {
-            tool.attach(attachment);
-            return;
+        match &mut self.body {
+            Body::Tool(tool) => return tool.attach(attachment),
+            Body::Request(request) => {
+                request.glance.extend(glance(attachment));
+                return request.draw();
+            }
+            Body::Typed(_) | Body::Markdown(_) => {}
         }
         let shown = match attachment {
             Attachment::Inline { text, .. } => printable(text),
@@ -273,8 +329,13 @@ impl ItemView {
         self.column.add(&Text::new(app, shown).fg(app.theme().muted));
     }
 
-    fn end(&mut self, state: ItemState) {
+    /// Ends the item as `state` says, a request with the user's `answer` if it has one.
+    fn end(&mut self, state: ItemState, answer: Option<Answer>) {
         match &mut self.body {
+            Body::Request(request) => {
+                (request.state, request.answer) = (state, answer);
+                request.draw();
+            }
             Body::Typed(_) => {}
             Body::Markdown(markdown) => {
                 markdown.streaming(false);
@@ -314,18 +375,22 @@ impl Screen {
         self.items.clear();
         self.waiting.clear();
         self.waiting_messages.clear();
+        self.requests.clear();
         for message in thread.waiting {
             self.add_waiting(app, message);
         }
         for item in thread.items {
             self.add_item(app, item.id, item.kind, &item.text, item.state);
-            for attachment in &item.attachments {
-                if let Some(view) = self.items.get_mut(&item.id) {
+            if let Some(view) = self.items.get_mut(&item.id) {
+                for attachment in &item.attachments {
                     view.attach(app, attachment);
+                }
+                if item.state != ItemState::Open {
+                    view.end(item.state, item.answer);
                 }
             }
         }
-        self.refresh_status();
+        self.refresh_status(app);
     }
 
     fn apply(&mut self, app: &App, event: &ThreadEvent) {
@@ -341,11 +406,11 @@ impl Screen {
                     self.waiting.visible(!self.waiting_messages.is_empty());
                     self.add_item(app, id, ItemKind::UserMessage, &text, ItemState::Complete);
                 }
-                self.refresh_status();
+                self.refresh_status(app);
             }
             ThreadEvent::TurnCompleted => {
                 self.running_turn = None;
-                self.refresh_status();
+                self.refresh_status(app);
             }
             ThreadEvent::ItemStarted { item, kind, text } => self.add_item(app, *item, *kind, text, ItemState::Open),
             ThreadEvent::TextAppended { item, text } => {
@@ -358,16 +423,19 @@ impl Screen {
                     view.attach(app, attachment);
                 }
             }
-            ThreadEvent::ItemCompleted { item } => {
-                if let Some(view) = self.items.get_mut(item) {
-                    view.end(ItemState::Complete);
-                }
-            }
-            ThreadEvent::ItemFailed { item } => {
-                if let Some(view) = self.items.get_mut(item) {
-                    view.end(ItemState::Failed);
-                }
-            }
+            ThreadEvent::ItemCompleted { item } => self.end(app, *item, ItemState::Complete, None),
+            ThreadEvent::ItemFailed { item } => self.end(app, *item, ItemState::Failed, None),
+            ThreadEvent::Answered { item, answer } => self.end(app, *item, ItemState::Complete, Some(*answer)),
+        }
+    }
+
+    fn end(&mut self, app: &App, item: ItemId, state: ItemState, answer: Option<Answer>) {
+        if let Some(view) = self.items.get_mut(&item) {
+            view.end(state, answer);
+        }
+        if let Some(position) = self.requests.iter().position(|request| *request == item) {
+            self.requests.remove(position);
+            self.refresh_status(app);
         }
     }
 
@@ -395,6 +463,12 @@ impl Screen {
                 Body::Markdown(markdown)
             }
             ItemKind::ToolCall => Body::Tool(ToolView::new(app, &column, text, state)),
+            ItemKind::PermissionRequest => {
+                if state == ItemState::Open {
+                    self.requests.push(id);
+                }
+                Body::Request(RequestView::new(app, &column, text, state))
+            }
             ItemKind::Interruption => {
                 let interruption = Text::new(app, text).fg(theme.muted);
                 column.add(&quote(app, theme.muted, &interruption));
@@ -408,6 +482,9 @@ impl Screen {
         };
         self.conversation.add(&column);
         self.items.insert(id, ItemView { body, column });
+        if kind == ItemKind::PermissionRequest {
+            self.refresh_status(app);
+        }
     }
 
     /// Shows `message` under those that wait already, set off as not yet part of the conversation.
@@ -428,16 +505,33 @@ impl Screen {
         self.running_turn.filter(|_| self.disconnected.is_none())
     }
 
-    /// Shows where the thread stands in the bar, and the keys that work now under the message box.
-    fn refresh_status(&self) {
+    /// The oldest open permission request, which the user answers next, if there is one and the daemon can be
+    /// reached.
+    fn asking(&self) -> Option<ItemId> {
+        self.requests.first().copied().filter(|_| self.disconnected.is_none())
+    }
+
+    /// Shows where the thread stands in the bar, and the keys that work now under the message box. A request that
+    /// waits for an answer takes the keyboard from the message box, which takes it back once none waits.
+    fn refresh_status(&self, app: &App) {
         self.title.set_text(format!("Null Code · thread {} · {} · {}", self.thread.0, self.agent, self.folder));
-        self.status.set_text(match (&self.disconnected, self.running_turn) {
-            (Some(reason), _) => format!("disconnected: {reason}"),
-            (None, Some(_)) => "working".to_owned(),
-            (None, None) => "idle".to_owned(),
+        self.status.set_text(match (&self.disconnected, self.asking(), self.running_turn) {
+            (Some(reason), _, _) => format!("disconnected: {reason}"),
+            (None, Some(_), _) => "needs an answer".to_owned(),
+            (None, None, Some(_)) => "working".to_owned(),
+            (None, None, None) => "idle".to_owned(),
         });
         let interrupt = if self.interruptible().is_some() { "esc interrupt · " } else { "" };
-        self.message_box.bottom_title(format!(" enter send · shift+enter new line · {interrupt}ctrl+c quit "));
+        let keys = match self.asking() {
+            Some(_) => format!(" y allow · n deny · {interrupt}ctrl+c quit "),
+            None => format!(" enter send · shift+enter new line · {interrupt}ctrl+c quit "),
+        };
+        self.message_box.bottom_title(keys);
+        match self.asking() {
+            Some(_) => app.blur(),
+            None if app.focused().is_none() => app.focus(&self.message),
+            None => {}
+        }
     }
 }
 
@@ -449,7 +543,7 @@ fn quote(app: &App, color: Color, child: &impl Widget) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nullcode_protocol::{Attachment, ContentHash, Item};
+    use nullcode_protocol::{Answer, Attachment, ContentHash, Item};
     use opentui::testing::TestApp;
 
     const THREAD: ThreadId = ThreadId(1);
@@ -472,6 +566,7 @@ mod tests {
                     text: "Earlier question".to_owned(),
                     attachments: Vec::new(),
                     state: ItemState::Complete,
+                    answer: None,
                 },
                 Item {
                     id: ItemId(1),
@@ -479,6 +574,7 @@ mod tests {
                     text: "Earlier answer".to_owned(),
                     attachments: Vec::new(),
                     state: ItemState::Complete,
+                    answer: None,
                 },
             ],
             waiting: Vec::new(),
@@ -630,6 +726,72 @@ mod tests {
         assert!(sent_while_idle.is_empty(), "escape sent {sent_while_idle:?} with no turn running");
         assert!(keys(&running).contains("esc interrupt"), "not offered while a turn runs:\n{running}");
         assert_eq!(*sent.borrow(), [ClientMessage::Interrupt { thread: THREAD, turn: ItemId(2) }]);
+    }
+
+    const WRITE: &str = "Write /home/someone/project/notes.txt";
+
+    /// A screen whose running turn asks permission to write notes, as the item 4.
+    fn asked() -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+        let (app, sent) = screen_of_height(30);
+        for message in [
+            waiting(2, "Take notes"),
+            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+            started(3, ItemKind::ToolCall, WRITE),
+            started(4, ItemKind::PermissionRequest, WRITE),
+            attached(4, inline("file_path: /home/someone/project/notes.txt\ncontent: Two\nlines")),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+        // Delivers them, which a key pressed first would not wait for.
+        app.render();
+        (app, sent)
+    }
+
+    /// A request reads at a glance: the tool, what it would do, and the keys that answer it, which then take the
+    /// keyboard, so an answer never lands in the message box.
+    #[test]
+    fn a_pending_request_shows_what_the_agent_asks_and_the_keys_that_answer_it() {
+        let (app, sent) = asked();
+
+        let frame = app.render().text();
+        app.press("y");
+
+        let order = ["○ Write", "Allow Write /home/someone/project/notes.txt?", "  content: Two", "  lines"];
+        assert!(in_order(&frame, &order), "the request does not read as asked:\n{frame}");
+        assert!(keys(&frame).contains("y allow · n deny · esc interrupt"), "the keys are not offered:\n{frame}");
+        assert!(frame.lines().next().unwrap().contains("needs an answer"), "{frame}");
+        assert_eq!(*sent.borrow(), [ClientMessage::Answer { thread: THREAD, item: ItemId(4), answer: Answer::Allow }]);
+        let after = app.render().text();
+        assert!(after.contains("Message the agent"), "the answer reached the message box:\n{after}");
+    }
+
+    #[test]
+    fn a_request_shows_how_it_was_answered_and_the_message_box_takes_the_keyboard_again() {
+        for (key, answered, shown) in [
+            ("y", Some(Answer::Allow), "Allowed: "),
+            ("n", Some(Answer::Deny), "Denied: "),
+            ("", None, "Not answered: "),
+        ] {
+            let (app, sent) = asked();
+            if !key.is_empty() {
+                app.press(key);
+            }
+            let ended = match answered {
+                Some(answer) => ThreadEvent::Answered { item: ItemId(4), answer },
+                None => ThreadEvent::ItemFailed { item: ItemId(4) },
+            };
+            app.proxy().send(event(ended)).unwrap();
+            app.render();
+            app.type_text("Next");
+            let frame = app.render().text();
+
+            let sent_answer = sent.borrow().first().cloned();
+            let answer = answered.map(|answer| ClientMessage::Answer { thread: THREAD, item: ItemId(4), answer });
+            assert_eq!(sent_answer, answer);
+            assert!(frame.contains(&format!("{shown}{WRITE}")), "not shown as {shown:?}:\n{frame}");
+            assert!(!keys(&frame).contains("y allow"), "still offered:\n{frame}");
+            assert!(frame.contains("Next"), "the message box did not take the keyboard again:\n{frame}");
+        }
     }
 
     #[test]

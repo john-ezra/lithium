@@ -1,7 +1,11 @@
 // Hosts Anthropic's Agent SDK for the Null Code daemon, which holds every decision. The first line on stdin is the
-// options for one query(), passed on untouched. Each later line is {"type":"interrupt"}, which interrupts the query,
-// or else a user message for its prompt. Every message the SDK yields goes to stdout whole, one line each, and when
-// the query ends, the adapter exits. A failure of the
+// options for one query(), passed on untouched but for the permission callback, which JSON cannot carry. Each later
+// line is {"type":"interrupt"}, which interrupts the query; {"type":"permission_result","id":...,"result":...}, the
+// daemon's answer to a permission request; or else a user message for its prompt. Every message the SDK yields goes
+// to stdout whole, one line each, and when the query ends, the adapter exits. Each time the SDK asks permission, the
+// adapter writes {"type":"permission_request","id":...,"tool_name":...,"input":...,"options":...}, with what the
+// callback was given but its signal, and returns the result the daemon answers with; if the SDK withdraws the
+// request first, the adapter writes {"type":"permission_withdrawn","id":...}. A failure of the
 // adapter itself is one line, {"type":"adapter_error","message":...}, and then the adapter exits. It writes nothing
 // to stderr itself: the daemon keeps only the end of what reaches there, to say why an adapter failed.
 import { query } from "@anthropic-ai/claude-agent-sdk";
@@ -70,15 +74,36 @@ async function* prompt() {
   }
 }
 
+// The permission requests the daemon has yet to answer, by the id the adapter gave each.
+const asking = new Map();
+let asked = 0;
+
+function canUseTool(toolName, input, { signal, ...options }) {
+  const id = ++asked;
+  write({ type: "permission_request", id, tool_name: toolName, input, options });
+  // Once withdrawn, the request's promise is left unsettled: the SDK no longer waits for it.
+  signal.addEventListener("abort", () => {
+    if (asking.delete(id)) write({ type: "permission_withdrawn", id });
+  });
+  return new Promise((resolve) => asking.set(id, resolve));
+}
+
 /** Hands each line after the options to `conversation`, the query, or to its prompt, until the input ends. */
 async function dispatch(conversation) {
   for await (const line of lines) {
     const message = parse(line);
     if (message === undefined) return;
-    // A rejection is the SDK's own failure, which the handler of unhandled rejections reports.
-    if (message.type === "interrupt") conversation.interrupt();
-    else waiting.push(message);
-    wake();
+    if (message.type === "interrupt") {
+      // A rejection is the SDK's own failure, which the handler of unhandled rejections reports.
+      conversation.interrupt();
+    } else if (message.type === "permission_result") {
+      // A request withdrawn before its answer came has gone.
+      asking.get(message.id)?.(message.result);
+      asking.delete(message.id);
+    } else {
+      waiting.push(message);
+      wake();
+    }
   }
   inputEnded = true;
   wake();
@@ -88,7 +113,7 @@ const first = await lines.next();
 const options = first.done ? undefined : parse(first.value);
 if (options !== undefined) {
   try {
-    const conversation = query({ prompt: prompt(), options });
+    const conversation = query({ prompt: prompt(), options: { ...options, canUseTool } });
     dispatch(conversation);
     for await (const message of conversation) write(message);
     // The prompt is still waiting on stdin, which the daemon leaves open between turns.

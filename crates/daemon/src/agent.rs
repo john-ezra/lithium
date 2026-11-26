@@ -2,7 +2,7 @@
 
 use crate::store::Store;
 use crate::thread::Record;
-use nullcode_protocol::{ItemId, ItemKind, ThreadEvent, ThreadId};
+use nullcode_protocol::{Answer, ItemId, ItemKind, ThreadEvent, ThreadId};
 use std::any::Any;
 use std::future::Future;
 use std::io;
@@ -21,7 +21,9 @@ pub trait Agent: Send + 'static {
     /// agent panics, in this call or in the future, ends with the reason shown in the conversation, and the agent is
     /// given the next message as usual.
     ///
-    /// The user may interrupt the turn, which [`Turn::from_user`] reports, and the agent should then stop soon. However
+    /// The agent may ask the user's permission with [`Turn::ask`], and the user's answer comes from
+    /// [`Turn::from_user`]. The user may interrupt the turn, which `from_user` also reports, and the agent should then
+    /// stop soon. However
     /// the future ends after that, the turn ends as interrupted, keeping what it reported. A future that has not ended
     /// a few seconds later is dropped, and the agent must take the next message as usual after that too.
     fn run_turn<'a>(&'a mut self, prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a>;
@@ -68,6 +70,8 @@ pub struct Turn {
     record: Arc<Record>,
     store: Store,
     open: Vec<ItemId>,
+    /// The open items that are requests for permission.
+    asking: Vec<ItemId>,
     from_user: mpsc::UnboundedReceiver<FromUser>,
 }
 
@@ -76,6 +80,8 @@ pub struct Turn {
 pub enum FromUser {
     /// Stop the turn.
     Interrupt,
+    /// The user answered the request [`Turn::ask`] made as the item `request`.
+    Answer { request: ItemId, answer: Answer },
 }
 
 /// How a turn ends.
@@ -90,6 +96,12 @@ pub(crate) enum Ending {
 #[must_use = "an item stays open until it is completed"]
 pub struct OpenItem(ItemId);
 
+impl OpenItem {
+    pub fn id(&self) -> ItemId {
+        self.0
+    }
+}
+
 impl Turn {
     /// Starts the turn that answers the waiting message `message`, which joins the conversation.
     pub(crate) fn begin(
@@ -99,21 +111,39 @@ impl Turn {
         from_user: mpsc::UnboundedReceiver<FromUser>,
     ) -> Self {
         record.publish(ThreadEvent::TurnStarted { message });
-        Self { record, store, open: Vec::new(), from_user }
+        Self { record, store, open: Vec::new(), asking: Vec::new(), from_user }
     }
 
     /// The turn a daemon that stopped left running in the thread, with the items it left open, if there is one.
     pub(crate) fn left_running(record: Arc<Record>, store: Store) -> Option<Self> {
         let open = record.running_turns_open_items()?;
-        Some(Self { record, store, open, from_user: mpsc::unbounded_channel().1 })
+        Some(Self { record, store, open, asking: Vec::new(), from_user: mpsc::unbounded_channel().1 })
     }
 
-    /// The next thing the user does that the agent must act on. It never comes for a turn no one can interrupt.
+    /// The next thing the user does that the agent must act on: an interrupt, or the answer to a request of this
+    /// turn's that is still open, which the thread then holds. It never comes for a turn no one can interrupt.
     pub async fn from_user(&mut self) -> FromUser {
-        match self.from_user.recv().await {
-            Some(action) => action,
-            None => std::future::pending().await,
+        loop {
+            let Some(action) = self.from_user.recv().await else {
+                return std::future::pending().await;
+            };
+            if let FromUser::Answer { request, answer } = action {
+                if !self.asking.contains(&request) {
+                    continue;
+                }
+                self.close(request, ThreadEvent::Answered { item: request, answer });
+            }
+            return action;
         }
+    }
+
+    /// Asks the user's permission to use a tool, which `text` names and sums up, as for a [`ItemKind::ToolCall`].
+    /// The request is an item that stays open until the user's answer comes from [`Self::from_user`]; an agent that
+    /// no longer needs the answer fails it, and a request still open when the turn ends fails with it.
+    pub fn ask(&mut self, text: &str) -> OpenItem {
+        let request = self.start_item(ItemKind::PermissionRequest, text);
+        self.asking.push(request.0);
+        request
     }
 
     /// The thread the turn is in.
@@ -160,13 +190,19 @@ impl Turn {
         self.close(item, ThreadEvent::ItemFailed { item });
     }
 
+    /// Publishes `event`, which ends `item`, unless the item has ended already, as an answered request has.
     fn close(&mut self, item: ItemId, event: ThreadEvent) {
-        self.open.retain(|id| *id != item);
+        let Some(position) = self.open.iter().position(|id| *id == item) else {
+            return;
+        };
+        self.open.remove(position);
+        self.asking.retain(|id| *id != item);
         self.record.publish(event);
     }
 
     /// Ends the turn as `ending` says. The items the agent left open are completed, and those of a turn that failed
-    /// or was interrupted fail with it, since they never finished; an item of its own then says why the turn ended.
+    /// or was interrupted fail with it, since they never finished, as do requests no one answered; an item of its own
+    /// then says why the turn ended.
     pub(crate) fn finish(self, ending: Ending) {
         let why = match ending {
             Ending::Completed => None,
@@ -175,8 +211,8 @@ impl Turn {
         };
         for item in self.open {
             self.record.publish(match why {
-                None => ThreadEvent::ItemCompleted { item },
-                Some(_) => ThreadEvent::ItemFailed { item },
+                None if !self.asking.contains(&item) => ThreadEvent::ItemCompleted { item },
+                _ => ThreadEvent::ItemFailed { item },
             });
         }
         if let Some((kind, why)) = why {
