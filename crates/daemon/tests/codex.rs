@@ -4,7 +4,7 @@
 mod client;
 
 use ItemKind::{AssistantText, PermissionRequest, ToolCall, UserMessage};
-use client::{Client, SocketPath, temp_folder};
+use client::{Client, Run, SocketPath, temp_folder};
 use nullcode_protocol::{Answer, Attachment, ClientMessage, ItemKind, ItemState, Thread};
 use nullcoded::{Adapter, Agents, Codex};
 use serde::Deserialize;
@@ -296,6 +296,65 @@ async fn a_recorded_turn_shows_the_command_codex_ran_holding_what_it_wrote_betwe
     };
     assert_eq!(media_type, "text/plain");
     assert!(text.starts_with("\u{1b}[32mstream line 2") && text.ends_with("progress 100%\n"), "{text:?}");
+}
+
+/// The recording's first app-server exits after the first turn, and the next resumes the conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_after_the_app_server_exited_starts_another_that_resumes_the_conversation() {
+    let recording = Recording::read("t3code/provider_thread_resume/codex_transcript.ndjson");
+    let prompts = recording.prompts();
+    let (thread, given) = recording.replay().await;
+
+    assert_eq!(
+        conversation(&thread)[2..],
+        [
+            (UserMessage, prompts[1].as_str(), false),
+            (
+                AssistantText,
+                "provider thread resume fixture first turn complete\nprovider thread resume fixture second turn complete",
+                false
+            ),
+        ]
+    );
+    let conversation = "01a0d5ef-62bd-7c20-861b-0528ff7d86bd";
+    assert_eq!(
+        given,
+        [
+            launch(None, [turn_start(2, conversation, &prompts[0])]),
+            launch(Some(conversation), [turn_start(2, conversation, &prompts[1])])
+        ]
+    );
+}
+
+/// What the daemon keeps of a conversation outlives the daemon, so a restart resumes it rather than starting Codex
+/// afresh.
+#[test]
+fn a_thread_reopened_after_the_daemon_stops_resumes_its_codex_conversation() {
+    let recording = Recording::read("t3code/provider_thread_resume/codex_transcript.ndjson");
+    let prompts = recording.prompts();
+    let [first, second] = <[_; 2]>::try_from(recording.processes).ok().unwrap();
+    let (path, given) = (SocketPath::new(), Arc::new(Mutex::new(Vec::new())));
+
+    let running = Run::start(&path, agents(scripted(vec![first], given.clone())));
+    let before = running.block_on(async {
+        let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
+        client.exchange(&mut thread, &prompts[0]).await;
+        thread
+    });
+    running.stop();
+    let running = Run::start(&path, agents(scripted(vec![second], given.clone())));
+    let after = running.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        let mut thread = client.open(before.id).await;
+        client.exchange(&mut thread, &prompts[1]).await;
+        thread
+    });
+    running.stop();
+
+    assert_eq!(conversation(&after)[..2], conversation(&before)[..]);
+    assert_eq!(conversation(&after)[3].0, AssistantText);
+    let conversation = "01a0d5ef-62bd-7c20-861b-0528ff7d86bd";
+    assert_eq!(given.lock().unwrap()[1], launch(Some(conversation), [turn_start(2, conversation, &prompts[1])]));
 }
 
 /// The lines of a new app-server's handshake, which load the conversation `conversation`, by the stand-in's id for

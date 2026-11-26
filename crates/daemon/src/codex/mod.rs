@@ -258,18 +258,26 @@ impl Codex {
 
 impl CodexAgent {
     /// An app-server that has been sent `text` to start a turn with, and the id of the request that sent it: the
-    /// one kept from the last turn, or else a new one.
+    /// one kept from the last turn, unless it is known to have ended, or else a new one. The message is written whole
+    /// once, whichever it is.
     async fn deliver(&mut self, thread: ThreadId, text: &str) -> Result<(Server, RequestId), TurnFailed> {
-        let mut server = match self.server.take() {
-            Some(server) => server,
-            None => self.codex.connect(thread, &self.folder, self.conversation.as_deref()).await?,
+        let start = |server: &mut Server| {
+            let input = vec![UserInput::Text { text: text.to_owned() }];
+            server.send(ClientRequest::TurnStart(TurnStartParams { thread_id: server.conversation.clone(), input }))
         };
-        let input = vec![UserInput::Text { text: text.to_owned() }];
-        let id =
-            server.send(ClientRequest::TurnStart(TurnStartParams { thread_id: server.conversation.clone(), input }));
+        if let Some(mut server) = self.server.take()
+            && server.adapter.written().await.is_some()
+        {
+            let id = start(&mut server);
+            if server.adapter.write_out().await.is_ok() {
+                return Ok((server, id));
+            }
+        }
+        let mut server = self.codex.connect(thread, &self.folder, self.conversation.as_deref()).await?;
+        let id = start(&mut server);
         match server.adapter.write_out().await {
             Ok(()) => Ok((server, id)),
-            Err(_) => Err(TurnFailed("Codex stopped.".to_owned())),
+            Err(_) => Err(unsent("Codex stopped.")),
         }
     }
 }
@@ -293,8 +301,9 @@ struct Followed {
 }
 
 impl Following<'_> {
-    /// Follows the turn until Codex ends it or the app-server fails.
-    async fn run(mut self) -> Followed {
+    /// Follows the turn until Codex ends it or the app-server fails, keeping `conversation` once Codex has taken the
+    /// message.
+    async fn run(mut self, conversation: &mut Option<String>) -> Followed {
         loop {
             let line = tokio::select! {
                 line = self.server.adapter.line() => line,
@@ -326,6 +335,11 @@ impl Following<'_> {
                         }
                     };
                     let Ok(started) = started else { return self.unfollowable() };
+                    // Not before: Codex cannot resume a conversation that has no turn yet.
+                    if conversation.as_ref() != Some(&self.server.conversation) {
+                        self.turn.keep(&self.server.conversation);
+                        *conversation = Some(self.server.conversation.clone());
+                    }
                     self.translator.named(started.turn.id);
                 }
                 Ok(Incoming::Response { .. }) => {}
@@ -397,7 +411,7 @@ impl Agent for CodexAgent {
             let (server, started) = self.deliver(turn.thread(), text).await?;
             let following =
                 Following { server, turn, started, translator: Translator::default(), items: HashMap::new() };
-            let Followed { server, outcome } = following.run().await;
+            let Followed { server, outcome } = following.run(&mut self.conversation).await;
             self.server = server;
             outcome
         })
