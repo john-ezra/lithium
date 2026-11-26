@@ -490,10 +490,12 @@ impl Screen {
         let id = thread.id;
         match self.opening.pop_front() {
             Some(Opening::Start) => {
-                let first = self.first_message(Stage::Typing);
                 let conversation = Conversation::new(app, thread, true);
                 self.body.add(&conversation.borrow().view);
-                self.shown = Shown::Thread(conversation);
+                let first = match std::mem::replace(&mut self.shown, Shown::Thread(conversation)) {
+                    Shown::New(New { stage: Stage::Starting(first), .. }) => first,
+                    _ => unreachable!("a thread starts only from the new thread shown, which shows until it has"),
+                };
                 self.refresh_status(app);
                 (self.send)(ClientMessage::Send { thread: id, text: first });
             }
@@ -502,23 +504,17 @@ impl Screen {
         }
     }
 
-    /// The first message of the new thread shown, which the daemon was starting, and which goes on to `stage`.
-    fn first_message(&mut self, stage: Stage) -> String {
-        match &mut self.shown {
-            Shown::New(new) => match std::mem::replace(&mut new.stage, stage) {
-                Stage::Starting(first) => first,
-                _ => unreachable!("a thread is started only once it has a first message"),
-            },
-            Shown::Thread(_) => unreachable!("the new thread shown shows until the daemon has started it"),
-        }
-    }
-
     /// Says why the daemon would not open or start what the screen asked for, where the user waits for it: on the
     /// new thread shown, with its first message back in the box above whatever has been typed since, or in the list.
     fn refused(&mut self, app: &App, reason: &str) {
         match self.opening.pop_front() {
             Some(Opening::Start) => {
-                let first = self.first_message(Stage::Refused(reason.to_owned()));
+                let Shown::New(New { stage, .. }) = &mut self.shown else {
+                    unreachable!("a thread starts only from the new thread shown, which shows until it has")
+                };
+                let Stage::Starting(first) = std::mem::replace(stage, Stage::Refused(reason.to_owned())) else {
+                    unreachable!("a thread is started only once it has a first message")
+                };
                 let typed = self.message.text();
                 self.message.set_text(if typed.is_empty() { first } else { format!("{first}\n{typed}") });
             }
