@@ -114,18 +114,18 @@ impl Journal {
     /// Records `event` in the file. Consecutive appends to one item are held back and written as one change: when
     /// any other change is recorded, once [`COMBINE_FOR`] has passed since the first of them, or when the store
     /// closes. A write that fails loses nothing: what it held is written, whole and in order, by the next write
-    /// that succeeds, tried with the next change, a run's end, every [`RETRY_AFTER`], and at close. Must be called
-    /// inside a Tokio runtime.
-    pub(crate) fn record(&self, event: &ThreadEvent) {
+    /// that succeeds, tried with the next change, a run's end, every [`RETRY_AFTER`], and at close. Returns false,
+    /// recording nothing, once the store has closed. Must be called inside a Tokio runtime.
+    pub(crate) fn record(&self, event: &ThreadEvent) -> bool {
         let mut open = lock(&self.0);
         if open.closed {
-            return;
+            return false;
         }
         if let ThreadEvent::TextAppended { item, text } = event
             && let Some(run) = open.run.as_mut().filter(|run| run.item == *item)
         {
             run.text.push_str(text);
-            return;
+            return true;
         }
         open.end_run();
         if let ThreadEvent::TextAppended { item, text } = event {
@@ -142,6 +142,7 @@ impl Journal {
             open.pending.extend(encode(&Change::Thread(event.clone())));
         }
         catch_up(&Arc::downgrade(&self.0), &mut open);
+        true
     }
 
     /// Whether changes clients have seen are missing from the file, because writing it has been failing.

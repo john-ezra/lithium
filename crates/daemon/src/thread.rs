@@ -116,11 +116,37 @@ impl Record {
     }
 
     fn publish_locked(state: &mut State, event: ThreadEvent) {
-        state.thread.apply(&event);
         // Recorded before any client hears of it, so a client never sees a change the file lacks, bar appended
-        // text the journal is still holding back.
-        state.journal.record(&event);
+        // text the journal is still holding back. Once the store has closed, a change goes nowhere.
+        if !state.journal.record(&event) {
+            return;
+        }
+        state.thread.apply(&event);
         // No subscribers is not a failure: the record still holds the change.
         let _ = state.events.send(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+    use crate::store::tests::TestDirectory;
+
+    /// Once the store has closed nothing more reaches the file, so nothing more may reach the thread or its clients,
+    /// who would otherwise see a reply that is cut short when the daemon comes back.
+    #[tokio::test]
+    async fn a_change_made_after_the_store_closes_is_neither_applied_nor_sent() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let record = Record::open(store.create("Test agent").unwrap());
+        let (_, mut events) = record.subscribe();
+
+        store.close();
+        record.publish(ThreadEvent::TurnStarted);
+        record.start_item(ItemKind::AssistantText, "Too late".to_owned());
+
+        assert_eq!(record.subscribe().0, Snapshot::new(ThreadId(1), "Test agent"));
+        assert!(events.try_recv().is_err(), "a client was sent a change the file never got");
     }
 }
