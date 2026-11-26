@@ -9,7 +9,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The agents a daemon can start threads on, each under the name a client asks for it by.
 #[derive(Default)]
-pub struct Agents(BTreeMap<String, Constructor>);
+pub struct Agents {
+    constructors: BTreeMap<String, Constructor>,
+    /// The first registered, which starts a thread whose start names no agent.
+    first: Option<String>,
+}
 
 impl Agents {
     pub fn new() -> Self {
@@ -17,13 +21,15 @@ impl Agents {
     }
 
     /// Makes `name` start threads on the agent `constructor` makes for each thread's folder and what the thread's
-    /// agent last kept.
+    /// agent last kept. The first agent registered also starts the threads whose start names none.
     pub fn register(
         mut self,
         name: impl Into<String>,
         constructor: impl Fn(&Path, Option<String>) -> Box<dyn Agent> + Send + Sync + 'static,
     ) -> Self {
-        self.0.insert(name.into(), Box::new(constructor));
+        let name = name.into();
+        self.first.get_or_insert_with(|| name.clone());
+        self.constructors.insert(name, Box::new(constructor));
         self
     }
 }
@@ -49,7 +55,7 @@ impl Daemon {
                     continue;
                 }
             };
-            let Some(constructor) = agents.0.get(&stored.thread.agent) else {
+            let Some(constructor) = agents.constructors.get(&stored.thread.agent) else {
                 eprintln!(
                     "nullcoded: not loading thread {}, which is left as it is: this daemon has no agent named \"{}\"",
                     id.0, stored.thread.agent
@@ -62,11 +68,14 @@ impl Daemon {
         Ok(Self { agents, store, threads: Mutex::new(threads) })
     }
 
-    /// Starts a thread on the agent registered as `agent`, working in `folder`. The error says, for the user, why
-    /// there is none. Must be called inside a Tokio runtime.
-    pub(crate) async fn start(&self, agent: &str, folder: &str) -> Result<Arc<Thread>, String> {
-        let Some(constructor) = self.agents.0.get(agent) else {
-            let known: Vec<&str> = self.agents.0.keys().map(String::as_str).collect();
+    /// Starts a thread on the agent registered as `agent`, or on the first registered if `agent` is `None`, working
+    /// in `folder`. The error says, for the user, why there is none. Must be called inside a Tokio runtime.
+    pub(crate) async fn start(&self, agent: Option<&str>, folder: &str) -> Result<Arc<Thread>, String> {
+        let Some(agent) = agent.or(self.agents.first.as_deref()) else {
+            return Err("this daemon has no agents".to_owned());
+        };
+        let Some(constructor) = self.agents.constructors.get(agent) else {
+            let known: Vec<&str> = self.agents.constructors.keys().map(String::as_str).collect();
             return Err(format!("this daemon has no agent named \"{agent}\"; it has {}", known.join(", ")));
         };
         let folder = resolve_folder(folder)?;

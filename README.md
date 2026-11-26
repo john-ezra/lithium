@@ -40,7 +40,7 @@ cargo run --bin nullcoded
 cargo run --bin nullcode
 ```
 
-`nullcode [--agent <name>] [<folder>]` starts a thread on the agent the daemon knows as `<name>`, `claude` unless given, working in `<folder>`, the current directory unless given. `nullcode --thread <id>` opens a thread the daemon already has, by the id the interface's top bar shows. Claude works there as `claude` would, with its own system prompt and the user's, project's, and local settings, in the default permission mode; until the interface can answer permission requests, Claude Code refuses whatever would ask for one. The daemon finds `node` and `claude` on its own `PATH`.
+`nullcode [--agent <name>] [<folder>]` starts a thread on the agent the daemon knows as `<name>`, or on the daemon's first agent, `claude`, unless given, working in `<folder>`, the current directory unless given. `nullcode --thread <id>` opens a thread the daemon already has, by the id the interface's top bar shows. Claude works there as `claude` would, with its own system prompt and the user's, project's, and local settings, in the default permission mode; until the interface can answer permission requests, Claude Code refuses whatever would ask for one. The daemon finds `node` and `claude` on its own `PATH`.
 
 They meet at `nullcode/nullcoded.sock` in `$XDG_RUNTIME_DIR`, or at `nullcode-<uid>/nullcoded.sock` in the temporary directory where that is unset. Set `NULLCODE_SOCKET` to use another path.
 

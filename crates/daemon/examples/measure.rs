@@ -187,7 +187,7 @@ async fn converse(socket: &Path, agent: &str, folder: &Path, turns: usize) -> st
     writer.write_all(&encode(&Hello::current())).await?;
     let _: Hello = decode(&next().await?)?;
     let folder = folder.to_str().ok_or(std::io::Error::other("the state directory's path is not UTF-8"))?;
-    let start = ClientMessage::Start { agent: agent.to_owned(), folder: folder.to_owned() };
+    let start = ClientMessage::Start { agent: Some(agent.to_owned()), folder: folder.to_owned() };
     writer.write_all(&encode(&start)).await?;
     let DaemonMessage::Opened { mut thread } = decode(&next().await?)? else {
         return Err(std::io::Error::other("the daemon did not start the thread"));

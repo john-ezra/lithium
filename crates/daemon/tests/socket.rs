@@ -161,6 +161,24 @@ async fn a_thread_starts_on_the_agent_named_in_the_folder_given_with_its_links_r
     assert_eq!(seen.items.last().unwrap().text, format!("Working in {real}"), "the agent works elsewhere");
 }
 
+/// Which agent a client gets by default is the daemon's to say, so no client names a provider.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_names_no_agent_starts_the_thread_on_the_first_one_registered() {
+    let path = SocketPath::new();
+    let agents = Agents::new()
+        .register("panics", |folder, _| Box::new(Flaky::new(Break::Panics, folder)))
+        .register("fails", |folder, _| Box::new(Flaky::new(Break::Fails, folder)));
+    start_daemon(&path, agents);
+    let mut client = Client::join(&path.0).await;
+
+    client.send(ClientMessage::Start { agent: None, folder: temp_folder() }).await;
+
+    match client.message().await {
+        Some(DaemonMessage::Opened { thread }) => assert_eq!(thread, Thread::new(thread.id, "panics", temp_folder())),
+        other => panic!("the thread was not started: {other:?}"),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connection_goes_on() {
     let path = SocketPath::new();
@@ -171,10 +189,10 @@ async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connecti
 
     let mut reasons = Vec::new();
     for message in [
-        ClientMessage::Start { agent: "codex".to_owned(), folder: temp_folder() },
-        ClientMessage::Start { agent: "test".to_owned(), folder: "relative/path".to_owned() },
-        ClientMessage::Start { agent: "test".to_owned(), folder: "/no/such/folder/anywhere".to_owned() },
-        ClientMessage::Start { agent: "test".to_owned(), folder: file.to_str().unwrap().to_owned() },
+        ClientMessage::Start { agent: Some("codex".to_owned()), folder: temp_folder() },
+        ClientMessage::Start { agent: Some("test".to_owned()), folder: "relative/path".to_owned() },
+        ClientMessage::Start { agent: Some("test".to_owned()), folder: "/no/such/folder/anywhere".to_owned() },
+        ClientMessage::Start { agent: Some("test".to_owned()), folder: file.to_str().unwrap().to_owned() },
         ClientMessage::Open { thread: ThreadId(41) },
     ] {
         client.send(message).await;

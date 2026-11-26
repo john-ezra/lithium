@@ -534,7 +534,7 @@ mod tests {
             event(ThreadEvent::ItemCompleted { item: ItemId(2) }),
             started(3, ItemKind::AssistantText, "Po"),
             event(ThreadEvent::ItemFailed { item: ItemId(3) }),
-            started(4, ItemKind::Failure, "The Claude adapter stopped before the turn finished."),
+            started(4, ItemKind::Failure, "The agent's program stopped before the turn finished."),
             event(ThreadEvent::ItemCompleted { item: ItemId(4) }),
             event(ThreadEvent::TurnCompleted),
         ] {
@@ -545,7 +545,7 @@ mod tests {
         app.type_text("Ping again");
         app.press("enter");
 
-        assert!(frame.contains("Turn failed: The Claude adapter stopped before the turn finished."), "{frame}");
+        assert!(frame.contains("Turn failed: The agent's program stopped before the turn finished."), "{frame}");
         assert!(frame.lines().next().unwrap().contains("idle"), "the thread still looks busy:\n{frame}");
         assert_eq!(*sent.borrow(), [ClientMessage::Send { thread: THREAD, text: "Ping again".to_owned() }]);
     }

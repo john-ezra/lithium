@@ -46,10 +46,10 @@ impl Hello {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
-    /// Starts a thread answered by the agent the daemon knows by the name `agent`, working in `folder`, an
-    /// absolute path on the daemon's machine. The daemon answers each start and open, in the order they were sent,
-    /// with [`DaemonMessage::Opened`] or [`DaemonMessage::Refused`].
-    Start { agent: String, folder: String },
+    /// Starts a thread answered by the agent the daemon knows by the name `agent`, or by the daemon's first agent
+    /// if it names none, working in `folder`, an absolute path on the daemon's machine. The daemon answers each
+    /// start and open, in the order they were sent, with [`DaemonMessage::Opened`] or [`DaemonMessage::Refused`].
+    Start { agent: Option<String>, folder: String },
     /// Follows the thread the daemon has as `thread`, as a start follows the thread it starts.
     Open { thread: ThreadId },
     /// Adds the user's message to the thread and starts a turn to answer it. A message sent while a turn runs gets

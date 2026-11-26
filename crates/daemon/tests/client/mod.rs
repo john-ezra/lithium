@@ -107,7 +107,7 @@ impl Client {
 
     /// Starts a thread on this connection.
     pub async fn start(&mut self, agent: &str, folder: &str) -> Thread {
-        self.send(ClientMessage::Start { agent: agent.to_owned(), folder: folder.to_owned() }).await;
+        self.send(ClientMessage::Start { agent: Some(agent.to_owned()), folder: folder.to_owned() }).await;
         self.opened().await
     }
 

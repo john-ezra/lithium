@@ -11,8 +11,8 @@ const USAGE: &str = "\
 usage: nullcode [--agent <name>] [<folder>]
        nullcode --thread <id>
 
-Starts a thread on the agent the daemon knows as <name>, claude unless given, working in <folder>, the current
-directory unless given. With --thread, opens the daemon's thread <id> instead, as the top bar names it.";
+Starts a thread on the agent the daemon knows as <name>, or on the daemon's first agent, working in <folder>, the
+current directory unless given. With --thread, opens the daemon's thread <id> instead, as the top bar names it.";
 
 fn main() -> ExitCode {
     let request = match Request::from_args(std::env::args_os().skip(1)) {
@@ -38,8 +38,8 @@ fn main() -> ExitCode {
 /// The thread the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
 enum Request {
-    /// A new thread, its folder an absolute path.
-    Start { agent: String, folder: String },
+    /// A new thread, on the daemon's first agent if it names none, its folder an absolute path.
+    Start { agent: Option<String>, folder: String },
     /// A thread the daemon has.
     Open(ThreadId),
 }
@@ -78,7 +78,7 @@ impl Request {
             .map_or_else(std::env::current_dir, std::path::absolute)
             .map_err(|error| format!("cannot tell where the folder is: {error}"))?;
         let folder = folder.into_os_string().into_string().map_err(|_| "the folder's path is not UTF-8")?;
-        Ok(Some(Self::Start { agent: agent.unwrap_or_else(|| "claude".to_owned()), folder }))
+        Ok(Some(Self::Start { agent, folder }))
     }
 }
 
@@ -112,17 +112,17 @@ mod tests {
         Request::from_args(args.iter().map(OsString::from))
     }
 
-    fn start(agent: &str, folder: &str) -> Option<Request> {
-        Some(Request::Start { agent: agent.to_owned(), folder: folder.to_owned() })
+    fn start(agent: Option<&str>, folder: &str) -> Option<Request> {
+        Some(Request::Start { agent: agent.map(str::to_owned), folder: folder.to_owned() })
     }
 
     #[test]
-    fn the_command_line_names_the_agent_and_the_folder_and_both_have_defaults() {
+    fn the_command_line_may_name_the_agent_and_the_folder_and_the_folder_defaults_to_here() {
         let here = std::env::current_dir().unwrap().into_os_string().into_string().unwrap();
 
-        assert_eq!(request(&[]), Ok(start("claude", &here)));
-        assert_eq!(request(&["--agent", "test", "/srv/project"]), Ok(start("test", "/srv/project")));
-        assert_eq!(request(&["work"]), Ok(start("claude", &format!("{here}/work"))));
+        assert_eq!(request(&[]), Ok(start(None, &here)));
+        assert_eq!(request(&["--agent", "test", "/srv/project"]), Ok(start(Some("test"), "/srv/project")));
+        assert_eq!(request(&["work"]), Ok(start(None, &format!("{here}/work"))));
         assert_eq!(request(&["--help"]), Ok(None));
         assert!(request(&["--agent"]).is_err() && request(&["a", "b"]).is_err() && request(&["--model"]).is_err());
     }

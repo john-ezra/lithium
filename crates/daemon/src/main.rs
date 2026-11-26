@@ -43,7 +43,8 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// The agents a client can start threads on, by name. Each provider is registered here and nowhere else.
+/// The agents a client can start threads on, by name, the first also for a client that names none. Each provider is
+/// registered here and nowhere else.
 fn agents() -> Agents {
     let claude = Claude::installed();
     Agents::new()

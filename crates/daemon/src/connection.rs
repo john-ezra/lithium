@@ -43,7 +43,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Daemon) -> io::R
                     return Ok(());
                 };
                 let opened = match decode(&line)? {
-                    ClientMessage::Start { agent, folder } => daemon.start(&agent, &folder).await,
+                    ClientMessage::Start { agent, folder } => daemon.start(agent.as_deref(), &folder).await,
                     ClientMessage::Open { thread: id } => {
                         daemon.thread(id).ok_or_else(|| format!("this daemon has no thread {}", id.0))
                     }

@@ -55,7 +55,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     };
 
     round_trip(&Hello::current());
-    round_trip(&ClientMessage::Start { agent: "test".to_owned(), folder: snapshot.folder.clone() });
+    round_trip(&ClientMessage::Start { agent: Some("test".to_owned()), folder: snapshot.folder.clone() });
+    round_trip(&ClientMessage::Start { agent: None, folder: snapshot.folder.clone() });
     round_trip(&ClientMessage::Send { thread, text: text.clone() });
     round_trip(&ClientMessage::Open { thread });
     round_trip(&DaemonMessage::Opened { thread: snapshot.clone() });
