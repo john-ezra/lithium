@@ -43,7 +43,9 @@ fn longest<'a>(app: &App, pieces: impl Iterator<Item = &'a str>, room: usize) ->
 
 /// `folder` as the user knows it: the home directory, `home`, as `~`.
 pub fn folder_as_shown(folder: &str, home: Option<&str>) -> String {
-    match home.filter(|home| !home.is_empty() && *home != "/").and_then(|home| folder.strip_prefix(home)) {
+    // A home of only slashes is the root, from which folders show as they are rather than from a `~`.
+    let home = home.map(|home| home.trim_end_matches('/')).filter(|home| !home.is_empty());
+    match home.and_then(|home| folder.strip_prefix(home)) {
         Some("") => "~".to_owned(),
         Some(rest) if rest.starts_with('/') => format!("~{rest}"),
         _ => folder.to_owned(),
@@ -107,5 +109,7 @@ mod tests {
         assert_eq!(folder_as_shown("/srv/project", home), "/srv/project");
         assert_eq!(folder_as_shown("/srv/project", Some("/")), "/srv/project");
         assert_eq!(folder_as_shown("/srv/project", None), "/srv/project");
+        assert_eq!(folder_as_shown("/home/someone/project", Some("/home/someone/")), "~/project");
+        assert_eq!(folder_as_shown("/home/someone", Some("/home/someone//")), "~");
     }
 }
