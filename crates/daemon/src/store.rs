@@ -176,10 +176,11 @@ impl Store {
                 let _ = std::fs::remove_file(&path);
                 return Err(error);
             }
+            let whole = encode(&header).len() as u64;
             return Ok(StoredThread {
                 thread: Thread::new(id, agent),
                 next_item: 0,
-                journal: self.journal(path, file, None),
+                journal: self.journal(path, file, whole, false),
             });
         }
     }
@@ -224,11 +225,11 @@ impl Store {
             }
         }
         let next_item = thread.items.iter().map(|item| item.id.0 + 1).max().unwrap_or(0);
-        let torn_after = (whole < contents.len()).then_some(whole as u64);
-        if torn_after.is_some() {
+        let torn = whole < contents.len();
+        if torn {
             eprintln!("nullcoded: {} ends in a line cut short, which is dropped", path.display());
         }
-        Ok(StoredThread { thread, next_item, journal: self.journal(path, file, torn_after) })
+        Ok(StoredThread { thread, next_item, journal: self.journal(path, file, whole as u64, torn) })
     }
 
     /// Keeps `bytes`, whose media type is `media_type`, for an item to refer to. Text of up to
@@ -244,8 +245,8 @@ impl Store {
         self.0.threads.join(format!("{}.jsonl", id.0))
     }
 
-    fn journal(&self, path: PathBuf, file: File, torn_after: Option<u64>) -> Journal {
-        let (journal, shared) = Journal::new(path, Box::new(file), torn_after);
+    fn journal(&self, path: PathBuf, file: File, whole: u64, ragged: bool) -> Journal {
+        let (journal, shared) = Journal::new(path, Box::new(file), whole, ragged);
         let mut journals = self.0.journals.lock().expect("the list of journals is consistent");
         journals.retain(journal::Shared::is_live);
         journals.push(shared);
@@ -253,12 +254,14 @@ impl Store {
     }
 }
 
-/// The ids of the thread files in `threads`, in increasing order. Files of any other name are not threads.
+/// The ids of the thread files in `threads`, in increasing order. Only a file named for an id as the id is written,
+/// as `12.jsonl` and never `012.jsonl`, is a thread, so no two files claim one thread.
 fn thread_ids(threads: &Path) -> io::Result<Vec<ThreadId>> {
     let mut ids = Vec::new();
     for entry in std::fs::read_dir(threads)? {
         let name = entry?.file_name();
-        let id = name.to_str().and_then(|name| name.strip_suffix(".jsonl")).and_then(|id| id.parse().ok());
+        let stem = name.to_str().and_then(|name| name.strip_suffix(".jsonl"));
+        let id = stem.and_then(|stem| stem.parse::<u64>().ok().filter(|id| id.to_string() == stem));
         ids.extend(id.map(ThreadId));
     }
     ids.sort_unstable_by_key(|id| id.0);
@@ -435,6 +438,19 @@ pub(crate) mod tests {
 
         assert_eq!(store.create("Test agent").unwrap().thread.id, ThreadId(8));
         assert_eq!(store.create("Test agent").unwrap().thread.id, ThreadId(9));
+    }
+
+    /// A thread's file is found by its id's own name, so another spelling of the same number would be a second file
+    /// claiming the thread.
+    #[test]
+    fn only_a_file_named_for_an_id_as_the_id_is_written_is_a_thread() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        for name in ["1.jsonl", "01.jsonl", "+2.jsonl", "3.jsonl.bak", "notes.jsonl", "4.json"] {
+            std::fs::write(directory.0.join("threads").join(name), header(1, VERSION)).unwrap();
+        }
+
+        assert_eq!(store.thread_ids().unwrap(), [ThreadId(1)]);
     }
 
     /// Two daemons appending to one thread's file would interleave their changes and ruin it.

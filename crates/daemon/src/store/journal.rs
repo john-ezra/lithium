@@ -45,13 +45,26 @@ impl Target for File {
 /// The store's hold on a journal, so it can close the journal without keeping its thread alive.
 pub(super) struct Shared(Weak<Mutex<Open>>);
 
+/// How long a journal whose last write failed waits before trying again, if no change comes first.
+const RETRY_AFTER: Duration = Duration::from_secs(1);
+
 struct Open {
     path: PathBuf,
-    /// `None` once the store has closed, or a write has failed: nothing more is written.
-    file: Option<Box<dyn Target>>,
-    /// Where the file's whole lines end, while a line cut short by a crash follows them.
-    torn_after: Option<u64>,
-    /// Text appended to one item and not yet written.
+    file: Box<dyn Target>,
+    /// The file's length up to the end of the last line known to have been written whole.
+    whole: u64,
+    /// Whether anything may follow `whole` in the file: a line a crash tore, or what a failed write left.
+    ragged: bool,
+    /// The lines recorded and not yet known to be in the file, in order. However long writing fails, they are no
+    /// more than the part of the thread the daemon holds anyway.
+    pending: Vec<u8>,
+    /// Whether the last write failed, so the file lacks changes clients have seen.
+    behind: bool,
+    /// Whether a timer will try the write again.
+    retrying: bool,
+    /// Set when the store closes: nothing more is recorded or written.
+    closed: bool,
+    /// Text appended to one item and not yet a line.
     run: Option<Run>,
     /// How many runs have begun, so a run's timer can tell whether its run is still the one held back.
     runs: u64,
@@ -63,47 +76,66 @@ struct Run {
 }
 
 impl Journal {
-    pub(super) fn new(path: PathBuf, file: Box<dyn Target>, torn_after: Option<u64>) -> (Self, Shared) {
-        let open = Arc::new(Mutex::new(Open { path, file: Some(file), torn_after, run: None, runs: 0 }));
+    /// A journal for the file at `path`, whose first `whole` bytes are whole lines; `ragged` says whether anything
+    /// follows them.
+    pub(super) fn new(path: PathBuf, file: Box<dyn Target>, whole: u64, ragged: bool) -> (Self, Shared) {
+        let open = Open {
+            path,
+            file,
+            whole,
+            ragged,
+            pending: Vec::new(),
+            behind: false,
+            retrying: false,
+            closed: false,
+            run: None,
+            runs: 0,
+        };
+        let open = Arc::new(Mutex::new(open));
         let shared = Shared(Arc::downgrade(&open));
         (Self(open), shared)
     }
 
     /// Records `event` in the file. Consecutive appends to one item are held back and written as one change: when
     /// any other change is recorded, once [`COMBINE_FOR`] has passed since the first of them, or when the store
-    /// closes. Must be called inside a Tokio runtime.
+    /// closes. A write that fails loses nothing: what it held is written, whole and in order, by the next write
+    /// that succeeds, tried with the next change, a run's end, every [`RETRY_AFTER`], and at close. Must be called
+    /// inside a Tokio runtime.
     pub(crate) fn record(&self, event: &ThreadEvent) {
         let mut open = lock(&self.0);
-        if let ThreadEvent::TextAppended { item, text } = event {
-            if let Some(run) = open.run.as_mut().filter(|run| run.item == *item) {
-                run.text.push_str(text);
-                return;
-            }
-            let lines = open.take_run();
-            open.write(&lines);
-            open.run = Some(Run { item: *item, text: text.clone() });
-            open.runs += 1;
-            self.end_run_later(open.runs);
+        if open.closed {
             return;
         }
-        let mut lines = open.take_run();
-        lines.extend(encode(&Change::Thread(event.clone())));
-        open.write(&lines);
+        if let ThreadEvent::TextAppended { item, text } = event
+            && let Some(run) = open.run.as_mut().filter(|run| run.item == *item)
+        {
+            run.text.push_str(text);
+            return;
+        }
+        open.end_run();
+        if let ThreadEvent::TextAppended { item, text } = event {
+            open.run = Some(Run { item: *item, text: text.clone() });
+            open.runs += 1;
+            let run = open.runs;
+            later(Arc::downgrade(&self.0), COMBINE_FOR, move |journal, open| {
+                if open.runs == run {
+                    open.end_run();
+                    catch_up(journal, open);
+                }
+            });
+        } else {
+            open.pending.extend(encode(&Change::Thread(event.clone())));
+        }
+        catch_up(&Arc::downgrade(&self.0), &mut open);
     }
 
-    fn end_run_later(&self, run: u64) {
-        let journal = Arc::downgrade(&self.0);
-        tokio::spawn(async move {
-            tokio::time::sleep(COMBINE_FOR).await;
-            let Some(journal) = journal.upgrade() else {
-                return;
-            };
-            let mut open = lock(&journal);
-            if open.runs == run {
-                let lines = open.take_run();
-                open.write(&lines);
-            }
-        });
+    /// Whether changes clients have seen are missing from the file, because writing it has been failing.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the seam by which a thread will tell its clients it is not being saved")
+    )]
+    pub(crate) fn is_behind(&self) -> bool {
+        lock(&self.0).behind
     }
 }
 
@@ -118,39 +150,87 @@ impl Shared {
             return;
         };
         let mut open = lock(&journal);
-        let lines = open.take_run();
-        open.write(&lines);
-        if let Some(mut file) = open.file.take()
-            && let Err(error) = file.sync()
-        {
+        if open.closed {
+            return;
+        }
+        open.closed = true;
+        open.end_run();
+        open.write_pending();
+        if let Err(error) = open.file.sync() {
             eprintln!("nullcoded: cannot sync {} to disk: {error}", open.path.display());
+        }
+        if open.behind {
+            eprintln!("nullcoded: stopping before the last changes to {} could be written", open.path.display());
         }
     }
 }
 
 impl Open {
-    /// The held-back run as a line to write, or nothing.
-    fn take_run(&mut self) -> Vec<u8> {
-        self.run.take().map_or_else(Vec::new, |Run { item, text }| {
-            encode(&Change::Thread(ThreadEvent::TextAppended { item, text }))
-        })
-    }
-
-    fn write(&mut self, lines: &[u8]) {
-        let Some(file) = self.file.as_mut().filter(|_| !lines.is_empty()) else {
-            return;
-        };
-        let written = match self.torn_after.take() {
-            Some(whole) => file.cut(whole).and_then(|()| file.append(lines)),
-            None => file.append(lines),
-        };
-        if let Err(error) = written {
-            // Writing on after a failure could leave a broken line inside the file, where it cannot be told from
-            // damage; stopping leaves it at the end, where loading drops it.
-            eprintln!("nullcoded: cannot write to {}, so this thread is no longer saved: {error}", self.path.display());
-            self.file = None;
+    /// Ends the held-back run, if there is one, making it a line to write.
+    fn end_run(&mut self) {
+        if let Some(Run { item, text }) = self.run.take() {
+            self.pending.extend(encode(&Change::Thread(ThreadEvent::TextAppended { item, text })));
         }
     }
+
+    /// Writes every pending line after the file's whole lines, first cutting away anything a crash or a failed
+    /// write left after them, so the file never has a gap, nor a broken line anywhere but its end. Returns whether
+    /// nothing is left pending.
+    fn write_pending(&mut self) -> bool {
+        if self.pending.is_empty() {
+            return true;
+        }
+        let cut = if self.ragged { self.file.cut(self.whole) } else { Ok(()) };
+        match cut.and_then(|()| self.file.append(&self.pending)) {
+            Ok(()) => {
+                self.whole += self.pending.len() as u64;
+                self.pending.clear();
+                self.ragged = false;
+                if self.behind {
+                    self.behind = false;
+                    eprintln!("nullcoded: {} is being saved again", self.path.display());
+                }
+                true
+            }
+            Err(error) => {
+                self.ragged = true;
+                if !self.behind {
+                    self.behind = true;
+                    eprintln!(
+                        "nullcoded: cannot write to {}, so its thread is not being saved until it can be: {error}",
+                        self.path.display()
+                    );
+                }
+                false
+            }
+        }
+    }
+}
+
+/// Writes what `open` has pending, and if that fails, has it tried again before long.
+fn catch_up(journal: &Weak<Mutex<Open>>, open: &mut Open) {
+    if open.closed || open.write_pending() || open.retrying {
+        return;
+    }
+    open.retrying = true;
+    later(journal.clone(), RETRY_AFTER, |journal, open| {
+        open.retrying = false;
+        catch_up(journal, open);
+    });
+}
+
+/// Does `then` to the journal once `delay` has passed, if the journal is still there.
+fn later(
+    journal: Weak<Mutex<Open>>,
+    delay: Duration,
+    then: impl FnOnce(&Weak<Mutex<Open>>, &mut Open) + Send + 'static,
+) {
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        if let Some(open) = journal.upgrade() {
+            then(&journal, &mut lock(&open));
+        }
+    });
 }
 
 fn lock(open: &Mutex<Open>) -> MutexGuard<'_, Open> {
@@ -160,11 +240,137 @@ fn lock(open: &Mutex<Open>) -> MutexGuard<'_, Open> {
 
 #[cfg(test)]
 mod tests {
-    use super::COMBINE_FOR;
+    use super::{COMBINE_FOR, Journal, Shared, Target};
     use crate::store::Store;
     use crate::store::tests::TestDirectory;
-    use nullcode_protocol::{ItemId, ItemKind, ThreadEvent};
+    use nullcode_protocol::{ItemId, ItemKind, Thread, ThreadEvent, ThreadId};
+    use std::collections::VecDeque;
+    use std::fs::File;
+    use std::io;
     use std::time::Duration;
+
+    /// How one write to a [`Failing`] file goes wrong.
+    enum Fault {
+        Refused,
+        /// The first so many bytes land, and the rest do not.
+        CutShort(usize),
+    }
+
+    /// A thread's file whose next writes go wrong as its faults say, in order, and then succeed.
+    struct Failing {
+        file: File,
+        faults: VecDeque<Fault>,
+    }
+
+    impl Target for Failing {
+        fn cut(&mut self, length: u64) -> io::Result<()> {
+            self.file.cut(length)
+        }
+
+        fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+            match self.faults.pop_front() {
+                None => self.file.append(bytes),
+                Some(Fault::Refused) => Err(io::Error::other("no space left")),
+                Some(Fault::CutShort(landed)) => {
+                    self.file.append(&bytes[..landed.min(bytes.len())])?;
+                    Err(io::Error::other("no space left"))
+                }
+            }
+        }
+
+        fn sync(&mut self) -> io::Result<()> {
+            self.file.sync()
+        }
+    }
+
+    /// Thread 1's journal over a file whose writes go wrong as `faults` say.
+    fn failing_journal(directory: &TestDirectory, store: &Store, faults: Vec<Fault>) -> (Journal, Shared) {
+        drop(store.create("Test agent").unwrap());
+        let path = directory.thread_file(1);
+        let file = File::options().append(true).open(&path).unwrap();
+        let whole = file.metadata().unwrap().len();
+        Journal::new(path, Box::new(Failing { file, faults: faults.into() }), whole, false)
+    }
+
+    /// The changes of one exchange whose items start at `first`, the reply streamed in `pieces`.
+    fn exchange(first: u64, prompt: &str, pieces: &[&str]) -> Vec<ThreadEvent> {
+        let (message, reply) = (ItemId(first), ItemId(first + 1));
+        let mut events = vec![
+            ThreadEvent::TurnStarted,
+            ThreadEvent::ItemStarted { item: message, kind: ItemKind::UserMessage, text: prompt.to_owned() },
+            ThreadEvent::ItemCompleted { item: message },
+            ThreadEvent::ItemStarted { item: reply, kind: ItemKind::AssistantText, text: String::new() },
+        ];
+        events.extend(pieces.iter().map(|piece| appended(reply.0, piece)));
+        events.extend([ThreadEvent::ItemCompleted { item: reply }, ThreadEvent::TurnCompleted]);
+        events
+    }
+
+    fn replayed(events: &[ThreadEvent]) -> Thread {
+        let mut thread = Thread::new(ThreadId(1), "Test agent");
+        for event in events {
+            thread.apply(event);
+        }
+        thread
+    }
+
+    #[tokio::test]
+    async fn changes_recorded_while_writes_fail_reach_the_file_whole_and_in_order_once_writes_succeed() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (journal, shared) = failing_journal(&directory, &store, vec![Fault::Refused, Fault::Refused]);
+        let events = [exchange(0, "One", &["Hel", "lo"]), exchange(2, "Two", &["Again"])].concat();
+
+        journal.record(&events[0]);
+        let behind = journal.is_behind();
+        for event in &events[1..] {
+            journal.record(event);
+        }
+        let caught_up = !journal.is_behind();
+        shared.close();
+
+        let stored = store.load(ThreadId(1)).unwrap();
+        assert_eq!(stored.thread, replayed(&events));
+        assert_eq!(stored.next_item, 4, "an item id would be handed out again");
+        assert!(behind && caught_up, "the journal does not tell when it is behind");
+    }
+
+    /// A write that lands some bytes of a line and then fails leaves a broken line, which must never end up
+    /// inside the file, where loading refuses it.
+    #[tokio::test]
+    async fn a_write_cut_short_is_cut_away_and_written_again_whole() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (journal, shared) = failing_journal(&directory, &store, vec![Fault::CutShort(10)]);
+        let events = [exchange(0, "One", &["Hel", "lo"]), exchange(2, "Two", &["Again"])].concat();
+
+        for event in &events {
+            journal.record(event);
+        }
+        shared.close();
+
+        let stored = store.load(ThreadId(1)).unwrap();
+        assert_eq!(stored.thread, replayed(&events));
+        assert_eq!(stored.next_item, 4);
+    }
+
+    /// The end of a turn is the last write before a thread sits idle, perhaps for hours, so a failure there must not
+    /// wait for the next change to be tried again.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_write_is_tried_again_while_the_thread_is_idle() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (journal, _shared) = failing_journal(&directory, &store, vec![Fault::Refused]);
+        let events = exchange(0, "One", &[]);
+        for event in &events[..events.len() - 1] {
+            journal.record(event);
+        }
+
+        journal.record(events.last().unwrap());
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        assert_eq!(store.load(ThreadId(1)).unwrap().thread, replayed(&events));
+    }
 
     fn appended(item: u64, text: &str) -> ThreadEvent {
         ThreadEvent::TextAppended { item: ItemId(item), text: text.to_owned() }
