@@ -9,7 +9,7 @@ mod translate;
 pub use adapter::Adapter;
 use group::Groups;
 
-use crate::agent::{Agent, FromUser, OpenItem, Turn, TurnFailed, TurnFuture};
+use crate::agent::{Agent, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture};
 use nullcode_protocol::{Answer, ThreadId};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -346,8 +346,11 @@ impl Unfinished {
 }
 
 impl Agent for ClaudeAgent {
-    fn run_turn<'a>(&'a mut self, prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
+            let Start::Message(prompt) = start else {
+                return Ok(());
+            };
             let message =
                 json!({"type": "user", "message": {"role": "user", "content": prompt}, "parent_tool_use_id": null});
             let thread = turn.thread();

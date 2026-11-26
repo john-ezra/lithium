@@ -13,7 +13,7 @@
 use nullcode_protocol::{
     Attachment, ClientMessage, DaemonMessage, Hello, ItemKind, Thread, ThreadEvent, decode, encode,
 };
-use nullcoded::{Agent, Agents, LocalSocket, Store, TestAgent, Turn, TurnFuture, serve};
+use nullcoded::{Agent, Agents, LocalSocket, Start, Store, TestAgent, Turn, TurnFuture, serve};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -229,7 +229,7 @@ impl Default for Working {
 }
 
 impl Agent for Working {
-    fn run_turn<'a>(&'a mut self, _prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             self.turns += 1;
             let reply = self.words.prose(1_500, 6_000);

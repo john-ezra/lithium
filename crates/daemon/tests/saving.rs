@@ -6,8 +6,10 @@ mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
 use nullcode_protocol::{ClientMessage, DaemonMessage, ItemKind, ItemState, Thread, ThreadEvent};
-use nullcoded::{Agents, REPLY, TestAgent};
+use nullcoded::{Agent, Agents, REPLY, Start, TestAgent, Turn, TurnFuture, WakeFuture};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Notify;
 
 /// Lets this process grow no file past `bytes`, or any file at all with `None`. A write past the limit then fails
 /// with `EFBIG` rather than end the process with `SIGXFSZ`.
@@ -20,8 +22,37 @@ fn limit_file_size(bytes: Option<u64>) {
     }
 }
 
-fn agents() -> Agents {
-    Agents::new().register("test", |_, _| Box::new(TestAgent::new(Duration::from_millis(5))))
+/// The test agent, which also starts a turn by itself, saying `Woken`, each time `bell` rings.
+struct Waking {
+    answering: TestAgent,
+    bell: Arc<Notify>,
+}
+
+impl Agent for Waking {
+    fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        match start {
+            Start::Message(_) => self.answering.run_turn(start, turn),
+            Start::Woke => Box::pin(async {
+                let reply = turn.start_item(ItemKind::AssistantText, "Woken");
+                turn.complete(reply);
+                Ok(())
+            }),
+        }
+    }
+
+    fn wake(&mut self) -> WakeFuture<'_> {
+        Box::pin(async {
+            self.bell.notified().await;
+            "The bell rang.".to_owned()
+        })
+    }
+}
+
+fn agents(bell: &Arc<Notify>) -> Agents {
+    let bell = bell.clone();
+    Agents::new().register("test", move |_, _| {
+        Box::new(Waking { answering: TestAgent::new(Duration::from_millis(5)), bell: bell.clone() })
+    })
 }
 
 /// The kinds, texts, and states of the items from the `from`th on.
@@ -29,10 +60,12 @@ fn items(thread: &Thread, from: usize) -> Vec<(ItemKind, &str, ItemState)> {
     thread.items[from..].iter().map(|item| (item.kind, item.text.as_str(), item.state)).collect()
 }
 
+/// A turn the agent starts by itself while the file cannot be written is its own already, so it runs, where a message
+/// would be refused, and the file catches up on it too.
 #[test]
 fn a_thread_that_cannot_be_saved_takes_no_new_message_until_it_can_and_then_loses_nothing() {
-    let path = SocketPath::new();
-    let run = Run::start(&path, agents());
+    let (path, bell) = (SocketPath::new(), Arc::new(Notify::new()));
+    let run = Run::start(&path, agents(&bell));
     let thread = run.block_on(async {
         let (mut client, mut thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
         let file = path.state().join("threads").join(format!("{}.jsonl", thread.id.0));
@@ -50,21 +83,26 @@ fn a_thread_that_cannot_be_saved_takes_no_new_message_until_it_can_and_then_lose
             thread.apply(&event);
         }
         client.exchange(&mut thread, "Refused").await;
+        bell.notify_one();
+        for event in client.events_until_turn_completes(thread.id).await {
+            thread.apply(&event);
+        }
         limit_file_size(None);
         client.exchange(&mut thread, "Saved").await;
         thread
     });
     run.stop();
-    let reloaded = Run::start(&path, agents());
+    let reloaded = Run::start(&path, agents(&bell));
     let stored = reloaded.block_on(async { Client::join(&path.0).await.open(thread.id).await });
 
-    use ItemKind::{AssistantText, Failure, UserMessage};
+    use ItemKind::{AssistantText, Failure, UserMessage, Wake};
     use ItemState::Complete;
     assert_eq!(items(&thread, 0)[..2], [(UserMessage, "Saved too late", Complete), (AssistantText, REPLY, Complete)]);
     let [(UserMessage, "Refused", Complete), (Failure, why, Complete)] = items(&thread, 2)[..2] else {
         panic!("the message was not refused: {thread:#?}");
     };
     assert!(why.contains("cannot be saved") && why.contains("File too large"), "the refusal does not say why: {why}");
-    assert_eq!(items(&thread, 4), [(UserMessage, "Saved", Complete), (AssistantText, REPLY, Complete)]);
+    assert_eq!(items(&thread, 4)[..2], [(Wake, "The bell rang.", Complete), (AssistantText, "Woken", Complete)]);
+    assert_eq!(items(&thread, 6), [(UserMessage, "Saved", Complete), (AssistantText, REPLY, Complete)]);
     assert_eq!(stored, thread, "the thread's file lacks what happened while it could not be written");
 }

@@ -2,7 +2,7 @@
 
 use crate::store::Store;
 use crate::thread::Record;
-use nullcode_protocol::{Answer, Attachment, ItemId, ItemKind, ThreadEvent, ThreadId};
+use nullcode_protocol::{Answer, Attachment, ItemId, ItemKind, ThreadEvent, ThreadId, WaitingMessage};
 use std::any::Any;
 use std::future::Future;
 use std::io;
@@ -13,23 +13,43 @@ use std::sync::Arc;
 use std::task::Poll;
 use tokio::sync::{mpsc, oneshot};
 
-/// An agent that answers a thread's messages. The thread runs one turn at a time and never asks which agent it
-/// holds.
+/// An agent that answers a thread's messages, and may start a turn by itself between them. The thread runs one turn
+/// at a time and never asks which agent it holds.
 pub trait Agent: Send + 'static {
-    /// Answers `prompt`, reporting each item of the answer through `turn` as it happens. The turn completes when
-    /// the returned future does, and any item still open then is completed with it. A turn that fails, or whose
+    /// Takes the turn that `start` opened, reporting each item of it through `turn` as it happens. The turn completes
+    /// when the returned future does, and any item still open then is completed with it. A turn that fails, or whose
     /// agent panics, in this call or in the future, ends with the reason shown in the conversation, and the agent is
-    /// given the next message as usual.
+    /// given the next turn as usual.
     ///
     /// The agent may ask the user's permission with [`Turn::ask`], and the user's answer comes from
     /// [`Turn::from_user`]. The user may interrupt the turn, which `from_user` also reports, and the agent should then
-    /// stop soon. However
-    /// the future ends after that, the turn ends as interrupted, keeping what it reported. A future that has not ended
-    /// a few seconds later is dropped, and the agent must take the next message as usual after that too.
-    fn run_turn<'a>(&'a mut self, prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a>;
+    /// stop soon. However the future ends after that, the turn ends as interrupted, keeping what it reported. A future
+    /// that has not ended a few seconds later is dropped, and the agent must take the next turn as usual after that
+    /// too.
+    fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a>;
+
+    /// Waits, between turns, until the agent starts a turn by itself, as Claude does when a background task of its
+    /// own finishes, and returns why, in words for the user, which open that turn in the conversation. The thread then
+    /// hands the turn to [`Self::run_turn`] as [`Start::Woke`]. The thread drops the future whenever a message is to
+    /// be answered first, so dropping it must lose nothing. An agent that panics here is not asked again until it has
+    /// taken a turn. By default an agent never starts a turn by itself.
+    fn wake(&mut self) -> WakeFuture<'_> {
+        Box::pin(std::future::pending())
+    }
 }
 
 pub type TurnFuture<'a> = Pin<Box<dyn Future<Output = Result<(), TurnFailed>> + Send + 'a>>;
+
+pub type WakeFuture<'a> = Pin<Box<dyn Future<Output = String> + Send + 'a>>;
+
+/// What opened a turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start<'a> {
+    /// The user's message, which the turn answers, exactly as typed.
+    Message(&'a str),
+    /// The agent itself, as [`Agent::wake`] said it would.
+    Woke,
+}
 
 /// Makes an agent for a thread whose agent works in the given folder, an absolute path, handing it what an agent of
 /// the thread last kept with [`Turn::keep`], if anything.
@@ -40,17 +60,30 @@ pub type Constructor = Box<dyn Fn(&Path, Option<String>) -> Box<dyn Agent> + Sen
 pub struct TurnFailed(pub String);
 
 /// Runs `agent`'s turn, and fails it if the agent panics, whether in the call that starts the turn or in the turn.
-pub(crate) async fn run_turn(agent: &mut dyn Agent, prompt: &str, turn: &mut Turn) -> Result<(), TurnFailed> {
-    let start = move || {
+pub(crate) async fn run_turn(agent: &mut dyn Agent, start: Start<'_>, turn: &mut Turn) -> Result<(), TurnFailed> {
+    let starting = move || {
         // Moved in, so that the future may borrow them for as long as they were lent.
         let (agent, turn) = (agent, turn);
-        agent.run_turn(prompt, turn)
+        agent.run_turn(start, turn)
     };
-    let mut future = std::panic::catch_unwind(AssertUnwindSafe(start)).map_err(panicked)?;
+    caught(starting).await.unwrap_or_else(|panic| Err(panicked(panic)))
+}
+
+/// Waits for `agent` to start a turn by itself, and returns why, or `None` if the agent panicked.
+pub(crate) async fn wake(agent: &mut dyn Agent) -> Option<String> {
+    caught(move || agent.wake()).await.ok()
+}
+
+/// What the future `start` makes comes to, or the panic of the call that makes it or of the future.
+async fn caught<'a, T>(
+    start: impl FnOnce() -> Pin<Box<dyn Future<Output = T> + Send + 'a>>,
+) -> Result<T, Box<dyn Any + Send>> {
+    let mut future = std::panic::catch_unwind(AssertUnwindSafe(start))?;
     // The future is dropped unpolled after a panic, and only the turn, which fails, sees what it left behind.
-    std::future::poll_fn(|context| {
-        std::panic::catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(context)))
-            .unwrap_or_else(|panic| Poll::Ready(Err(panicked(panic))))
+    std::future::poll_fn(|context| match std::panic::catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(context))) {
+        Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
+        Ok(Poll::Pending) => Poll::Pending,
+        Err(panic) => Poll::Ready(Err(panic)),
     })
     .await
 }
@@ -82,6 +115,24 @@ pub enum FromUser {
     Answer { request: ItemId, answer: Answer },
 }
 
+/// What opens a turn in the thread's record.
+pub(crate) enum Opening {
+    /// The waiting message the turn answers, which joins the conversation.
+    Message(WaitingMessage),
+    /// The agent's reason for starting the turn by itself, in words for the user.
+    Woke(String),
+}
+
+impl Opening {
+    /// What the agent is told opened its turn.
+    pub(crate) fn start(&self) -> Start<'_> {
+        match self {
+            Self::Message(message) => Start::Message(&message.text),
+            Self::Woke(_) => Start::Woke,
+        }
+    }
+}
+
 /// How a turn ends.
 pub(crate) enum Ending {
     Completed,
@@ -101,12 +152,11 @@ impl OpenItem {
 }
 
 impl Turn {
-    /// Starts the turn that answers the waiting message `message`, which joins the conversation, with what fires as
-    /// the user interrupts it; or `None` if the thread's file can no longer be written, as once the store has
-    /// closed: a turn the file never heard of would give the agent a message that is still waiting once the daemon
-    /// comes back.
-    pub(crate) fn begin(record: Arc<Record>, store: Store, message: ItemId) -> Option<(Self, oneshot::Receiver<()>)> {
-        let (from_user, interrupted) = record.begin_turn(message)?;
+    /// Starts the turn `opening` opens, with what fires as the user interrupts it; or `None` if the thread's file can
+    /// no longer be written, as once the store has closed: a turn the file never heard of would give the agent a
+    /// message that is still waiting once the daemon comes back, and could not be told of then.
+    pub(crate) fn begin(record: Arc<Record>, store: Store, opening: &Opening) -> Option<(Self, oneshot::Receiver<()>)> {
+        let (from_user, interrupted) = record.begin_turn(opening)?;
         Some((Self { record, store, from_user }, interrupted))
     }
 

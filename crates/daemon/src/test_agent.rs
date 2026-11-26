@@ -1,4 +1,4 @@
-use crate::agent::{Agent, FromUser, Turn, TurnFuture};
+use crate::agent::{Agent, FromUser, Start, Turn, TurnFuture};
 use nullcode_protocol::ItemKind;
 use std::time::Duration;
 
@@ -28,7 +28,7 @@ impl Default for TestAgent {
 }
 
 impl Agent for TestAgent {
-    fn run_turn<'a>(&'a mut self, _prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             let reply = turn.start_item(ItemKind::AssistantText, "");
             for piece in REPLY.split_inclusive(' ') {
