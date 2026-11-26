@@ -75,8 +75,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::List);
     let summaries = [ThreadState::Idle, ThreadState::Working, ThreadState::Asking, ThreadState::Failed]
         .map(|state| ThreadSummary { state, title: text.clone(), ..snapshot.summary() });
-    round_trip(&DaemonMessage::List { threads: summaries.to_vec() });
-    round_trip(&DaemonMessage::List { threads: Vec::new() });
+    let agents = vec!["claude".to_owned(), "test".to_owned()];
+    round_trip(&DaemonMessage::List { agents, threads: summaries.to_vec() });
+    round_trip(&DaemonMessage::List { agents: Vec::new(), threads: Vec::new() });
     round_trip(&DaemonMessage::Listed { thread: summaries[2].clone() });
     round_trip(&DaemonMessage::Snapshot { thread: snapshot });
     for event in [

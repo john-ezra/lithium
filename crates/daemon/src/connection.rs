@@ -62,7 +62,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                             listing = true;
                             let (threads, changes) = daemon.list();
                             followed.spawn(follow_list(daemon.clone(), changes, outbox.clone()));
-                            DaemonMessage::List { threads }
+                            DaemonMessage::List { agents: daemon.agents(), threads }
                         };
                         writer.write_all(&encode(&answer)).await?;
                         continue;
@@ -147,7 +147,7 @@ async fn follow_list(
             Err(RecvError::Lagged(_)) => {
                 let threads;
                 (threads, changes) = daemon.list();
-                DaemonMessage::List { threads }
+                DaemonMessage::List { agents: daemon.agents(), threads }
             }
             Err(RecvError::Closed) => return,
         };

@@ -72,6 +72,7 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
         opening: VecDeque::new(),
         wanted: None,
         drafts: HashMap::new(),
+        first_agent: None,
         list,
         home,
         disconnected: None,
@@ -114,7 +115,8 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
                 }
                 DaemonMessage::Opened { thread } => screen.opened(app, thread.clone()),
                 DaemonMessage::Refused { reason } => screen.refused(app, reason),
-                DaemonMessage::List { threads } => {
+                DaemonMessage::List { agents, threads } => {
+                    screen.first_agent = agents.first().cloned();
                     screen.list.replace(threads.clone());
                     screen.list_changed(app);
                 }
@@ -231,6 +233,8 @@ struct Screen {
     wanted: Option<ThreadId>,
     /// What was typed in the message box of each thread followed and not shown, and not sent.
     drafts: HashMap<ThreadId, String>,
+    /// The agent a thread whose start names none starts on, once the daemon has said.
+    first_agent: Option<String>,
     list: List,
     /// The home directory, which folders show from as `~`.
     home: Option<String>,
@@ -318,7 +322,8 @@ impl Screen {
             }
             Shown::New(New { agent, folder, stage }) => {
                 let state = if matches!(stage, Stage::Starting(_)) { "starting" } else { "idle" };
-                (String::new(), folder.clone(), agent.clone().unwrap_or_default(), state, false, false)
+                let agent = agent.as_ref().or(self.first_agent.as_ref()).cloned().unwrap_or_default();
+                (String::new(), folder.clone(), agent, state, false, false)
             }
         };
         let status = match &self.disconnected {
@@ -659,7 +664,7 @@ mod tests {
         let (app, sent) = showing(80, 24, notes(4));
         let mut threads = threads();
         threads.push(summary(5, PROJECT, "Write the notes", ThreadState::Asking));
-        app.proxy().send(DaemonMessage::List { threads }).unwrap();
+        app.proxy().send(DaemonMessage::List { agents: vec!["test".to_owned()], threads }).unwrap();
         app.advance(ARM_AFTER);
         settled(&app);
         app.press("ctrl+t");
@@ -787,6 +792,23 @@ mod tests {
         assert_eq!(rows(&started_thread)[0], "Hello · ~/project · test working", "{started_thread}");
         let send = |text: &str| ClientMessage::Send { thread: ThreadId(7), text: text.to_owned() };
         assert_eq!(sent.borrow()[1..], [send("Hello"), send("And then")]);
+    }
+
+    /// A new thread that names no agent starts on the daemon's first, which it shows once the daemon has said which
+    /// that is, while the start still leaves the choice to the daemon.
+    #[test]
+    fn a_new_thread_that_names_no_agent_shows_the_daemons_first_once_the_daemon_has_named_it() {
+        let (app, sent) = new_thread(None, PROJECT);
+        let unnamed = settled(&app);
+        let agents = vec!["claude".to_owned(), "test".to_owned()];
+        app.proxy().send(DaemonMessage::List { agents, threads: threads() }).unwrap();
+        let named = settled(&app);
+        app.type_text("Hello");
+        app.press("enter");
+
+        assert_eq!(rows(&unnamed)[0], "new thread · ~/project idle", "{unnamed}");
+        assert_eq!(rows(&named)[0], "new thread · ~/project · claude idle", "{named}");
+        assert_eq!(sent.borrow()[..], [start(None, PROJECT)]);
     }
 
     /// A new thread the daemon will not start says why, and its first message goes back in the box, above anything

@@ -176,7 +176,7 @@ pub(crate) fn listing(
     threads: Vec<ThreadSummary>,
 ) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     let (app, sent) = showing(width, height, earlier());
-    app.proxy().send(DaemonMessage::List { threads }).unwrap();
+    app.proxy().send(DaemonMessage::List { agents: vec!["test".to_owned()], threads }).unwrap();
     settled(&app);
     (app, sent)
 }

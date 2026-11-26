@@ -539,6 +539,25 @@ async fn a_start_that_names_no_agent_starts_the_thread_on_the_first_one_register
     }
 }
 
+/// A client shows which agent a new thread will start on without naming one, so the daemon says which that is.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_names_the_agents_the_one_a_start_that_names_none_is_on_first() {
+    let path = SocketPath::new();
+    let agents = Agents::new()
+        .register("panics", |folder, _| Box::new(Flaky::new(Break::Panics, folder)))
+        .register("fails", |folder, _| Box::new(Flaky::new(Break::Fails, folder)))
+        .register("asks", |_, _| Box::new(Asking { waits: true }));
+    start_daemon(&path, agents);
+    let mut client = Client::join(&path.0).await;
+
+    client.send(ClientMessage::List).await;
+
+    match client.message().await {
+        Some(DaemonMessage::List { agents, .. }) => assert_eq!(agents, ["panics", "asks", "fails"]),
+        other => panic!("the daemon did not list its threads: {other:?}"),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connection_goes_on() {
     let path = SocketPath::new();

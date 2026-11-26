@@ -130,7 +130,7 @@ impl Client {
     pub async fn list(&mut self) -> Vec<ThreadSummary> {
         self.send(ClientMessage::List).await;
         match self.message().await {
-            Some(DaemonMessage::List { threads }) => threads,
+            Some(DaemonMessage::List { threads, .. }) => threads,
             other => panic!("the daemon did not list its threads: {other:?}"),
         }
     }

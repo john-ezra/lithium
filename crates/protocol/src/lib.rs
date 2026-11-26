@@ -14,7 +14,8 @@
 //! daemon may send a fresh [`DaemonMessage::Snapshot`] of a thread at any time, which replaces the client's copy.
 //!
 //! A [`ClientMessage::List`] asks for every thread the daemon has, each as a [`ThreadSummary`]: what it is about, where
-//! it works, on which agent, and where it stands. The daemon answers with the list as [`DaemonMessage::List`], then a
+//! it works, on which agent, and where it stands. The daemon answers with the list as [`DaemonMessage::List`], which
+//! also names the agents a thread can start on, then a
 //! [`DaemonMessage::Listed`] for each thread that starts and each change to a thread's summary, so a client keeps a
 //! list of hundreds of threads current without following any of them.
 //!
@@ -37,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,9 +116,11 @@ pub enum DaemonMessage {
         thread: ThreadId,
         event: ThreadEvent,
     },
-    /// Every thread the daemon has, in increasing order of id, which replaces the client's list. It answers a
-    /// [`ClientMessage::List`], and may come again at any time.
+    /// Every thread the daemon has, in increasing order of id, which replaces the client's list, and the names of the
+    /// agents it can start threads on, the first being the one a [`ClientMessage::Start`] that names none starts on.
+    /// It answers a [`ClientMessage::List`], and may come again at any time.
     List {
+        agents: Vec<String>,
         threads: Vec<ThreadSummary>,
     },
     /// A thread that started, or whose summary changed, which replaces any summary of it the client's list holds.

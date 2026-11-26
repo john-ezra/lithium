@@ -36,6 +36,12 @@ impl Agents {
         self.constructors.insert(name, Box::new(constructor));
         self
     }
+
+    /// The agents' names: the first registered, then the others by name.
+    fn names(&self) -> Vec<String> {
+        let others = self.constructors.keys().filter(|name| self.first.as_ref() != Some(*name));
+        self.first.iter().chain(others).cloned().collect()
+    }
 }
 
 /// The threads a daemon serves, kept in its store, and the agents it can start them on.
@@ -107,6 +113,11 @@ impl Daemon {
     /// Every thread's summary, in increasing order of id, and every summary sent from then on: each thread's that
     /// starts, and each thread's whose summary changes. A summary may come again unchanged, but never after a later
     /// one of its thread's, so a list that takes each as it comes ends as every thread stands.
+    /// The names of the agents threads start on, the first being the one a start that names none is on.
+    pub(crate) fn agents(&self) -> Vec<String> {
+        self.agents.names()
+    }
+
     pub(crate) fn list(&self) -> (Vec<ThreadSummary>, broadcast::Receiver<ThreadSummary>) {
         let threads = self.lock();
         let changes = self.list.subscribe();
