@@ -1,8 +1,6 @@
 use crate::agent::{self, Agent, Ending, FromUser, Turn, TurnFailed};
 use crate::store::{Journal, Store, StoredThread};
-use nullcode_protocol::{
-    Answer, ItemId, ItemKind, ItemState, Thread as Snapshot, ThreadEvent, ThreadId, WaitingMessage,
-};
+use nullcode_protocol::{Answer, ItemId, ItemState, Thread as Snapshot, ThreadEvent, ThreadId, WaitingMessage};
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -216,10 +214,11 @@ impl Record {
         self.lock().journal.keep(kept);
     }
 
-    pub(crate) fn start_item(&self, kind: ItemKind, text: String) -> ItemId {
+    /// Publishes the event `starting` makes of the id it gives a new item.
+    pub(crate) fn start(&self, starting: impl FnOnce(ItemId) -> ThreadEvent) -> ItemId {
         let mut state = self.lock();
         let item = state.next_id();
-        Self::publish_locked(&mut state, ThreadEvent::ItemStarted { item, kind, text });
+        Self::publish_locked(&mut state, starting(item));
         item
     }
 
@@ -258,6 +257,7 @@ mod tests {
     use crate::agent::TurnFuture;
     use crate::store::Store;
     use crate::store::tests::TestDirectory;
+    use nullcode_protocol::ItemKind;
 
     /// An agent whose first turn starts a tool call and then never ends, and heeds no interrupt; its later turns
     /// answer at once.
@@ -332,7 +332,11 @@ mod tests {
 
         store.close();
         record.publish(ThreadEvent::TurnCompleted);
-        record.start_item(ItemKind::AssistantText, "Too late".to_owned());
+        record.start(|item| ThreadEvent::ItemStarted {
+            item,
+            kind: ItemKind::AssistantText,
+            text: "Too late".to_owned(),
+        });
 
         assert_eq!(record.subscribe().0, Snapshot::new(ThreadId(1), "test", "/"));
         assert!(events.try_recv().is_err(), "a client was sent a change the file never got");

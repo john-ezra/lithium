@@ -137,6 +137,14 @@ pub enum ThreadEvent {
     ItemFailed {
         item: ItemId,
     },
+    /// The agent asks the user's permission to use a tool, as the [`ItemKind::PermissionRequest`] `item`, which
+    /// starts open. See [`Request`] for `call` and `deliberate`.
+    Asked {
+        item: ItemId,
+        text: String,
+        call: Option<ItemId>,
+        deliberate: bool,
+    },
     /// The user answered the permission request `item`, which completes with the answer.
     Answered {
         item: ItemId,
@@ -188,8 +196,21 @@ pub struct Item {
     /// In the order they were added.
     pub attachments: Vec<Attachment>,
     pub state: ItemState,
-    /// The user's answer, for a permission request that has one.
+    /// What a [`ItemKind::PermissionRequest`] asks beyond its text, and how the user answered; nothing for any other
+    /// kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Request>,
+}
+
+/// An agent's request for the user's permission to use a tool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Request {
+    /// The [`ItemKind::ToolCall`] the request is about, when the thread holds it.
+    pub call: Option<ItemId>,
+    /// Whether allowing the tool must take a deliberate step rather than a single keystroke, which could be a stray
+    /// one, as the agent asked. Denying it never does.
+    pub deliberate: bool,
+    /// The user's answer, once there is one.
     pub answer: Option<Answer>,
 }
 
@@ -222,9 +243,10 @@ pub enum ItemKind {
     /// That the user interrupted the turn, which ended there, in words for the user. It is no failure of the
     /// agent's, and the thread takes messages again after it.
     Interruption,
-    /// The agent asks the user's permission to use a tool: the tool's name and a one-line summary of its input, as
-    /// for a [`ItemKind::ToolCall`], and the whole input as an attachment. It stays open until the user answers it,
-    /// when it completes with [`Item::answer`], or until its turn ends without an answer, when it fails.
+    /// The agent asks the user's permission to use a tool, in one line: the agent's own words for what it asks, or
+    /// else the tool's name and a one-line summary of its input, as for a [`ItemKind::ToolCall`]. The whole input
+    /// comes as an attachment. It starts with [`ThreadEvent::Asked`] and stays open until the user answers it, when it
+    /// completes holding the answer in [`Item::request`], or until its turn ends without an answer, when it fails.
     PermissionRequest,
 }
 
@@ -257,7 +279,7 @@ impl Thread {
                         text,
                         attachments: Vec::new(),
                         state: ItemState::Complete,
-                        answer: None,
+                        request: None,
                     });
                 }
             }
@@ -269,7 +291,17 @@ impl Thread {
                     text: text.clone(),
                     attachments: Vec::new(),
                     state: ItemState::Open,
-                    answer: None,
+                    request: None,
+                });
+            }
+            ThreadEvent::Asked { item, text, call, deliberate } => {
+                self.items.push(Item {
+                    id: *item,
+                    kind: ItemKind::PermissionRequest,
+                    text: text.clone(),
+                    attachments: Vec::new(),
+                    state: ItemState::Open,
+                    request: Some(Request { call: *call, deliberate: *deliberate, answer: None }),
                 });
             }
             ThreadEvent::TextAppended { item, text } => {
@@ -295,7 +327,9 @@ impl Thread {
             ThreadEvent::Answered { item, answer } => {
                 if let Some(item) = self.item_mut(*item) {
                     item.state = ItemState::Complete;
-                    item.answer = Some(*answer);
+                    if let Some(request) = &mut item.request {
+                        request.answer = Some(*answer);
+                    }
                 }
             }
         }

@@ -5,7 +5,7 @@ mod client;
 
 use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Thinking, ToolCall, UserMessage};
 use client::{Client, Run, SocketPath, temp_folder};
-use nullcode_protocol::{Answer, Attachment, ClientMessage, ItemId, ItemKind, ItemState, Thread, ThreadEvent};
+use nullcode_protocol::{Answer, Attachment, ClientMessage, ItemId, ItemKind, ItemState, Request, Thread, ThreadEvent};
 use nullcoded::{Adapter, Agents, Claude};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -450,7 +450,8 @@ async fn a_recorded_request_the_user_allows_lets_the_call_run() {
     );
     assert_eq!((conversation[2].1, conversation[3].1), (command, command));
     let request = &thread.items[3];
-    assert_eq!(request.answer, Some(Answer::Allow));
+    let call = Some(thread.items[2].id);
+    assert_eq!(request.request, Some(Request { call, deliberate: false, answer: Some(Answer::Allow) }));
     let [Attachment::Inline { text, .. }] = &request.attachments[..] else { panic!("{request:#?}") };
     assert_eq!(
         text,
@@ -469,7 +470,8 @@ async fn a_recorded_request_the_user_denies_fails_the_call_and_claude_carries_on
         conversation(&thread)[1..],
         [(ToolCall, write, true), (PermissionRequest, write, false), (AssistantText, "write permission denied", false)]
     );
-    assert_eq!(thread.items[2].answer, Some(Answer::Deny));
+    let call = Some(thread.items[1].id);
+    assert_eq!(thread.items[2].request, Some(Request { call, deliberate: false, answer: Some(Answer::Deny) }));
 }
 
 /// The lines of a turn in session `s` that has streamed "Partial" so far.

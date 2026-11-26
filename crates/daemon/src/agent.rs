@@ -137,13 +137,16 @@ impl Turn {
         }
     }
 
-    /// Asks the user's permission to use a tool, which `text` names and sums up, as for a [`ItemKind::ToolCall`].
-    /// The request is an item that stays open until the user's answer comes from [`Self::from_user`]; an agent that
-    /// no longer needs the answer fails it, and a request still open when the turn ends fails with it.
-    pub fn ask(&mut self, text: &str) -> OpenItem {
-        let request = self.start_item(ItemKind::PermissionRequest, text);
-        self.asking.push(request.0);
-        request
+    /// Asks the user's permission to use a tool, in the one line `text`, about the tool call `call` if the agent has
+    /// started it, and only to be allowed deliberately if `deliberate`, as [`ItemKind::PermissionRequest`] says. The
+    /// request is an item that stays open until the user's answer comes from [`Self::from_user`]; an agent that no
+    /// longer needs the answer fails it, and a request still open when the turn ends fails with it.
+    pub fn ask(&mut self, text: &str, call: Option<&OpenItem>, deliberate: bool) -> OpenItem {
+        let (text, call) = (text.to_owned(), call.map(OpenItem::id));
+        let item = self.record.start(|item| ThreadEvent::Asked { item, text, call, deliberate });
+        self.open.push(item);
+        self.asking.push(item);
+        OpenItem(item)
     }
 
     /// The thread the turn is in.
@@ -153,7 +156,8 @@ impl Turn {
 
     /// Starts an item that holds `text` so far.
     pub fn start_item(&mut self, kind: ItemKind, text: &str) -> OpenItem {
-        let id = self.record.start_item(kind, text.to_owned());
+        let text = text.to_owned();
+        let id = self.record.start(|item| ThreadEvent::ItemStarted { item, kind, text });
         self.open.push(id);
         OpenItem(id)
     }
@@ -216,7 +220,7 @@ impl Turn {
             });
         }
         if let Some((kind, why)) = why {
-            let item = self.record.start_item(kind, why);
+            let item = self.record.start(|item| ThreadEvent::ItemStarted { item, kind, text: why });
             self.record.publish(ThreadEvent::ItemCompleted { item });
         }
         self.record.publish(ThreadEvent::TurnCompleted);

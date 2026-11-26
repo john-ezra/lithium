@@ -281,9 +281,11 @@ impl Store {
         for (number, line) in (2..).zip(lines) {
             let change: Change = decode(line).map_err(|error| refuse(format!("line {number} is {error}")))?;
             match change {
-                Change::Thread(ThreadEvent::ItemStarted { item, .. } | ThreadEvent::MessageWaiting { item, .. })
-                    if item.0 > MAX_ID =>
-                {
+                Change::Thread(
+                    ThreadEvent::ItemStarted { item, .. }
+                    | ThreadEvent::Asked { item, .. }
+                    | ThreadEvent::MessageWaiting { item, .. },
+                ) if item.0 > MAX_ID => {
                     return Err(refuse(format!(
                         "line {number} starts item {}, above the largest id an item may have, {MAX_ID}",
                         item.0
@@ -400,7 +402,7 @@ pub(crate) mod tests {
                     text: "Hi".to_owned(),
                     attachments: Vec::new(),
                     state: ItemState::Complete,
-                    answer: None,
+                    request: None,
                 },
                 Item {
                     id: ItemId(1),
@@ -408,7 +410,7 @@ pub(crate) mod tests {
                     text: "Hello there.".to_owned(),
                     attachments: Vec::new(),
                     state: ItemState::Complete,
-                    answer: None,
+                    request: None,
                 },
             ],
             waiting: Vec::new(),

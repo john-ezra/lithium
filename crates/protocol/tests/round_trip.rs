@@ -1,6 +1,6 @@
 use nullcode_protocol::{
-    Answer, Attachment, ClientMessage, ContentHash, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Thread,
-    ThreadEvent, ThreadId, WaitingMessage, decode, encode,
+    Answer, Attachment, ClientMessage, ContentHash, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Request,
+    Thread, ThreadEvent, ThreadId, WaitingMessage, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -51,7 +51,11 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             text: text.clone(),
             attachments: if id == 3 { attachments.clone() } else { Vec::new() },
             state: [ItemState::Open, ItemState::Complete, ItemState::Failed][id as usize % 3],
-            answer: (kind == ItemKind::PermissionRequest).then_some(Answer::Deny),
+            request: (kind == ItemKind::PermissionRequest).then_some(Request {
+                call: Some(ItemId(3)),
+                deliberate: true,
+                answer: Some(Answer::Deny),
+            }),
         })
         .collect(),
         waiting: vec![WaitingMessage { id: ItemId(5), text: text.clone() }],
@@ -79,6 +83,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::AttachmentAdded { item, attachment: attachments[2].clone() },
         ThreadEvent::ItemCompleted { item },
         ThreadEvent::ItemFailed { item },
+        ThreadEvent::Asked { item, text: text.clone(), call: Some(ItemId(2)), deliberate: true },
+        ThreadEvent::Asked { item, text: text.clone(), call: None, deliberate: false },
         ThreadEvent::Answered { item, answer: Answer::Allow },
         ThreadEvent::TurnCompleted,
     ] {
@@ -178,19 +184,39 @@ fn a_line_that_does_not_decode_is_described_by_how_and_where_it_failed_never_by_
     }
 }
 
-/// A request stays open until it is answered, and then holds the answer, so a client that comes later sees it.
+/// A request stays open until it is answered, and then holds the answer, so a client that comes later sees it, with
+/// the call it is about and whether allowing it must be deliberate.
 #[test]
-fn an_answered_request_completes_holding_its_answer() {
+fn a_request_holds_the_call_it_is_about_how_it_may_be_allowed_and_then_its_answer() {
     let mut thread = Thread::new(ThreadId(1), "Test agent", "/");
-    let request = |item: u64| ThreadEvent::ItemStarted {
+    let asked = |item: u64, call, deliberate| ThreadEvent::Asked {
         item: ItemId(item),
-        kind: ItemKind::PermissionRequest,
         text: "Write notes.txt".to_owned(),
+        call,
+        deliberate,
     };
-    for event in [request(0), request(1), ThreadEvent::Answered { item: ItemId(0), answer: Answer::Deny }] {
+    for event in [
+        asked(1, Some(ItemId(0)), false),
+        asked(2, None, true),
+        ThreadEvent::Answered { item: ItemId(1), answer: Answer::Deny },
+    ] {
         thread.apply(&event);
     }
 
-    let requests: Vec<_> = thread.items.iter().map(|item| (item.state, item.answer)).collect();
-    assert_eq!(requests, [(ItemState::Complete, Some(Answer::Deny)), (ItemState::Open, None)]);
+    let requests: Vec<_> = thread.items.iter().map(|item| (item.kind, item.state, item.request)).collect();
+    assert_eq!(
+        requests,
+        [
+            (
+                ItemKind::PermissionRequest,
+                ItemState::Complete,
+                Some(Request { call: Some(ItemId(0)), deliberate: false, answer: Some(Answer::Deny) })
+            ),
+            (
+                ItemKind::PermissionRequest,
+                ItemState::Open,
+                Some(Request { call: None, deliberate: true, answer: None })
+            ),
+        ]
+    );
 }

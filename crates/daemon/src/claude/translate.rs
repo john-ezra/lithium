@@ -30,13 +30,17 @@ pub enum Step {
         key: Key,
     },
     /// Claude asks the user's permission to use a tool, as the adapter's request `request`: the request is the item
-    /// `key`, which `text` sums up and `detail` gives whole, and `input` is the tool's input as Claude gave it.
+    /// `key`, which `text` sums up and `detail` gives whole, and `input` is the tool's input as Claude gave it. It is
+    /// about the tool call `call`, when the turn holds that call, and allowing it must be `deliberate` when Claude
+    /// says so.
     Ask {
         key: Key,
         request: u64,
         text: String,
         detail: String,
         input: serde_json::Value,
+        call: Option<Key>,
+        deliberate: bool,
     },
     /// Content for the item, such as what a tool returned.
     Attach {
@@ -184,11 +188,14 @@ impl Translator {
                 };
                 steps.push(Step::TurnEnded(ended));
             }
-            Message::PermissionRequest { id, tool_name, input } => {
+            Message::PermissionRequest { id, tool_name, input, options } => {
                 let key = self.keys.next();
                 self.requests.insert(id, key);
-                let (text, detail) = (input.summary(tool_name), input.detail());
-                steps.push(Step::Ask { key, request: id, text, detail, input: input.into_value() });
+                let title = options.title.filter(|title| !title.trim().is_empty());
+                let (text, detail) = (title.unwrap_or_else(|| input.summary(tool_name)), input.detail());
+                let call = options.tool_use_id.and_then(|id| self.tools.get(&id).copied());
+                let (input, deliberate) = (input.into_value(), options.default_to_no);
+                steps.push(Step::Ask { key, request: id, text, detail, input, call, deliberate });
             }
             Message::PermissionWithdrawn { id } => {
                 if let Some(key) = self.requests.remove(&id) {
@@ -350,12 +357,26 @@ enum Message {
         id: u64,
         tool_name: String,
         input: Input,
+        #[serde(default)]
+        options: RequestOptions,
     },
     PermissionWithdrawn {
         id: u64,
     },
     #[serde(other)]
     Other,
+}
+
+/// What the SDK tells the permission callback about a request, as far as Null Code uses it.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RequestOptions {
+    #[serde(rename = "toolUseID")]
+    tool_use_id: Option<String>,
+    /// The whole sentence Claude Code would ask the user, when it has one.
+    title: Option<String>,
+    #[serde(default)]
+    default_to_no: bool,
 }
 
 #[derive(Deserialize)]
@@ -895,19 +916,43 @@ mod tests {
     fn a_permission_request_is_asked_with_its_input_whole_and_one_withdrawn_fails() {
         // Written out, since the fields' order matters, which a JSON object built here would not keep.
         let input = r#"{"file_path":"/notes.txt","content":"Two\nlines","mode":420}"#;
-        let request =
-            format!(r#"{{"type":"permission_request","id":7,"tool_name":"Write","input":{input},"options":{{}}}}"#);
+        let request = request(7, input, "{}");
         let mut translator = Translator::default();
 
         let asked = translator.read(&request).unwrap();
         let withdrawn = translator.read(r#"{"type":"permission_withdrawn","id":7}"#).unwrap();
 
-        let [Step::Ask { key, request: 7, text, detail, input: given }] = &asked[..] else {
+        let [Step::Ask { key, request: 7, text, detail, input: given, call: None, deliberate: false }] = &asked[..]
+        else {
             panic!("not asked: {asked:?}");
         };
         assert_eq!(text, "Write /notes.txt");
         assert_eq!(detail, "file_path: /notes.txt\ncontent: Two\nlines\nmode: 420");
         assert_eq!(given, &serde_json::from_str::<serde_json::Value>(input).unwrap());
         assert_eq!(withdrawn, [Step::Fail { key: *key }]);
+    }
+
+    fn request(id: u64, input: &str, options: &str) -> String {
+        format!(r#"{{"type":"permission_request","id":{id},"tool_name":"Write","input":{input},"options":{options}}}"#)
+    }
+
+    /// A request names the call it is about, says in Claude's own words what it asks when Claude has them, and must
+    /// be allowed deliberately when Claude says a stray keystroke must not allow it.
+    #[test]
+    fn a_permission_request_names_its_call_and_keeps_claudes_words_and_caution() {
+        let mut translator = Translator::default();
+        let called = translator.read(&tool_use("toolu_1", json!({"command": "rm -rf build"})).to_string()).unwrap();
+        let [Step::Start { key: call, .. }] = called[..] else { panic!("no call: {called:?}") };
+
+        let options = r#"{"toolUseID":"toolu_1","title":"Claude wants to remove build","defaultToNo":true}"#;
+        let known = translator.read(&request(1, r#"{"command":"rm -rf build"}"#, options)).unwrap();
+        let unknown = translator.read(&request(2, "{}", r#"{"toolUseID":"toolu_2","defaultToNo":false}"#)).unwrap();
+
+        let asked = |steps: &[Step]| match steps {
+            [Step::Ask { text, call, deliberate, .. }] => (text.clone(), *call, *deliberate),
+            _ => panic!("not asked: {steps:?}"),
+        };
+        assert_eq!(asked(&known), ("Claude wants to remove build".to_owned(), Some(call), true));
+        assert_eq!(asked(&unknown), ("Write".to_owned(), None, false));
     }
 }

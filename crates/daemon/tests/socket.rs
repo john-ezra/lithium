@@ -5,8 +5,8 @@ mod client;
 use ItemState::{Complete, Failed};
 use client::{Client, Run, SocketPath, start_daemon, temp_folder};
 use nullcode_protocol::{
-    Answer, Attachment, ClientMessage, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Thread, ThreadEvent,
-    ThreadId, decode, encode,
+    Answer, Attachment, ClientMessage, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Request, Thread,
+    ThreadEvent, ThreadId, decode, encode,
 };
 use nullcoded::{Agent, Agents, FromUser, LocalSocket, REPLY, TestAgent, Turn, TurnFailed, TurnFuture};
 use std::io;
@@ -70,7 +70,7 @@ impl Agent for Flaky {
     }
 }
 
-/// An agent that asks to write a file in each turn and, if it `waits`, replies with the answer it was given, or
+/// An agent that asks to write a file in each turn, to be allowed only deliberately, and, if it `waits`, replies with the answer it was given, or
 /// stops where it is when interrupted; if it does not, it ends the turn at once.
 struct Asking {
     waits: bool,
@@ -79,7 +79,7 @@ struct Asking {
 impl Agent for Asking {
     fn run_turn<'a>(&'a mut self, _prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
-            let request = turn.ask("Write notes.txt");
+            let request = turn.ask("Write notes.txt", None, true);
             if !self.waits {
                 return Ok(());
             }
@@ -99,7 +99,11 @@ impl Agent for Asking {
 
 /// The items as kinds, texts, states, and answers.
 fn answered(thread: &Thread) -> Vec<(ItemKind, &str, ItemState, Option<Answer>)> {
-    thread.items.iter().map(|item| (item.kind, item.text.as_str(), item.state, item.answer)).collect()
+    thread
+        .items
+        .iter()
+        .map(|item| (item.kind, item.text.as_str(), item.state, item.request.and_then(|request| request.answer)))
+        .collect()
 }
 
 /// The open permission request of `thread`'s, if it has one.
@@ -127,6 +131,7 @@ async fn a_permission_request_is_seen_by_every_client_and_the_answer_reaches_the
     late.settle(&mut seen_late).await;
 
     assert_eq!(answered(&opened_late)[1..], [(ItemKind::PermissionRequest, "Write notes.txt", ItemState::Open, None)]);
+    assert_eq!(opened_late.items[1].request, Some(Request { call: None, deliberate: true, answer: None }));
     assert_eq!(
         answered(&thread),
         [
@@ -228,7 +233,7 @@ fn a_request_pending_when_the_daemon_stops_comes_back_unanswered() {
 }
 
 fn item(id: u64, kind: ItemKind, text: &str, state: ItemState) -> Item {
-    Item { id: ItemId(id), kind, text: text.to_owned(), attachments: Vec::new(), state, answer: None }
+    Item { id: ItemId(id), kind, text: text.to_owned(), attachments: Vec::new(), state, request: None }
 }
 
 /// The thread after one exchange: the user's message, and the test agent's reply in full.

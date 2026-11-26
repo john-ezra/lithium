@@ -386,7 +386,7 @@ impl Screen {
                     view.attach(app, attachment);
                 }
                 if item.state != ItemState::Open {
-                    view.end(item.state, item.answer);
+                    view.end(item.state, item.request.and_then(|request| request.answer));
                 }
             }
         }
@@ -413,6 +413,9 @@ impl Screen {
                 self.refresh_status(app);
             }
             ThreadEvent::ItemStarted { item, kind, text } => self.add_item(app, *item, *kind, text, ItemState::Open),
+            ThreadEvent::Asked { item, text, .. } => {
+                self.add_item(app, *item, ItemKind::PermissionRequest, text, ItemState::Open);
+            }
             ThreadEvent::TextAppended { item, text } => {
                 if let Some(view) = self.items.get_mut(item) {
                     view.append(text);
@@ -566,7 +569,7 @@ mod tests {
                     text: "Earlier question".to_owned(),
                     attachments: Vec::new(),
                     state: ItemState::Complete,
-                    answer: None,
+                    request: None,
                 },
                 Item {
                     id: ItemId(1),
@@ -574,7 +577,7 @@ mod tests {
                     text: "Earlier answer".to_owned(),
                     attachments: Vec::new(),
                     state: ItemState::Complete,
-                    answer: None,
+                    request: None,
                 },
             ],
             waiting: Vec::new(),
@@ -737,7 +740,12 @@ mod tests {
             waiting(2, "Take notes"),
             event(ThreadEvent::TurnStarted { message: ItemId(2) }),
             started(3, ItemKind::ToolCall, WRITE),
-            started(4, ItemKind::PermissionRequest, WRITE),
+            event(ThreadEvent::Asked {
+                item: ItemId(4),
+                text: WRITE.to_owned(),
+                call: Some(ItemId(3)),
+                deliberate: false,
+            }),
             attached(4, inline("file_path: /home/someone/project/notes.txt\ncontent: Two\nlines")),
         ] {
             app.proxy().send(message).unwrap();
