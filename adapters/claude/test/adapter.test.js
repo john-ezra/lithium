@@ -68,3 +68,19 @@ test("an adapter whose input closes before any options ends quietly", async () =
   assert.equal(code, 0);
   assert.equal(stdout, "");
 });
+
+// As when the daemon is killed: what the adapter writes has nowhere to go, and its stderr is still the log.
+test("an adapter whose output is closed ends without writing anything to stderr", async () => {
+  const { code, stderr } = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["--import", standIn, adapter], { stdio: ["pipe", "pipe", "pipe"] });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code, stderr }));
+    child.stdout.destroy();
+    child.stdin.write(JSON.stringify(options) + "\n" + JSON.stringify(message("Unheard")) + "\n");
+  });
+
+  assert.notEqual(code, null, "the adapter did not end by itself");
+  assert.equal(stderr, "");
+});

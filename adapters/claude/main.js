@@ -21,6 +21,9 @@ async function* readLines(stream) {
 
 const lines = readLines(process.stdin);
 
+// Output fails only once the daemon has stopped reading, and so there is no one left to tell.
+process.stdout.on("error", () => process.exit(1));
+
 function write(message) {
   process.stdout.write(JSON.stringify(message) + "\n");
 }
