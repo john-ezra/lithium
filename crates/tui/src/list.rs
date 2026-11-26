@@ -26,9 +26,11 @@ pub enum Chosen {
 
 pub struct List {
     pub view: View,
+    title: Text,
     status: Text,
     rows: View,
     /// Why the daemon would not open the thread chosen, until the next key.
+    refusal: Option<String>,
     notice: Text,
     keys: Text,
     threads: HashMap<ThreadId, ThreadSummary>,
@@ -69,20 +71,24 @@ impl List {
     /// An empty list, hidden, which shows folders in `home`, the home directory, from a `~`.
     pub fn new(app: &App, home: Option<String>) -> Self {
         let theme = app.theme();
-        let status = Text::new(app, "").fg(theme.highlight_fg);
+        // Each line of the list is one row, cut to fit rather than wrapped, so that it takes the one row counted for
+        // it, and the thread chosen is always one drawn.
+        let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
+        let status = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
         let bar = View::new(app)
             .row()
             .justify(Justify::SpaceBetween)
             .padding_x(1)
             .bg(theme.highlight_bg)
-            .child(&Text::new(app, "Threads").fg(theme.highlight_fg).bold())
+            .child(&title)
             .child(&status);
         let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
-        let notice = Text::new(app, "").fg(theme.error).padding_x(1).visible(false);
+        let notice = Text::new(app, "").fg(theme.error).padding_x(1).wrap(WrapMode::None).visible(false);
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
         let view = View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&notice).child(&keys);
         view.visible(false);
-        Self { view, status, rows, notice, keys, threads: HashMap::new(), cursor: None, top: 0, home, theme }
+        let threads = HashMap::new();
+        Self { view, title, status, rows, refusal: None, notice, keys, threads, cursor: None, top: 0, home, theme }
     }
 
     /// Replaces every summary with `threads`.
@@ -113,20 +119,20 @@ impl List {
         let chosen = asking.map(|thread| thread.id).or(shown.filter(|shown| self.threads.contains_key(shown)));
         let chosen = chosen.or(self.cursor.filter(|cursor| self.threads.contains_key(cursor)));
         self.cursor = chosen.or(threads.map(|thread| thread.id).next());
-        self.notice.visible(false);
+        self.refusal = None;
     }
 
     /// Says, until the next key, why the daemon would not open the thread chosen.
     pub fn refuse(&mut self, reason: &str) {
-        self.notice.set_text(format!("Cannot open it: {reason}"));
-        self.notice.visible(true);
+        self.refusal = Some(format!("Cannot open it: {reason}"));
     }
 
     /// Acts on `key`, and says what the user chose by it, if anything. `here` is the folder and agent of the thread
     /// the screen shows, for a new thread when the list has none to take them from.
     pub fn key(&mut self, app: &App, key: &KeyEvent, here: (&str, Option<&str>)) -> Option<Chosen> {
-        self.notice.visible(false);
-        let page = isize::try_from(self.room(app)).unwrap_or(1).max(1);
+        let room = self.room(app);
+        self.refusal = None;
+        let page = isize::try_from(room).unwrap_or(1).max(1);
         let moved = match () {
             () if key.matches("up") => Some(-1),
             () if key.matches("down") => Some(1),
@@ -138,7 +144,8 @@ impl List {
             self.step(by);
             return None;
         }
-        let chosen = self.cursor.and_then(|cursor| self.threads.get(&cursor));
+        // Where no thread fits none is drawn, so none is chosen.
+        let chosen = self.cursor.filter(|_| room > 0).and_then(|cursor| self.threads.get(&cursor));
         if key.matches("enter") {
             return chosen.map(|thread| Chosen::Open(thread.id));
         }
@@ -167,14 +174,9 @@ impl List {
         self.cursor = Some(threads[at.saturating_add_signed(by).min(last)]);
     }
 
-    /// How many rows of the list fit: all the page's but the bar's, the keys', and the notice's.
+    /// How many rows of the list fit: all the page's but the bar's, the keys', and a refusal's.
     fn room(&self, app: &App) -> usize {
-        let (width, height) = app.size();
-        let notice = match self.notice.is_visible() {
-            true => columns(app, &self.notice.text()).div_ceil(usize::from(width).saturating_sub(2).max(1)),
-            false => 0,
-        };
-        usize::from(height).saturating_sub(2 + notice)
+        usize::from(app.size().1).saturating_sub(2 + usize::from(self.refusal.is_some()))
     }
 
     /// Draws the list as it stands, from the row that keeps the cursor in view.
@@ -184,12 +186,21 @@ impl List {
             self.step(0);
         }
         let (width, theme) = (usize::from(app.size().0), &self.theme);
+        // The page's margins.
+        let inside = width.saturating_sub(2);
         let asking = self.asking_besides(None);
-        self.status.set_text(match (disconnected, asking) {
+        let status = match (disconnected, asking) {
             (true, _) => "disconnected".to_owned(),
             (false, 0) => String::new(),
             (false, asking) => format!("{asking} asking"),
-        });
+        };
+        let title = cut_end(app, "Threads", inside);
+        // The status shows whole, a column clear of the title, or not at all.
+        let fits = columns(app, &title) + 1 + columns(app, &status) <= inside;
+        self.status.set_text(if fits { status } else { String::new() });
+        self.title.set_text(title);
+        self.notice.visible(self.refusal.is_some());
+        self.notice.set_text(self.refusal.as_deref().map(|refusal| cut_end(app, refusal, inside)).unwrap_or_default());
         self.keys.set_text(fitted(app, KEYS, width));
         let room = self.room(app);
         let rows = rows(&self.threads);
@@ -201,8 +212,6 @@ impl List {
         }
         self.top = self.top.min(rows.len().saturating_sub(room));
         self.rows.clear();
-        // The page's margins.
-        let inside = width.saturating_sub(2);
         for row in rows.iter().skip(self.top).take(room) {
             let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
             match row {
@@ -261,6 +270,7 @@ mod tests {
     use super::*;
     use crate::testing::rows;
     use crate::testing::*;
+    use nullcode_protocol::{ClientMessage, DaemonMessage};
 
     /// The list shows each folder, from home as `~`, above its threads, newest first, each with where it stands, what
     /// it is about, and its agent; and it follows each change the daemon tells, as it comes.
@@ -349,5 +359,65 @@ mod tests {
         let ends: Vec<_> = frame.lines().map(|row| row.trim_end().to_owned()).collect();
         assert!(ends[2].ends_with("…  test"), "{frame}");
         assert!(ends[3].ends_with("…  test"), "{frame}");
+    }
+
+    /// The thread chosen is always one the list draws, at any size, so enter opens only a thread the user sees, and
+    /// nothing where no thread fits. Nothing in the list's own lines wraps to take a row it counted for threads: not
+    /// its bar, not a refusal.
+    #[test]
+    fn the_thread_chosen_is_always_a_drawn_row_and_enter_opens_nothing_where_none_fits() {
+        // None is the thread the screen shows, which enter goes back to rather than opens.
+        let threads: Vec<ThreadSummary> = (2..=6)
+            .map(|id| {
+                let state = if id == 6 { ThreadState::Asking } else { ThreadState::Idle };
+                summary(id, PROJECT, &format!("T{id}"), state)
+            })
+            .collect();
+        for (width, height) in [(16, 5), (16, 4), (16, 3), (16, 2), (30, 9), (10, 6)] {
+            for (key, presses) in [("down", 0), ("down", 2), ("down", 5), ("up", 5)] {
+                let (app, sent) = listing(width, height, threads.clone());
+                app.press("ctrl+t");
+                for _ in 0..presses {
+                    app.press(key);
+                }
+                let frame = settled(&app);
+                app.press("enter");
+                let refused = DaemonMessage::Refused { reason: "this daemon has no thread by that number".to_owned() };
+                app.proxy().send(refused).unwrap();
+                let after = settled(&app);
+                let opens = || -> Vec<u64> {
+                    let sent = sent.borrow();
+                    sent.iter()
+                        .filter_map(|message| match message {
+                            ClientMessage::Open { thread } => Some(thread.0),
+                            _ => None,
+                        })
+                        .collect()
+                };
+                let opened = opens();
+                app.press("enter");
+
+                let size = format!("{width}x{height}, {presses} {key}");
+                let marked = frame.lines().find(|row| row.contains('›'));
+                match marked {
+                    Some(row) => {
+                        assert_eq!(opened.len(), 1, "{size}: {opened:?}\n{frame}");
+                        // Too narrow a row shows the thread's state and no title.
+                        let titled = row.contains('T');
+                        assert!(
+                            !titled || row.contains(&format!("T{}", opened[0])),
+                            "{size}: opened {opened:?}\n{frame}"
+                        );
+                        let again = if after.contains('›') { 2 } else { 1 };
+                        assert_eq!(opens().len(), again, "{size}: enter after the refusal\n{after}");
+                        assert!(after.contains('›') || height < 4, "{size}: the refusal hid the thread\n{after}");
+                    }
+                    None => {
+                        assert!(opened.is_empty(), "{size}: opened {opened:?}, not drawn\n{frame}");
+                        assert!(height < 3, "{size}: no thread is drawn\n{frame}");
+                    }
+                }
+            }
+        }
     }
 }
