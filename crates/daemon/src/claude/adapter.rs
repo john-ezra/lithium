@@ -165,12 +165,44 @@ impl Tail {
         }
     }
 
-    /// What was kept, as text, from its first whole line if what came before was dropped, or `None` if that is
-    /// blank.
+    /// What was kept, as text, or `None` if that is blank. If what came before was dropped, it is from the first
+    /// whole line, or, when none follows, from the first whole character of the one long line.
     fn text(&self) -> Option<String> {
-        let text = String::from_utf8_lossy(&self.bytes);
-        let text = if self.cut { text.split_once('\n').map_or(&*text, |(_, rest)| rest) } else { &text };
+        // The bytes of a character that was cut, all of them continuation bytes.
+        let cut =
+            if self.cut { self.bytes.iter().take_while(|&&byte| byte & 0b1100_0000 == 0b1000_0000).count() } else { 0 };
+        let text = String::from_utf8_lossy(&self.bytes[cut..]);
+        let text = match text.split_once('\n') {
+            Some((_, rest)) if self.cut && !rest.trim().is_empty() => rest,
+            _ => &text,
+        };
         let text = text.trim();
         (!text.is_empty()).then(|| text.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kept(written: &[u8]) -> Option<String> {
+        let mut tail = Tail::default();
+        written.chunks(100).for_each(|chunk| tail.push(chunk));
+        tail.text()
+    }
+
+    /// The end of what was written, from its first whole line when there is one after what was cut, and else the
+    /// end of the one long line, from its first whole character.
+    #[test]
+    fn the_end_of_stderr_is_kept_from_its_first_whole_line_or_else_the_end_of_its_one_long_line() {
+        let lines = (0..400).map(|line| format!("line {line}\n")).collect::<String>();
+        let text = kept(lines.as_bytes()).unwrap();
+        assert!(text.starts_with("line ") && text.ends_with("line 399") && !text.contains("line 0\n"), "{text}");
+
+        let long = format!("{}{}\n", "é".repeat(STDERR_KEPT), "the end");
+        let text = kept(long.as_bytes()).expect("nothing was kept of a long line");
+        assert!(text.ends_with("éthe end") && !text.starts_with('\u{FFFD}'), "{text}");
+
+        assert_eq!(kept(b"  \n\n"), None);
     }
 }
