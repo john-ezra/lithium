@@ -1054,8 +1054,8 @@ async fn a_line_that_is_not_utf8_is_passed_over_and_the_turn_goes_on() {
 /// A stand-in for `agy acp`, in POSIX sh, whose way of behaving is its first argument: it opens session "s", and
 /// answers the first prompt by starting a process that would outlive it, writing its own id, that process's, and its
 /// folder to the file named by its second argument, and replying in part; then `hangs` waits for ever, noting in
-/// the file named with `.asked` that it was asked to end, if it is, and `dies` writes to its stderr and exits with
-/// status 3.
+/// the file named with `.asked` that it was asked to end, if it is, `dies` writes to its stderr and exits with
+/// status 3, and `floods` ends the turn well and then writes updates of another session without pause.
 const STAND_IN: &str = r#"
 MODE=$1 OUT=$2
 exec 2> /dev/null
@@ -1068,6 +1068,10 @@ mv "$OUT.part" "$OUT"
 trap 'echo asked > "$OUT.asked"; exit 0' TERM
 printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Partial"}}}}'
 if [ "$MODE" = dies ]; then echo 'agy: MARKER-7Q went wrong' >&2; exit 3; fi
+if [ "$MODE" = floods ]; then
+  printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}'
+  exec yes '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"elsewhere","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Flood"}}}}'
+fi
 while :; do sleep 1; done
 "#;
 
@@ -1166,4 +1170,21 @@ async fn an_agy_process_that_dies_mid_turn_fails_the_turn_with_its_stderr_and_ta
         )
     );
     assert!(gone(started(&out).child).await, "what agy started outlived it");
+}
+
+/// However fast `agy` writes between turns, through a real pipe, the next message's turn starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_is_answered_while_agy_writes_without_pause_between_turns() {
+    let path = SocketPath::new();
+    let out = path.0.with_file_name("started");
+    client::start_daemon(&path, agents(&stand_in("floods", &out)));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
+    client.exchange(&mut thread, "First").await;
+    let _started = started(&out);
+    // Long enough for the thread to be waiting for a message as the daemon reads the flood.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned() }).await;
+    let started = |thread: &Thread| thread.items.iter().any(|item| item.kind == UserMessage && item.text == "Second");
+    client.follow_until(&mut thread, started).await;
 }
