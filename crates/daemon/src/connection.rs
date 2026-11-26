@@ -1,6 +1,7 @@
 use crate::daemon::Daemon;
 use crate::thread::Thread;
 use nullcode_protocol::{ClientMessage, DaemonMessage, DecodeError, Hello, ThreadEvent, decode, encode};
+use std::collections::HashSet;
 use std::io;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -36,6 +37,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Daemon) -> io::R
     let (outbox, mut queue) = mpsc::channel(MESSAGES_IN_FLIGHT);
     // Dropped with the connection, which stops following its threads.
     let mut followed = JoinSet::new();
+    let mut following = HashSet::new();
     let mut number = 1;
     loop {
         tokio::select! {
@@ -56,7 +58,11 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Daemon) -> io::R
                     }
                 };
                 let answer = match opened {
+                    Ok(thread) if following.contains(&thread.id()) => DaemonMessage::Refused {
+                        reason: format!("this connection already follows thread {}", thread.id().0),
+                    },
                     Ok(thread) => {
+                        following.insert(thread.id());
                         let (snapshot, events) = thread.subscribe();
                         followed.spawn(follow(thread, events, outbox.clone()));
                         DaemonMessage::Opened { thread: snapshot }

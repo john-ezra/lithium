@@ -55,7 +55,8 @@ pub enum ClientMessage {
     /// if it names none, working in `folder`, an absolute path on the daemon's machine. The daemon answers each
     /// start and open, in the order they were sent, with [`DaemonMessage::Opened`] or [`DaemonMessage::Refused`].
     Start { agent: Option<String>, folder: String },
-    /// Follows the thread the daemon has as `thread`, as a start follows the thread it starts.
+    /// Follows the thread the daemon has as `thread`, as a start follows the thread it starts. A connection follows
+    /// a thread once: opening one it already follows is refused, and its events go on arriving once each.
     Open { thread: ThreadId },
     /// Adds the user's message to the thread and starts a turn to answer it. A message sent while a turn runs gets
     /// its own turn once the earlier ones complete.

@@ -502,3 +502,34 @@ fn content_an_agent_hands_over_is_referred_to_from_the_conversation_and_the_same
     assert_eq!(files, expected, "not one file for each distinct content");
     assert_eq!(files.len(), 3);
 }
+
+/// A connection that followed a thread twice would be sent each change twice, and its copy would hold appended text
+/// twice over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_a_connection_already_follows_is_not_opened_again_on_it_and_its_changes_come_once() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents(Duration::ZERO));
+    let (mut starter, mut started) = Client::with_thread(&path.0, "test", &temp_folder()).await;
+    let mut opener = Client::join(&path.0).await;
+    let mut opened = opener.open(started.id).await;
+
+    let mut reasons = Vec::new();
+    for client in [&mut starter, &mut opener] {
+        client.send(ClientMessage::Open { thread: started.id }).await;
+        match client.message().await {
+            Some(DaemonMessage::Refused { reason }) => reasons.push(reason),
+            other => panic!("the thread was opened again: {other:?}"),
+        }
+    }
+    starter.exchange(&mut started, "Ping").await;
+    for event in opener.events_until_turn_completes(opened.id).await {
+        opened.apply(&event);
+    }
+    let fresh = Client::join(&path.0).await.open(started.id).await;
+
+    for reason in reasons {
+        assert!(reason.contains(&format!("already follows thread {}", started.id.0)), "{reason}");
+    }
+    assert_eq!(started.items[1].text, REPLY);
+    assert_eq!((&started, &opened), (&fresh, &fresh), "a connection holds the thread otherwise than the daemon");
+}
