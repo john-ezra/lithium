@@ -1,6 +1,8 @@
 use crate::daemon::Daemon;
 use crate::thread::Thread;
-use nullcode_protocol::{ClientMessage, DaemonMessage, DecodeError, Hello, ThreadEvent, ThreadId, decode, encode};
+use nullcode_protocol::{
+    ClientMessage, DaemonMessage, DecodeError, Hello, ThreadEvent, ThreadId, ThreadSummary, decode, encode,
+};
 use std::collections::HashSet;
 use std::io;
 use std::sync::Arc;
@@ -9,20 +11,21 @@ use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-/// How many messages of the threads a client follows may wait for its socket. Beyond that a thread's events back
-/// up in its own feed, so a client that cannot keep up falls behind there and is sent a fresh snapshot.
+/// How many messages of the threads and the list a client follows may wait for its socket. Beyond that a thread's
+/// events back up in its own feed, and the list's changes in the list's, so a client that cannot keep up falls behind
+/// there and is sent a fresh snapshot, or the whole list.
 const MESSAGES_IN_FLIGHT: usize = 16;
 
 /// Serves one client over `stream`, whatever carries it, until the client leaves, abruptly or not. A client whose
 /// hello names another protocol gets the daemon's hello and nothing more.
-pub async fn serve(stream: impl AsyncRead + AsyncWrite, daemon: &Daemon) -> io::Result<()> {
+pub async fn serve(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> io::Result<()> {
     match exchange(stream, daemon).await {
         Err(error) if matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) => Ok(()),
         result => result,
     }
 }
 
-async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Daemon) -> io::Result<()> {
+async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> io::Result<()> {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut lines = BufReader::new(reader).lines();
 
@@ -38,6 +41,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Daemon) -> io::R
     // Dropped with the connection, which stops following its threads.
     let mut followed = JoinSet::new();
     let mut following = HashSet::new();
+    let mut listing = false;
     let mut number = 1;
     loop {
         tokio::select! {
@@ -50,6 +54,18 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Daemon) -> io::R
                     ClientMessage::Start { agent, folder } => daemon.start(agent.as_deref(), &folder).await,
                     ClientMessage::Open { thread: id } => {
                         daemon.thread(id).ok_or_else(|| format!("this daemon has no thread {}", id.0))
+                    }
+                    ClientMessage::List => {
+                        let answer = if listing {
+                            DaemonMessage::Refused { reason: "this connection already follows the list".to_owned() }
+                        } else {
+                            listing = true;
+                            let (threads, changes) = daemon.list();
+                            followed.spawn(follow_list(daemon.clone(), changes, outbox.clone()));
+                            DaemonMessage::List { threads }
+                        };
+                        writer.write_all(&encode(&answer)).await?;
+                        continue;
                     }
                     ClientMessage::Send { thread: id, text } => {
                         daemon.thread(id).ok_or_else(|| unknown(id))?.send(text);
@@ -118,6 +134,29 @@ async fn follow(
     }
 }
 
+/// Hands each change to the daemon's list to the connection's `outbox`, and the whole list instead of the changes the
+/// connection fell too far behind to receive.
+async fn follow_list(
+    daemon: Arc<Daemon>,
+    mut changes: broadcast::Receiver<ThreadSummary>,
+    outbox: mpsc::Sender<DaemonMessage>,
+) {
+    loop {
+        let message = match changes.recv().await {
+            Ok(thread) => DaemonMessage::Listed { thread },
+            Err(RecvError::Lagged(_)) => {
+                let threads;
+                (threads, changes) = daemon.list();
+                DaemonMessage::List { threads }
+            }
+            Err(RecvError::Closed) => return,
+        };
+        if outbox.send(message).await.is_err() {
+            return;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,7 +169,7 @@ mod tests {
     #[tokio::test]
     async fn a_client_line_that_cannot_be_read_is_reported_by_where_and_how_never_by_what_it_holds() {
         let directory = TestDirectory::new();
-        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), Agents::new()).unwrap();
+        let daemon = Arc::new(Daemon::open(Store::open(&directory.0).unwrap(), Agents::new()).unwrap());
         let damaged = [
             r#"{"type":"MARKER-7Q"}"#,
             r#"{"type":"send","thread":"MARKER-7Q","text":"x"}"#,

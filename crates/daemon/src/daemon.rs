@@ -1,11 +1,15 @@
 use crate::agent::{Agent, Constructor};
 use crate::store::Store;
-use crate::thread::Thread;
-use nullcode_protocol::ThreadId;
+use crate::thread::{Listing, Thread};
+use nullcode_protocol::{ThreadId, ThreadSummary};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
+use tokio::sync::broadcast;
+
+/// The most changes to the list a client may fall behind by before it is sent the whole list again instead.
+const LIST_BACKLOG: usize = 1024;
 
 /// The agents a daemon can start threads on, each under the name a client asks for it by.
 #[derive(Default)]
@@ -38,7 +42,10 @@ impl Agents {
 pub(crate) struct Daemon {
     agents: Agents,
     store: Store,
+    /// Held while a thread joins it and while the list is taken, so that a client that asks for the list is told
+    /// of every thread, as it stands or as it joins.
     threads: Mutex<HashMap<ThreadId, Arc<Thread>>>,
+    list: Listing,
 }
 
 impl Daemon {
@@ -47,6 +54,7 @@ impl Daemon {
     /// runtime; the error is the failure to list the store's threads.
     pub(crate) fn open(store: Store, agents: Agents) -> io::Result<Self> {
         let mut threads = HashMap::new();
+        let (list, _) = broadcast::channel(LIST_BACKLOG);
         for id in store.thread_ids()? {
             let mut stored = match store.load(id) {
                 Ok(stored) => stored,
@@ -63,9 +71,9 @@ impl Daemon {
                 continue;
             };
             let agent = constructor(Path::new(&stored.thread.folder), stored.kept.take());
-            threads.insert(id, Arc::new(Thread::start(stored, store.clone(), agent)));
+            threads.insert(id, Arc::new(Thread::start(stored, store.clone(), agent, list.clone())));
         }
-        Ok(Self { agents, store, threads: Mutex::new(threads) })
+        Ok(Self { agents, store, threads: Mutex::new(threads), list })
     }
 
     /// Starts a thread on the agent registered as `agent`, or on the first registered if `agent` is `None`, working
@@ -85,14 +93,26 @@ impl Daemon {
             .map_err(io::Error::other)
             .flatten()
             .map_err(|error| format!("the daemon cannot keep a new thread: {error}"))?;
-        let id = stored.thread.id;
-        let thread = Arc::new(Thread::start(stored, self.store.clone(), constructor(Path::new(&folder), None)));
-        self.lock().insert(id, thread.clone());
+        let (id, agent) = (stored.thread.id, constructor(Path::new(&folder), None));
+        let mut threads = self.lock();
+        let thread = Arc::new(Thread::start(stored, self.store.clone(), agent, self.list.clone()));
+        threads.insert(id, thread.clone());
         Ok(thread)
     }
 
     pub(crate) fn thread(&self, id: ThreadId) -> Option<Arc<Thread>> {
         self.lock().get(&id).cloned()
+    }
+
+    /// Every thread's summary, in increasing order of id, and every summary sent from then on: each thread's that
+    /// starts, and each thread's whose summary changes. A summary may come again unchanged, but never after a later
+    /// one of its thread's, so a list that takes each as it comes ends as every thread stands.
+    pub(crate) fn list(&self) -> (Vec<ThreadSummary>, broadcast::Receiver<ThreadSummary>) {
+        let threads = self.lock();
+        let changes = self.list.subscribe();
+        let mut summaries: Vec<ThreadSummary> = threads.values().map(|thread| thread.summary()).collect();
+        summaries.sort_unstable_by_key(|summary| summary.id.0);
+        (summaries, changes)
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<ThreadId, Arc<Thread>>> {

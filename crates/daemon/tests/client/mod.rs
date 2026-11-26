@@ -2,7 +2,9 @@
 
 #![allow(dead_code, reason = "each test file uses its own part")]
 
-use nullcode_protocol::{ClientMessage, DaemonMessage, Hello, Thread, ThreadEvent, ThreadId, decode, encode};
+use nullcode_protocol::{
+    ClientMessage, DaemonMessage, Hello, Thread, ThreadEvent, ThreadId, ThreadSummary, decode, encode,
+};
 use nullcoded::{Agents, LocalSocket, Store, serve};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -122,6 +124,23 @@ impl Client {
     pub async fn open(&mut self, thread: ThreadId) -> Thread {
         self.send(ClientMessage::Open { thread }).await;
         self.opened().await
+    }
+
+    /// Follows the daemon's list on this connection, returning it as it stands.
+    pub async fn list(&mut self) -> Vec<ThreadSummary> {
+        self.send(ClientMessage::List).await;
+        match self.message().await {
+            Some(DaemonMessage::List { threads }) => threads,
+            other => panic!("the daemon did not list its threads: {other:?}"),
+        }
+    }
+
+    /// The next change to the list this connection follows.
+    pub async fn listed(&mut self) -> ThreadSummary {
+        match self.message().await {
+            Some(DaemonMessage::Listed { thread }) => thread,
+            other => panic!("expected a change to the list, got {other:?}"),
+        }
     }
 
     async fn opened(&mut self) -> Thread {

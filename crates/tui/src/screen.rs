@@ -81,8 +81,13 @@ pub fn build(app: &App, thread: Thread, send: impl FnMut(ClientMessage) + 'stati
             match message {
                 DaemonMessage::Snapshot { thread } => screen.show(cx.app(), thread.clone()),
                 DaemonMessage::Event { thread, event } if *thread == screen.thread.id => screen.apply(cx.app(), event),
-                // The link hands over the thread it opened, and only that one's answers come later.
-                DaemonMessage::Event { .. } | DaemonMessage::Opened { .. } | DaemonMessage::Refused { .. } => {}
+                // The link hands over the thread it opened, and only that one's answers come later; the screen
+                // asks for no list.
+                DaemonMessage::Event { .. }
+                | DaemonMessage::Opened { .. }
+                | DaemonMessage::Refused { .. }
+                | DaemonMessage::List { .. }
+                | DaemonMessage::Listed { .. } => {}
             }
         }
     });
