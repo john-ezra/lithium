@@ -1,4 +1,4 @@
-use crate::agent::{self, Agent, Ending, FromUser, Turn, TurnFailed};
+use crate::agent::{self, Agent, Ending, FromUser, Opening, Start, Turn, TurnFailed};
 use crate::store::{Journal, Store, StoredThread};
 use nullcode_protocol::{
     Answer, Attachment, Item, ItemId, ItemKind, ItemState, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary,
@@ -19,7 +19,7 @@ pub(crate) type Listing = broadcast::Sender<ThreadSummary>;
 /// How long an interrupted agent has to stop before the daemon ends its turn without it.
 pub(crate) const STOP_WITHIN: Duration = Duration::from_secs(5);
 
-/// A thread the daemon serves, answered by one agent that runs one turn at a time.
+/// A thread the daemon serves, answered by one agent that runs one turn at a time, and may start one by itself.
 pub struct Thread {
     id: ThreadId,
     record: Arc<Record>,
@@ -66,8 +66,9 @@ impl Thread {
         let _ = self.waiting.send(());
     }
 
-    /// Interrupts the turn that answers the message `turn`, if that turn is running now: an interrupt of a turn
-    /// that has ended, or has yet to start, changes nothing, then or later.
+    /// Interrupts the turn that the item `turn` opened, the message it answers or the agent's reason for starting it,
+    /// if that turn is running now: an interrupt of a turn that has ended, or has yet to start, changes nothing, then
+    /// or later.
     pub fn interrupt(&self, turn: ItemId) {
         self.record.interrupt(turn);
     }
@@ -78,30 +79,52 @@ impl Thread {
     }
 }
 
-/// Answers each message that waits in `record`, oldest first, one turn at a time.
+/// Answers each message that waits in `record`, oldest first, one turn at a time, and between them runs each turn
+/// the agent starts by itself.
 async fn answer(record: Arc<Record>, store: Store, mut agent: Box<dyn Agent>, mut waits: mpsc::UnboundedReceiver<()>) {
+    // An agent that panicked as it waited to wake is not asked again until it has taken a turn.
+    let mut listening = true;
     loop {
-        let Some(message) = record.first_waiting() else {
-            match waits.recv().await {
-                Some(()) => continue,
+        let opening = tokio::select! {
+            // What the agent has started already comes before a message it has yet to be given, which would reach it
+            // only in the middle of that turn.
+            biased;
+            woke = agent::wake(agent.as_mut()), if listening => match woke {
+                Some(why) => Opening::Woke(why),
+                None => {
+                    listening = false;
+                    continue;
+                }
+            },
+            message = waiting(&record, &mut waits) => match message {
+                Some(message) => Opening::Message(message),
                 None => return,
-            }
+            },
         };
-        let Some((mut turn, interrupted)) = Turn::begin(record.clone(), store.clone(), message.id) else {
+        let Some((mut turn, interrupted)) = Turn::begin(record.clone(), store.clone(), &opening) else {
             return;
         };
-        // Beginning the turn tried the file again, so a thread is refused only while writing it still fails.
-        let ending = match record.unsaved() {
-            Some(reason) => Ending::Failed(TurnFailed(format!(
+        // Beginning the turn tried the file again, so a message is refused only while writing it still fails. A turn
+        // the agent started is its own already, and runs whether or not the file can be written.
+        let ending = match (opening.start(), record.unsaved()) {
+            (Start::Message(_), Some(reason)) => Ending::Failed(TurnFailed(format!(
                 "This conversation cannot be saved, so the message was not sent to the agent: {reason}. Messages \
                  are answered again once it can be saved."
             ))),
-            None => {
-                let running = agent::run_turn(agent.as_mut(), &message.text, &mut turn);
-                run(running, interrupted).await
-            }
+            (start, _) => run(agent::run_turn(agent.as_mut(), start, &mut turn), interrupted).await,
         };
         turn.finish(ending);
+        listening = true;
+    }
+}
+
+/// The message that has waited longest, once one waits, or `None` once the thread is gone.
+async fn waiting(record: &Record, waits: &mut mpsc::UnboundedReceiver<()>) -> Option<WaitingMessage> {
+    loop {
+        if let Some(message) = record.first_waiting() {
+            return Some(message);
+        }
+        waits.recv().await?;
     }
 }
 
@@ -207,7 +230,7 @@ impl Record {
         self.state.lock().expect("the thread record is consistent")
     }
 
-    /// The message whose turn is running, if a turn is.
+    /// The item that opened the running turn, if a turn is running.
     pub(crate) fn running_turn(&self) -> Option<ItemId> {
         self.lock().thread.running_turn
     }
@@ -217,14 +240,18 @@ impl Record {
         Self::publish_locked(&mut self.lock(), event)
     }
 
-    /// Starts the turn that answers the waiting message `message`, if the file can still be told, and returns what
-    /// the user does for the agent to act on, and the moment the user interrupts the turn.
+    /// Starts the turn `opening` opens, if the file can still be told, and returns what the user does for the agent
+    /// to act on, and the moment the user interrupts the turn.
     pub(crate) fn begin_turn(
         &self,
-        message: ItemId,
+        opening: &Opening,
     ) -> Option<(mpsc::UnboundedReceiver<FromUser>, oneshot::Receiver<()>)> {
         let mut state = self.lock();
-        if !Self::publish_locked(&mut state, ThreadEvent::TurnStarted { message }) {
+        let started = match opening {
+            Opening::Message(message) => ThreadEvent::TurnStarted { message: message.id },
+            Opening::Woke(text) => ThreadEvent::Woke { item: state.next_id(), text: text.clone() },
+        };
+        if !Self::publish_locked(&mut state, started) {
             return None;
         }
         let ((to_agent, from_user), (interrupt, interrupted)) = (mpsc::unbounded_channel(), oneshot::channel());
@@ -273,8 +300,8 @@ impl Record {
         state.thread.items.iter().filter(open).map(|item| item.id).collect()
     }
 
-    /// Records that the user interrupted the turn that answers the message `turn`, if that turn is running and has
-    /// not been interrupted already, and tells its agent. The requests still open end unanswered then.
+    /// Records that the user interrupted the turn that the item `turn` opened, if that turn is running and has not
+    /// been interrupted already, and tells its agent. The requests still open end unanswered then.
     fn interrupt(&self, turn: ItemId) {
         let mut state = self.lock();
         if state.thread.running_turn != Some(turn) {
@@ -398,7 +425,7 @@ mod tests {
     }
 
     impl Agent for Stuck {
-        fn run_turn<'a>(&'a mut self, _prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
+        fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
             self.turns += 1;
             let first = self.turns == 1;
             Box::pin(async move {
@@ -483,10 +510,10 @@ mod tests {
     }
 
     impl Agent for Gated {
-        fn run_turn<'a>(&'a mut self, prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
+        fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
             let first = {
                 let mut prompts = self.prompts.lock().unwrap();
-                prompts.push(prompt.to_owned());
+                prompts.push(format!("{start:?}"));
                 prompts.len() == 1
             };
             Box::pin(async move {
@@ -538,7 +565,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
-        assert_eq!(*prompts.lock().unwrap(), ["First"], "a turn started that the file never got");
+        assert_eq!(*prompts.lock().unwrap(), [r#"Message("First")"#], "a turn started that the file never got");
         let id = thread.id();
         // A closed store keeps the directory until the daemon is gone, which here is once the thread is.
         drop((thread, events, store));
@@ -555,6 +582,174 @@ mod tests {
         assert_eq!(waiting.iter().map(|message| message.text.as_str()).collect::<Vec<_>>(), ["Second"]);
     }
 
+    /// An agent whose first turn waits for `gate`, that starts a turn by itself whenever `bell` rings, and that notes
+    /// what opened each turn it takes in `opened`, and replies.
+    struct Ringing {
+        gate: Arc<tokio::sync::Notify>,
+        bell: Arc<tokio::sync::Notify>,
+        opened: Opened,
+    }
+
+    impl Agent for Ringing {
+        fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+            let first = {
+                let mut opened = self.opened.lock().unwrap();
+                opened.push(format!("{start:?}"));
+                opened.len() == 1
+            };
+            Box::pin(async move {
+                if first {
+                    self.gate.notified().await;
+                }
+                let reply = turn.start_item(ItemKind::AssistantText, "Answered");
+                turn.complete(reply);
+                Ok(())
+            })
+        }
+
+        fn wake(&mut self) -> crate::agent::WakeFuture<'_> {
+            Box::pin(async {
+                self.bell.notified().await;
+                "Rang".to_owned()
+            })
+        }
+    }
+
+    /// What opened each turn a test agent took, in order.
+    type Opened = Arc<Mutex<Vec<String>>>;
+
+    /// A thread on a [`Ringing`] agent, its gate, its bell, and what opened each turn it took.
+    fn ringing(store: &Store) -> (Thread, [Arc<tokio::sync::Notify>; 2], Opened) {
+        let (gate, bell, opened) = (Arc::default(), Arc::default(), Arc::default());
+        let agent = Ringing { gate: Arc::clone(&gate), bell: Arc::clone(&bell), opened: Arc::clone(&opened) };
+        (
+            Thread::start(store.create("test", "/").unwrap(), store.clone(), Box::new(agent), unlisted()),
+            [gate, bell],
+            opened,
+        )
+    }
+
+    /// The agent woke while a message waited, both behind the same turn. What the agent has started already comes
+    /// first, since the message has yet to reach it: it would only reach the agent in the middle of that turn.
+    #[tokio::test]
+    async fn an_agent_that_woke_while_a_message_waited_takes_its_own_turn_before_the_message_is_answered() {
+        // Both are ready at once, so an even choice between them would pass a single round half the time.
+        for _ in 0..20 {
+            let directory = TestDirectory::new();
+            let store = Store::open(&directory.0).unwrap();
+            let (thread, [gate, bell], opened) = ringing(&store);
+            let (_, mut events) = thread.subscribe();
+            thread.send("First".to_owned());
+            while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnStarted { .. }) {}
+
+            bell.notify_one();
+            thread.send("Second".to_owned());
+            waits(&mut events, "Second").await;
+            gate.notify_one();
+            let three_turns = async {
+                let mut completed = 0;
+                while completed < 3 {
+                    completed += usize::from(events.recv().await.unwrap() == ThreadEvent::TurnCompleted);
+                }
+            };
+            let ended = tokio::time::timeout(Duration::from_secs(5), three_turns).await;
+
+            assert!(ended.is_ok(), "the turns did not all run: {:?}", opened.lock().unwrap());
+            assert_eq!(*opened.lock().unwrap(), [r#"Message("First")"#, "Woke", r#"Message("Second")"#]);
+            let items = thread.subscribe().0.items;
+            let kinds: Vec<_> = items.iter().map(|item| (item.kind, item.text.as_str())).collect();
+            assert_eq!(
+                kinds,
+                [
+                    (ItemKind::UserMessage, "First"),
+                    (ItemKind::AssistantText, "Answered"),
+                    (ItemKind::Wake, "Rang"),
+                    (ItemKind::AssistantText, "Answered"),
+                    (ItemKind::UserMessage, "Second"),
+                    (ItemKind::AssistantText, "Answered"),
+                ]
+            );
+        }
+    }
+
+    /// A turn the file never heard of could not be told of once the daemon comes back, so an agent that wakes once
+    /// the store has closed, as the daemon stops, starts no turn.
+    // Closing the store waits for its writes, which need a thread of their own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_that_wakes_once_the_store_has_closed_starts_no_turn() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (thread, [_, bell], opened) = ringing(&store);
+
+        store.close();
+        bell.notify_one();
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        assert!(opened.lock().unwrap().is_empty(), "a turn started that the file never got");
+        assert_eq!(thread.subscribe().0.items, []);
+    }
+
+    /// An agent that panics each time it is asked to wait to wake, and counts the times in `asked`, and replies.
+    struct Panicking {
+        asked: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Agent for Panicking {
+        fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+            Box::pin(async move {
+                let reply = turn.start_item(ItemKind::AssistantText, "Answered");
+                turn.complete(reply);
+                Ok(())
+            })
+        }
+
+        fn wake(&mut self) -> crate::agent::WakeFuture<'_> {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {
+                // Yielding first lets a thread that asked again at once be seen asking, rather than hang the test.
+                tokio::task::yield_now().await;
+                panic!("the agent lost its place");
+            })
+        }
+    }
+
+    /// An agent that panics as it waits to wake still answers messages, and is not asked to wake again, which would
+    /// only panic again, until it has taken a turn.
+    #[tokio::test]
+    async fn an_agent_that_panics_waiting_to_wake_still_answers_and_is_asked_again_only_after_a_turn() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let asked = Arc::<std::sync::atomic::AtomicUsize>::default();
+        let agent = Panicking { asked: Arc::clone(&asked) };
+        let thread = Thread::start(store.create("test", "/").unwrap(), store.clone(), Box::new(agent), unlisted());
+        let (_, mut events) = thread.subscribe();
+        let asked_at_least = |times| {
+            let asked = Arc::clone(&asked);
+            async move {
+                while asked.load(SeqCst) < times {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                asked.load(SeqCst)
+            }
+        };
+
+        let before = asked_at_least(1).await;
+        thread.send("First".to_owned());
+        let answered = async {
+            while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+            asked_at_least(2).await
+        };
+        let after = tokio::time::timeout(Duration::from_secs(5), answered).await;
+
+        assert_eq!((before, after), (1, Ok(2)), "the agent was asked to wake again before it took a turn");
+        let items = thread.subscribe().0.items;
+        assert_eq!(items.iter().map(|item| item.text.as_str()).collect::<Vec<_>>(), ["First", "Answered"]);
+    }
+
     /// An agent whose every turn asks once and then notes what the user does, in `heard`, until the user interrupts.
     struct Listening {
         heard: Arc<Mutex<Vec<FromUser>>>,
@@ -563,7 +758,7 @@ mod tests {
     }
 
     impl Agent for Listening {
-        fn run_turn<'a>(&'a mut self, _prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
+        fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
             Box::pin(async move {
                 let _request = turn.ask("Bash ls", None, false, None).await;
                 loop {

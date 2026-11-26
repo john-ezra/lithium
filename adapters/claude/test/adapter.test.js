@@ -7,23 +7,32 @@ import { ASKING, INPUT, TOOL } from "./stand-in-sdk.js";
 const adapter = new URL("../main.js", import.meta.url).pathname;
 const standIn = new URL("./use-stand-in.js", import.meta.url).pathname;
 
+// Far longer than any test takes on a heavily loaded machine, so that only an adapter that has hung is given up on.
+const HANG = 30_000;
+
+/** A fresh adapter, killed if it is still running after `HANG`, and then marked `killed`. */
+function spawnAdapter() {
+  return spawn(process.execPath, ["--import", standIn, adapter], { stdio: ["pipe", "pipe", "pipe"], timeout: HANG });
+}
+
+const timedOut = (waitingFor) => new Error(`timed out after ${HANG / 1000} s waiting for ${waitingFor}`);
+
 /**
- * Writes `lines` to a fresh adapter and resolves to what it wrote and how it exited. Its input is closed after them,
- * or with `open`, left open, as the daemon leaves it between turns, and an adapter still running after a second is
- * ended, with a code of null.
+ * Writes `lines` to a fresh adapter and resolves, once it has ended, to what it wrote and how it exited. Its input is
+ * closed after them, or with `open`, left open, as the daemon leaves it between turns, so that the lines must end the
+ * query themselves.
  */
 function run(lines, { open = false } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["--import", standIn, adapter], { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawnAdapter();
     let stdout = "";
     let stderr = "";
-    const stillRunning = setTimeout(() => child.kill(), 1000);
     child.stdout.on("data", (chunk) => (stdout += chunk));
     child.stderr.on("data", (chunk) => (stderr += chunk));
     child.on("error", reject);
     child.on("close", (code) => {
-      clearTimeout(stillRunning);
-      resolve({ code, stdout, stderr });
+      if (child.killed) reject(timedOut("the adapter to end"));
+      else resolve({ code, stdout, stderr });
     });
     const input = lines.map((line) => line + "\n").join("");
     if (open) child.stdin.write(input);
@@ -94,11 +103,11 @@ test("an adapter whose input closes before any options ends quietly", async () =
 // As when the daemon is killed: what the adapter writes has nowhere to go, and it does not turn to stderr.
 test("an adapter whose output is closed ends without writing anything to stderr", async () => {
   const { code, stderr } = await new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["--import", standIn, adapter], { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawnAdapter();
     let stderr = "";
     child.stderr.on("data", (chunk) => (stderr += chunk));
     child.on("error", reject);
-    child.on("close", (code) => resolve({ code, stderr }));
+    child.on("close", (code) => (child.killed ? reject(timedOut("the adapter to end")) : resolve({ code, stderr })));
     child.stdout.destroy();
     child.stdin.write(JSON.stringify(options) + "\n" + JSON.stringify(message("Unheard")) + "\n");
   });
@@ -116,42 +125,18 @@ test("an error thrown outside the query is reported as one line, without the tra
   assert.equal(stderr, "");
 });
 
-test("an interrupt line interrupts the query and never reaches its prompt", async () => {
-  const { stdout } = await run([options, { type: "interrupt" }].map((line) => JSON.stringify(line)), { open: true });
-
-  assert.deepEqual(
-    stdout.trimEnd().split("\n").map((line) => JSON.parse(line)),
-    [{ type: "stand_in_options", options }, { type: "stand_in_interrupted" }],
-  );
-});
-
-// An interrupt can reach the adapter just after the turn it was for has ended, when the SDK may refuse it. That is
-// no failure of the adapter's, and the next message is answered as usual.
-test("an interrupt the SDK refuses changes nothing, and the next message is answered", async () => {
-  const refusing = { ...options, refusesInterrupts: true };
-  const lines = [refusing, { type: "interrupt" }, message("Next")].map((line) => JSON.stringify(line));
-  const { stdout, stderr } = await run(lines, { open: true });
-
-  assert.deepEqual(
-    stdout.trimEnd().split("\n").map((line) => JSON.parse(line)),
-    [
-      { type: "stand_in_options", options: refusing },
-      { type: "stand_in_echo", message: message("Next") },
-    ],
-  );
-  assert.equal(stderr, "");
-});
-
 /**
  * A fresh adapter, to be fed lines one at a time and read one line at a time, as the daemon does. Reading past the
  * last line of an adapter that has ended fails.
  */
 function start() {
-  const child = spawn(process.execPath, ["--import", standIn, adapter], { stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawnAdapter();
   const written = [];
   let wake = () => {};
   let ended = false;
   let buffered = "";
+  let stderr = "";
+  child.stderr.on("data", (chunk) => (stderr += chunk));
   child.on("close", () => {
     ended = true;
     wake();
@@ -168,14 +153,49 @@ function start() {
     send: (message) => child.stdin.write(JSON.stringify(message) + "\n"),
     async next() {
       while (written.length === 0) {
-        if (ended) throw new Error("the adapter ended");
+        if (ended) throw child.killed ? timedOut("the adapter's next line") : new Error("the adapter ended");
         await new Promise((resolve) => (wake = resolve));
       }
       return written.shift();
     },
+    /** Resolves, once the adapter has ended by itself, to the lines it wrote that were not read, and its stderr. */
+    async rest() {
+      while (!ended) await new Promise((resolve) => (wake = resolve));
+      if (child.killed) throw timedOut("the adapter to end");
+      return { lines: written.splice(0), stderr };
+    },
     end: () => child.kill(),
   };
 }
+
+// The query is ended only once the interrupt has shown, since a query that ends first may never yield it. Had the
+// interrupt also reached the prompt, the stand-in would echo it before ending.
+test("an interrupt line interrupts the query and never reaches its prompt", async () => {
+  const running = start();
+  running.send(options);
+  running.send({ type: "interrupt" });
+  assert.deepEqual(await running.next(), { type: "stand_in_options", options });
+  assert.deepEqual(await running.next(), { type: "stand_in_interrupted" });
+
+  running.send(message("end"));
+  assert.deepEqual((await running.rest()).lines, []);
+});
+
+// An interrupt can reach the adapter just after the turn it was for has ended, when the SDK may refuse it. That is
+// no failure of the adapter's, and the next message is answered as usual. The query is ended only once that answer
+// has shown: ended in the same write, the adapter could exit before a refusal that failed it was reported.
+test("an interrupt the SDK refuses changes nothing, and the next message is answered", async () => {
+  const refusing = { ...options, refusesInterrupts: true };
+  const running = start();
+  running.send(refusing);
+  running.send({ type: "interrupt" });
+  running.send(message("Next"));
+  assert.deepEqual(await running.next(), { type: "stand_in_options", options: refusing });
+  assert.deepEqual(await running.next(), { type: "stand_in_echo", message: message("Next") });
+
+  running.send(message("end"));
+  assert.deepEqual(await running.rest(), { lines: [], stderr: "" });
+});
 
 test("a permission request goes to the daemon as a line, and its answer goes back to the SDK whole", async () => {
   const running = start();

@@ -8,10 +8,14 @@ use nullcode_protocol::{
     Answer, Attachment, ClientMessage, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Request, Thread,
     ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode, encode,
 };
-use nullcoded::{Agent, Agents, FromUser, LocalSocket, REPLY, TestAgent, Turn, TurnFailed, TurnFuture};
+use nullcoded::{
+    Agent, Agents, FromUser, LocalSocket, REPLY, Start, TestAgent, Turn, TurnFailed, TurnFuture, WakeFuture,
+};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Notify;
 
 /// The agents most tests serve: `test`, whose test agent waits `piece_delay` before each piece; `fails` and
 /// `panics`, each a [`Flaky`] agent that breaks as it says; and `asks` and `asks and leaves`, [`Asking`] agents
@@ -49,7 +53,7 @@ impl Flaky {
 }
 
 impl Agent for Flaky {
-    fn run_turn<'a>(&'a mut self, _prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         if self.turns == 0 && matches!(self.breaks, Break::PanicsAtOnce) {
             self.turns += 1;
             panic!("the flaky agent broke at once");
@@ -78,7 +82,7 @@ struct Asking {
 }
 
 impl Agent for Asking {
-    fn run_turn<'a>(&'a mut self, _prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             let request = turn.ask("Write notes.txt", None, true, None).await;
             if !self.waits {
@@ -103,7 +107,7 @@ impl Agent for Asking {
 struct HoldingOn;
 
 impl Agent for HoldingOn {
-    fn run_turn<'a>(&'a mut self, _prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             let mut asked = vec![turn.ask("Write notes.txt", None, false, None).await];
             loop {
@@ -843,7 +847,7 @@ struct Attaching {
 }
 
 impl Agent for Attaching {
-    fn run_turn<'a>(&'a mut self, _prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             self.turns += 1;
             let item = turn.start_item(ItemKind::AssistantText, "");
@@ -937,6 +941,47 @@ async fn a_thread_a_connection_already_follows_is_not_opened_again_on_it_and_its
     assert_eq!((&started, &opened), (&fresh, &fresh), "a connection holds the thread otherwise than the daemon");
 }
 
+/// An agent that starts a turn by itself each time `bell` rings, as Claude does when a background task of its own
+/// finishes. Every turn it takes, woken or answering a message, says what opened it and asks to run a command, then
+/// replies with the answer, or stops where it is when interrupted; a woken turn of one that `fails` fails instead.
+struct Waking {
+    bell: Arc<Notify>,
+    fails: bool,
+}
+
+impl Agent for Waking {
+    fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        Box::pin(async move {
+            let opened = match start {
+                Start::Message(prompt) => format!("Answering {prompt}"),
+                Start::Woke if self.fails => return Err(TurnFailed("The task's output was lost.".to_owned())),
+                Start::Woke => "Woken".to_owned(),
+            };
+            let reply = turn.start_item(ItemKind::AssistantText, &opened);
+            turn.complete(reply);
+            let request = turn.ask("Bash ls", None, false, None).await;
+            loop {
+                match turn.from_user().await {
+                    FromUser::Answer { request: answered, answer } if answered == request.id() => {
+                        let reply = turn.start_item(ItemKind::AssistantText, &format!("{answer:?}"));
+                        turn.complete(reply);
+                        return Ok(());
+                    }
+                    FromUser::Answer { .. } => {}
+                    FromUser::Interrupt => return Ok(()),
+                }
+            }
+        })
+    }
+
+    fn wake(&mut self) -> WakeFuture<'_> {
+        Box::pin(async {
+            self.bell.notified().await;
+            "The bell rang.".to_owned()
+        })
+    }
+}
+
 /// A folder of its own beside the daemon's socket, removed with it, as the daemon names it.
 fn folder_beside(path: &SocketPath, name: &str) -> String {
     let folder = path.0.parent().unwrap().join(name);
@@ -1018,7 +1063,7 @@ struct Relay {
 const RELAY_STEPS: usize = 6;
 
 impl Agent for Relay {
-    fn run_turn<'a>(&'a mut self, _prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             let reply = turn.start_item(ItemKind::AssistantText, "");
             for step in 0..RELAY_STEPS {
@@ -1032,6 +1077,197 @@ impl Agent for Relay {
             Ok(())
         })
     }
+}
+
+/// The agents `wakes` and `wakes and fails`, [`Waking`] agents that wake each time `bell` rings.
+fn waking(bell: &Arc<Notify>) -> Agents {
+    let (rings, rings_too) = (bell.clone(), bell.clone());
+    Agents::new()
+        .register("wakes", move |_, _| Box::new(Waking { bell: rings.clone(), fails: false }))
+        .register("wakes and fails", move |_, _| Box::new(Waking { bell: rings_too.clone(), fails: true }))
+}
+
+/// The id of the item that opened `thread`'s running turn, once a request of that turn's waits on the user.
+async fn asking(client: &mut Client, thread: &mut Thread) -> ItemId {
+    client.follow_until(thread, |thread| pending(thread).is_some()).await;
+    thread.running_turn.expect("a request waits outside a turn")
+}
+
+/// A turn the agent starts by itself is a turn like any other: it shows as it happens, opened by the agent's reason,
+/// as running, and its requests are asked and answered; a message sent meanwhile waits behind it, and is then
+/// answered by its own turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_the_agent_starts_by_itself_runs_as_any_turn_and_a_message_sent_meanwhile_waits_for_its_own() {
+    let (path, bell) = (SocketPath::new(), Arc::new(Notify::new()));
+    start_daemon(&path, waking(&bell));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "wakes", &temp_folder()).await;
+
+    bell.notify_one();
+    let woken = asking(&mut client, &mut thread).await;
+    client.send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
+    let id = thread.id;
+    let answer = |item, answer| ClientMessage::Answer { thread: id, item, answer };
+    client.send(answer(pending(&thread).unwrap(), Answer::Allow)).await;
+    client.follow_until(&mut thread, |thread| thread.running_turn != Some(woken)).await;
+    let second = asking(&mut client, &mut thread).await;
+    client.send(answer(pending(&thread).unwrap(), Answer::Deny)).await;
+    client.settle(&mut thread).await;
+
+    assert_eq!((woken, second), (ItemId(0), ItemId(3)), "the turns are not named by what opened them");
+    assert_eq!(
+        answered(&thread),
+        [
+            (ItemKind::Wake, "The bell rang.", Complete, None),
+            (ItemKind::AssistantText, "Woken", Complete, None),
+            (ItemKind::PermissionRequest, "Bash ls", Complete, Some(Answer::Allow)),
+            (ItemKind::AssistantText, "Allow", Complete, None),
+            (ItemKind::UserMessage, "Second", Complete, None),
+            (ItemKind::AssistantText, "Answering Second", Complete, None),
+            (ItemKind::PermissionRequest, "Bash ls", Complete, Some(Answer::Deny)),
+            (ItemKind::AssistantText, "Deny", Complete, None),
+        ]
+    );
+}
+
+/// A turn the agent started by itself answers no message, so the user interrupts it by naming the reason that opened
+/// it, as any other turn is named by what opened it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_the_agent_starts_by_itself_is_interrupted_by_naming_what_opened_it() {
+    let (path, bell) = (SocketPath::new(), Arc::new(Notify::new()));
+    start_daemon(&path, waking(&bell));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "wakes", &temp_folder()).await;
+    bell.notify_one();
+    let woken = asking(&mut client, &mut thread).await;
+
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: woken }).await;
+    client.settle(&mut thread).await;
+
+    assert_eq!(
+        answered(&thread)[2..],
+        [
+            (ItemKind::PermissionRequest, "Bash ls", Failed, None),
+            (ItemKind::Interruption, "You interrupted this turn.", Complete, None),
+        ]
+    );
+}
+
+/// A turn the agent starts by itself can fail like any other, and says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_the_agent_starts_by_itself_that_fails_says_why() {
+    let (path, bell) = (SocketPath::new(), Arc::new(Notify::new()));
+    start_daemon(&path, waking(&bell));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "wakes and fails", &temp_folder()).await;
+
+    bell.notify_one();
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+    client.settle(&mut thread).await;
+
+    assert_eq!(
+        answered(&thread),
+        [
+            (ItemKind::Wake, "The bell rang.", Complete, None),
+            (ItemKind::Failure, "The task's output was lost.", Complete, None),
+        ]
+    );
+}
+
+/// Allows the request that `thread`'s running turn asks, once it asks, and follows the thread until the turn ends.
+async fn allow_and_settle(client: &mut Client, thread: &mut Thread) {
+    asking(client, thread).await;
+    let item = pending(thread).unwrap();
+    client.send(ClientMessage::Answer { thread: thread.id, item, answer: Answer::Allow }).await;
+    client.settle(thread).await;
+}
+
+/// A turn the agent starts by itself moves its thread in the list as any turn does: to working as it opens, to
+/// asking while it waits on the user, and back, or to failed if it fails; a client that follows only the list is
+/// told of each move. The thread's title is the opening line of its first message, whatever wakes come before it
+/// or after.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_follows_each_turn_the_agent_starts_by_itself_and_keeps_the_first_messages_title() {
+    use ThreadState::{Asking, Failed, Idle, Working};
+    let (path, bell) = (SocketPath::new(), Arc::new(Notify::new()));
+    start_daemon(&path, waking(&bell));
+    let mut watcher = Client::join(&path.0).await;
+    assert_eq!(watcher.list().await, []);
+    let (mut client, mut thread) = Client::with_thread(&path.0, "wakes", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: "\n  Ring the bell  \nand more".to_owned() }).await;
+    allow_and_settle(&mut client, &mut thread).await;
+    bell.notify_one();
+    allow_and_settle(&mut client, &mut thread).await;
+    let mut changes = Vec::new();
+    for _ in 0..9 {
+        changes.push(watcher.listed().await);
+    }
+
+    let title = "Ring the bell";
+    let moves = [(Working, title), (Asking, title), (Working, title), (Idle, title)];
+    let expected: Vec<_> = [(Idle, "")]
+        .into_iter()
+        .chain(moves)
+        .chain(moves)
+        .map(|(state, title)| summary(&thread, title, state))
+        .collect();
+    assert_eq!(changes, expected, "the woken turn did not move the thread in the list as a message's turn does");
+
+    let (path, bell) = (SocketPath::new(), Arc::new(Notify::new()));
+    start_daemon(&path, waking(&bell));
+    let mut watcher = Client::join(&path.0).await;
+    watcher.list().await;
+    let (mut client, mut thread) = Client::with_thread(&path.0, "wakes and fails", &temp_folder()).await;
+
+    bell.notify_one();
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+    client.settle(&mut thread).await;
+    client.send(ClientMessage::Send { thread: thread.id, text: "After the wake".to_owned() }).await;
+    allow_and_settle(&mut client, &mut thread).await;
+    let mut changes = Vec::new();
+    for _ in 0..7 {
+        changes.push(watcher.listed().await);
+    }
+
+    let title = "After the wake";
+    let expected: Vec<_> = [(Idle, ""), (Working, ""), (Failed, "")]
+        .into_iter()
+        .chain([(Working, title), (Asking, title), (Working, title), (Idle, title)])
+        .map(|(state, title)| summary(&thread, title, state))
+        .collect();
+    assert_eq!(changes, expected, "a woken turn that failed did not show as failed, or took the title");
+}
+
+/// The agent wakes whether or not anyone is watching, and the turn it starts is kept as any turn is: a client that
+/// opens the thread later finds it as it stands, and a daemon stopped in the middle of it comes back with it cut off
+/// there.
+#[test]
+fn a_turn_the_agent_starts_with_no_client_watching_is_kept_and_one_the_daemon_stopped_in_comes_back_cut_off() {
+    let (path, bell) = (SocketPath::new(), Arc::new(Notify::new()));
+    let first = Run::start(&path, waking(&bell));
+    let (id, seen) = first.block_on(async {
+        let id = Client::with_thread(&path.0, "wakes", &temp_folder()).await.1.id;
+        bell.notify_one();
+        let mut client = Client::join(&path.0).await;
+        let mut thread = client.open(id).await;
+        asking(&mut client, &mut thread).await;
+        (id, thread)
+    });
+    first.stop();
+
+    let second = Run::start(&path, waking(&bell));
+    let thread = second.block_on(async { Client::join(&path.0).await.open(id).await });
+
+    assert_eq!(seen.running_turn, Some(ItemId(0)), "the woken turn does not show as running");
+    assert_eq!(
+        answered(&thread),
+        [
+            (ItemKind::Wake, "The bell rang.", Complete, None),
+            (ItemKind::AssistantText, "Woken", Complete, None),
+            (ItemKind::PermissionRequest, "Bash ls", Failed, None),
+            (ItemKind::Failure, "The daemon stopped during this turn, so it ended here.", Complete, None),
+        ]
+    );
+    assert_eq!(thread.running_turn, None);
 }
 
 /// Two relays, each the other's, handed out in turn to the threads started on `relay`.

@@ -1197,6 +1197,45 @@ mod tests {
         assert_eq!(sent.borrow()[..], [deny]);
     }
 
+    /// A turn the thread's agent starts by itself draws in the page as any turn does, its reason where a message
+    /// would be, in the rows the page gives the conversation; and while another thread asks, as one woken in the
+    /// background may, the page says so above its message box, beside the woken turn's own request too, on a
+    /// terminal as tall as the page needs and on one too short for it.
+    #[test]
+    fn a_woken_turn_draws_in_its_page_and_the_notice_shows_while_a_thread_woken_elsewhere_asks() {
+        let why = "Background command \"Wait\" completed";
+        let notice = "another thread is asking · ctrl+t";
+        for height in [24, 9] {
+            let (app, _) = showing(40, height, earlier());
+            let woken = [
+                event(ThreadEvent::Woke { item: ItemId(2), text: why.to_owned() }),
+                started(3, ItemKind::AssistantText, "It printed done."),
+                event(ThreadEvent::ItemCompleted { item: ItemId(3) }),
+            ];
+            for message in woken {
+                app.proxy().send(message).unwrap();
+            }
+            app.proxy().send(listed(summary(5, PROJECT, "Write the notes", ThreadState::Asking))).unwrap();
+            let drawn = settled(&app);
+            for message in [started(4, ItemKind::ToolCall, "Bash ls"), asks(6, "Bash ls", Some(ItemId(4)), false)] {
+                app.proxy().send(message).unwrap();
+            }
+            settled(&app);
+            app.advance(ARM_AFTER);
+            let asking = settled(&app);
+
+            for frame in [&drawn, &asking] {
+                assert_eq!(frame.lines().count(), usize::from(height), "{frame}");
+                assert_eq!(above_box(frame), notice, "{frame}");
+            }
+            if height == 24 {
+                let reason = ["Background command", "completed", "It printed done."];
+                assert!(in_order(&drawn, &reason), "the reason does not open the turn:\n{drawn}");
+            }
+            assert!(in_order(&asking, &["? Bash ls", "ctrl+y allow", "ctrl+n deny", notice, "╭"]), "{asking}");
+        }
+    }
+
     const LONG: &str = "Run cargo test --workspace --all-targets in /home/someone/project and write down the results";
 
     /// The screen of a thread whose running turn asks permission for the long command [`LONG`], to be allowed only

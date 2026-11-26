@@ -42,6 +42,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             ItemKind::Failure,
             ItemKind::Interruption,
             ItemKind::PermissionRequest,
+            ItemKind::Wake,
         ]
         .into_iter()
         .zip(0..)
@@ -83,6 +84,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     for event in [
         ThreadEvent::MessageWaiting { item, text: text.clone() },
         ThreadEvent::TurnStarted { message: item },
+        ThreadEvent::Woke { item, text: text.clone() },
         ThreadEvent::ItemStarted { item, kind: ItemKind::AssistantText, text: text.clone() },
         ThreadEvent::TextAppended { item, text: text.clone() },
         ThreadEvent::AttachmentAdded { item, attachment: attachments[0].clone() },
@@ -157,6 +159,39 @@ fn a_waiting_message_joins_the_conversation_when_its_turn_starts_after_the_items
         ]
     );
     assert_eq!((thread.waiting.len(), thread.running_turn), (0, Some(ItemId(1))));
+}
+
+/// A turn the agent starts by itself answers no message, so the agent's reason for it opens it in the conversation
+/// and names it, as a message names the turn that answers it, and a message sent meanwhile waits behind it.
+#[test]
+fn a_turn_the_agent_starts_by_itself_opens_with_its_reason_which_names_it() {
+    let mut thread = Thread::new(ThreadId(1), "Test agent", "/");
+    let woke = ThreadEvent::Woke { item: ItemId(0), text: "A background task finished.".to_owned() };
+    for event in [
+        woke,
+        ThreadEvent::MessageWaiting { item: ItemId(1), text: "Second".to_owned() },
+        ThreadEvent::ItemStarted { item: ItemId(2), kind: ItemKind::AssistantText, text: "It passed.".to_owned() },
+    ] {
+        thread.apply(&event);
+    }
+    let while_woken = thread.clone();
+    for event in [ThreadEvent::TurnCompleted, ThreadEvent::TurnStarted { message: ItemId(1) }] {
+        thread.apply(&event);
+    }
+
+    let conversation = |thread: &Thread| -> Vec<(u64, ItemKind, String, ItemState)> {
+        thread.items.iter().map(|item| (item.id.0, item.kind, item.text.clone(), item.state)).collect()
+    };
+    assert_eq!(while_woken.running_turn, Some(ItemId(0)));
+    assert_eq!(while_woken.waiting, [WaitingMessage { id: ItemId(1), text: "Second".to_owned() }]);
+    assert_eq!(
+        conversation(&thread),
+        [
+            (0, ItemKind::Wake, "A background task finished.".to_owned(), ItemState::Complete),
+            (2, ItemKind::AssistantText, "It passed.".to_owned(), ItemState::Open),
+            (1, ItemKind::UserMessage, "Second".to_owned(), ItemState::Complete),
+        ]
+    );
 }
 
 /// Peers of different versions must still read each other's hello, so its wire form is fixed.

@@ -264,10 +264,11 @@ impl Conversation {
                 column.add(&line);
                 Body::Request { line, lines }
             }
-            ItemKind::Interruption => {
-                let interruption = Text::new(app, "").fg(theme.muted);
-                column.add(&quote(app, theme.muted, &interruption));
-                Body::Plain(interruption)
+            // Words of the turn's own, about why it began or how it ended, which the agent did not say.
+            ItemKind::Wake | ItemKind::Interruption => {
+                let words = Text::new(app, "").fg(theme.muted);
+                column.add(&quote(app, theme.muted, &words));
+                Body::Note(words)
             }
             ItemKind::Failure => {
                 let failure = Text::new(app, "").fg(theme.error);
@@ -295,6 +296,9 @@ impl Conversation {
         match body {
             Body::Plain(text) => {
                 text.set_text(item.text.as_str());
+            }
+            Body::Note(text) => {
+                text.set_text(printable(&item.text));
             }
             Body::Failure(text) => {
                 text.set_text(format!("Turn failed: {}", printable(&item.text)));
@@ -325,7 +329,7 @@ impl Conversation {
                 lines.show_request(item, asks, theme);
             }
         }
-        if let Body::Plain(_) | Body::Failure(_) | Body::Markdown(..) = body {
+        if let Body::Plain(_) | Body::Note(_) | Body::Failure(_) | Body::Markdown(..) = body {
             for attachment in &item.attachments[*attached..] {
                 column.add(&Text::new(app, attachment_text(attachment)).fg(theme.muted));
             }
@@ -465,7 +469,8 @@ impl Conversation {
         }
     }
 
-    /// The message whose running turn the user can interrupt, if there is one and the daemon can be reached.
+    /// The item that opened the running turn, which the user can interrupt by, if a turn runs and the daemon can be
+    /// reached.
     fn interruptible(&self) -> Option<ItemId> {
         self.thread.running_turn.filter(|_| self.reachable)
     }
@@ -557,11 +562,13 @@ enum Shown {
     Through(ItemId),
 }
 
-/// What a person typed, shown exactly as typed, and the daemon's account of an interruption; why a turn failed;
-/// agent text and thinking, shown as Markdown, with how much of the item's text it holds; a tool call; and a
-/// permission request about no call the screen shows, set off by a line that draws the eye while it asks.
+/// What a person typed, shown exactly as typed; the turn's own words, why the agent started it by itself or the
+/// daemon's account of an interruption; why a turn failed; agent text and thinking, shown as Markdown, with how much
+/// of the item's text it holds; a tool call; and a permission request about no call the screen shows, set off by a
+/// line that draws the eye while it asks.
 enum Body {
     Plain(Text),
+    Note(Text),
     Failure(Text),
     Markdown(Markdown, usize),
     Tool(Lines),
@@ -711,6 +718,7 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::Answered { item, .. } => Some(*item),
         ThreadEvent::MessageWaiting { .. }
         | ThreadEvent::TurnStarted { .. }
+        | ThreadEvent::Woke { .. }
         | ThreadEvent::TurnCompleted
         | ThreadEvent::ItemStarted { .. }
         | ThreadEvent::Asked { .. } => None,
@@ -839,6 +847,45 @@ mod tests {
         assert!(sent_while_idle.is_empty(), "escape sent {sent_while_idle:?} with no turn running");
         assert!(keys(&running).contains("esc interrupt"), "not offered while a turn runs:\n{running}");
         assert_eq!(*sent.borrow(), [ClientMessage::Interrupt { thread: THREAD, turn: ItemId(2) }]);
+    }
+
+    /// A turn the agent starts by itself answers no message, so its reason stands where a message would, setting the
+    /// turn apart from the one before; it runs as any turn does, and escape interrupts it by naming that reason.
+    #[test]
+    fn a_turn_the_agent_starts_by_itself_shows_why_above_what_it_says_and_escape_interrupts_it() {
+        let (app, sent) = screen();
+        let why = "Background command \"Wait\" completed (exit code 0)";
+        for message in [
+            event(ThreadEvent::Woke { item: ItemId(2), text: why.to_owned() }),
+            started(3, ItemKind::AssistantText, "The command printed marker-done."),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+
+        let frame = settled(&app);
+        app.press("escape");
+
+        assert!(in_order(&frame, &["Earlier answer", why, "The command printed marker-done."]), "{frame}");
+        assert!(frame.lines().next().unwrap().contains("working"), "the turn does not show as running:\n{frame}");
+        assert!(keys(&frame).contains("esc interrupt"), "no interrupt is offered:\n{frame}");
+        assert_eq!(*sent.borrow(), [ClientMessage::Interrupt { thread: THREAD, turn: ItemId(2) }]);
+    }
+
+    /// Why the agent started a turn is its own words about a task, which may hold the terminal's codes, and shows
+    /// as a terminal would leave them.
+    #[test]
+    fn why_the_agent_started_a_turn_never_reaches_the_terminal_as_its_codes() {
+        let (app, _) = screen();
+        let why = "Command \x1b[31m\"Wait\"\x1b[0m done\x07\x1b]0;a title\x07";
+        app.proxy().send(event(ThreadEvent::Woke { item: ItemId(2), text: why.to_owned() })).unwrap();
+
+        let frame = settled(&app);
+
+        assert!(frame.contains("Command \"Wait\" done"), "the reason is not shown:\n{frame}");
+        assert!(
+            !frame.contains(['\x1b', '\x07']) && !frame.contains("a title"),
+            "codes reached the screen:\n{frame:?}"
+        );
     }
 
     fn answer(item: u64, answer: Answer) -> ClientMessage {
@@ -1240,6 +1287,10 @@ mod tests {
             ThreadEvent::TurnStarted { message: item(3) },
             ThreadEvent::ItemStarted { item: item(18), kind: ItemKind::Failure, text: text("It \x1b[31mbroke\x1b[0m") },
             ThreadEvent::ItemCompleted { item: item(18) },
+            ThreadEvent::TurnCompleted,
+            ThreadEvent::Woke { item: item(19), text: text("A background task finished.") },
+            ThreadEvent::ItemStarted { item: item(20), kind: ItemKind::AssistantText, text: text("It passed.") },
+            ThreadEvent::ItemCompleted { item: item(20) },
             ThreadEvent::TurnCompleted,
         ];
         let mut thread = earlier();

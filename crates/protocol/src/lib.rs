@@ -7,7 +7,11 @@
 //! [`DaemonMessage::Opened`], then a [`DaemonMessage::Event`] for each change to it; applying those events in order
 //! with [`Thread::apply`] keeps a copy of the thread equal to the daemon's. A message the user sends waits in
 //! [`Thread::waiting`] until the turns before it complete, and joins the conversation when its own turn starts, so
-//! every client sees it from the moment it is sent. An agent's request for the user's permission is an item too, a
+//! every client sees it from the moment it is sent. An agent may also start a turn by itself, with no message to
+//! answer, as when a background task of its own finishes: that turn opens with the agent's reason for it,
+//! [`ThreadEvent::Woke`], and the messages sent while it runs wait behind it as behind any turn. Each turn is named by
+//! the item that opened it, the user's message or the agent's reason, in [`Thread::running_turn`] and in a
+//! [`ClientMessage::Interrupt`]. An agent's request for the user's permission is an item too, a
 //! [`ItemKind::PermissionRequest`] that any client may answer with a [`ClientMessage::Answer`]. A reply streams as
 //! [`ThreadEvent::TextAppended`] changes to its item, never as copies of the whole item. An image or a large output
 //! reaches an item as an [`Attachment`] that refers to content the daemon keeps once, by the content's hash. The
@@ -38,7 +42,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,11 +80,12 @@ pub enum ClientMessage {
     /// Adds the user's message to the thread, where it waits for the turns before it, and then gets a turn of its
     /// own to answer it.
     Send { thread: ThreadId, text: String },
-    /// Interrupts the turn that answers the message `turn`, if that turn is running when the daemon receives the
-    /// interrupt: its agent is asked to stop, the permission requests still open end unanswered at once, as does any
-    /// it asks after, and the turn ends as interrupted, keeping what it had done, with a [`ItemKind::Interruption`]
-    /// that says so. The messages that wait are then answered in order. An interrupt of a turn that is not running
-    /// then, one that has ended or has yet to start, changes nothing, then or later.
+    /// Interrupts the turn that the item `turn` opened, the message it answers or the agent's [`ItemKind::Wake`], if
+    /// that turn is running when the daemon receives the interrupt: its agent is asked to stop, the permission
+    /// requests still open end unanswered at once, as does any it asks after, and the turn ends as interrupted,
+    /// keeping what it had done, with a [`ItemKind::Interruption`] that says so. The messages that wait are then
+    /// answered in order. An interrupt of a turn that is not running then, one that has ended or has yet to start,
+    /// changes nothing, then or later.
     Interrupt { thread: ThreadId, turn: ItemId },
     /// Answers the agent's [`ItemKind::PermissionRequest`] `item`, if it is still open when the daemon receives the
     /// answer: the answer reaches the agent and every client, as [`ThreadEvent::Answered`]. An answer to a request
@@ -158,8 +163,8 @@ pub enum ThreadState {
 /// an ellipsis, so that a list stays small whatever was pasted.
 pub const TITLE_LIMIT: usize = 200;
 
-/// A change to a thread. The user's message waits, and its turn starts; items start, receive appended text and
-/// attachments, and complete, fail, or are answered; and the turn completes.
+/// A change to a thread. The user's message waits, and its turn starts, or the agent starts a turn by itself; items
+/// start, receive appended text and attachments, and complete, fail, or are answered; and the turn completes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ThreadEvent {
@@ -171,6 +176,13 @@ pub enum ThreadEvent {
     /// The turn that answers the waiting message `message` starts, and the message joins the conversation.
     TurnStarted {
         message: ItemId,
+    },
+    /// The agent starts a turn by itself, answering no message, for the reason `text` gives, which joins the
+    /// conversation complete as the [`ItemKind::Wake`] `item`. The item names the turn, as a message names the turn
+    /// that answers it.
+    Woke {
+        item: ItemId,
+        text: String,
     },
     ItemStarted {
         item: ItemId,
@@ -233,7 +245,8 @@ pub struct Thread {
     pub items: Vec<Item>,
     /// The messages the user sent that wait for the turns before them, oldest first.
     pub waiting: Vec<WaitingMessage>,
-    /// The message whose turn is running, if a turn is.
+    /// The item that opened the running turn, if a turn is running: the user's message it answers, or the agent's
+    /// [`ItemKind::Wake`].
     pub running_turn: Option<ItemId>,
 }
 
@@ -307,6 +320,10 @@ pub enum ItemKind {
     /// comes as an attachment. It starts with [`ThreadEvent::Asked`] and stays open until the user answers it, when it
     /// completes holding the answer in [`Item::request`], or until its turn ends without an answer, when it fails.
     PermissionRequest,
+    /// Why the agent started a turn by itself, answering no message, in words for the user, such as a background task
+    /// of its own that finished. It joins the conversation complete, and opens that turn as a user's message opens the
+    /// turn that answers it.
+    Wake,
 }
 
 impl Thread {
@@ -341,6 +358,17 @@ impl Thread {
                         request: None,
                     });
                 }
+            }
+            ThreadEvent::Woke { item, text } => {
+                self.running_turn = Some(*item);
+                self.items.push(Item {
+                    id: *item,
+                    kind: ItemKind::Wake,
+                    text: text.clone(),
+                    attachments: Vec::new(),
+                    state: ItemState::Complete,
+                    request: None,
+                });
             }
             ThreadEvent::TurnCompleted => self.running_turn = None,
             ThreadEvent::ItemStarted { item, kind, text } => {

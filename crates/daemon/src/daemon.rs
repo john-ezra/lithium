@@ -153,7 +153,7 @@ fn resolve_folder(folder: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::{Turn, TurnFuture};
+    use crate::agent::{Start, Turn, TurnFuture};
     use crate::store::tests::TestDirectory;
     use crate::test_agent::TestAgent;
     use nullcode_protocol::ThreadState;
@@ -201,7 +201,7 @@ mod tests {
     struct Quiet;
 
     impl Agent for Quiet {
-        fn run_turn<'a>(&'a mut self, _prompt: &'a str, _turn: &'a mut Turn) -> TurnFuture<'a> {
+        fn run_turn<'a>(&'a mut self, _start: Start<'a>, _turn: &'a mut Turn) -> TurnFuture<'a> {
             Box::pin(async { Ok(()) })
         }
     }
