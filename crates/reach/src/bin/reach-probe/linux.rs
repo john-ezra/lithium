@@ -24,7 +24,12 @@
 //! - `open-in-root <directory> <path>`: opens a path resolved as if the directory were the root;
 //! - `control <request>`: makes the device request of that number of standard input;
 //! - `ask-about <pid>`: asks which processors the process numbered `pid` may run on;
-//! - `fcntl <command>`: gives standard input the descriptor command of that number, with 0;
+//! - `fcntl <command> [<argument>]`: gives standard input the descriptor command of that number, with that argument
+//!   or 0;
+//! - `socket-option <level> <option>`: sets the socket option of those numbers, of one of a pair of Unix sockets;
+//! - `raise <process> <thread> <signal>`: ignores the signal of that number, then sends it to the thread of the
+//!   process of those ids, in which `self` stands for this process's id and for the thread that makes the call's,
+//!   and `main` for the thread this process started with;
 //! - `wait-without-poll`: waits on nothing, without waiting, with the calls 64-bit ARM has in place of `poll` and
 //!   `epoll_wait`;
 //! - `watch <path>`: asks to be told of every change at a path, through inotify;
@@ -137,10 +142,43 @@ fn perform(act: &[String]) -> Result<(), String> {
                 libc::close(watching);
             }
         }
-        [verb, command] if verb == "fcntl" => {
+        [verb, command, argument @ ..] if verb == "fcntl" && argument.len() <= 1 => {
             let command = parse_number(command)? as libc::c_int;
-            // SAFETY: a command given 0; one standard input does not take does nothing but fail.
-            unsafe { libc::fcntl(0, command, 0) };
+            let argument = argument.first().map_or(Ok(0), |argument| parse_number(argument))? as libc::c_int;
+            // SAFETY: a command given a number; one standard input does not take does nothing but fail.
+            unsafe { libc::fcntl(0, command, argument) };
+        }
+        [verb, level, option] if verb == "socket-option" => {
+            let (level, option) = (parse_number(level)? as libc::c_int, parse_number(option)? as libc::c_int);
+            let (socket, _) = UnixStream::pair().map_err(|error| error.to_string())?;
+            let value: libc::c_int = 4096;
+            // SAFETY: the value is an int that lives across the call, and its size is given.
+            unsafe {
+                libc::setsockopt(
+                    socket.as_raw_fd(),
+                    level,
+                    option,
+                    (&raw const value).cast(),
+                    size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+        }
+        [verb, process, thread, signal] if verb == "raise" => {
+            let signal = parse_number(signal)? as libc::c_int;
+            let own = std::process::id() as libc::pid_t;
+            let process = if process == "self" { own } else { parse_number(process)? as libc::pid_t };
+            let thread = match thread.as_str() {
+                // SAFETY: the call takes nothing and only reads.
+                "self" => unsafe { libc::gettid() },
+                "main" => own,
+                thread => parse_number(thread)? as libc::pid_t,
+            };
+            // SAFETY: ignoring a signal changes nothing but how this process takes it, and sending it is a call given
+            // only numbers.
+            unsafe {
+                libc::signal(signal, libc::SIG_IGN);
+                libc::syscall(libc::SYS_tgkill, process, thread, signal);
+            }
         }
         [verb, option] if verb == "prctl" => {
             let option = parse_number(option)? as libc::c_int;

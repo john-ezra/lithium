@@ -44,15 +44,19 @@ pub(crate) enum Treatment {
     /// allowed only of one of those `signals`, and only to a child of this process's own or to the group such a
     /// child leads.
     SignalsOwnChild { pid: usize, signal: usize, signals: &'static [c_int] },
+    /// Sends the signal in argument `signal` to the thread in argument `thread` of the process in argument
+    /// `process`: allowed only of one of those `signals`, and only to the thread that makes the call, as a C
+    /// library's `raise` does.
+    SignalsCallingThread { process: usize, thread: usize, signal: usize, signals: &'static [c_int] },
     /// Makes the request in its second argument of the descriptor in its first: allowed for those [`REQUESTS`]
     /// lists, which are a terminal's, only of a terminal, as the descriptor really is, since the same number can mean
     /// another thing to another device; and held, for those [`OF_ANY`] lists, of any descriptor, and for those
     /// [`OF_A_PIPE`] lists, of a pipe.
     TerminalRequest,
-    /// Allowed only when argument `argument`, the `what` it asks for, is one of those `listed`, or held when it is
-    /// one of those `held`: a call that with some arguments reaches nothing beyond what the process holds, and with
-    /// others reaches more.
-    Listed { argument: usize, what: &'static str, listed: &'static [u32], held: &'static [(u32, Held)] },
+    /// Allowed only when argument `argument`, the `what` it asks for, is one of those `listed`, or judged as the
+    /// treatment beside it when it is one of those `uses`: a call that with some arguments reaches nothing beyond what
+    /// the process holds, and with others reaches more.
+    Listed { argument: usize, what: &'static str, listed: &'static [u32], uses: &'static [(u32, Treatment)] },
     /// Judged as the treatment it holds, and then allowed only to the programs whose own rules say they make it.
     Only(Held, &'static Treatment),
     /// Refused, for this reason.
@@ -77,13 +81,14 @@ pub enum Held {
     WorkingDirectory,
     /// Reading its own threads' scheduling policy and priority.
     Scheduling,
-    /// Signalling one of its own threads.
+    /// Raising a signal at the thread that makes the call.
     SignalsItself,
-    /// Setting the options of a socket it holds, which can only be of the Unix family.
-    SocketOptions,
+    /// Setting the sizes of the buffers for sending and receiving of a socket it holds, which can only be of the
+    /// Unix family.
+    SocketBuffers,
     /// Giving a descriptor it holds another number.
     Renumbers,
-    /// Setting whether a descriptor is closed when a program starts.
+    /// Setting a descriptor to be closed when a program starts.
     ClosedOnStart,
     /// Setting whether a descriptor is read and written without waiting.
     NoWaiting,
@@ -107,10 +112,10 @@ impl std::fmt::Display for Held {
             Self::SystemName => "reading the system's name and version",
             Self::WorkingDirectory => "reading where its working directory is",
             Self::Scheduling => "reading its own threads' scheduling",
-            Self::SignalsItself => "signalling one of its own threads",
-            Self::SocketOptions => "setting the options of a socket it holds",
+            Self::SignalsItself => "raising a signal at the thread that makes the call",
+            Self::SocketBuffers => "setting the sizes of a socket's buffers",
             Self::Renumbers => "giving a descriptor it holds another number",
-            Self::ClosedOnStart => "setting whether a descriptor is closed when a program starts",
+            Self::ClosedOnStart => "setting a descriptor to be closed when a program starts",
             Self::NoWaiting => "setting whether a descriptor is read and written without waiting",
             Self::AsksIfATerminal => "asking whether a pipe is a terminal",
             Self::LeadsANewGroup => "making itself the leader of a process group of its own",
@@ -195,7 +200,29 @@ const COMMANDS: &[u32] = &[
 ];
 
 /// The commands held of a descriptor the program holds.
-const HELD_COMMANDS: &[(u32, Held)] = &[(libc::F_SETFD as u32, Held::ClosedOnStart)];
+const HELD_COMMANDS: &[(u32, Treatment)] = &[
+    // Sets whether the descriptor is closed when a program starts, held only to set it, which takes the descriptor
+    // from what that program gets; clearing it would hand the descriptor on.
+    (
+        libc::F_SETFD as u32,
+        Treatment::Only(
+            Held::ClosedOnStart,
+            &Treatment::Listed { argument: 2, what: "descriptor flags", listed: &[libc::FD_CLOEXEC as u32], uses: &[] },
+        ),
+    ),
+];
+
+/// The levels of socket options held, each of which lists the options it holds: the sizes of a socket's buffers for
+/// sending and receiving.
+const SOCKET_LEVELS: &[(u32, Treatment)] = &[(
+    libc::SOL_SOCKET as u32,
+    Treatment::Listed {
+        argument: 2,
+        what: "option",
+        listed: &[libc::SO_SNDBUF as u32, libc::SO_RCVBUF as u32],
+        uses: &[],
+    },
+)];
 
 /// The options of its own process the program may set.
 const OPTIONS: &[u32] = &[
@@ -250,8 +277,8 @@ calls! {
     // Which processors it may run on, and its own limits.
     SYS_sched_getaffinity | SYS_prlimit64 => OwnProcess { pid: 0 };
     SYS_ioctl => TerminalRequest;
-    SYS_fcntl => Listed { argument: 1, what: "command", listed: COMMANDS, held: HELD_COMMANDS };
-    SYS_prctl => Listed { argument: 0, what: "option", listed: OPTIONS, held: &[] };
+    SYS_fcntl => Listed { argument: 1, what: "command", listed: COMMANDS, uses: HELD_COMMANDS };
+    SYS_prctl => Listed { argument: 0, what: "option", listed: OPTIONS, uses: &[] };
     SYS_clone => Start(Flags::Argument(0));
     SYS_clone3 => Start(Flags::Structure(0));
     #[cfg(target_arch = "x86_64")]
@@ -317,8 +344,8 @@ calls! {
     SYS_uname => Only(SystemName, &Contained);
     SYS_getcwd => Only(WorkingDirectory, &Contained);
     SYS_sched_getparam | SYS_sched_getscheduler => Only(Scheduling, &OwnProcess { pid: 0 });
-    SYS_tgkill => Only(SignalsItself, &OwnProcess { pid: 0 });
-    SYS_setsockopt => Only(SocketOptions, &Contained);
+    SYS_tgkill => Only(SignalsItself, &SignalsCallingThread { process: 0, thread: 1, signal: 2, signals: &[libc::SIGTERM] });
+    SYS_setsockopt => Only(SocketBuffers, &Listed { argument: 1, what: "level", listed: &[], uses: SOCKET_LEVELS });
     #[cfg(target_arch = "x86_64")]
     SYS_dup2 => Only(Renumbers, &Contained);
     SYS_setpgid => Only(LeadsANewGroup, &OwnNewGroup { pid: 0, group: 1 });

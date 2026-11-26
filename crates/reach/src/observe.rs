@@ -560,6 +560,17 @@ fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6
                 Vec::new()
             }
         }
+        Treatment::SignalsCallingThread { process, thread: target, signal, signals } => {
+            let (process, target, signal) = (args[process] as pid_t, args[target] as pid_t, args[signal] as c_int);
+            if target != thread || process_of(thread) != Some(process) {
+                let what = format!("{call} of thread {target} of process {process}");
+                vec![refused(what, "signals what is not the thread that makes the call")]
+            } else if !signals.contains(&signal) {
+                vec![refused(format!("{call} with signal {signal}"), "sends a signal no rule lists")]
+            } else {
+                Vec::new()
+            }
+        }
         Treatment::TerminalRequest => {
             // The kernel takes the request as an int.
             let request = args[1] as u32;
@@ -583,13 +594,13 @@ fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6
             }
         }
         Treatment::Denied => vec![Reach::Denied { call }],
-        Treatment::Listed { argument, what, listed, held } => {
+        Treatment::Listed { argument, what, listed, uses } => {
             // The kernel takes each as an int.
             let asked = args[argument] as u32;
             if listed.contains(&asked) {
                 Vec::new()
-            } else if let Some(&(_, held)) = held.iter().find(|(listed, _)| *listed == asked) {
-                vec![Reach::Held { call, held }]
+            } else if let Some(&(_, treatment)) = uses.iter().find(|(listed, _)| *listed == asked) {
+                decode(thread, call, treatment, args)?
             } else {
                 vec![refused(format!("{call} {what} {asked:#x}"), "asks for what no rule lists")]
             }

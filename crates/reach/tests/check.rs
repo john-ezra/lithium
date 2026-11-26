@@ -510,6 +510,60 @@ fn a_descriptor_set_to_signal_a_process_fails_the_check() {
     assert!(reported(&breaches, &format!("fcntl command {:#x}", libc::F_SETOWN)), "the command passed: {breaches:#?}");
 }
 
+/// Setting a descriptor to be closed when a program starts takes it from what that program gets, and so reaches
+/// nothing; clearing that would hand the descriptor on.
+#[test]
+fn a_descriptor_may_be_set_to_be_closed_when_a_program_starts_and_never_set_to_be_handed_on() {
+    let probed = Probed::new("close-on-start");
+    let command = libc::F_SETFD.to_string();
+
+    let (reached, closed) = probed.run(&["fcntl", &command, &libc::FD_CLOEXEC.to_string()]);
+    let (_, handed_on) = probed.run(&["fcntl", &command, "0"]);
+
+    let held = Reach::Held { call: "fcntl", held: Held::ClosedOnStart };
+    assert!(reached.contains(&held), "it was not held: {reached:#?}");
+    assert!(!reported(&closed, "fcntl "), "setting it to be closed was refused: {closed:#?}");
+    assert!(reported(&handed_on, "fcntl descriptor flags 0x0"), "setting it to be handed on passed: {handed_on:#?}");
+}
+
+#[test]
+fn a_socket_may_have_only_the_sizes_of_its_buffers_set() {
+    let probed = Probed::new("socket-option");
+    let level = libc::SOL_SOCKET.to_string();
+
+    for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+        let (reached, breaches) = probed.run(&["socket-option", &level, &option.to_string()]);
+        let held = Reach::Held { call: "setsockopt", held: Held::SocketBuffers };
+        assert!(reached.contains(&held), "option {option} was not held: {reached:#?}");
+        assert!(!reported(&breaches, "setsockopt "), "option {option} was refused: {breaches:#?}");
+    }
+    let (_, other_option) = probed.run(&["socket-option", &level, &libc::SO_PASSCRED.to_string()]);
+    let (_, other_level) = probed.run(&["socket-option", &libc::SOL_IP.to_string(), &libc::SO_SNDBUF.to_string()]);
+    let option = format!("setsockopt option {:#x}", libc::SO_PASSCRED);
+    assert!(reported(&other_option, &option), "another option passed: {other_option:#?}");
+    assert!(reported(&other_level, "setsockopt level 0x0"), "another level passed: {other_level:#?}");
+}
+
+/// A C library's `raise` sends the signal to the thread that calls it.
+#[test]
+fn a_thread_may_raise_only_a_listed_signal_and_only_at_itself() {
+    let probed = Probed::new("raise");
+    let term = libc::SIGTERM.to_string();
+
+    let (reached, itself) = probed.run(&["in-thread", "raise", "self", "self", &term]);
+    let (_, main) = probed.run(&["in-thread", "raise", "self", "main", &term]);
+    let (_, other) = probed.run(&["raise", "1", "1", &term]);
+    let (_, unlisted) = probed.run(&["raise", "self", "self", &libc::SIGUSR1.to_string()]);
+
+    let held = Reach::Held { call: "tgkill", held: Held::SignalsItself };
+    assert!(reached.contains(&held), "it was not held: {reached:#?}");
+    assert!(!reported(&itself, "tgkill "), "raising it at itself was refused: {itself:#?}");
+    assert!(reported(&main, "not the thread that makes the call"), "raising it at another thread passed: {main:#?}");
+    assert!(reported(&other, "tgkill of thread 1 of process 1"), "raising it at process 1 passed: {other:#?}");
+    let signal = format!("tgkill with signal {}", libc::SIGUSR1);
+    assert!(reported(&unlisted, &signal), "an unlisted signal passed: {unlisted:#?}");
+}
+
 #[test]
 fn a_process_option_that_reaches_another_process_fails_the_check() {
     let probed = Probed::new("prctl");

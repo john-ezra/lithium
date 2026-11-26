@@ -156,17 +156,17 @@ impl Allowed {
                 // The scheduling of Node's threads, which glibc asks the kernel for the first time Node's runtime reads
                 // a thread's.
                 Held::Scheduling,
-                // SIGTERM, which, as Node ends on the daemon's, it raises at itself again with its own handling of it
-                // undone, to end as killed by it.
+                // SIGTERM, which, as Node ends on the daemon's, the thread that took it raises at itself again with
+                // Node's own handling of it undone, to end as killed by it.
                 Held::SignalsItself,
                 // The sizes of the send and receive buffers of the Unix sockets libuv makes for the standard streams of
                 // the `claude` the SDK starts.
-                Held::SocketOptions,
+                Held::SocketBuffers,
                 // libuv's new process, in the moment between its start and its running `claude`, which gives itself its
                 // standard streams by their numbers.
                 Held::Renumbers,
-                // Which of libuv's descriptors are closed when it starts `claude`, so that only its standard streams
-                // are left to it.
+                // Every descriptor Node holds as it starts, its standard streams among them, which libuv sets to be
+                // closed when a program starts, so that a program Node starts gets only the descriptors it is given.
                 Held::ClosedOnStart,
                 // libuv's pipes and sockets, each set to be read and written without waiting, so that its event loop is
                 // never held up by one.
