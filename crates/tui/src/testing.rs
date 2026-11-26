@@ -191,3 +191,12 @@ pub(crate) fn rows(frame: &str) -> Vec<String> {
     let rows = frame.lines().map(|row| row.split_whitespace().collect::<Vec<_>>().join(" "));
     rows.filter(|row| !row.is_empty()).collect()
 }
+
+/// A directory of its own for one test, removed when dropped.
+pub(crate) struct TestDirectory(pub(crate) std::path::PathBuf);
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
