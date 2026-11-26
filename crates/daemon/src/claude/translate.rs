@@ -54,27 +54,42 @@ pub enum Step {
     /// Claude ended the turn, successfully or with the reason it failed, in words for the user. The adapter is
     /// ready for the next message.
     TurnEnded(Result<(), String>),
-    /// Claude ended a turn that it says is not the one being translated, such as one it started by itself just as
-    /// the message reached it, which then waits for a turn of its own.
-    OtherTurnEnded,
     /// The adapter failed, for the reason given in words for the user, and is ending.
     AdapterFailed(String),
-    /// Part of a message was passed over: where it was and how it failed, never what it held.
-    Skipped(String),
+    /// Part of a message was passed over.
+    Skipped(Passed),
 }
 
-impl Step {
-    /// Whether the step can only come in answer to the message the turn is for: not the session's identifier, which
-    /// an adapter may report whenever it likes, nor a part passed over, nor the adapter's own failure.
-    pub fn answers(&self) -> bool {
-        !matches!(self, Step::Session(_) | Step::Skipped(_) | Step::AdapterFailed(_) | Step::OtherTurnEnded)
+/// Part of a message passed over, described by where it was and how it failed, never by anything it held, since the
+/// daemon's log says so.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Passed {
+    /// Item `number`, counting from 1, of `list`, which is not of the expected shape.
+    Unexpected { item: &'static str, number: usize, list: &'static str },
+    /// The whole text of block `position`, counting from 0, of an assistant message, which does not go on from what
+    /// its stream showed.
+    Unsettled { position: usize },
+}
+
+impl fmt::Display for Passed {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Passed::Unexpected { item, number, list } => {
+                write!(formatter, "{item} {number} of {list}, which is not of the expected shape")
+            }
+            Passed::Unsettled { position } => write!(
+                formatter,
+                "the whole text of block {position} of an assistant message, which does not go on from what its \
+                 stream showed"
+            ),
+        }
     }
 }
 
 /// What a line Claude's adapter writes between turns means.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Between {
-    /// Claude has started a turn by itself, which this line is part of.
+    /// Claude has begun a turn by itself with this line.
     Turn,
     /// A task of Claude's own has ended, as this sentence for the user says, which may start Claude's next turn.
     Notified(String),
@@ -82,16 +97,17 @@ pub enum Between {
     Failed,
     /// Nothing for the conversation.
     Nothing,
-    /// A line of a kind the translation does not know, named by its kind, never by what it held.
-    Unknown(String),
+    /// A line passed over, as the daemon describes it, never by anything it held, not even its kind.
+    Skipped(&'static str),
 }
 
-/// The kinds of line, by their type, that make or end something in the conversation, besides the system's `init`.
-const SHOWN: &[&str] = &["stream_event", "assistant", "user", "result", "permission_request", "permission_withdrawn"];
+/// The kinds of line, by their type, that come only within a turn, which the system's `init` begins.
+const OF_A_TURN: &[&str] =
+    &["stream_event", "assistant", "user", "result", "permission_request", "permission_withdrawn"];
 
 /// The kinds of the SDK's messages, by their type, that change nothing in the conversation. `command_lifecycle`,
 /// which follows a message sent with an identifier through Claude Code's queue, is not one the SDK declares, but
-/// Claude Code writes it.
+/// Claude Code writes it; `autocompact_state` is not declared either, but the SDK passes it on.
 const NOTHING: &[&str] = &[
     "rate_limit_event",
     "tool_progress",
@@ -100,10 +116,13 @@ const NOTHING: &[&str] = &[
     "prompt_suggestion",
     "conversation_reset",
     "command_lifecycle",
+    "active_goal",
+    "autocompact_state",
 ];
 
 /// The subtypes of the SDK's system messages that change nothing in the conversation. A task's start, progress,
-/// and changes are among them: Null Code shows what Claude says of a task, not the task.
+/// and changes are among them: Null Code shows what Claude says of a task, not the task. The last three are not
+/// declared, but the SDK passes them on.
 const NOTHING_OF_THE_SYSTEM: &[&str] = &[
     "status",
     "session_state_changed",
@@ -132,12 +151,16 @@ const NOTHING_OF_THE_SYSTEM: &[&str] = &[
     "mirror_error",
     "informational",
     "session_writes_lost",
+    "post_turn_summary",
+    "task_summary",
+    "session_metadata",
 ];
 
-/// What `line`, which the adapter wrote between turns, means.
+/// What `line`, which the adapter wrote between turns, means. Claude Code begins each turn with the system's
+/// `init`, so that alone begins one; any other line of a turn's can only be of one that has ended.
 pub fn between(line: &str) -> Between {
     let Ok(Kind { kind, subtype, summary, skip_transcript, parent_tool_use_id }) = serde_json::from_str(line) else {
-        return Between::Unknown("a line that is not a message".to_owned());
+        return Between::Skipped("a line that is not a message");
     };
     match (kind.as_str(), subtype.as_deref()) {
         // A subagent's, which is part of a task of Claude's, as the conversation shows nothing of it.
@@ -149,13 +172,11 @@ pub fn between(line: &str) -> Between {
             _ => Between::Nothing,
         },
         ("system", Some(subtype)) if NOTHING_OF_THE_SYSTEM.contains(&subtype) => Between::Nothing,
-        ("system", subtype) => {
-            Between::Unknown(format!("a system message of the subtype {}", subtype.unwrap_or("that is missing")))
-        }
+        ("system", _) => Between::Skipped("a system message of a subtype the daemon does not know"),
         ("adapter_error", _) => Between::Failed,
-        (kind, _) if SHOWN.contains(&kind) => Between::Turn,
+        (kind, _) if OF_A_TURN.contains(&kind) => Between::Skipped("a line of a turn that had ended"),
         (kind, _) if NOTHING.contains(&kind) => Between::Nothing,
-        (kind, _) => Between::Unknown(format!("a message of the type {kind}")),
+        _ => Between::Skipped("a message of a type the daemon does not know"),
     }
 }
 
@@ -177,8 +198,11 @@ struct Kind {
 /// The translation of one turn: feed it each line the adapter writes, in order.
 #[derive(Default)]
 pub struct Translator {
-    /// The identifier the user's message was sent with, if the turn answers one.
-    answering: Option<String>,
+    /// The identifiers of the messages the turn answers, once known: the user's message's, or, for a turn Claude
+    /// started by itself, those that the line that began it names, normally none.
+    answers: Option<Vec<String>>,
+    /// Whether Claude has named a message the turn answers, and so has taken it.
+    taken: bool,
     /// What the stream has shown of the message streaming now.
     streaming: Option<Streaming>,
     /// The turn's tool calls, by the id their results name.
@@ -267,18 +291,24 @@ pub fn reports_failure(line: &str) -> bool {
 
 impl Translator {
     /// The translation of a turn that answers the user's message sent with the identifier `message`, or, with
-    /// `None`, of a turn Claude started by itself.
+    /// `None`, of a turn Claude started by itself, whose first line is the one that began it.
     pub fn answering(message: Option<String>) -> Self {
-        Self { answering: message, ..Self::default() }
+        Self { answers: message.map(|message| vec![message]), ..Self::default() }
     }
 
-    /// Whether a result that names the messages `named` it answered, and the start of its turn `origin`, ends the
-    /// turn being translated: it does unless it says it is of another turn.
-    fn ends_this_turn(&self, named: &[String], origin: Option<&Origin>) -> bool {
-        match &self.answering {
-            None => true,
-            Some(sent) if !named.is_empty() => named.contains(sent),
-            Some(_) => origin.is_none_or(|origin| origin.kind == "human"),
+    /// Whether Claude has said it took a message the turn answers, by naming it in a line of the turn's or of its
+    /// way through Claude Code's queue. Nothing else is evidence of it: Claude may write lines of a turn of its own
+    /// before it takes the message, and a line of an adapter's own may come whenever it likes.
+    pub fn taken(&self) -> bool {
+        self.taken
+    }
+
+    /// Whether a line naming the messages `named` is of the turn being translated: one that names a message the
+    /// turn answers, or, for a turn that answers none, one that names none.
+    fn of_this_turn(&self, named: &[String]) -> bool {
+        match self.answers.as_deref() {
+            Some(answers @ [_, ..]) => named.iter().any(|message| answers.contains(message)),
+            _ => named.is_empty(),
         }
     }
 
@@ -286,7 +316,15 @@ impl Translator {
     /// goes on without it.
     pub fn read(&mut self, line: &str) -> Result<Vec<Step>, DecodeError> {
         let mut steps = Vec::new();
-        match decode(line)? {
+        let message = decode(line)?;
+        let named = decode::<Names>(line).map(Names::all).unwrap_or_default();
+        if let (Message::System { subtype, .. }, None) = (&message, &self.answers)
+            && subtype == "init"
+        {
+            self.answers = Some(named.clone());
+        }
+        self.taken |= !named.is_empty() && self.of_this_turn(&named);
+        match message {
             Message::System { subtype, session_id: Some(session) } if subtype == "init" => {
                 steps.push(Step::Session(session));
             }
@@ -302,12 +340,10 @@ impl Translator {
                     }
                 }
             }
-            Message::Result { subtype, is_error, result, errors, user_message_uuid, user_message_uuids, origin } => {
-                let named: Vec<String> = user_message_uuids.into_iter().flatten().chain(user_message_uuid).collect();
-                if !self.ends_this_turn(&named, origin.as_ref()) {
-                    steps.push(Step::OtherTurnEnded);
-                    return Ok(steps);
-                }
+            // A result of another turn's ends nothing here: one Claude started by itself before it took the message,
+            // or one an earlier turn left.
+            Message::Result { .. } if !self.of_this_turn(&named) => {}
+            Message::Result { subtype, is_error, result, errors } => {
                 let ended = if subtype == "success" && !is_error {
                     Ok(())
                 } else if let Some(result) = result.filter(|result| !result.trim().is_empty()) {
@@ -410,10 +446,7 @@ impl Translator {
                 None => &mut unstreamed,
             };
             if !shown.settle(&text, &mut self.keys, steps) {
-                steps.push(Step::Skipped(format!(
-                    "the whole text of block {position} of an assistant message, which does not go on from what its \
-                     stream showed"
-                )));
+                steps.push(Step::Skipped(Passed::Unsettled { position }));
             }
         }
     }
@@ -485,14 +518,6 @@ enum Message {
         result: Option<String>,
         #[serde(default)]
         errors: Vec<String>,
-        /// The identifier of the last user message the turn answered, and of every one, when Claude says.
-        #[serde(default, deserialize_with = "lenient")]
-        user_message_uuid: Option<String>,
-        #[serde(default, deserialize_with = "lenient")]
-        user_message_uuids: Option<Vec<String>>,
-        /// What started the turn, when Claude says.
-        #[serde(default, deserialize_with = "lenient")]
-        origin: Option<Origin>,
     },
     /// The adapter's own lines, not the SDK's.
     AdapterError {
@@ -512,9 +537,24 @@ enum Message {
     Other,
 }
 
+/// The messages a line names, by the identifiers they were sent with: a line of a turn names those the turn
+/// answers, the line that begins it among them, and a line of a message's way through Claude Code's queue names
+/// that message.
 #[derive(Deserialize)]
-struct Origin {
-    kind: String,
+struct Names {
+    #[serde(default, deserialize_with = "lenient")]
+    user_message_uuid: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    user_message_uuids: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "lenient")]
+    command_uuid: Option<String>,
+}
+
+impl Names {
+    fn all(self) -> Vec<String> {
+        let Names { user_message_uuid, user_message_uuids, command_uuid } = self;
+        user_message_uuids.into_iter().flatten().chain(user_message_uuid).chain(command_uuid).collect()
+    }
 }
 
 /// What the SDK tells the permission callback about a request, as far as Null Code uses it. Each is read as absent
@@ -620,15 +660,13 @@ enum Maybe<T> {
 impl<T> Each<T> {
     /// The items that could be read, each with its position in the list, from 0. Each that could not is a
     /// [`Step::Skipped`], named as the `item` of `list` it was, counting from 1.
-    fn read(self, item: &str, list: &str, steps: &mut Vec<Step>) -> Vec<(usize, T)> {
+    fn read(self, item: &'static str, list: &'static str, steps: &mut Vec<Step>) -> Vec<(usize, T)> {
         let mut read = Vec::new();
         for (position, result) in self.0.into_iter().enumerate() {
             let number = position + 1;
             match result {
                 Maybe::Expected(value) => read.push((position, value)),
-                Maybe::Unexpected(_) => {
-                    steps.push(Step::Skipped(format!("{item} {number} of {list}, which is not of the expected shape")))
-                }
+                Maybe::Unexpected(_) => steps.push(Step::Skipped(Passed::Unexpected { item, number, list })),
             }
         }
         read
@@ -873,12 +911,16 @@ mod tests {
                 Step::Complete { key: Key(1) },
             ]
         );
-        assert!(matches!(&assistant[0], Step::Skipped(what) if what.contains("block 1 of an assistant message")));
+        assert_eq!(
+            assistant[0],
+            Step::Skipped(Passed::Unexpected { item: "block", number: 1, list: "an assistant message" })
+        );
         let [Step::Skipped(block), Step::Skipped(part), ..] = &steps[1..] else {
             panic!("the unexpected shapes were not said to be skipped: {steps:?}");
         };
         assert_eq!(steps[3..], [attach(1, "text/plain", b"still read"), Step::Complete { key: Key(1) }]);
-        assert!(block.contains("block 1 of a user message") && part.contains("part 1 of a tool result"), "{steps:?}");
+        assert_eq!(block.to_string(), "block 1 of a user message, which is not of the expected shape");
+        assert_eq!(part.to_string(), "part 1 of a tool result, which is not of the expected shape");
         assert!(!format!("{steps:?}").contains("MARKER"), "a skipped block is quoted: {steps:?}");
     }
 
@@ -1001,7 +1043,7 @@ mod tests {
         let skipped: Vec<_> =
             steps.iter().filter_map(|step| if let Step::Skipped(what) = step { Some(what) } else { None }).collect();
         let [what] = &skipped[..] else { panic!("not said to be skipped once: {steps:?}") };
-        assert!(what.contains("block 0 of an assistant message") && !what.contains("MARKER"), "{what}");
+        assert_eq!(**what, Passed::Unsettled { position: 0 });
         let completed = steps.iter().filter(|step| **step == Step::Complete { key: Key(1) }).count();
         assert_eq!(completed, 1, "{steps:?}");
     }
@@ -1155,32 +1197,75 @@ mod tests {
         result.to_string()
     }
 
-    /// A turn that answers a message ends at the result Claude says is of that message, and not at one it says is of
-    /// another turn, by naming other messages, or none and a start that was not a person's; a result that says
-    /// neither ends it, as Claude's results did before they said. A turn Claude started by itself ends at its first.
+    /// A turn ends only at a result Claude names as its own. A message's turn ends at the result that names its
+    /// message; however a result that does not is marked, it is another turn's. A turn Claude started by itself is
+    /// named by the line that began it, normally after no message, and ends at the result named as that was.
     #[test]
-    fn a_turn_ends_at_the_result_claude_says_is_its_own() {
+    fn a_turn_ends_only_at_the_result_claude_names_as_its_own() {
         let ended = || vec![Step::TurnEnded(Ok(()))];
+        let begun = |fields: serde_json::Value| {
+            let mut init = json!({"type": "system", "subtype": "init"});
+            init.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            init.to_string()
+        };
         let cases = [
-            (json!({"user_message_uuid": "u", "user_message_uuids": ["u"]}), ended()),
-            (json!({"user_message_uuid": "v", "user_message_uuids": ["u", "v"]}), ended()),
-            (json!({"user_message_uuid": "u"}), ended()),
-            (json!({"user_message_uuid": "v", "user_message_uuids": ["v"]}), vec![Step::OtherTurnEnded]),
-            (json!({"origin": {"kind": "task-notification"}}), vec![Step::OtherTurnEnded]),
-            (json!({"origin": {"kind": "human"}}), ended()),
-            (json!({"origin": "of no known shape", "user_message_uuids": 7}), ended()),
-            (json!({}), ended()),
+            (json!({"user_message_uuid": "u", "user_message_uuids": ["u"]}), ended(), vec![]),
+            (json!({"user_message_uuid": "v", "user_message_uuids": ["u", "v"]}), ended(), vec![]),
+            (json!({"user_message_uuid": "u"}), ended(), vec![]),
+            (json!({"user_message_uuid": "v", "user_message_uuids": ["v"]}), vec![], vec![]),
+            (json!({"origin": {"kind": "task-notification"}}), vec![], ended()),
+            (json!({"origin": {"kind": "human"}}), vec![], ended()),
+            (json!({"resume_reason": "interrupted_turn"}), vec![], ended()),
+            (json!({"origin": "of no known shape", "user_message_uuids": 7}), vec![], ended()),
+            (json!({}), vec![], ended()),
         ];
-        for (fields, steps) in cases {
+        for (fields, of_the_message, of_claudes_own) in cases {
             let line = result(fields);
-            assert_eq!(Translator::answering(Some("u".to_owned())).read(&line).unwrap(), steps, "{line}");
-            assert_eq!(Translator::answering(None).read(&line).unwrap(), ended(), "{line}");
+            assert_eq!(Translator::answering(Some("u".to_owned())).read(&line).unwrap(), of_the_message, "{line}");
+            let mut own = Translator::answering(None);
+            own.read(&begun(json!({}))).unwrap();
+            assert_eq!(own.read(&line).unwrap(), of_claudes_own, "{line}");
+        }
+        let mut rerun = Translator::answering(None);
+        rerun.read(&begun(json!({"user_message_uuids": ["v"]}))).unwrap();
+        assert_eq!(rerun.read(&result(json!({}))).unwrap(), [], "a result of no message's ends a turn of one");
+        assert_eq!(rerun.read(&result(json!({"user_message_uuid": "v"}))).unwrap(), ended());
+    }
+
+    /// Claude has taken the message once it names it, in a line of the turn or of the message's way through Claude
+    /// Code's queue, and not before, whatever else it writes.
+    #[test]
+    fn a_message_is_taken_once_claude_names_it() {
+        let named = [
+            json!({"type": "command_lifecycle", "command_uuid": "u", "state": "queued"}),
+            json!({"type": "system", "subtype": "init", "user_message_uuids": ["u"]}),
+            json!({"type": "stream_event", "parent_tool_use_id": null, "user_message_uuid": "u",
+                "user_message_uuids": ["u"], "event": {"type": "message_start", "message": {"id": "m"}}}),
+            json!({"type": "result", "subtype": "success", "user_message_uuid": "u"}),
+        ];
+        for line in named {
+            let mut translator = Translator::answering(Some("u".to_owned()));
+            translator.read(&line.to_string()).unwrap();
+            assert!(translator.taken(), "{line}");
+        }
+        let unnamed = [
+            json!({"type": "system", "subtype": "init", "session_id": "s"}),
+            json!({"type": "command_lifecycle", "command_uuid": "v", "state": "started"}),
+            whole_text("m", "Mine"),
+            json!({"type": "result", "subtype": "success", "user_message_uuids": ["v"]}),
+            json!({"type": "permission_request", "id": 1, "tool_name": "Bash", "input": {}}),
+        ];
+        let mut translator = Translator::answering(Some("u".to_owned()));
+        for line in unnamed {
+            translator.read(&line.to_string()).unwrap();
+            assert!(!translator.taken(), "{line}");
         }
     }
 
-    /// Between turns, a line the conversation shows means Claude has started a turn by itself; a task's end may start
-    /// one, and says why, unless the task is one Claude is never told of; the adapter's failure ends it; and every
-    /// other kind the SDK has is nothing for the conversation, by name. A kind it does not have is named.
+    /// Between turns, the system's `init` means Claude has begun a turn by itself; any other line of a turn's is of
+    /// one that has ended; a task's end may start one, and says why, unless the task is one Claude is never told of;
+    /// the adapter's failure ends it; and every other kind the SDK has is nothing for the conversation, by name. A
+    /// line passed over is described by the daemon, never by its kind.
     #[test]
     fn each_kind_of_line_between_turns_means_a_turn_a_reason_a_failure_or_nothing() {
         let notification = |fields: serde_json::Value| {
@@ -1191,8 +1276,11 @@ mod tests {
             line.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
             line
         };
-        let turn = [
-            json!({"type": "system", "subtype": "init", "session_id": "s"}),
+        assert_eq!(
+            between(&json!({"type": "system", "subtype": "init", "session_id": "s"}).to_string()),
+            Between::Turn
+        );
+        let of_a_turn = [
             json!({"type": "stream_event", "parent_tool_use_id": null, "event": {"type": "message_start"}}),
             json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "m", "content": []}}),
             json!({"type": "user", "parent_tool_use_id": null, "message": {"role": "user", "content": "Go on"}}),
@@ -1200,8 +1288,8 @@ mod tests {
             json!({"type": "permission_request", "id": 1, "tool_name": "Bash", "input": {}}),
             json!({"type": "permission_withdrawn", "id": 1}),
         ];
-        for line in turn {
-            assert_eq!(between(&line.to_string()), Between::Turn, "{line}");
+        for line in of_a_turn {
+            assert_eq!(between(&line.to_string()), Between::Skipped("a line of a turn that had ended"), "{line}");
         }
         // A subagent works inside a tool call, so its messages are part of a task, which may run between turns.
         let subagent = [
@@ -1224,6 +1312,8 @@ mod tests {
             "prompt_suggestion",
             "conversation_reset",
             "command_lifecycle",
+            "active_goal",
+            "autocompact_state",
         ];
         for kind in nothing {
             assert_eq!(between(&json!({"type": kind}).to_string()), Between::Nothing, "{kind}");
@@ -1256,20 +1346,24 @@ mod tests {
             "mirror_error",
             "informational",
             "session_writes_lost",
+            "post_turn_summary",
+            "task_summary",
+            "session_metadata",
         ];
         for subtype in system {
             let line = json!({"type": "system", "subtype": subtype}).to_string();
             assert_eq!(between(&line), Between::Nothing, "{subtype}");
         }
-        assert_eq!(
-            between(r#"{"type":"system","subtype":"new_thing","text":"Secret"}"#),
-            Between::Unknown("a system message of the subtype new_thing".to_owned())
-        );
-        assert_eq!(
-            between(r#"{"type":"new_thing","text":"Secret"}"#),
-            Between::Unknown("a message of the type new_thing".to_owned())
-        );
-        assert_eq!(between("Secret"), Between::Unknown("a line that is not a message".to_owned()));
+        let unknown = [
+            (r#"{"type":"system","subtype":"new_thing","text":"Secret"}"#, "a system message of a subtype"),
+            (r#"{"type":"system","text":"Secret"}"#, "a system message of a subtype"),
+            (r#"{"type":"new_thing","text":"Secret"}"#, "a message of a type"),
+            ("Secret", "a line that is not a message"),
+        ];
+        for (line, said) in unknown {
+            let Between::Skipped(what) = between(line) else { panic!("{line} is not passed over") };
+            assert!(what.starts_with(said) && !what.contains("new_thing"), "{line}: {what}");
+        }
     }
 
     /// Claude withdraws a request when it will not run the tool after all, so the call it was about ends failed,

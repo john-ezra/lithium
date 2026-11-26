@@ -46,6 +46,13 @@ async fn converse(path: &Path, prompts: &[String]) -> (Thread, Vec<ThreadEvent>)
     (thread, events)
 }
 
+/// As [`converse`], failing the test if a turn has not ended in a few seconds rather than waiting for ever.
+async fn converse_in_time(path: &Path, prompts: &[&str]) -> Thread {
+    let prompts: Vec<_> = prompts.iter().map(|&prompt| prompt.to_owned()).collect();
+    let conversing = converse(path, &prompts);
+    tokio::time::timeout(Duration::from_secs(10), conversing).await.expect("a turn never ended").0
+}
+
 /// The options the daemon sends a new adapter for a thread in the temporary directory, resuming `session` if
 /// given.
 fn options(session: Option<&str>) -> Value {
@@ -181,10 +188,16 @@ impl Recording {
                     recording.processes.last_mut().unwrap().push(Vec::new());
                 }
                 ("emit_inbound", _) => {
-                    let frame = match &message_uuid {
+                    let mut frame = match &message_uuid {
                         Some(uuid) => frame.unwrap().replace(uuid.as_str(), MESSAGE_UUID),
                         None => frame.unwrap().to_owned(),
                     };
+                    // Each of these turns answers the message just sent, and the Claude Code the daemon now drives
+                    // names that message in the turn's result; the versions recorded here are older than that.
+                    let mut line: Value = serde_json::from_str(&frame).unwrap();
+                    if line["type"] == "result" && line.get("user_message_uuid").is_none() {
+                        frame = named(line.take()).to_string();
+                    }
                     let turns = recording.processes.last_mut().unwrap();
                     turns.last_mut().unwrap().push(frame);
                 }
@@ -561,10 +574,10 @@ fn partial() -> Vec<String> {
 /// Claude ends a turn it was interrupted in as one that failed, and the session goes on in the same adapter.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_claude_ends_once_interrupted_keeps_its_adapter_for_the_next_message() {
-    let stopped = json!({
+    let stopped = named(json!({
         "type": "result", "subtype": "error_during_execution", "is_error": true,
         "errors": ["Request was aborted."], "session_id": "s"
-    });
+    }));
     let given = Arc::new(Mutex::new(Vec::new()));
     let path = SocketPath::new();
     start_daemon(&path, scripted(vec![vec![partial(), vec![stopped.to_string()], reply("Two")]], given.clone()));
@@ -985,7 +998,7 @@ async fn a_long_tool_result_is_kept_once_in_a_content_file_that_each_call_return
 
 /// A shell script that stands in for the adapter. It writes each set of options it is given to the file named by
 /// its first argument and each message to the file named by its third, and answers each message with a session's
-/// first reply. Its first launch stops as its second argument says: `dies` exits partway through the reply;
+/// first reply, naming the message as Claude does. Its first launch stops as its second argument says: `dies` exits partway through the reply;
 /// `complains` does too, having first written more to its stderr than the daemon keeps; `exits` exits once it has
 /// replied, having already stopped reading; `swallows` takes its second message and exits without a word;
 /// `hangs` stops partway through the reply and then neither reads nor writes again. The rest start a process that
@@ -1025,6 +1038,9 @@ started() {
 while read -r message; do
     read=$((read + 1))
     printf '%s\n' "$message" >> "$SENT"
+    # The identifier the message was sent with, which Claude names its turn's lines by.
+    uuid=${message#*\"uuid\":\"}
+    uuid=${uuid%%\"*}
     if first swallows && [ "$read" = 2 ]; then exit 0; fi
     if first strands || first ignores || first leaves; then
         if first ignores; then trap '' TERM; fi
@@ -1069,8 +1085,8 @@ while read -r message; do
         fi
         started "$own"
     fi
-    printf '%s\n' '{"type":"system","subtype":"init","session_id":"session-1"}'
-    printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"m"}}}'
+    printf '{"type":"system","subtype":"init","session_id":"session-1","user_message_uuids":["%s"]}\n' "$uuid"
+    printf '{"type":"stream_event","parent_tool_use_id":null,"user_message_uuid":"%s","event":{"type":"message_start","message":{"id":"m"}}}\n' "$uuid"
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Partial"}}}'
     if first complains; then
@@ -1085,7 +1101,7 @@ while read -r message; do
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" reply"}}}'
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}'
     if first exits; then exec 0<&-; fi
-    printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"Partial reply"}'
+    printf '{"type":"result","subtype":"success","is_error":false,"result":"Partial reply","user_message_uuid":"%s"}\n' "$uuid"
     if first exits; then exit 0; fi
     # Once its turn has ended.
     if first leaves; then sleep 1; exit 0; fi
@@ -1123,7 +1139,7 @@ fn sent_beside(launches: &Path) -> PathBuf {
     launches.with_file_name("sent")
 }
 
-/// How a turn fails when its adapter stopped after it was sent the message and before anything came back for it.
+/// How a turn fails when its adapter stopped after it was sent the message and before Claude said it took it.
 const UNANSWERED: &str = "Claude's adapter stopped before answering. This message may or may not have reached Claude; \
                           if no answer appears, send it again.";
 
@@ -1178,16 +1194,29 @@ async fn a_message_an_adapter_took_before_stopping_unanswered_fails_its_turn_and
     assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
 }
 
-/// The lines of a turn in session `s` whose reply is `text`, sent whole.
+/// The lines of a turn in session `s` that answers the message last sent with `text`, sent whole: as Claude
+/// writes them, the line that begins the turn and its result name the message.
 fn reply(text: &str) -> Vec<String> {
     let message = json!({"id": text, "content": [{"type": "text", "text": text}]});
     [
-        json!({"type": "system", "subtype": "init", "session_id": "s"}),
+        json!({"type": "system", "subtype": "init", "session_id": "s", "user_message_uuids": [MESSAGE_UUID]}),
         json!({"type": "assistant", "parent_tool_use_id": null, "message": message}),
-        json!({"type": "result", "subtype": "success", "is_error": false, "result": text}),
+        named(json!({"type": "result", "subtype": "success", "is_error": false, "result": text})),
     ]
     .map(|line| line.to_string())
     .to_vec()
+}
+
+/// `result`, naming the message last sent as the one its turn answered, as Claude names it.
+fn named(mut result: Value) -> Value {
+    result["user_message_uuid"] = json!(MESSAGE_UUID);
+    result["user_message_uuids"] = json!([MESSAGE_UUID]);
+    result
+}
+
+/// A whole reply of Claude's that names no message, as one in a turn it started by itself.
+fn unnamed_reply(text: &str) -> String {
+    reply(text)[1].clone()
 }
 
 /// The line of an adapter that reports its own failure.
@@ -1227,8 +1256,8 @@ async fn an_adapter_that_ends_between_turns_is_replaced_before_the_next_message_
                 match failing.lock().unwrap().take() {
                     Some((report, ending)) => drop(tokio::spawn(async move {
                         let mut lines = BufReader::new(input).lines();
-                        let _options_and_message = (next(&mut lines).await, next(&mut lines).await);
-                        write(&mut output, &reply("One"), "").await;
+                        let (_options, message) = (next(&mut lines).await, next(&mut lines).await);
+                        write(&mut output, &reply("One"), message["uuid"].as_str().unwrap()).await;
                         match ending {
                             Some(ending) => write(&mut output, &ending, "").await,
                             None => drop(output),
@@ -1408,6 +1437,190 @@ async fn a_message_sent_as_claude_starts_a_turn_by_itself_is_answered_by_its_own
     );
     let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
     assert_eq!(launches, [vec![options(None), user("First"), user("Second"), user("Third")]]);
+}
+
+/// A message's turn ends only at the result in which Claude names the message. Claude may end other turns first, as
+/// it writes them: one it started by itself, marked as such or not, with or without the line that begins a turn.
+/// What they show is in the message's turn, and their results end nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_turn_ends_only_at_the_result_that_names_its_message() {
+    let begins = json!({"type": "system", "subtype": "init", "session_id": "s"}).to_string();
+    let plain = || json!({"type": "result", "subtype": "success", "is_error": false, "result": "Mine"});
+    let others = [
+        own_turn(Some("Mine"), succeeded()),
+        vec![begins.clone(), unnamed_reply("Mine"), plain().to_string()],
+        vec![unnamed_reply("Mine"), plain().to_string()],
+    ];
+    for other in others {
+        let second = [other.clone(), reply("Two")].concat();
+        let path = SocketPath::new();
+        start_daemon(&path, scripted(vec![vec![reply("One"), second, reply("Three")]], Arc::default()));
+
+        let thread = converse_in_time(&path.0, &["First", "Second", "Third"]).await;
+
+        assert_eq!(
+            conversation(&thread),
+            [
+                (UserMessage, "First", false),
+                (AssistantText, "One", false),
+                (UserMessage, "Second", false),
+                (AssistantText, "Mine", false),
+                (AssistantText, "Two", false),
+                (UserMessage, "Third", false),
+                (AssistantText, "Three", false),
+            ],
+            "when Claude first writes {other:?}"
+        );
+    }
+}
+
+/// A new adapter that resumes the session may first re-run a turn that was cut off, whose result says so and names
+/// no message of this turn's. It ends nothing, and the message's own result ends the turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_session_that_re_runs_an_earlier_turn_first_ends_the_message_turn_only_at_its_own_result() {
+    let rerun = [
+        json!({"type": "system", "subtype": "init", "session_id": "s"}).to_string(),
+        unnamed_reply("Earlier"),
+        json!({"type": "result", "subtype": "success", "is_error": false, "result": "Earlier",
+            "resume_reason": "interrupted_turn"})
+        .to_string(),
+    ];
+    let path = SocketPath::new();
+    let processes = vec![vec![reply("One")], vec![[rerun.to_vec(), reply("Two")].concat(), reply("Three")]];
+    let given = Arc::new(Mutex::new(Vec::new()));
+    start_daemon(&path, scripted(processes, given.clone()));
+
+    let thread = converse_in_time(&path.0, &["First", "Second", "Third"]).await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "One", false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Earlier", false),
+            (AssistantText, "Two", false),
+            (UserMessage, "Third", false),
+            (AssistantText, "Three", false),
+        ]
+    );
+    let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
+    assert_eq!(launches, [vec![options(None), user("First")], vec![options(Some("s")), user("Second"), user("Third")]]);
+}
+
+/// What Claude shows of a turn it started by itself is no sign that it took the message: an adapter that stops
+/// after such a reply, before Claude has named the message, leaves no one knowing whether the message reached
+/// Claude, and the turn says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_that_stops_after_only_a_reply_of_claudes_own_fails_the_turn_as_unanswered() {
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![reply("One"), vec![unnamed_reply("Mine")]]], Arc::default()));
+
+    let (thread, _) = converse(&path.0, &["First", "Second"].map(str::to_owned)).await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "One", false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Mine", false),
+            (Failure, UNANSWERED, false),
+        ]
+    );
+}
+
+/// Only the line with which Claude begins a turn begins one between the user's. A line that can only belong to a
+/// turn that has ended, such as the withdrawal of a request the turn's end closed, a tool's late result, or a stray
+/// part of a reply, begins none, and the next message is answered by its own turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_of_a_turn_that_has_ended_begins_no_turn() {
+    let late = [
+        json!({"type": "permission_withdrawn", "id": 1}),
+        json!({"type": "user", "parent_tool_use_id": null, "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_1", "content": "late", "is_error": false}
+        ]}}),
+        json!({"type": "stream_event", "parent_tool_use_id": null,
+            "event": {"type": "message_start", "message": {"id": "late"}}}),
+        serde_json::from_str(&unnamed_reply("Late")).unwrap(),
+        json!({"type": "result", "subtype": "success", "is_error": false, "result": "Late"}),
+    ];
+    for line in late {
+        let mut first = reply("One");
+        let result = first.pop().unwrap();
+        first.extend([
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "m", "content": [
+                {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "ls"}}
+            ]}})
+            .to_string(),
+            json!({"type": "permission_request", "id": 1, "tool_name": "Bash", "input": {"command": "ls"},
+                "options": {"toolUseID": "toolu_1"}})
+            .to_string(),
+            result,
+            line.to_string(),
+        ]);
+        let given = Arc::new(Mutex::new(Vec::new()));
+        let path = SocketPath::new();
+        start_daemon(&path, scripted(vec![vec![first, reply("Two")]], given.clone()));
+
+        let thread = converse_in_time(&path.0, &["First", "Second"]).await;
+
+        let kinds: Vec<_> = conversation(&thread).iter().map(|&(kind, text, _)| (kind, text)).collect();
+        assert_eq!(
+            kinds,
+            [
+                (UserMessage, "First"),
+                (AssistantText, "One"),
+                (ToolCall, "Bash ls"),
+                (PermissionRequest, "Bash ls"),
+                (UserMessage, "Second"),
+                (AssistantText, "Two"),
+            ],
+            "when Claude writes {line} after the turn"
+        );
+        let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
+        assert_eq!(launches, [vec![options(None), user("First"), user("Second")]]);
+    }
+}
+
+/// A turn Claude started by itself ends at a result that, like the line that began it, names no message. One that
+/// names a message is of that message's turn, which has ended, and ends nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_claude_starts_by_itself_ends_only_at_a_result_of_its_own() {
+    let mut first = reply("One");
+    first.push(notified("Command \"Wait\" completed"));
+    let mut woken = own_turn(Some("Woken"), succeeded());
+    let own = woken.pop().unwrap();
+    woken.extend([
+        json!({"type": "result", "subtype": "success", "is_error": false, "result": "One",
+            "user_message_uuid": "an-earlier-message", "user_message_uuids": ["an-earlier-message"]})
+        .to_string(),
+        unnamed_reply("More"),
+        own,
+    ]);
+    first.extend(woken);
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![first, reply("Two")]], Arc::default()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    for _ in 0..2 {
+        client.events_until_turn_completes(thread.id).await.iter().for_each(|event| thread.apply(event));
+    }
+    client.exchange(&mut thread, "Second").await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "One", false),
+            (Wake, "Command \"Wait\" completed", false),
+            (AssistantText, "Woken", false),
+            (AssistantText, "More", false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Two", false),
+        ]
+    );
 }
 
 /// A turn Claude starts by itself asks the user's permission as any turn does, and the answer reaches Claude.
@@ -1631,6 +1844,59 @@ fn an_adapters_stderr_is_shown_in_a_turn_it_fails_and_never_in_the_daemons_log()
     assert!(!stderr.contains("MARKER"), "the adapter's stderr reached the daemon's log:\n{stderr}");
     let noted = "nullcoded: Claude's adapter for thread 1 wrote to its stderr, which is left out of the log\n";
     assert_eq!(stderr.matches(noted).count(), 1, "the log does not say so once:\n{stderr}");
+}
+
+/// The daemon's log holds no conversation content, so a line from Claude's adapter that is passed over, between
+/// turns or in one, is described there by where it was and how it failed, never by anything it held, not even its
+/// kind.
+#[test]
+fn a_line_from_claudes_adapter_that_is_passed_over_is_logged_by_where_and_how_never_by_what_it_holds() {
+    if std::env::var_os(LOGGING).is_some() {
+        let mut first = reply("One");
+        first.extend(
+            [
+                r#"{"type":"MARKER-7Q"}"#,
+                r#"{"type":"system","subtype":"MARKER-7Q"}"#,
+                "MARKER-7Q",
+                r#"{"type":"system"}"#,
+            ]
+            .map(str::to_owned),
+        );
+        let mut second = vec![
+            r#"{"type":"result","subtype":"MARKER-7Q","is_error":"MARKER-7Q"}"#.to_owned(),
+            "MARKER-7Q".to_owned(),
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "x", "content": [
+                {"type": "text", "text": ["MARKER-7Q"]}
+            ]}})
+            .to_string(),
+        ];
+        second.extend(reply("Two"));
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let thread = runtime.block_on(async {
+            let path = SocketPath::new();
+            start_daemon(&path, scripted(vec![vec![first, second]], Arc::default()));
+            converse_in_time(&path.0, &["First", "Second"]).await
+        });
+        assert_eq!(conversation(&thread), ANSWERED);
+        return;
+    }
+
+    let name = "a_line_from_claudes_adapter_that_is_passed_over_is_logged_by_where_and_how_never_by_what_it_holds";
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(LOGGING, "1")
+        .output()
+        .unwrap();
+
+    let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "the copy failed:\n{stdout}\n{stderr}");
+    assert!(!stderr.contains("MARKER"), "a line's own words reached the daemon's log:\n{stderr}");
+    let between = stderr.lines().filter(|line| line.ends_with("from Claude's adapter between turns")).count();
+    let within =
+        stderr.lines().filter(|line| line.starts_with("nullcoded: skipped") && line.ends_with("adapter")).count();
+    assert_eq!((between, within), (4, 1), "not each line passed over is logged once:\n{stderr}");
+    let undecoded = stderr.matches("nullcoded: skipped a line from Claude's adapter, which is").count();
+    assert_eq!(undecoded, 2, "not each line that could not be read is logged once:\n{stderr}");
 }
 
 /// A Claude whose adapters are [`STAND_IN`] processes that record their options in `launches`, the first of which

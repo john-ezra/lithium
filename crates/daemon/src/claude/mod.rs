@@ -253,8 +253,6 @@ impl ClaudeAgent {
         let mut items: HashMap<_, OpenItem> = HashMap::new();
         // The requests the user has yet to answer: the adapter's id for each, and the input Claude asked to use.
         let mut asked = HashMap::new();
-        let mut answered = false;
-        let failed = |why| Unfinished { why: TurnFailed(why), answered: true };
         loop {
             let line = tokio::select! {
                 line = adapter.line() => line,
@@ -279,14 +277,16 @@ impl ClaudeAgent {
             };
             let line = match line {
                 Ok(Some(line)) => line,
-                Ok(None) | Err(_) => return Err(Unfinished { why: TurnFailed(adapter.stopped(None).await), answered }),
+                Ok(None) | Err(_) => {
+                    let why = TurnFailed(adapter.stopped(None).await);
+                    return Err(Unfinished { why, taken: translator.taken() });
+                }
             };
             let steps = translator.read(&line).unwrap_or_else(|error| {
                 eprintln!("nullcoded: skipped a line from Claude's adapter, which is {error}");
                 Vec::new()
             });
             for step in steps {
-                answered |= step.answers();
                 match step {
                     Step::Start { key, kind, text } => {
                         items.insert(key, turn.start_item(kind, &text));
@@ -324,14 +324,13 @@ impl ClaudeAgent {
                             self.session = Some(session);
                         }
                     }
-                    // Nothing of that turn answered the message, which Claude has yet to take up.
-                    Step::OtherTurnEnded => answered = false,
                     Step::TurnEnded(outcome) => {
                         self.adapter = Some(adapter);
-                        return outcome.map_err(failed);
+                        return outcome.map_err(|why| Unfinished { why: TurnFailed(why), taken: translator.taken() });
                     }
                     Step::AdapterFailed(reason) => {
-                        return Err(Unfinished { why: TurnFailed(adapter.stopped(Some(reason)).await), answered });
+                        let why = TurnFailed(adapter.stopped(Some(reason)).await);
+                        return Err(Unfinished { why, taken: translator.taken() });
                     }
                     Step::Skipped(what) => eprintln!("nullcoded: skipped {what} from Claude's adapter"),
                 }
@@ -349,14 +348,13 @@ async fn attach(turn: &mut Turn, item: &OpenItem, media_type: &str, content: Vec
     }
 }
 
-/// A turn whose adapter stopped before Claude ended it: why, and whether anything that can only answer the message
-/// had come back for it.
+/// A turn whose adapter stopped before Claude ended it: why, and whether Claude had said it took the message.
 struct Unfinished {
     why: TurnFailed,
-    answered: bool,
+    taken: bool,
 }
 
-/// How a turn fails when its adapter stopped after it was sent the message and before anything came back for it.
+/// How a turn fails when its adapter stopped after it was sent the message and before Claude said it took it.
 /// No one can know then whether Claude took the message, and Null Code never sends a message twice, so it says so.
 const UNANSWERED: &str = "Claude's adapter stopped before answering. This message may or may not have reached Claude; \
                           if no answer appears, send it again.";
@@ -364,7 +362,7 @@ const UNANSWERED: &str = "Claude's adapter stopped before answering. This messag
 impl Unfinished {
     /// Why the turn failed, in words for the user, its adapter having been `kept` from the turn before or not.
     fn reason(self, kept: bool) -> TurnFailed {
-        match (self.answered, kept) {
+        match (self.taken, kept) {
             (true, _) => self.why,
             // What a kept adapter says of why it stopped may be about the turn before.
             (false, true) => TurnFailed(UNANSWERED.to_owned()),
@@ -418,8 +416,8 @@ impl Agent for ClaudeAgent {
                     }
                     Between::Notified(why) => self.notified.push(why),
                     Between::Nothing => {}
-                    Between::Unknown(kind) => {
-                        eprintln!("nullcoded: skipped {kind} from Claude's adapter between turns")
+                    Between::Skipped(what) => {
+                        eprintln!("nullcoded: skipped {what} from Claude's adapter between turns")
                     }
                 }
                 adapter.skip();
