@@ -1,5 +1,5 @@
 use nullcode_protocol::{local_socket_path, log_panics_by_place_only};
-use nullcoded::{Agents, Claude, LocalSocket, Store, TestAgent, serve, state_directory};
+use nullcoded::{Agents, Claude, Codex, LocalSocket, Store, TestAgent, serve, state_directory};
 use std::process::ExitCode;
 use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
@@ -35,9 +35,9 @@ async fn main() -> ExitCode {
         eprintln!("nullcoded: cannot watch for signals");
         return ExitCode::FAILURE;
     };
-    let claude = Claude::installed();
+    let (claude, codex) = (Claude::installed(), Codex::installed());
     tokio::select! {
-        result = serve(socket, store.clone(), agents(&claude)) => {
+        result = serve(socket, store.clone(), agents(&claude, &codex)) => {
             let Err(error) = result;
             eprintln!("nullcoded: cannot read the stored threads: {error}");
             return ExitCode::FAILURE;
@@ -46,8 +46,10 @@ async fn main() -> ExitCode {
         _ = terminate.recv() => {}
     }
     store.close();
-    if tokio::time::timeout(STOPPED_WITHIN, claude.stop()).await.is_err() {
+    let stopping = async { tokio::join!(claude.stop(), codex.stop()) };
+    if tokio::time::timeout(STOPPED_WITHIN, stopping).await.is_err() {
         claude.kill_now();
+        codex.kill_now();
         eprintln!("nullcoded: stopped without waiting any longer for its agents to end what they started");
         // Returning would wait for the runtime's tasks, which are what has not ended.
         std::process::exit(1);
@@ -58,9 +60,10 @@ async fn main() -> ExitCode {
 
 /// The agents a client can start threads on, by name, the first also for a client that names none. Each provider is
 /// registered here and nowhere else.
-fn agents(claude: &Claude) -> Agents {
-    let claude = claude.clone();
+fn agents(claude: &Claude, codex: &Codex) -> Agents {
+    let (claude, codex) = (claude.clone(), codex.clone());
     Agents::new()
         .register("claude", move |folder, session| Box::new(claude.agent(folder, session)))
+        .register("codex", move |folder, conversation| Box::new(codex.agent(folder, conversation)))
         .register("test", |_, _| Box::new(TestAgent::default()))
 }

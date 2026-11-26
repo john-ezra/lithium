@@ -9,11 +9,10 @@ publish.workspace = true
 libc.workspace = true
 nullcode-protocol.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# Codex's messages are told apart before their parameters are read, which are then read once, from the line.
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 
 [dev-dependencies]
-# Recorded sessions replay each line exactly as recorded, which needs it unparsed.
-serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { workspace = true, features = ["test-util"] }

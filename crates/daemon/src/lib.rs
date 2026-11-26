@@ -9,6 +9,7 @@
 
 mod agent;
 mod claude;
+mod codex;
 mod connection;
 mod daemon;
 mod socket;
@@ -18,6 +19,7 @@ mod thread;
 
 pub use agent::{Agent, Constructor, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
 pub use claude::{Adapter, Claude, ClaudeAgent};
+pub use codex::{Codex, CodexAgent};
 pub use daemon::Agents;
 pub use socket::LocalSocket;
 pub use store::{Store, state_directory};

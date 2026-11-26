@@ -1,0 +1,436 @@
+//! Codex, reached through `codex app-server`, which speaks JSON-RPC over its standard input and output. Everything
+//! Null Code decides about Codex is decided here: how a conversation is started and resumed, when Codex asks before
+//! it acts, and how its requests are answered.
+//!
+//! Each thread has an app-server of its own while it is in use, started as the thread's first message is sent, and
+//! kept from turn to turn while it is well. One that is not resumes the thread's conversation by Codex's id for it,
+//! which the thread's record keeps.
+
+mod protocol;
+mod translate;
+
+use crate::agent::{Agent, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture};
+use crate::claude::Adapter;
+use crate::claude::group::Groups;
+use nullcode_protocol::{Answer, ThreadId};
+use protocol::{
+    AskForApproval, ClientInfo, ClientRequest, Decision, DecisionResponse, Incoming, InitializeParams,
+    InitializeResponse, PermissionsResponse, RequestId, RpcError, Scope, ServerRequest, ThreadResponse,
+    ThreadResumeParams, ThreadStartParams, TurnStartParams, TurnStartResponse, UserInput,
+};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use serde_json::value::RawValue;
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use tokio::process::Command;
+use translate::{Step, Translator};
+
+/// Codex asks before running anything it does not know to be safe, and before every edit, and the user answers.
+const POLICY: AskForApproval = AskForApproval::Untrusted;
+
+/// What Codex is told of a request that Null Code does not put to the user.
+const UNANSWERABLE: &str = "Null Code does not answer this request.";
+
+/// Starts an app-server for a thread.
+type Launch = dyn Fn(ThreadId) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>> + Send + Sync;
+
+/// How the daemon reaches Codex: how it starts an app-server for a thread.
+#[derive(Clone)]
+pub struct Codex {
+    launch: Arc<Launch>,
+    groups: Groups,
+}
+
+impl Codex {
+    /// Reaches Codex through the app-servers `launch` makes.
+    pub fn new(launch: impl Fn() -> io::Result<Adapter> + Send + Sync + 'static) -> Self {
+        let launch = move |_| -> Pin<Box<dyn Future<Output = _> + Send>> {
+            let server = launch();
+            Box::pin(async { server })
+        };
+        Self { launch: Arc::new(launch), groups: Groups::default() }
+    }
+
+    /// Reaches Codex through app-server processes, each started from the command `command` makes, in `environment`
+    /// alone.
+    pub fn spawning(
+        command: impl Fn() -> Command + Send + Sync + 'static,
+        environment: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> Self {
+        let environment: Vec<(OsString, OsString)> = environment.into_iter().collect();
+        let groups = Groups::default();
+        let launch = {
+            let groups = groups.clone();
+            move |thread| -> Pin<Box<dyn Future<Output = _> + Send>> {
+                let (mut command, groups) = (command(), groups.clone());
+                command.env_clear().envs(environment.iter().cloned());
+                Box::pin(async move { Adapter::spawn(&mut command, thread, &groups).await })
+            }
+        };
+        Self { launch: Arc::new(launch), groups }
+    }
+
+    /// The `codex` on `PATH`, as the user runs it, with the sign-in and settings it has: it runs in the daemon's
+    /// whole environment.
+    pub fn installed() -> Self {
+        let codex = || {
+            let mut codex = Command::new("codex");
+            codex.arg("app-server");
+            codex
+        };
+        Self::spawning(codex, std::env::vars_os())
+    }
+
+    /// Starts no more app-servers, and ends every one this Codex started that is still running, and everything those
+    /// started, asking them first, and returns once they and every one already being ended have.
+    pub async fn stop(&self) {
+        self.groups.stop().await;
+    }
+
+    /// Kills every app-server this Codex started that has not been reaped, and everything in its group, at once.
+    pub fn kill_now(&self) {
+        self.groups.kill_all();
+    }
+
+    /// An agent for a thread whose folder is `folder`, an absolute path that is valid UTF-8, resuming `conversation`,
+    /// Codex's id for the thread's conversation, if it has one.
+    pub fn agent(&self, folder: &Path, conversation: Option<String>) -> CodexAgent {
+        CodexAgent { codex: self.clone(), folder: folder.to_owned(), conversation, server: None }
+    }
+}
+
+/// Codex, answering one thread in one conversation of its own.
+pub struct CodexAgent {
+    codex: Codex,
+    folder: PathBuf,
+    /// Codex's id for the conversation, kept once a turn of it has started, by which a later app-server resumes it.
+    conversation: Option<String>,
+    /// The app-server of the last turn, kept only while it is known to be well.
+    server: Option<Server>,
+}
+
+/// An app-server that has a conversation loaded.
+struct Server {
+    adapter: Adapter,
+    /// Codex's id for the conversation.
+    conversation: String,
+    /// The id the next request is sent as.
+    next: i64,
+}
+
+impl Server {
+    /// Sends `request`, returning the id it is sent as.
+    fn send(&mut self, request: ClientRequest) -> RequestId {
+        let id = self.next;
+        self.next += 1;
+        self.adapter.send(&protocol::request(id, request));
+        RequestId::Number(id)
+    }
+}
+
+/// What a request of Codex's that the user answers asks.
+enum Asked {
+    /// To run a command or make an edit, which Codex then does or does without.
+    Decision,
+    /// To be granted more access, as Codex asks for it.
+    Permissions(Box<RawValue>),
+}
+
+impl Asked {
+    /// What `request` asks, or `None` if Null Code does not answer it.
+    fn of(request: &ServerRequest) -> Option<Self> {
+        match request {
+            ServerRequest::CommandApproval(_) | ServerRequest::FileChangeApproval(_) => Some(Self::Decision),
+            ServerRequest::PermissionsApproval(asked) => Some(Self::Permissions(asked.permissions.clone())),
+            ServerRequest::Other => None,
+        }
+    }
+
+    /// The result that answers the request as `answer` says: a denied request for access grants none.
+    fn result(&self, answer: Answer) -> Value {
+        let result = match (self, answer) {
+            (Self::Decision, Answer::Allow) => serde_json::to_value(DecisionResponse { decision: Decision::Accept }),
+            (Self::Decision, Answer::Deny) => serde_json::to_value(DecisionResponse { decision: Decision::Decline }),
+            (Self::Permissions(asked), Answer::Allow) => {
+                serde_json::to_value(PermissionsResponse { permissions: asked, scope: Scope::Turn })
+            }
+            (Self::Permissions(_), Answer::Deny) => {
+                let none = RawValue::from_string("{}".to_owned()).expect("an empty object is JSON");
+                serde_json::to_value(PermissionsResponse { permissions: &none, scope: Scope::Turn })
+            }
+        };
+        result.expect("an answer is plain data")
+    }
+}
+
+/// Answers Codex's request `id`, `request`, as denied, or refuses it if Null Code does not answer it.
+fn turn_away(adapter: &mut Adapter, id: &RequestId, request: &ServerRequest) {
+    match Asked::of(request) {
+        Some(asked) => adapter.send(&protocol::answer(id, &asked.result(Answer::Deny))),
+        None => {
+            eprintln!("nullcoded: refused a request of Codex's that Null Code does not answer");
+            adapter.send(&protocol::refusal(id, UNANSWERABLE));
+        }
+    }
+}
+
+/// Why a request of the handshake has no answer to go on with.
+enum Unanswered {
+    Refused(RpcError),
+    /// Codex answered with what Null Code cannot read.
+    Unreadable,
+    /// The app-server stopped first.
+    Stopped,
+}
+
+/// Sends `request` to `adapter` as the request `id`, and reads Codex's answer, passing over what Codex tells
+/// meanwhile and turning away what it asks.
+async fn call<T: DeserializeOwned>(adapter: &mut Adapter, id: i64, request: ClientRequest) -> Result<T, Unanswered> {
+    adapter.send(&protocol::request(id, request));
+    loop {
+        let line = match adapter.line().await {
+            Ok(Some(line)) => line,
+            Ok(None) | Err(_) => return Err(Unanswered::Stopped),
+        };
+        match Incoming::read(&line) {
+            Ok(Incoming::Response { id: RequestId::Number(answered), outcome }) if answered == id => {
+                return match outcome {
+                    Ok(result) => serde_json::from_str(result.get()).map_err(|_| Unanswered::Unreadable),
+                    Err(error) => Err(Unanswered::Refused(error)),
+                };
+            }
+            Ok(Incoming::Request { id, request }) => turn_away(adapter, &id, &request),
+            Ok(_) => {}
+            Err(_) => return Err(Unanswered::Unreadable),
+        }
+    }
+}
+
+/// How a turn fails whose message did not reach Codex, as `why` says.
+fn unsent(why: impl std::fmt::Display) -> TurnFailed {
+    TurnFailed(format!("This message did not reach Codex. {why}"))
+}
+
+impl Codex {
+    /// A new app-server for `thread`, with the thread's conversation loaded: `conversation` resumed, if Codex has
+    /// one, or else one started in `folder`.
+    async fn connect(&self, thread: ThreadId, folder: &Path, conversation: Option<&str>) -> Result<Server, TurnFailed> {
+        let mut adapter =
+            (self.launch)(thread).await.map_err(|error| unsent(format!("Codex would not start: {error}")))?;
+        let client_info = ClientInfo { name: "nullcode".to_owned(), version: env!("CARGO_PKG_VERSION").to_owned() };
+        let initialize = ClientRequest::Initialize(InitializeParams { client_info });
+        let _: InitializeResponse = call(&mut adapter, 0, initialize).await.map_err(|unanswered| {
+            unsent(match unanswered {
+                Unanswered::Refused(error) => {
+                    format!("Codex would not begin a session with Null Code: {}", error.message)
+                }
+                Unanswered::Unreadable => "Codex began a session in a way Null Code cannot follow.".to_owned(),
+                Unanswered::Stopped => "Codex stopped.".to_owned(),
+            })
+        })?;
+        adapter.send(&protocol::initialized());
+        let (request, doing) = match conversation {
+            Some(id) => {
+                let params =
+                    ThreadResumeParams { thread_id: id.to_owned(), approval_policy: POLICY, exclude_turns: true };
+                (ClientRequest::ThreadResume(params), "resume this thread's conversation")
+            }
+            None => {
+                let cwd = folder.to_str().expect("a thread's folder is valid UTF-8").to_owned();
+                (ClientRequest::ThreadStart(ThreadStartParams { cwd, approval_policy: POLICY }), "start a conversation")
+            }
+        };
+        let loaded: ThreadResponse = call(&mut adapter, 1, request).await.map_err(|unanswered| {
+            unsent(match unanswered {
+                Unanswered::Refused(error) => format!("Codex could not {doing}: {}", error.message),
+                Unanswered::Unreadable => "Codex answered in a way Null Code cannot follow.".to_owned(),
+                Unanswered::Stopped => "Codex stopped.".to_owned(),
+            })
+        })?;
+        Ok(Server { adapter, conversation: loaded.thread.id, next: 2 })
+    }
+}
+
+impl CodexAgent {
+    /// An app-server that has been sent `text` to start a turn with, and the id of the request that sent it: the
+    /// one kept from the last turn, or else a new one.
+    async fn deliver(&mut self, thread: ThreadId, text: &str) -> Result<(Server, RequestId), TurnFailed> {
+        let mut server = match self.server.take() {
+            Some(server) => server,
+            None => self.codex.connect(thread, &self.folder, self.conversation.as_deref()).await?,
+        };
+        let input = vec![UserInput::Text { text: text.to_owned() }];
+        let id =
+            server.send(ClientRequest::TurnStart(TurnStartParams { thread_id: server.conversation.clone(), input }));
+        match server.adapter.write_out().await {
+            Ok(()) => Ok((server, id)),
+            Err(_) => Err(TurnFailed("Codex stopped.".to_owned())),
+        }
+    }
+}
+
+/// A turn being followed: its app-server, which is the turn's alone until Codex ends the turn, so that dropping the
+/// turn ends it, and what Codex has said of the turn so far.
+struct Following<'t> {
+    server: Server,
+    turn: &'t mut Turn,
+    /// The id of the request that started the turn.
+    started: RequestId,
+    translator: Translator,
+    items: HashMap<String, OpenItem>,
+}
+
+/// How following a turn ends.
+struct Followed {
+    /// The app-server, if it is well, to be kept for the next turn.
+    server: Option<Server>,
+    outcome: Result<(), TurnFailed>,
+}
+
+impl Following<'_> {
+    /// Follows the turn until Codex ends it or the app-server fails.
+    async fn run(mut self) -> Followed {
+        loop {
+            let line = tokio::select! {
+                line = self.server.adapter.line() => line,
+                action = self.turn.from_user() => {
+                    self.act(action);
+                    continue;
+                }
+            };
+            let line = match line {
+                Ok(Some(line)) => line,
+                Ok(None) | Err(_) => {
+                    return Followed { server: None, outcome: Err(TurnFailed("Codex stopped.".to_owned())) };
+                }
+            };
+            match Incoming::read(&line) {
+                Ok(Incoming::Notification(notification)) => {
+                    for step in self.translator.read(notification) {
+                        if let Some(outcome) = self.take(step).await {
+                            return Followed { server: Some(self.server), outcome };
+                        }
+                    }
+                }
+                Ok(Incoming::Response { id, outcome }) if id == self.started => {
+                    let started = match outcome {
+                        Ok(result) => serde_json::from_str::<TurnStartResponse>(result.get()),
+                        Err(_) => {
+                            let outcome = Err(TurnFailed("Codex did not take this message.".to_owned()));
+                            return Followed { server: None, outcome };
+                        }
+                    };
+                    let Ok(started) = started else { return self.unfollowable() };
+                    self.translator.named(started.turn.id);
+                }
+                Ok(Incoming::Response { .. }) => {}
+                // Null Code puts no request of Codex's to the user yet.
+                Ok(Incoming::Request { id, request }) => turn_away(&mut self.server.adapter, &id, &request),
+                Err(_) => return self.unfollowable(),
+            }
+        }
+    }
+
+    /// Ends the turn as one Null Code cannot follow, dropping the app-server, which ends it.
+    fn unfollowable(self) -> Followed {
+        let why = "Codex wrote what Null Code cannot follow, so this turn was stopped.".to_owned();
+        Followed { server: None, outcome: Err(TurnFailed(why)) }
+    }
+
+    /// Passes on nothing the user does yet.
+    fn act(&mut self, _: FromUser) {}
+
+    /// Takes one step of the turn, returning how the turn ended if it did.
+    async fn take(&mut self, step: Step) -> Option<Result<(), TurnFailed>> {
+        match step {
+            Step::Start { key, kind, text } => {
+                let item = self.turn.start_item(kind, &text);
+                self.items.insert(key, item);
+            }
+            Step::Append { key, text } => {
+                if let Some(item) = self.items.get(&key) {
+                    self.turn.append(item, &text);
+                }
+            }
+            Step::Attach { key, content } => {
+                if let Some(item) = self.items.get(&key) {
+                    attach(self.turn, item, content).await;
+                }
+            }
+            Step::Complete { key } => {
+                if let Some(item) = self.items.remove(&key) {
+                    self.turn.complete(item);
+                }
+            }
+            Step::Fail { key } => {
+                if let Some(item) = self.items.remove(&key) {
+                    self.turn.fail(item);
+                }
+            }
+            Step::Resolved(_) => {}
+            Step::Ended(outcome) => return Some(outcome.map_err(TurnFailed)),
+        }
+        None
+    }
+}
+
+/// Hands `item` the text `content`, or else says in its place why the daemon could not keep it.
+async fn attach(turn: &mut Turn, item: &OpenItem, content: String) {
+    if let Err(error) = turn.attach(item, "text/plain", content.into_bytes()).await {
+        let missing = format!("The daemon could not keep this text: {error}");
+        let _ = turn.attach(item, "text/plain", missing.into_bytes()).await;
+    }
+}
+
+impl Agent for CodexAgent {
+    fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        Box::pin(async move {
+            // Codex never starts a turn by itself here, since Null Code gives it no goal and queues nothing.
+            let Start::Message(text) = start else {
+                return Ok(());
+            };
+            let (server, started) = self.deliver(turn.thread(), text).await?;
+            let following =
+                Following { server, turn, started, translator: Translator::default(), items: HashMap::new() };
+            let Followed { server, outcome } = following.run().await;
+            self.server = server;
+            outcome
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Codex is the user's own program, run as the user runs it, so it is given the daemon's whole environment and
+    /// nothing else.
+    #[tokio::test]
+    async fn an_app_server_is_started_in_the_whole_environment_it_is_given() {
+        let environment = [
+            ("PATH".into(), std::env::var_os("PATH").unwrap()),
+            ("NULLCODE_TEST_MADE_UP".into(), "made up".into()),
+            ("CODEX_HOME".into(), "/codex".into()),
+        ];
+        let codex = Codex::spawning(|| Command::new("env"), environment.clone());
+
+        let mut server = (codex.launch)(ThreadId(1)).await.unwrap();
+        let mut given = Vec::new();
+        while let Some(line) = server.line().await.unwrap() {
+            given.push(line);
+        }
+        given.sort();
+
+        let mut expected: Vec<String> = environment
+            .iter()
+            .map(|(name, value)| format!("{}={}", name.to_str().unwrap(), value.to_str().unwrap()))
+            .collect();
+        expected.sort();
+        assert_eq!(given, expected);
+    }
+}

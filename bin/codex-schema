@@ -1,0 +1,39 @@
+#!/bin/sh
+# Makes crates/daemon/src/codex/schema.json again from the codex on PATH: the part of the schema that
+# `codex app-server generate-json-schema` prints which Null Code speaks, against which a test holds the daemon's
+# types for Codex's protocol. Then run the daemon's tests, and set SCHEMA_OF in crates/daemon/src/codex/protocol.rs
+# to the version this names.
+#
+# With --check it writes nothing, and says whether the daemon's types still match what this codex prints, failing if
+# they do not.
+set -eu
+cd "$(dirname "$0")/.."
+
+check=no
+[ "${1:-}" = --check ] && check=yes
+schema=crates/daemon/src/codex/schema.json
+version=$(codex --version)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+codex app-server generate-json-schema --out "$work/printed" > /dev/null
+cargo run --locked --quiet -p nullcoded --example codex-schema -- "$work/printed" "$version" > "$work/schema.json"
+
+if [ "$check" = no ]; then
+    cp "$work/schema.json" "$schema"
+    echo "bin/codex-schema: wrote $schema from $version"
+    exit 0
+fi
+if cmp -s "$work/schema.json" "$schema"; then
+    echo "bin/codex-schema: $version prints the schema the daemon's types for Codex were checked against"
+    exit 0
+fi
+if NULLCODE_CODEX_SCHEMA="$work/schema.json" cargo test --locked --quiet -p nullcoded --lib \
+    codex::protocol::tests::every_message_null_code_speaks_is_held_to_codexs_schema > "$work/test" 2>&1; then
+    echo "bin/codex-schema: $version prints a schema for the messages Null Code speaks that differs from the one" \
+        "its types were checked against, but they still match it; run bin/codex-schema to record it"
+    exit 0
+fi
+echo "bin/codex-schema: the daemon's types for Codex no longer match what $version prints:" >&2
+sed -n '/the types no longer match/,/^$/p' "$work/test" >&2
+exit 1
