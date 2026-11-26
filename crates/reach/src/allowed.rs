@@ -90,7 +90,7 @@ impl Allowed {
         for program in &places.programs {
             libraries.extend(libraries_of(program)?);
         }
-        let programs = places.programs.iter().flat_map(|program| [program.clone(), real(program)]).collect();
+        let programs = places.programs.iter().flat_map(|program| on_the_way_to(program)).collect();
         let group = control_group()?;
         let mut socket = vec![places.socket.clone()];
         socket.extend(places.socket.parent().map(Path::to_owned));
@@ -254,13 +254,16 @@ fn as_at(role: &str, path: &Path, why: &str) -> String {
     format!("{role} {}: {why}", path.display())
 }
 
-/// `path` with every link in it followed, or as it is if it cannot be.
-fn real(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+/// `path`, every link the kernel reads on the way along it, and where it leads, as the observer follows each path a
+/// program names, so that a file allowed by its name is allowed however the observer finds it reached.
+fn on_the_way_to(path: &Path) -> Vec<PathBuf> {
+    let (leads_to, links) = crate::observe::walk(std::process::id() as libc::pid_t, path);
+    [path.to_owned()].into_iter().chain(links).chain([leads_to]).collect()
 }
 
-/// The shared libraries `program` is linked against, as the system's own dynamic loader finds them, both as it names
-/// them and where they really are, asked without running the program: a program built without a loader links none.
+/// The shared libraries `program` is linked against, as the system's own dynamic loader finds them, by the names it
+/// gives them and every link on the way to each, asked without running the program: a program built without a loader
+/// links none.
 fn libraries_of(program: &Path) -> io::Result<Vec<PathBuf>> {
     let Some(loader) = interpreter(&std::fs::read(program)?) else { return Ok(Vec::new()) };
     if loader != Path::new(LOADER) {
@@ -272,7 +275,7 @@ fn libraries_of(program: &Path) -> io::Result<Vec<PathBuf>> {
     })?;
     // Each line found is `name => path (address)`; the loader itself and the kernel's own library have no arrow.
     let found = listing.lines().filter_map(|line| line.split_once(" => ")?.1.rsplit_once(" (").map(|(path, _)| path));
-    Ok(found.map(PathBuf::from).chain([loader]).flat_map(|library| [real(&library), library]).collect())
+    Ok(found.map(PathBuf::from).chain([loader]).flat_map(|library| on_the_way_to(&library)).collect())
 }
 
 /// What `command` writes, once it has ended well within [`LISTING`].
@@ -410,6 +413,31 @@ mod tests {
         assert!(allowed.judge(&look("/home/user/.config")).is_some());
         let made = Reach::Path { call: "mkdir", path: plain("/home/user/.local"), looks: false };
         assert!(allowed.judge(&made).is_some());
+    }
+
+    #[test]
+    fn a_program_named_through_links_is_allowed_at_every_link_the_kernel_reads_on_the_way() {
+        let base = std::env::temp_dir().join(format!("nullcode-reach-links-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("usr/lib64")).unwrap();
+        std::os::unix::fs::symlink("usr/lib64", base.join("lib64")).unwrap();
+        std::os::unix::fs::symlink("libx.so.1.2", base.join("usr/lib64/libx.so.1")).unwrap();
+        std::fs::write(base.join("usr/lib64/libx.so.1.2"), "not a program, so it links nothing").unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let named = base.join("lib64/libx.so.1");
+        let allowed = Allowed::new(&Places {
+            home: "/home/user".into(),
+            state: "/var/state".into(),
+            socket: "/run/test/nullcoded.sock".into(),
+            folder: "/srv/project".into(),
+            programs: vec![named.clone()],
+        })
+        .unwrap();
+        let (leads_to, links) = crate::observe::walk(std::process::id() as libc::pid_t, &named);
+        std::fs::remove_dir_all(&base).unwrap();
+
+        assert_eq!(links.len(), 2, "the layout is not as the test means it: {links:?}");
+        let path = Named { written: named, leads_to, links };
+        assert_eq!(allowed.judge(&open(path)), None);
     }
 
     #[test]
