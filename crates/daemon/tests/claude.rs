@@ -546,13 +546,17 @@ fn an_adapters_stderr_is_shown_in_a_turn_it_fails_and_never_in_the_daemons_log()
 /// A Claude whose adapters are [`STAND_IN`] processes that record their options in `launches`, the first of which
 /// stops as `first` says.
 fn stand_in(launches: &Path, first: &str) -> Claude {
-    let (launches, first) = (launches.to_owned(), first.to_owned());
-    let command = move || {
+    let environment = [
+        ("PATH".into(), std::env::var_os("PATH").unwrap()),
+        ("LAUNCHES".into(), launches.into()),
+        ("FIRST".into(), first.into()),
+    ];
+    let command = || {
         let mut command = Command::new("sh");
-        command.args(["-c", STAND_IN]).env("LAUNCHES", &launches).env("FIRST", &first);
+        command.args(["-c", STAND_IN]);
         command
     };
-    Claude::spawning(command, Some(PROGRAM.to_owned()))
+    Claude::spawning(command, environment, Some(PROGRAM.to_owned()))
 }
 
 /// The agents of a daemon whose `claude` runs [`STAND_IN`] processes that record their options in `launches`.
@@ -596,7 +600,7 @@ fn a_thread_reopened_after_the_daemon_stops_resumes_its_claude_session() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_adapter_that_cannot_start_fails_each_turn_and_the_thread_still_takes_messages() {
     let path = SocketPath::new();
-    start_daemon(&path, Claude::spawning(|| Command::new("/no/such/adapter"), None));
+    start_daemon(&path, Claude::spawning(|| Command::new("/no/such/adapter"), [], None));
 
     let (thread, _) = converse(&path.0, &["First".to_owned(), "Second".to_owned()]).await;
 

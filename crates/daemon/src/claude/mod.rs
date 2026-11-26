@@ -3,14 +3,16 @@
 //! what each SDK message means for the conversation.
 
 mod adapter;
+mod switches;
 mod translate;
 
 pub use adapter::Adapter;
 
 use crate::agent::{Agent, OpenItem, Turn, TurnFailed, TurnFuture};
 use nullcode_protocol::ThreadId;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -21,24 +23,33 @@ use translate::{Step, Translator};
 /// The adapter in this repository.
 const ADAPTER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../adapters/claude/main.js");
 
-/// How the daemon reaches Claude: how it starts an adapter for a thread, and which `claude` program the SDK drives.
+/// How the daemon reaches Claude: how it starts an adapter for a thread, which `claude` program the SDK drives, and
+/// the environment `claude` is given in place of the adapter's, if it is given one.
 #[derive(Clone)]
 pub struct Claude {
     launch: Arc<dyn Fn(ThreadId) -> io::Result<Adapter> + Send + Sync>,
     program: Option<String>,
+    environment: Option<Map<String, Value>>,
 }
 
 impl Claude {
     /// Reaches Claude through the adapters `launch` makes, each driving `program`, or the SDK's own copy of
     /// `claude` if there is none.
     pub fn new(launch: impl Fn() -> io::Result<Adapter> + Send + Sync + 'static, program: Option<String>) -> Self {
-        Self { launch: Arc::new(move |_| launch()), program }
+        Self { launch: Arc::new(move |_| launch()), program, environment: None }
     }
 
-    /// Reaches Claude through adapter processes, each started from the command `command` makes and driving
-    /// `program`, or the SDK's own copy of `claude` if there is none.
-    pub fn spawning(command: impl Fn() -> Command + Send + Sync + 'static, program: Option<String>) -> Self {
-        Self { launch: Arc::new(move |thread| Adapter::spawn(&mut command(), thread)), program }
+    /// Reaches Claude through adapter processes, each started from the command `command` makes, in `environment`
+    /// without any switch that would have the adapter write what it handles anywhere, and driving `program`, or the
+    /// SDK's own copy of `claude` if there is none. `claude` keeps the switches that are its own.
+    pub fn spawning(
+        command: impl Fn() -> Command + Send + Sync + 'static,
+        environment: impl IntoIterator<Item = (OsString, OsString)>,
+        program: Option<String>,
+    ) -> Self {
+        let switches::Divided { adapter, claude } = switches::divide(environment);
+        let launch = move |thread| Adapter::spawn(command().env_clear().envs(adapter.iter().cloned()), thread);
+        Self { launch: Arc::new(launch), program, environment: claude }
     }
 
     /// The adapter in this repository, run by the `node` on `PATH`, driving the `claude` on `PATH`, whose login it
@@ -49,7 +60,7 @@ impl Claude {
             node.arg(ADAPTER);
             node
         };
-        Self::spawning(node, find_program("claude"))
+        Self::spawning(node, std::env::vars_os(), find_program("claude"))
     }
 
     /// An agent for a thread whose folder is `folder`, an absolute path that is valid UTF-8, resuming `session`, the
@@ -99,6 +110,9 @@ impl ClaudeAgent {
         }
         if let Some(session) = &self.session {
             options["resume"] = json!(session);
+        }
+        if let Some(environment) = &self.claude.environment {
+            options["env"] = Value::Object(environment.clone());
         }
         options
     }
@@ -216,5 +230,71 @@ impl Agent for ClaudeAgent {
                 outcome => outcome.map_err(|unfinished| unfinished.why),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OTHER: (&str, &str) = ("NULLCODE_TEST_OTHER", "kept");
+
+    /// Every switch, each turned on, by an example of its name.
+    fn every_switch() -> impl Iterator<Item = String> {
+        switches::ADAPTERS.iter().chain(switches::CLAUDES).map(|switch| switch.replace('*', "LOG_USER_PROMPTS"))
+    }
+
+    /// A Claude whose adapters are started in an environment that holds `PATH`, a variable that is no switch, and
+    /// `switches`, each turned on, and that prints that environment as its output.
+    fn printing_its_environment(switches: impl IntoIterator<Item = String>) -> Claude {
+        let path = ("PATH".into(), std::env::var_os("PATH").unwrap());
+        let switches = switches.into_iter().map(|name| (name.into(), "1".into()));
+        let environment = [path, (OTHER.0.into(), OTHER.1.into())].into_iter().chain(switches);
+        Claude::spawning(|| Command::new("env"), environment.collect::<Vec<_>>(), None)
+    }
+
+    fn is_switch(name: &str) -> bool {
+        switches::listed(switches::ADAPTERS, name) || switches::listed(switches::CLAUDES, name)
+    }
+
+    #[tokio::test]
+    async fn no_switch_reaches_the_adapter() {
+        let claude = printing_its_environment(every_switch());
+
+        let mut adapter = (claude.launch)(ThreadId(1)).unwrap();
+        let mut names = Vec::new();
+        while let Some(line) = adapter.line().await.unwrap() {
+            names.push(line.split_once('=').map_or(line.clone(), |(name, _)| name.to_owned()));
+        }
+
+        assert!(names.iter().any(|name| name == OTHER.0), "the rest of the environment is missing: {names:?}");
+        let reached: Vec<_> = names.iter().filter(|name| is_switch(name)).collect();
+        assert!(reached.is_empty(), "switches reached the adapter: {reached:?}");
+    }
+
+    /// The SDK starts `claude` in the adapter's environment unless it is given one, so `claude` is given one, with
+    /// its own switches and none of the adapter's, exactly when the adapter's lacks a switch that is `claude`'s.
+    #[test]
+    fn claude_keeps_its_own_switches_and_none_of_the_adapters() {
+        let options = printing_its_environment(every_switch()).agent(Path::new("/"), None).options();
+        let given = options["env"].as_object().expect("claude was not given its own switches");
+        assert_eq!(given.get(OTHER.0), Some(&json!(OTHER.1)));
+        for name in every_switch() {
+            let claudes = switches::listed(switches::CLAUDES, &name);
+            assert_eq!(given.contains_key(&name), claudes, "{name} is given to claude: {}", !claudes);
+        }
+
+        let adapters = switches::ADAPTERS.iter().map(|&name| name.to_owned());
+        let options = printing_its_environment(adapters).agent(Path::new("/"), None).options();
+        assert_eq!(options.get("env"), None, "claude was given an environment the adapter's would have done for");
+    }
+
+    #[test]
+    fn no_option_that_would_turn_on_debug_output_is_set() {
+        let claude = Claude::new(|| Err(io::Error::other("not started")), Some("/bin/claude".to_owned()));
+        let options = claude.agent(Path::new("/"), Some("session".to_owned())).options();
+
+        let set: Vec<_> = switches::OPTIONS.iter().filter(|&&option| options.get(option).is_some()).collect();
+        assert!(set.is_empty(), "set {set:?}");
     }
 }
