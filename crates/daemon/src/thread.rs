@@ -1,4 +1,5 @@
 use crate::agent::{Agent, Turn};
+use crate::store::{Journal, StoredThread};
 use nullcode_protocol::{ItemId, ItemKind, Thread as Snapshot, ThreadEvent, ThreadId};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{broadcast, mpsc};
@@ -14,10 +15,11 @@ pub struct Thread {
 }
 
 impl Thread {
-    /// Starts answering the thread's messages with `agent`. Must be called inside a Tokio runtime; the agent runs
-    /// until the thread is dropped.
-    pub fn start(id: ThreadId, agent: Box<dyn Agent>) -> Self {
-        let record = Arc::new(Record::new(Snapshot::new(id, agent.name())));
+    /// Starts answering the stored thread's messages with `agent`, first ending any turn the daemon was stopped in
+    /// the middle of. Must be called inside a Tokio runtime; the agent runs until the thread is dropped.
+    pub fn start(stored: StoredThread, agent: Box<dyn Agent>) -> Self {
+        let id = stored.thread.id;
+        let record = Arc::new(Record::open(stored));
         let (prompts, queue) = mpsc::unbounded_channel();
         tokio::spawn(answer(record.clone(), agent, queue));
         Self { id, record, prompts }
@@ -51,8 +53,9 @@ async fn answer(record: Arc<Record>, mut agent: Box<dyn Agent>, mut prompts: mps
     }
 }
 
-/// The thread as the daemon holds it, and the feed of changes to it. Every change passes through here under one
-/// lock, so a subscriber's snapshot and the events it then receives never overlap or leave a gap.
+/// The thread as the daemon holds it, its file, and the feed of changes to it. Every change passes through here
+/// under one lock, so the file records changes in the order they were made, and a subscriber's snapshot and the
+/// events it then receives never overlap or leave a gap.
 pub(crate) struct Record {
     state: Mutex<State>,
 }
@@ -60,13 +63,29 @@ pub(crate) struct Record {
 struct State {
     thread: Snapshot,
     next_item: u64,
+    journal: Journal,
     events: broadcast::Sender<ThreadEvent>,
 }
 
 impl Record {
-    fn new(thread: Snapshot) -> Self {
+    fn open(stored: StoredThread) -> Self {
+        let StoredThread { thread, next_item, journal } = stored;
         let (events, _) = broadcast::channel(EVENT_BACKLOG);
-        Self { state: Mutex::new(State { thread, next_item: 0, events }) }
+        let record = Self { state: Mutex::new(State { thread, next_item, journal, events }) };
+        record.end_interrupted_turn();
+        record
+    }
+
+    /// Completes the items and ends the turn a stopped daemon left open, so the thread can take a new message.
+    fn end_interrupted_turn(&self) {
+        let mut state = self.lock();
+        let open: Vec<ItemId> = state.thread.items.iter().filter(|item| !item.complete).map(|item| item.id).collect();
+        for item in open {
+            Self::publish_locked(&mut state, ThreadEvent::ItemCompleted { item });
+        }
+        if state.thread.turn_running {
+            Self::publish_locked(&mut state, ThreadEvent::TurnCompleted);
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -93,6 +112,9 @@ impl Record {
 
     fn publish_locked(state: &mut State, event: ThreadEvent) {
         state.thread.apply(&event);
+        // Recorded before any client hears of it, so a client never sees a change the file lacks, bar appended
+        // text the journal is still holding back.
+        state.journal.record(&event);
         // No subscribers is not a failure: the record still holds the change.
         let _ = state.events.send(event);
     }

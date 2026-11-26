@@ -1,29 +1,37 @@
 //! The Null Code daemon. It serves a thread to clients over a local socket, speaking `nullcode-protocol`, and
 //! answers the thread's messages through an [`Agent`].
 //!
-//! Every change to a thread goes through the thread's record, which applies it and hands it to each connected
-//! client in the same step. Agents report their turns through a [`Turn`], so the daemon handles every agent the
+//! Every change to a thread goes through the thread's record, which applies it, appends it to the thread's file in
+//! the [`Store`], and hands it to each connected client in the same step. Agents report their turns through a [`Turn`], so the daemon handles every agent the
 //! same way.
 
 mod agent;
 mod connection;
 mod socket;
+mod store;
 mod test_agent;
 mod thread;
 
 pub use agent::{Agent, OpenItem, Turn, TurnFuture};
 pub use socket::LocalSocket;
+pub use store::{LoadError, Store, state_directory};
 pub use test_agent::{REPLY, TestAgent};
 
-use nullcode_protocol::ThreadId;
 use std::convert::Infallible;
+use std::io;
 use std::sync::Arc;
+use store::StoredThread;
 use thread::Thread;
 
 /// Serves one thread answered by `agent` to every client that connects to `socket`, until the future is dropped,
-/// which closes the socket. Must be polled inside a multi-threaded Tokio runtime.
-pub async fn serve(socket: LocalSocket, agent: Box<dyn Agent>) -> Infallible {
-    let thread = Arc::new(Thread::start(ThreadId(1), agent));
+/// which closes the socket. The thread is the newest in `store` that `agent` answers, or a new one when there is
+/// none; the error is the failure to start a new one. Must be polled inside a multi-threaded Tokio runtime.
+pub async fn serve(socket: LocalSocket, store: Store, agent: Box<dyn Agent>) -> io::Result<Infallible> {
+    let stored = match newest_thread_of(&store, agent.name())? {
+        Some(stored) => stored,
+        None => store.create(agent.name())?,
+    };
+    let thread = Arc::new(Thread::start(stored, agent));
     loop {
         match socket.accept().await {
             Ok(stream) => {
@@ -41,4 +49,17 @@ pub async fn serve(socket: LocalSocket, agent: Box<dyn Agent>) -> Infallible {
             }
         }
     }
+}
+
+/// The newest thread in `store` that the agent named `agent` answers. A thread file that cannot be read is reported
+/// on stderr and passed over.
+fn newest_thread_of(store: &Store, agent: &str) -> io::Result<Option<StoredThread>> {
+    for id in store.thread_ids()?.into_iter().rev() {
+        match store.load(id) {
+            Ok(stored) if stored.thread.agent == agent => return Ok(Some(stored)),
+            Ok(_) => {}
+            Err(error) => eprintln!("nullcoded: {error}"),
+        }
+    }
+    Ok(None)
 }

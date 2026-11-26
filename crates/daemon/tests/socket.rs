@@ -3,7 +3,8 @@
 use nullcode_protocol::{
     ClientMessage, DaemonMessage, Hello, Item, ItemId, ItemKind, Thread, ThreadEvent, ThreadId, decode, encode,
 };
-use nullcoded::{LocalSocket, REPLY, TestAgent, serve};
+use nullcoded::{Agent, LocalSocket, REPLY, Store, TestAgent, serve};
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -25,6 +26,11 @@ impl SocketPath {
         ));
         Self(directory.join("nullcoded.sock"))
     }
+
+    /// The daemon's state directory, beside the socket.
+    fn state(&self) -> PathBuf {
+        self.0.parent().unwrap().join("state")
+    }
 }
 
 impl Drop for SocketPath {
@@ -36,7 +42,37 @@ impl Drop for SocketPath {
 /// Serves a daemon whose test agent waits `piece_delay` before each piece, until the test's runtime ends.
 fn start_daemon(path: &Path, piece_delay: Duration) {
     let socket = LocalSocket::bind(path).expect("bind the socket");
-    tokio::spawn(serve(socket, Box::new(TestAgent::new(piece_delay))));
+    let store = Store::open(&path.parent().unwrap().join("state")).expect("open the state");
+    tokio::spawn(serve(socket, store, Box::new(TestAgent::new(piece_delay))));
+}
+
+/// A daemon in a runtime of its own, so that ending the run ends everything the daemon started, as the end of its
+/// process would.
+struct Run {
+    runtime: tokio::runtime::Runtime,
+    store: Store,
+}
+
+impl Run {
+    fn start(path: &SocketPath, agent: impl Agent) -> Self {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let store = Store::open(&path.state()).expect("open the state");
+        let socket = runtime.block_on(async { LocalSocket::bind(&path.0) }).expect("bind the socket");
+        runtime.spawn(serve(socket, store.clone(), Box::new(agent)));
+        Self { runtime, store }
+    }
+
+    fn block_on<F: Future>(&self, future: F) -> F::Output {
+        self.runtime.block_on(future)
+    }
+
+    /// Stops the daemon as a signal does: what it held back is written, and the disk has it all.
+    fn stop(self) {
+        self.store.close();
+    }
+
+    /// Ends the daemon as `kill -9` does: what it held back is lost, and only what it had written stays.
+    fn kill(self) {}
 }
 
 struct Client {
@@ -201,4 +237,91 @@ async fn the_daemon_listens_at_a_socket_in_a_directory_others_can_enter() {
 
     let (_client, thread) = Client::join(&path.0).await;
     assert_eq!(thread, Thread::new(thread.id, "Test agent"));
+}
+
+#[test]
+fn a_conversation_comes_back_whole_after_the_daemon_stops_and_its_next_items_take_new_ids() {
+    let path = SocketPath::new();
+    let first = Run::start(&path, TestAgent::new(Duration::ZERO));
+    let before = first.block_on(async {
+        let (mut client, mut thread) = Client::join(&path.0).await;
+        for text in ["One", "Two"] {
+            client.send(ClientMessage::Send { thread: thread.id, text: text.to_owned() }).await;
+            for event in client.events_until_turn_completes(thread.id).await {
+                thread.apply(&event);
+            }
+        }
+        thread
+    });
+    first.stop();
+
+    let second = Run::start(&path, TestAgent::new(Duration::ZERO));
+    let (after, started) = second.block_on(async {
+        let (mut client, thread) = Client::join(&path.0).await;
+        client.send(ClientMessage::Send { thread: thread.id, text: "Three".to_owned() }).await;
+        let events = client.events_until_turn_completes(thread.id).await;
+        let started: Vec<ItemId> = events
+            .iter()
+            .filter_map(|event| match event {
+                ThreadEvent::ItemStarted { item, .. } => Some(*item),
+                _ => None,
+            })
+            .collect();
+        (thread, started)
+    });
+
+    assert_eq!(before.items.len(), 4, "the first run did not hold two exchanges: {before:?}");
+    assert_eq!(after, before);
+    assert_eq!(started, [ItemId(4), ItemId(5)]);
+}
+
+#[test]
+fn a_daemon_killed_mid_reply_comes_back_with_the_turn_ended_and_what_it_wrote_kept_and_answers_again() {
+    let path = SocketPath::new();
+    let first = Run::start(&path, TestAgent::new(Duration::from_millis(40)));
+    first.block_on(async {
+        let (mut client, thread) = Client::join(&path.0).await;
+        client.send(ClientMessage::Send { thread: thread.id, text: "Hi".to_owned() }).await;
+        // Well past the first second of the reply, which the daemon writes while the rest streams.
+        let mut pieces = 0;
+        while pieces < 35 {
+            if let Some(DaemonMessage::Event { event: ThreadEvent::TextAppended { .. }, .. }) = client.message().await {
+                pieces += 1;
+            }
+        }
+    });
+    first.kill();
+
+    let second = Run::start(&path, TestAgent::new(Duration::ZERO));
+    let (recovered, answered) = second.block_on(async {
+        let (mut client, mut thread) = Client::join(&path.0).await;
+        let recovered = thread.clone();
+        client.send(ClientMessage::Send { thread: thread.id, text: "Again".to_owned() }).await;
+        for event in client.events_until_turn_completes(thread.id).await {
+            thread.apply(&event);
+        }
+        (recovered, thread)
+    });
+
+    assert!(!recovered.turn_running, "the cut-off turn is still running: {recovered:?}");
+    assert!(recovered.items.iter().all(|item| item.complete), "an item is still open: {recovered:?}");
+    let cut = &recovered.items[1].text;
+    assert!(!cut.is_empty() && cut.len() < REPLY.len() && REPLY.starts_with(cut.as_str()), "the reply kept: {cut:?}");
+    assert_eq!(answered.items.len(), 4);
+    assert_eq!(answered.items[3].text, REPLY);
+}
+
+#[test]
+fn a_thread_file_the_daemon_cannot_read_is_left_as_it_is_and_a_new_thread_is_served() {
+    let path = SocketPath::new();
+    let threads = path.state().join("threads");
+    std::fs::create_dir_all(&threads).unwrap();
+    let contents = "{\"format\":\"nullcode-thread\",\"version\":99,\"id\":1,\"agent\":\"Test agent\"}\n";
+    std::fs::write(threads.join("1.jsonl"), contents).unwrap();
+
+    let run = Run::start(&path, TestAgent::new(Duration::ZERO));
+    let (_client, thread) = run.block_on(Client::join(&path.0));
+
+    assert_eq!(thread, Thread::new(ThreadId(2), "Test agent"));
+    assert_eq!(std::fs::read_to_string(threads.join("1.jsonl")).unwrap(), contents);
 }
