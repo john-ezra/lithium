@@ -136,10 +136,12 @@ const NOTHING_OF_THE_SYSTEM: &[&str] = &[
 
 /// What `line`, which the adapter wrote between turns, means.
 pub fn between(line: &str) -> Between {
-    let Ok(Kind { kind, subtype, summary, skip_transcript }) = serde_json::from_str(line) else {
+    let Ok(Kind { kind, subtype, summary, skip_transcript, parent_tool_use_id }) = serde_json::from_str(line) else {
         return Between::Unknown("a line that is not a message".to_owned());
     };
     match (kind.as_str(), subtype.as_deref()) {
+        // A subagent's, which is part of a task of Claude's, as the conversation shows nothing of it.
+        _ if parent_tool_use_id.is_some() => Between::Nothing,
         ("system", Some("init")) => Between::Turn,
         ("system", Some("task_notification")) => match summary.filter(|summary| !summary.trim().is_empty()) {
             // A task Claude is never told of does not wake it.
@@ -168,6 +170,8 @@ struct Kind {
     summary: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     skip_transcript: Option<bool>,
+    #[serde(default, deserialize_with = "lenient")]
+    parent_tool_use_id: Option<String>,
 }
 
 /// The translation of one turn: feed it each line the adapter writes, in order.
@@ -1180,8 +1184,10 @@ mod tests {
     #[test]
     fn each_kind_of_line_between_turns_means_a_turn_a_reason_a_failure_or_nothing() {
         let notification = |fields: serde_json::Value| {
-            let mut line = json!({"type": "system", "subtype": "task_notification", "task_id": "b1",
-                "status": "completed", "output_file": "/tmp/b1.output", "summary": "Background command \"Wait\" completed"});
+            let mut line = json!({
+                "type": "system", "subtype": "task_notification", "task_id": "b1", "status": "completed",
+                "output_file": "/tmp/b1.output", "summary": "Background command \"Wait\" completed"
+            });
             line.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
             line
         };
@@ -1196,6 +1202,15 @@ mod tests {
         ];
         for line in turn {
             assert_eq!(between(&line.to_string()), Between::Turn, "{line}");
+        }
+        // A subagent works inside a tool call, so its messages are part of a task, which may run between turns.
+        let subagent = [
+            json!({"type": "stream_event", "parent_tool_use_id": "task", "event": {"type": "message_start"}}),
+            json!({"type": "assistant", "parent_tool_use_id": "task", "message": {"id": "m", "content": []}}),
+            json!({"type": "user", "parent_tool_use_id": "task", "message": {"role": "user", "content": "Go on"}}),
+        ];
+        for line in subagent {
+            assert_eq!(between(&line.to_string()), Between::Nothing, "{line}");
         }
         let notified = Between::Notified("Background command \"Wait\" completed".to_owned());
         assert_eq!(between(&notification(json!({})).to_string()), notified);
