@@ -126,8 +126,10 @@ impl ClaudeAgent {
             let steps = match translator.read(&line) {
                 Ok(steps) => steps,
                 Err(error) => {
+                    // Only where and how, since serde's own message can quote the line.
+                    let (kind, column) = (error.classify(), error.column());
                     eprintln!(
-                        "nullcoded: skipped a line from Claude's adapter that is not a message ({error}): {line}"
+                        "nullcoded: skipped a line from Claude's adapter that is not a message ({kind:?} at {column})"
                     );
                     continue;
                 }

@@ -17,8 +17,8 @@ pub struct Adapter {
 }
 
 impl Adapter {
-    /// Starts `command` as the adapter, with its input and output piped to the daemon and its diagnostics going
-    /// to the daemon's own stderr.
+    /// Starts `command` as the adapter, with its input and output piped to the daemon. Its stderr is the daemon's,
+    /// where the adapter itself writes nothing, so that Node's report of a crash still reaches the daemon's log.
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
         let mut process =
             command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true).spawn()?;
@@ -60,9 +60,7 @@ impl Adapter {
         };
         match tokio::time::timeout(EXIT_GRACE, process.wait()).await {
             Ok(Ok(status)) => {
-                format!(
-                    "Claude's adapter stopped ({status}) before the turn finished; the daemon's log says what it last said."
-                )
+                format!("Claude's adapter stopped ({status}) before the turn finished.")
             }
             Ok(Err(error)) => {
                 format!("Claude's adapter stopped before the turn finished, and cannot be asked why: {error}")

@@ -41,22 +41,25 @@ test("the options and every message reach the SDK whole, and each message it yie
   );
 });
 
-test("a failure of the SDK is reported as one line and ends the adapter", async () => {
-  const { code, stdout } = await run([JSON.stringify(options), JSON.stringify(message("throw"))]);
+// The adapter's stderr is the daemon's log, which holds no conversation content.
+test("a failure of the SDK is reported as one line, logs nothing, and ends the adapter", async () => {
+  const { code, stdout, stderr } = await run([JSON.stringify(options), JSON.stringify(message("throw"))]);
 
   const lines = stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
   assert.notEqual(code, 0);
   assert.equal(lines.at(-1).type, "adapter_error");
   assert.match(lines.at(-1).message, /the stand-in SDK failed/);
+  assert.equal(stderr, "");
 });
 
-test("a line that is not JSON is reported as one line and ends the adapter", async () => {
-  const { code, stdout } = await run([JSON.stringify(options), "{not json"]);
+test("a line that is not JSON is reported, without what it held, as one line and ends the adapter", async () => {
+  const { code, stdout, stderr } = await run([JSON.stringify(options), "{a secret that is not json"]);
 
   const lines = stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
   assert.notEqual(code, 0);
   assert.equal(lines.at(-1).type, "adapter_error");
-  assert.match(lines.at(-1).message, /\{not json/);
+  assert.match(lines.at(-1).message, /not a line of JSON/);
+  assert.doesNotMatch(stdout + stderr, /secret/);
 });
 
 test("an adapter whose input closes before any options ends quietly", async () => {
