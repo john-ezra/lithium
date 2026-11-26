@@ -141,9 +141,10 @@ async fn run(
                 };
             }
             () = stopped => {
+                // The agent ends as its future is dropped, which for one with a program of its own takes time.
                 return Ending::Interrupted(format!(
                     "You interrupted this turn. The agent had not stopped {} seconds after being asked, so the daemon \
-                     ended it.",
+                     ended the turn without it, and is stopping the agent.",
                     STOP_WITHIN.as_secs()
                 ));
             }
@@ -389,7 +390,7 @@ mod tests {
         let conversation: Vec<_> =
             conversation.iter().map(|item| (item.kind, item.text.as_str(), item.state)).collect();
         let why = "You interrupted this turn. The agent had not stopped 5 seconds after being asked, so the daemon \
-                   ended it.";
+                   ended the turn without it, and is stopping the agent.";
         assert_eq!(
             conversation,
             [

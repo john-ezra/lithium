@@ -1,18 +1,21 @@
+use super::group::{self, Groups};
 use nullcode_protocol::ThreadId;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStderr, Command};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-/// How long an adapter whose output has ended gets to exit, and to finish its stderr, before it is killed.
+/// How long an adapter whose output has ended gets to exit, and to finish its stderr, before it is ended, and how long
+/// what it wrote is read after it has exited.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 
 /// The most of the end of an adapter's stderr the daemon keeps, to say why the adapter failed.
@@ -28,31 +31,55 @@ pub struct Adapter {
 }
 
 /// An adapter's process, the leader of a process group of its own, and the end of what it has written to its
-/// stderr. The group is ended when the adapter stops or is dropped, so that nothing the adapter started, such as
-/// `claude` or a tool it runs, outlives it, unless it has left the group.
+/// stderr. The group is ended when the adapter exits, stops, or is dropped, so that nothing the adapter started,
+/// such as `claude` or a tool it runs, outlives it, as [`group`](super::group) says.
 struct Process {
-    child: Child,
+    /// `None` once handed to its ending.
+    child: Option<Child>,
     /// The adapter's own id, which is the group's.
-    group: libc::pid_t,
+    leader: libc::pid_t,
+    groups: Groups,
+    /// Notes each child of the daemon's that exits, so that the adapter's exit is noticed while its output is still
+    /// held open, as by a process it started.
+    exits: Signal,
     stderr: Arc<Mutex<Tail>>,
     reading: JoinHandle<()>,
+    /// How the adapter ended, once its group has been ended and it has been reaped.
+    ended: Option<Ended>,
+}
+
+struct Ended {
+    /// Whether the adapter had exited by itself before its group was ended.
+    by_itself: bool,
+    status: io::Result<ExitStatus>,
+    /// Until when what the adapter wrote before it ended is read, since a process that left its group could hold
+    /// its output open for ever.
+    reading_until: Instant,
 }
 
 impl Process {
-    /// Kills every process left in the adapter's group.
-    fn end_group(&self) {
-        // SAFETY: kill takes two integers and touches no memory. It is called before the adapter is reaped, while
-        // the group's id is surely the adapter's, or just after, when the id stays taken while any process of the
-        // group is left, and the system hands out ids in turn, so one freed a moment before is not yet reused.
-        unsafe { libc::kill(-self.group, libc::SIGKILL) };
+    /// Returns once the adapter has exited, leaving it unreaped.
+    async fn exits(&mut self) {
+        while !group::exited(self.leader) {
+            if self.exits.recv().await.is_none() {
+                return std::future::pending().await;
+            }
+        }
+    }
+
+    /// Ends the adapter's group, and reaps the adapter.
+    async fn end(&mut self, by_itself: bool) {
+        let child = self.child.as_mut().expect("an adapter is ended once");
+        let status = self.groups.end_and_reap(child).await;
+        self.child = None;
+        self.ended = Some(Ended { by_itself, status, reading_until: Instant::now() + EXIT_GRACE });
     }
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
-        // Once reaped, the adapter's group was ended as it was.
-        if self.child.id().is_some() {
-            self.end_group();
+        if let Some(child) = self.child.take() {
+            self.groups.end_later(child);
         }
         // A process that left the group could hold the adapter's stderr open.
         self.reading.abort();
@@ -60,10 +87,13 @@ impl Drop for Process {
 }
 
 impl Adapter {
-    /// Starts `command` as the adapter of `thread`, with its input and output piped to the daemon. Its stderr may
-    /// quote the conversation, so it never reaches the daemon's: the daemon keeps the end of it, to say why the
-    /// adapter failed, and logs only that the adapter wrote there.
-    pub(crate) fn spawn(command: &mut Command, thread: ThreadId) -> io::Result<Self> {
+    /// Starts `command` as the adapter of `thread`, with its input and output piped to the daemon, in a process
+    /// group of its own, which `groups` holds. Its stderr may quote the conversation, so it never reaches the
+    /// daemon's: the daemon keeps the end of it, to say why the adapter failed, and logs only that the adapter wrote
+    /// there.
+    pub(crate) fn spawn(command: &mut Command, thread: ThreadId, groups: &Groups) -> io::Result<Self> {
+        // Made first, so that no exit goes unnoticed.
+        let exits = signal(SignalKind::child())?;
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -71,18 +101,20 @@ impl Adapter {
             .process_group(0)
             .kill_on_drop(true)
             .spawn()?;
-        let group = child.id().expect("a process just started is unreaped") as libc::pid_t;
+        let leader = child.id().expect("a process just started is unreaped") as libc::pid_t;
+        groups.started(leader);
         let (Some(input), Some(output), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
             unreachable!("all three were asked to be piped");
         };
         let tail = Arc::default();
         let reading = tokio::spawn(keep_the_end(stderr, thread, Arc::clone(&tail)));
+        let groups = groups.clone();
         Ok(Self {
             input: Box::new(input),
             output: BufReader::new(Box::new(output) as Box<_>).lines(),
             unread: VecDeque::new(),
-            process: Some(Process { child, group, stderr: tail, reading }),
+            process: Some(Process { child: Some(child), leader, groups, exits, stderr: tail, reading, ended: None }),
         })
     }
 
@@ -107,11 +139,23 @@ impl Adapter {
         self.input.flush().await
     }
 
-    /// The next line the adapter wrote, or `None` once its output has ended.
+    /// The next line the adapter wrote, or `None` once its output has ended, or once it has exited and what it wrote
+    /// before has been read.
     pub(crate) async fn line(&mut self) -> io::Result<Option<String>> {
-        match self.unread.pop_front() {
-            Some(line) => Ok(Some(line)),
-            None => self.output.next_line().await,
+        loop {
+            if let Some(line) = self.unread.pop_front() {
+                return Ok(Some(line));
+            }
+            let Some(process) = &mut self.process else {
+                return self.output.next_line().await;
+            };
+            if let Some(ended) = &process.ended {
+                return tokio::time::timeout_at(ended.reading_until, self.output.next_line()).await.unwrap_or(Ok(None));
+            }
+            tokio::select! {
+                line = self.output.next_line() => return line,
+                () = process.exits() => process.end(true).await,
+            }
         }
     }
 
@@ -134,24 +178,28 @@ impl Adapter {
     }
 
     /// Why the adapter stopped, in words for the user: `reported`, the reason it gave, or else what its exit says,
-    /// then the end of what it wrote to its stderr, if it wrote anything.
+    /// then the end of what it wrote to its stderr, if it wrote anything. An adapter that has not exited within a
+    /// moment of being asked is ended.
     pub(crate) async fn stopped(&mut self, reported: Option<String>) -> String {
         let Some(process) = &mut self.process else {
             return reported.unwrap_or_else(|| "Claude's adapter stopped before the turn finished.".to_owned());
         };
         let deadline = Instant::now() + EXIT_GRACE;
-        let exited = tokio::time::timeout_at(deadline, process.child.wait()).await;
-        if exited.is_ok() {
-            process.end_group();
+        if process.ended.is_none() {
+            let by_itself = tokio::time::timeout_at(deadline, process.exits()).await.is_ok();
+            process.end(by_itself).await;
         }
-        let why = reported.unwrap_or_else(|| match exited {
-            Ok(Ok(status)) => format!("Claude's adapter stopped ({status}) before the turn finished."),
-            Ok(Err(error)) => {
+        let ended = process.ended.as_ref().expect("the adapter was just ended");
+        let why = reported.unwrap_or_else(|| match (ended.by_itself, &ended.status) {
+            (true, Ok(status)) => format!("Claude's adapter stopped ({status}) before the turn finished."),
+            (true, Err(error)) => {
                 format!("Claude's adapter stopped before the turn finished, and cannot be asked why: {error}")
             }
-            Err(_) => "Claude's adapter closed its output before the turn finished.".to_owned(),
+            (false, _) => "Claude's adapter closed its output before the turn finished.".to_owned(),
         });
-        let _ = tokio::time::timeout_at(deadline, &mut process.reading).await;
+        let _ =
+            tokio::time::timeout_at(deadline.max(Instant::now() + Duration::from_millis(100)), &mut process.reading)
+                .await;
         match process.stderr.lock().expect("the tail is only ever appended to").text() {
             Some(tail) => format!("{why} The end of what it wrote to stderr:\n{tail}"),
             None => why,

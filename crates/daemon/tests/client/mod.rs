@@ -70,6 +70,13 @@ impl Run {
         self.store.close();
     }
 
+    /// Stops the daemon as [`Self::stop`] does, waiting for `stopping` before the end, as a daemon waits for its
+    /// agents to end their programs.
+    pub fn stop_after(self, stopping: impl Future) {
+        self.store.close();
+        self.runtime.block_on(stopping);
+    }
+
     /// Ends the daemon as `kill -9` does: what it held back is lost, and only what it had written stays.
     pub fn kill(self) {}
 }

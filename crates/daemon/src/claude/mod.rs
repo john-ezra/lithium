@@ -3,9 +3,11 @@
 //! what each SDK message means for the conversation.
 
 mod adapter;
+mod group;
 mod translate;
 
 pub use adapter::Adapter;
+use group::Groups;
 
 use crate::agent::{Agent, FromUser, OpenItem, Turn, TurnFailed, TurnFuture};
 use nullcode_protocol::{Answer, ThreadId};
@@ -41,13 +43,14 @@ pub struct Claude {
     launch: Arc<dyn Fn(ThreadId) -> io::Result<Adapter> + Send + Sync>,
     program: Option<String>,
     environment: Option<Map<String, Value>>,
+    groups: Groups,
 }
 
 impl Claude {
     /// Reaches Claude through the adapters `launch` makes, each driving `program`, or the SDK's own copy of
     /// `claude` if there is none, in the environment the adapter has.
     pub fn new(launch: impl Fn() -> io::Result<Adapter> + Send + Sync + 'static, program: Option<String>) -> Self {
-        Self { launch: Arc::new(move |_| launch()), program, environment: None }
+        Self { launch: Arc::new(move |_| launch()), program, environment: None, groups: Groups::default() }
     }
 
     /// Reaches Claude through adapter processes, each started from the command `command` makes with only the
@@ -64,11 +67,22 @@ impl Claude {
             .filter(|(name, _)| ADAPTER_ENVIRONMENT.iter().any(|kept| name == kept))
             .cloned()
             .collect();
-        let launch = move |thread| Adapter::spawn(command().env_clear().envs(adapters.iter().cloned()), thread);
+        let groups = Groups::default();
+        let launch = {
+            let groups = groups.clone();
+            move |thread| Adapter::spawn(command().env_clear().envs(adapters.iter().cloned()), thread, &groups)
+        };
         // As Node reads an environment that is not UTF-8.
         let claudes =
             environment.iter().map(|(name, value)| (name.to_string_lossy().into(), value.to_string_lossy().into()));
-        Self { launch: Arc::new(launch), program, environment: Some(claudes.collect()) }
+        Self { launch: Arc::new(launch), program, environment: Some(claudes.collect()), groups }
+    }
+
+    /// Ends every adapter this Claude started that is still running, and everything those started, asking them
+    /// first, and returns once they and every adapter already being ended have. A daemon that stops waits for it, so
+    /// that nothing outlives it.
+    pub async fn stop(&self) {
+        self.groups.stop().await;
     }
 
     /// The adapter in this repository, run by the `node` on `PATH`, driving the `claude` on `PATH`, whose login it

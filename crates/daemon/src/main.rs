@@ -30,8 +30,9 @@ async fn main() -> ExitCode {
         eprintln!("nullcoded: cannot watch for signals");
         return ExitCode::FAILURE;
     };
+    let claude = Claude::installed();
     tokio::select! {
-        result = serve(socket, store.clone(), agents()) => {
+        result = serve(socket, store.clone(), agents(&claude)) => {
             let Err(error) = result;
             eprintln!("nullcoded: cannot read the stored threads: {error}");
             return ExitCode::FAILURE;
@@ -40,14 +41,15 @@ async fn main() -> ExitCode {
         _ = terminate.recv() => {}
     }
     store.close();
+    claude.stop().await;
     eprintln!("nullcoded: stopped");
     ExitCode::SUCCESS
 }
 
 /// The agents a client can start threads on, by name, the first also for a client that names none. Each provider is
 /// registered here and nowhere else.
-fn agents() -> Agents {
-    let claude = Claude::installed();
+fn agents(claude: &Claude) -> Agents {
+    let claude = claude.clone();
     Agents::new()
         .register("claude", move |folder, session| Box::new(claude.agent(folder, session)))
         .register("test", |_, _| Box::new(TestAgent::default()))
