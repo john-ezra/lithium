@@ -5,7 +5,9 @@
 //! connection. After that the client sends [`ClientMessage`]s. A [`ClientMessage::Start`] asks for a new thread
 //! and a [`ClientMessage::Open`] for one the daemon already has, and the daemon answers either with the thread as
 //! [`DaemonMessage::Opened`], then a [`DaemonMessage::Event`] for each change to it; applying those events in order
-//! with [`Thread::apply`] keeps a copy of the thread equal to the daemon's. A reply streams as
+//! with [`Thread::apply`] keeps a copy of the thread equal to the daemon's. A message the user sends waits in
+//! [`Thread::waiting`] until the turns before it complete, and joins the conversation when its own turn starts, so
+//! every client sees it from the moment it is sent. A reply streams as
 //! [`ThreadEvent::TextAppended`] changes to its item, never as copies of the whole item. An image or a large output
 //! reaches an item as an [`Attachment`] that refers to content the daemon keeps once, by the content's hash. The
 //! daemon may send a fresh [`DaemonMessage::Snapshot`] of a thread at any time, which replaces the client's copy.
@@ -28,7 +30,7 @@ pub use log::log_panics_by_place_only;
 use serde::{Deserialize, Serialize};
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,8 +60,8 @@ pub enum ClientMessage {
     /// Follows the thread the daemon has as `thread`, as a start follows the thread it starts. A connection follows
     /// a thread once: opening one it already follows is refused, and its events go on arriving once each.
     Open { thread: ThreadId },
-    /// Adds the user's message to the thread and starts a turn to answer it. A message sent while a turn runs gets
-    /// its own turn once the earlier ones complete.
+    /// Adds the user's message to the thread, where it waits for the turns before it, and then gets a turn of its
+    /// own to answer it.
     Send { thread: ThreadId, text: String },
 }
 
@@ -85,17 +87,39 @@ pub enum DaemonMessage {
     },
 }
 
-/// A change to a thread. A turn starts, items start, receive appended text and attachments, and complete or fail,
-/// and the turn completes.
+/// A change to a thread. The user's message waits, and its turn starts; items start, receive appended text and
+/// attachments, and complete or fail; and the turn completes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ThreadEvent {
-    TurnStarted,
-    ItemStarted { item: ItemId, kind: ItemKind, text: String },
-    TextAppended { item: ItemId, text: String },
-    AttachmentAdded { item: ItemId, attachment: Attachment },
-    ItemCompleted { item: ItemId },
-    ItemFailed { item: ItemId },
+    /// The user sent a message, which waits in [`Thread::waiting`] until the turns before it complete.
+    MessageWaiting {
+        item: ItemId,
+        text: String,
+    },
+    /// The turn that answers the waiting message `message` starts, and the message joins the conversation.
+    TurnStarted {
+        message: ItemId,
+    },
+    ItemStarted {
+        item: ItemId,
+        kind: ItemKind,
+        text: String,
+    },
+    TextAppended {
+        item: ItemId,
+        text: String,
+    },
+    AttachmentAdded {
+        item: ItemId,
+        attachment: Attachment,
+    },
+    ItemCompleted {
+        item: ItemId,
+    },
+    ItemFailed {
+        item: ItemId,
+    },
     TurnCompleted,
 }
 
@@ -116,9 +140,20 @@ pub struct Thread {
     pub agent: String,
     /// The absolute path, on the daemon's machine, of the folder the agent works in.
     pub folder: String,
-    /// In the order they started.
+    /// The conversation, in the order its items started.
     pub items: Vec<Item>,
-    pub turn_running: bool,
+    /// The messages the user sent that wait for the turns before them, oldest first.
+    pub waiting: Vec<WaitingMessage>,
+    /// The message whose turn is running, if a turn is.
+    pub running_turn: Option<ItemId>,
+}
+
+/// A message the user sent that waits for its turn. It keeps its id when it joins the conversation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingMessage {
+    pub id: ItemId,
+    /// Exactly as typed.
+    pub text: String,
 }
 
 /// One entry in a thread's conversation.
@@ -147,7 +182,7 @@ pub enum ItemState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemKind {
-    /// What the user typed, exactly as typed.
+    /// What the user typed, exactly as typed. It joins the conversation complete, when its turn starts.
     UserMessage,
     /// The agent's reply, in Markdown.
     AssistantText,
@@ -162,14 +197,37 @@ pub enum ItemKind {
 
 impl Thread {
     pub fn new(id: ThreadId, agent: impl Into<String>, folder: impl Into<String>) -> Self {
-        Self { id, agent: agent.into(), folder: folder.into(), items: Vec::new(), turn_running: false }
+        Self {
+            id,
+            agent: agent.into(),
+            folder: folder.into(),
+            items: Vec::new(),
+            waiting: Vec::new(),
+            running_turn: None,
+        }
     }
 
-    /// Changes the thread as `event` says. An event naming an item the thread lacks changes nothing.
+    /// Changes the thread as `event` says. An event naming an item the thread lacks changes nothing, bar a turn
+    /// that starts for a message that is not waiting, which still runs.
     pub fn apply(&mut self, event: &ThreadEvent) {
         match event {
-            ThreadEvent::TurnStarted => self.turn_running = true,
-            ThreadEvent::TurnCompleted => self.turn_running = false,
+            ThreadEvent::MessageWaiting { item, text } => {
+                self.waiting.push(WaitingMessage { id: *item, text: text.clone() });
+            }
+            ThreadEvent::TurnStarted { message } => {
+                self.running_turn = Some(*message);
+                if let Some(position) = self.waiting.iter().position(|waiting| waiting.id == *message) {
+                    let WaitingMessage { id, text } = self.waiting.remove(position);
+                    self.items.push(Item {
+                        id,
+                        kind: ItemKind::UserMessage,
+                        text,
+                        attachments: Vec::new(),
+                        state: ItemState::Complete,
+                    });
+                }
+            }
+            ThreadEvent::TurnCompleted => self.running_turn = None,
             ThreadEvent::ItemStarted { item, kind, text } => {
                 self.items.push(Item {
                     id: *item,

@@ -70,16 +70,14 @@ pub struct Turn {
 pub struct OpenItem(ItemId);
 
 impl Turn {
-    /// Starts the turn that answers the user's `prompt`, which it adds to the thread.
-    pub(crate) fn begin(record: Arc<Record>, store: Store, prompt: &str) -> Self {
-        record.publish(ThreadEvent::TurnStarted);
-        let message = record.start_item(ItemKind::UserMessage, prompt.to_owned());
-        record.publish(ThreadEvent::ItemCompleted { item: message });
+    /// Starts the turn that answers the waiting message `message`, which joins the conversation.
+    pub(crate) fn begin(record: Arc<Record>, store: Store, message: ItemId) -> Self {
+        record.publish(ThreadEvent::TurnStarted { message });
         Self { record, store, open: Vec::new() }
     }
 
     /// The turn a daemon that stopped left running in the thread, with the items it left open, if there is one.
-    pub(crate) fn interrupted(record: Arc<Record>, store: Store) -> Option<Self> {
+    pub(crate) fn left_running(record: Arc<Record>, store: Store) -> Option<Self> {
         let open = record.running_turns_open_items()?;
         Some(Self { record, store, open })
     }

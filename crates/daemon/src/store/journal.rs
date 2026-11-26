@@ -335,9 +335,8 @@ mod tests {
     fn exchange(first: u64, prompt: &str, pieces: &[&str]) -> Vec<ThreadEvent> {
         let (message, reply) = (ItemId(first), ItemId(first + 1));
         let mut events = vec![
-            ThreadEvent::TurnStarted,
-            ThreadEvent::ItemStarted { item: message, kind: ItemKind::UserMessage, text: prompt.to_owned() },
-            ThreadEvent::ItemCompleted { item: message },
+            ThreadEvent::MessageWaiting { item: message, text: prompt.to_owned() },
+            ThreadEvent::TurnStarted { message },
             ThreadEvent::ItemStarted { item: reply, kind: ItemKind::AssistantText, text: String::new() },
         ];
         events.extend(pieces.iter().map(|piece| appended(reply.0, piece)));
@@ -399,8 +398,8 @@ mod tests {
     async fn whole_lines_a_failed_write_landed_stay_in_the_file_when_the_next_attempt_fails() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let turn_started = "{\"type\":\"turn_started\"}\n".len();
-        let faults = vec![Fault::Refused, Fault::CutShort(turn_started + 5), Fault::Refused];
+        let waiting = "{\"type\":\"message_waiting\",\"item\":0,\"text\":\"One\"}\n".len();
+        let faults = vec![Fault::Refused, Fault::CutShort(waiting + 5), Fault::Refused];
         let (journal, _shared) = failing_journal(&directory, &store, faults);
         let events = exchange(0, "One", &[]);
 

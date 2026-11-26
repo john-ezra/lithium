@@ -78,7 +78,7 @@ fn after_one_exchange(thread: &Thread, message: &str) -> Thread {
             item(0, ItemKind::UserMessage, message, Complete),
             item(1, ItemKind::AssistantText, REPLY, Complete),
         ],
-        turn_running: false,
+        running_turn: None,
         ..thread.clone()
     }
 }
@@ -93,15 +93,14 @@ async fn a_message_gets_a_turn_whose_reply_streams_as_appended_pieces() {
     client.send(ClientMessage::Send { thread: thread.id, text: "Hi there".to_owned() }).await;
     let events = client.events_until_turn_completes(thread.id).await;
 
-    let [first, user_started, user_completed, reply_started, pieces @ .., reply_completed, last] = &events[..] else {
+    let [waiting, first, reply_started, pieces @ .., reply_completed, last] = &events[..] else {
         panic!("too few events: {events:?}");
     };
     assert_eq!(
-        [first, user_started, user_completed, reply_started, reply_completed, last],
+        [waiting, first, reply_started, reply_completed, last],
         [
-            &ThreadEvent::TurnStarted,
-            &ThreadEvent::ItemStarted { item: ItemId(0), kind: ItemKind::UserMessage, text: "Hi there".to_owned() },
-            &ThreadEvent::ItemCompleted { item: ItemId(0) },
+            &ThreadEvent::MessageWaiting { item: ItemId(0), text: "Hi there".to_owned() },
+            &ThreadEvent::TurnStarted { message: ItemId(0) },
             &ThreadEvent::ItemStarted { item: ItemId(1), kind: ItemKind::AssistantText, text: String::new() },
             &ThreadEvent::ItemCompleted { item: ItemId(1) },
             &ThreadEvent::TurnCompleted,
@@ -116,6 +115,97 @@ async fn a_message_gets_a_turn_whose_reply_streams_as_appended_pieces() {
         .collect();
     assert!(appended.len() > 1, "the reply arrived in one piece");
     assert_eq!(appended.concat(), REPLY);
+}
+
+/// Reads `thread`'s events on `client`, applying each, until no turn runs and no message waits.
+async fn settle(client: &mut Client, thread: &mut Thread) {
+    while thread.running_turn.is_some() || !thread.waiting.is_empty() {
+        match client.message().await {
+            Some(DaemonMessage::Event { event, .. }) => thread.apply(&event),
+            other => panic!("expected an event, got {other:?}"),
+        }
+    }
+}
+
+/// Reads `thread`'s events on `client`, applying each, until `until` holds of it.
+async fn follow_until(client: &mut Client, thread: &mut Thread, until: impl Fn(&Thread) -> bool) {
+    while !until(thread) {
+        match client.message().await {
+            Some(DaemonMessage::Event { event, .. }) => thread.apply(&event),
+            other => panic!("expected an event, got {other:?}"),
+        }
+    }
+}
+
+/// With a real agent a message can wait minutes behind the turn before it, so it is part of the thread from the
+/// moment it is sent, and every client sees it waiting; it joins the conversation below the whole of the turn
+/// before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_sent_while_a_turn_runs_waits_in_view_of_every_client_and_then_follows_that_turn() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents(Duration::from_millis(10)));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
+    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    follow_until(&mut client, &mut thread, |thread| {
+        thread.items.iter().any(|item| !item.text.is_empty() && item.kind == ItemKind::AssistantText)
+    })
+    .await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned() }).await;
+    follow_until(&mut client, &mut thread, |thread| !thread.waiting.is_empty()).await;
+    let late = Client::join(&path.0).await.open(thread.id).await;
+    settle(&mut client, &mut thread).await;
+
+    let waiting: Vec<&str> = late.waiting.iter().map(|message| message.text.as_str()).collect();
+    assert_eq!((waiting, late.running_turn), (vec!["Second"], Some(ItemId(0))), "{late:#?}");
+    assert!(!late.items.iter().any(|item| item.text == "Second"), "it is in the conversation already: {late:#?}");
+    let conversation: Vec<_> = thread.items.iter().map(|item| (item.kind, item.text.as_str(), item.state)).collect();
+    assert_eq!(
+        conversation,
+        [
+            (ItemKind::UserMessage, "First", Complete),
+            (ItemKind::AssistantText, REPLY, Complete),
+            (ItemKind::UserMessage, "Second", Complete),
+            (ItemKind::AssistantText, REPLY, Complete),
+        ]
+    );
+}
+
+/// A waiting message was never given to the agent, so nothing stops it being answered by a daemon that comes back.
+#[test]
+fn a_message_still_waiting_when_the_daemon_stops_is_answered_once_it_comes_back() {
+    let path = SocketPath::new();
+    let first = Run::start(&path, agents(Duration::from_millis(40)));
+    let id = first.block_on(async {
+        let (mut client, mut thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
+        client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+        client.send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned() }).await;
+        follow_until(&mut client, &mut thread, |thread| thread.waiting.len() == 1 && thread.items.len() == 2).await;
+        thread.id
+    });
+    first.stop();
+
+    let second = Run::start(&path, agents(Duration::ZERO));
+    let thread = second.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        let mut thread = client.open(id).await;
+        settle(&mut client, &mut thread).await;
+        thread
+    });
+
+    let conversation: Vec<_> = thread.items.iter().map(|item| (item.kind, item.state)).collect();
+    assert_eq!(
+        conversation,
+        [
+            (ItemKind::UserMessage, Complete),
+            (ItemKind::AssistantText, Failed),
+            (ItemKind::Failure, Complete),
+            (ItemKind::UserMessage, Complete),
+            (ItemKind::AssistantText, Complete),
+        ],
+        "{thread:#?}"
+    );
+    assert_eq!((thread.items[3].text.as_str(), thread.items[4].text.as_str()), ("Second", REPLY));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -134,7 +224,7 @@ async fn a_client_that_opens_a_thread_mid_reply_ends_with_the_whole_conversation
     let mut late = Client::join(&path.0).await;
     let mut seen = late.open(thread.id).await;
     assert!(
-        seen.turn_running && seen.items[1].state == ItemState::Open,
+        seen.running_turn.is_some() && seen.items[1].state == ItemState::Open,
         "the late client opened it after the reply: {seen:?}"
     );
     for event in late.events_until_turn_completes(thread.id).await {
@@ -243,7 +333,7 @@ async fn a_turn_that_fails_says_why_and_the_thread_answers_the_next_message() {
             item(4, ItemKind::AssistantText, &format!("Working in {}", temp_folder()), Complete),
         ]
     );
-    assert!(!thread.turn_running);
+    assert!(thread.running_turn.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -266,7 +356,10 @@ async fn a_turn_whose_agent_panics_fails_and_the_thread_answers_the_next_message
     );
     assert!(thread.items[2].text.contains("the flaky agent broke"), "{:?}", thread.items[2].text);
     assert_eq!(thread.items[4].text, format!("Working in {}", temp_folder()));
-    assert!(thread.items.iter().all(|item| item.state != ItemState::Open) && !thread.turn_running, "{thread:?}");
+    assert!(
+        thread.items.iter().all(|item| item.state != ItemState::Open) && thread.running_turn.is_none(),
+        "{thread:?}"
+    );
 }
 
 /// An agent can panic in the call that starts its turn as well as in the turn itself, and either is the same failed
@@ -285,7 +378,7 @@ async fn a_turn_whose_agent_panics_as_it_starts_fails_and_the_thread_answers_the
         [(UserMessage, Complete), (Failure, Complete), (UserMessage, Complete), (AssistantText, Complete)]
     );
     assert!(thread.items[1].text.contains("the flaky agent broke at once"), "{:?}", thread.items[1].text);
-    assert!(!thread.turn_running, "{thread:?}");
+    assert!(thread.running_turn.is_none(), "{thread:?}");
 }
 
 /// Starts a thread on `agent`, sends it two messages one turn apart, and returns the thread after both.
@@ -380,7 +473,9 @@ fn a_stored_thread_whose_agent_is_not_registered_is_left_as_it_is_and_the_others
     first.stop();
     let orphan_file = path.state().join("threads").join(format!("{}.jsonl", orphan.id.0));
     let mut contents = std::fs::read_to_string(&orphan_file).unwrap();
-    contents.push_str("{\"type\":\"turn_started\"}\n");
+    contents.push_str(
+        "{\"type\":\"message_waiting\",\"item\":9,\"text\":\"Two\"}\n{\"type\":\"turn_started\",\"message\":9}\n",
+    );
     std::fs::write(&orphan_file, &contents).unwrap();
 
     let second = Run::start(&path, agents(Duration::ZERO));
@@ -425,7 +520,7 @@ fn a_daemon_killed_mid_reply_comes_back_with_the_turn_failed_and_what_it_wrote_k
         (recovered, thread)
     });
 
-    assert!(!recovered.turn_running, "the cut-off turn is still running: {recovered:?}");
+    assert!(recovered.running_turn.is_none(), "the cut-off turn is still running: {recovered:?}");
     let [message, reply, failure] = &recovered.items[..] else {
         panic!("not the message, the cut-off reply, and why it stopped: {recovered:#?}");
     };

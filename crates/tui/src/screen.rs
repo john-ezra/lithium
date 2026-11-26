@@ -1,8 +1,9 @@
-//! The session screen: a session bar, the conversation, and a message box.
+//! The session screen: a session bar, the conversation and under it the messages that wait, and a message box.
 
 use crate::link::Disconnected;
 use nullcode_protocol::{
     Attachment, ClientMessage, DaemonMessage, ItemId, ItemKind, ItemState, Thread, ThreadEvent, ThreadId,
+    WaitingMessage,
 };
 use opentui::prelude::*;
 use opentui::widget::MarkdownColors;
@@ -23,7 +24,10 @@ pub fn build(app: &App, thread: Thread, mut send: impl FnMut(ClientMessage) + 's
         .bg(theme.highlight_bg)
         .child(&title)
         .child(&status);
-    let conversation = ScrollBox::new(app).grow(1.0).sticky(true).padding_x(1).content_gap(1);
+    let conversation = View::new(app).column().gap(1);
+    let waiting = View::new(app).column().gap(1).visible(false);
+    let scroll = ScrollBox::new(app).grow(1.0).sticky(true).padding_x(1).content_gap(1);
+    scroll.add(&conversation).add(&waiting);
     let message = Textarea::new(app)
         .placeholder("Message the agent")
         .max_height(8)
@@ -37,18 +41,20 @@ pub fn build(app: &App, thread: Thread, mut send: impl FnMut(ClientMessage) + 's
         .bottom_title_alignment(Alignment::Right)
         .padding_x(1)
         .child(&message);
-    app.root().add(&bar).add(&conversation).add(&message_box);
+    app.root().add(&bar).add(&scroll).add(&message_box);
 
     let screen = Rc::new(RefCell::new(Screen {
         thread: thread.id,
         agent: String::new(),
         folder: String::new(),
-        turn_running: false,
+        running_turn: None,
         disconnected: None,
         title,
         status,
         conversation,
         items: HashMap::new(),
+        waiting,
+        waiting_messages: Vec::new(),
     }));
     screen.borrow_mut().show(app, thread);
 
@@ -92,14 +98,19 @@ struct Screen {
     thread: ThreadId,
     agent: String,
     folder: String,
-    turn_running: bool,
+    /// The message whose turn is running, if a turn is.
+    running_turn: Option<ItemId>,
     /// Why the daemon is gone, once it is.
     disconnected: Option<String>,
     title: Text,
     status: Text,
-    conversation: ScrollBox,
+    conversation: View,
     /// Every item in the conversation, each shown by its own widget.
     items: HashMap<ItemId, ItemView>,
+    /// Under the conversation, shown only while a message waits.
+    waiting: View,
+    /// The messages that wait, oldest first, each with the widget that shows it.
+    waiting_messages: Vec<(WaitingMessage, View)>,
 }
 
 /// The widgets that show one item: its body, and under it each of its attachments, in the item's own column.
@@ -280,9 +291,14 @@ impl Screen {
         self.thread = thread.id;
         self.agent = thread.agent;
         self.folder = thread.folder;
-        self.turn_running = thread.turn_running;
+        self.running_turn = thread.running_turn;
         self.conversation.clear();
         self.items.clear();
+        self.waiting.clear();
+        self.waiting_messages.clear();
+        for message in thread.waiting {
+            self.add_waiting(app, message);
+        }
         for item in thread.items {
             self.add_item(app, item.id, item.kind, &item.text, item.state);
             for attachment in &item.attachments {
@@ -296,8 +312,21 @@ impl Screen {
 
     fn apply(&mut self, app: &App, event: &ThreadEvent) {
         match event {
-            ThreadEvent::TurnStarted | ThreadEvent::TurnCompleted => {
-                self.turn_running = matches!(event, ThreadEvent::TurnStarted);
+            ThreadEvent::MessageWaiting { item, text } => {
+                self.add_waiting(app, WaitingMessage { id: *item, text: text.clone() });
+            }
+            ThreadEvent::TurnStarted { message } => {
+                self.running_turn = Some(*message);
+                if let Some(position) = self.waiting_messages.iter().position(|(waiting, _)| waiting.id == *message) {
+                    let (WaitingMessage { id, text }, view) = self.waiting_messages.remove(position);
+                    view.detach();
+                    self.waiting.visible(!self.waiting_messages.is_empty());
+                    self.add_item(app, id, ItemKind::UserMessage, &text, ItemState::Complete);
+                }
+                self.refresh_bar();
+            }
+            ThreadEvent::TurnCompleted => {
+                self.running_turn = None;
                 self.refresh_bar();
             }
             ThreadEvent::ItemStarted { item, kind, text } => self.add_item(app, *item, *kind, text, ItemState::Open),
@@ -358,18 +387,31 @@ impl Screen {
         self.items.insert(id, ItemView { body, column });
     }
 
+    /// Shows `message` under those that wait already, set off as not yet part of the conversation.
+    fn add_waiting(&mut self, app: &App, message: WaitingMessage) {
+        let muted = app.theme().muted;
+        let column = View::new(app)
+            .column()
+            .child(&Text::new(app, message.text.as_str()).fg(muted))
+            .child(&Text::new(app, "waiting").fg(muted).italic());
+        let view = quote(app, muted, &column);
+        self.waiting.add(&view);
+        self.waiting.visible(true);
+        self.waiting_messages.push((message, view));
+    }
+
     fn refresh_bar(&self) {
         self.title.set_text(format!("Null Code · thread {} · {} · {}", self.thread.0, self.agent, self.folder));
-        self.status.set_text(match (&self.disconnected, self.turn_running) {
+        self.status.set_text(match (&self.disconnected, self.running_turn) {
             (Some(reason), _) => format!("disconnected: {reason}"),
-            (None, true) => "working".to_owned(),
-            (None, false) => "idle".to_owned(),
+            (None, Some(_)) => "working".to_owned(),
+            (None, None) => "idle".to_owned(),
         });
     }
 }
 
 /// `child` set off by a heavy line in `color` down its left side.
-fn quote(app: &App, color: Color, child: &Text) -> View {
+fn quote(app: &App, color: Color, child: &impl Widget) -> View {
     View::new(app).border(BorderStyle::Heavy).border_sides(Sides::LEFT).border_color(color).padding_x(1).child(child)
 }
 
@@ -408,7 +450,8 @@ mod tests {
                     state: ItemState::Complete,
                 },
             ],
-            turn_running: false,
+            waiting: Vec::new(),
+            running_turn: None,
         };
         let sent = Rc::new(RefCell::new(Vec::new()));
         build(&app, thread, {
@@ -438,9 +481,8 @@ mod tests {
         let (app, _) = screen();
         let proxy = app.proxy();
         for message in [
-            event(ThreadEvent::TurnStarted),
-            event(ThreadEvent::ItemStarted { item: ItemId(2), kind: ItemKind::UserMessage, text: "Ping".to_owned() }),
-            event(ThreadEvent::ItemCompleted { item: ItemId(2) }),
+            waiting(2, "Ping"),
+            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
             event(ThreadEvent::ItemStarted { item: ItemId(3), kind: ItemKind::AssistantText, text: String::new() }),
             event(ThreadEvent::TextAppended { item: ItemId(3), text: "Pong, ".to_owned() }),
         ] {
@@ -464,11 +506,9 @@ mod tests {
         let (app, _) = screen();
         let typed = ["[docs]: https://example.com", "*stars* and `ticks` stay"];
         for (id, text) in (2..).zip(typed) {
-            let item = ItemId(id);
-            app.proxy()
-                .send(event(ThreadEvent::ItemStarted { item, kind: ItemKind::UserMessage, text: text.to_owned() }))
-                .unwrap();
-            app.proxy().send(event(ThreadEvent::ItemCompleted { item })).unwrap();
+            app.proxy().send(waiting(id, text)).unwrap();
+            app.proxy().send(event(ThreadEvent::TurnStarted { message: ItemId(id) })).unwrap();
+            app.proxy().send(event(ThreadEvent::TurnCompleted)).unwrap();
         }
 
         let frame = app.render().text();
@@ -476,6 +516,60 @@ mod tests {
         for text in typed {
             assert!(frame.contains(text), "{text:?} is not shown as typed:\n{frame}");
         }
+    }
+
+    fn waiting(id: u64, text: &str) -> DaemonMessage {
+        event(ThreadEvent::MessageWaiting { item: ItemId(id), text: text.to_owned() })
+    }
+
+    /// A message sent while a turn runs is part of the thread at once, and below everything that turn still adds,
+    /// until its own turn starts.
+    #[test]
+    fn a_waiting_message_shows_as_waiting_below_the_running_turn_and_joins_the_conversation_when_its_turn_starts() {
+        let (app, _) = screen_of_height(30);
+        for message in [
+            waiting(2, "Ping"),
+            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+            started(3, ItemKind::AssistantText, "Pong"),
+            waiting(4, "Second question"),
+            event(ThreadEvent::TextAppended { item: ItemId(3), text: ", streamed.".to_owned() }),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+
+        let waits = app.render().text();
+        for message in [
+            event(ThreadEvent::ItemCompleted { item: ItemId(3) }),
+            event(ThreadEvent::TurnCompleted),
+            event(ThreadEvent::TurnStarted { message: ItemId(4) }),
+            started(5, ItemKind::AssistantText, "Second answer"),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+        let joined = app.render().text();
+
+        assert!(in_order(&waits, &["Ping", "Pong, streamed.", "Second question", "waiting"]), "{waits}");
+        assert!(in_order(&joined, &["Pong, streamed.", "Second question", "Second answer"]), "{joined}");
+        assert!(!joined.contains("waiting"), "it still shows as waiting:\n{joined}");
+    }
+
+    #[test]
+    fn a_snapshot_shows_the_messages_that_wait() {
+        let (app, _) = screen();
+        let mut thread = Thread::new(THREAD, "test", "/home/someone/project");
+        for event in [
+            ThreadEvent::MessageWaiting { item: ItemId(0), text: "Running".to_owned() },
+            ThreadEvent::TurnStarted { message: ItemId(0) },
+            ThreadEvent::MessageWaiting { item: ItemId(1), text: "Next".to_owned() },
+        ] {
+            thread.apply(&event);
+        }
+
+        app.proxy().send(DaemonMessage::Snapshot { thread }).unwrap();
+
+        let frame = app.render().text();
+        assert!(in_order(&frame, &["Running", "Next", "waiting"]), "{frame}");
+        assert!(frame.lines().next().unwrap().contains("working"), "the turn does not show as running:\n{frame}");
     }
 
     fn started(id: u64, kind: ItemKind, text: &str) -> DaemonMessage {
@@ -497,7 +591,8 @@ mod tests {
         let (app, _) = screen();
         let proxy = app.proxy();
         for message in [
-            event(ThreadEvent::TurnStarted),
+            waiting(1, "Read the notes"),
+            event(ThreadEvent::TurnStarted { message: ItemId(1) }),
             started(2, ItemKind::Thinking, "Reading the notes first."),
             event(ThreadEvent::ItemCompleted { item: ItemId(2) }),
             started(3, ItemKind::ToolCall, "Read /home/someone/project/notes.txt"),
@@ -529,9 +624,8 @@ mod tests {
         let (app, sent) = screen();
         let proxy = app.proxy();
         for message in [
-            event(ThreadEvent::TurnStarted),
-            started(2, ItemKind::UserMessage, "Ping"),
-            event(ThreadEvent::ItemCompleted { item: ItemId(2) }),
+            waiting(2, "Ping"),
+            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
             started(3, ItemKind::AssistantText, "Po"),
             event(ThreadEvent::ItemFailed { item: ItemId(3) }),
             started(4, ItemKind::Failure, "The agent's program stopped before the turn finished."),

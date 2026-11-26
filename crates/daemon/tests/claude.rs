@@ -69,7 +69,10 @@ fn spawned(mut options: Value) -> Value {
 
 /// The conversation as kinds, texts, and whether each item failed, after checking every item has ended.
 fn conversation(thread: &Thread) -> Vec<(ItemKind, &str, bool)> {
-    assert!(!thread.turn_running && thread.items.iter().all(|item| item.state != ItemState::Open), "{thread:#?}");
+    assert!(
+        thread.running_turn.is_none() && thread.items.iter().all(|item| item.state != ItemState::Open),
+        "{thread:#?}"
+    );
     thread.items.iter().map(|item| (item.kind, item.text.as_str(), item.state == ItemState::Failed)).collect()
 }
 

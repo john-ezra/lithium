@@ -1,6 +1,6 @@
 use nullcode_protocol::{
     Attachment, ClientMessage, ContentHash, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Thread,
-    ThreadEvent, ThreadId, decode, encode,
+    ThreadEvent, ThreadId, WaitingMessage, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -51,7 +51,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             state: [ItemState::Open, ItemState::Complete, ItemState::Failed][id as usize % 3],
         })
         .collect(),
-        turn_running: true,
+        waiting: vec![WaitingMessage { id: ItemId(5), text: text.clone() }],
+        running_turn: Some(ItemId(0)),
     };
 
     round_trip(&Hello::current());
@@ -63,7 +64,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&DaemonMessage::Refused { reason: text.clone() });
     round_trip(&DaemonMessage::Snapshot { thread: snapshot });
     for event in [
-        ThreadEvent::TurnStarted,
+        ThreadEvent::MessageWaiting { item, text: text.clone() },
+        ThreadEvent::TurnStarted { message: item },
         ThreadEvent::ItemStarted { item, kind: ItemKind::AssistantText, text: text.clone() },
         ThreadEvent::TextAppended { item, text: text.clone() },
         ThreadEvent::AttachmentAdded { item, attachment: attachments[0].clone() },
@@ -90,6 +92,45 @@ fn an_item_that_fails_stands_failed_and_the_others_are_untouched() {
 
     let states: Vec<_> = thread.items.iter().map(|item| item.state).collect();
     assert_eq!(states, [ItemState::Failed, ItemState::Open]);
+}
+
+/// A message waits apart from the conversation, so the turn running when it was sent keeps adding to the
+/// conversation above it, and it joins the conversation only when its own turn starts.
+#[test]
+fn a_waiting_message_joins_the_conversation_when_its_turn_starts_after_the_items_before_it() {
+    let mut thread = Thread::new(ThreadId(1), "Test agent", "/");
+    let waiting = |item: u64, text: &str| ThreadEvent::MessageWaiting { item: ItemId(item), text: text.to_owned() };
+    for event in [
+        waiting(0, "First"),
+        ThreadEvent::TurnStarted { message: ItemId(0) },
+        waiting(1, "Second"),
+        ThreadEvent::ItemStarted { item: ItemId(2), kind: ItemKind::AssistantText, text: "One".to_owned() },
+    ] {
+        thread.apply(&event);
+    }
+    let while_first_runs = thread.clone();
+    for event in [
+        ThreadEvent::ItemCompleted { item: ItemId(2) },
+        ThreadEvent::TurnCompleted,
+        ThreadEvent::TurnStarted { message: ItemId(1) },
+    ] {
+        thread.apply(&event);
+    }
+
+    let conversation = |thread: &Thread| -> Vec<(u64, ItemKind, String, ItemState)> {
+        thread.items.iter().map(|item| (item.id.0, item.kind, item.text.clone(), item.state)).collect()
+    };
+    assert_eq!(while_first_runs.waiting, [WaitingMessage { id: ItemId(1), text: "Second".to_owned() }]);
+    assert_eq!(while_first_runs.running_turn, Some(ItemId(0)));
+    assert_eq!(
+        conversation(&thread),
+        [
+            (0, ItemKind::UserMessage, "First".to_owned(), ItemState::Complete),
+            (2, ItemKind::AssistantText, "One".to_owned(), ItemState::Complete),
+            (1, ItemKind::UserMessage, "Second".to_owned(), ItemState::Complete),
+        ]
+    );
+    assert_eq!((thread.waiting.len(), thread.running_turn), (0, Some(ItemId(1))));
 }
 
 /// Peers of different versions must still read each other's hello, so its wire form is fixed.

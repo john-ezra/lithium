@@ -30,7 +30,7 @@ const FORMAT: &str = "nullcode-thread";
 
 /// The version of the thread file's shape. Any change this daemon's readers would misread raises it, including a
 /// change to how the protocol writes a `ThreadEvent`, which is how the file writes each change clients see.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 /// The largest id a thread or an item may have, and so the largest a file may name. It is the largest integer a
 /// JavaScript number holds exactly, so a web client reads every id right, and counting on from it cannot reach the
@@ -281,7 +281,9 @@ impl Store {
         for (number, line) in (2..).zip(lines) {
             let change: Change = decode(line).map_err(|error| refuse(format!("line {number} is {error}")))?;
             match change {
-                Change::Thread(ThreadEvent::ItemStarted { item, .. }) if item.0 > MAX_ID => {
+                Change::Thread(ThreadEvent::ItemStarted { item, .. } | ThreadEvent::MessageWaiting { item, .. })
+                    if item.0 > MAX_ID =>
+                {
                     return Err(refuse(format!(
                         "line {number} starts item {}, above the largest id an item may have, {MAX_ID}",
                         item.0
@@ -291,7 +293,8 @@ impl Store {
                 Change::Kept(Kept { kept: value }) => kept = Some(value),
             }
         }
-        let next_item = thread.items.iter().map(|item| item.id.0 + 1).max().unwrap_or(0);
+        let ids = thread.items.iter().map(|item| item.id).chain(thread.waiting.iter().map(|message| message.id));
+        let next_item = ids.map(|id| id.0 + 1).max().unwrap_or(0);
         let torn = whole < contents.len();
         if torn {
             eprintln!("nullcoded: {} ends in a line cut short, which is dropped", path.display());
@@ -378,9 +381,8 @@ pub(crate) mod tests {
     /// The lines of a thread with one complete exchange, and that thread.
     fn one_exchange() -> (String, Thread) {
         let lines = [
-            r#"{"type":"turn_started"}"#,
-            r#"{"type":"item_started","item":0,"kind":"user_message","text":"Hi"}"#,
-            r#"{"type":"item_completed","item":0}"#,
+            r#"{"type":"message_waiting","item":0,"text":"Hi"}"#,
+            r#"{"type":"turn_started","message":0}"#,
             r#"{"type":"item_started","item":1,"kind":"assistant_text","text":""}"#,
             r#"{"type":"text_appended","item":1,"text":"Hello "}"#,
             r#"{"type":"text_appended","item":1,"text":"there."}"#,
@@ -407,7 +409,8 @@ pub(crate) mod tests {
                     state: ItemState::Complete,
                 },
             ],
-            turn_running: false,
+            waiting: Vec::new(),
+            running_turn: None,
         };
         (lines.map(|line| format!("{line}\n")).concat(), thread)
     }
@@ -423,6 +426,19 @@ pub(crate) mod tests {
 
         assert_eq!(stored.thread, thread);
         assert_eq!(stored.next_item, 2);
+    }
+
+    /// A waiting message's id is taken when it is sent, before the items of the turn running then, so the next id
+    /// must lie above it too, or a later item would share it.
+    #[test]
+    fn the_next_item_takes_an_id_above_every_item_and_every_message_still_waiting() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (changes, _) = one_exchange();
+        let waiting = "{\"type\":\"message_waiting\",\"item\":5,\"text\":\"Later\"}\n";
+        std::fs::write(directory.thread_file(1), header(1, VERSION) + &changes + waiting).unwrap();
+
+        assert_eq!(store.load(ThreadId(1)).unwrap().next_item, 6);
     }
 
     #[tokio::test]
@@ -467,16 +483,16 @@ pub(crate) mod tests {
         let store = Store::open(&directory.0).unwrap();
         let (changes, thread) = one_exchange();
         let whole = header(1, VERSION) + &changes;
-        std::fs::write(directory.thread_file(1), whole.clone() + r#"{"type":"turn_sta"#).unwrap();
+        std::fs::write(directory.thread_file(1), whole.clone() + r#"{"type":"turn_comp"#).unwrap();
 
         let stored = store.load(ThreadId(1)).unwrap();
         assert_eq!(stored.thread, thread);
-        assert!(std::fs::read_to_string(directory.thread_file(1)).unwrap().ends_with("turn_sta"), "loading wrote");
+        assert!(std::fs::read_to_string(directory.thread_file(1)).unwrap().ends_with("turn_comp"), "loading wrote");
 
-        stored.journal.record(&ThreadEvent::TurnStarted);
+        stored.journal.record(&ThreadEvent::TurnCompleted);
         store.close();
         let text = std::fs::read_to_string(directory.thread_file(1)).unwrap();
-        assert_eq!(text, whole + "{\"type\":\"turn_started\"}\n");
+        assert_eq!(text, whole + "{\"type\":\"turn_completed\"}\n");
     }
 
     #[test]
@@ -502,8 +518,13 @@ pub(crate) mod tests {
         let store = Store::open(&directory.0).unwrap();
         let (changes, _) = one_exchange();
         let damaged = [
-            (r#"{"format":"nullcode-thread","version":2,"id":"MARKER-7Q","agent":"test","folder":"/"}"#, 1),
-            (r#"{"format":"MARKER-7Q","version":2,"id":1,"agent":"test","folder":"/"}"#, 1),
+            (
+                &format!(
+                    r#"{{"format":"nullcode-thread","version":{VERSION},"id":"MARKER-7Q","agent":"test","folder":"/"}}"#
+                ),
+                1,
+            ),
+            (&format!(r#"{{"format":"MARKER-7Q","version":{VERSION},"id":1,"agent":"test","folder":"/"}}"#), 1),
             (&format!("{}{{\"type\":\"item_started\",\"item\":\"MARKER-7Q\"}}", header(1, VERSION)), 2),
             (&format!("{}{{\"type\":\"MARKER-7Q\"}}", header(1, VERSION)), 2),
             (&format!("{}{{\"type\":\"turn_started\" MARKER-7Q}}", header(1, VERSION)), 2),

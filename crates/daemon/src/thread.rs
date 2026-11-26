@@ -1,6 +1,6 @@
 use crate::agent::{self, Agent, Turn, TurnFailed};
 use crate::store::{Journal, Store, StoredThread};
-use nullcode_protocol::{ItemId, ItemKind, ItemState, Thread as Snapshot, ThreadEvent, ThreadId};
+use nullcode_protocol::{ItemId, ItemKind, ItemState, Thread as Snapshot, ThreadEvent, ThreadId, WaitingMessage};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{broadcast, mpsc};
 
@@ -11,21 +11,28 @@ const EVENT_BACKLOG: usize = 1024;
 pub struct Thread {
     id: ThreadId,
     record: Arc<Record>,
-    prompts: mpsc::UnboundedSender<String>,
+    inbox: mpsc::UnboundedSender<Inbox>,
+}
+
+/// What reaches the task that answers the thread's messages.
+enum Inbox {
+    /// A message waits in the record.
+    MessageWaiting,
 }
 
 impl Thread {
     /// Starts answering the stored thread's messages with `agent`, first failing any turn the daemon was stopped in
-    /// the middle of. Must be called inside a Tokio runtime; the agent runs until the thread is dropped.
+    /// the middle of, and then answering the messages that wait. Must be called inside a Tokio runtime; the agent
+    /// runs until the thread is dropped.
     pub fn start(stored: StoredThread, store: Store, agent: Box<dyn Agent>) -> Self {
         let id = stored.thread.id;
         let record = Arc::new(Record::open(stored));
-        if let Some(turn) = Turn::interrupted(record.clone(), store.clone()) {
+        if let Some(turn) = Turn::left_running(record.clone(), store.clone()) {
             turn.finish(Err(TurnFailed("The daemon stopped during this turn, so it ended here.".to_owned())));
         }
-        let (prompts, queue) = mpsc::unbounded_channel();
-        tokio::spawn(answer(record.clone(), store, agent, queue));
-        Self { id, record, prompts }
+        let (inbox, received) = mpsc::unbounded_channel();
+        tokio::spawn(answer(record.clone(), store, agent, received));
+        Self { id, record, inbox }
     }
 
     pub fn id(&self) -> ThreadId {
@@ -37,28 +44,37 @@ impl Thread {
         self.record.subscribe()
     }
 
-    /// Queues the user's message. Its turn starts once the turns before it complete.
+    /// Adds the user's message to the thread, where it waits until the turns before it complete.
     pub fn send(&self, text: String) {
+        self.record.wait(text);
         // Fails only once the runtime is shutting down, which ends the thread's task.
-        let _ = self.prompts.send(text);
+        let _ = self.inbox.send(Inbox::MessageWaiting);
     }
 }
 
+/// Answers each message that waits in `record`, oldest first, one turn at a time.
 async fn answer(
     record: Arc<Record>,
     store: Store,
     mut agent: Box<dyn Agent>,
-    mut prompts: mpsc::UnboundedReceiver<String>,
+    mut inbox: mpsc::UnboundedReceiver<Inbox>,
 ) {
-    while let Some(prompt) = prompts.recv().await {
-        let mut turn = Turn::begin(record.clone(), store.clone(), &prompt);
+    loop {
+        let Some(message) = record.first_waiting() else {
+            // Whatever arrives, the record says what waits.
+            match inbox.recv().await {
+                Some(Inbox::MessageWaiting) => continue,
+                None => return,
+            }
+        };
+        let mut turn = Turn::begin(record.clone(), store.clone(), message.id);
         // Beginning the turn tried the file again, so a thread is refused only while writing it still fails.
         let outcome = match record.unsaved() {
             Some(reason) => Err(TurnFailed(format!(
                 "This conversation cannot be saved, so the message was not sent to the agent: {reason}. Messages \
                  are answered again once it can be saved."
             ))),
-            None => agent::run_turn(agent.as_mut(), &prompt, &mut turn).await,
+            None => agent::run_turn(agent.as_mut(), &message.text, &mut turn).await,
         };
         turn.finish(outcome);
     }
@@ -78,6 +94,14 @@ struct State {
     events: broadcast::Sender<ThreadEvent>,
 }
 
+impl State {
+    fn next_id(&mut self) -> ItemId {
+        let id = ItemId(self.next_item);
+        self.next_item += 1;
+        id
+    }
+}
+
 impl Record {
     fn open(stored: StoredThread) -> Self {
         let StoredThread { thread, next_item, journal, .. } = stored;
@@ -93,7 +117,7 @@ impl Record {
     pub(crate) fn running_turns_open_items(&self) -> Option<Vec<ItemId>> {
         let state = self.lock();
         let open = state.thread.items.iter().filter(|item| item.state == ItemState::Open).map(|item| item.id);
-        state.thread.turn_running.then(|| open.collect())
+        state.thread.running_turn.is_some().then(|| open.collect())
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -117,10 +141,21 @@ impl Record {
 
     pub(crate) fn start_item(&self, kind: ItemKind, text: String) -> ItemId {
         let mut state = self.lock();
-        let item = ItemId(state.next_item);
-        state.next_item += 1;
+        let item = state.next_id();
         Self::publish_locked(&mut state, ThreadEvent::ItemStarted { item, kind, text });
         item
+    }
+
+    /// Adds the user's message to those that wait for a turn.
+    fn wait(&self, text: String) {
+        let mut state = self.lock();
+        let item = state.next_id();
+        Self::publish_locked(&mut state, ThreadEvent::MessageWaiting { item, text });
+    }
+
+    /// The message that has waited longest, if any waits.
+    fn first_waiting(&self) -> Option<WaitingMessage> {
+        self.lock().thread.waiting.first().cloned()
     }
 
     fn subscribe(&self) -> (Snapshot, broadcast::Receiver<ThreadEvent>) {
@@ -156,7 +191,7 @@ mod tests {
         let (_, mut events) = record.subscribe();
 
         store.close();
-        record.publish(ThreadEvent::TurnStarted);
+        record.publish(ThreadEvent::TurnCompleted);
         record.start_item(ItemKind::AssistantText, "Too late".to_owned());
 
         assert_eq!(record.subscribe().0, Snapshot::new(ThreadId(1), "test", "/"));
