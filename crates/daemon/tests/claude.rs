@@ -5,7 +5,7 @@ mod client;
 
 use ItemKind::{AssistantText, Failure, Thinking, ToolCall, UserMessage};
 use client::{Client, SocketPath, temp_folder};
-use nullcode_protocol::{ClientMessage, ItemKind, Thread, ThreadEvent};
+use nullcode_protocol::{ClientMessage, ItemKind, ItemState, Thread, ThreadEvent};
 use nullcoded::{Adapter, Agents, Claude};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -57,10 +57,10 @@ fn options(session: Option<&str>) -> Value {
     options
 }
 
-/// The conversation as kinds, texts, and whether each item failed, after checking every item is complete.
+/// The conversation as kinds, texts, and whether each item failed, after checking every item has ended.
 fn conversation(thread: &Thread) -> Vec<(ItemKind, &str, bool)> {
-    assert!(!thread.turn_running && thread.items.iter().all(|item| item.complete), "{thread:#?}");
-    thread.items.iter().map(|item| (item.kind, item.text.as_str(), item.failed)).collect()
+    assert!(!thread.turn_running && thread.items.iter().all(|item| item.state != ItemState::Open), "{thread:#?}");
+    thread.items.iter().map(|item| (item.kind, item.text.as_str(), item.state == ItemState::Failed)).collect()
 }
 
 /// A session recorded at the level of the SDK's messages.

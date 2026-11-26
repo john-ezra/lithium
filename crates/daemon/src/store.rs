@@ -297,7 +297,7 @@ fn thread_ids(threads: &Path) -> io::Result<Vec<ThreadId>> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use nullcode_protocol::{Item, ItemId, ItemKind};
+    use nullcode_protocol::{Item, ItemId, ItemKind, ItemState};
     use std::sync::atomic::AtomicU32;
 
     /// A directory of its own for one test, removed when dropped.
@@ -355,16 +355,14 @@ pub(crate) mod tests {
                     kind: ItemKind::UserMessage,
                     text: "Hi".to_owned(),
                     attachments: Vec::new(),
-                    complete: true,
-                    failed: false,
+                    state: ItemState::Complete,
                 },
                 Item {
                     id: ItemId(1),
                     kind: ItemKind::AssistantText,
                     text: "Hello there.".to_owned(),
                     attachments: Vec::new(),
-                    complete: true,
-                    failed: false,
+                    state: ItemState::Complete,
                 },
             ],
             turn_running: false,

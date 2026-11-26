@@ -1,7 +1,9 @@
 //! The session screen: a session bar, the conversation, and a message box.
 
 use crate::link::Disconnected;
-use nullcode_protocol::{Attachment, ClientMessage, DaemonMessage, ItemId, ItemKind, Thread, ThreadEvent, ThreadId};
+use nullcode_protocol::{
+    Attachment, ClientMessage, DaemonMessage, ItemId, ItemKind, ItemState, Thread, ThreadEvent, ThreadId,
+};
 use opentui::prelude::*;
 use opentui::widget::MarkdownColors;
 use std::cell::RefCell;
@@ -121,23 +123,18 @@ struct ToolView {
     theme: Theme,
 }
 
-enum Ending {
-    Completed,
-    Failed,
-}
-
 impl ToolView {
-    fn new(app: &App, text: &str, ending: Option<Ending>) -> Self {
+    fn new(app: &App, text: &str, state: ItemState) -> Self {
         let view = Self { widget: Text::new(app, ""), text: text.to_owned(), theme: app.theme() };
-        view.draw(ending);
+        view.draw(state);
         view
     }
 
-    fn draw(&self, ending: Option<Ending>) {
-        let (mark, color) = match ending {
-            None => ("○", self.theme.muted),
-            Some(Ending::Completed) => ("✓", self.theme.success),
-            Some(Ending::Failed) => ("✗", self.theme.error),
+    fn draw(&self, state: ItemState) {
+        let (mark, color) = match state {
+            ItemState::Open => ("○", self.theme.muted),
+            ItemState::Complete => ("✓", self.theme.success),
+            ItemState::Failed => ("✗", self.theme.error),
         };
         let (call, reason) = self.text.split_once('\n').unwrap_or((&self.text, ""));
         let mut spans = vec![mark.fg(color), format!(" {call}").into()];
@@ -159,7 +156,7 @@ impl ItemView {
             }
             Body::Tool(tool) => {
                 tool.text.push_str(text);
-                tool.draw(None);
+                tool.draw(ItemState::Open);
             }
         }
     }
@@ -176,13 +173,13 @@ impl ItemView {
         self.column.add(&Text::new(app, shown).fg(app.theme().muted));
     }
 
-    fn end(&self, ending: Ending) {
+    fn end(&self, state: ItemState) {
         match &self.body {
             Body::Typed(_) => {}
             Body::Markdown(markdown) => {
                 markdown.streaming(false);
             }
-            Body::Tool(tool) => tool.draw(Some(ending)),
+            Body::Tool(tool) => tool.draw(state),
         }
     }
 }
@@ -213,12 +210,7 @@ impl Screen {
         self.conversation.clear();
         self.items.clear();
         for item in thread.items {
-            let ending = match (item.complete, item.failed) {
-                (false, _) => None,
-                (true, false) => Some(Ending::Completed),
-                (true, true) => Some(Ending::Failed),
-            };
-            self.add_item(app, item.id, item.kind, &item.text, ending);
+            self.add_item(app, item.id, item.kind, &item.text, item.state);
             for attachment in &item.attachments {
                 self.items[&item.id].attach(app, attachment);
             }
@@ -232,7 +224,7 @@ impl Screen {
                 self.turn_running = matches!(event, ThreadEvent::TurnStarted);
                 self.refresh_bar();
             }
-            ThreadEvent::ItemStarted { item, kind, text } => self.add_item(app, *item, *kind, text, None),
+            ThreadEvent::ItemStarted { item, kind, text } => self.add_item(app, *item, *kind, text, ItemState::Open),
             ThreadEvent::TextAppended { item, text } => {
                 if let Some(view) = self.items.get_mut(item) {
                     view.append(text);
@@ -245,18 +237,18 @@ impl Screen {
             }
             ThreadEvent::ItemCompleted { item } => {
                 if let Some(view) = self.items.get(item) {
-                    view.end(Ending::Completed);
+                    view.end(ItemState::Complete);
                 }
             }
             ThreadEvent::ItemFailed { item } => {
                 if let Some(view) = self.items.get(item) {
-                    view.end(Ending::Failed);
+                    view.end(ItemState::Failed);
                 }
             }
         }
     }
 
-    fn add_item(&mut self, app: &App, id: ItemId, kind: ItemKind, text: &str, ending: Option<Ending>) {
+    fn add_item(&mut self, app: &App, id: ItemId, kind: ItemKind, text: &str, state: ItemState) {
         let theme = app.theme();
         let column = View::new(app).column();
         let body = match kind {
@@ -266,7 +258,7 @@ impl Screen {
                 Body::Typed(typed)
             }
             ItemKind::AssistantText | ItemKind::Thinking => {
-                let markdown = Markdown::new(app).streaming(ending.is_none()).set_markdown(text);
+                let markdown = Markdown::new(app).streaming(state == ItemState::Open).set_markdown(text);
                 if kind == ItemKind::Thinking {
                     let muted = theme.muted;
                     markdown.colors(MarkdownColors {
@@ -280,7 +272,7 @@ impl Screen {
                 Body::Markdown(markdown)
             }
             ItemKind::ToolCall => {
-                let tool = ToolView::new(app, text, ending);
+                let tool = ToolView::new(app, text, state);
                 column.add(&tool.widget);
                 Body::Tool(tool)
             }
@@ -330,16 +322,14 @@ mod tests {
                     kind: ItemKind::UserMessage,
                     text: "Earlier question".to_owned(),
                     attachments: Vec::new(),
-                    complete: true,
-                    failed: false,
+                    state: ItemState::Complete,
                 },
                 Item {
                     id: ItemId(1),
                     kind: ItemKind::AssistantText,
                     text: "Earlier answer".to_owned(),
                     attachments: Vec::new(),
-                    complete: true,
-                    failed: false,
+                    state: ItemState::Complete,
                 },
             ],
             turn_running: false,

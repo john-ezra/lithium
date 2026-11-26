@@ -1,6 +1,6 @@
 use crate::agent::{self, Agent, Turn};
 use crate::store::{Journal, Store, StoredThread};
-use nullcode_protocol::{ItemId, ItemKind, Thread as Snapshot, ThreadEvent, ThreadId};
+use nullcode_protocol::{ItemId, ItemKind, ItemState, Thread as Snapshot, ThreadEvent, ThreadId};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{broadcast, mpsc};
 
@@ -84,7 +84,8 @@ impl Record {
     /// Completes the items and ends the turn a stopped daemon left open, so the thread can take a new message.
     fn end_interrupted_turn(&self) {
         let mut state = self.lock();
-        let open: Vec<ItemId> = state.thread.items.iter().filter(|item| !item.complete).map(|item| item.id).collect();
+        let open: Vec<ItemId> =
+            state.thread.items.iter().filter(|item| item.state == ItemState::Open).map(|item| item.id).collect();
         for item in open {
             Self::publish_locked(&mut state, ThreadEvent::ItemCompleted { item });
         }

@@ -2,10 +2,11 @@
 
 mod client;
 
+use ItemState::{Complete, Failed};
 use client::{Client, Run, SocketPath, start_daemon, temp_folder};
 use nullcode_protocol::{
-    Attachment, ClientMessage, DaemonMessage, Hello, Item, ItemId, ItemKind, Thread, ThreadEvent, ThreadId, decode,
-    encode,
+    Attachment, ClientMessage, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Thread, ThreadEvent, ThreadId,
+    decode, encode,
 };
 use nullcoded::{Agent, Agents, LocalSocket, REPLY, TestAgent, Turn, TurnFailed, TurnFuture};
 use std::io;
@@ -58,14 +59,17 @@ impl Agent for Flaky {
     }
 }
 
-fn item(id: u64, kind: ItemKind, text: &str, failed: bool) -> Item {
-    Item { id: ItemId(id), kind, text: text.to_owned(), attachments: Vec::new(), complete: true, failed }
+fn item(id: u64, kind: ItemKind, text: &str, state: ItemState) -> Item {
+    Item { id: ItemId(id), kind, text: text.to_owned(), attachments: Vec::new(), state }
 }
 
 /// The thread after one exchange: the user's message, and the test agent's reply in full.
 fn after_one_exchange(thread: &Thread, message: &str) -> Thread {
     Thread {
-        items: vec![item(0, ItemKind::UserMessage, message, false), item(1, ItemKind::AssistantText, REPLY, false)],
+        items: vec![
+            item(0, ItemKind::UserMessage, message, Complete),
+            item(1, ItemKind::AssistantText, REPLY, Complete),
+        ],
         turn_running: false,
         ..thread.clone()
     }
@@ -121,7 +125,10 @@ async fn a_client_that_opens_a_thread_mid_reply_ends_with_the_whole_conversation
 
     let mut late = Client::join(&path.0).await;
     let mut seen = late.open(thread.id).await;
-    assert!(seen.turn_running && !seen.items[1].complete, "the late client opened it after the reply: {seen:?}");
+    assert!(
+        seen.turn_running && seen.items[1].state == ItemState::Open,
+        "the late client opened it after the reply: {seen:?}"
+    );
     for event in late.events_until_turn_completes(thread.id).await {
         seen.apply(&event);
     }
@@ -203,11 +210,11 @@ async fn a_turn_that_fails_says_why_and_the_thread_answers_the_next_message() {
     assert_eq!(
         thread.items,
         [
-            item(0, ItemKind::UserMessage, "First", false),
-            item(1, ItemKind::AssistantText, "Working", true),
-            item(2, ItemKind::Failure, "The model is overloaded.", false),
-            item(3, ItemKind::UserMessage, "Second", false),
-            item(4, ItemKind::AssistantText, &format!("Working in {}", temp_folder()), false),
+            item(0, ItemKind::UserMessage, "First", Complete),
+            item(1, ItemKind::AssistantText, "Working", Failed),
+            item(2, ItemKind::Failure, "The model is overloaded.", Complete),
+            item(3, ItemKind::UserMessage, "Second", Complete),
+            item(4, ItemKind::AssistantText, &format!("Working in {}", temp_folder()), Complete),
         ]
     );
     assert!(!thread.turn_running);
@@ -220,20 +227,20 @@ async fn a_turn_whose_agent_panics_fails_and_the_thread_answers_the_next_message
 
     let thread = two_turns(&path.0, "panics").await;
 
-    let kinds: Vec<_> = thread.items.iter().map(|item| (item.kind, item.failed)).collect();
+    let kinds: Vec<_> = thread.items.iter().map(|item| (item.kind, item.state)).collect();
     assert_eq!(
         kinds,
         [
-            (ItemKind::UserMessage, false),
-            (ItemKind::AssistantText, true),
-            (ItemKind::Failure, false),
-            (ItemKind::UserMessage, false),
-            (ItemKind::AssistantText, false),
+            (ItemKind::UserMessage, Complete),
+            (ItemKind::AssistantText, Failed),
+            (ItemKind::Failure, Complete),
+            (ItemKind::UserMessage, Complete),
+            (ItemKind::AssistantText, Complete),
         ]
     );
     assert!(thread.items[2].text.contains("the flaky agent broke"), "{:?}", thread.items[2].text);
     assert_eq!(thread.items[4].text, format!("Working in {}", temp_folder()));
-    assert!(thread.items.iter().all(|item| item.complete) && !thread.turn_running, "{thread:?}");
+    assert!(thread.items.iter().all(|item| item.state != ItemState::Open) && !thread.turn_running, "{thread:?}");
 }
 
 /// Starts a thread on `agent`, sends it two messages one turn apart, and returns the thread after both.
@@ -344,7 +351,7 @@ fn a_daemon_killed_mid_reply_comes_back_with_the_turn_ended_and_what_it_wrote_ke
     });
 
     assert!(!recovered.turn_running, "the cut-off turn is still running: {recovered:?}");
-    assert!(recovered.items.iter().all(|item| item.complete), "an item is still open: {recovered:?}");
+    assert!(recovered.items.iter().all(|item| item.state != ItemState::Open), "an item is still open: {recovered:?}");
     let cut = &recovered.items[1].text;
     assert!(!cut.is_empty() && cut.len() < REPLY.len() && REPLY.starts_with(cut.as_str()), "the reply kept: {cut:?}");
     assert_eq!(answered.items.len(), 4);

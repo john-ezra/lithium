@@ -1,6 +1,6 @@
 use nullcode_protocol::{
-    Attachment, ClientMessage, ContentHash, DaemonMessage, Hello, Item, ItemId, ItemKind, Thread, ThreadEvent,
-    ThreadId, decode, encode,
+    Attachment, ClientMessage, ContentHash, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Thread,
+    ThreadEvent, ThreadId, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -48,8 +48,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             kind,
             text: text.clone(),
             attachments: if id == 3 { attachments.clone() } else { Vec::new() },
-            complete: id > 0,
-            failed: id == 3,
+            state: [ItemState::Open, ItemState::Complete, ItemState::Failed][id as usize % 3],
         })
         .collect(),
         turn_running: true,
@@ -78,7 +77,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
 }
 
 #[test]
-fn a_failed_item_is_complete_and_the_others_are_untouched() {
+fn an_item_that_fails_stands_failed_and_the_others_are_untouched() {
     let mut thread = Thread::new(ThreadId(1), "Test agent", "/");
     for event in [
         ThreadEvent::ItemStarted { item: ItemId(0), kind: ItemKind::ToolCall, text: "Read a.txt".to_owned() },
@@ -88,8 +87,8 @@ fn a_failed_item_is_complete_and_the_others_are_untouched() {
         thread.apply(&event);
     }
 
-    let states: Vec<_> = thread.items.iter().map(|item| (item.complete, item.failed)).collect();
-    assert_eq!(states, [(true, true), (false, false)]);
+    let states: Vec<_> = thread.items.iter().map(|item| item.state).collect();
+    assert_eq!(states, [ItemState::Failed, ItemState::Open]);
 }
 
 /// Peers of different versions must still read each other's hello, so its wire form is fixed.

@@ -85,26 +85,11 @@ pub enum DaemonMessage {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ThreadEvent {
     TurnStarted,
-    ItemStarted {
-        item: ItemId,
-        kind: ItemKind,
-        text: String,
-    },
-    TextAppended {
-        item: ItemId,
-        text: String,
-    },
-    AttachmentAdded {
-        item: ItemId,
-        attachment: Attachment,
-    },
-    ItemCompleted {
-        item: ItemId,
-    },
-    /// The item ended in failure, which also completes it.
-    ItemFailed {
-        item: ItemId,
-    },
+    ItemStarted { item: ItemId, kind: ItemKind, text: String },
+    TextAppended { item: ItemId, text: String },
+    AttachmentAdded { item: ItemId, attachment: Attachment },
+    ItemCompleted { item: ItemId },
+    ItemFailed { item: ItemId },
     TurnCompleted,
 }
 
@@ -139,9 +124,18 @@ pub struct Item {
     pub text: String,
     /// In the order they were added.
     pub attachments: Vec<Attachment>,
-    pub complete: bool,
-    /// Whether the item ended in failure. A failed item is also complete.
-    pub failed: bool,
+    pub state: ItemState,
+}
+
+/// Where an item stands. An item starts open, and ends once, complete or failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemState {
+    /// Still being written.
+    Open,
+    Complete,
+    /// Ended in failure, such as a tool call that failed or an item its failed turn cut off.
+    Failed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,8 +170,7 @@ impl Thread {
                     kind: *kind,
                     text: text.clone(),
                     attachments: Vec::new(),
-                    complete: false,
-                    failed: false,
+                    state: ItemState::Open,
                 });
             }
             ThreadEvent::TextAppended { item, text } => {
@@ -192,13 +185,12 @@ impl Thread {
             }
             ThreadEvent::ItemCompleted { item } => {
                 if let Some(item) = self.item_mut(*item) {
-                    item.complete = true;
+                    item.state = ItemState::Complete;
                 }
             }
             ThreadEvent::ItemFailed { item } => {
                 if let Some(item) = self.item_mut(*item) {
-                    item.complete = true;
-                    item.failed = true;
+                    item.state = ItemState::Failed;
                 }
             }
         }
