@@ -73,7 +73,7 @@ struct State {
 
 impl Record {
     fn open(stored: StoredThread) -> Self {
-        let StoredThread { thread, next_item, journal } = stored;
+        let StoredThread { thread, next_item, journal, .. } = stored;
         let (events, _) = broadcast::channel(EVENT_BACKLOG);
         Self { state: Mutex::new(State { thread, next_item, journal, events }) }
     }
@@ -92,6 +92,11 @@ impl Record {
 
     pub(crate) fn publish(&self, event: ThreadEvent) {
         Self::publish_locked(&mut self.lock(), event);
+    }
+
+    /// Records `kept` for the thread's agent alone: no client is sent it, and the thread does not hold it.
+    pub(crate) fn keep(&self, kept: &str) {
+        self.lock().journal.keep(kept);
     }
 
     pub(crate) fn start_item(&self, kind: ItemKind, text: String) -> ItemId {

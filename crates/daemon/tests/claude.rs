@@ -4,7 +4,7 @@
 mod client;
 
 use ItemKind::{AssistantText, Failure, Thinking, ToolCall, UserMessage};
-use client::{Client, SocketPath, temp_folder};
+use client::{Client, Run, SocketPath, temp_folder};
 use nullcode_protocol::{ClientMessage, ItemKind, ItemState, Thread, ThreadEvent};
 use nullcoded::{Adapter, Agents, Claude};
 use serde::Deserialize;
@@ -22,7 +22,10 @@ const PROGRAM: &str = "/opt/claude/bin/claude";
 
 /// Serves a daemon whose `claude` agent is `claude`, until the test's runtime ends.
 fn start_daemon(path: &SocketPath, claude: Claude) {
-    client::start_daemon(path, Agents::new().register("claude", move |folder| Box::new(claude.agent(folder))));
+    client::start_daemon(
+        path,
+        Agents::new().register("claude", move |folder, kept| Box::new(claude.agent(folder, kept))),
+    );
 }
 
 /// Starts a thread on Claude and sends it `prompts` one turn apart, returning the thread after them and every
@@ -365,6 +368,48 @@ async fn an_adapter_that_exits_between_turns_is_started_again_and_resumes_the_se
         ]
     );
     assert_eq!(options_given, [options(None), options(Some("session-1"))]);
+}
+
+/// The agents of a daemon whose `claude` runs [`STAND_IN`] processes that record their options in `launches`.
+fn stand_in(launches: &Path) -> Agents {
+    let launches = launches.to_owned();
+    let launch = move || {
+        Adapter::spawn(Command::new("sh").args(["-c", STAND_IN]).env("LAUNCHES", &launches).env("FIRST", "lasts"))
+    };
+    let claude = Claude::new(launch, Some(PROGRAM.to_owned()));
+    Agents::new().register("claude", move |folder, kept| Box::new(claude.agent(folder, kept)))
+}
+
+/// What the daemon keeps of a session must outlive the daemon, or a restart would start Claude afresh.
+#[test]
+fn a_thread_reopened_after_the_daemon_stops_resumes_its_claude_session() {
+    let path = SocketPath::new();
+    let launches = path.0.with_file_name("launches");
+    let first = Run::start(&path, stand_in(&launches));
+    let before = first.block_on(async {
+        let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+        client.exchange(&mut thread, "First").await;
+        thread
+    });
+    first.stop();
+
+    let second = Run::start(&path, stand_in(&launches));
+    let (reopened, after) = second.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        let mut thread = client.open(before.id).await;
+        let reopened = thread.clone();
+        client.exchange(&mut thread, "Second").await;
+        (reopened, thread)
+    });
+    second.stop();
+
+    let given: Vec<Value> =
+        std::fs::read_to_string(&launches).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(given, [options(None), options(Some("session-1"))]);
+    assert_eq!(reopened, before, "what the agent keeps reached the thread clients see");
+    assert_eq!(conversation(&after)[2..], [(UserMessage, "Second", false), (AssistantText, "Partial reply", false)]);
+    let file = std::fs::read_to_string(path.state().join("threads").join(format!("{}.jsonl", before.id.0))).unwrap();
+    assert_eq!(file.matches("session-1").count(), 1, "the same session was kept more than once:\n{file}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

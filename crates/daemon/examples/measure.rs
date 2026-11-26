@@ -48,7 +48,7 @@ fn main() -> ExitCode {
     ];
     for Load { name, description, agent, turns } in loads {
         let directory = root.join(name);
-        let measured = measure(&directory, Agents::new().register(name, move |_| agent()), name, turns);
+        let measured = measure(&directory, Agents::new().register(name, move |_, _| agent()), name, turns);
         let _ = std::fs::remove_dir_all(&directory);
         match measured {
             Ok(measurement) => measurement.print(description),

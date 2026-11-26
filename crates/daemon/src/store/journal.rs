@@ -1,4 +1,4 @@
-use super::Change;
+use super::{Change, Kept};
 use nullcode_protocol::{ItemId, ThreadEvent, encode};
 use std::fs::File;
 use std::io::{self, Write};
@@ -141,6 +141,19 @@ impl Journal {
         } else {
             open.pending.extend(encode(&Change::Thread(event.clone())));
         }
+        catch_up(&Arc::downgrade(&self.0), &mut open);
+        true
+    }
+
+    /// Records `kept`, what the thread's agent asked to keep, in the file, in its place among the changes. Returns
+    /// false, recording nothing, once the store has closed. Must be called inside a Tokio runtime.
+    pub(crate) fn keep(&self, kept: &str) -> bool {
+        let mut open = lock(&self.0);
+        if open.closed {
+            return false;
+        }
+        open.end_run();
+        open.pending.extend(encode(&Change::Kept(Kept { kept: kept.to_owned() })));
         catch_up(&Arc::downgrade(&self.0), &mut open);
         true
     }

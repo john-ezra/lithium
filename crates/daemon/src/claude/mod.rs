@@ -40,9 +40,10 @@ impl Claude {
         Self::new(|| Adapter::spawn(Command::new("node").arg(ADAPTER)), find_program("claude"))
     }
 
-    /// An agent for a thread whose folder is `folder`, an absolute path that is valid UTF-8.
-    pub fn agent(&self, folder: &Path) -> ClaudeAgent {
-        ClaudeAgent { claude: self.clone(), folder: folder.to_owned(), session: None, adapter: None }
+    /// An agent for a thread whose folder is `folder`, an absolute path that is valid UTF-8, resuming `session`, the
+    /// identifier of the thread's session, if it has one.
+    pub fn agent(&self, folder: &Path, session: Option<String>) -> ClaudeAgent {
+        ClaudeAgent { claude: self.clone(), folder: folder.to_owned(), session, adapter: None }
     }
 }
 
@@ -58,8 +59,9 @@ fn find_program(name: &str) -> Option<String> {
         .ok()
 }
 
-/// Claude, answering one thread in one session. The session's identifier is kept, so that an adapter started
-/// again for the thread resumes the same conversation.
+/// Claude, answering one thread in one session. The session's identifier is kept, in memory and in the thread's
+/// record, so that an adapter started again for the thread, by this daemon or a later one, resumes the same
+/// conversation.
 pub struct ClaudeAgent {
     claude: Claude,
     folder: PathBuf,
@@ -150,7 +152,12 @@ impl ClaudeAgent {
                             turn.fail(item);
                         }
                     }
-                    Step::Session(session) => self.session = Some(session),
+                    Step::Session(session) => {
+                        if self.session.as_ref() != Some(&session) {
+                            turn.keep(&session);
+                            self.session = Some(session);
+                        }
+                    }
                     Step::TurnEnded(outcome) => {
                         self.adapter = Some(adapter);
                         return outcome.map_err(TurnFailed);

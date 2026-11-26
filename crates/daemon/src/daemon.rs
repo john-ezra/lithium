@@ -16,11 +16,12 @@ impl Agents {
         Self::default()
     }
 
-    /// Makes `name` start threads on the agent `constructor` makes for each thread's folder.
+    /// Makes `name` start threads on the agent `constructor` makes for each thread's folder and what the thread's
+    /// agent last kept.
     pub fn register(
         mut self,
         name: impl Into<String>,
-        constructor: impl Fn(&Path) -> Box<dyn Agent> + Send + Sync + 'static,
+        constructor: impl Fn(&Path, Option<String>) -> Box<dyn Agent> + Send + Sync + 'static,
     ) -> Self {
         self.0.insert(name.into(), Box::new(constructor));
         self
@@ -41,7 +42,7 @@ impl Daemon {
     pub(crate) fn open(store: Store, agents: Agents) -> io::Result<Self> {
         let mut threads = HashMap::new();
         for id in store.thread_ids()? {
-            let stored = match store.load(id) {
+            let mut stored = match store.load(id) {
                 Ok(stored) => stored,
                 Err(error) => {
                     eprintln!("nullcoded: {error}");
@@ -55,7 +56,7 @@ impl Daemon {
                 );
                 continue;
             };
-            let agent = constructor(Path::new(&stored.thread.folder));
+            let agent = constructor(Path::new(&stored.thread.folder), stored.kept.take());
             threads.insert(id, Arc::new(Thread::start(stored, store.clone(), agent)));
         }
         Ok(Self { agents, store, threads: Mutex::new(threads) })
@@ -76,7 +77,7 @@ impl Daemon {
             .flatten()
             .map_err(|error| format!("the daemon cannot keep a new thread: {error}"))?;
         let id = stored.thread.id;
-        let thread = Arc::new(Thread::start(stored, self.store.clone(), constructor(Path::new(&folder))));
+        let thread = Arc::new(Thread::start(stored, self.store.clone(), constructor(Path::new(&folder), None)));
         self.lock().insert(id, thread.clone());
         Ok(thread)
     }

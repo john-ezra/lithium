@@ -47,6 +47,6 @@ async fn main() -> ExitCode {
 fn agents() -> Agents {
     let claude = Claude::installed();
     Agents::new()
-        .register("claude", move |folder| Box::new(claude.agent(folder)))
-        .register("test", |_| Box::new(TestAgent::default()))
+        .register("claude", move |folder, session| Box::new(claude.agent(folder, session)))
+        .register("test", |_, _| Box::new(TestAgent::default()))
 }

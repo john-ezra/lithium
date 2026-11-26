@@ -17,9 +17,9 @@ use std::time::Duration;
 /// `panics`, each a [`Flaky`] agent that breaks as it says.
 fn agents(piece_delay: Duration) -> Agents {
     Agents::new()
-        .register("test", move |_| Box::new(TestAgent::new(piece_delay)))
-        .register("fails", |folder| Box::new(Flaky::new(Break::Fails, folder)))
-        .register("panics", |folder| Box::new(Flaky::new(Break::Panics, folder)))
+        .register("test", move |_, _| Box::new(TestAgent::new(piece_delay)))
+        .register("fails", |folder, _| Box::new(Flaky::new(Break::Fails, folder)))
+        .register("panics", |folder, _| Box::new(Flaky::new(Break::Panics, folder)))
 }
 
 /// An agent whose first turn starts a reply and then breaks, and whose later turns reply with the folder it was
@@ -323,7 +323,7 @@ fn a_thread_reopened_by_id_after_the_daemon_stops_comes_back_whole_and_answers_w
 fn a_stored_thread_whose_agent_is_not_registered_is_left_as_it_is_and_the_others_load() {
     let path = SocketPath::new();
     let first =
-        Run::start(&path, agents(Duration::ZERO).register("gone", |_| Box::new(TestAgent::new(Duration::ZERO))));
+        Run::start(&path, agents(Duration::ZERO).register("gone", |_, _| Box::new(TestAgent::new(Duration::ZERO))));
     let (kept, orphan) = first.block_on(async {
         let mut client = Client::join(&path.0).await;
         let mut kept = client.start("test", &temp_folder()).await;
@@ -439,7 +439,7 @@ impl Agent for Attaching {
 }
 
 fn attaching() -> Agents {
-    Agents::new().register("attaching", |_| Box::new(Attaching { turns: 0 }))
+    Agents::new().register("attaching", |_, _| Box::new(Attaching { turns: 0 }))
 }
 
 #[test]

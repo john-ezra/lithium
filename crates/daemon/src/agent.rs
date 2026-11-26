@@ -23,8 +23,9 @@ pub trait Agent: Send + 'static {
 
 pub type TurnFuture<'a> = Pin<Box<dyn Future<Output = Result<(), TurnFailed>> + Send + 'a>>;
 
-/// Makes an agent for a thread whose agent works in the given folder, an absolute path.
-pub type Constructor = Box<dyn Fn(&Path) -> Box<dyn Agent> + Send + Sync>;
+/// Makes an agent for a thread whose agent works in the given folder, an absolute path, handing it what an agent of
+/// the thread last kept with [`Turn::keep`], if anything.
+pub type Constructor = Box<dyn Fn(&Path, Option<String>) -> Box<dyn Agent> + Send + Sync>;
 
 /// Why a turn ended in failure, in words for the user.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,6 +95,13 @@ impl Turn {
         let attachment = kept.map_err(io::Error::other)??;
         self.record.publish(ThreadEvent::AttachmentAdded { item: item.0, attachment });
         Ok(())
+    }
+
+    /// Keeps `kept` in the thread's record for the thread's agent, in place of whatever it kept before, such as the
+    /// provider's identifier for the conversation. Clients never see it; when the daemon next loads the thread, it
+    /// hands the last value kept to the agent's constructor.
+    pub fn keep(&mut self, kept: &str) {
+        self.record.keep(kept);
     }
 
     pub fn complete(&mut self, OpenItem(item): OpenItem) {

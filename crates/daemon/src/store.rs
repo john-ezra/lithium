@@ -79,6 +79,8 @@ pub(crate) struct StoredThread {
     pub thread: Thread,
     /// The id the thread's next item takes, above every item the thread has had.
     pub next_item: u64,
+    /// What the thread's agent last kept, if it has kept anything.
+    pub kept: Option<String>,
     pub journal: Journal,
 }
 
@@ -118,9 +120,17 @@ struct Identity {
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum Change {
-    /// A change clients see too. A change only the daemon reads, such as a provider's session, is to be a
-    /// variant of its own, tagged with a `type` no `ThreadEvent` uses.
+    /// A change clients see too.
     Thread(ThreadEvent),
+    Kept(Kept),
+}
+
+/// What the thread's agent asked to keep, such as a provider's session, which replaces what it kept before. Only
+/// the daemon reads it, and it hands it to the agent that answers the thread when the thread is next loaded.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename = "agent_kept")]
+pub(crate) struct Kept {
+    pub kept: String,
 }
 
 impl Store {
@@ -197,6 +207,7 @@ impl Store {
             return Ok(StoredThread {
                 thread: Thread::new(id, agent, folder),
                 next_item: 0,
+                kept: None,
                 journal: self.journal(path, file, whole, false),
             });
         }
@@ -237,6 +248,7 @@ impl Store {
         }
 
         let mut thread = Thread::new(id, header.agent, header.folder);
+        let mut kept = None;
         for (number, line) in (2..).zip(lines) {
             let change: Change = serde_json::from_str(line)
                 .map_err(|error| refuse(format!("line {number} is not a change this nullcoded knows: {error}")))?;
@@ -248,6 +260,7 @@ impl Store {
                     )));
                 }
                 Change::Thread(event) => thread.apply(&event),
+                Change::Kept(Kept { kept: value }) => kept = Some(value),
             }
         }
         let next_item = thread.items.iter().map(|item| item.id.0 + 1).max().unwrap_or(0);
@@ -255,7 +268,7 @@ impl Store {
         if torn {
             eprintln!("nullcoded: {} ends in a line cut short, which is dropped", path.display());
         }
-        Ok(StoredThread { thread, next_item, journal: self.journal(path, file, whole as u64, torn) })
+        Ok(StoredThread { thread, next_item, kept, journal: self.journal(path, file, whole as u64, torn) })
     }
 
     /// Keeps `bytes`, whose media type is `media_type`, for an item to refer to. Text of up to
@@ -381,6 +394,28 @@ pub(crate) mod tests {
 
         assert_eq!(stored.thread, thread);
         assert_eq!(stored.next_item, 2);
+    }
+
+    #[tokio::test]
+    async fn what_the_agent_kept_last_reads_back_apart_from_the_thread() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (changes, thread) = one_exchange();
+        let journal = store.create("test", "/").unwrap().journal;
+        for line in changes.lines() {
+            journal.record(&serde_json::from_str(line).unwrap());
+            if line.contains("turn_started") {
+                journal.keep("first");
+                journal.keep("second");
+            }
+        }
+        store.close();
+
+        let stored = store.load(ThreadId(1)).unwrap();
+
+        assert_eq!((stored.thread, stored.kept.as_deref()), (thread, Some("second")));
+        let kept = directory.changes(1).into_iter().filter(|line| line.contains("agent_kept")).collect::<Vec<_>>();
+        assert_eq!(kept, [r#"{"type":"agent_kept","kept":"first"}"#, r#"{"type":"agent_kept","kept":"second"}"#]);
     }
 
     #[tokio::test]
