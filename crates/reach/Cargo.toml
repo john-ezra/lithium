@@ -1,0 +1,14 @@
+[package]
+name = "nullcode-reach"
+description = "A development tool that runs Null Code's programs and reports every file they open and every address they reach for"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+default-run = "nullcode-reach"
+
+[dependencies]
+libc.workspace = true
+# For the reply its test agent gives, which the check waits to see drawn.
+nullcoded = { path = "../daemon" }
+# For the daemon's hello, and the changes a thread's file records, which the check reads to prove the conversation.
+nullcode-protocol = { path = "../protocol" }
