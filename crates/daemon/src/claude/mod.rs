@@ -117,6 +117,12 @@ impl Claude {
         self.groups.stop().await;
     }
 
+    /// Kills every adapter this Claude started that has not been reaped, and everything in its group, at once, for
+    /// a daemon that cannot wait any longer for them to end.
+    pub fn kill_now(&self) {
+        self.groups.kill_all();
+    }
+
     /// The adapter in this repository, run by the `node` on `PATH`, driving the `claude` on `PATH`, whose login it
     /// reuses.
     pub fn installed() -> Self {

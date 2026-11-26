@@ -741,6 +741,20 @@ fn a_daemon_that_stops_ends_its_adapters_and_the_processes_they_started() {
     assert!(checking.block_on(emptied(group)), "the adapter's group was left with a process in it");
 }
 
+/// An adapter that exits between turns is done, and so is what it left running, without waiting for the next turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_that_exits_between_turns_takes_the_processes_it_started_with_it() {
+    let path = SocketPath::new();
+    let launches: PathBuf = path.0.with_file_name("launches");
+    start_daemon(&path, stand_in(&launches, "leaves"));
+
+    let (thread, _) = converse(&path.0, &["First".to_owned()]).await;
+
+    assert_eq!(conversation(&thread)[1..], [(AssistantText, "Partial reply", false)]);
+    let started = started_by(&launches);
+    assert!(gone(started.child).await, "the process the adapter started outlived it");
+}
+
 /// Sends the first message to a thread on Claude, and waits until its adapter has replied in part.
 async fn partly_replied(path: &Path) -> (Client, Thread) {
     let (mut client, mut thread) = Client::with_thread(path, "claude", &temp_folder()).await;
@@ -917,9 +931,10 @@ async fn a_long_tool_result_is_kept_once_in_a_content_file_that_each_call_return
 /// when killed; `holds` exits too, its process holding its output open; `shields` starts its process in a group of
 /// its own and hangs, ending that group when it is asked to end itself; `chatters` does as `shields` does, but
 /// writes more to its output and its stderr than either pipe holds before it ends that group; `ignores` hangs, its
-/// process and it both ignoring the request to end; and `pauses`, whose process is itself, finishes its reply only
-/// once the file named with `.go` is there. A second launch writes to the file named with `.before` whether any
-/// process was left in the first launch's group as it started.
+/// process and it both ignoring the request to end; `pauses`, whose process is itself, finishes its reply only once
+/// the file named with `.go` is there; and `leaves`, unlike the rest, finishes its reply, and a second later exits,
+/// leaving its process. A second launch writes to the file named with `.before` whether any process was left in the first
+/// launch's group as it started.
 /// It is POSIX sh, for macOS as for Linux: there `wc` pads its count with spaces, which arithmetic drops, and only
 /// what a test reads of its stderr is written there, since each system's shell writes its own words there when a
 /// child of its is killed.
@@ -946,7 +961,7 @@ while read -r message; do
     read=$((read + 1))
     printf '%s\n' "$message" >> "$SENT"
     if first swallows && [ "$read" = 2 ]; then exit 0; fi
-    if first strands || first ignores; then
+    if first strands || first ignores || first leaves; then
         if first ignores; then trap '' TERM; fi
         sleep 600 < /dev/null > /dev/null 2>&1 &
         started "$!"
@@ -1007,6 +1022,8 @@ while read -r message; do
     if first exits; then exec 0<&-; fi
     printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"Partial reply"}'
     if first exits; then exit 0; fi
+    # Once its turn has ended.
+    if first leaves; then sleep 1; exit 0; fi
 done
 "#;
 

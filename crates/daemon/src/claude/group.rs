@@ -16,6 +16,7 @@ use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::process::{Child, Command};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
@@ -109,9 +110,9 @@ impl Groups {
         exited(leader) && others_in(leader) == Some(false)
     }
 
-    /// Ends the group of `leader`: asks every process in it to end, waits up to [`ASKED_TO_END`] for them to, and
-    /// then kills what is left until nothing is. A group is asked once: if it is already ending, this waits for
-    /// that instead. It does not reap the leader.
+    /// Ends the group of `leader`, and returns once it has ended. A group is asked once: the first to end it starts
+    /// its ending, and everyone, the first too, waits for that, which goes on in a task of its own however many stop
+    /// waiting. It does not reap the leader.
     pub(crate) async fn end(&self, leader: libc::pid_t) {
         loop {
             let ended = self.0.ended.notified();
@@ -123,7 +124,7 @@ impl Groups {
                 match group.stage {
                     Stage::Running => {
                         group.stage = Stage::Ending;
-                        break;
+                        tokio::spawn(Ending { groups: self.clone(), leader }.run());
                     }
                     Stage::Ending => {}
                     Stage::Ended => return,
@@ -131,26 +132,6 @@ impl Groups {
             }
             ended.await;
         }
-        let _ending = Ending { groups: self, leader };
-        self.signal(leader, libc::SIGTERM);
-        let asked = Instant::now() + ASKED_TO_END;
-        while !Self::emptied(leader) && Instant::now() < asked {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let killing = Instant::now() + KILLED_WITHIN;
-        loop {
-            self.signal(leader, libc::SIGKILL);
-            // A process forking as the signal comes can leave a child the signal missed.
-            if Self::emptied(leader) {
-                break;
-            }
-            if Instant::now() >= killing {
-                eprintln!("nullcoded: a process in the group of Claude's adapter outlived being killed");
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        self.ended(leader);
     }
 
     /// Takes the group of `leader` as ended, and wakes whoever waits for it.
@@ -178,12 +159,24 @@ impl Groups {
         self.ended(leader);
     }
 
-    /// Holds `child`, an adapter this started, until `asked` is ready, then ends its group and reaps it, returning
-    /// how it exited. Dropped first, as when the runtime shuts down, it ends the group at once.
+    /// Holds `child`, an adapter this started, until `asked` is ready or the adapter exits, then ends its group and
+    /// reaps it, returning how it exited. Dropped first, as when the runtime shuts down, it ends the group at once.
     pub(crate) async fn end_when(self, child: Child, asked: impl Future) -> io::Result<ExitStatus> {
         let leader = child.id().expect("an adapter is reaped only here") as libc::pid_t;
         let mut reaping = Reaping { groups: self, leader, child: Some(child) };
-        asked.await;
+        let exits = async {
+            // Without the signal, only asking ends the group.
+            let Ok(mut exits) = signal(SignalKind::child()) else { return std::future::pending().await };
+            while !exited(leader) {
+                if exits.recv().await.is_none() {
+                    return std::future::pending().await;
+                }
+            }
+        };
+        tokio::select! {
+            _ = asked => {}
+            () = exits => {}
+        }
         reaping.groups.end(leader).await;
         let mut child = reaping.child.take().expect("an adapter is reaped once");
         reaping.groups.lock().groups.remove(&leader);
@@ -192,6 +185,17 @@ impl Groups {
         } else {
             // Waiting for it would never end. Unreaped, it is reaped by the runtime, if it ever exits.
             Err(io::Error::other("it outlived being killed"))
+        }
+    }
+
+    /// Kills every process in the group of every adapter not yet reaped, at once, for a daemon that cannot wait any
+    /// longer.
+    pub(crate) fn kill_all(&self) {
+        let state = self.lock();
+        for leader in state.groups.keys() {
+            // SAFETY: kill takes integers and touches no memory, and each group is an adapter's, since the lock is
+            // held and the adapter is unreaped.
+            unsafe { libc::kill(-leader, libc::SIGKILL) };
         }
     }
 
@@ -212,14 +216,45 @@ impl Groups {
     }
 }
 
-/// A group being ended. Dropped before it has ended, it ends it at once, so that no one waiting for it waits for
-/// ever.
-struct Ending<'a> {
-    groups: &'a Groups,
+/// A group being ended. Dropped before it has ended, as when the runtime shuts down, it ends it at once, so that no
+/// one waiting for it waits for ever.
+struct Ending {
+    groups: Groups,
     leader: libc::pid_t,
 }
 
-impl Drop for Ending<'_> {
+impl Ending {
+    /// Asks every process in the group to end, waits up to [`ASKED_TO_END`] for them to, and then kills what is left
+    /// until nothing is.
+    async fn run(self) {
+        let (groups, leader) = (&self.groups, self.leader);
+        groups.signal(leader, libc::SIGTERM);
+        let asked = Instant::now() + ASKED_TO_END;
+        while !Groups::emptied(leader) && Instant::now() < asked {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let killing = Instant::now() + KILLED_WITHIN;
+        loop {
+            groups.signal(leader, libc::SIGKILL);
+            // A process forking as the signal comes can leave a child the signal missed.
+            let others = others_in(leader);
+            if exited(leader) && others == Some(false) {
+                break;
+            }
+            if Instant::now() >= killing {
+                match others {
+                    None => eprintln!("nullcoded: could not tell whether the group of Claude's adapter had ended"),
+                    Some(_) => eprintln!("nullcoded: a process in the group of Claude's adapter outlived being killed"),
+                }
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        groups.ended(leader);
+    }
+}
+
+impl Drop for Ending {
     fn drop(&mut self) {
         self.groups.end_now(self.leader);
     }
@@ -349,6 +384,59 @@ fn others_in(_leader: libc::pid_t) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command that, asked to end, takes a moment to, and then marks `done`, and else waits, asked or not, unless
+    /// `stubborn`, until killed.
+    fn ending_slowly(done: &std::path::Path, stubborn: bool) -> Command {
+        let trap = if stubborn { "trap '' TERM" } else { r#"trap 'sleep 1; : > "$0"; exit 0' TERM"# };
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(format!("{trap}; while :; do sleep 0.1; done")).arg(done);
+        command
+    }
+
+    /// Where a test's command marks that it is done.
+    fn mark(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("nullcode-group-{name}-{}", std::process::id()))
+    }
+
+    /// Whoever waits for a group to end may stop waiting; the group is still given the whole of its time to end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_group_is_given_its_time_to_end_even_when_whoever_ended_it_stops_waiting() {
+        let (groups, done) = (Groups::default(), mark("given-time"));
+        let child = groups.start(ThreadId(1), &mut ending_slowly(&done, false)).await.unwrap();
+        let leader = child.id().unwrap() as libc::pid_t;
+        let held = tokio::spawn(groups.clone().end_when(child, std::future::pending::<()>()));
+
+        let _ = tokio::time::timeout(Duration::from_millis(200), groups.end(leader)).await;
+        groups.end(leader).await;
+
+        held.abort();
+        let ended_by_itself = done.exists();
+        let _ = std::fs::remove_file(&done);
+        assert!(ended_by_itself, "the group was killed before its time to end was up");
+    }
+
+    /// A daemon that cannot wait any longer for its adapters kills what is left of them as it goes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn killing_every_group_at_once_leaves_none() {
+        let groups = Groups::default();
+        let child = groups.start(ThreadId(1), &mut ending_slowly(&mark("killed"), true)).await.unwrap();
+        let leader = child.id().unwrap() as libc::pid_t;
+        let held = tokio::spawn(groups.clone().end_when(child, std::future::pending::<()>()));
+
+        groups.kill_all();
+        let killed = tokio::time::timeout(Duration::from_secs(1), async {
+            while !Groups::emptied(leader) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+
+        let killed = killed.await.is_ok();
+        // SAFETY: kill takes integers, and the group is this test's, its leader unreaped.
+        unsafe { libc::kill(-leader, libc::SIGKILL) };
+        held.abort();
+        assert!(killed, "a group was left");
+    }
 
     /// The report of a child that was stopped, as macOS gives it to a `waitid` that asked for exits only.
     #[test]

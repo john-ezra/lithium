@@ -47,6 +47,7 @@ async fn main() -> ExitCode {
     }
     store.close();
     if tokio::time::timeout(STOPPED_WITHIN, claude.stop()).await.is_err() {
+        claude.kill_now();
         eprintln!("nullcoded: stopped without waiting any longer for its agents to end what they started");
         // Returning would wait for the runtime's tasks, which are what has not ended.
         std::process::exit(1);
