@@ -21,6 +21,7 @@ use crate::reach::{Address, Named, Opened, Reach};
 use libc::{c_int, c_long, c_uint, c_void, pid_t};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::fmt;
 use std::io;
 use std::mem::{MaybeUninit, size_of};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -267,7 +268,7 @@ impl Tracer {
             // A thread killed while stopped has nothing more to report.
             Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return,
             Err(error) => {
-                self.reaches.push(Reach::Unseen { what: format!("a system call ({error})") });
+                self.reaches.push(unread("a call the program made", error));
                 return;
             }
             Ok(info) => info,
@@ -301,9 +302,14 @@ impl Tracer {
                     };
                 }
             }
-            _ => self.reaches.push(Reach::Unseen { what: "a system call the kernel did not describe".to_owned() }),
+            _ => self.reaches.push(unread("a call the program made", "the kernel did not say what the stop was")),
         }
     }
+}
+
+/// That the observer could not read `what`, and why.
+fn unread(what: impl fmt::Display, why: impl fmt::Display) -> Reach {
+    Reach::Unseen { what: format!("the observer could not read {what}: {why}") }
 }
 
 fn kill(thread: pid_t) {
@@ -337,14 +343,15 @@ fn judged(thread: pid_t, nr: c_long, args: [u64; 6]) -> Vec<Reach> {
 
 /// The reaches of `call`, treated as `treatment`, or what the observer could not see of it.
 fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6]) -> Result<Vec<Reach>, Reach> {
-    let unseen = |what: &str| Reach::Unseen { what: format!("the {what} {call} names") };
+    let unseen = |what: &str, error: io::Error| unread(format!("the {what} {call} names"), error);
     let refused = |what: String, why| Reach::Refused { call: what, why };
     Ok(match treatment {
         Treatment::Contained => Vec::new(),
         Treatment::Open { path, how } => {
             let mut reaches = Vec::new();
             if let Some(how) = how {
-                let [_, _, resolve] = read_value::<[u64; 3]>(thread, args[how]).map_err(|_| unseen("resolution"))?;
+                let [_, _, resolve] =
+                    read_value::<[u64; 3]>(thread, args[how]).map_err(|error| unseen("resolution flags", error))?;
                 // Every other resolution flag only narrows where the kernel may go, so judging the path as if
                 // unnarrowed judges at least all it can reach.
                 if resolve & libc::RESOLVE_IN_ROOT != 0 {
@@ -383,7 +390,7 @@ fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6
             let flags = match flags {
                 // The low byte is the signal sent when the child ends.
                 Flags::Argument(at) => args[at] & !(libc::CSIGNAL as u64),
-                Flags::Structure(at) => read_value::<u64>(thread, args[at]).map_err(|_| unseen("flags"))?,
+                Flags::Structure(at) => read_value::<u64>(thread, args[at]).map_err(|error| unseen("flags", error))?,
                 Flags::None => 0,
             };
             let namespaces = libc::CLONE_NEWNS
@@ -432,7 +439,7 @@ fn path_arg(thread: pid_t, call: &str, arg: PathArg, args: &[u64; 6], exec: bool
         return Ok(None);
     }
     let path =
-        read_c_string(thread, args[arg.path]).map_err(|_| Reach::Unseen { what: format!("the path {call} names") })?;
+        read_c_string(thread, args[arg.path]).map_err(|error| unread(format!("the path {call} names"), error))?;
     if path.is_empty() && !exec {
         return Ok(None);
     }
@@ -450,9 +457,11 @@ fn name(thread: pid_t, call: &str, directory: c_int, path: Vec<u8>) -> Result<Na
             libc::AT_FDCWD => std::fs::read_link(format!("/proc/{thread}/cwd")),
             directory => std::fs::read_link(format!("/proc/{thread}/fd/{directory}")),
         };
+        let what = || format!("the directory {call} names its path from");
         match from {
             Ok(from) if from.is_absolute() => from.join(path),
-            _ => return Err(Reach::Unseen { what: format!("the directory {call} names its path from") }),
+            Ok(from) => return Err(unread(what(), format_args!("it is {}, not a directory", from.display()))),
+            Err(error) => return Err(unread(what(), error)),
         }
     };
     let (leads_to, links) = walk(thread, &path);
@@ -589,10 +598,11 @@ fn process_of(thread: pid_t) -> Option<pid_t> {
 
 /// The socket address of `length` bytes at `address`, named by `call`.
 fn socket_address(thread: pid_t, call: &'static str, address: u64, length: u64) -> Result<Reach, Reach> {
-    let unseen = || Reach::Unseen { what: format!("the address {call} names") };
+    let what = || format!("the address {call} names");
     let mut bytes = vec![0; (length as usize).min(size_of::<libc::sockaddr_storage>())];
-    read(thread, address, &mut bytes).map_err(|_| unseen())?;
-    let address = match decode_address(&bytes).ok_or_else(unseen)? {
+    read(thread, address, &mut bytes).map_err(|error| unread(what(), error))?;
+    let decoded = decode_address(&bytes).ok_or_else(|| unread(what(), "it is too short for its family"));
+    let address = match decoded? {
         Laid::Path(path) => Address::Unix(name(thread, call, libc::AT_FDCWD, path)?),
         Laid::Other(address) => address,
     };
@@ -645,7 +655,7 @@ fn message_addresses(
     let mut reaches = Vec::new();
     for index in 0..count {
         let header = read_value::<libc::msghdr>(thread, headers + index * size as u64)
-            .map_err(|_| Reach::Unseen { what: format!("the messages {call} sends") })?;
+            .map_err(|error| unread(format!("the messages {call} sends"), error))?;
         if !header.msg_name.is_null() {
             reaches.push(socket_address(thread, call, header.msg_name as u64, u64::from(header.msg_namelen))?);
         }

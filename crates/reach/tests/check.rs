@@ -319,7 +319,8 @@ fn a_call_the_observer_cannot_read_fails_the_check() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 
     let seen = String::from_utf8_lossy(&output.stdout);
-    assert!(seen.contains("could not"), "the observer saw nothing and said nothing of it: {seen}");
+    let said = "the observer could not read a call the program made: Input/output error";
+    assert!(seen.contains(said), "the observer did not say plainly what it could not see: {seen}");
 }
 
 #[test]

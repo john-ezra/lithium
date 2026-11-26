@@ -20,7 +20,7 @@ pub enum Reach {
     Address { call: &'static str, address: Address },
     /// A call the rules refuse, and why.
     Refused { call: String, why: &'static str },
-    /// What the observer could not see, so that what the program reached there is unknown.
+    /// What the observer could not see, and why, said in full, so that what the program reached there is unknown.
     Unseen { what: String },
 }
 
@@ -77,7 +77,7 @@ impl fmt::Display for Reach {
             Self::Socket { family } => write!(formatter, "socket of family {}", family_name(*family)),
             Self::Address { call, address } => write!(formatter, "{call} {address}"),
             Self::Refused { call, .. } => write!(formatter, "{call}"),
-            Self::Unseen { what } => write!(formatter, "{what}, which the observer could not see"),
+            Self::Unseen { what } => write!(formatter, "{what}"),
         }
     }
 }
