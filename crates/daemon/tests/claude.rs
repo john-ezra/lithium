@@ -348,15 +348,13 @@ async fn a_long_tool_result_is_kept_once_in_a_content_file_that_each_call_return
 }
 
 /// A shell script that stands in for the adapter. It writes each set of options it is given to the file named by
-/// its first argument, and answers each message with a session's first reply. Its first launch stops as its second
-/// argument says:
-/// `dies` exits partway through the reply; `complains` does too, having first written more to its stderr than the
-/// daemon keeps; `exits` exits once it has replied, having already stopped reading; `quits` exits once it has
-/// replied, still reading, as the adapter does when its query ends; and `swallows` reads its second message and exits
-/// without a word, as an adapter that was exiting just as the message reached it.
+/// its first argument and each message to the file named by its third, and answers each message with a session's
+/// first reply. Its first launch stops as its second argument says: `dies` exits partway through the reply;
+/// `complains` does too, having first written more to its stderr than the daemon keeps; `exits` exits once it has
+/// replied, having already stopped reading; and `swallows` takes its second message and exits without a word.
 /// It is POSIX sh, for macOS as for Linux: there `wc` pads its count with spaces, which arithmetic drops.
 const STAND_IN: &str = r#"
-LAUNCHES=$1 FIRST=$2
+LAUNCHES=$1 FIRST=$2 SENT=$3
 read -r options
 printf '%s\n' "$options" >> "$LAUNCHES"
 launch=$(($(wc -l < "$LAUNCHES")))
@@ -364,6 +362,7 @@ first() { [ "$launch" = 1 ] && [ "$FIRST" = "$1" ]; }
 read=0
 while read -r message; do
     read=$((read + 1))
+    printf '%s\n' "$message" >> "$SENT"
     if first swallows && [ "$read" = 2 ]; then exit 0; fi
     printf '%s\n' '{"type":"system","subtype":"init","session_id":"session-1"}'
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"m"}}}'
@@ -379,22 +378,44 @@ while read -r message; do
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}'
     if first exits; then exec 0<&-; fi
     printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"Partial reply"}'
-    if first exits || first quits; then exit 0; fi
+    if first exits; then exit 0; fi
 done
 "#;
 
 /// Holds a conversation of two turns with Claude through [`STAND_IN`] processes whose first launch stops as
 /// `first` says, and returns the thread and each launch's options.
 async fn two_turns_through_processes(first: &str) -> (Thread, Vec<Value>) {
+    let (thread, options, _) = through_processes(first, &["First", "Second"]).await;
+    (thread, options)
+}
+
+/// Holds a conversation with Claude through [`STAND_IN`] processes whose first launch stops as `first` says, sending
+/// `prompts` one turn apart, and returns the thread, each launch's options, and every message any launch was sent.
+async fn through_processes(first: &str, prompts: &[&str]) -> (Thread, Vec<Value>, Vec<String>) {
     let path = SocketPath::new();
     let launches: PathBuf = path.0.with_file_name("launches");
     start_daemon(&path, stand_in(&launches, first));
 
-    let (thread, _) = converse(&path.0, &["First".to_owned(), "Second".to_owned()]).await;
+    let (thread, _) = converse(&path.0, &prompts.iter().map(|&prompt| prompt.to_owned()).collect::<Vec<_>>()).await;
 
-    let given = std::fs::read_to_string(&launches).unwrap();
-    (thread, given.lines().map(|line| serde_json::from_str(line).unwrap()).collect())
+    let read = |path: PathBuf| -> Vec<Value> {
+        std::fs::read_to_string(path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    };
+    let sent = read(sent_beside(&launches))
+        .iter()
+        .map(|message| message["message"]["content"].as_str().unwrap().to_owned())
+        .collect();
+    (thread, read(launches), sent)
 }
+
+/// Where [`STAND_IN`] processes that record their options in `launches` record each message they are sent.
+fn sent_beside(launches: &Path) -> PathBuf {
+    launches.with_file_name("sent")
+}
+
+/// How a turn fails when its adapter stopped after it was sent the message and before anything came back for it.
+const UNANSWERED: &str = "Claude's adapter stopped before answering. This message may or may not have reached Claude; \
+                          if no answer appears, send it again.";
 
 /// An adapter process that dies must not leave the thread working forever, or swallow the messages after it.
 #[tokio::test(flavor = "multi_thread")]
@@ -425,22 +446,26 @@ async fn an_adapter_that_exits_between_turns_is_started_again_and_resumes_the_se
     assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
 }
 
-/// An adapter whose query has ended exits, and the message after it must reach Claude through a new adapter that
-/// resumes the session, whether the old one had gone by the time the message was sent or was going just then.
+/// Null Code never sends a message to Claude twice. An adapter that takes a message and stops before anything came
+/// back for it may or may not have passed it on, so the turn fails and says so, and the message is not sent again;
+/// the next goes to a new adapter that resumes the session.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_message_to_an_adapter_whose_query_ended_is_answered_by_a_new_one_that_resumes_the_session() {
-    for first in ["quits", "swallows"] {
-        let (thread, options_given) = two_turns_through_processes(first).await;
+async fn a_message_an_adapter_took_before_stopping_unanswered_fails_its_turn_and_is_never_sent_again() {
+    let (thread, options_given, sent) = through_processes("swallows", &["First", "Second", "Third"]).await;
 
-        let answered = [(UserMessage, "First", false), (AssistantText, "Partial reply", false)];
-        let again = [(UserMessage, "Second", false), (AssistantText, "Partial reply", false)];
-        assert_eq!(conversation(&thread), [answered, again].concat(), "when the first adapter {first}");
-        assert_eq!(
-            options_given,
-            [spawned(options(None)), spawned(options(Some("session-1")))],
-            "when the first adapter {first}"
-        );
-    }
+    assert_eq!(sent, ["First", "Second", "Third"], "not each message was sent once");
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "Partial reply", false),
+            (UserMessage, "Second", false),
+            (Failure, UNANSWERED, false),
+            (UserMessage, "Third", false),
+            (AssistantText, "Partial reply", false),
+        ]
+    );
+    assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
 }
 
 /// The lines of a turn in session `s` whose reply is `text`, sent whole.
@@ -468,58 +493,69 @@ const ANSWERED: [(ItemKind, &str, bool); 4] = [
     (AssistantText, "Two", false),
 ];
 
-/// An adapter that fails after its turn has ended must not fail the turn after it, which belongs to a new adapter
-/// that resumes the session: the message never reaches the one that failed.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_adapter_that_fails_between_turns_is_replaced_before_the_next_message_reaches_it() {
-    let given = Arc::new(Mutex::new(Vec::new()));
-    // The first adapter answers, fails, and reports what it is sent after that once the daemon lets it go.
-    let (report, late) = tokio::sync::oneshot::channel();
-    let failing = Mutex::new(Some(report));
-    let launch = {
-        let given = given.clone();
-        move || {
-            let (daemon_input, input) = tokio::io::duplex(1 << 16);
-            let (mut output, daemon_output) = tokio::io::duplex(1 << 16);
-            match failing.lock().unwrap().take() {
-                Some(report) => drop(tokio::spawn(async move {
-                    let mut lines = BufReader::new(input).lines();
-                    let _options_and_message = (next(&mut lines).await, next(&mut lines).await);
-                    write(&mut output, &[reply("One"), vec![failure()]].concat()).await;
-                    let mut late = Vec::new();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        late.push(line);
-                    }
-                    let _ = report.send(late);
-                })),
-                None => drop(tokio::spawn(play(vec![reply("Two")], input, output, given.clone()))),
-            }
-            Ok(Adapter::from_pipes(daemon_input, daemon_output))
-        }
-    };
-    let path = SocketPath::new();
-    start_daemon(&path, Claude::new(launch, Some(PROGRAM.to_owned())));
-
-    let (thread, _) = converse(&path.0, &["First".to_owned(), "Second".to_owned()]).await;
-
-    assert_eq!(conversation(&thread), ANSWERED);
-    assert_eq!(given.lock().unwrap()[0][0], options(Some("s")), "the second adapter does not resume the session");
-    assert_eq!(late.await.unwrap(), Vec::<String>::new(), "the adapter that failed was sent the message");
+/// A line of the system's that belongs to no turn, such as its status.
+fn status() -> String {
+    json!({"type": "system", "subtype": "status", "status": null}).to_string()
 }
 
-/// An adapter may report its failure just after the next message was sent to it, when it is too late to replace
-/// it first. Its failure is still not the turn's: the message goes to a new adapter that resumes the session.
+/// An adapter that has ended, or said it failed, since its turn ended is replaced before the next message is
+/// written, which then goes once, to a new adapter that resumes the session, however many lines that belong to no
+/// turn came before the end. `None` stands for an adapter that closes its output, as one whose query ended does,
+/// though it is still reading.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_kept_adapter_that_fails_as_the_message_reaches_it_is_replaced_and_the_message_sent_again() {
-    let given = Arc::new(Mutex::new(Vec::new()));
+async fn an_adapter_that_ends_between_turns_is_replaced_before_the_next_message_reaches_it() {
+    for ending in [None, Some(vec![failure()]), Some(vec![status(), status(), failure()])] {
+        let given = Arc::new(Mutex::new(Vec::new()));
+        // The first adapter answers, ends, and reports what it is sent after that once the daemon lets it go.
+        let (report, late) = tokio::sync::oneshot::channel();
+        let failing = Mutex::new(Some((report, ending.clone())));
+        let launch = {
+            let given = given.clone();
+            move || {
+                let (daemon_input, input) = tokio::io::duplex(1 << 16);
+                let (mut output, daemon_output) = tokio::io::duplex(1 << 16);
+                match failing.lock().unwrap().take() {
+                    Some((report, ending)) => drop(tokio::spawn(async move {
+                        let mut lines = BufReader::new(input).lines();
+                        let _options_and_message = (next(&mut lines).await, next(&mut lines).await);
+                        write(&mut output, &reply("One")).await;
+                        match ending {
+                            Some(ending) => write(&mut output, &ending).await,
+                            None => drop(output),
+                        }
+                        let mut late = Vec::new();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            late.push(line);
+                        }
+                        let _ = report.send(late);
+                    })),
+                    None => drop(tokio::spawn(play(vec![reply("Two")], input, output, given.clone()))),
+                }
+                Ok(Adapter::from_pipes(daemon_input, daemon_output))
+            }
+        };
+        let path = SocketPath::new();
+        start_daemon(&path, Claude::new(launch, Some(PROGRAM.to_owned())));
+
+        let (thread, _) = converse(&path.0, &["First".to_owned(), "Second".to_owned()]).await;
+
+        assert_eq!(conversation(&thread), ANSWERED, "when the first adapter ends with {ending:?}");
+        assert_eq!(given.lock().unwrap()[0][0], options(Some("s")), "the second adapter does not resume the session");
+        assert_eq!(late.await.unwrap(), Vec::<String>::new(), "the adapter that ended was sent the message");
+    }
+}
+
+/// A new adapter that stops before answering the message it was started for may also have passed it on, and what
+/// it says of why can only be about this turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_adapter_that_fails_before_answering_fails_the_turn_as_unanswered_and_says_why() {
     let path = SocketPath::new();
-    start_daemon(&path, scripted(vec![vec![reply("One"), vec![failure()]], vec![reply("Two")]], given.clone()));
+    start_daemon(&path, scripted(vec![vec![vec![failure()]]], Arc::default()));
 
-    let (thread, _) = converse(&path.0, &["First".to_owned(), "Second".to_owned()]).await;
+    let (thread, _) = converse(&path.0, &["First".to_owned()]).await;
 
-    assert_eq!(conversation(&thread), ANSWERED);
-    let launches: Vec<Value> = given.lock().unwrap().iter().map(|launch| launch[0].clone()).collect();
-    assert_eq!(launches, [options(None), options(Some("s"))]);
+    let why = format!("{UNANSWERED}\n\nClaude's adapter failed: the script failed");
+    assert_eq!(conversation(&thread), [(UserMessage, "First", false), (Failure, why.as_str(), false)]);
 }
 
 /// Set for the copy of a test whose daemon's stderr the test reads.
@@ -559,10 +595,10 @@ fn an_adapters_stderr_is_shown_in_a_turn_it_fails_and_never_in_the_daemons_log()
 /// A Claude whose adapters are [`STAND_IN`] processes that record their options in `launches`, the first of which
 /// stops as `first` says.
 fn stand_in(launches: &Path, first: &str) -> Claude {
-    let (launches, first) = (launches.to_owned(), first.to_owned());
+    let (launches, first, sent) = (launches.to_owned(), first.to_owned(), sent_beside(launches));
     let command = move || {
         let mut command = Command::new("sh");
-        command.args(["-c", STAND_IN, "stand-in"]).arg(&launches).arg(&first);
+        command.args(["-c", STAND_IN, "stand-in"]).arg(&launches).arg(&first).arg(&sent);
         command
     };
     Claude::spawning(command, [("PATH".into(), std::env::var_os("PATH").unwrap())], Some(PROGRAM.to_owned()))

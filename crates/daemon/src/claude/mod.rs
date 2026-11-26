@@ -133,8 +133,9 @@ impl ClaudeAgent {
         options
     }
 
-    /// An adapter that has taken `message`, and whether it was kept from the last turn: that one, unless it has
-    /// ended or reported its own failure since, or else a new one, which resumes the session if there is one.
+    /// An adapter that has taken `message`, and whether it was kept from the last turn: that one, unless it is
+    /// known to have ended or reported its own failure since, or else a new one, which resumes the session if there
+    /// is one. The message is written once, whichever it is.
     async fn deliver(&mut self, thread: ThreadId, message: &Value) -> Result<(Adapter, bool), TurnFailed> {
         if let Some(mut adapter) = self.adapter.take()
             && adapter.written().await.is_some_and(|mut lines| !lines.any(translate::reports_failure))
@@ -229,6 +230,23 @@ struct Unfinished {
     answered: bool,
 }
 
+/// How a turn fails when its adapter stopped after it was sent the message and before anything came back for it.
+/// No one can know then whether Claude took the message, and Null Code never sends a message twice, so it says so.
+const UNANSWERED: &str = "Claude's adapter stopped before answering. This message may or may not have reached Claude; \
+                          if no answer appears, send it again.";
+
+impl Unfinished {
+    /// Why the turn failed, in words for the user, its adapter having been `kept` from the turn before or not.
+    fn reason(self, kept: bool) -> TurnFailed {
+        match (self.answered, kept) {
+            (true, _) => self.why,
+            // What a kept adapter says of why it stopped may be about the turn before.
+            (false, true) => TurnFailed(UNANSWERED.to_owned()),
+            (false, false) => TurnFailed(format!("{UNANSWERED}\n\n{}", self.why.0)),
+        }
+    }
+}
+
 impl Agent for ClaudeAgent {
     fn run_turn<'a>(&'a mut self, prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
@@ -236,15 +254,7 @@ impl Agent for ClaudeAgent {
                 json!({"type": "user", "message": {"role": "user", "content": prompt}, "parent_tool_use_id": null});
             let thread = turn.thread();
             let (adapter, kept) = self.deliver(thread, &message).await?;
-            match self.follow(adapter, turn).await {
-                // A kept adapter whose first word is that it has stopped was stopping as the message reached it,
-                // which then never reached Claude, so it goes to a new adapter, once.
-                Err(Unfinished { answered: false, .. }) if kept => {
-                    let (adapter, _) = self.deliver(thread, &message).await?;
-                    self.follow(adapter, turn).await.map_err(|unfinished| unfinished.why)
-                }
-                outcome => outcome.map_err(|unfinished| unfinished.why),
-            }
+            self.follow(adapter, turn).await.map_err(|unfinished| unfinished.reason(kept))
         })
     }
 }
