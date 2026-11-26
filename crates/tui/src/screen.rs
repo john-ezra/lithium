@@ -39,7 +39,7 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
         .bg(theme.highlight_bg)
         .child(&title)
         .child(&status);
-    // Where a refusal to start the thread shown as new shows: a row down, as it would under an empty conversation.
+    // Where a refusal to start the new thread shows: a row down, as it would under an empty conversation.
     let refusal = Text::new(app, "").fg(theme.error).padding_x(1).padding_edge(Edge::Top, 1).visible(false);
     let message = Textarea::new(app)
         .placeholder("Message the agent")
@@ -59,16 +59,15 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
         View::new(app).column().grow(1.0).child(&bar).child(&refusal).child(&body).child(&others).child(&message_box);
     let list = List::new(app, home.clone());
     app.root().add(&page).add(&list.view);
-    let (thread, new) = match start {
-        Start::Thread(thread) => (thread, None),
-        Start::New { agent, folder } => (unstarted(agent.as_deref(), folder), Some(New { agent })),
+    let shown = match start {
+        Start::Thread(thread) => Shown::Thread(Conversation::new(app, thread, true)),
+        Start::New { agent, folder } => Shown::New(New { agent, folder, stage: Stage::Typing }),
     };
-
-    let conversation = Conversation::new(app, thread, true);
-    body.add(&conversation.borrow().view);
+    if let Shown::Thread(conversation) = &shown {
+        body.add(&conversation.borrow().view);
+    }
     let screen = Rc::new(RefCell::new(Screen {
-        conversation,
-        new,
+        shown,
         followed: HashMap::new(),
         opening: VecDeque::new(),
         wanted: None,
@@ -95,8 +94,8 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
             let mut screen = screen.borrow_mut();
             let app = cx.app();
             match message {
-                DaemonMessage::Snapshot { thread } if screen.shows(thread.id) => {
-                    screen.conversation.borrow_mut().show(app, thread.clone());
+                DaemonMessage::Snapshot { thread } if let Some(conversation) = screen.conversation_of(thread.id) => {
+                    conversation.borrow_mut().show(app, thread.clone());
                     screen.refresh_status(app);
                 }
                 DaemonMessage::Snapshot { thread } => {
@@ -104,8 +103,8 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
                         *followed = thread.clone();
                     }
                 }
-                DaemonMessage::Event { thread, event } if screen.shows(*thread) => {
-                    screen.conversation.borrow_mut().apply(app, event);
+                DaemonMessage::Event { thread, event } if let Some(conversation) = screen.conversation_of(*thread) => {
+                    conversation.borrow_mut().apply(app, event);
                     screen.refresh_status(app);
                 }
                 DaemonMessage::Event { thread, event } => {
@@ -134,7 +133,9 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
             while !screen.opening.is_empty() {
                 screen.refused(cx.app(), "the daemon cannot be reached");
             }
-            screen.conversation.borrow_mut().lose_daemon(cx.app());
+            if let Shown::Thread(conversation) = &screen.shown {
+                conversation.borrow_mut().lose_daemon(cx.app());
+            }
             screen.list_changed(cx.app());
         }
     });
@@ -142,7 +143,9 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
         let screen = screen.clone();
         move |cx, _, _| {
             let mut screen = screen.borrow_mut();
-            screen.conversation.borrow().draw_panel(cx.app());
+            if let Shown::Thread(conversation) = &screen.shown {
+                conversation.borrow().draw_panel(cx.app());
+            }
             screen.list_changed(cx.app());
         }
     });
@@ -163,18 +166,17 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
             if text.trim().is_empty() || screen.disconnected.is_some() {
                 return;
             }
-            match &screen.new {
-                Some(_) if screen.starting() => return,
-                Some(New { agent }) => {
-                    let folder = screen.conversation.borrow().thread().folder.clone();
-                    let start = ClientMessage::Start { agent: agent.clone(), folder };
-                    screen.refusal.visible(false);
-                    screen.opening.push_back(Opening::Start(text.to_owned()));
+            match &mut screen.shown {
+                Shown::New(New { stage: Stage::Starting(_), .. }) => return,
+                Shown::New(New { agent, folder, stage }) => {
+                    let start = ClientMessage::Start { agent: agent.clone(), folder: folder.clone() };
+                    *stage = Stage::Starting(text.to_owned());
+                    screen.opening.push_back(Opening::Start);
                     (screen.send)(start);
                     screen.refresh_status(cx.app());
                 }
-                None => {
-                    let thread = screen.conversation.borrow().thread().id;
+                Shown::Thread(conversation) => {
+                    let thread = conversation.borrow().thread().id;
                     (screen.send)(ClientMessage::Send { thread, text: text.to_owned() });
                 }
             }
@@ -184,33 +186,43 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
     message.focus();
 }
 
-/// The thread a new thread shows as until its first message starts it. Nothing is sent that names its id, which is
-/// no thread's.
-fn unstarted(agent: Option<&str>, folder: String) -> Thread {
-    Thread::new(ThreadId(0), agent.unwrap_or_default(), folder)
+/// The thread the screen shows.
+enum Shown {
+    /// A thread the daemon has, and its conversation.
+    Thread(Rc<RefCell<Conversation>>),
+    /// A thread yet to start.
+    New(New),
 }
 
-/// A thread the screen shows that has yet to start: its first message starts it, on `agent`, or on the daemon's first
-/// agent.
+/// A thread yet to start, which its first message starts on `agent`, or on the daemon's first agent, in `folder`.
 struct New {
     agent: Option<String>,
+    folder: String,
+    stage: Stage,
+}
+
+/// How far a new thread has come.
+enum Stage {
+    /// Its first message is being typed.
+    Typing,
+    /// The daemon is starting it, which once started is sent this, its first message. The thread shows until the
+    /// daemon answers.
+    Starting(String),
+    /// The daemon would not start it, for this reason.
+    Refused(String),
 }
 
 /// What the screen has asked the daemon to open, which it answers in the order asked.
 enum Opening {
     /// A thread it has, chosen in the list.
     Thread(ThreadId),
-    /// The thread the screen shows as new, which is sent this, its first message, once it has started. The screen
-    /// shows that thread until the daemon answers, so the answer is always for the thread shown.
-    Start(String),
+    /// The new thread shown, which the daemon is starting.
+    Start,
 }
 
 /// The thread shown, the others followed, the list, and the widgets that show them.
 struct Screen {
-    /// The conversation of the thread shown.
-    conversation: Rc<RefCell<Conversation>>,
-    /// Whether the thread shown has yet to start, and how it will.
-    new: Option<New>,
+    shown: Shown,
     /// Every other thread the connection follows, as the daemon last told it.
     followed: HashMap<ThreadId, Thread>,
     /// What the daemon has yet to answer, in the order asked.
@@ -232,11 +244,11 @@ struct Screen {
     message: Textarea,
     /// Above the message box, while other threads ask the user's permission: how many, and the key to see them.
     others: Text,
-    /// Where the conversation of the thread shown is.
+    /// Where the conversation of a thread the daemon has shows.
     body: View,
     /// Everything that shows the thread, which the list takes the place of.
     page: View,
-    /// Why the daemon would not start the thread shown as new, until it is asked again.
+    /// Why the daemon would not start the new thread shown.
     refusal: Text,
     send: Box<dyn FnMut(ClientMessage)>,
 }
@@ -276,7 +288,10 @@ impl Screen {
             }
             return true;
         }
-        let did = self.conversation.borrow_mut().key(app, key);
+        let Shown::Thread(conversation) = &self.shown else {
+            return false;
+        };
+        let did = conversation.borrow_mut().key(app, key);
         self.refresh_status(app);
         match did {
             Key::Passed => false,
@@ -288,30 +303,47 @@ impl Screen {
         }
     }
 
-    /// Shows where the thread stands in the bar, and under the message box the keys that work now but for those that
-    /// answer a request, which the panel names, as many as fit.
+    /// Shows where the thread stands in the bar, why it would not start if it would not, and under the message box
+    /// the keys that work now but for those that answer a request, which the panel names, as many as fit.
     fn refresh_status(&self, app: &App) {
-        let conversation = self.conversation.borrow();
-        let (thread, width) = (conversation.thread(), usize::from(app.size().0));
+        let width = usize::from(app.size().0);
+        let (title, folder, agent, state, running, enter_allows) = match &self.shown {
+            Shown::Thread(conversation) => {
+                let conversation = conversation.borrow();
+                let thread = conversation.thread();
+                let state = state_word(thread.state(), &self.theme).0;
+                let (folder, agent) = (thread.folder.clone(), thread.agent.clone());
+                let title = thread.title().into_owned();
+                (title, folder, agent, state, thread.running_turn.is_some(), conversation.enter_allows())
+            }
+            Shown::New(New { agent, folder, stage }) => {
+                let state = if matches!(stage, Stage::Starting(_)) { "starting" } else { "idle" };
+                (String::new(), folder.clone(), agent.clone().unwrap_or_default(), state, false, false)
+            }
+        };
         let status = match &self.disconnected {
             Some(reason) => format!("disconnected: {reason}"),
-            None if self.starting() => "starting".to_owned(),
-            None => state_word(thread.state(), &self.theme).0.to_owned(),
+            None => state.to_owned(),
         };
-        let title = thread.title();
         let title = if title.is_empty() { "new thread" } else { &title };
-        let folder = folder_as_shown(&thread.folder, self.home.as_deref());
+        let folder = folder_as_shown(&folder, self.home.as_deref());
         // The bar's margins, and a gap before the status.
         let room = width.saturating_sub(4 + columns(&status));
-        self.title.set_text(bar(title, &folder, &thread.agent, room));
+        self.title.set_text(bar(title, &folder, &agent, room));
         self.status.set_text(status);
+        let refusal = match &self.shown {
+            Shown::New(New { stage: Stage::Refused(reason), .. }) => Some(format!("Cannot start the thread: {reason}")),
+            _ => None,
+        };
+        self.refusal.visible(refusal.is_some());
+        self.refusal.set_text(refusal.unwrap_or_default());
         let mut hints = Vec::new();
         if self.disconnected.is_none() {
-            if thread.running_turn.is_some() {
+            if running {
                 hints.push("esc interrupt");
             }
             // Enter allows the request ctrl+y was pressed for.
-            if !conversation.enter_allows() {
+            if !enter_allows {
                 hints.push("enter send");
             }
         }
@@ -320,7 +352,7 @@ impl Screen {
         self.message_box.bottom_title(fitted(&hints, width.saturating_sub(4)));
         let others = match self.disconnected {
             Some(_) => 0,
-            None => self.list.asking_besides(self.new.is_none().then_some(thread.id)),
+            None => self.list.asking_besides(self.shown_id()),
         };
         let says = match others {
             0 => Vec::new(),
@@ -334,44 +366,65 @@ impl Screen {
         self.others.set_text(said.unwrap_or_default());
     }
 
-    /// Whether the screen shows the thread `id` the daemon has.
-    fn shows(&self, id: ThreadId) -> bool {
-        self.new.is_none() && self.conversation.borrow().thread().id == id
+    /// The thread shown, if it is one the daemon has.
+    fn shown_id(&self) -> Option<ThreadId> {
+        match &self.shown {
+            Shown::Thread(conversation) => Some(conversation.borrow().thread().id),
+            Shown::New(_) => None,
+        }
     }
 
-    /// Whether the thread shown, new, has been sent its first message, and the daemon has yet to start it.
+    /// The conversation of the thread `id`, if it is the thread shown.
+    fn conversation_of(&self, id: ThreadId) -> Option<Rc<RefCell<Conversation>>> {
+        match &self.shown {
+            Shown::Thread(conversation) if conversation.borrow().thread().id == id => Some(conversation.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether the new thread shown has been sent its first message, and the daemon has yet to start it.
     fn starting(&self) -> bool {
-        self.opening.iter().any(|opening| matches!(opening, Opening::Start(_)))
+        matches!(self.shown, Shown::New(New { stage: Stage::Starting(_), .. }))
     }
 
-    /// Shows `thread` in place of the thread shown, which stays followed with what was typed for it, or which is
-    /// forgotten if it had yet to start. `new` says how `thread` starts, if it has yet to.
-    fn show_page(&mut self, app: &App, thread: Thread, new: Option<New>) {
-        let typed = self.message.text();
-        let id = thread.id;
+    /// Shows `thread`, which the daemon has, in place of the thread shown.
+    fn show_thread(&mut self, app: &App, thread: Thread) {
         // A conversation of its own, so that a request of the thread before cannot pass for one of this thread's, nor
         // its answer keys act here before this thread's own moment.
-        let shown = Conversation::new(app, thread, self.disconnected.is_none());
+        let conversation = Conversation::new(app, thread, self.disconnected.is_none());
+        self.show_page(app, Shown::Thread(conversation));
+    }
+
+    /// Shows `shown` in place of the thread shown, which stays followed with what was typed for it, or which is
+    /// forgotten if it had yet to start.
+    fn show_page(&mut self, app: &App, shown: Shown) {
+        let typed = self.message.text();
         self.body.clear();
-        self.body.add(&shown.borrow().view);
-        let shown = std::mem::replace(&mut self.conversation, shown).borrow().thread().clone();
-        if std::mem::replace(&mut self.new, new).is_none() {
-            if !typed.is_empty() {
-                self.drafts.insert(shown.id, typed);
+        let draft = match &shown {
+            Shown::Thread(conversation) => {
+                self.body.add(&conversation.borrow().view);
+                self.drafts.remove(&conversation.borrow().thread().id)
             }
-            self.followed.insert(shown.id, shown);
+            Shown::New(_) => None,
+        };
+        if let Shown::Thread(left) = std::mem::replace(&mut self.shown, shown) {
+            let left = left.borrow().thread().clone();
+            if !typed.is_empty() {
+                self.drafts.insert(left.id, typed);
+            }
+            self.followed.insert(left.id, left);
         }
-        self.refusal.visible(false);
-        self.message.set_text(self.drafts.remove(&id).unwrap_or_default());
+        self.message.set_text(draft.unwrap_or_default());
         self.hide_list(app);
     }
 
     /// Shows the list in place of the thread, choosing the first thread that asks the user's permission, if another
     /// does, and else the thread shown.
     fn show_list(&mut self, app: &App) {
-        self.conversation.borrow_mut().cancel(app);
-        let shown = self.conversation.borrow().thread().id;
-        self.list.choose_for(self.new.is_none().then_some(shown));
+        if let Shown::Thread(conversation) = &self.shown {
+            conversation.borrow_mut().cancel(app);
+        }
+        self.list.choose_for(self.shown_id());
         self.page.visible(false);
         self.list.view.visible(true);
         app.blur();
@@ -389,17 +442,17 @@ impl Screen {
     /// Acts on `key` while the list is shown, and says whether it did. The list takes every key but those the app
     /// acts on itself, such as ctrl+c.
     fn list_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        let conversation = self.conversation.borrow();
-        let folder = conversation.thread().folder.clone();
-        let agent = match &self.new {
-            Some(new) => new.agent.clone(),
-            None => Some(conversation.thread().agent.clone()),
+        let (folder, agent) = match &self.shown {
+            Shown::Thread(conversation) => {
+                let conversation = conversation.borrow();
+                (conversation.thread().folder.clone(), Some(conversation.thread().agent.clone()))
+            }
+            Shown::New(new) => (new.folder.clone(), new.agent.clone()),
         };
-        drop(conversation);
         match self.list.key(app, key, (&folder, agent.as_deref())) {
             Some(Chosen::Open(id)) => self.open(app, id),
             Some(Chosen::New { agent, folder }) => {
-                self.show_page(app, unstarted(agent.as_deref(), folder), Some(New { agent }));
+                self.show_page(app, Shown::New(New { agent, folder, stage: Stage::Typing }));
             }
             Some(Chosen::Back) => self.hide_list(app),
             None => {}
@@ -410,11 +463,11 @@ impl Screen {
 
     /// Shows the thread `id`, at once if the screen follows it already, else once the daemon has opened it.
     fn open(&mut self, app: &App, id: ThreadId) {
-        if self.shows(id) {
+        if self.shown_id() == Some(id) {
             return self.hide_list(app);
         }
         if let Some(thread) = self.followed.remove(&id) {
-            return self.show_page(app, thread, None);
+            return self.show_thread(app, thread);
         }
         if self.disconnected.is_some() {
             return self.list.refuse("the daemon cannot be reached");
@@ -427,32 +480,43 @@ impl Screen {
     }
 
     /// Follows `thread`, which the daemon opened as the screen asked, and shows it if the user waits for it in the
-    /// list. A thread started is the thread shown as new, which becomes it, with whatever has been typed since, and
-    /// is sent its first message.
+    /// list. A thread started is the new thread shown, which becomes it, with whatever has been typed since, and is
+    /// sent its first message.
     fn opened(&mut self, app: &App, thread: Thread) {
         let id = thread.id;
         match self.opening.pop_front() {
-            Some(Opening::Start(text)) => {
-                self.new = None;
-                self.conversation.borrow_mut().show(app, thread);
+            Some(Opening::Start) => {
+                let first = self.first_message(Stage::Typing);
+                let conversation = Conversation::new(app, thread, true);
+                self.body.add(&conversation.borrow().view);
+                self.shown = Shown::Thread(conversation);
                 self.refresh_status(app);
-                (self.send)(ClientMessage::Send { thread: id, text });
+                (self.send)(ClientMessage::Send { thread: id, text: first });
             }
-            _ if self.wanted == Some(id) => self.show_page(app, thread, None),
+            _ if self.wanted == Some(id) => self.show_thread(app, thread),
             _ => drop(self.followed.insert(id, thread)),
         }
     }
 
+    /// The first message of the new thread shown, which the daemon was starting, and which goes on to `stage`.
+    fn first_message(&mut self, stage: Stage) -> String {
+        match &mut self.shown {
+            Shown::New(new) => match std::mem::replace(&mut new.stage, stage) {
+                Stage::Starting(first) => first,
+                _ => unreachable!("a thread is started only once it has a first message"),
+            },
+            Shown::Thread(_) => unreachable!("the new thread shown shows until the daemon has started it"),
+        }
+    }
+
     /// Says why the daemon would not open or start what the screen asked for, where the user waits for it: on the
-    /// thread shown as new, with its first message back in the box above whatever has been typed since, or in the
-    /// list.
+    /// new thread shown, with its first message back in the box above whatever has been typed since, or in the list.
     fn refused(&mut self, app: &App, reason: &str) {
         match self.opening.pop_front() {
-            Some(Opening::Start(text)) => {
+            Some(Opening::Start) => {
+                let first = self.first_message(Stage::Refused(reason.to_owned()));
                 let typed = self.message.text();
-                self.message.set_text(if typed.is_empty() { text } else { format!("{text}\n{typed}") });
-                self.refusal.set_text(format!("Cannot start the thread: {reason}"));
-                self.refusal.visible(true);
+                self.message.set_text(if typed.is_empty() { first } else { format!("{first}\n{typed}") });
             }
             Some(Opening::Thread(id)) if self.wanted == Some(id) => {
                 self.wanted = None;
