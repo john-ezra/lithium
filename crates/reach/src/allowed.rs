@@ -37,8 +37,8 @@ pub struct Places {
 pub struct Allowed {
     /// What every program is judged by.
     every: Table,
-    /// The programs with rules of their own, and what each is judged by: its own rules, then every program's.
-    own: Vec<(PathBuf, Table)>,
+    /// The programs with rules of their own, each with what it is judged by: its own rules, then every program's.
+    own: Vec<(Program, Table)>,
     socket: PathBuf,
 }
 
@@ -215,11 +215,24 @@ impl Allowed {
         Ok(Self { every: Table::new(rules, Vec::new(), Vec::new()), own: Vec::new(), socket: places.socket.clone() })
     }
 
-    /// These rules, and `programs`, each judged by its own rules before those of every program.
+    /// These rules, and `programs`, each judged by its own rules before those of every program. A program given rules
+    /// of its own already has these besides, after them.
     pub(crate) fn with(mut self, programs: Vec<Program>) -> Self {
-        for Program { program, rules, starts, makes } in programs {
-            let rules = rules.into_iter().chain(self.every.rules.iter().cloned()).collect();
-            self.own.push((program, Table::new(rules, starts, makes)));
+        let mut own: Vec<Program> = std::mem::take(&mut self.own).into_iter().map(|(program, _)| program).collect();
+        for added in programs {
+            match own.iter_mut().find(|own| own.program == added.program) {
+                Some(own) => {
+                    own.rules.extend(added.rules);
+                    own.starts.extend(added.starts);
+                    own.makes.extend(added.makes);
+                }
+                None => own.push(added),
+            }
+        }
+        for program in own {
+            let rules = program.rules.iter().chain(&self.every.rules).cloned().collect();
+            let table = Table::new(rules, program.starts.clone(), program.makes.clone());
+            self.own.push((program, table));
         }
         self
     }
@@ -227,7 +240,7 @@ impl Allowed {
     /// Why `reach`, made by the program `by`, is not allowed, if it is not.
     pub fn judge(&self, by: Option<&Path>, reach: &Reach) -> Option<String> {
         let table =
-            self.own.iter().find(|(program, _)| Some(program.as_path()) == by).map_or(&self.every, |own| &own.1);
+            self.own.iter().find(|(own, _)| Some(own.program.as_path()) == by).map_or(&self.every, |own| &own.1);
         match reach {
             Reach::Open { path, opened } => table.judge_named(path, false).or_else(|| match opened {
                 Opened::Nothing => None,
@@ -572,5 +585,33 @@ mod tests {
         );
         assert!(allowed.judge(None, &address(Address::Abstract(Vec::new()))).is_some());
         assert!(allowed.judge(None, &address(Address::Inet("127.0.0.1:9".parse().unwrap()))).is_some());
+    }
+
+    /// Each kind of program the daemon runs adds what the daemon does to run it, so the daemon's rules are those of
+    /// every kind added, together.
+    #[test]
+    fn rules_given_a_program_twice_are_its_rules_together() {
+        let daemon = PathBuf::from("/bin/nullcoded");
+        let given = |path: &str, makes: Held| Program {
+            program: daemon.clone(),
+            rules: vec![Rule {
+                covers: Covers::Each(vec![path.into()]),
+                verdict: Verdict::Allowed,
+                reason: "a file the test allows",
+            }],
+            starts: Vec::new(),
+            makes: vec![makes],
+        };
+        let allowed = allowed("/home/user", "/var/state", "/srv/project")
+            .with(vec![given("/etc/first", Held::LeadsANewGroup)])
+            .with(vec![given("/etc/second", Held::WaitsForChildren)]);
+
+        for path in ["/etc/first", "/etc/second"] {
+            assert_eq!(allowed.judge(Some(&daemon), &open(plain(path))), None, "{path}");
+        }
+        for held in [Held::LeadsANewGroup, Held::WaitsForChildren] {
+            assert_eq!(allowed.judge(Some(&daemon), &Reach::Held { call: "call", held }), None, "{held}");
+        }
+        assert!(allowed.judge(None, &open(plain("/etc/first"))).is_some(), "another program was given its rules");
     }
 }
