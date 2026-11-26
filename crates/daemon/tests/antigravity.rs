@@ -1051,6 +1051,129 @@ async fn a_line_that_is_not_utf8_is_passed_over_and_the_turn_goes_on() {
     assert_eq!(conversation(&thread), [(UserMessage, "First", false), (AssistantText, "After", false)]);
 }
 
+/// A line `agy` had begun to write as the next turn started it wrote before it read that turn's prompt, so it is
+/// dealt with as written between turns, however much of it comes after the turn has started.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_begun_between_turns_and_finished_as_the_next_turn_starts_is_not_that_turns() {
+    let go_on = Arc::new(Notify::new());
+    let stray = chunk(SESSION, "Stray");
+    let (begun, rest) = stray.split_at(stray.len() / 2);
+    let process = [
+        ready(false),
+        vec![
+            Step::Take,
+            Step::Write(chunk(SESSION, "One")),
+            // One write, so that the daemon receives the beginning of the line with the answer before it.
+            Step::Bytes(format!("{}\n{begun}", ended(2, "end_turn")).into_bytes()),
+            Step::Until(go_on.clone()),
+            Step::Bytes(format!("{rest}\n").into_bytes()),
+        ],
+        turn(3, "Two"),
+    ]
+    .concat();
+    let (antigravity, given) = scripted(vec![process]);
+    let path = SocketPath::new();
+    client::start_daemon(&path, agents(&antigravity));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
+
+    client.exchange(&mut thread, "First").await;
+    client.send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Second")).await;
+    go_on.notify_one();
+    client.settle(&mut thread).await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "One", false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Two", false)
+        ]
+    );
+    assert_eq!(methods(&given, 0), ["initialize", "session/new", "session/prompt", "session/prompt"]);
+}
+
+/// Once anything of a turn has arrived, Antigravity took the message, so a refusal of the prompt then says it stopped
+/// partway, and never that the message was not taken. A resource not found then is an ordinary failure, since the
+/// protocol uses it for more than sessions: the session is kept, and the next message goes to the same `agy`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resource_not_found_after_the_turn_began_fails_it_partway_and_keeps_the_session() {
+    let missing = json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -32002, "message": "Resource not found",
+        "data": {"uri": "file:///missing"}}});
+    let process = [
+        ready(false),
+        vec![Step::Take, Step::Write(chunk(SESSION, "Partial")), Step::Write(missing.to_string())],
+        turn(3, "Two"),
+    ]
+    .concat();
+    let (antigravity, given) = scripted(vec![process]);
+
+    let thread = conversed(&antigravity, &["First", "Second"]).await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "Partial", true),
+            (Failure, "Antigravity stopped partway through this turn. It said: Resource not found", false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Two", false)
+        ]
+    );
+    assert_eq!(given.lock().unwrap().len(), 1, "another agy was started");
+}
+
+/// A sign-in refused after the turn began says the turn stopped partway, and the next message meets a new `agy`,
+/// which resumes the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_refused_after_the_turn_began_fails_it_partway_and_the_next_message_starts_another_agy() {
+    let first = [
+        ready(false),
+        vec![
+            Step::Take,
+            Step::Write(chunk(SESSION, "Partial")),
+            Step::Write(refusal(2, -32000, "Authentication required")),
+        ],
+    ]
+    .concat();
+    let second = [ready(true), turn(2, "Two")].concat();
+    let (antigravity, given) = scripted(vec![first, second]);
+
+    let thread = conversed(&antigravity, &["First", "Second"]).await;
+
+    let partway = "Antigravity stopped partway through this turn because it is not signed in. Run `agy` in a terminal \
+                   and sign in there, then send your next message.";
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "Partial", true),
+            (Failure, partway, false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Two", false)
+        ]
+    );
+    assert_eq!(methods(&given, 1), ["initialize", "session/resume", "session/prompt"]);
+}
+
+/// With no `agy` on the daemon's `PATH`, the turn says so, in the user's words.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agy_missing_from_the_path_fails_the_turn_saying_so() {
+    let antigravity = Antigravity::spawning(|| Command::new("nullcode-no-such-program"));
+
+    let thread = conversed(&antigravity, &["First"]).await;
+
+    assert_eq!(
+        conversation(&thread)[1..],
+        [(
+            Failure,
+            "Antigravity would not start: `nullcode-no-such-program` was not found on the daemon's PATH.",
+            false
+        )]
+    );
+}
+
 /// A stand-in for `agy acp`, in POSIX sh, whose way of behaving is its first argument: it opens session "s", and
 /// answers the first prompt by starting a process that would outlive it, writing its own id, that process's, and its
 /// folder to the file named by its second argument, and replying in part; then `hangs` waits for ever, noting in

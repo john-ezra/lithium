@@ -38,6 +38,17 @@ pub struct Antigravity {
     groups: Groups,
 }
 
+/// `error`, from starting `command` in `folder`, in the user's words when it is that the program is not on the
+/// daemon's `PATH`. Starting says only that something was not found, which may also be the folder.
+fn unstarted(error: io::Error, command: &Command, folder: &Path) -> io::Error {
+    let program = Path::new(command.as_std().get_program());
+    if error.kind() == io::ErrorKind::NotFound && program.components().count() == 1 && folder.is_dir() {
+        let missing = format!("`{}` was not found on the daemon's PATH.", program.display());
+        return io::Error::new(io::ErrorKind::NotFound, missing);
+    }
+    error
+}
+
 impl Antigravity {
     /// Reaches Antigravity through whatever `launch` makes for a thread's folder, which speaks the protocol as
     /// `agy acp` does.
@@ -57,8 +68,12 @@ impl Antigravity {
             let groups = groups.clone();
             move |thread, folder: PathBuf| -> Pin<Box<dyn Future<Output = _> + Send>> {
                 let (mut command, groups) = (command(), groups.clone());
-                command.current_dir(folder);
-                Box::pin(async move { Adapter::spawn(&mut command, thread, &groups).await })
+                command.current_dir(&folder);
+                Box::pin(async move {
+                    Adapter::spawn(&mut command, thread, &groups)
+                        .await
+                        .map_err(|error| unstarted(error, &command, &folder))
+                })
             }
         };
         Self { launch: Arc::new(launch), groups }
@@ -119,6 +134,13 @@ struct Connection {
 const SIGN_IN: &str = "Antigravity is not signed in, so it did not take this message. Run `agy` in a terminal and \
                        sign in there, then send the message again.";
 
+/// How a turn fails when Antigravity refuses the prompt once it has begun to answer it, and so has taken the message.
+const PARTWAY: &str = "Antigravity stopped partway through this turn.";
+
+/// How a turn fails when Antigravity says it is not signed in once it has begun to answer the prompt.
+const SIGNED_OUT_PARTWAY: &str = "Antigravity stopped partway through this turn because it is not signed in. Run `agy` \
+                                  in a terminal and sign in there, then send your next message.";
+
 /// How a turn fails when `agy` does not answer as the protocol says, before Null Code has sent it anything but the
 /// opening of the protocol.
 const UNFOLLOWABLE: &str = "Antigravity did not answer as the Agent Client Protocol says, so Null Code cannot follow \
@@ -127,6 +149,9 @@ const UNFOLLOWABLE: &str = "Antigravity did not answer as the Agent Client Proto
 /// How a turn fails when the session the thread had is gone, which the next message replaces.
 const LOST: &str = "Antigravity no longer has this thread's session, so it did not take this message. Send it again \
                     to carry on in a new session, which will not know what was said before.";
+
+/// How a turn fails when the user interrupts it before the message is sent.
+const INTERRUPTED: &str = "Interrupted before this message was sent.";
 
 /// How a turn fails when `agy` stops before it is sent the message.
 const NOT_SENT: &str = "Antigravity stopped before it was sent this message, so it did not reach Antigravity.";
@@ -241,6 +266,30 @@ impl Connection {
         }
     }
 
+    /// Deals with the lines `agy` had begun to write as the turn started, as written between turns, since it wrote
+    /// them before it could read the turn's prompt, however much of them is still to come. Returns whether `agy` is
+    /// still there to be sent the prompt.
+    async fn finish_between(&mut self, turn: &mut Turn) -> Result<bool, TurnFailed> {
+        for _ in 0..self.adapter.begun() {
+            let line = tokio::select! {
+                line = read(&mut self.adapter) => line,
+                action = turn.from_user() => match action {
+                    FromUser::Interrupt => return Err(TurnFailed(INTERRUPTED.to_owned())),
+                    FromUser::Answer { .. } => continue,
+                },
+            };
+            match line {
+                Read::Line(line) => {
+                    let incoming = self.calls.read(&line);
+                    self.unasked(incoming);
+                }
+                Read::NotUtf8 => eprintln!("{NOT_UTF8}"),
+                Read::Ended => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
     /// Sends `text` as a prompt in the session, and returns the call's id. It is written as `agy` is read.
     fn prompt(&mut self, text: &str) -> i64 {
         let prompt = PromptRequest::new(self.session.clone(), vec![ContentBlock::Text(TextContent::new(text))]);
@@ -280,7 +329,9 @@ impl AntigravityAgent {
     /// from the last turn: that one, unless it has ended since, or else a new one, which resumes the session if there
     /// is one. The prompt is written once, whichever it is.
     async fn deliver(&mut self, text: &str, turn: &mut Turn) -> Result<(Connection, i64, bool), TurnFailed> {
-        if let Some(mut connection) = self.connection.take() {
+        if let Some(mut connection) = self.connection.take()
+            && connection.finish_between(turn).await?
+        {
             let prompt = connection.prompt(text);
             if write_out(&mut connection.adapter).await.is_ok() {
                 return Ok((connection, prompt, true));
@@ -361,7 +412,7 @@ impl AntigravityAgent {
                 format!("Antigravity {failed}, so this message was not sent. It said: {message}")
             }
             Unanswered::Stopped => connection.adapter.stopped(Some(NOT_SENT.to_owned())).await,
-            Unanswered::Interrupted => "Interrupted before this message was sent.".to_owned(),
+            Unanswered::Interrupted => INTERRUPTED.to_owned(),
             Unanswered::Unfollowable => UNFOLLOWABLE.to_owned(),
         })
     }
@@ -446,12 +497,16 @@ impl AntigravityAgent {
                             }
                             TurnFailed(why.to_owned())
                         }),
-                        // The session is gone, so the next message opens another in a new `agy`.
-                        Err(Refusal { code: ErrorCode::ResourceNotFound, .. }) => return Err(self.lost(turn)),
+                        // Before anything of the turn, the session is gone, so the next message opens another in a new
+                        // `agy`. After, the protocol's use of the code for other resources leaves it an ordinary failure.
+                        Err(Refusal { code: ErrorCode::ResourceNotFound, .. }) if !taken => return Err(self.lost(turn)),
                         // Whether this `agy` would see a sign-in made since in another, the protocol does not say, so
                         // the next message goes to a new one, which reads the sign-in as it starts.
                         Err(Refusal { code: ErrorCode::AuthRequired, .. }) => {
-                            return Err(TurnFailed(SIGN_IN.to_owned()));
+                            return Err(TurnFailed(if taken { SIGNED_OUT_PARTWAY } else { SIGN_IN }.to_owned()));
+                        }
+                        Err(Refusal { message, .. }) if taken => {
+                            Err(TurnFailed(format!("{PARTWAY} It said: {message}")))
                         }
                         Err(Refusal { message, .. }) => Err(TurnFailed(format!("Antigravity failed: {message}"))),
                     };

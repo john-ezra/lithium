@@ -8,7 +8,7 @@
 
 use nullcode_protocol::ItemKind;
 use serde::Deserialize;
-use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use std::collections::HashMap;
 use std::fmt;
@@ -73,7 +73,8 @@ pub(crate) struct Translator {
     session: String,
     /// The text or thinking streaming now, if any.
     streaming: Option<Shown>,
-    /// The turn's tool calls that have not ended, by Antigravity's id for each.
+    /// The turn's tool calls, by Antigravity's id for each, kept until the turn ends, so that a request about one
+    /// that has ended still shows what was known of it.
     calls: HashMap<String, Call>,
     keys: u64,
 }
@@ -85,6 +86,7 @@ struct Call {
     input: Option<Input>,
     /// What the call has returned so far, which each update that carries content replaces.
     content: Vec<(String, Vec<u8>)>,
+    ended: bool,
 }
 
 /// Text or thinking as far as it has streamed. It becomes an item only once it holds more than whitespace.
@@ -189,7 +191,7 @@ impl Translator {
     }
 
     /// A call starts the first time Antigravity tells of it, and ends, with what it returned, once it says the call
-    /// completed or failed.
+    /// completed or failed. What a later update says of its title or input is still kept.
     fn call(&mut self, update: CallUpdate, steps: &mut Vec<Step>) {
         let content = match update.content {
             Some(Maybe::Expected(content)) => Some(parts(content, steps)),
@@ -204,7 +206,8 @@ impl Translator {
             let key = self.key();
             let text = title.clone().unwrap_or_else(|| UNTITLED.to_owned());
             steps.push(Step::Start { key, kind: ItemKind::ToolCall, text: text.clone() });
-            self.calls.insert(update.id.clone(), Call { key, title: text, input: None, content: Vec::new() });
+            let call = Call { key, title: text, input: None, content: Vec::new(), ended: false };
+            self.calls.insert(update.id.clone(), call);
         }
         let call = self.calls.get_mut(&update.id).expect("the call was just started if it was not already");
         if let Some(title) = title {
@@ -212,6 +215,9 @@ impl Translator {
         }
         if let Some(input) = update.raw_input {
             call.input = Some(input);
+        }
+        if call.ended {
+            return;
         }
         if let Some(content) = content {
             call.content = content;
@@ -221,8 +227,9 @@ impl Translator {
             Some(Status::Failed) => true,
             _ => return,
         };
-        let Call { key, content, .. } = self.calls.remove(&update.id).expect("the call is held");
-        for (media_type, content) in content {
+        call.ended = true;
+        let key = call.key;
+        for (media_type, content) in std::mem::take(&mut call.content) {
             steps.push(Step::Attach { key, media_type, content });
         }
         steps.push(if failed { Step::Fail { key } } else { Step::Complete { key } });
@@ -240,8 +247,7 @@ impl Translator {
         let title = params.tool_call.title.filter(|title| !title.trim().is_empty());
         let text = title.or_else(|| call.map(|call| call.title.clone())).unwrap_or_else(|| UNTITLED.to_owned());
         // What the request says of the input wins over what the call's updates said.
-        let input = params.tool_call.raw_input.as_ref().or_else(|| call.and_then(|call| call.input.as_ref()));
-        let detail = input.and_then(Input::detail);
+        let input = params.tool_call.raw_input.or_else(|| call.and_then(|call| call.input.clone()));
         let option = |kind: &str| {
             let options = params.options.0.iter().filter_map(|option| match option {
                 Maybe::Expected(option) => Some(option),
@@ -250,8 +256,8 @@ impl Translator {
             options.into_iter().find(|option| option.kind == kind).map(|option| option.option_id.clone())
         };
         let (allow_once, reject_once) = (option("allow_once"), option("reject_once"));
-        let deliberate = detail.is_none();
-        let detail = detail.unwrap_or_else(|| UNSAID.to_owned());
+        let deliberate = input.is_none();
+        let detail = input.map_or_else(|| UNSAID.to_owned(), |input| input.0);
         Ok(Asked { text, detail, deliberate, call: call.map(|call| call.key), allow_once, reject_once })
     }
 
@@ -260,7 +266,7 @@ impl Translator {
     pub(crate) fn end(&mut self) -> Vec<Step> {
         let mut steps = Vec::new();
         self.end_streaming(&mut steps);
-        let mut open: Vec<_> = self.calls.drain().map(|(_, call)| call).collect();
+        let mut open: Vec<_> = self.calls.drain().map(|(_, call)| call).filter(|call| !call.ended).collect();
         open.sort_by_key(|call| call.key.0);
         for Call { key, content, .. } in open {
             for (media_type, content) in content {
@@ -505,26 +511,23 @@ fn lenient<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> R
     })
 }
 
-/// A tool's input: its fields in the order Antigravity wrote them.
-struct Input(Vec<(String, serde_json::Value)>);
-
-impl Input {
-    /// Each field on a line of its own, as its name and its text, or its JSON if it is not text, or `None` if there
-    /// are no fields.
-    fn detail(&self) -> Option<String> {
-        let fields = self.0.iter().map(|(name, value)| match value {
-            serde_json::Value::String(text) => format!("{name}: {text}"),
-            value => format!("{name}: {value}"),
-        });
-        Some(fields.collect::<Vec<_>>().join("\n")).filter(|detail| !detail.is_empty())
-    }
-}
+/// A tool's input as it is shown, which is never blank: an object's fields each on a line of its own, in the order
+/// Antigravity wrote them, as its name and its text, or its JSON if it is not text; a string as itself; and any other
+/// value as its JSON. An input that would show nothing, as `{}`, `""`, or `null`, is no input, and fails to read.
+#[derive(Clone)]
+struct Input(String);
 
 impl<'de> Deserialize<'de> for Input {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Fields;
+        struct Shown;
 
-        impl<'de> Visitor<'de> for Fields {
+        impl Shown {
+            fn shown<E: serde::de::Error>(text: String) -> Result<Input, E> {
+                if text.trim().is_empty() { Err(E::custom("an input that shows nothing")) } else { Ok(Input(text)) }
+            }
+        }
+
+        impl<'de> Visitor<'de> for Shown {
             type Value = Input;
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -532,15 +535,46 @@ impl<'de> Deserialize<'de> for Input {
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Input, A::Error> {
-                let mut read = Vec::new();
-                while let Some(field) = fields.next_entry()? {
-                    read.push(field);
+                let mut lines = Vec::new();
+                while let Some((name, value)) = fields.next_entry::<String, serde_json::Value>()? {
+                    lines.push(match value {
+                        serde_json::Value::String(text) => format!("{name}: {text}"),
+                        value => format!("{name}: {value}"),
+                    });
                 }
-                Ok(Input(read))
+                Self::shown(lines.join("\n"))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Input, A::Error> {
+                let mut read = Vec::new();
+                while let Some(item) = items.next_element()? {
+                    read.push(item);
+                }
+                Self::shown(serde_json::Value::Array(read).to_string())
+            }
+
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Input, E> {
+                Self::shown(text.to_owned())
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Input, E> {
+                Self::shown(value.to_string())
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Input, E> {
+                Self::shown(value.to_string())
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Input, E> {
+                Self::shown(value.to_string())
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Input, E> {
+                Self::shown(serde_json::Value::from(value).to_string())
             }
         }
 
-        deserializer.deserialize_map(Fields)
+        deserializer.deserialize_any(Shown)
     }
 }
 
@@ -749,6 +783,69 @@ mod tests {
         let asked = translator.permission(Some(&request)).unwrap();
 
         assert_eq!((asked.text.as_str(), asked.detail.as_str(), asked.deliberate), ("Run command", UNSAID, true));
+    }
+
+    /// The text a request about the call `c` shows of its input, after `updates`, when it gives `input` itself.
+    fn shown_after(updates: &[Value], input: Value) -> (String, bool) {
+        let mut translator = Translator::new("s");
+        for value in updates {
+            translator.update(Some(&update(value.clone())));
+        }
+        let request =
+            raw(&json!({"sessionId": "s", "toolCall": {"toolCallId": "c", "rawInput": input}, "options": []}));
+        let asked = translator.permission(Some(&request)).unwrap();
+        (asked.detail, asked.deliberate)
+    }
+
+    /// An input that shows nothing is no input, wherever it comes from: it never hides one an update gave.
+    #[test]
+    fn an_input_that_shows_nothing_never_hides_one_that_was_given() {
+        let call = json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "Run command",
+            "rawInput": {"CommandLine": "rm -rf x"}});
+        let emptied = json!({"sessionUpdate": "tool_call_update", "toolCallId": "c", "rawInput": {}});
+        let known = ("CommandLine: rm -rf x".to_owned(), false);
+
+        let shown = [
+            shown_after(std::slice::from_ref(&call), json!({})),
+            shown_after(std::slice::from_ref(&call), json!("  ")),
+            shown_after(&[call, emptied], Value::Null),
+            shown_after(&[], json!({})),
+        ];
+
+        assert_eq!(shown, [known.clone(), known.clone(), known, (UNSAID.to_owned(), true)]);
+    }
+
+    /// What is known of a call is kept until the turn ends, so a request about a call that has already ended still
+    /// shows its title and input.
+    #[test]
+    fn a_request_about_a_call_that_has_ended_shows_what_was_known_of_it() {
+        let mut translator = Translator::new("s");
+        let call = json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "Run command",
+            "rawInput": {"CommandLine": "rm -rf x"}});
+        translator.update(Some(&update(call)));
+        translator
+            .update(Some(&update(json!({"sessionUpdate": "tool_call_update", "toolCallId": "c", "status": "failed"}))));
+        let request = raw(&json!({"sessionId": "s", "toolCall": {"toolCallId": "c"}, "options": []}));
+
+        let asked = translator.permission(Some(&request)).unwrap();
+
+        assert_eq!(
+            (asked.text.as_str(), asked.detail.as_str(), asked.deliberate),
+            ("Run command", "CommandLine: rm -rf x", false)
+        );
+        assert_eq!(translator.end(), [], "a call that ended is ended again");
+    }
+
+    /// An input that is not an object, as the protocol allows, shows as its text.
+    #[test]
+    fn an_input_that_is_not_an_object_shows_as_its_text() {
+        let shown =
+            [shown_after(&[], json!("ls -la")), shown_after(&[], json!(["ls", "-la"])), shown_after(&[], json!(7))];
+
+        assert_eq!(
+            shown,
+            [("ls -la".to_owned(), false), (r#"["ls","-la"]"#.to_owned(), false), ("7".to_owned(), false)]
+        );
     }
 
     /// Content of a shape the types do not expect costs only itself: the update's status still ends the call.
