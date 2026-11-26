@@ -62,19 +62,26 @@ impl Daemon {
         let mut threads = HashMap::new();
         let (list, _) = broadcast::channel(LIST_BACKLOG);
         for id in store.thread_ids()? {
-            let mut stored = match store.load(id) {
-                Ok(stored) => stored,
+            let loaded = match store.load(id) {
+                Ok(loaded) => loaded,
                 Err(error) => {
                     eprintln!("nullcoded: {error}");
                     continue;
                 }
             };
-            let Some(constructor) = agents.constructors.get(&stored.thread.agent) else {
+            let Some(constructor) = agents.constructors.get(&loaded.thread.agent) else {
                 eprintln!(
                     "nullcoded: not loading thread {}, which is left as it is: this daemon has no agent named \"{}\"",
-                    id.0, stored.thread.agent
+                    id.0, loaded.thread.agent
                 );
                 continue;
+            };
+            let mut stored = match store.resume(loaded) {
+                Ok(stored) => stored,
+                Err(error) => {
+                    eprintln!("nullcoded: {error}");
+                    continue;
+                }
             };
             let agent = constructor(Path::new(&stored.thread.folder), stored.kept.take());
             threads.insert(id, Arc::new(Thread::start(stored, store.clone(), agent, list.clone())));
@@ -195,6 +202,31 @@ mod tests {
                 assert!(told, "round {round}: a list taken as thread {} started was never told of it", started.0);
             }
         }
+    }
+
+    /// A daemon started without one of its agents, as one upgraded without a provider is, serves the threads of the
+    /// agents it has. It holds no file open for the others, which nothing can write to, so that however many there are
+    /// they cannot use up the files the daemon may open.
+    #[test]
+    fn a_thread_on_an_agent_the_daemon_lacks_is_not_served_and_its_file_is_not_held_open() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        {
+            let store = Store::open(&directory.0).unwrap();
+            for agent in ["gone", "test", "gone"] {
+                store.create(agent, "/").unwrap();
+            }
+            store.close();
+        }
+        let store = Store::open(&directory.0).unwrap();
+        let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
+
+        let daemon = Daemon::open(store.clone(), agents).unwrap();
+
+        let served: Vec<u64> = (1..=3).filter(|id| daemon.thread(ThreadId(*id)).is_some()).collect();
+        assert_eq!(served, [2]);
+        assert_eq!(store.recording(), [directory.thread_file(2)], "a file is held open for a thread not served");
     }
 
     /// An agent whose every turn ends at once, having done nothing.

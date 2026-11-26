@@ -88,6 +88,19 @@ impl Drop for Inner {
     }
 }
 
+/// A thread as its file holds it, read, with nothing open to record to.
+pub(crate) struct LoadedThread {
+    pub thread: Thread,
+    /// The id the thread's next item takes, above every item the thread has had.
+    pub next_item: u64,
+    /// What the thread's agent last kept, if it has kept anything.
+    pub kept: Option<String>,
+    /// The file's length up to the end of its last whole line.
+    whole: u64,
+    /// Whether part of a line, cut short by a crash, follows its whole lines.
+    torn: bool,
+}
+
 /// A thread as its file holds it, with the file open to record what happens next.
 pub(crate) struct StoredThread {
     pub thread: Thread,
@@ -238,17 +251,17 @@ impl Store {
         }
     }
 
-    /// Reads the thread `id` back from its file by replaying its changes. A last line cut short, by a crash in
-    /// the middle of writing it, is passed over, and cut away when the thread next records a change.
-    pub(crate) fn load(&self, id: ThreadId) -> Result<StoredThread, LoadError> {
+    /// Reads the thread `id` back from its file by replaying its changes, opening it only to read. A last line cut
+    /// short, by a crash in the middle of writing it, is passed over, and cut away once the thread is resumed and
+    /// records a change.
+    pub(crate) fn load(&self, id: ThreadId) -> Result<LoadedThread, LoadError> {
         let path = self.thread_path(id);
         let refuse = |reason: String| LoadError { path: path.clone(), reason };
         let _open = self.writing().map_err(|error| refuse(error.to_string()))?;
         if id.0 > MAX_ID {
             return Err(refuse(format!("its id is above the largest a thread may have, {MAX_ID}")));
         }
-        let mut file =
-            OpenOptions::new().read(true).append(true).open(&path).map_err(|error| refuse(error.to_string()))?;
+        let mut file = File::open(&path).map_err(|error| refuse(error.to_string()))?;
         let mut contents = Vec::new();
         file.read_to_end(&mut contents).map_err(|error| refuse(error.to_string()))?;
         let whole = contents.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
@@ -297,7 +310,18 @@ impl Store {
         if torn {
             eprintln!("nullcoded: {} ends in a line cut short, which is dropped", path.display());
         }
-        Ok(StoredThread { thread, next_item, kept, journal: self.journal(path, Box::new(file), whole as u64, torn) })
+        Ok(LoadedThread { thread, next_item, kept, whole: whole as u64, torn })
+    }
+
+    /// Opens the file of the thread `loaded`, read by [`Self::load`], to record what happens to the thread next. Only
+    /// a thread that will be served is resumed, so that the store holds no file open that nothing can write to.
+    pub(crate) fn resume(&self, loaded: LoadedThread) -> Result<StoredThread, LoadError> {
+        let LoadedThread { thread, next_item, kept, whole, torn } = loaded;
+        let path = self.thread_path(thread.id);
+        let refuse = |reason: String| LoadError { path: path.clone(), reason };
+        let _open = self.writing().map_err(|error| refuse(error.to_string()))?;
+        let file = OpenOptions::new().append(true).open(&path).map_err(|error| refuse(error.to_string()))?;
+        Ok(StoredThread { thread, next_item, kept, journal: self.journal(path, Box::new(file), whole, torn) })
     }
 
     /// Keeps `bytes`, whose media type is `media_type`, for an item to refer to. Text of up to
@@ -308,6 +332,12 @@ impl Store {
     pub(crate) fn keep(&self, media_type: &str, bytes: Vec<u8>) -> io::Result<Attachment> {
         let _open = self.writing()?;
         self.0.content.keep(media_type, bytes)
+    }
+
+    /// The file of each thread the store holds open to record to, in the order it opened them.
+    #[cfg(test)]
+    pub(crate) fn recording(&self) -> Vec<PathBuf> {
+        self.0.journals.lock().unwrap().iter().map(journal::Shared::path).collect()
     }
 
     fn thread_path(&self, id: ThreadId) -> PathBuf {
@@ -369,7 +399,8 @@ pub(crate) mod tests {
         }
     }
 
-    fn header(id: u64, version: u32) -> String {
+    /// A thread file's header line for thread `id`, on the `test` agent in `/`, in format `version`.
+    pub(super) fn header(id: u64, version: u32) -> String {
         format!(
             "{{\"format\":\"nullcode-thread\",\"version\":{version},\"id\":{id},\"agent\":\"test\",\"folder\":\"/\"}}\n"
         )
@@ -486,8 +517,9 @@ pub(crate) mod tests {
         let whole = header(1, VERSION) + &changes;
         std::fs::write(directory.thread_file(1), whole.clone() + r#"{"type":"turn_comp"#).unwrap();
 
-        let stored = store.load(ThreadId(1)).unwrap();
-        assert_eq!(stored.thread, thread);
+        let loaded = store.load(ThreadId(1)).unwrap();
+        assert_eq!(loaded.thread, thread);
+        let stored = store.resume(loaded).unwrap();
         assert!(std::fs::read_to_string(directory.thread_file(1)).unwrap().ends_with("turn_comp"), "loading wrote");
 
         stored.journal.record(&ThreadEvent::TurnCompleted);
