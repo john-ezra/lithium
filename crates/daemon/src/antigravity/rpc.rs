@@ -3,7 +3,7 @@
 //! the protocol's own types; what it reads is read only as far as telling one kind of message from another, so that
 //! a message of any shape still reaches whoever reads its parameters.
 
-use agent_client_protocol_schema::v1::{Error, ErrorCode, JsonRpcMessage, Request, RequestId, Response};
+use agent_client_protocol_schema::v1::{Error, ErrorCode, JsonRpcMessage, Notification, Request, RequestId, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -107,6 +107,11 @@ fn refusal(error: &RawValue) -> Refusal {
     }
 }
 
+/// The line that notifies the agent of `method` with `params`.
+pub(crate) fn notify(method: &'static str, params: impl Serialize) -> Value {
+    to_line(&JsonRpcMessage::wrap(Notification { method: method.into(), params: Some(params) }))
+}
+
 /// The line that answers the agent's request `id` with `result`.
 pub(crate) fn reply(id: RequestId, result: impl Serialize) -> Value {
     to_line(&JsonRpcMessage::wrap(Response::<_, Error>::Result { id, result }))
@@ -192,5 +197,9 @@ mod tests {
             json!({"jsonrpc": "2.0", "id": "3", "error": {"code": -32601, "message": "Method not found"}})
         );
         assert_eq!(reply(RequestId::Number(4), json!({})), json!({"jsonrpc": "2.0", "id": 4, "result": {}}));
+        assert_eq!(
+            notify("session/cancel", json!({})),
+            json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {}})
+        );
     }
 }

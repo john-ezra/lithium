@@ -4,10 +4,10 @@
 
 mod client;
 
-use ItemKind::{AssistantText, Failure, ToolCall, UserMessage};
+use ItemKind::{AssistantText, Failure, Interruption, Thinking, ToolCall, UserMessage};
 use agent_client_protocol_schema::v1::InitializeRequest;
 use client::{Client, Run, SocketPath, temp_folder};
-use nullcode_protocol::{ItemKind, ItemState, Thread};
+use nullcode_protocol::{ClientMessage, ItemId, ItemKind, ItemState, Thread};
 use nullcoded::{Adapter, Agents, Antigravity};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -253,6 +253,47 @@ fn a_session_resumes_in_a_new_agy_after_the_daemon_restarts_and_its_history_is_n
     );
     assert_eq!(sent(&given, 0), expected, "the daemon's lines differ from the recording's");
     assert_eq!(expected[1]["method"], "session/resume");
+}
+
+/// An interrupt reaches Antigravity as the protocol cancels a turn, and the turn ends once Antigravity says it has
+/// stopped, keeping what it showed; the session goes on in the same `agy`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_interrupt_cancels_the_turn_in_antigravity_and_the_next_message_goes_to_the_same_agy() {
+    let mut process = recorded("cancel_mid_reply.jsonl").remove(0);
+    let prompt = prompts(&process).remove(0);
+    let session = "a16869ba-e398-4311-b297-d5aed3c06143";
+    process.extend([Step::Take, Step::Write(chunk(session, "Two")), Step::Write(ended(3, "end_turn"))]);
+    let expected = expected(&process);
+    let (antigravity, given) = scripted(vec![process]);
+    let path = SocketPath::new();
+    client::start_daemon(&path, agents(&antigravity));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: prompt }).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "one\n")).await;
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+    client.exchange(&mut thread, "Next").await;
+
+    let conversation = conversation(&thread);
+    assert_eq!(conversation[1].0, Thinking);
+    assert_eq!(
+        [&conversation[..1], &conversation[2..]].concat(),
+        [
+            (UserMessage, "Write the whole numbers from 1 to 600 in words, one per line, with no other text.", false),
+            (AssistantText, "one\n", true),
+            (Interruption, "You interrupted this turn.", false),
+            (UserMessage, "Next", false),
+            (AssistantText, "Two", false),
+        ]
+    );
+    let sent = sent(&given, 0);
+    assert_eq!(
+        sent[..expected.len() - 1],
+        expected[..expected.len() - 1],
+        "the daemon's lines differ from the recording's"
+    );
+    assert_eq!(given.lock().unwrap().len(), 1, "another agy was started");
 }
 
 /// Antigravity's `schedule` waits within the turn that asked for it, and what the schedule runs comes in that same

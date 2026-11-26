@@ -12,8 +12,8 @@ use crate::claude::Adapter;
 use crate::claude::group::Groups;
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
-    ContentBlock, ErrorCode, InitializeRequest, LoadSessionRequest, NewSessionRequest, PromptRequest,
-    RequestPermissionOutcome, RequestPermissionResponse, ResumeSessionRequest, TextContent,
+    CancelNotification, ContentBlock, ErrorCode, InitializeRequest, LoadSessionRequest, NewSessionRequest,
+    PromptRequest, RequestPermissionOutcome, RequestPermissionResponse, ResumeSessionRequest, TextContent,
 };
 use nullcode_protocol::ThreadId;
 use rpc::{Calls, Incoming, Refusal, Unreadable};
@@ -345,11 +345,20 @@ impl AntigravityAgent {
         let mut items = HashMap::new();
         // Whether Antigravity has begun to answer, and so has taken the message.
         let mut taken = false;
+        let mut interrupted = false;
         loop {
             let line = tokio::select! {
                 line = connection.adapter.line() => line,
                 action = turn.from_user() => {
-                    let _ = action;
+                    match action {
+                        FromUser::Interrupt if !interrupted => {
+                            interrupted = true;
+                            let cancel = CancelNotification::new(connection.session.clone());
+                            connection.adapter.send(&rpc::notify("session/cancel", cancel));
+                        }
+                        FromUser::Interrupt => {}
+                        FromUser::Answer { .. } => {}
+                    }
                     continue;
                 }
             };
