@@ -342,9 +342,10 @@ async fn a_long_tool_result_is_kept_once_in_a_content_file_that_each_call_return
 
 /// A shell script that stands in for the adapter. It writes each set of options it is given to the file
 /// `$LAUNCHES`, and answers each message with a session's first reply. Its first launch stops as `$FIRST` says:
-/// `dies` exits partway through the reply; `exits` exits once it has replied, having already stopped reading;
-/// `quits` exits once it has replied, still reading, as the adapter does when its query ends; and `swallows` reads
-/// its second message and exits without a word, as an adapter that was exiting just as the message reached it.
+/// `dies` exits partway through the reply; `complains` does too, having first written more to its stderr than the
+/// daemon keeps; `exits` exits once it has replied, having already stopped reading; `quits` exits once it has
+/// replied, still reading, as the adapter does when its query ends; and `swallows` reads its second message and exits
+/// without a word, as an adapter that was exiting just as the message reached it.
 /// It is POSIX sh, for macOS as for Linux: there `wc` pads its count with spaces, which arithmetic drops.
 const STAND_IN: &str = r#"
 read -r options
@@ -359,6 +360,11 @@ while read -r message; do
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"m"}}}'
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Partial"}}}'
+    if first complains; then
+        line=0
+        while [ "$line" -lt 100 ]; do printf 'MARKER-7Q complaint %s\n' "$line" >&2; line=$((line + 1)); done
+        exit 3
+    fi
     if first dies; then exit 3; fi
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" reply"}}}'
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}'
@@ -373,13 +379,7 @@ done
 async fn two_turns_through_processes(first: &str) -> (Thread, Vec<Value>) {
     let path = SocketPath::new();
     let launches: PathBuf = path.0.with_file_name("launches");
-    let launch = {
-        let (launches, first) = (launches.clone(), first.to_owned());
-        move || {
-            Adapter::spawn(Command::new("sh").args(["-c", STAND_IN]).env("LAUNCHES", &launches).env("FIRST", &first))
-        }
-    };
-    start_daemon(&path, Claude::new(launch, Some(PROGRAM.to_owned())));
+    start_daemon(&path, stand_in(&launches, first));
 
     let (thread, _) = converse(&path.0, &["First".to_owned(), "Second".to_owned()]).await;
 
@@ -509,13 +509,55 @@ async fn a_kept_adapter_that_fails_as_the_message_reaches_it_is_replaced_and_the
     assert_eq!(launches, [options(None), options(Some("s"))]);
 }
 
-/// The agents of a daemon whose `claude` runs [`STAND_IN`] processes that record their options in `launches`.
-fn stand_in(launches: &Path) -> Agents {
-    let launches = launches.to_owned();
-    let launch = move || {
-        Adapter::spawn(Command::new("sh").args(["-c", STAND_IN]).env("LAUNCHES", &launches).env("FIRST", "lasts"))
+/// Set for the copy of a test whose daemon's stderr the test reads.
+const LOGGING: &str = "NULLCODE_TEST_LOGGING";
+
+/// What an adapter writes to its stderr may quote the conversation, so it never reaches the daemon's log; the end
+/// of it says why the adapter failed, so a turn it fails shows that.
+#[test]
+fn an_adapters_stderr_is_shown_in_a_turn_it_fails_and_never_in_the_daemons_log() {
+    if std::env::var_os(LOGGING).is_some() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let (thread, _) = runtime.block_on(two_turns_through_processes("complains"));
+        let conversation = conversation(&thread);
+        assert_eq!(conversation[..2], [(UserMessage, "First", false), (AssistantText, "Partial", true)]);
+        let (kind, why, _) = conversation[2];
+        assert_eq!(kind, Failure);
+        assert!(why.contains("exit status: 3") && why.ends_with("MARKER-7Q complaint 99"), "{why}");
+        assert!(!why.contains("complaint 0\n"), "more of stderr was kept than the end: {why}");
+        assert_eq!(conversation[3..], [(UserMessage, "Second", false), (AssistantText, "Partial reply", false)]);
+        return;
+    }
+
+    let name = "an_adapters_stderr_is_shown_in_a_turn_it_fails_and_never_in_the_daemons_log";
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(LOGGING, "1")
+        .output()
+        .unwrap();
+
+    let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "the copy failed:\n{stdout}\n{stderr}");
+    assert!(!stderr.contains("MARKER"), "the adapter's stderr reached the daemon's log:\n{stderr}");
+    let noted = "nullcoded: Claude's adapter for thread 1 wrote to its stderr, which is left out of the log\n";
+    assert_eq!(stderr.matches(noted).count(), 1, "the log does not say so once:\n{stderr}");
+}
+
+/// A Claude whose adapters are [`STAND_IN`] processes that record their options in `launches`, the first of which
+/// stops as `first` says.
+fn stand_in(launches: &Path, first: &str) -> Claude {
+    let (launches, first) = (launches.to_owned(), first.to_owned());
+    let command = move || {
+        let mut command = Command::new("sh");
+        command.args(["-c", STAND_IN]).env("LAUNCHES", &launches).env("FIRST", &first);
+        command
     };
-    let claude = Claude::new(launch, Some(PROGRAM.to_owned()));
+    Claude::spawning(command, Some(PROGRAM.to_owned()))
+}
+
+/// The agents of a daemon whose `claude` runs [`STAND_IN`] processes that record their options in `launches`.
+fn stand_in_agents(launches: &Path) -> Agents {
+    let claude = stand_in(launches, "lasts");
     Agents::new().register("claude", move |folder, kept| Box::new(claude.agent(folder, kept)))
 }
 
@@ -524,7 +566,7 @@ fn stand_in(launches: &Path) -> Agents {
 fn a_thread_reopened_after_the_daemon_stops_resumes_its_claude_session() {
     let path = SocketPath::new();
     let launches = path.0.with_file_name("launches");
-    let first = Run::start(&path, stand_in(&launches));
+    let first = Run::start(&path, stand_in_agents(&launches));
     let before = first.block_on(async {
         let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
         client.exchange(&mut thread, "First").await;
@@ -532,7 +574,7 @@ fn a_thread_reopened_after_the_daemon_stops_resumes_its_claude_session() {
     });
     first.stop();
 
-    let second = Run::start(&path, stand_in(&launches));
+    let second = Run::start(&path, stand_in_agents(&launches));
     let (reopened, after) = second.block_on(async {
         let mut client = Client::join(&path.0).await;
         let mut thread = client.open(before.id).await;
@@ -554,8 +596,7 @@ fn a_thread_reopened_after_the_daemon_stops_resumes_its_claude_session() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_adapter_that_cannot_start_fails_each_turn_and_the_thread_still_takes_messages() {
     let path = SocketPath::new();
-    let launch = || Adapter::spawn(&mut Command::new("/no/such/adapter"));
-    start_daemon(&path, Claude::new(launch, None));
+    start_daemon(&path, Claude::spawning(|| Command::new("/no/such/adapter"), None));
 
     let (thread, _) = converse(&path.0, &["First".to_owned(), "Second".to_owned()]).await;
 

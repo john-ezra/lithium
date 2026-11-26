@@ -85,6 +85,10 @@ impl Record {
         Self { state: Mutex::new(State { thread, next_item, journal, events }) }
     }
 
+    pub(crate) fn id(&self) -> ThreadId {
+        self.lock().thread.id
+    }
+
     /// The items still open, if a turn is running.
     pub(crate) fn running_turns_open_items(&self) -> Option<Vec<ItemId>> {
         let state = self.lock();

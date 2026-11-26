@@ -2,7 +2,7 @@
 
 use crate::store::Store;
 use crate::thread::Record;
-use nullcode_protocol::{ItemId, ItemKind, ThreadEvent};
+use nullcode_protocol::{ItemId, ItemKind, ThreadEvent, ThreadId};
 use std::any::Any;
 use std::future::Future;
 use std::io;
@@ -82,6 +82,11 @@ impl Turn {
     pub(crate) fn interrupted(record: Arc<Record>, store: Store) -> Option<Self> {
         let open = record.running_turns_open_items()?;
         Some(Self { record, store, open })
+    }
+
+    /// The thread the turn is in.
+    pub fn thread(&self) -> ThreadId {
+        self.record.id()
     }
 
     /// Starts an item that holds `text` so far.

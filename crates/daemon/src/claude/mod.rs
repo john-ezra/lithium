@@ -8,6 +8,7 @@ mod translate;
 pub use adapter::Adapter;
 
 use crate::agent::{Agent, OpenItem, Turn, TurnFailed, TurnFuture};
+use nullcode_protocol::ThreadId;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io;
@@ -20,24 +21,35 @@ use translate::{Step, Translator};
 /// The adapter in this repository.
 const ADAPTER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../adapters/claude/main.js");
 
-/// How the daemon reaches Claude: how it starts an adapter, and which `claude` program the SDK drives.
+/// How the daemon reaches Claude: how it starts an adapter for a thread, and which `claude` program the SDK drives.
 #[derive(Clone)]
 pub struct Claude {
-    launch: Arc<dyn Fn() -> io::Result<Adapter> + Send + Sync>,
+    launch: Arc<dyn Fn(ThreadId) -> io::Result<Adapter> + Send + Sync>,
     program: Option<String>,
 }
 
 impl Claude {
-    /// Reaches Claude through the adapters `launch` starts, each driving `program`, or the SDK's own copy of
+    /// Reaches Claude through the adapters `launch` makes, each driving `program`, or the SDK's own copy of
     /// `claude` if there is none.
     pub fn new(launch: impl Fn() -> io::Result<Adapter> + Send + Sync + 'static, program: Option<String>) -> Self {
-        Self { launch: Arc::new(launch), program }
+        Self { launch: Arc::new(move |_| launch()), program }
+    }
+
+    /// Reaches Claude through adapter processes, each started from the command `command` makes and driving
+    /// `program`, or the SDK's own copy of `claude` if there is none.
+    pub fn spawning(command: impl Fn() -> Command + Send + Sync + 'static, program: Option<String>) -> Self {
+        Self { launch: Arc::new(move |thread| Adapter::spawn(&mut command(), thread)), program }
     }
 
     /// The adapter in this repository, run by the `node` on `PATH`, driving the `claude` on `PATH`, whose login it
     /// reuses.
     pub fn installed() -> Self {
-        Self::new(|| Adapter::spawn(Command::new("node").arg(ADAPTER)), find_program("claude"))
+        let node = || {
+            let mut node = Command::new("node");
+            node.arg(ADAPTER);
+            node
+        };
+        Self::spawning(node, find_program("claude"))
     }
 
     /// An agent for a thread whose folder is `folder`, an absolute path that is valid UTF-8, resuming `session`, the
@@ -93,15 +105,15 @@ impl ClaudeAgent {
 
     /// An adapter that has taken `message`, and whether it was kept from the last turn: that one, unless it has
     /// ended or reported its own failure since, or else a new one, which resumes the session if there is one.
-    async fn deliver(&mut self, message: &Value) -> Result<(Adapter, bool), TurnFailed> {
+    async fn deliver(&mut self, thread: ThreadId, message: &Value) -> Result<(Adapter, bool), TurnFailed> {
         if let Some(mut adapter) = self.adapter.take()
             && adapter.written().await.is_some_and(|mut lines| !lines.any(translate::reports_failure))
             && adapter.send(message).await.is_ok()
         {
             return Ok((adapter, true));
         }
-        let mut adapter =
-            (self.claude.launch)().map_err(|error| TurnFailed(format!("Claude's adapter would not start: {error}")))?;
+        let mut adapter = (self.claude.launch)(thread)
+            .map_err(|error| TurnFailed(format!("Claude's adapter would not start: {error}")))?;
         let options = self.options();
         match async {
             adapter.send(&options).await?;
@@ -110,7 +122,7 @@ impl ClaudeAgent {
         .await
         {
             Ok(()) => Ok((adapter, false)),
-            Err(_) => Err(TurnFailed(adapter.ended().await)),
+            Err(_) => Err(TurnFailed(adapter.stopped(None).await)),
         }
     }
 
@@ -124,7 +136,7 @@ impl ClaudeAgent {
         loop {
             let line = match adapter.line().await {
                 Ok(Some(line)) => line,
-                Ok(None) | Err(_) => return Err(Unfinished { why: TurnFailed(adapter.ended().await), answered }),
+                Ok(None) | Err(_) => return Err(Unfinished { why: TurnFailed(adapter.stopped(None).await), answered }),
             };
             let steps = translator.read(&line).unwrap_or_else(|error| {
                 eprintln!("nullcoded: skipped a line from Claude's adapter, which is {error}");
@@ -169,7 +181,9 @@ impl ClaudeAgent {
                         self.adapter = Some(adapter);
                         return outcome.map_err(failed);
                     }
-                    Step::AdapterFailed(reason) => return Err(Unfinished { why: TurnFailed(reason), answered }),
+                    Step::AdapterFailed(reason) => {
+                        return Err(Unfinished { why: TurnFailed(adapter.stopped(Some(reason)).await), answered });
+                    }
                     Step::Skipped(what) => eprintln!("nullcoded: skipped {what} from Claude's adapter"),
                 }
             }
@@ -190,12 +204,13 @@ impl Agent for ClaudeAgent {
         Box::pin(async move {
             let message =
                 json!({"type": "user", "message": {"role": "user", "content": prompt}, "parent_tool_use_id": null});
-            let (adapter, kept) = self.deliver(&message).await?;
+            let thread = turn.thread();
+            let (adapter, kept) = self.deliver(thread, &message).await?;
             match self.follow(adapter, turn).await {
                 // A kept adapter whose first word is that it has stopped was stopping as the message reached it,
                 // which then never reached Claude, so it goes to a new adapter, once.
                 Err(Unfinished { answered: false, .. }) if kept => {
-                    let (adapter, _) = self.deliver(&message).await?;
+                    let (adapter, _) = self.deliver(thread, &message).await?;
                     self.follow(adapter, turn).await.map_err(|unfinished| unfinished.why)
                 }
                 outcome => outcome.map_err(|unfinished| unfinished.why),

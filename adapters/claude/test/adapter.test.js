@@ -51,7 +51,7 @@ test("the options and every message reach the SDK whole, and each message it yie
   );
 });
 
-// The adapter's stderr is the daemon's log, which holds no conversation content.
+// The adapter reports its own failures on stdout, where the daemon reads them, and writes nothing to stderr.
 test("a failure of the SDK is reported as one line, logs nothing, and ends the adapter", async () => {
   const { code, stdout, stderr } = await run([JSON.stringify(options), JSON.stringify(message("throw"))]);
 
@@ -79,7 +79,7 @@ test("an adapter whose input closes before any options ends quietly", async () =
   assert.equal(stdout, "");
 });
 
-// As when the daemon is killed: what the adapter writes has nowhere to go, and its stderr is still the log.
+// As when the daemon is killed: what the adapter writes has nowhere to go, and it does not turn to stderr.
 test("an adapter whose output is closed ends without writing anything to stderr", async () => {
   const { code, stderr } = await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ["--import", standIn, adapter], { stdio: ["pipe", "pipe", "pipe"] });

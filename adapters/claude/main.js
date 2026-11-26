@@ -2,7 +2,7 @@
 // options for one query(), passed on untouched; each later line is a user message for its prompt. Every message
 // the SDK yields goes to stdout whole, one line each, and when the query ends, the adapter exits. A failure of the
 // adapter itself is one line, {"type":"adapter_error","message":...}, and then the adapter exits. It writes nothing
-// to stderr, which is the daemon's log and so holds no conversation content.
+// to stderr itself: the daemon keeps only the end of what reaches there, to say why an adapter failed.
 import { query } from "@anthropic-ai/claude-agent-sdk";
 
 // Not node:readline, which also ends a line at U+2028 and U+2029, both of which JSON leaves unescaped.
