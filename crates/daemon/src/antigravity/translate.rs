@@ -1,5 +1,5 @@
 //! Reads what Antigravity writes: its answers to the calls that open a session and end a turn, and what it tells of
-//! a turn, its `session/update` notifications, which become the changes to the turn they
+//! a turn, its `session/update` notifications and its permission requests, which become the changes to the turn they
 //! stand for. It depends on nothing but what it is given, so a recorded session replays exactly.
 //!
 //! The protocol's own types for these messages are strict: an update of a kind, or with a field, newer than the
@@ -8,9 +8,10 @@
 
 use nullcode_protocol::ItemKind;
 use serde::Deserialize;
-use serde::de::{Deserializer, IgnoredAny};
+use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::value::RawValue;
 use std::collections::HashMap;
+use std::fmt;
 
 /// Names an item of the turn being translated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -51,6 +52,20 @@ impl Step {
     }
 }
 
+/// A permission request, as far as Null Code puts it to the user.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Asked {
+    /// The request in one line.
+    pub text: String,
+    /// The input the tool would run with, field by field, if it has any.
+    pub detail: Option<String>,
+    /// The tool call the request is about, if the turn holds it.
+    pub call: Option<Key>,
+    /// The options that allow the call once and reject it once, by their ids, if Antigravity offers them.
+    pub allow_once: Option<String>,
+    pub reject_once: Option<String>,
+}
+
 /// The translation of one turn in the session `session`: feed it each update and request, in order.
 pub(crate) struct Translator {
     session: String,
@@ -63,6 +78,7 @@ pub(crate) struct Translator {
 
 struct Call {
     key: Key,
+    title: String,
     /// What the call has returned so far, which each update that carries content replaces.
     content: Vec<(String, Vec<u8>)>,
 }
@@ -171,8 +187,8 @@ impl Translator {
         if !self.calls.contains_key(&update.id) {
             let key = self.key();
             let title = update.title.filter(|title| !title.trim().is_empty()).unwrap_or_else(|| UNTITLED.to_owned());
-            steps.push(Step::Start { key, kind: ItemKind::ToolCall, text: title });
-            self.calls.insert(update.id.clone(), Call { key, content: Vec::new() });
+            steps.push(Step::Start { key, kind: ItemKind::ToolCall, text: title.clone() });
+            self.calls.insert(update.id.clone(), Call { key, title, content: Vec::new() });
         }
         let call = self.calls.get_mut(&update.id).expect("the call was just started if it was not already");
         if let Some(content) = content {
@@ -188,6 +204,29 @@ impl Translator {
             steps.push(Step::Attach { key, media_type, content });
         }
         steps.push(if failed { Step::Fail { key } } else { Step::Complete { key } });
+    }
+
+    /// The request the parameters of a `session/request_permission` request make, or else where it failed to read.
+    pub(crate) fn permission(&mut self, params: Option<&RawValue>) -> Result<Asked, String> {
+        let unreadable = || "a permission request that is not of the expected shape".to_owned();
+        let params: PermissionParams =
+            serde_json::from_str(params.ok_or_else(unreadable)?.get()).map_err(|_| unreadable())?;
+        if params.session_id != self.session {
+            return Err("a permission request for another session".to_owned());
+        }
+        let call = self.calls.get(&params.tool_call.id);
+        let title = params.tool_call.title.filter(|title| !title.trim().is_empty());
+        let text = title.or_else(|| call.map(|call| call.title.clone())).unwrap_or_else(|| UNTITLED.to_owned());
+        let detail = params.tool_call.raw_input.and_then(|input| input.detail());
+        let option = |kind: &str| {
+            let options = params.options.0.iter().filter_map(|option| match option {
+                Maybe::Expected(option) => Some(option),
+                Maybe::Unexpected(_) => None,
+            });
+            options.into_iter().find(|option| option.kind == kind).map(|option| option.option_id.clone())
+        };
+        let (allow_once, reject_once) = (option("allow_once"), option("reject_once"));
+        Ok(Asked { text, detail, call: call.map(|call| call.key), allow_once, reject_once })
     }
 
     /// Ends the text or thinking streaming as the turn ends.
@@ -380,6 +419,32 @@ enum ToolContent {
     Other,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PermissionParams {
+    session_id: String,
+    tool_call: RequestedCall,
+    options: Each<PermissionOption>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RequestedCall {
+    #[serde(rename = "toolCallId")]
+    id: String,
+    #[serde(default, deserialize_with = "lenient")]
+    title: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    raw_input: Option<Input>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PermissionOption {
+    option_id: String,
+    kind: String,
+}
+
 /// A list read item by item, so that an item of a shape the types do not expect costs only itself.
 #[derive(Deserialize)]
 #[serde(transparent)]
@@ -398,6 +463,45 @@ fn lenient<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> R
         Some(Maybe::Expected(value)) => Some(value),
         Some(Maybe::Unexpected(_)) | None => None,
     })
+}
+
+/// A tool's input: its fields in the order Antigravity wrote them.
+struct Input(Vec<(String, serde_json::Value)>);
+
+impl Input {
+    /// Each field on a line of its own, as its name and its text, or its JSON if it is not text, or `None` if there
+    /// are no fields.
+    fn detail(&self) -> Option<String> {
+        let fields = self.0.iter().map(|(name, value)| match value {
+            serde_json::Value::String(text) => format!("{name}: {text}"),
+            value => format!("{name}: {value}"),
+        });
+        Some(fields.collect::<Vec<_>>().join("\n")).filter(|detail| !detail.is_empty())
+    }
+}
+
+impl<'de> Deserialize<'de> for Input {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Fields;
+
+        impl<'de> Visitor<'de> for Fields {
+            type Value = Input;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a tool's input")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Input, A::Error> {
+                let mut read = Vec::new();
+                while let Some(field) = fields.next_entry()? {
+                    read.push(field);
+                }
+                Ok(Input(read))
+            }
+        }
+
+        deserializer.deserialize_map(Fields)
+    }
 }
 
 #[cfg(test)]
@@ -543,6 +647,39 @@ mod tests {
         let other = raw(&json!({"sessionId": "t", "update": chunk("agent_message_chunk", "Hi")}));
 
         assert_eq!(translator.update(Some(&other)), [Step::Skipped("an update for another session".to_owned())]);
+    }
+
+    /// A request reads as the call it is about, with the input it would run with in the order written, and names the
+    /// options that allow once and reject once.
+    #[test]
+    fn a_permission_request_names_its_call_its_input_in_order_and_its_once_options() {
+        let mut translator = Translator::new("s");
+        translator.update(Some(&update(json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "touch a"}))));
+        // Written out, since the fields' order matters, which a JSON object built here would not keep.
+        let request = r#"{"sessionId":"s","toolCall":{"toolCallId":"c","title":"touch a","rawInput":{"CommandLine":"touch a","WaitMsBeforeAsync":5000}},"options":[{"optionId":"always","kind":"allow_always"},{"optionId":"allow","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"},7]}"#;
+
+        let asked = translator.permission(Some(&RawValue::from_string(request.to_owned()).unwrap())).unwrap();
+
+        assert_eq!(
+            asked,
+            Asked {
+                text: "touch a".to_owned(),
+                detail: Some("CommandLine: touch a\nWaitMsBeforeAsync: 5000".to_owned()),
+                call: Some(Key(1)),
+                allow_once: Some("allow".to_owned()),
+                reject_once: Some("deny".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_permission_request_of_an_unexpected_shape_is_said_to_be_without_quoting_it() {
+        let mut translator = Translator::new("s");
+        let request = raw(&json!({"sessionId": "s", "toolCall": "MARKER-7Q", "options": []}));
+
+        let why = translator.permission(Some(&request)).unwrap_err();
+
+        assert_eq!(why, "a permission request that is not of the expected shape");
     }
 
     /// How Antigravity speaks the protocol is read as far as Null Code needs it, whatever else the answer holds.

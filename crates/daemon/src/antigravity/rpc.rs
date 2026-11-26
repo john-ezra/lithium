@@ -33,6 +33,7 @@ pub(crate) enum Incoming {
     Request {
         id: RequestId,
         method: String,
+        params: Option<Box<RawValue>>,
     },
     Notification {
         method: String,
@@ -80,7 +81,7 @@ impl Calls {
     pub(crate) fn read(&mut self, line: &str) -> Result<Incoming, Unreadable> {
         let envelope: Envelope = serde_json::from_str(line).map_err(|_| Unreadable)?;
         match (envelope.method, envelope.id) {
-            (Some(method), Some(id)) => Ok(Incoming::Request { id, method }),
+            (Some(method), Some(id)) => Ok(Incoming::Request { id, method, params: envelope.params }),
             (Some(method), None) => Ok(Incoming::Notification { method, params: envelope.params }),
             (None, Some(id)) => {
                 let outcome = match (envelope.result, envelope.error) {
@@ -181,8 +182,11 @@ mod tests {
         let request = calls.read(r#"{"jsonrpc":"2.0","method":"fs/read_text_file","params":{"path":"/x"},"id":"3"}"#);
         let notification = calls.read(r#"{"jsonrpc":"2.0","method":"session/update","params":{}}"#);
 
-        let Ok(Incoming::Request { id, method }) = request else { panic!("{request:?}") };
-        assert_eq!((id, method.as_str()), (RequestId::Str("3".into()), "fs/read_text_file"));
+        let Ok(Incoming::Request { id, method, params: Some(params) }) = request else { panic!("{request:?}") };
+        assert_eq!(
+            (id, method.as_str(), params.get()),
+            (RequestId::Str("3".into()), "fs/read_text_file", r#"{"path":"/x"}"#)
+        );
         assert!(matches!(notification, Ok(Incoming::Notification { method, .. }) if method == "session/update"));
         assert_eq!(calls.read("not json").unwrap_err(), Unreadable);
         assert_eq!(calls.read(r#"{"jsonrpc":"2.0"}"#).unwrap_err(), Unreadable);

@@ -4,10 +4,10 @@
 
 mod client;
 
-use ItemKind::{AssistantText, Failure, Interruption, Thinking, ToolCall, UserMessage};
+use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Thinking, ToolCall, UserMessage};
 use agent_client_protocol_schema::v1::InitializeRequest;
 use client::{Client, Run, SocketPath, temp_folder};
-use nullcode_protocol::{ClientMessage, ItemId, ItemKind, ItemState, Thread};
+use nullcode_protocol::{Answer, Attachment, ClientMessage, ItemId, ItemKind, ItemState, Request, Thread};
 use nullcoded::{Adapter, Agents, Antigravity};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -296,6 +296,71 @@ async fn a_recorded_interrupt_cancels_the_turn_in_antigravity_and_the_next_messa
     assert_eq!(given.lock().unwrap().len(), 1, "another agy was started");
 }
 
+/// Replays the recording of two turns that each ask permission once, answering the first request with `answers[0]`
+/// and the second with `answers[1]`, and returns the thread, after checking the daemon wrote the recording's lines.
+async fn replay_answering(answers: [Answer; 2]) -> Thread {
+    let process = recorded("permission_allowed_then_denied.jsonl").remove(0);
+    let (prompts, expected) = (prompts(&process), expected(&process));
+    let (antigravity, given) = scripted(vec![process]);
+    let path = SocketPath::new();
+    client::start_daemon(&path, agents(&antigravity));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
+
+    for (turn, (prompt, answer)) in prompts.into_iter().zip(answers).enumerate() {
+        client.send(ClientMessage::Send { thread: thread.id, text: prompt }).await;
+        let requests = |thread: &Thread| thread.items.iter().filter(|item| item.kind == PermissionRequest).count();
+        client.follow_until(&mut thread, |thread| requests(thread) == turn + 1).await;
+        let asked = thread.items.iter().rfind(|item| item.kind == PermissionRequest).unwrap().id;
+        client.send(ClientMessage::Answer { thread: thread.id, item: asked, answer }).await;
+        client.settle(&mut thread).await;
+    }
+
+    assert_eq!(sent(&given, 0), expected, "the daemon's lines differ from the recording's");
+    thread
+}
+
+/// Each request shows the call it is about and the input it would run with, and holds the user's answer, which
+/// reaches Antigravity as the option that allows the call once or rejects it once. Allowed, the call runs; denied, it
+/// fails, and Antigravity ends the turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn recorded_requests_allowed_once_and_denied_once_reach_antigravity_as_its_options_for_them() {
+    let thread = replay_answering([Answer::Allow, Answer::Deny]).await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (
+                UserMessage,
+                "Use your shell tool to run exactly this command, and nothing else: touch allowed.txt",
+                false
+            ),
+            (ToolCall, "touch allowed.txt", false),
+            (PermissionRequest, "touch allowed.txt", false),
+            (AssistantText, "Ran `touch allowed.txt` (exited with code 0).", false),
+            (UserMessage, "Use your shell tool to run exactly this command, and nothing else: touch denied.txt", false),
+            (ToolCall, "touch denied.txt", true),
+            (PermissionRequest, "touch denied.txt", false),
+        ]
+    );
+    let (allowed, denied) = (&thread.items[2], &thread.items[6]);
+    assert_eq!(
+        allowed.request,
+        Some(Request { call: Some(thread.items[1].id), deliberate: false, answer: Some(Answer::Allow) })
+    );
+    assert_eq!(
+        denied.request,
+        Some(Request { call: Some(thread.items[5].id), deliberate: false, answer: Some(Answer::Deny) })
+    );
+    let [Attachment::Inline { text, .. }] = &allowed.attachments[..] else { panic!("{allowed:#?}") };
+    assert_eq!(text, "CommandLine: touch allowed.txt\nWaitMsBeforeAsync: 5000\ntoolSummary: Touch allowed.txt");
+    let returned = |item: usize| match &thread.items[item].attachments[..] {
+        [Attachment::Inline { text, .. }] => text.clone(),
+        other => panic!("{other:#?}"),
+    };
+    assert!(returned(1).contains("Command exited with code 0."), "{}", returned(1));
+    assert!(returned(5).contains("user denied permission"), "{}", returned(5));
+}
+
 /// Antigravity's `schedule` waits within the turn that asked for it, and what the schedule runs comes in that same
 /// turn, the reply going on beside the call: Antigravity starts no turn by itself.
 #[tokio::test(flavor = "multi_thread")]
@@ -439,4 +504,74 @@ async fn a_session_loaded_rather_than_resumed_replays_nothing_into_the_conversat
         ]
     );
     assert_eq!(methods(&given, 1), ["initialize", "session/load", "session/prompt"]);
+}
+
+/// A request open as the user interrupts is answered as cancelled, after the turn is cancelled, as the protocol says.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_open_as_the_user_interrupts_is_answered_as_cancelled() {
+    let call =
+        update(SESSION, json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "ls", "status": "pending"}));
+    let permission = json!({"jsonrpc": "2.0", "id": 4, "method": "session/request_permission", "params": {
+        "sessionId": SESSION, "toolCall": {"toolCallId": "c"}, "options": [{"optionId": "allow", "kind": "allow_once"}]}});
+    let process = [
+        ready(false),
+        vec![
+            Step::Take,
+            Step::Write(call),
+            Step::Write(permission.to_string()),
+            Step::Take,
+            Step::Take,
+            Step::Write(ended(2, "cancelled")),
+        ],
+    ]
+    .concat();
+    let (antigravity, given) = scripted(vec![process]);
+    let path = SocketPath::new();
+    client::start_daemon(&path, agents(&antigravity));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (ToolCall, "ls", true),
+            (PermissionRequest, "ls", true),
+            (Interruption, "You interrupted this turn.", false),
+        ]
+    );
+    let sent = given.lock().unwrap()[0].sent.clone();
+    assert_eq!(sent[3], json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": SESSION}}));
+    assert_eq!(sent[4], json!({"jsonrpc": "2.0", "id": 4, "result": {"outcome": {"outcome": "cancelled"}}}));
+}
+
+/// Null Code offers only allowing a call once or denying it. A request that offers no option for the user's answer
+/// is answered as cancelled, which allows nothing, rather than with an option that allows more than the user did.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_with_no_option_for_the_users_answer_is_answered_as_cancelled() {
+    let permission = json!({"jsonrpc": "2.0", "id": 4, "method": "session/request_permission", "params": {
+        "sessionId": SESSION, "toolCall": {"toolCallId": "c", "title": "ls"},
+        "options": [{"optionId": "always", "kind": "allow_always"}, {"optionId": "never", "kind": "reject_always"}]}});
+    let process = [
+        ready(false),
+        vec![Step::Take, Step::Write(permission.to_string()), Step::Take, Step::Write(ended(2, "end_turn"))],
+    ]
+    .concat();
+    let (antigravity, given) = scripted(vec![process]);
+    let path = SocketPath::new();
+    client::start_daemon(&path, agents(&antigravity));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
+    let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().id;
+    client.send(ClientMessage::Answer { thread: thread.id, item: asked, answer: Answer::Allow }).await;
+    client.settle(&mut thread).await;
+
+    let sent = given.lock().unwrap()[0].sent.clone();
+    assert_eq!(sent[3], json!({"jsonrpc": "2.0", "id": 4, "result": {"outcome": {"outcome": "cancelled"}}}));
 }

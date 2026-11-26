@@ -13,9 +13,10 @@ use crate::claude::group::Groups;
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
     CancelNotification, ContentBlock, ErrorCode, InitializeRequest, LoadSessionRequest, NewSessionRequest,
-    PromptRequest, RequestPermissionOutcome, RequestPermissionResponse, ResumeSessionRequest, TextContent,
+    PromptRequest, RequestId, RequestPermissionOutcome, RequestPermissionResponse, ResumeSessionRequest,
+    SelectedPermissionOutcome, TextContent,
 };
-use nullcode_protocol::ThreadId;
+use nullcode_protocol::{Answer, ItemId, ThreadId};
 use rpc::{Calls, Incoming, Refusal, Unreadable};
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -230,6 +231,26 @@ fn cancelled() -> RequestPermissionResponse {
     RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled)
 }
 
+/// The answer to a permission request that picks the option `option`, or else allows nothing.
+fn chosen(option: Option<String>) -> RequestPermissionResponse {
+    match option {
+        Some(option) => {
+            RequestPermissionResponse::new(RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option)))
+        }
+        None => {
+            eprintln!("nullcoded: answered as cancelled a permission request that offered no option for the answer");
+            cancelled()
+        }
+    }
+}
+
+/// A permission request put to the user: the request's id, and the options that allow once and reject once.
+struct Open {
+    request: RequestId,
+    allow_once: Option<String>,
+    reject_once: Option<String>,
+}
+
 impl AntigravityAgent {
     /// A connection that has been written the prompt `text`, the prompt's id, and whether the connection was kept
     /// from the last turn: that one, unless it is known to have ended since, or else a new one, which resumes the
@@ -343,6 +364,7 @@ impl AntigravityAgent {
     ) -> Result<(), TurnFailed> {
         let mut translator = Translator::new(&connection.session);
         let mut items = HashMap::new();
+        let mut asked: HashMap<ItemId, Open> = HashMap::new();
         // Whether Antigravity has begun to answer, and so has taken the message.
         let mut taken = false;
         let mut interrupted = false;
@@ -355,9 +377,21 @@ impl AntigravityAgent {
                             interrupted = true;
                             let cancel = CancelNotification::new(connection.session.clone());
                             connection.adapter.send(&rpc::notify("session/cancel", cancel));
+                            // As the protocol says a client cancelling a turn answers what it was asked.
+                            for (_, open) in asked.drain() {
+                                connection.adapter.send(&rpc::reply(open.request, cancelled()));
+                            }
                         }
                         FromUser::Interrupt => {}
-                        FromUser::Answer { .. } => {}
+                        FromUser::Answer { request, answer } => {
+                            if let Some(open) = asked.remove(&request) {
+                                let option = match answer {
+                                    Answer::Allow => open.allow_once,
+                                    Answer::Deny => open.reject_once,
+                                };
+                                connection.adapter.send(&rpc::reply(open.request, chosen(option)));
+                            }
+                        }
                     }
                     continue;
                 }
@@ -370,6 +404,12 @@ impl AntigravityAgent {
             };
             match connection.calls.read(&line) {
                 Ok(Incoming::Answer { id, outcome, .. }) if id == prompt => {
+                    for (_, open) in asked {
+                        eprintln!(
+                            "nullcoded: answered as cancelled a permission request still open as Antigravity's turn ended"
+                        );
+                        connection.adapter.send(&rpc::reply(open.request, cancelled()));
+                    }
                     self.connection = Some(connection);
                     let ended = match outcome {
                         Ok(result) => translate::turn_ended(&result).map_err(|why| {
@@ -393,9 +433,25 @@ impl AntigravityAgent {
                 Ok(Incoming::Notification { .. }) => {
                     eprintln!("nullcoded: skipped a notification from Antigravity of a method Null Code does not know");
                 }
-                Ok(Incoming::Request { id, method, .. }) if method == "session/request_permission" => {
-                    eprintln!("nullcoded: answered as cancelled a permission request, which Null Code cannot yet ask");
-                    connection.adapter.send(&rpc::reply(id, cancelled()));
+                Ok(Incoming::Request { id, method, params }) if method == "session/request_permission" => {
+                    let request = match translator.permission(params.as_deref()) {
+                        Ok(request) => request,
+                        Err(what) => {
+                            eprintln!("nullcoded: answered as cancelled {what} from Antigravity");
+                            connection.adapter.send(&rpc::reply(id, cancelled()));
+                            continue;
+                        }
+                    };
+                    taken = true;
+                    let call = request.call.and_then(|call| items.get(&call));
+                    let item = turn.ask(&request.text, call, false, request.detail.as_deref()).await;
+                    if interrupted {
+                        connection.adapter.send(&rpc::reply(id, cancelled()));
+                    } else {
+                        let open =
+                            Open { request: id, allow_once: request.allow_once, reject_once: request.reject_once };
+                        asked.insert(item.id(), open);
+                    }
                 }
                 Ok(Incoming::Request { id, .. }) => {
                     eprintln!("nullcoded: refused a request of Antigravity's for a method Null Code does not serve");
