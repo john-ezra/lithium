@@ -6,17 +6,27 @@ import { test } from "node:test";
 const adapter = new URL("../main.js", import.meta.url).pathname;
 const standIn = new URL("./use-stand-in.js", import.meta.url).pathname;
 
-/** Writes `lines` to a fresh adapter, closes its input, and resolves to what it wrote and how it exited. */
-function run(lines) {
+/**
+ * Writes `lines` to a fresh adapter and resolves to what it wrote and how it exited. Its input is closed after them,
+ * or with `open`, left open, as the daemon leaves it between turns, and an adapter still running after a second is
+ * ended, with a code of null.
+ */
+function run(lines, { open = false } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ["--import", standIn, adapter], { stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
+    const stillRunning = setTimeout(() => child.kill(), 1000);
     child.stdout.on("data", (chunk) => (stdout += chunk));
     child.stderr.on("data", (chunk) => (stderr += chunk));
     child.on("error", reject);
-    child.on("close", (code) => resolve({ code, stdout, stderr }));
-    child.stdin.end(lines.map((line) => line + "\n").join(""));
+    child.on("close", (code) => {
+      clearTimeout(stillRunning);
+      resolve({ code, stdout, stderr });
+    });
+    const input = lines.map((line) => line + "\n").join("");
+    if (open) child.stdin.write(input);
+    else child.stdin.end(input);
   });
 }
 
@@ -92,4 +102,23 @@ test("an error thrown outside the query is reported as one line, without the tra
   assert.notEqual(code, 0);
   assert.equal(lines.at(-1).type, "adapter_error");
   assert.equal(stderr, "");
+});
+
+// The daemon keeps an adapter's input open between turns, so only the adapter's ending tells it the query is over.
+test("an adapter whose query ends exits once every line it wrote is out, though its input is still open", async () => {
+  // Longer than a pipe holds, so that an adapter exiting before its output is out would cut it short.
+  const first = message("Answered at length. ".repeat(20000));
+
+  const { code, stdout, stderr } = await run([options, first, message("end")].map((line) => JSON.stringify(line)), {
+    open: true,
+  });
+
+  assert.equal(code, 0, `the adapter did not end by itself: ${stderr}`);
+  assert.deepEqual(
+    stdout.trimEnd().split("\n").map((line) => JSON.parse(line)),
+    [
+      { type: "stand_in_options", options },
+      { type: "stand_in_echo", message: first },
+    ],
+  );
 });

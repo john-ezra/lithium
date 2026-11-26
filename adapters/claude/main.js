@@ -1,8 +1,8 @@
 // Hosts Anthropic's Agent SDK for the Null Code daemon, which holds every decision. The first line on stdin is the
 // options for one query(), passed on untouched; each later line is a user message for its prompt. Every message
-// the SDK yields goes to stdout whole, one line each. A failure of the adapter itself is one line,
-// {"type":"adapter_error","message":...}, and then the adapter exits. It writes nothing to stderr, which is the
-// daemon's log and so holds no conversation content.
+// the SDK yields goes to stdout whole, one line each, and when the query ends, the adapter exits. A failure of the
+// adapter itself is one line, {"type":"adapter_error","message":...}, and then the adapter exits. It writes nothing
+// to stderr, which is the daemon's log and so holds no conversation content.
 import { query } from "@anthropic-ai/claude-agent-sdk";
 
 // Not node:readline, which also ends a line at U+2028 and U+2029, both of which JSON leaves unescaped.
@@ -28,9 +28,14 @@ function write(message) {
   process.stdout.write(JSON.stringify(message) + "\n");
 }
 
+/** Exits with `code` once every line written before has reached stdout. */
+function exit(code) {
+  process.stdout.write("", () => process.exit(code));
+}
+
 function fail(message) {
-  // Exits once the line is written, after every line before it.
-  process.stdout.write(JSON.stringify({ type: "adapter_error", message }) + "\n", () => process.exit(1));
+  write({ type: "adapter_error", message });
+  exit(1);
 }
 
 // Whatever the SDK throws where no caller catches it would otherwise print, message and trace, on stderr.
@@ -60,6 +65,8 @@ const options = first.done ? undefined : parse(first.value);
 if (options !== undefined) {
   try {
     for await (const message of query({ prompt: prompt(), options })) write(message);
+    // The prompt is still waiting on stdin, which the daemon leaves open between turns.
+    exit(0);
   } catch (error) {
     fail(error?.message ?? String(error));
   }
