@@ -3,8 +3,9 @@
 //! client that opens the thread late draws what one that watched every event come draws. It knows nothing of other
 //! threads, and says what the user's keys asked of the daemon rather than send it.
 
+use crate::fit::printable;
 use nullcode_protocol::{Answer, Attachment, ClientMessage, Item, ItemId, ItemKind, ItemState, Thread, ThreadEvent};
-use opentui::input::{KeyEvent, KeyEventKind, strip_ansi_sequences};
+use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
@@ -606,37 +607,6 @@ fn attachment_text(attachment: &Attachment) -> String {
             preview.as_ref().map_or_else(|| label.clone(), |preview| format!("{}\n… {label}", printable(preview)))
         }
     }
-}
-
-/// `text` as a terminal would leave it to read: without its escape sequences, each of which ends by its line's end
-/// at the latest, and each line as [`as_left`] leaves it.
-fn printable(text: &str) -> String {
-    text.split('\n').map(|line| as_left(&strip_ansi_sequences(line))).collect::<Vec<_>>().join("\n")
-}
-
-/// `line`, of no escape sequences, as a terminal leaves it: a carriage return goes back to the line's start, where
-/// what follows writes over what was there, a tab is four spaces, and other control characters show nothing.
-fn as_left(line: &str) -> String {
-    let (mut shown, mut column) = (Vec::with_capacity(line.len()), 0);
-    for char in line.chars() {
-        let written: &[char] = match char {
-            '\r' => {
-                column = 0;
-                &[]
-            }
-            '\t' => &[' '; 4],
-            char if char.is_control() => &[],
-            _ => &[char],
-        };
-        for &char in written {
-            match shown.get_mut(column) {
-                Some(there) => *there = char,
-                None => shown.push(char),
-            }
-            column += 1;
-        }
-    }
-    shown.into_iter().collect()
 }
 
 /// `bytes` in decimal units, as `812 B` or `48.2 kB`.
@@ -1381,30 +1351,6 @@ mod tests {
         ];
         assert!(in_order(&frame, &order), "not shown under each call:\n{frame}");
         assert!(!frame.contains("line 5") && !frame.contains('\x1b'), "shown too much:\n{frame:?}");
-    }
-
-    /// What a tool wrote reads as a terminal would leave it: a carriage return goes back to the start of its line,
-    /// where only what follows writes over what was there; an escape sequence in any of its forms goes, payload and
-    /// all; and one left unfinished ends with its line, never taking the next.
-    #[test]
-    fn text_from_a_tool_reads_as_a_terminal_would_leave_it() {
-        let cases = [
-            ("foo\r\r\nbar\r", "foo\nbar"),
-            ("50%\r100%", "100%"),
-            ("abcdef\rxy", "xycdef"),
-            ("a\tb\r\n", "a    b\n"),
-            ("cut \x1b[31\nnext", "cut \nnext"),
-            ("title \x1b]0;unfinished\nnext", "title \nnext"),
-            ("\x1b]0;title\x07\x1b]8;;https://example.com\x1b\\link", "link"),
-            ("\x1b(Bcharset", "charset"),
-            ("\x1bPq#0;2;0;0;0\x1b\\device", "device"),
-            ("\u{9b}31mone byte\u{9b}0m", "one byte"),
-            ("\u{9d}0;title\u{9c}osc", "osc"),
-            ("bell\x07 and nul\0", "bell and nul"),
-        ];
-        for (written, read) in cases {
-            assert_eq!(printable(written), read, "{written:?}");
-        }
     }
 
     /// A glance takes a row for each line it shows, however long the line, which is cut to fit the screen.

@@ -4,7 +4,7 @@
 //! connection follows: a thread opened once stays followed, so going back to it shows it at once, as it stands.
 
 use crate::conversation::{Conversation, Key};
-use crate::fit::{columns, cut_end, cut_start, fitted, folder_as_shown};
+use crate::fit::{columns, cut_end, cut_start, fitted, folder_as_shown, one_line};
 use crate::link::Disconnected;
 use crate::list::{Chosen, List, state_word};
 use nullcode_protocol::{ClientMessage, DaemonMessage, Thread, ThreadId};
@@ -342,8 +342,9 @@ impl Screen {
             Some(reason) => format!("disconnected: {reason}"),
             None => state.to_owned(),
         };
+        let (title, agent) = (one_line(&title), one_line(&agent));
         let title = if title.is_empty() { "new thread" } else { &title };
-        let folder = folder_as_shown(&folder, self.home.as_deref());
+        let folder = one_line(&folder_as_shown(&folder, self.home.as_deref()));
         // The bar's margins, and a gap before the status.
         let room = width.saturating_sub(4 + columns(app, &status));
         self.title.set_text(bar(app, title, &folder, &agent, room));
@@ -631,6 +632,19 @@ mod tests {
             [40, 20, 17].into_iter().map(|room| bar(&app, title, "~/project", "claude", room)).collect();
         let expected = ["Fix the flaky test in the s… · ~/project", "Fix the… · ~/project", "Fix the flaky te…"];
         assert_eq!(short, expected, "a short folder stays whole while it takes no more than half");
+    }
+
+    /// What comes from outside, a folder's name and a title, shows in the bar as one printable line.
+    #[test]
+    fn the_bar_shows_a_folder_and_a_title_as_one_printable_line() {
+        let mut thread = Thread::new(THREAD, "test", "/home/someone/pro\nject");
+        thread.apply(&ThreadEvent::MessageWaiting { item: ItemId(0), text: "Fix \x1b[31mthe\x1b[0m\ttest".to_owned() });
+        let (app, _) = showing(60, 10, thread);
+
+        let frame = settled(&app);
+
+        assert_eq!(rows(&frame)[0], "Fix the test · ~/pro ject · test working", "{frame}");
+        assert!(!rows(&frame)[1].contains("ject"), "{frame}");
     }
 
     #[test]

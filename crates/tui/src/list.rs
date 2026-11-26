@@ -3,7 +3,7 @@
 //! The list is drawn from the daemon's summaries alone, as it last told them, and only the rows that fit are given
 //! widgets, so a list of hundreds costs what a screenful does.
 
-use crate::fit::{columns, cut_end, cut_start, fitted, folder_as_shown};
+use crate::fit::{columns, cut_end, cut_start, fitted, folder_as_shown, one_line};
 use nullcode_protocol::{ThreadId, ThreadState, ThreadSummary};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -216,7 +216,7 @@ impl List {
             let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
             match row {
                 Row::Folder(folder) => {
-                    let folder = cut_start(app, &folder_as_shown(folder, self.home.as_deref()), inside);
+                    let folder = cut_start(app, &one_line(&folder_as_shown(folder, self.home.as_deref())), inside);
                     view.add(&Text::new(app, folder).fg(theme.muted).wrap(WrapMode::None));
                 }
                 Row::Thread(thread) => {
@@ -226,12 +226,13 @@ impl List {
                     }
                     let (word, color) = state_word(thread.state, theme);
                     let mut room = inside.saturating_sub(2 + STATE_COLUMNS);
-                    let agent = 2 + columns(app, &thread.agent);
+                    let (title, agent_name) = (one_line(&thread.title), one_line(&thread.agent));
+                    let agent = 2 + columns(app, &agent_name);
                     let shows_agent = room >= TITLE_LEAST + agent;
                     if shows_agent {
                         room -= agent;
                     }
-                    let title: Span<'static> = match thread.title.as_str() {
+                    let title: Span<'static> = match title.as_str() {
                         "" => cut_end(app, "new thread", room).fg(theme.muted),
                         title => cut_end(app, title, room).into(),
                     };
@@ -239,7 +240,7 @@ impl List {
                     view.add(&Text::new(app, word).fg(color).width(STATE_COLUMNS as u16).wrap(WrapMode::None));
                     view.add(&Text::new(app, vec![title]).grow(1.0).wrap(WrapMode::None));
                     if shows_agent {
-                        let name = format!("  {}", thread.agent);
+                        let name = format!("  {agent_name}");
                         view.add(&Text::new(app, name).fg(theme.muted).wrap(WrapMode::None));
                     }
                 }
@@ -366,16 +367,22 @@ mod tests {
     /// its bar, not a refusal.
     #[test]
     fn the_thread_chosen_is_always_a_drawn_row_and_enter_opens_nothing_where_none_fits() {
-        // None is the thread the screen shows, which enter goes back to rather than opens.
-        let threads: Vec<ThreadSummary> = (2..=6)
-            .map(|id| {
-                let state = if id == 6 { ThreadState::Asking } else { ThreadState::Idle };
-                summary(id, PROJECT, &format!("T{id}"), state)
-            })
-            .collect();
-        for (width, height) in [(16, 5), (16, 4), (16, 3), (16, 2), (30, 9), (10, 6)] {
+        // None is the thread the screen shows, which enter goes back to rather than opens. A folder's name, which
+        // comes from outside, may hold line breaks.
+        let threads = |folder: &str| -> Vec<ThreadSummary> {
+            (2..=6)
+                .map(|id| {
+                    let state = if id == 6 { ThreadState::Asking } else { ThreadState::Idle };
+                    summary(id, folder, &format!("T{id}"), state)
+                })
+                .collect()
+        };
+        let sizes = [(16, 5), (16, 4), (16, 3), (16, 2), (30, 9), (10, 6)];
+        for (folder, (width, height)) in
+            [PROJECT, "/srv/one\ntwo\r\nthree"].into_iter().flat_map(|folder| sizes.map(|size| (folder, size)))
+        {
             for (key, presses) in [("down", 0), ("down", 2), ("down", 5), ("up", 5)] {
-                let (app, sent) = listing(width, height, threads.clone());
+                let (app, sent) = listing(width, height, threads(folder));
                 app.press("ctrl+t");
                 for _ in 0..presses {
                     app.press(key);
@@ -397,7 +404,7 @@ mod tests {
                 let opened = opens();
                 app.press("enter");
 
-                let size = format!("{width}x{height}, {presses} {key}");
+                let size = format!("{folder:?} at {width}x{height}, {presses} {key}");
                 let marked = frame.lines().find(|row| row.contains('›'));
                 match marked {
                     Some(row) => {

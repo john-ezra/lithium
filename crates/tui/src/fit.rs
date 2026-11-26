@@ -1,5 +1,6 @@
 //! Fitting text into the columns the screen has for it, measured as the app's terminal draws it.
 
+use opentui::input::strip_ansi_sequences;
 use opentui::prelude::App;
 
 /// How many columns `text` takes in `app`'s terminal.
@@ -39,6 +40,43 @@ pub fn cut_start(app: &App, text: &str, room: usize) -> String {
 /// The longest of `pieces`, each a character longer than the last, that fits in `room` of `app`'s columns.
 fn longest<'a>(app: &App, pieces: impl Iterator<Item = &'a str>, room: usize) -> &'a str {
     pieces.take_while(|piece| columns(app, piece) <= room).last().unwrap_or_default()
+}
+
+/// `text` as a terminal would leave it to read: without its escape sequences, each of which ends by its line's end
+/// at the latest, and each line as [`as_left`] leaves it.
+pub fn printable(text: &str) -> String {
+    text.split('\n').map(|line| as_left(&strip_ansi_sequences(line))).collect::<Vec<_>>().join("\n")
+}
+
+/// `line`, of no escape sequences, as a terminal leaves it: a carriage return goes back to the line's start, where
+/// what follows writes over what was there, a tab is four spaces, and other control characters show nothing.
+fn as_left(line: &str) -> String {
+    let (mut shown, mut column) = (Vec::with_capacity(line.len()), 0);
+    for char in line.chars() {
+        let written: &[char] = match char {
+            '\r' => {
+                column = 0;
+                &[]
+            }
+            '\t' => &[' '; 4],
+            char if char.is_control() => &[],
+            _ => &[char],
+        };
+        for &char in written {
+            match shown.get_mut(column) {
+                Some(there) => *there = char,
+                None => shown.push(char),
+            }
+            column += 1;
+        }
+    }
+    shown.into_iter().collect()
+}
+
+/// `text`, from outside, as one printable line, for what shows a name or a title in a row of its own: as
+/// [`printable`] leaves it, each line break a space.
+pub fn one_line(text: &str) -> String {
+    printable(text).replace('\n', " ")
 }
 
 /// `folder` as the user knows it: the home directory, `home`, as `~`.
@@ -96,6 +134,30 @@ mod tests {
         for room in 0..20 {
             assert!(columns(&app, &cut_end(&app, "修复套接字模块 🚀🚀", room)) <= room);
             assert!(columns(&app, &cut_start(&app, "🚀🚀 ~/项目/代码", room)) <= room);
+        }
+    }
+
+    /// What a tool wrote reads as a terminal would leave it: a carriage return goes back to the start of its line,
+    /// where only what follows writes over what was there; an escape sequence in any of its forms goes, payload and
+    /// all; and one left unfinished ends with its line, never taking the next.
+    #[test]
+    fn text_from_a_tool_reads_as_a_terminal_would_leave_it() {
+        let cases = [
+            ("foo\r\r\nbar\r", "foo\nbar"),
+            ("50%\r100%", "100%"),
+            ("abcdef\rxy", "xycdef"),
+            ("a\tb\r\n", "a    b\n"),
+            ("cut \x1b[31\nnext", "cut \nnext"),
+            ("title \x1b]0;unfinished\nnext", "title \nnext"),
+            ("\x1b]0;title\x07\x1b]8;;https://example.com\x1b\\link", "link"),
+            ("\x1b(Bcharset", "charset"),
+            ("\x1bPq#0;2;0;0;0\x1b\\device", "device"),
+            ("\u{9b}31mone byte\u{9b}0m", "one byte"),
+            ("\u{9d}0;title\u{9c}osc", "osc"),
+            ("bell\x07 and nul\0", "bell and nul"),
+        ];
+        for (written, read) in cases {
+            assert_eq!(printable(written), read, "{written:?}");
         }
     }
 
