@@ -116,13 +116,15 @@ impl Shown {
         }
     }
 
-    /// Shows the rest of `whole`, the block's whole text, and ends the block.
-    fn settle(&mut self, whole: &str, keys: &mut Keys, steps: &mut Vec<Step>) {
-        // A whole text that does not go on from what streamed has nothing to add to it.
-        if let Some(rest) = whole.strip_prefix(self.text.as_str()) {
+    /// Shows the rest of `whole`, the block's whole text, and ends the block. A whole text that does not go on from
+    /// what the block has shown cannot be shown by adding to it, and then it is not shown, and the result is false.
+    fn settle(&mut self, whole: &str, keys: &mut Keys, steps: &mut Vec<Step>) -> bool {
+        let rest = whole.strip_prefix(self.text.as_str());
+        if let Some(rest) = rest {
             self.show(rest, keys, steps);
         }
         self.end(steps);
+        rest.is_some()
     }
 
     fn end(&mut self, steps: &mut Vec<Step>) {
@@ -209,11 +211,6 @@ impl Translator {
                     block.show(&text, &mut self.keys, steps);
                 }
             }
-            StreamEvent::ContentBlockStop { index } => {
-                if let Some(block) = streaming.blocks.get_mut(&index) {
-                    block.end(steps);
-                }
-            }
             _ => {}
         }
     }
@@ -250,7 +247,12 @@ impl Translator {
                 Some(blocks) => blocks.entry(first + position).or_insert(unstreamed),
                 None => &mut unstreamed,
             };
-            shown.settle(&text, &mut self.keys, steps);
+            if !shown.settle(&text, &mut self.keys, steps) {
+                steps.push(Step::Skipped(format!(
+                    "the whole text of block {position} of an assistant message, which does not go on from what its \
+                     stream showed"
+                )));
+            }
         }
     }
 
@@ -344,9 +346,7 @@ enum StreamEvent {
         index: usize,
         delta: Delta,
     },
-    ContentBlockStop {
-        index: usize,
-    },
+    // A block's stop is not read: its whole message is the truth about it, stopped or not.
     #[serde(other)]
     Other,
 }
@@ -701,31 +701,71 @@ mod tests {
     }
 
     /// Claude Code can fall back from streaming a reply to sending it whole, and the stream may stop short of the
-    /// whole message. The whole message is the reply; what the stream showed of it is not shown again.
+    /// whole message, even saying the block has stopped. The whole message is the reply; what the stream showed of it
+    /// is not shown again.
     #[test]
     fn a_whole_message_shows_what_its_stream_did_not_and_nothing_twice() {
         let start = stream_event(json!({"type": "message_start", "message": {"id": "m"}}));
         let block = stream_event(
             json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
         );
+        let stop = stream_event(json!({"type": "content_block_stop", "index": 0}));
 
         let fell_back = read_all(&[start.clone(), whole_text("m", "The whole reply.")]);
         let cut_short =
             read_all(&[start.clone(), block.clone(), text_delta(0, "The whole"), whole_text("m", "The whole reply.")]);
+        let stopped_short = read_all(&[
+            start.clone(),
+            block.clone(),
+            text_delta(0, "The whole"),
+            stop.clone(),
+            whole_text("m", "The whole reply."),
+        ]);
+        let stopped_empty =
+            read_all(&[start.clone(), block.clone(), stop.clone(), whole_text("m", "The whole reply.")]);
         let streamed = read_all(&[
             start,
             block,
             text_delta(0, "The whole"),
             text_delta(0, " reply."),
             whole_text("m", "The whole reply."),
-            stream_event(json!({"type": "content_block_stop", "index": 0})),
+            stop,
         ]);
 
-        for (steps, how) in [(&fell_back, "sent whole"), (&cut_short, "cut short"), (&streamed, "streamed")] {
+        let cases = [
+            (&fell_back, "sent whole"),
+            (&cut_short, "cut short"),
+            (&stopped_short, "stopped short"),
+            (&stopped_empty, "stopped empty"),
+            (&streamed, "streamed"),
+        ];
+        for (steps, how) in cases {
             assert_eq!(item_texts(steps), ["The whole reply."], "{how}: {steps:?}");
             let completed = steps.iter().filter(|step| matches!(step, Step::Complete { .. })).count();
             assert_eq!(completed, 1, "{how}: not completed once: {steps:?}");
         }
+    }
+
+    /// What a stream showed cannot be taken back, so a whole text that does not go on from it leaves it as it was,
+    /// and is passed over the way any part of a message is: by where it was and how it failed, never by what it held.
+    #[test]
+    fn a_whole_text_that_does_not_go_on_from_what_streamed_leaves_that_and_is_said_to_be_skipped() {
+        let steps = read_all(&[
+            stream_event(json!({"type": "message_start", "message": {"id": "m"}})),
+            stream_event(
+                json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            ),
+            text_delta(0, "MARKER-7Q streamed"),
+            whole_text("m", "MARKER-7Q whole"),
+        ]);
+
+        assert_eq!(item_texts(&steps), ["MARKER-7Q streamed"]);
+        let skipped: Vec<_> =
+            steps.iter().filter_map(|step| if let Step::Skipped(what) = step { Some(what) } else { None }).collect();
+        let [what] = &skipped[..] else { panic!("not said to be skipped once: {steps:?}") };
+        assert!(what.contains("block 0 of an assistant message") && !what.contains("MARKER"), "{what}");
+        let completed = steps.iter().filter(|step| **step == Step::Complete { key: Key(1) }).count();
+        assert_eq!(completed, 1, "{steps:?}");
     }
 
     /// A message that starts while a block of the one before is still open ends that block, which nothing else
