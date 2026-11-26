@@ -117,26 +117,6 @@ async fn a_message_gets_a_turn_whose_reply_streams_as_appended_pieces() {
     assert_eq!(appended.concat(), REPLY);
 }
 
-/// Reads `thread`'s events on `client`, applying each, until no turn runs and no message waits.
-async fn settle(client: &mut Client, thread: &mut Thread) {
-    while thread.running_turn.is_some() || !thread.waiting.is_empty() {
-        match client.message().await {
-            Some(DaemonMessage::Event { event, .. }) => thread.apply(&event),
-            other => panic!("expected an event, got {other:?}"),
-        }
-    }
-}
-
-/// Reads `thread`'s events on `client`, applying each, until `until` holds of it.
-async fn follow_until(client: &mut Client, thread: &mut Thread, until: impl Fn(&Thread) -> bool) {
-    while !until(thread) {
-        match client.message().await {
-            Some(DaemonMessage::Event { event, .. }) => thread.apply(&event),
-            other => panic!("expected an event, got {other:?}"),
-        }
-    }
-}
-
 /// With a real agent a message can wait minutes behind the turn before it, so it is part of the thread from the
 /// moment it is sent, and every client sees it waiting; it joins the conversation below the whole of the turn
 /// before it.
@@ -146,15 +126,16 @@ async fn a_message_sent_while_a_turn_runs_waits_in_view_of_every_client_and_then
     start_daemon(&path, agents(Duration::from_millis(10)));
     let (mut client, mut thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
     client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
-    follow_until(&mut client, &mut thread, |thread| {
-        thread.items.iter().any(|item| !item.text.is_empty() && item.kind == ItemKind::AssistantText)
-    })
-    .await;
+    client
+        .follow_until(&mut thread, |thread| {
+            thread.items.iter().any(|item| !item.text.is_empty() && item.kind == ItemKind::AssistantText)
+        })
+        .await;
 
     client.send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned() }).await;
-    follow_until(&mut client, &mut thread, |thread| !thread.waiting.is_empty()).await;
+    client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
     let late = Client::join(&path.0).await.open(thread.id).await;
-    settle(&mut client, &mut thread).await;
+    client.settle(&mut thread).await;
 
     let waiting: Vec<&str> = late.waiting.iter().map(|message| message.text.as_str()).collect();
     assert_eq!((waiting, late.running_turn), (vec!["Second"], Some(ItemId(0))), "{late:#?}");
@@ -162,6 +143,64 @@ async fn a_message_sent_while_a_turn_runs_waits_in_view_of_every_client_and_then
     let conversation: Vec<_> = thread.items.iter().map(|item| (item.kind, item.text.as_str(), item.state)).collect();
     assert_eq!(
         conversation,
+        [
+            (ItemKind::UserMessage, "First", Complete),
+            (ItemKind::AssistantText, REPLY, Complete),
+            (ItemKind::UserMessage, "Second", Complete),
+            (ItemKind::AssistantText, REPLY, Complete),
+        ]
+    );
+}
+
+/// The items from the `from`th on as kinds, texts, and states.
+fn items_from(thread: &Thread, from: usize) -> Vec<(ItemKind, &str, ItemState)> {
+    thread.items[from..].iter().map(|item| (item.kind, item.text.as_str(), item.state)).collect()
+}
+
+/// Interrupting stops only the running turn: what it did stays, the conversation says the user interrupted it, and
+/// the message waiting behind it then gets its own turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_turn_keeps_what_it_did_says_so_and_the_message_waiting_behind_it_runs() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents(Duration::from_millis(20)));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
+    for text in ["First", "Second"] {
+        client.send(ClientMessage::Send { thread: thread.id, text: text.to_owned() }).await;
+    }
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text.len() > 10)).await;
+
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+
+    let [first, cut, interruption, rest @ ..] = &items_from(&thread, 0)[..] else {
+        panic!("not the message, the reply cut off, and the interruption: {thread:#?}");
+    };
+    assert_eq!(*first, (ItemKind::UserMessage, "First", Complete));
+    assert!(cut.1.len() < REPLY.len() && REPLY.starts_with(cut.1), "not cut short: {cut:?}");
+    assert_eq!((cut.0, cut.2), (ItemKind::AssistantText, Failed));
+    assert_eq!(*interruption, (ItemKind::Interruption, "You interrupted this turn.", Complete));
+    assert_eq!(rest, [(ItemKind::UserMessage, "Second", Complete), (ItemKind::AssistantText, REPLY, Complete)]);
+}
+
+/// A client can only name the turn it saw running, which may have ended by the time the daemon reads it; the turn
+/// after it, or one that has yet to start, must not be stopped in its place.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_of_a_turn_that_is_not_running_changes_nothing() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents(Duration::from_millis(5)));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
+    for text in ["First", "Second"] {
+        client.send(ClientMessage::Send { thread: thread.id, text: text.to_owned() }).await;
+    }
+    client.follow_until(&mut thread, |thread| thread.items.len() == 2).await;
+
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(1) }).await;
+    client.follow_until(&mut thread, |thread| thread.running_turn == Some(ItemId(1))).await;
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+
+    assert_eq!(
+        items_from(&thread, 0),
         [
             (ItemKind::UserMessage, "First", Complete),
             (ItemKind::AssistantText, REPLY, Complete),
@@ -180,7 +219,7 @@ fn a_message_still_waiting_when_the_daemon_stops_is_answered_once_it_comes_back(
         let (mut client, mut thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
         client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
         client.send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned() }).await;
-        follow_until(&mut client, &mut thread, |thread| thread.waiting.len() == 1 && thread.items.len() == 2).await;
+        client.follow_until(&mut thread, |thread| thread.waiting.len() == 1 && thread.items.len() == 2).await;
         thread.id
     });
     first.stop();
@@ -189,7 +228,7 @@ fn a_message_still_waiting_when_the_daemon_stops_is_answered_once_it_comes_back(
     let thread = second.block_on(async {
         let mut client = Client::join(&path.0).await;
         let mut thread = client.open(id).await;
-        settle(&mut client, &mut thread).await;
+        client.settle(&mut thread).await;
         thread
     });
 

@@ -1,6 +1,7 @@
 // Hosts Anthropic's Agent SDK for the Null Code daemon, which holds every decision. The first line on stdin is the
-// options for one query(), passed on untouched; each later line is a user message for its prompt. Every message
-// the SDK yields goes to stdout whole, one line each, and when the query ends, the adapter exits. A failure of the
+// options for one query(), passed on untouched. Each later line is {"type":"interrupt"}, which interrupts the query,
+// or else a user message for its prompt. Every message the SDK yields goes to stdout whole, one line each, and when
+// the query ends, the adapter exits. A failure of the
 // adapter itself is one line, {"type":"adapter_error","message":...}, and then the adapter exits. It writes nothing
 // to stderr itself: the daemon keeps only the end of what reaches there, to say why an adapter failed.
 import { query } from "@anthropic-ai/claude-agent-sdk";
@@ -24,8 +25,11 @@ const lines = readLines(process.stdin);
 // Output fails only once the daemon has stopped reading, and so there is no one left to tell.
 process.stdout.on("error", () => process.exit(1));
 
+// Once the adapter has failed, the failure stays its last line, whatever the SDK yields after it.
+let failed = false;
+
 function write(message) {
-  process.stdout.write(JSON.stringify(message) + "\n");
+  if (!failed) process.stdout.write(JSON.stringify(message) + "\n");
 }
 
 /** Exits with `code` once every line written before has reached stdout. */
@@ -35,6 +39,7 @@ function exit(code) {
 
 function fail(message) {
   write({ type: "adapter_error", message });
+  failed = true;
   exit(1);
 }
 
@@ -52,19 +57,40 @@ function parse(line) {
   }
 }
 
+// The user messages the daemon sent that the prompt has yet to yield, and how to wake a prompt waiting for one.
+const waiting = [];
+let wake = () => {};
+let inputEnded = false;
+
 async function* prompt() {
+  for (;;) {
+    if (waiting.length > 0) yield waiting.shift();
+    else if (inputEnded) return;
+    else await new Promise((resolve) => (wake = resolve));
+  }
+}
+
+/** Hands each line after the options to `conversation`, the query, or to its prompt, until the input ends. */
+async function dispatch(conversation) {
   for await (const line of lines) {
     const message = parse(line);
     if (message === undefined) return;
-    yield message;
+    // A rejection is the SDK's own failure, which the handler of unhandled rejections reports.
+    if (message.type === "interrupt") conversation.interrupt();
+    else waiting.push(message);
+    wake();
   }
+  inputEnded = true;
+  wake();
 }
 
 const first = await lines.next();
 const options = first.done ? undefined : parse(first.value);
 if (options !== undefined) {
   try {
-    for await (const message of query({ prompt: prompt(), options })) write(message);
+    const conversation = query({ prompt: prompt(), options });
+    dispatch(conversation);
+    for await (const message of conversation) write(message);
     // The prompt is still waiting on stdin, which the daemon leaves open between turns.
     exit(0);
   } catch (error) {

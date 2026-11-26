@@ -115,6 +115,15 @@ test("an error thrown outside the query is reported as one line, without the tra
   assert.equal(stderr, "");
 });
 
+test("an interrupt line interrupts the query and never reaches its prompt", async () => {
+  const { stdout } = await run([options, { type: "interrupt" }].map((line) => JSON.stringify(line)), { open: true });
+
+  assert.deepEqual(
+    stdout.trimEnd().split("\n").map((line) => JSON.parse(line)),
+    [{ type: "stand_in_options", options }, { type: "stand_in_interrupted" }],
+  );
+});
+
 // The daemon keeps an adapter's input open between turns, so only the adapter's ending tells it the query is over.
 test("an adapter whose query ends exits once every line it wrote is out, though its input is still open", async () => {
   // Longer than a pipe holds, so that an adapter exiting before its output is out would cut it short.

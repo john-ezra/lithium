@@ -63,6 +63,11 @@ pub enum ClientMessage {
     /// Adds the user's message to the thread, where it waits for the turns before it, and then gets a turn of its
     /// own to answer it.
     Send { thread: ThreadId, text: String },
+    /// Interrupts the turn that answers the message `turn`, if that turn is still running: its agent is asked to
+    /// stop, and the turn ends as interrupted, keeping what it had done, with a [`ItemKind::Interruption`] that says
+    /// so. The messages that wait are then answered in order. An interrupt of a turn that is not running changes
+    /// nothing.
+    Interrupt { thread: ThreadId, turn: ItemId },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,7 +180,8 @@ pub enum ItemState {
     /// Still being written.
     Open,
     Complete,
-    /// Ended in failure, such as a tool call that failed or an item its failed turn cut off.
+    /// Ended in failure, such as a tool call that failed or an item its turn cut off by failing or being
+    /// interrupted.
     Failed,
 }
 
@@ -193,6 +199,9 @@ pub enum ItemKind {
     ToolCall,
     /// Why the turn ended in failure, in words for the user. The thread takes messages again after it.
     Failure,
+    /// That the user interrupted the turn, which ended there, in words for the user. It is no failure of the
+    /// agent's, and the thread takes messages again after it.
+    Interruption,
 }
 
 impl Thread {

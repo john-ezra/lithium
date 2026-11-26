@@ -11,6 +11,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
+use tokio::sync::mpsc;
 
 /// An agent that answers a thread's messages. The thread runs one turn at a time and never asks which agent it
 /// holds.
@@ -19,6 +20,10 @@ pub trait Agent: Send + 'static {
     /// the returned future does, and any item still open then is completed with it. A turn that fails, or whose
     /// agent panics, in this call or in the future, ends with the reason shown in the conversation, and the agent is
     /// given the next message as usual.
+    ///
+    /// The user may interrupt the turn, which [`Turn::from_user`] reports, and the agent should then stop soon. However
+    /// the future ends after that, the turn ends as interrupted, keeping what it reported. A future that has not ended
+    /// a few seconds later is dropped, and the agent must take the next message as usual after that too.
     fn run_turn<'a>(&'a mut self, prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a>;
 }
 
@@ -63,6 +68,22 @@ pub struct Turn {
     record: Arc<Record>,
     store: Store,
     open: Vec<ItemId>,
+    from_user: mpsc::UnboundedReceiver<FromUser>,
+}
+
+/// What the user did that the agent of a running turn must act on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FromUser {
+    /// Stop the turn.
+    Interrupt,
+}
+
+/// How a turn ends.
+pub(crate) enum Ending {
+    Completed,
+    Failed(TurnFailed),
+    /// The user interrupted it, and why it ended, in words for the user.
+    Interrupted(String),
 }
 
 /// An item the agent has started and not yet completed.
@@ -71,15 +92,28 @@ pub struct OpenItem(ItemId);
 
 impl Turn {
     /// Starts the turn that answers the waiting message `message`, which joins the conversation.
-    pub(crate) fn begin(record: Arc<Record>, store: Store, message: ItemId) -> Self {
+    pub(crate) fn begin(
+        record: Arc<Record>,
+        store: Store,
+        message: ItemId,
+        from_user: mpsc::UnboundedReceiver<FromUser>,
+    ) -> Self {
         record.publish(ThreadEvent::TurnStarted { message });
-        Self { record, store, open: Vec::new() }
+        Self { record, store, open: Vec::new(), from_user }
     }
 
     /// The turn a daemon that stopped left running in the thread, with the items it left open, if there is one.
     pub(crate) fn left_running(record: Arc<Record>, store: Store) -> Option<Self> {
         let open = record.running_turns_open_items()?;
-        Some(Self { record, store, open })
+        Some(Self { record, store, open, from_user: mpsc::unbounded_channel().1 })
+    }
+
+    /// The next thing the user does that the agent must act on. It never comes for a turn no one can interrupt.
+    pub async fn from_user(&mut self) -> FromUser {
+        match self.from_user.recv().await {
+            Some(action) => action,
+            None => std::future::pending().await,
+        }
     }
 
     /// The thread the turn is in.
@@ -131,18 +165,23 @@ impl Turn {
         self.record.publish(event);
     }
 
-    /// Ends the turn as `outcome` says. The items the agent left open are completed, and those of a failed turn
-    /// fail with it, since they never finished; a failure then says why in an item of its own.
-    pub(crate) fn finish(self, outcome: Result<(), TurnFailed>) {
+    /// Ends the turn as `ending` says. The items the agent left open are completed, and those of a turn that failed
+    /// or was interrupted fail with it, since they never finished; an item of its own then says why the turn ended.
+    pub(crate) fn finish(self, ending: Ending) {
+        let why = match ending {
+            Ending::Completed => None,
+            Ending::Failed(TurnFailed(reason)) => Some((ItemKind::Failure, reason)),
+            Ending::Interrupted(reason) => Some((ItemKind::Interruption, reason)),
+        };
         for item in self.open {
-            self.record.publish(match outcome {
-                Ok(()) => ThreadEvent::ItemCompleted { item },
-                Err(_) => ThreadEvent::ItemFailed { item },
+            self.record.publish(match why {
+                None => ThreadEvent::ItemCompleted { item },
+                Some(_) => ThreadEvent::ItemFailed { item },
             });
         }
-        if let Err(TurnFailed(reason)) = outcome {
-            let failure = self.record.start_item(ItemKind::Failure, reason);
-            self.record.publish(ThreadEvent::ItemCompleted { item: failure });
+        if let Some((kind, why)) = why {
+            let item = self.record.start_item(kind, why);
+            self.record.publish(ThreadEvent::ItemCompleted { item });
         }
         self.record.publish(ThreadEvent::TurnCompleted);
     }

@@ -7,7 +7,7 @@ mod translate;
 
 pub use adapter::Adapter;
 
-use crate::agent::{Agent, OpenItem, Turn, TurnFailed, TurnFuture};
+use crate::agent::{Agent, FromUser, OpenItem, Turn, TurnFailed, TurnFuture};
 use nullcode_protocol::ThreadId;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -158,14 +158,23 @@ impl ClaudeAgent {
     }
 
     /// Reports the turn `adapter`'s lines describe, until Claude ends it, which keeps the adapter for the next turn,
-    /// or the adapter fails.
+    /// or the adapter fails, passing on the user's interrupt. Until then the adapter is this future's alone, so that
+    /// dropping the future ends it.
     async fn follow(&mut self, mut adapter: Adapter, turn: &mut Turn) -> Result<(), Unfinished> {
         let mut translator = Translator::default();
         let mut items: HashMap<_, OpenItem> = HashMap::new();
         let mut answered = false;
         let failed = |why| Unfinished { why: TurnFailed(why), answered: true };
         loop {
-            let line = match adapter.line().await {
+            let line = tokio::select! {
+                line = adapter.line() => line,
+                FromUser::Interrupt = turn.from_user() => {
+                    // An adapter that cannot take it has stopped, and its output ends.
+                    let _ = adapter.send(&json!({"type": "interrupt"})).await;
+                    continue;
+                }
+            };
+            let line = match line {
                 Ok(Some(line)) => line,
                 Ok(None) | Err(_) => return Err(Unfinished { why: TurnFailed(adapter.stopped(None).await), answered }),
             };

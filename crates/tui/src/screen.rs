@@ -12,8 +12,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Fills `app` with the screen for `thread`. The screen then follows the [`DaemonMessage`]s and the
-/// [`Disconnected`] the app receives, and hands each message the user submits to `send`.
-pub fn build(app: &App, thread: Thread, mut send: impl FnMut(ClientMessage) + 'static) {
+/// [`Disconnected`] the app receives, and hands each message the user submits, and each interrupt, to `send`.
+pub fn build(app: &App, thread: Thread, send: impl FnMut(ClientMessage) + 'static) {
     let theme = app.theme();
     let title = Text::new(app, "").fg(theme.highlight_fg).bold();
     let status = Text::new(app, "").fg(theme.highlight_fg);
@@ -37,7 +37,6 @@ pub fn build(app: &App, thread: Thread, mut send: impl FnMut(ClientMessage) + 's
     let message_box = View::new(app)
         .border(BorderStyle::Rounded)
         .border_color(theme.border)
-        .bottom_title(" enter send · shift+enter new line · ctrl+c quit ")
         .bottom_title_alignment(Alignment::Right)
         .padding_x(1)
         .child(&message);
@@ -55,6 +54,8 @@ pub fn build(app: &App, thread: Thread, mut send: impl FnMut(ClientMessage) + 's
         items: HashMap::new(),
         waiting,
         waiting_messages: Vec::new(),
+        message_box,
+        send: Box::new(send),
     }));
     screen.borrow_mut().show(app, thread);
 
@@ -75,18 +76,32 @@ pub fn build(app: &App, thread: Thread, mut send: impl FnMut(ClientMessage) + 's
         move |_cx, Disconnected(reason): &Disconnected| {
             let mut screen = screen.borrow_mut();
             screen.disconnected = Some(reason.clone());
-            screen.refresh_bar();
+            screen.refresh_status();
+        }
+    });
+    app.on_key_capture({
+        let screen = screen.clone();
+        move |cx, key| {
+            let mut screen = screen.borrow_mut();
+            if let Some(turn) = screen.interruptible()
+                && key.matches("escape")
+            {
+                let thread = screen.thread;
+                (screen.send)(ClientMessage::Interrupt { thread, turn });
+                cx.stop_propagation();
+            }
         }
     });
     message.on_submit({
         let message = message.clone();
         move |_cx, text| {
-            let screen = screen.borrow();
+            let mut screen = screen.borrow_mut();
             // A message that cannot reach the daemon stays in the box rather than vanish.
             if text.trim().is_empty() || screen.disconnected.is_some() {
                 return;
             }
-            send(ClientMessage::Send { thread: screen.thread, text: text.to_owned() });
+            let thread = screen.thread;
+            (screen.send)(ClientMessage::Send { thread, text: text.to_owned() });
             message.set_text("");
         }
     });
@@ -111,6 +126,9 @@ struct Screen {
     waiting: View,
     /// The messages that wait, oldest first, each with the widget that shows it.
     waiting_messages: Vec<(WaitingMessage, View)>,
+    /// Whose border names the keys that work now.
+    message_box: View,
+    send: Box<dyn FnMut(ClientMessage)>,
 }
 
 /// The widgets that show one item: its body, and under it each of its attachments, in the item's own column.
@@ -307,7 +325,7 @@ impl Screen {
                 }
             }
         }
-        self.refresh_bar();
+        self.refresh_status();
     }
 
     fn apply(&mut self, app: &App, event: &ThreadEvent) {
@@ -323,11 +341,11 @@ impl Screen {
                     self.waiting.visible(!self.waiting_messages.is_empty());
                     self.add_item(app, id, ItemKind::UserMessage, &text, ItemState::Complete);
                 }
-                self.refresh_bar();
+                self.refresh_status();
             }
             ThreadEvent::TurnCompleted => {
                 self.running_turn = None;
-                self.refresh_bar();
+                self.refresh_status();
             }
             ThreadEvent::ItemStarted { item, kind, text } => self.add_item(app, *item, *kind, text, ItemState::Open),
             ThreadEvent::TextAppended { item, text } => {
@@ -377,6 +395,11 @@ impl Screen {
                 Body::Markdown(markdown)
             }
             ItemKind::ToolCall => Body::Tool(ToolView::new(app, &column, text, state)),
+            ItemKind::Interruption => {
+                let interruption = Text::new(app, text).fg(theme.muted);
+                column.add(&quote(app, theme.muted, &interruption));
+                Body::Typed(interruption)
+            }
             ItemKind::Failure => {
                 let failure = Text::new(app, format!("Turn failed: {text}")).fg(theme.error);
                 column.add(&quote(app, theme.error, &failure));
@@ -400,13 +423,21 @@ impl Screen {
         self.waiting_messages.push((message, view));
     }
 
-    fn refresh_bar(&self) {
+    /// The message whose running turn the user can interrupt, if there is one and the daemon can be reached.
+    fn interruptible(&self) -> Option<ItemId> {
+        self.running_turn.filter(|_| self.disconnected.is_none())
+    }
+
+    /// Shows where the thread stands in the bar, and the keys that work now under the message box.
+    fn refresh_status(&self) {
         self.title.set_text(format!("Null Code · thread {} · {} · {}", self.thread.0, self.agent, self.folder));
         self.status.set_text(match (&self.disconnected, self.running_turn) {
             (Some(reason), _) => format!("disconnected: {reason}"),
             (None, Some(_)) => "working".to_owned(),
             (None, None) => "idle".to_owned(),
         });
+        let interrupt = if self.interruptible().is_some() { "esc interrupt · " } else { "" };
+        self.message_box.bottom_title(format!(" enter send · shift+enter new line · {interrupt}ctrl+c quit "));
     }
 }
 
@@ -574,6 +605,53 @@ mod tests {
 
     fn started(id: u64, kind: ItemKind, text: &str) -> DaemonMessage {
         event(ThreadEvent::ItemStarted { item: ItemId(id), kind, text: text.to_owned() })
+    }
+
+    /// The keys under the message box, which is the last thing on the screen.
+    fn keys(frame: &str) -> &str {
+        frame.lines().rfind(|line| !line.trim().is_empty()).unwrap()
+    }
+
+    /// Escape stops the running turn, and only then does it do anything, so the keys offer it only while a turn runs.
+    #[test]
+    fn escape_interrupts_the_running_turn_and_the_keys_offer_it_only_while_a_turn_runs() {
+        let (app, sent) = screen();
+        let idle = app.render().text();
+        app.press("escape");
+        let sent_while_idle = sent.borrow().clone();
+
+        for message in [waiting(2, "Ping"), event(ThreadEvent::TurnStarted { message: ItemId(2) })] {
+            app.proxy().send(message).unwrap();
+        }
+        let running = app.render().text();
+        app.press("escape");
+
+        assert!(!keys(&idle).contains("esc"), "offered with no turn running:\n{idle}");
+        assert!(sent_while_idle.is_empty(), "escape sent {sent_while_idle:?} with no turn running");
+        assert!(keys(&running).contains("esc interrupt"), "not offered while a turn runs:\n{running}");
+        assert_eq!(*sent.borrow(), [ClientMessage::Interrupt { thread: THREAD, turn: ItemId(2) }]);
+    }
+
+    #[test]
+    fn an_interrupted_turn_says_the_user_interrupted_it_and_what_it_cut_off_shows_as_cut_off() {
+        let (app, _) = screen();
+        for message in [
+            waiting(2, "Sleep a minute"),
+            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+            started(3, ItemKind::ToolCall, "Bash sleep 60"),
+            event(ThreadEvent::ItemFailed { item: ItemId(3) }),
+            started(4, ItemKind::Interruption, "You interrupted this turn."),
+            event(ThreadEvent::ItemCompleted { item: ItemId(4) }),
+            event(ThreadEvent::TurnCompleted),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+
+        let frame = app.render().text();
+
+        assert!(in_order(&frame, &["✗ Bash sleep 60", "You interrupted this turn."]), "{frame}");
+        assert!(!frame.contains("failed"), "shown as a failure:\n{frame}");
+        assert!(frame.lines().next().unwrap().contains("idle"), "the thread still looks busy:\n{frame}");
     }
 
     #[test]

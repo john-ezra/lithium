@@ -1,11 +1,17 @@
-use crate::agent::{self, Agent, Turn, TurnFailed};
+use crate::agent::{self, Agent, Ending, FromUser, Turn, TurnFailed};
 use crate::store::{Journal, Store, StoredThread};
 use nullcode_protocol::{ItemId, ItemKind, ItemState, Thread as Snapshot, ThreadEvent, ThreadId, WaitingMessage};
+use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
+use tokio::time::Instant;
 
 /// The most events a client may fall behind by before it is sent a fresh snapshot instead.
 const EVENT_BACKLOG: usize = 1024;
+
+/// How long an interrupted agent has to stop before the daemon ends its turn without it.
+pub(crate) const STOP_WITHIN: Duration = Duration::from_secs(5);
 
 /// A thread the daemon serves, answered by one agent that runs one turn at a time.
 pub struct Thread {
@@ -18,6 +24,8 @@ pub struct Thread {
 enum Inbox {
     /// A message waits in the record.
     MessageWaiting,
+    /// The user interrupted the turn that answers this message.
+    Interrupt(ItemId),
 }
 
 impl Thread {
@@ -28,7 +36,9 @@ impl Thread {
         let id = stored.thread.id;
         let record = Arc::new(Record::open(stored));
         if let Some(turn) = Turn::left_running(record.clone(), store.clone()) {
-            turn.finish(Err(TurnFailed("The daemon stopped during this turn, so it ended here.".to_owned())));
+            turn.finish(Ending::Failed(TurnFailed(
+                "The daemon stopped during this turn, so it ended here.".to_owned(),
+            )));
         }
         let (inbox, received) = mpsc::unbounded_channel();
         tokio::spawn(answer(record.clone(), store, agent, received));
@@ -50,6 +60,11 @@ impl Thread {
         // Fails only once the runtime is shutting down, which ends the thread's task.
         let _ = self.inbox.send(Inbox::MessageWaiting);
     }
+
+    /// Interrupts the turn that answers the message `turn`, if that turn is running.
+    pub fn interrupt(&self, turn: ItemId) {
+        let _ = self.inbox.send(Inbox::Interrupt(turn));
+    }
 }
 
 /// Answers each message that waits in `record`, oldest first, one turn at a time.
@@ -61,22 +76,72 @@ async fn answer(
 ) {
     loop {
         let Some(message) = record.first_waiting() else {
-            // Whatever arrives, the record says what waits.
+            // The record says what waits, and an interrupt that arrives with no turn running is of none.
             match inbox.recv().await {
-                Some(Inbox::MessageWaiting) => continue,
+                Some(_) => continue,
                 None => return,
             }
         };
-        let mut turn = Turn::begin(record.clone(), store.clone(), message.id);
+        let (to_turn, from_user) = mpsc::unbounded_channel();
+        let mut turn = Turn::begin(record.clone(), store.clone(), message.id, from_user);
         // Beginning the turn tried the file again, so a thread is refused only while writing it still fails.
-        let outcome = match record.unsaved() {
-            Some(reason) => Err(TurnFailed(format!(
+        let ending = match record.unsaved() {
+            Some(reason) => Ending::Failed(TurnFailed(format!(
                 "This conversation cannot be saved, so the message was not sent to the agent: {reason}. Messages \
                  are answered again once it can be saved."
             ))),
-            None => agent::run_turn(agent.as_mut(), &message.text, &mut turn).await,
+            None => {
+                let running = agent::run_turn(agent.as_mut(), &message.text, &mut turn);
+                run(running, message.id, &mut inbox, to_turn).await
+            }
         };
-        turn.finish(outcome);
+        turn.finish(ending);
+    }
+}
+
+/// Runs the turn that answers the message `message` until it ends, passing on what the user does meanwhile. An
+/// agent that has not stopped [`STOP_WITHIN`] after being interrupted is dropped with its turn's future.
+async fn run(
+    running: impl Future<Output = Result<(), TurnFailed>>,
+    message: ItemId,
+    inbox: &mut mpsc::UnboundedReceiver<Inbox>,
+    to_turn: mpsc::UnboundedSender<FromUser>,
+) -> Ending {
+    let mut running = pin!(running);
+    let mut deadline = None;
+    loop {
+        let stopped = async {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            outcome = &mut running => {
+                return match (deadline, outcome) {
+                    (Some(_), _) => Ending::Interrupted("You interrupted this turn.".to_owned()),
+                    (None, Ok(())) => Ending::Completed,
+                    (None, Err(failed)) => Ending::Failed(failed),
+                };
+            }
+            () = stopped => {
+                return Ending::Interrupted(format!(
+                    "You interrupted this turn. The agent had not stopped {} seconds after being asked, so the daemon \
+                     ended it.",
+                    STOP_WITHIN.as_secs()
+                ));
+            }
+            Some(received) = inbox.recv() => {
+                if let Inbox::Interrupt(turn) = received
+                    && turn == message
+                    && deadline.is_none()
+                {
+                    deadline = Some(Instant::now() + STOP_WITHIN);
+                    // The turn holds the other end until it ends.
+                    let _ = to_turn.send(FromUser::Interrupt);
+                }
+            }
+        }
     }
 }
 
@@ -178,8 +243,71 @@ impl Record {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::TurnFuture;
     use crate::store::Store;
     use crate::store::tests::TestDirectory;
+
+    /// An agent whose first turn starts a tool call and then never ends, and heeds no interrupt; its later turns
+    /// answer at once.
+    struct Stuck {
+        turns: u32,
+    }
+
+    impl Agent for Stuck {
+        fn run_turn<'a>(&'a mut self, _prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
+            self.turns += 1;
+            let first = self.turns == 1;
+            Box::pin(async move {
+                if first {
+                    let _call = turn.start_item(ItemKind::ToolCall, "Bash sleep 60");
+                    std::future::pending::<()>().await;
+                }
+                let reply = turn.start_item(ItemKind::AssistantText, "Answered");
+                turn.complete(reply);
+                Ok(())
+            })
+        }
+    }
+
+    /// An agent stuck in its turn would hold the thread forever, and every message behind it, so the daemon ends
+    /// the turn itself once the agent has had its time to stop.
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_whose_agent_does_not_stop_when_interrupted_is_ended_by_the_daemon_in_time() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let thread = Thread::start(store.create("test", "/").unwrap(), store.clone(), Box::new(Stuck { turns: 0 }));
+        let (_, mut events) = thread.subscribe();
+        thread.send("First".to_owned());
+        thread.send("Second".to_owned());
+        while !matches!(events.recv().await.unwrap(), ThreadEvent::ItemStarted { kind: ItemKind::ToolCall, .. }) {}
+
+        let asked = Instant::now();
+        thread.interrupt(ItemId(0));
+        let turns_end = async {
+            while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+            let ended = asked.elapsed();
+            while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+            ended
+        };
+        let ended = tokio::time::timeout(STOP_WITHIN * 2, turns_end).await.expect("the stuck turn never ended");
+
+        assert_eq!(ended, STOP_WITHIN, "the turn was not ended when its agent's time to stop ran out");
+        let conversation = thread.subscribe().0.items;
+        let conversation: Vec<_> =
+            conversation.iter().map(|item| (item.kind, item.text.as_str(), item.state)).collect();
+        let why = "You interrupted this turn. The agent had not stopped 5 seconds after being asked, so the daemon \
+                   ended it.";
+        assert_eq!(
+            conversation,
+            [
+                (ItemKind::UserMessage, "First", ItemState::Complete),
+                (ItemKind::ToolCall, "Bash sleep 60", ItemState::Failed),
+                (ItemKind::Interruption, why, ItemState::Complete),
+                (ItemKind::UserMessage, "Second", ItemState::Complete),
+                (ItemKind::AssistantText, "Answered", ItemState::Complete),
+            ]
+        );
+    }
 
     /// Once the store has closed nothing more reaches the file, so nothing more may reach the thread or its clients,
     /// who would otherwise see a reply that is cut short when the daemon comes back.

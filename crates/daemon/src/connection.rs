@@ -1,6 +1,6 @@
 use crate::daemon::Daemon;
 use crate::thread::Thread;
-use nullcode_protocol::{ClientMessage, DaemonMessage, DecodeError, Hello, ThreadEvent, decode, encode};
+use nullcode_protocol::{ClientMessage, DaemonMessage, DecodeError, Hello, ThreadEvent, ThreadId, decode, encode};
 use std::collections::HashSet;
 use std::io;
 use std::sync::Arc;
@@ -52,8 +52,11 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Daemon) -> io::R
                         daemon.thread(id).ok_or_else(|| format!("this daemon has no thread {}", id.0))
                     }
                     ClientMessage::Send { thread: id, text } => {
-                        let unknown = || io::Error::new(io::ErrorKind::InvalidData, format!("no thread {}", id.0));
-                        daemon.thread(id).ok_or_else(unknown)?.send(text);
+                        daemon.thread(id).ok_or_else(|| unknown(id))?.send(text);
+                        continue;
+                    }
+                    ClientMessage::Interrupt { thread: id, turn } => {
+                        daemon.thread(id).ok_or_else(|| unknown(id))?.interrupt(turn);
                         continue;
                     }
                 };
@@ -74,6 +77,12 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Daemon) -> io::R
             Some(message) = queue.recv() => writer.write_all(&encode(&message)).await?,
         }
     }
+}
+
+/// The failure of a client that names a thread the daemon does not have, which only a broken client can do, since
+/// a client learns of threads from the daemon.
+fn unknown(thread: ThreadId) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("no thread {}", thread.0))
 }
 
 /// The failure of the client's line `number`, counting its hello as the first, which says where and how it failed

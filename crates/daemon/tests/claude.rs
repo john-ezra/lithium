@@ -3,9 +3,9 @@
 
 mod client;
 
-use ItemKind::{AssistantText, Failure, Thinking, ToolCall, UserMessage};
+use ItemKind::{AssistantText, Failure, Interruption, Thinking, ToolCall, UserMessage};
 use client::{Client, Run, SocketPath, temp_folder};
-use nullcode_protocol::{Attachment, ClientMessage, ItemKind, ItemState, Thread, ThreadEvent};
+use nullcode_protocol::{Attachment, ClientMessage, ItemId, ItemKind, ItemState, Thread, ThreadEvent};
 use nullcoded::{Adapter, Agents, Claude};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -78,10 +78,11 @@ fn conversation(thread: &Thread) -> Vec<(ItemKind, &str, bool)> {
 
 /// A session recorded at the level of the SDK's messages.
 struct Recording {
-    /// The user messages the recording's client sent, in order, without any identifier it chose for them.
+    /// The lines the recording's client sent after the options, in order, as the daemon writes them: its user
+    /// messages, without any identifier it chose for them, and its interrupts.
     sent: Vec<Value>,
-    /// For each adapter process in turn, for each message it was sent, the lines it wrote in answer, exactly as
-    /// recorded.
+    /// For each adapter process in turn, for each line it was sent after the options, the lines it wrote in answer,
+    /// exactly as recorded.
     processes: Vec<Vec<Vec<String>>>,
 }
 
@@ -113,6 +114,10 @@ impl Recording {
                     recording.sent.push(offer["message"].take());
                     recording.processes.last_mut().unwrap().push(Vec::new());
                 }
+                ("expect_outbound", "query.interrupt") => {
+                    recording.sent.push(json!({"type": "interrupt"}));
+                    recording.processes.last_mut().unwrap().push(Vec::new());
+                }
                 ("emit_inbound", _) => {
                     let turns = recording.processes.last_mut().unwrap();
                     turns.last_mut().unwrap().push(frame.unwrap().to_owned());
@@ -124,7 +129,7 @@ impl Recording {
     }
 
     fn prompts(&self) -> Vec<String> {
-        self.sent.iter().map(|message| message["message"]["content"].as_str().unwrap().to_owned()).collect()
+        self.sent.iter().filter_map(|line| Some(line["message"]["content"].as_str()?.to_owned())).collect()
     }
 
     /// Replays the recording through the daemon, checking that it sent the recording's user messages, and returns
@@ -319,6 +324,130 @@ async fn a_recorded_turn_that_claude_failed_says_why_and_the_next_turn_answers()
     assert_eq!(given.len(), 1, "the adapter was started again");
 }
 
+/// The user message a client sent as `text`, as the daemon writes it to an adapter.
+fn user(text: &str) -> Value {
+    json!({"type": "user", "message": {"role": "user", "content": text}, "parent_tool_use_id": null})
+}
+
+/// Claude was interrupted mid tool call, and its process ended without a word more of the turn. The turn ends as
+/// interrupted, with the call it cut off failed, and the next message goes to a new adapter that resumes the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_interrupt_mid_tool_call_ends_the_turn_and_the_next_message_resumes_the_session() {
+    let mut recording = Recording::read("t3code/turn_interrupt_mid_tool/claude_transcript.ndjson");
+    let prompt = recording.prompts().remove(0);
+    let expected = recording.sent.clone();
+    recording.processes.push(vec![reply("After")]);
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(recording.processes, given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: prompt.clone() }).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == ToolCall)).await;
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+    client.exchange(&mut thread, "Next").await;
+
+    let conversation = conversation(&thread);
+    let kinds: Vec<_> = conversation.iter().map(|(kind, _, failed)| (*kind, *failed)).collect();
+    assert_eq!(
+        kinds,
+        [
+            (UserMessage, false),
+            (Thinking, false),
+            (ToolCall, true),
+            (Interruption, false),
+            (UserMessage, false),
+            (AssistantText, false)
+        ],
+        "{conversation:#?}"
+    );
+    assert_eq!(conversation[3].1, "You interrupted this turn.");
+    let launches = given.lock().unwrap().clone();
+    assert_eq!(launches[0][1..], expected, "the daemon's lines differ from the recording's");
+    assert_eq!(launches[1], [options(Some("7d29f78b-4ff3-4147-b35f-4d0f89c5d7f5")), user("Next")]);
+}
+
+/// The lines of a turn in session `s` that has streamed "Partial" so far.
+fn partial() -> Vec<String> {
+    let event = |event: Value| json!({"type": "stream_event", "parent_tool_use_id": null, "event": event});
+    [
+        json!({"type": "system", "subtype": "init", "session_id": "s"}),
+        event(json!({"type": "message_start", "message": {"id": "m"}})),
+        event(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})),
+        event(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Partial"}})),
+    ]
+    .map(|line| line.to_string())
+    .to_vec()
+}
+
+/// Claude ends a turn it was interrupted in as one that failed, and the session goes on in the same adapter.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_claude_ends_once_interrupted_keeps_its_adapter_for_the_next_message() {
+    let stopped = json!({
+        "type": "result", "subtype": "error_during_execution", "is_error": true,
+        "errors": ["Request was aborted."], "session_id": "s"
+    });
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![partial(), vec![stopped.to_string()], reply("Two")]], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+    client.exchange(&mut thread, "Second").await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "Partial", true),
+            (Interruption, "You interrupted this turn.", false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Two", false),
+        ]
+    );
+    let launches = given.lock().unwrap().clone();
+    assert_eq!(launches, [vec![options(None), user("First"), json!({"type": "interrupt"}), user("Second")]]);
+}
+
+/// An adapter that has stopped answering is ended once Claude has had its time to stop, and the next message goes
+/// once, to a new adapter that resumes the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_that_does_not_stop_when_interrupted_is_ended_and_the_next_message_resumes_the_session() {
+    let path = SocketPath::new();
+    let launches: PathBuf = path.0.with_file_name("launches");
+    start_daemon(&path, stand_in(&launches, "hangs"));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+    client.exchange(&mut thread, "Second").await;
+
+    let why = "You interrupted this turn. The agent had not stopped 5 seconds after being asked, so the daemon ended \
+               it.";
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "Partial", true),
+            (Interruption, why, false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Partial reply", false),
+        ]
+    );
+    let sent = std::fs::read_to_string(sent_beside(&launches)).unwrap();
+    let sent: Vec<Value> = sent.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(sent, [user("First"), user("Second")], "not each message was sent once");
+    let options_given = std::fs::read_to_string(&launches).unwrap();
+    let options_given: Vec<Value> = options_given.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
+}
+
 /// A file read twice in one turn is one file on disk, however many calls returned it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_tool_result_is_kept_once_in_a_content_file_that_each_call_returning_it_refers_to() {
@@ -354,7 +483,8 @@ async fn a_long_tool_result_is_kept_once_in_a_content_file_that_each_call_return
 /// its first argument and each message to the file named by its third, and answers each message with a session's
 /// first reply. Its first launch stops as its second argument says: `dies` exits partway through the reply;
 /// `complains` does too, having first written more to its stderr than the daemon keeps; `exits` exits once it has
-/// replied, having already stopped reading; and `swallows` takes its second message and exits without a word.
+/// replied, having already stopped reading; `swallows` takes its second message and exits without a word; and
+/// `hangs` stops partway through the reply and then neither reads nor writes again.
 /// It is POSIX sh, for macOS as for Linux: there `wc` pads its count with spaces, which arithmetic drops.
 const STAND_IN: &str = r#"
 LAUNCHES=$1 FIRST=$2 SENT=$3
@@ -377,6 +507,7 @@ while read -r message; do
         exit 3
     fi
     if first dies; then exit 3; fi
+    if first hangs; then exec sleep 600; fi
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" reply"}}}'
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}'
     if first exits; then exec 0<&-; fi
@@ -572,8 +703,6 @@ async fn a_kept_adapter_that_fails_after_the_message_is_written_fails_the_turn_a
             (AssistantText, "Two", false),
         ]
     );
-    let user =
-        |text: &str| json!({"type": "user", "message": {"role": "user", "content": text}, "parent_tool_use_id": null});
     let launches = given.lock().unwrap().clone();
     assert_eq!(launches, [vec![options(None), user("First"), user("Second")], vec![options(Some("s")), user("Third")]]);
 }

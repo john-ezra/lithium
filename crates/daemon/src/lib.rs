@@ -16,7 +16,7 @@ mod store;
 mod test_agent;
 mod thread;
 
-pub use agent::{Agent, Constructor, OpenItem, Turn, TurnFailed, TurnFuture};
+pub use agent::{Agent, Constructor, FromUser, OpenItem, Turn, TurnFailed, TurnFuture};
 pub use claude::{Adapter, Claude, ClaudeAgent};
 pub use daemon::Agents;
 pub use socket::LocalSocket;

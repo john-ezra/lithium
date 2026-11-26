@@ -142,14 +142,30 @@ impl Client {
 
     /// The next line, or `None` once the daemon closes the connection.
     pub async fn line(&mut self) -> Option<String> {
-        tokio::time::timeout(Duration::from_secs(5), self.lines.next_line())
+        // Longer than an interrupted agent has to stop, in which the daemon may send nothing.
+        tokio::time::timeout(Duration::from_secs(10), self.lines.next_line())
             .await
-            .expect("the daemon answers within five seconds")
+            .expect("the daemon answers within ten seconds")
             .expect("read")
     }
 
     pub async fn message(&mut self) -> Option<DaemonMessage> {
         Some(decode(&self.line().await?).expect("decode"))
+    }
+
+    /// Reads `thread`'s events, applying each, until no turn runs and no message waits.
+    pub async fn settle(&mut self, thread: &mut Thread) {
+        self.follow_until(thread, |thread| thread.running_turn.is_none() && thread.waiting.is_empty()).await;
+    }
+
+    /// Reads `thread`'s events, applying each, until `until` holds of it.
+    pub async fn follow_until(&mut self, thread: &mut Thread, until: impl Fn(&Thread) -> bool) {
+        while !until(thread) {
+            match self.message().await {
+                Some(DaemonMessage::Event { thread: id, event }) if id == thread.id => thread.apply(&event),
+                other => panic!("expected an event of thread {:?}, got {other:?}", thread.id),
+            }
+        }
     }
 
     /// The thread's events until its turn completes, the completion included.

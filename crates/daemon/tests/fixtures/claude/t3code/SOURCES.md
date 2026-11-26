@@ -10,6 +10,7 @@ These recorded Claude sessions are copied unmodified from T3 Code, `github.com/p
 | `tool_call_read_only/claude_transcript.ndjson` | `apps/server/src/orchestration-v2/testkit/fixtures/tool_call_read_only/claude_transcript.ndjson` |
 | `command_output_streaming/claude_transcript.ndjson` | `apps/server/src/orchestration-v2/testkit/fixtures/command_output_streaming/claude_transcript.ndjson` |
 | `claude_result_is_error/claude_transcript.ndjson` | `apps/server/src/orchestration-v2/testkit/fixtures/claude_result_is_error/claude_transcript.ndjson` |
+| `turn_interrupt_mid_tool/claude_transcript.ndjson` | `apps/server/src/orchestration-v2/testkit/fixtures/turn_interrupt_mid_tool/claude_transcript.ndjson` |
 | `LICENSE` | `LICENSE` |
 
-Each transcript is lines of JSON. The first names the provider, the protocol, and the version; the rest are `emit_inbound` lines, the SDK's messages, and `expect_outbound` lines, what T3 Code's client sent. Null Code replays the inbound messages and checks the user messages it sends against T3 Code's, leaving out the `uuid` some of T3 Code's carry, an identifier its client chose. The options T3 Code sent are its own and are not compared.
+Each transcript is lines of JSON. The first names the provider, the protocol, and the version; the rest are `emit_inbound` lines, the SDK's messages, and `expect_outbound` lines, what T3 Code's client sent. Null Code replays the inbound messages and checks the user messages and interrupts it sends against T3 Code's, leaving out the `uuid` some of T3 Code's carry, an identifier its client chose. The options T3 Code sent are its own and are not compared.
