@@ -344,10 +344,10 @@ impl Screen {
         self.refusal.set_text(refusal.unwrap_or_default());
         let reachable = self.disconnected.is_none();
         let hints = [
-            Some("esc interrupt").filter(|_| reachable && running),
+            (reachable && running).then_some("esc interrupt"),
             Some("ctrl+t threads"),
             // Enter allows the request ctrl+y was pressed for.
-            Some("enter send").filter(|_| reachable && !enter_allows),
+            (reachable && !enter_allows).then_some("enter send"),
             Some("ctrl+c quit"),
             Some("shift+enter new line"),
         ];
