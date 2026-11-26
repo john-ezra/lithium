@@ -9,14 +9,15 @@
 mod protocol;
 mod translate;
 
-use crate::agent::{Agent, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture};
+use crate::agent::{Agent, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
 use crate::claude::Adapter;
 use crate::claude::group::Groups;
 use nullcode_protocol::{Answer, ThreadId};
 use protocol::{
     AskForApproval, ClientInfo, ClientRequest, Decision, DecisionResponse, Incoming, InitializeParams,
-    InitializeResponse, PermissionsResponse, RequestId, RpcError, Scope, ServerRequest, ThreadResponse,
-    ThreadResumeParams, ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnStartResponse, UserInput,
+    InitializeResponse, Notification, PROTOCOL_ERRORS, PermissionsResponse, RequestId, RpcError, SCHEMA_OF, Scope,
+    ServerRequest, ThreadResponse, ThreadResumeParams, ThreadStartParams, TurnInterruptParams, TurnStartParams,
+    TurnStartResponse, Unreadable, UserInput,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -119,6 +120,8 @@ struct Server {
     adapter: Adapter,
     /// Codex's id for the conversation.
     conversation: String,
+    /// What Codex's user agent says of its version, if it says.
+    version: Option<String>,
     /// The id the next request is sent as.
     next: i64,
 }
@@ -135,6 +138,15 @@ impl Server {
     fn interrupt(&mut self, turn: &str) -> RequestId {
         let params = TurnInterruptParams { thread_id: self.conversation.clone(), turn_id: turn.to_owned() };
         self.send(ClientRequest::TurnInterrupt(params))
+    }
+}
+
+/// What Null Code says, after a failure that may be Codex not following the protocol Null Code speaks, of the Codex
+/// it follows and of the one it met, whose version is `met`, if it said.
+fn versions(met: Option<&str>) -> String {
+    match met {
+        Some(met) => format!("Null Code follows {SCHEMA_OF}, and this is Codex {met}."),
+        None => format!("Null Code follows {SCHEMA_OF}, and this Codex has not said its version."),
     }
 }
 
@@ -189,8 +201,8 @@ enum Unanswered {
     Refused(RpcError),
     /// Codex answered with what Null Code cannot read.
     Unreadable,
-    /// The app-server stopped first.
-    Stopped,
+    /// The app-server stopped first, as these words, which end with what it wrote to its stderr, say.
+    Stopped(String),
 }
 
 /// Sends `request` to `adapter` as the request `id`, and reads Codex's answer, passing over what Codex tells
@@ -200,7 +212,10 @@ async fn call<T: DeserializeOwned>(adapter: &mut Adapter, id: i64, request: Clie
     loop {
         let line = match adapter.line().await {
             Ok(Some(line)) => line,
-            Ok(None) | Err(_) => return Err(Unanswered::Stopped),
+            Ok(None) | Err(_) => {
+                let why = adapter.stopped(Some("Codex stopped as it started.".to_owned())).await;
+                return Err(Unanswered::Stopped(why));
+            }
         };
         match Incoming::read(&line) {
             Ok(Incoming::Response { id: RequestId::Number(answered), outcome }) if answered == id => {
@@ -211,7 +226,11 @@ async fn call<T: DeserializeOwned>(adapter: &mut Adapter, id: i64, request: Clie
             }
             Ok(Incoming::Request { id, request }) => turn_away(adapter, &id, &request),
             Ok(_) => {}
-            Err(_) => return Err(Unanswered::Unreadable),
+            Err(Unreadable::Line(error)) => eprintln!("nullcoded: skipped a line from Codex, which is {error}"),
+            Err(Unreadable::Message(error)) => {
+                eprintln!("nullcoded: Codex wrote a message Null Code cannot follow, which is {error}");
+                return Err(Unanswered::Unreadable);
+            }
         }
     }
 }
@@ -221,23 +240,55 @@ fn unsent(why: impl std::fmt::Display) -> TurnFailed {
     TurnFailed(format!("This message did not reach Codex. {why}"))
 }
 
+/// How a turn fails when the app-server stopped after it was sent the message and before Codex said it took it.
+/// No one can know then whether Codex took the message, and Null Code never sends a message twice, so it says so.
+const UNANSWERED: &str = "Codex stopped before answering. This message may or may not have reached Codex; if no \
+                          answer appears, send it again.";
+
+/// A turn that ended before Codex ended it well.
+enum Unfinished {
+    /// Codex ended it as failed, would not take the message, or wrote what Null Code cannot follow, for this reason,
+    /// which is the whole of it.
+    Failed(TurnFailed),
+    /// The app-server stopped first, as these words say, before or after Codex had taken the message.
+    Stopped { why: String, taken: bool },
+}
+
+impl Unfinished {
+    /// Why the turn failed, in words for the user, its app-server having been `kept` from the turn before or not.
+    fn reason(self, kept: bool) -> TurnFailed {
+        match self {
+            Self::Failed(why) => why,
+            Self::Stopped { why, taken: true } => TurnFailed(why),
+            // What a kept app-server says of why it stopped may be about the turn before.
+            Self::Stopped { taken: false, .. } if kept => TurnFailed(UNANSWERED.to_owned()),
+            Self::Stopped { why, taken: false } => TurnFailed(format!("{UNANSWERED}\n\n{why}")),
+        }
+    }
+}
+
 impl Codex {
     /// A new app-server for `thread`, with the thread's conversation loaded: `conversation` resumed, if Codex has
     /// one, or else one started in `folder`.
     async fn connect(&self, thread: ThreadId, folder: &Path, conversation: Option<&str>) -> Result<Server, TurnFailed> {
-        let mut adapter =
-            (self.launch)(thread).await.map_err(|error| unsent(format!("Codex would not start: {error}")))?;
+        let mut adapter = (self.launch)(thread).await.map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => unsent("Codex would not start: there is no `codex` program on PATH."),
+            _ => unsent(format!("Codex would not start: {error}")),
+        })?;
         let client_info = ClientInfo { name: "nullcode".to_owned(), version: env!("CARGO_PKG_VERSION").to_owned() };
         let initialize = ClientRequest::Initialize(InitializeParams { client_info });
-        let _: InitializeResponse = call(&mut adapter, 0, initialize).await.map_err(|unanswered| {
+        let initialized: InitializeResponse = call(&mut adapter, 0, initialize).await.map_err(|unanswered| {
             unsent(match unanswered {
                 Unanswered::Refused(error) => {
-                    format!("Codex would not begin a session with Null Code: {}", error.message)
+                    format!("Codex would not begin a session with Null Code: {} {}", error.message, versions(None))
                 }
-                Unanswered::Unreadable => "Codex began a session in a way Null Code cannot follow.".to_owned(),
-                Unanswered::Stopped => "Codex stopped.".to_owned(),
+                Unanswered::Unreadable => {
+                    format!("Codex began a session in a way Null Code cannot follow. {}", versions(None))
+                }
+                Unanswered::Stopped(why) => why,
             })
         })?;
+        let version = initialized.version().map(str::to_owned);
         adapter.send(&protocol::initialized());
         let (request, doing) = match conversation {
             Some(id) => {
@@ -252,20 +303,25 @@ impl Codex {
         };
         let loaded: ThreadResponse = call(&mut adapter, 1, request).await.map_err(|unanswered| {
             unsent(match unanswered {
+                Unanswered::Refused(error) if PROTOCOL_ERRORS.contains(&error.code) => {
+                    format!("Codex could not {doing}: {} {}", error.message, versions(version.as_deref()))
+                }
                 Unanswered::Refused(error) => format!("Codex could not {doing}: {}", error.message),
-                Unanswered::Unreadable => "Codex answered in a way Null Code cannot follow.".to_owned(),
-                Unanswered::Stopped => "Codex stopped.".to_owned(),
+                Unanswered::Unreadable => {
+                    format!("Codex answered in a way Null Code cannot follow. {}", versions(version.as_deref()))
+                }
+                Unanswered::Stopped(why) => why,
             })
         })?;
-        Ok(Server { adapter, conversation: loaded.thread.id, next: 2 })
+        Ok(Server { adapter, conversation: loaded.thread.id, version, next: 2 })
     }
 }
 
 impl CodexAgent {
-    /// An app-server that has been sent `text` to start a turn with, and the id of the request that sent it: the
-    /// one kept from the last turn, unless it is known to have ended, or else a new one. The message is written whole
-    /// once, whichever it is.
-    async fn deliver(&mut self, thread: ThreadId, text: &str) -> Result<(Server, RequestId), TurnFailed> {
+    /// An app-server that has been sent `text` to start a turn with, the id of the request that sent it, and whether
+    /// the app-server was kept from the last turn: that one, unless it is known to have ended, or else a new one.
+    /// The message is written whole once, whichever it is.
+    async fn deliver(&mut self, thread: ThreadId, text: &str) -> Result<(Server, RequestId, bool), TurnFailed> {
         let start = |server: &mut Server| {
             let input = vec![UserInput::Text { text: text.to_owned() }];
             server.send(ClientRequest::TurnStart(TurnStartParams { thread_id: server.conversation.clone(), input }))
@@ -275,14 +331,14 @@ impl CodexAgent {
         {
             let id = start(&mut server);
             if server.adapter.write_out().await.is_ok() {
-                return Ok((server, id));
+                return Ok((server, id, true));
             }
         }
         let mut server = self.codex.connect(thread, &self.folder, self.conversation.as_deref()).await?;
         let id = start(&mut server);
         match server.adapter.write_out().await {
-            Ok(()) => Ok((server, id)),
-            Err(_) => Err(unsent("Codex stopped.")),
+            Ok(()) => Ok((server, id, false)),
+            Err(_) => Err(unsent(server.adapter.stopped(Some("Codex stopped as it started.".to_owned())).await)),
         }
     }
 }
@@ -308,7 +364,7 @@ struct Following<'t> {
 struct Followed {
     /// The app-server, if it is well, to be kept for the next turn.
     server: Option<Server>,
-    outcome: Result<(), TurnFailed>,
+    outcome: Result<(), Unfinished>,
 }
 
 impl Following<'_> {
@@ -326,7 +382,13 @@ impl Following<'_> {
             let line = match line {
                 Ok(Some(line)) => line,
                 Ok(None) | Err(_) => {
-                    return Followed { server: None, outcome: Err(TurnFailed("Codex stopped.".to_owned())) };
+                    let taken = self.translator.turn().is_some();
+                    let words = match taken {
+                        true => "Codex stopped before the turn finished.",
+                        false => "Codex stopped before it said it took this message.",
+                    };
+                    let why = self.server.adapter.stopped(Some(words.to_owned())).await;
+                    return Followed { server: None, outcome: Err(Unfinished::Stopped { why, taken }) };
                 }
             };
             match Incoming::read(&line) {
@@ -340,9 +402,13 @@ impl Following<'_> {
                 Ok(Incoming::Response { id, outcome }) if id == self.started => {
                     let started = match outcome {
                         Ok(result) => serde_json::from_str::<TurnStartResponse>(result.get()),
-                        Err(_) => {
-                            let outcome = Err(TurnFailed("Codex did not take this message.".to_owned()));
-                            return Followed { server: None, outcome };
+                        Err(error) => {
+                            let mut why = format!("Codex did not take this message: {}", error.message);
+                            if PROTOCOL_ERRORS.contains(&error.code) {
+                                why = format!("{why} {}", versions(self.server.version.as_deref()));
+                            }
+                            let outcome = Err(Unfinished::Failed(TurnFailed(why)));
+                            return Followed { server: Some(self.server), outcome };
                         }
                     };
                     let Ok(started) = started else { return self.unfollowable() };
@@ -361,15 +427,22 @@ impl Following<'_> {
                 }
                 Ok(Incoming::Response { .. }) => {}
                 Ok(Incoming::Request { id, request }) => self.ask(id, request).await,
-                Err(_) => return self.unfollowable(),
+                Err(Unreadable::Line(error)) => eprintln!("nullcoded: skipped a line from Codex, which is {error}"),
+                Err(Unreadable::Message(error)) => {
+                    eprintln!("nullcoded: Codex wrote a message Null Code cannot follow, which is {error}");
+                    return self.unfollowable();
+                }
             }
         }
     }
 
     /// Ends the turn as one Null Code cannot follow, dropping the app-server, which ends it.
     fn unfollowable(self) -> Followed {
-        let why = "Codex wrote what Null Code cannot follow, so this turn was stopped.".to_owned();
-        Followed { server: None, outcome: Err(TurnFailed(why)) }
+        let why = format!(
+            "Codex wrote what Null Code cannot follow, so this turn was stopped. {}",
+            versions(self.server.version.as_deref())
+        );
+        Followed { server: None, outcome: Err(Unfinished::Failed(TurnFailed(why))) }
     }
 
     /// Passes on what the user did. Once the user has interrupted, the requests still open can no longer be answered,
@@ -396,7 +469,7 @@ impl Following<'_> {
     }
 
     /// Takes one step of the turn, returning how the turn ended if it did.
-    async fn take(&mut self, step: Step) -> Option<Result<(), TurnFailed>> {
+    async fn take(&mut self, step: Step) -> Option<Result<(), Unfinished>> {
         match step {
             Step::Start { key, kind, text } => {
                 let item = self.turn.start_item(kind, &text);
@@ -435,7 +508,7 @@ impl Following<'_> {
                     eprintln!("nullcoded: denied a request still open when Codex's turn ended");
                     self.server.adapter.send(&protocol::answer(&id, &asked.result(Answer::Deny)));
                 }
-                return Some(outcome.map_err(TurnFailed));
+                return Some(outcome.map_err(|why| Unfinished::Failed(TurnFailed(why))));
             }
         }
         None
@@ -514,7 +587,7 @@ impl Agent for CodexAgent {
             let Start::Message(text) = start else {
                 return Ok(());
             };
-            let (server, started) = self.deliver(turn.thread(), text).await?;
+            let (server, started, kept) = self.deliver(turn.thread(), text).await?;
             let following = Following {
                 server,
                 turn,
@@ -527,7 +600,42 @@ impl Agent for CodexAgent {
             };
             let Followed { server, outcome } = following.run(&mut self.conversation).await;
             self.server = server;
-            outcome
+            outcome.map_err(|unfinished| unfinished.reason(kept))
+        })
+    }
+
+    /// Reads what the kept app-server writes between turns, turning away what Codex asks, until it ends, when it is
+    /// dropped, and the next message starts another, which resumes the conversation. Codex starts no turn by itself.
+    fn wake(&mut self) -> WakeFuture<'_> {
+        Box::pin(async move {
+            loop {
+                let Some(server) = &mut self.server else {
+                    return std::future::pending().await;
+                };
+                let line = match server.adapter.line().await {
+                    Ok(Some(line)) => line,
+                    Ok(None) | Err(_) => {
+                        self.server = None;
+                        continue;
+                    }
+                };
+                match Incoming::read(&line) {
+                    Ok(Incoming::Request { id, request }) => {
+                        eprintln!("nullcoded: turned away a request Codex made while no turn ran");
+                        turn_away(&mut server.adapter, &id, &request);
+                    }
+                    Ok(Incoming::Notification(Notification::TurnStarted)) => {
+                        eprintln!("nullcoded: passed over a turn Codex started by itself");
+                    }
+                    Ok(_) => {}
+                    Err(Unreadable::Line(error)) => {
+                        eprintln!("nullcoded: skipped a line from Codex between turns, which is {error}");
+                    }
+                    Err(Unreadable::Message(error)) => {
+                        eprintln!("nullcoded: skipped a message from Codex between turns, which is {error}");
+                    }
+                }
+            }
         })
     }
 }

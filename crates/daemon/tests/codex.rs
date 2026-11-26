@@ -1,9 +1,10 @@
-//! Codex's agent, driven over the daemon's real socket. Recorded sessions, and scripted ones, replay through
-//! stand-ins for the app-server.
+//! Codex's agent, driven over the daemon's real socket. Recorded sessions replay through stand-ins for the
+//! app-server, and a small shell script stands in for an app-server process that stops, refuses to start, or writes
+//! what Null Code does not expect.
 
 mod client;
 
-use ItemKind::{AssistantText, Interruption, PermissionRequest, Thinking, ToolCall, UserMessage};
+use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Thinking, ToolCall, UserMessage};
 use client::{Client, Run, SocketPath, temp_folder};
 use nullcode_protocol::{Answer, Attachment, ClientMessage, ItemId, ItemKind, ItemState, Request, Thread};
 use nullcoded::{Adapter, Agents, Codex};
@@ -12,10 +13,11 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines};
+use tokio::process::Command;
 
 fn agents(codex: Codex) -> Agents {
     Agents::new().register("codex", move |folder, kept| Box::new(codex.agent(folder, kept)))
@@ -639,6 +641,34 @@ async fn a_request_null_code_does_not_answer_is_refused_and_the_turn_goes_on() {
     assert_eq!(given, [turn_start(2, "conversation", "Go"), refused]);
 }
 
+/// A message Codex will not take fails its turn with Codex's reason, and the app-server, which is well, takes the next.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_codex_will_not_take_fails_with_its_reason_and_the_next_goes_to_the_same_app_server() {
+    let exchanges = vec![
+        exchange(
+            json!({"id": 2, "method": "turn/start"}),
+            [json!({"id": 2, "error": {"code": -32603, "message": "The thread is busy."}})],
+        ),
+        exchange(json!({"id": 3, "method": "turn/start"}), {
+            let [replied, completed] = reply("turn", "Here.");
+            [turn_started(3, "turn"), replied, completed]
+        }),
+    ];
+
+    let (thread, given) = answering(exchanges, &["One", "Two"], None).await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "One", false),
+            (Failure, "Codex did not take this message: The thread is busy.", false),
+            (UserMessage, "Two", false),
+            (AssistantText, "Here.", false),
+        ]
+    );
+    assert_eq!(given, [turn_start(2, "conversation", "One"), turn_start(3, "conversation", "Two")]);
+}
+
 /// A recorded request to run a command shows the command it is about, and allowed, the command runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_command_the_user_allows_runs() {
@@ -682,6 +712,97 @@ async fn a_recorded_edit_the_user_allows_shows_the_change_and_is_made() {
     assert_eq!(given[0].last(), Some(&decided(0, "accept")));
 }
 
+/// Recorded with codex-cli 0.172.0 and anonymized, as are the recordings beside it: home folders, the scratch folder,
+/// the machine's name, Codex's installation id, the account's plan and credits, OpenAI's ids for its messages, and
+/// the ids of the requests Codex made of OpenAI are each replaced with a neutral stand-in. In a sandbox Codex was
+/// told is read-only, it asks to run a command that writes a file, which the user allows; asked next to delete the
+/// file, it declines by itself without asking. The daemon then stops, and the thread, reopened in the next, resumes
+/// the conversation in a new app-server, where Codex still knows the file it made.
+#[test]
+fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_the_daemon_restarts() {
+    let recording = Recording::read("nullcode/allowed_refused_resumed.ndjson");
+    let prompts = recording.prompts();
+    let [first, second] = <[_; 2]>::try_from(recording.processes).ok().unwrap();
+    let (path, given) = (SocketPath::new(), Arc::new(Mutex::new(Vec::new())));
+
+    let running = Run::start(&path, agents(scripted(vec![first], given.clone())));
+    let before = running.block_on(async {
+        let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
+        client.send(ClientMessage::Send { thread: thread.id, text: prompts[0].clone() }).await;
+        client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
+        let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().id;
+        client.send(ClientMessage::Answer { thread: thread.id, item: asked, answer: Answer::Allow }).await;
+        client.settle(&mut thread).await;
+        client.exchange(&mut thread, &prompts[1]).await;
+        thread
+    });
+    running.stop();
+    let running = Run::start(&path, agents(scripted(vec![second], given.clone())));
+    let after = running.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        let mut thread = client.open(before.id).await;
+        client.exchange(&mut thread, &prompts[2]).await;
+        thread
+    });
+    running.stop();
+
+    let command = "Run printf 'hi\\n' > note.txt";
+    assert_eq!(
+        conversation(&after),
+        [
+            (UserMessage, prompts[0].as_str(), false),
+            (AssistantText, "I\u{2019}ll create `note.txt` using the shell.", false),
+            (ToolCall, command, false),
+            (PermissionRequest, command, false),
+            (AssistantText, "done", false),
+            (UserMessage, prompts[1].as_str(), false),
+            (AssistantText, "I can\u{2019}t delete `note.txt` with the current read-only permissions.", false),
+            (UserMessage, prompts[2].as_str(), false),
+            (AssistantText, "note.txt", false),
+        ]
+    );
+    let request = after.items.iter().find(|item| item.kind == PermissionRequest).unwrap();
+    let [Attachment::Inline { text, .. }] = &request.attachments[..] else { panic!("{request:#?}") };
+    assert_eq!(
+        text,
+        "command: /usr/bin/bash -lc \"printf 'hi\\\\n' > note.txt\"\ncwd: /tmp/codex-replay/work\nreason: May I create \
+         note.txt in the current folder? The sandbox is read-only."
+    );
+    let conversation = "01a219e2-cf2d-7902-a0c1-f420c2eafcc8";
+    assert_eq!(
+        *given.lock().unwrap(),
+        [
+            launch(
+                None,
+                [
+                    turn_start(2, conversation, &prompts[0]),
+                    decided(0, "accept"),
+                    turn_start(3, conversation, &prompts[1])
+                ]
+            ),
+            launch(Some(conversation), [turn_start(2, conversation, &prompts[2])]),
+        ]
+    );
+}
+
+/// With no sign-in, Codex takes the message, retries reaching OpenAI, and fails the turn, which fails with what Codex
+/// said, and the retries it reported on the way are not shown.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_turn_codex_cannot_take_without_a_sign_in_fails_with_what_codex_said() {
+    let (thread, _) = Recording::read("nullcode/no_sign_in.ndjson").replay().await;
+
+    assert_eq!(
+        conversation(&thread)[1..],
+        [(
+            Failure,
+            "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: \
+             https://api.openai.com/v1/responses, cf-ray: 0000000000000000-XXX, request id: \
+             req_00000000000000000000000000000000",
+            false
+        )]
+    );
+}
+
 /// Replays a recording of one turn in which Codex asked once, answering as `answer`.
 async fn answering_recorded(recording: Recording, answer: Answer) -> (Thread, Vec<Vec<Value>>) {
     let prompt = recording.prompts().remove(0);
@@ -697,4 +818,389 @@ async fn answering_recorded(recording: Recording, answer: Answer) -> (Thread, Ve
     client.settle(&mut thread).await;
     let given = given.lock().unwrap().clone();
     (thread, given)
+}
+
+/// A shell script that stands in for `codex app-server`. Each launch notes itself in the file named by its first
+/// argument, writes each line it is sent to that file's name with `.` and the launch's number after it, and answers
+/// as Codex 0.999.0 would: each conversation it starts or resumes is `conversation-1`, and each message's turn
+/// replies "Partial reply", streamed. Its first launch does as its second argument says, in its first turn where that is what it is about: `dies` exits partway through
+/// the reply, saying why on its stderr; `exits` exits once it has replied, having already stopped reading; `swallows`
+/// takes the message and exits without a word; `refuses` exits as it starts, as a `codex` without the app-server
+/// does; `unwelcoming` refuses to begin a session; `garbles` writes a line that is no JSON-RPC before its reply;
+/// `misshapes` writes the start of an item in a shape Codex does not write it in; `waits` stops partway through the
+/// reply until it is interrupted; `slow` answers the message only a second after it is sent, and then waits as
+/// `waits` does; and `ignores` starts a process, writes its own id, which is its group's, and that process's to the
+/// file named by the first argument with `.child` after it, and stops partway through the reply, ignoring both the
+/// interrupt and the request to end, as its process does.
+/// It is POSIX sh, for macOS as for Linux.
+const STAND_IN: &str = r#"
+LAUNCHES=$1 FIRST=$2
+case "$FIRST" in dies | refuses) ;; *) exec 2> /dev/null ;; esac
+echo launch >> "$LAUNCHES"
+launch=$(($(wc -l < "$LAUNCHES")))
+first() { [ "$launch" = 1 ] && [ "$FIRST" = "$1" ]; }
+this() { first "$1" && [ "$turns" = 1 ]; }
+if first refuses; then echo "error: unrecognized subcommand 'app-server'" >&2; exit 2; fi
+tell() { printf '{"method":"%s","params":{"threadId":"conversation-1","turnId":"%s",%s}}\n' "$1" "$turn" "$2"; }
+turns=0
+while read -r line; do
+    printf '%s\n' "$line" >> "$LAUNCHES.$launch"
+    id=${line#*\"id\":}
+    id=${id%%[,\}]*}
+    case "$line" in
+    *'"method":"initialize"'*)
+        if first unwelcoming; then
+            printf '{"id":%s,"error":{"code":-32600,"message":"This client is not supported."}}\n' "$id"
+        else
+            printf '{"id":%s,"result":{"userAgent":"nullcode/0.999.0 (stand-in)","codexHome":"/codex"}}\n' "$id"
+        fi ;;
+    *'"method":"thread/start"'* | *'"method":"thread/resume"'*)
+        printf '{"id":%s,"result":{"thread":{"id":"conversation-1"}}}\n' "$id" ;;
+    *'"method":"turn/start"'*)
+        turns=$((turns + 1))
+        turn=turn-$turns
+        if this swallows; then exit 0; fi
+        if this slow; then sleep 1; fi
+        printf '{"id":%s,"result":{"turn":{"id":"%s","items":[],"status":"inProgress","error":null}}}\n' "$id" "$turn"
+        if this garbles; then echo 'Codex says hello'; fi
+        if this misshapes; then printf '%s\n' '{"method":"item/started","params":{"item":7}}'; continue; fi
+        if this slow; then continue; fi
+        if this ignores; then
+            trap '' TERM
+            sleep 600 < /dev/null > /dev/null 2>&1 &
+            printf '%s %s\n' "$$" "$!" > "$LAUNCHES.child.part"
+            mv "$LAUNCHES.child.part" "$LAUNCHES.child"
+        fi
+        tell item/started '"item":{"type":"agentMessage","id":"reply","text":""}'
+        tell item/agentMessage/delta '"itemId":"reply","delta":"Partial"'
+        if this dies; then echo 'thread main panicked: MARKER-7Q' >&2; exit 3; fi
+        if this waits || this ignores; then continue; fi
+        tell item/agentMessage/delta '"itemId":"reply","delta":" reply"'
+        tell item/completed '"item":{"type":"agentMessage","id":"reply","text":"Partial reply"}'
+        if this exits; then exec 0<&-; fi
+        printf '{"method":"turn/completed","params":{"threadId":"conversation-1","turn":{"id":"%s","items":[],"status":"completed","error":null}}}\n' "$turn"
+        if this exits; then exit 0; fi ;;
+    *'"method":"turn/interrupt"'*)
+        if first ignores; then continue; fi
+        printf '{"id":%s,"result":{}}\n' "$id"
+        printf '{"method":"turn/completed","params":{"threadId":"conversation-1","turn":{"id":"%s","items":[],"status":"interrupted","error":null}}}\n' "$turn" ;;
+    esac
+done
+"#;
+
+/// A Codex whose app-servers run [`STAND_IN`], noting their launches in `launches`, the first doing as `first` says.
+fn stand_in(launches: &Path, first: &str) -> Codex {
+    let (launches, first) = (launches.to_owned(), first.to_owned());
+    let command = move || {
+        let mut command = Command::new("sh");
+        command.args(["-c", STAND_IN, "stand-in"]).arg(&launches).arg(&first);
+        command
+    };
+    Codex::spawning(command, [("PATH".into(), std::env::var_os("PATH").unwrap())])
+}
+
+/// The lines launch `number` of a [`STAND_IN`] noting its launches in `launches` was sent.
+fn sent_to(launches: &Path, number: usize) -> Vec<Value> {
+    let sent = std::fs::read_to_string(format!("{}.{number}", launches.display())).unwrap_or_default();
+    sent.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+/// Holds a conversation with Codex through [`STAND_IN`] processes whose first launch does as `first` says, sending
+/// `prompts` one turn apart, and returns the thread and where the launches are noted.
+async fn through_processes(first: &str, prompts: &[&str]) -> (Thread, SocketPath, PathBuf) {
+    let path = SocketPath::new();
+    let launches = path.0.with_file_name("launches");
+    start_daemon(&path, stand_in(&launches, first));
+    let thread = tokio::time::timeout(Duration::from_secs(20), converse(&path.0, prompts)).await.unwrap();
+    (thread, path, launches)
+}
+
+/// How a turn fails when the app-server stopped after it was sent the message and before Codex said it took it.
+const UNANSWERED: &str = "Codex stopped before answering. This message may or may not have reached Codex; if no \
+                          answer appears, send it again.";
+
+/// An app-server that dies must not leave the thread working for ever, or swallow the messages after it, and the
+/// user is told what it last said.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_server_that_dies_mid_turn_fails_the_turn_saying_why_and_the_next_message_resumes() {
+    let (thread, _path, launches) = through_processes("dies", &["First", "Second"]).await;
+
+    let conversation = conversation(&thread);
+    assert_eq!(
+        conversation,
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "Partial", true),
+            (
+                Failure,
+                "Codex stopped before the turn finished. The end of what it wrote to stderr:\nthread main panicked: \
+                 MARKER-7Q",
+                false
+            ),
+            (UserMessage, "Second", false),
+            (AssistantText, "Partial reply", false),
+        ]
+    );
+    assert_eq!(sent_to(&launches, 2), launch(Some("conversation-1"), [turn_start(2, "conversation-1", "Second")]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_server_that_exits_between_turns_is_started_again_and_resumes_the_conversation() {
+    let (thread, _path, launches) = through_processes("exits", &["First", "Second"]).await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "Partial reply", false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Partial reply", false),
+        ]
+    );
+    assert_eq!(sent_to(&launches, 1), launch(None, [turn_start(2, "conversation-1", "First")]));
+    assert_eq!(sent_to(&launches, 2), launch(Some("conversation-1"), [turn_start(2, "conversation-1", "Second")]));
+}
+
+/// Null Code never sends a message to Codex twice. An app-server that takes a message and stops before saying it
+/// took it may or may not have passed it on, so the turn fails and says so, and the message is not sent again. Codex
+/// cannot resume a conversation that has no turn, so the next message starts another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_an_app_server_took_before_stopping_unanswered_fails_its_turn_and_is_never_sent_again() {
+    let (thread, _path, launches) = through_processes("swallows", &["First", "Second"]).await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (Failure, &format!("{UNANSWERED}\n\nCodex stopped before it said it took this message."), false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Partial reply", false),
+        ]
+    );
+    assert_eq!(sent_to(&launches, 1), launch(None, [turn_start(2, "conversation-1", "First")]));
+    assert_eq!(sent_to(&launches, 2), launch(None, [turn_start(2, "conversation-1", "Second")]));
+}
+
+/// A `codex` that cannot be followed says why as it starts, and the turn fails at once, saying the message did not
+/// reach Codex, with what it said.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_that_refuses_to_start_fails_the_turn_with_its_reason_and_says_the_message_did_not_reach_codex() {
+    let (thread, _path, _) = through_processes("refuses", &["First", "Second"]).await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (
+                Failure,
+                "This message did not reach Codex. Codex stopped as it started. The end of what it wrote to stderr:\n\
+                 error: unrecognized subcommand 'app-server'",
+                false
+            ),
+            (UserMessage, "Second", false),
+            (AssistantText, "Partial reply", false),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_that_will_not_begin_a_session_fails_the_turn_with_its_reason_and_the_codex_null_code_follows() {
+    let (thread, _path, _) = through_processes("unwelcoming", &["First"]).await;
+
+    assert_eq!(
+        conversation(&thread)[1],
+        (
+            Failure,
+            "This message did not reach Codex. Codex would not begin a session with Null Code: This client is not \
+             supported. Null Code follows codex-cli 0.172.0, and this Codex has not said its version.",
+            false
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_with_no_codex_says_so_and_that_the_message_did_not_reach_codex() {
+    let path = SocketPath::new();
+    let missing = path.0.with_file_name("no-such-codex");
+    start_daemon(&path, Codex::spawning(move || Command::new(&missing), []));
+
+    let thread = converse(&path.0, &["First"]).await;
+
+    assert_eq!(
+        conversation(&thread)[1],
+        (
+            Failure,
+            "This message did not reach Codex. Codex would not start: there is no `codex` program on PATH.",
+            false
+        )
+    );
+}
+
+/// A line that is no message at all is passed over, and the turn goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_from_codex_that_is_no_message_is_passed_over() {
+    let (thread, _path, _) = through_processes("garbles", &["First"]).await;
+
+    assert_eq!(conversation(&thread)[1..], [(AssistantText, "Partial reply", false)]);
+}
+
+/// A message of a kind Null Code reads that is not of the shape it reads it in cannot be followed: what it would have
+/// told may be what the turn waits on. The turn fails at once, naming the Codex that wrote it, and the next message
+/// goes to a new app-server, which resumes the conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_null_code_cannot_follow_fails_the_turn_naming_both_codexes_and_the_next_resumes() {
+    let (thread, _path, launches) = through_processes("misshapes", &["First", "Second"]).await;
+
+    assert_eq!(
+        conversation(&thread)[1..],
+        [
+            (
+                Failure,
+                "Codex wrote what Null Code cannot follow, so this turn was stopped. Null Code follows codex-cli \
+                 0.172.0, and this is Codex 0.999.0.",
+                false
+            ),
+            (UserMessage, "Second", false),
+            (AssistantText, "Partial reply", false),
+        ]
+    );
+    assert_eq!(sent_to(&launches, 2)[2]["method"], "thread/resume");
+}
+
+/// Codex ends a turn it is interrupted in, and the conversation goes on in the same app-server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_codex_ends_once_interrupted_keeps_its_app_server_for_the_next_message() {
+    let path = SocketPath::new();
+    let launches = path.0.with_file_name("launches");
+    start_daemon(&path, stand_in(&launches, "waits"));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+    client.exchange(&mut thread, "Second").await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "Partial", true),
+            (Interruption, "You interrupted this turn.", false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Partial reply", false),
+        ]
+    );
+    let interrupt = turn_interrupt(3, "conversation-1", "turn-1");
+    let lines = [turn_start(2, "conversation-1", "First"), interrupt, turn_start(4, "conversation-1", "Second")];
+    assert_eq!(sent_to(&launches, 1), launch(None, lines));
+}
+
+/// An interrupt that comes before Codex has named the turn reaches Codex once it has.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_before_codex_names_the_turn_reaches_codex_once_it_does() {
+    let path = SocketPath::new();
+    let launches = path.0.with_file_name("launches");
+    start_daemon(&path, stand_in(&launches, "slow"));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+
+    assert_eq!(conversation(&thread)[1..], [(Interruption, "You interrupted this turn.", false)]);
+    let lines = [turn_start(2, "conversation-1", "First"), turn_interrupt(3, "conversation-1", "turn-1")];
+    assert_eq!(sent_to(&launches, 1), launch(None, lines));
+}
+
+/// The group of a [`STAND_IN`] process that notes its launches in `launches`, and the process it started, which are
+/// killed with whatever is still in the group once the test is over, so that a test that fails leaves nothing behind.
+struct Started {
+    group: libc::pid_t,
+    child: libc::pid_t,
+}
+
+fn started_by(launches: &Path) -> Started {
+    let ids = std::fs::read_to_string(format!("{}.child", launches.display())).unwrap();
+    let [group, child] = ids.split_whitespace().map(|id| id.parse().unwrap()).collect::<Vec<_>>()[..] else {
+        panic!("not two ids: {ids:?}");
+    };
+    Started { group, child }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        // SAFETY: getpgid and kill take integers and touch no memory.
+        unsafe {
+            let group = libc::getpgid(self.child);
+            // Only a process still in a group the test made is one of the test's, whatever has reused an id since.
+            if group == self.group || group == self.child {
+                libc::kill(-group, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// Whether the process group `group` has no process left in it within ten seconds.
+async fn emptied(group: libc::pid_t) -> bool {
+    for _ in 0..100 {
+        // SAFETY: a signal of 0 is never sent; kill only checks that the group has a process in it.
+        if unsafe { libc::kill(-group, 0) } != 0 {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// An app-server that does not stop when interrupted is ended once Codex has had its time to stop, with everything
+/// it started, and the next message goes to a new one, which resumes the conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_server_that_does_not_stop_when_interrupted_is_ended_with_what_it_started_and_the_next_resumes() {
+    let path = SocketPath::new();
+    let launches = path.0.with_file_name("launches");
+    start_daemon(&path, stand_in(&launches, "ignores"));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
+    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
+    let started = started_by(&launches);
+
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+    let ended = emptied(started.group).await;
+    client.exchange(&mut thread, "Second").await;
+
+    let why = "You interrupted this turn. The agent had not stopped 5 seconds after being asked, so the daemon ended \
+               the turn without it, and is stopping the agent.";
+    assert_eq!(
+        conversation(&thread)[2..],
+        [(Interruption, why, false), (UserMessage, "Second", false), (AssistantText, "Partial reply", false)]
+    );
+    assert!(ended, "the app-server's group was left with a process in it");
+    assert_eq!(
+        sent_to(&launches, 1)[3..],
+        [turn_start(2, "conversation-1", "First"), turn_interrupt(3, "conversation-1", "turn-1")]
+    );
+    assert_eq!(sent_to(&launches, 2)[2]["method"], "thread/resume");
+}
+
+/// A daemon that stops ends its app-servers and what they started, and waits for them to be gone.
+#[test]
+fn a_daemon_that_stops_ends_its_app_servers_and_the_processes_they_started() {
+    let path = SocketPath::new();
+    let launches = path.0.with_file_name("launches");
+    let codex = stand_in(&launches, "ignores");
+    let running = Run::start(&path, agents(codex.clone()));
+    running.block_on(async {
+        let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
+        client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+        client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
+    });
+    let started = started_by(&launches);
+
+    running.stop_after(codex.stop());
+
+    let checking = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    assert!(checking.block_on(emptied(started.group)), "the app-server's group was left with a process in it");
 }
