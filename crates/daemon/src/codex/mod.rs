@@ -42,8 +42,8 @@ const UNANSWERABLE: &str = "Null Code does not answer this request.";
 /// What Codex is told of a request whose parameters Null Code cannot read.
 const UNREADABLE: &str = "Null Code cannot read this request.";
 
-/// Starts an app-server for a thread.
-type Launch = dyn Fn(ThreadId) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>> + Send + Sync;
+/// Starts an app-server for a thread, in the thread's folder.
+type Launch = dyn Fn(ThreadId, PathBuf) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>> + Send + Sync;
 
 /// How the daemon reaches Codex: how it starts an app-server for a thread.
 #[derive(Clone)]
@@ -55,15 +55,15 @@ pub struct Codex {
 impl Codex {
     /// Reaches Codex through the app-servers `launch` makes.
     pub fn new(launch: impl Fn() -> io::Result<Adapter> + Send + Sync + 'static) -> Self {
-        let launch = move |_| -> Pin<Box<dyn Future<Output = _> + Send>> {
+        let launch = move |_, _| -> Pin<Box<dyn Future<Output = _> + Send>> {
             let server = launch();
             Box::pin(async { server })
         };
         Self { launch: Arc::new(launch), groups: Groups::default() }
     }
 
-    /// Reaches Codex through app-server processes, each started from the command `command` makes, in `environment`
-    /// alone.
+    /// Reaches Codex through app-server processes, each started from the command `command` makes, in the thread's
+    /// folder, with `environment` alone.
     pub fn spawning(
         command: impl Fn() -> Command + Send + Sync + 'static,
         environment: impl IntoIterator<Item = (OsString, OsString)>,
@@ -72,17 +72,17 @@ impl Codex {
         let groups = Groups::default();
         let launch = {
             let groups = groups.clone();
-            move |thread| -> Pin<Box<dyn Future<Output = _> + Send>> {
+            move |thread, folder: PathBuf| -> Pin<Box<dyn Future<Output = _> + Send>> {
                 let (mut command, groups) = (command(), groups.clone());
-                command.env_clear().envs(environment.iter().cloned());
+                command.env_clear().envs(environment.iter().cloned()).current_dir(folder);
                 Box::pin(async move { Adapter::spawn(&mut command, thread, &groups).await })
             }
         };
         Self { launch: Arc::new(launch), groups }
     }
 
-    /// The `codex` on `PATH`, as the user runs it, with the sign-in and settings it has: it runs in the daemon's
-    /// whole environment.
+    /// The `codex` on `PATH`, as the user runs it, with the sign-in and settings it has: it runs in the thread's
+    /// folder, in the daemon's whole environment.
     pub fn installed() -> Self {
         let codex = || {
             let mut codex = Command::new("codex");
@@ -252,7 +252,12 @@ impl Codex {
     /// A new app-server for `thread`, with the thread's conversation loaded: `conversation` resumed, if Codex has
     /// one, or else one started in `folder`.
     async fn connect(&self, thread: ThreadId, folder: &Path, conversation: Option<&str>) -> Result<Server, TurnFailed> {
-        let mut adapter = (self.launch)(thread).await.map_err(|error| match error.kind() {
+        let mut adapter = (self.launch)(thread, folder.to_owned()).await.map_err(|error| match error.kind() {
+            // Starting in a folder that is not there fails as a program that is not there does.
+            io::ErrorKind::NotFound if !folder.is_dir() => unsent(format!(
+                "Codex would not start in this thread's folder, {}, which is not there.",
+                folder.display()
+            )),
             io::ErrorKind::NotFound => unsent("Codex would not start: there is no `codex` program on PATH."),
             _ => unsent(format!("Codex would not start: {error}")),
         })?;
@@ -722,7 +727,7 @@ mod tests {
         ];
         let codex = Codex::spawning(|| Command::new("env"), environment.clone());
 
-        let mut server = (codex.launch)(ThreadId(1)).await.unwrap();
+        let mut server = (codex.launch)(ThreadId(1), std::env::temp_dir()).await.unwrap();
         let mut given = Vec::new();
         while let Some(line) = server.line().await.unwrap() {
             given.push(line);
@@ -735,5 +740,31 @@ mod tests {
             .collect();
         expected.sort();
         assert_eq!(given, expected);
+    }
+
+    /// Codex runs in the thread's folder, as the user would run it there.
+    #[tokio::test]
+    async fn an_app_server_is_started_in_the_threads_folder() {
+        let folder = std::env::temp_dir().canonicalize().unwrap();
+        let codex = Codex::spawning(|| Command::new("pwd"), [("PATH".into(), std::env::var_os("PATH").unwrap())]);
+
+        let mut server = (codex.launch)(ThreadId(1), folder.clone()).await.unwrap();
+
+        assert_eq!(server.line().await.unwrap().as_deref(), folder.to_str());
+    }
+
+    /// A thread whose folder is gone says so, not that there is no `codex`.
+    #[tokio::test]
+    async fn a_thread_whose_folder_is_gone_says_so() {
+        let gone = std::env::temp_dir().join("nullcode-no-such-folder-for-codex");
+        let codex = Codex::spawning(|| Command::new("pwd"), [("PATH".into(), std::env::var_os("PATH").unwrap())]);
+
+        let Err(TurnFailed(why)) = codex.connect(ThreadId(1), &gone, None).await else { panic!("Codex started") };
+
+        let expected = format!(
+            "This message did not reach Codex. Codex would not start in this thread's folder, {}, which is not there.",
+            gone.display()
+        );
+        assert_eq!(why, expected);
     }
 }
