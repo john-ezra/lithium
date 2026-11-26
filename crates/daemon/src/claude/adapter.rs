@@ -122,6 +122,13 @@ impl Drop for Reading {
 }
 
 impl Process {
+    /// Whether the adapter has exited, as its process says. Its pipes cannot say: a program the daemon starts holds a
+    /// copy of every descriptor the daemon has until it runs, so one started while the adapter was being started holds
+    /// the adapter's own ends of its pipes, which keeps them open after the adapter has gone.
+    fn has_exited(&self) -> bool {
+        self.ended.is_some() || group::exited(self.leader)
+    }
+
     /// Returns once the adapter has exited, leaving it unreaped.
     async fn exits(&mut self) {
         while !group::exited(self.leader) {
@@ -234,7 +241,7 @@ impl Adapter {
     }
 
     /// Returns once everything sent has been written whole, reading meanwhile what the adapter writes, which
-    /// [`line`](Self::line) still returns. It fails if the adapter stops reading, closes its output, or ends first.
+    /// [`line`](Self::line) still returns. It fails if the adapter stops reading, closes its output, or exits first.
     /// Whatever is still to be flushed is flushed as the adapter is read.
     pub(crate) async fn write_out(&mut self) -> io::Result<()> {
         loop {
@@ -242,7 +249,7 @@ impl Adapter {
             if self.input.unsent.is_empty() {
                 return Ok(());
             }
-            if self.input.broken || self.process.as_ref().is_some_and(|process| process.ended.is_some()) {
+            if self.input.broken || self.process.as_ref().is_some_and(Process::has_exited) {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
             tokio::select! {

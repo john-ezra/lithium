@@ -1081,6 +1081,12 @@ while read -r message; do
         started "$!"
     fi
     if first pauses; then started "$$"; fi
+    if first bequeaths; then
+        # Once the stand-in exits after its turn, this holds its input and output open, ignoring being asked to end.
+        trap '' TERM
+        sleep 600 <&0 &
+        started "$!"
+    fi
     if first holds; then
         sleep 600 < /dev/null 2> /dev/null &
         started "$!"
@@ -1122,7 +1128,7 @@ while read -r message; do
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}'
     if first exits; then exec 0<&-; fi
     printf '{"type":"result","subtype":"success","is_error":false,"result":"Partial reply","user_message_uuid":"%s"}\n' "$uuid"
-    if first exits; then exit 0; fi
+    if first exits || first bequeaths; then exit 0; fi
     # Once its turn has ended.
     if first leaves; then sleep 1; exit 0; fi
 done
@@ -1189,6 +1195,57 @@ async fn an_adapter_that_exits_between_turns_is_started_again_and_resumes_the_se
             (AssistantText, "Partial reply", false),
         ]
     );
+    assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
+}
+
+/// Whether the process `pid`, a child of this one, has exited within a few seconds, which leaves it to be reaped.
+async fn exited(pid: libc::pid_t) -> bool {
+    for _ in 0..50 {
+        // SAFETY: an all-zero siginfo_t is a valid one, which waitid fills in if the process has exited.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        // SAFETY: info is a siginfo_t that lives across the call.
+        let asked = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, options) };
+        // Failing, it has been reaped already. macOS also reports a process that was stopped, though only exits were
+        // asked for.
+        if asked != 0 || matches!(info.si_code, libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// A program the daemon starts holds a copy of every descriptor the daemon has until it runs, so one started for
+/// another thread while an adapter is being started holds that adapter's own ends of its pipes, which can keep them
+/// open after the adapter has exited. Whether an adapter has ended is asked of its process, never of its pipes: one
+/// that has exited between turns is replaced before the next message, which goes once, to a new adapter that resumes
+/// the session. Here a process the adapter leaves behind holds its pipes open in that program's place.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_that_exits_between_turns_is_replaced_though_its_pipes_are_held_open() {
+    let path = SocketPath::new();
+    let launches: PathBuf = path.0.with_file_name("launches");
+    start_daemon(&path, stand_in(&launches, "bequeaths"));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    client.exchange(&mut thread, "First").await;
+    let started = started_by(&launches);
+    assert!(exited(started.group).await, "the adapter did not exit");
+
+    client.exchange(&mut thread, "Second").await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "Partial reply", false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Partial reply", false),
+        ]
+    );
+    let sent = std::fs::read_to_string(sent_beside(&launches)).unwrap();
+    assert_eq!(sent.lines().count(), 2, "not each message was sent once");
+    let options_given: Vec<Value> =
+        std::fs::read_to_string(&launches).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
 }
 
