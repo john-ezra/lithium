@@ -343,10 +343,11 @@ async fn a_long_tool_result_is_kept_once_in_a_content_file_that_each_call_return
 /// A shell script that stands in for the adapter. It writes each set of options it is given to the file
 /// `$LAUNCHES`, and answers each message with a session's first reply. Its first launch stops as `$FIRST` says:
 /// `dies` exits partway through the reply, and `exits` exits once it has replied, having already stopped reading.
+/// It is POSIX sh, for macOS as for Linux: there `wc` pads its count with spaces, which arithmetic drops.
 const STAND_IN: &str = r#"
 read -r options
 printf '%s\n' "$options" >> "$LAUNCHES"
-launch=$(wc -l < "$LAUNCHES")
+launch=$(($(wc -l < "$LAUNCHES")))
 while read -r message; do
     printf '%s\n' '{"type":"system","subtype":"init","session_id":"session-1"}'
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"m"}}}'
