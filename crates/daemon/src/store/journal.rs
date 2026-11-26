@@ -173,6 +173,11 @@ impl Shared {
         lock(&self.0).path.clone()
     }
 
+    /// Ends the journal's recording before it has written anything, for a store that closed before it was made.
+    pub(super) fn end(&self) {
+        lock(&self.0).closed = true;
+    }
+
     /// Writes what the journal holds back, syncs its file to disk, and ends its recording.
     pub(super) fn close(&self) {
         let mut open = lock(&self.0);
@@ -280,7 +285,7 @@ fn lock(open: &Mutex<Open>) -> MutexGuard<'_, Open> {
 mod tests {
     use super::{COMBINE_FOR, Journal, Target, Unwritten};
     use crate::store::tests::{TestDirectory, header};
-    use crate::store::{Store, VERSION};
+    use crate::store::{LoadedThread, Store, VERSION};
     use nullcode_protocol::{ItemId, ItemKind, Thread, ThreadEvent, ThreadId};
     use std::collections::VecDeque;
     use std::fs::File;
@@ -342,8 +347,10 @@ mod tests {
         let file = File::options().append(true).open(&path).unwrap();
         let whole = file.metadata().unwrap().len();
         let synced = Arc::new(AtomicBool::new(false));
-        let file = Failing { file, faults: faults.into(), synced: synced.clone() };
-        (store.journal(path, Box::new(file), whole, false), synced)
+        let file = Box::new(Failing { file, faults: faults.into(), synced: synced.clone() });
+        let (thread, kept) = (Thread::new(ThreadId(id), "test", "/"), None);
+        let loaded = LoadedThread { thread, next_item: 0, kept, path, file, whole, torn: false };
+        (store.resume(loaded).journal, synced)
     }
 
     /// The changes of one exchange whose items start at `first`, the reply streamed in `pieces`.

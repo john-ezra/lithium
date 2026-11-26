@@ -76,13 +76,7 @@ impl Daemon {
                 );
                 continue;
             };
-            let mut stored = match store.resume(loaded) {
-                Ok(stored) => stored,
-                Err(error) => {
-                    eprintln!("nullcoded: {error}");
-                    continue;
-                }
-            };
+            let mut stored = store.resume(loaded);
             let agent = constructor(Path::new(&stored.thread.folder), stored.kept.take());
             threads.insert(id, Arc::new(Thread::start(stored, store.clone(), agent, list.clone())));
         }
@@ -227,6 +221,14 @@ mod tests {
         let served: Vec<u64> = (1..=3).filter(|id| daemon.thread(ThreadId(*id)).is_some()).collect();
         assert_eq!(served, [2]);
         assert_eq!(store.recording(), [directory.thread_file(2)], "a file is held open for a thread not served");
+        // Linux names the file of each descriptor the process holds; macOS lists none without a call for each.
+        if cfg!(target_os = "linux") {
+            let descriptors = std::fs::read_dir("/proc/self/fd").unwrap().flatten();
+            let held: Vec<_> =
+                descriptors.filter_map(|descriptor| std::fs::read_link(descriptor.path()).ok()).collect();
+            let held_for = |id| held.contains(&directory.thread_file(id));
+            assert_eq!([1, 2, 3].map(held_for), [false, true, false], "the threads whose files are open are wrong");
+        }
     }
 
     /// An agent whose every turn ends at once, having done nothing.

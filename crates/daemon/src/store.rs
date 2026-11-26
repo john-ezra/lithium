@@ -88,13 +88,16 @@ impl Drop for Inner {
     }
 }
 
-/// A thread as its file holds it, read, with nothing open to record to.
+/// A thread as its file holds it, with the file it was read from still open: resumed, to record what happens next
+/// to that same file, or dropped, which closes it.
 pub(crate) struct LoadedThread {
     pub thread: Thread,
     /// The id the thread's next item takes, above every item the thread has had.
     pub next_item: u64,
     /// What the thread's agent last kept, if it has kept anything.
     pub kept: Option<String>,
+    path: PathBuf,
+    file: Box<dyn journal::Target>,
     /// The file's length up to the end of its last whole line.
     whole: u64,
     /// Whether part of a line, cut short by a crash, follows its whole lines.
@@ -216,7 +219,7 @@ impl Store {
     /// Starts a new, empty thread answered by the agent registered as `agent`, working in `folder`, with an id no
     /// thread has had.
     pub(crate) fn create(&self, agent: &str, folder: &str) -> io::Result<StoredThread> {
-        let _open = self.writing()?;
+        let open = self.writing()?;
         loop {
             let id = ThreadId(self.0.next_thread.fetch_add(1, Ordering::Relaxed));
             if id.0 > MAX_ID {
@@ -246,14 +249,13 @@ impl Store {
                 thread: Thread::new(id, agent, folder),
                 next_item: 0,
                 kept: None,
-                journal: self.journal(path, Box::new(file), whole, false),
+                journal: self.journal(&open, path, Box::new(file), whole, false),
             });
         }
     }
 
-    /// Reads the thread `id` back from its file by replaying its changes, opening it only to read. A last line cut
-    /// short, by a crash in the middle of writing it, is passed over, and cut away once the thread is resumed and
-    /// records a change.
+    /// Reads the thread `id` back from its file by replaying its changes. A last line cut short, by a crash in the
+    /// middle of writing it, is passed over, and cut away once the thread is resumed and records a change.
     pub(crate) fn load(&self, id: ThreadId) -> Result<LoadedThread, LoadError> {
         let path = self.thread_path(id);
         let refuse = |reason: String| LoadError { path: path.clone(), reason };
@@ -261,7 +263,8 @@ impl Store {
         if id.0 > MAX_ID {
             return Err(refuse(format!("its id is above the largest a thread may have, {MAX_ID}")));
         }
-        let mut file = File::open(&path).map_err(|error| refuse(error.to_string()))?;
+        let mut file =
+            OpenOptions::new().read(true).append(true).open(&path).map_err(|error| refuse(error.to_string()))?;
         let mut contents = Vec::new();
         file.read_to_end(&mut contents).map_err(|error| refuse(error.to_string()))?;
         let whole = contents.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
@@ -306,22 +309,20 @@ impl Store {
         }
         let ids = thread.items.iter().map(|item| item.id).chain(thread.waiting.iter().map(|message| message.id));
         let next_item = ids.map(|id| id.0 + 1).max().unwrap_or(0);
-        let torn = whole < contents.len();
-        if torn {
-            eprintln!("nullcoded: {} ends in a line cut short, which is dropped", path.display());
-        }
-        Ok(LoadedThread { thread, next_item, kept, whole: whole as u64, torn })
+        let (whole, torn) = (whole as u64, whole < contents.len());
+        Ok(LoadedThread { thread, next_item, kept, path, file: Box::new(file), whole, torn })
     }
 
-    /// Opens the file of the thread `loaded`, read by [`Self::load`], to record what happens to the thread next. Only
-    /// a thread that will be served is resumed, so that the store holds no file open that nothing can write to.
-    pub(crate) fn resume(&self, loaded: LoadedThread) -> Result<StoredThread, LoadError> {
-        let LoadedThread { thread, next_item, kept, whole, torn } = loaded;
-        let path = self.thread_path(thread.id);
-        let refuse = |reason: String| LoadError { path: path.clone(), reason };
-        let _open = self.writing().map_err(|error| refuse(error.to_string()))?;
-        let file = OpenOptions::new().append(true).open(&path).map_err(|error| refuse(error.to_string()))?;
-        Ok(StoredThread { thread, next_item, kept, journal: self.journal(path, Box::new(file), whole, torn) })
+    /// Goes on recording the thread `loaded` in the file it was read from. Only a thread that will be served is
+    /// resumed, so that the store holds no file open that nothing can write to. Once the store has closed, the
+    /// thread records nothing, as any thread then does.
+    pub(crate) fn resume(&self, loaded: LoadedThread) -> StoredThread {
+        let LoadedThread { thread, next_item, kept, path, file, whole, torn } = loaded;
+        let open = self.0.open.read().expect("the store's state is consistent");
+        if torn && *open {
+            eprintln!("nullcoded: {} ends in a line cut short, which is dropped", path.display());
+        }
+        StoredThread { thread, next_item, kept, journal: self.journal(&open, path, file, whole, torn) }
     }
 
     /// Keeps `bytes`, whose media type is `media_type`, for an item to refer to. Text of up to
@@ -344,10 +345,22 @@ impl Store {
         self.0.threads.join(format!("{}.jsonl", id.0))
     }
 
-    /// A journal over `file`, the file at `path`, which this store closes.
-    fn journal(&self, path: PathBuf, file: Box<dyn journal::Target>, whole: u64, ragged: bool) -> Journal {
+    /// A journal over `file`, the file at `path`, which this store closes, or which records nothing if the store, held
+    /// as `open` while the journal is made, has closed already.
+    fn journal(
+        &self,
+        open: &RwLockReadGuard<'_, bool>,
+        path: PathBuf,
+        file: Box<dyn journal::Target>,
+        whole: u64,
+        ragged: bool,
+    ) -> Journal {
         let (journal, shared) = Journal::new(path, file, whole, ragged);
-        self.0.journals.lock().expect("the list of journals is consistent").push(shared);
+        if **open {
+            self.0.journals.lock().expect("the list of journals is consistent").push(shared);
+        } else {
+            shared.end();
+        }
         journal
     }
 }
@@ -519,13 +532,50 @@ pub(crate) mod tests {
 
         let loaded = store.load(ThreadId(1)).unwrap();
         assert_eq!(loaded.thread, thread);
-        let stored = store.resume(loaded).unwrap();
+        let stored = store.resume(loaded);
         assert!(std::fs::read_to_string(directory.thread_file(1)).unwrap().ends_with("turn_comp"), "loading wrote");
 
         stored.journal.record(&ThreadEvent::TurnCompleted);
         store.close();
         let text = std::fs::read_to_string(directory.thread_file(1)).unwrap();
         assert_eq!(text, whole + "{\"type\":\"turn_completed\"}\n");
+    }
+
+    /// A thread resumed once the store has closed, as the daemon stops, records nothing, as no thread then does.
+    #[tokio::test]
+    async fn a_thread_resumed_once_the_store_has_closed_records_nothing() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let contents = header(1, VERSION) + &one_exchange().0;
+        std::fs::write(directory.thread_file(1), &contents).unwrap();
+        let loaded = store.load(ThreadId(1)).unwrap();
+
+        store.close();
+        let recorded = store.resume(loaded).journal.record(&ThreadEvent::TurnCompleted);
+
+        assert!(!recorded, "a change was recorded once the store had closed");
+        assert_eq!(std::fs::read_to_string(directory.thread_file(1)).unwrap(), contents);
+    }
+
+    /// A loaded thread records to the very file it was read from, so a file put at its path since, by something
+    /// other than the daemon, is neither cut back nor extended to where the file read ended.
+    #[tokio::test]
+    async fn a_resumed_thread_records_to_the_file_it_was_read_from_never_to_one_put_at_its_path_since() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (changes, _) = one_exchange();
+        std::fs::write(directory.thread_file(1), header(1, VERSION) + &changes + r#"{"type":"turn_comp"#).unwrap();
+        let loaded = store.load(ThreadId(1)).unwrap();
+        let replacement = header(1, VERSION) + "{\"type\":\"agent_kept\",\"kept\":\"session\"}\n";
+        let staged = directory.0.join("replacement");
+        std::fs::write(&staged, &replacement).unwrap();
+        std::fs::rename(&staged, directory.thread_file(1)).unwrap();
+
+        let stored = store.resume(loaded);
+        stored.journal.record(&ThreadEvent::TurnCompleted);
+        store.close();
+
+        assert_eq!(std::fs::read_to_string(directory.thread_file(1)).unwrap(), replacement);
     }
 
     #[test]
