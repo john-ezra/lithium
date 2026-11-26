@@ -1,0 +1,410 @@
+//! Antigravity, reached by speaking the Agent Client Protocol to `agy acp` over its standard input and output.
+//! Null Code is the protocol's client: it opens a session in the thread's folder, sends each message as a prompt,
+//! shows what Antigravity streams back, puts Antigravity's permission requests to the user, and passes on the
+//! user's interrupt. It offers Antigravity nothing of its own to use: no reading or writing of files and no
+//! terminals, so everything Antigravity does it does itself, and asks permission for as its settings say.
+
+mod rpc;
+mod translate;
+
+use crate::agent::{Agent, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture};
+use crate::claude::Adapter;
+use crate::claude::group::Groups;
+use agent_client_protocol_schema::ProtocolVersion;
+use agent_client_protocol_schema::v1::{
+    ContentBlock, ErrorCode, InitializeRequest, NewSessionRequest, PromptRequest, RequestPermissionOutcome,
+    RequestPermissionResponse, TextContent,
+};
+use nullcode_protocol::ThreadId;
+use rpc::{Calls, Incoming, Refusal, Unreadable};
+use serde::Serialize;
+use serde_json::value::RawValue;
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use tokio::process::Command;
+use translate::{Key, Step, Translator};
+
+/// Starts an `agy acp`, or a stand-in for one, for a thread whose folder is given.
+type Launch = dyn Fn(ThreadId, PathBuf) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>> + Send + Sync;
+
+/// How the daemon reaches Antigravity: how it starts `agy acp` for a thread.
+#[derive(Clone)]
+pub struct Antigravity {
+    launch: Arc<Launch>,
+    groups: Groups,
+}
+
+impl Antigravity {
+    /// Reaches Antigravity through whatever `launch` makes for a thread's folder, which speaks the protocol as
+    /// `agy acp` does.
+    pub fn new(launch: impl Fn(&Path) -> io::Result<Adapter> + Send + Sync + 'static) -> Self {
+        let launch = move |_, folder: PathBuf| -> Pin<Box<dyn Future<Output = _> + Send>> {
+            let adapter = launch(&folder);
+            Box::pin(async { adapter })
+        };
+        Self { launch: Arc::new(launch), groups: Groups::default() }
+    }
+
+    /// Reaches Antigravity through processes started from the command `command` makes, each in the thread's folder
+    /// and in the daemon's whole environment, as `agy` run there by the user would be.
+    pub fn spawning(command: impl Fn() -> Command + Send + Sync + 'static) -> Self {
+        let groups = Groups::default();
+        let launch = {
+            let groups = groups.clone();
+            move |thread, folder: PathBuf| -> Pin<Box<dyn Future<Output = _> + Send>> {
+                let (mut command, groups) = (command(), groups.clone());
+                command.current_dir(folder);
+                Box::pin(async move { Adapter::spawn(&mut command, thread, &groups).await })
+            }
+        };
+        Self { launch: Arc::new(launch), groups }
+    }
+
+    /// The `agy` on `PATH`, whose sign-in it uses.
+    pub fn installed() -> Self {
+        Self::spawning(|| {
+            let mut agy = Command::new("agy");
+            agy.arg("acp");
+            agy
+        })
+    }
+
+    /// Starts no more processes, and ends every one this Antigravity started that is still running, and everything
+    /// those started, asking them first, and returns once they have.
+    pub async fn stop(&self) {
+        self.groups.stop().await;
+    }
+
+    /// Kills every process this Antigravity started that has not been reaped, and everything in its group, at once.
+    pub fn kill_now(&self) {
+        self.groups.kill_all();
+    }
+
+    /// An agent for a thread whose folder is `folder`, an absolute path. Each `agy` it starts opens a new session.
+    pub fn agent(&self, folder: &Path, _kept: Option<String>) -> AntigravityAgent {
+        AntigravityAgent { antigravity: self.clone(), folder: folder.to_owned(), connection: None }
+    }
+}
+
+/// Antigravity, answering one thread.
+pub struct AntigravityAgent {
+    antigravity: Antigravity,
+    folder: PathBuf,
+    /// The `agy` of the last turn, kept only when that turn ended as Antigravity said it did.
+    connection: Option<Connection>,
+}
+
+/// One `agy` with a session open in it.
+struct Connection {
+    adapter: Adapter,
+    calls: Calls,
+    session: String,
+}
+
+/// How a turn fails when Antigravity is not signed in, which it says by refusing a call as the protocol says.
+/// Signing in is the user's to do, in `agy` itself: Null Code starts none of its ways of signing in.
+const SIGN_IN: &str = "Antigravity is not signed in, so this message was not sent. Run `agy` in a terminal and \
+                       sign in there, then send the message again.";
+
+/// How a turn fails when `agy` does not answer as the protocol says, before Null Code has sent it anything but the
+/// opening of the protocol.
+const UNFOLLOWABLE: &str = "Antigravity did not answer as the Agent Client Protocol says, so Null Code cannot follow \
+                            it, and this message was not sent.";
+
+/// How a turn fails when `agy` stops before it is sent the message.
+const NOT_SENT: &str = "Antigravity stopped before it was sent this message, so it did not reach Antigravity.";
+
+/// How a turn fails when `agy` stops after it was sent the message and before it began to answer it. No one can
+/// know then whether it took the message, and Null Code never sends a message twice, so it says so.
+const UNANSWERED: &str = "Antigravity stopped before answering. This message may or may not have reached \
+                          Antigravity; if no answer appears, send it again.";
+
+/// How a turn fails when `agy` stops while answering.
+const STOPPED: &str = "Antigravity stopped before the turn finished.";
+
+/// Why a call made before the message was sent got no result.
+enum Unanswered {
+    Refused(Refusal),
+    /// `agy`'s output ended first.
+    Stopped,
+    /// The user interrupted the turn first.
+    Interrupted,
+    /// `agy` wrote something that is not the protocol before it answered how it speaks the protocol.
+    Unfollowable,
+}
+
+impl Connection {
+    /// Sends a call of `method`, and reads what `agy` writes until it answers, answering whatever it asks meanwhile,
+    /// since no turn is yet asking the user anything, and dropping what it tells, as the history a loaded session
+    /// replays, which the thread already shows.
+    async fn call(
+        &mut self,
+        method: &'static str,
+        params: impl Serialize,
+        turn: &mut Turn,
+    ) -> Result<Box<RawValue>, Unanswered> {
+        let (id, line) = self.calls.call(method, params);
+        self.adapter.send(&line);
+        loop {
+            let line = tokio::select! {
+                line = self.adapter.line() => line,
+                action = turn.from_user() => match action {
+                    FromUser::Interrupt => return Err(Unanswered::Interrupted),
+                    FromUser::Answer { .. } => continue,
+                },
+            };
+            let Ok(Some(line)) = line else {
+                return Err(Unanswered::Stopped);
+            };
+            match self.calls.read(&line) {
+                Ok(Incoming::Answer { id: answered, outcome, .. }) if answered == id => {
+                    return outcome.map_err(Unanswered::Refused);
+                }
+                Err(Unreadable) if method == "initialize" => return Err(Unanswered::Unfollowable),
+                incoming => self.unasked(incoming),
+            }
+        }
+    }
+
+    /// Acts on a line `agy` wrote while no turn could ask the user anything.
+    fn unasked(&mut self, incoming: Result<Incoming, Unreadable>) {
+        match incoming {
+            Ok(Incoming::Request { id, method, .. }) if method == "session/request_permission" => {
+                eprintln!("nullcoded: answered as cancelled a permission request Antigravity made while no turn ran");
+                self.adapter.send(&rpc::reply(id, cancelled()));
+            }
+            Ok(Incoming::Request { id, .. }) => {
+                eprintln!("nullcoded: refused a request of Antigravity's for a method Null Code does not serve");
+                self.adapter.send(&rpc::refuse(id));
+            }
+            Ok(Incoming::Notification { .. }) => {}
+            Ok(Incoming::Answer { .. } | Incoming::Stray) => {
+                eprintln!("nullcoded: skipped an answer from Antigravity to no call Null Code awaits");
+            }
+            Err(Unreadable) => eprintln!("nullcoded: skipped a line from Antigravity that is not a JSON-RPC message"),
+        }
+    }
+
+    /// Acts on what a kept `agy` wrote since its last turn ended, and says whether it is still there to be sent a
+    /// message.
+    async fn settle(&mut self) -> bool {
+        let Some(written) = self.adapter.written().await else {
+            return false;
+        };
+        for _ in 0..written.count() {
+            let Ok(Some(line)) = self.adapter.line().await else {
+                return false;
+            };
+            let incoming = self.calls.read(&line);
+            self.unasked(incoming);
+        }
+        true
+    }
+
+    /// Sends `text` as a prompt in the session, and returns the call's id. It is written as `agy` is read.
+    fn prompt(&mut self, text: &str) -> i64 {
+        let prompt = PromptRequest::new(self.session.clone(), vec![ContentBlock::Text(TextContent::new(text))]);
+        let (id, line) = self.calls.call("session/prompt", prompt);
+        self.adapter.send(&line);
+        id
+    }
+}
+
+/// The answer to a permission request that allows nothing, as the protocol answers one whose turn is cancelled.
+fn cancelled() -> RequestPermissionResponse {
+    RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled)
+}
+
+impl AntigravityAgent {
+    /// A connection that has been written the prompt `text`, the prompt's id, and whether the connection was kept
+    /// from the last turn: that one, unless it is known to have ended since, or else a new one, which resumes the
+    /// session if there is one. The prompt is written once, whichever it is.
+    async fn deliver(&mut self, text: &str, turn: &mut Turn) -> Result<(Connection, i64, bool), TurnFailed> {
+        if let Some(mut connection) = self.connection.take()
+            && connection.settle().await
+        {
+            let prompt = connection.prompt(text);
+            if connection.adapter.write_out().await.is_ok() {
+                return Ok((connection, prompt, true));
+            }
+        }
+        let mut connection = self.connect(turn).await?;
+        let prompt = connection.prompt(text);
+        match connection.adapter.write_out().await {
+            Ok(()) => Ok((connection, prompt, false)),
+            Err(_) => Err(TurnFailed(connection.adapter.stopped(Some(NOT_SENT.to_owned())).await)),
+        }
+    }
+
+    /// Starts `agy`, agrees how to speak the protocol with it, and opens a new session in it, kept for the thread.
+    async fn connect(&mut self, turn: &mut Turn) -> Result<Connection, TurnFailed> {
+        let adapter = (self.antigravity.launch)(turn.thread(), self.folder.clone())
+            .await
+            .map_err(|error| TurnFailed(format!("Antigravity would not start: {error}")))?;
+        let mut connection = Connection { adapter, calls: Calls::default(), session: String::new() };
+        let initialized = match connection.call("initialize", InitializeRequest::new(ProtocolVersion::V1), turn).await {
+            Ok(result) => result,
+            Err(unanswered) => return Err(Self::unanswered(&mut connection, unanswered, "would not start").await),
+        };
+        match translate::initialized(&initialized) {
+            Some(agreed) if agreed.version == 1 => {}
+            Some(agreed) => {
+                return Err(TurnFailed(format!(
+                    "Antigravity speaks version {} of the Agent Client Protocol, and Null Code speaks only version \
+                     1, so this message was not sent.",
+                    agreed.version
+                )));
+            }
+            None => return Err(TurnFailed(UNFOLLOWABLE.to_owned())),
+        };
+        let params = NewSessionRequest::new(self.folder.clone());
+        let opened = match connection.call("session/new", params, turn).await {
+            Ok(result) => result,
+            Err(unanswered) => {
+                return Err(Self::unanswered(&mut connection, unanswered, "would not open a session").await);
+            }
+        };
+        let Some(session) = translate::opened(&opened) else {
+            return Err(TurnFailed(UNFOLLOWABLE.to_owned()));
+        };
+        turn.keep(&session);
+        connection.session = session;
+        Ok(connection)
+    }
+
+    /// Why the turn failed when a call made before the message was sent went unanswered, in words for the user.
+    async fn unanswered(connection: &mut Connection, unanswered: Unanswered, failed: &str) -> TurnFailed {
+        TurnFailed(match unanswered {
+            Unanswered::Refused(Refusal { code: ErrorCode::AuthRequired, .. }) => SIGN_IN.to_owned(),
+            Unanswered::Refused(Refusal { message, .. }) => {
+                format!("Antigravity {failed}, so this message was not sent. It said: {message}")
+            }
+            Unanswered::Stopped => connection.adapter.stopped(Some(NOT_SENT.to_owned())).await,
+            Unanswered::Interrupted => "Interrupted before this message was sent.".to_owned(),
+            Unanswered::Unfollowable => UNFOLLOWABLE.to_owned(),
+        })
+    }
+
+    /// Reports the turn that answers the prompt `prompt` until Antigravity answers it, which keeps `agy` for the
+    /// next turn, or `agy` stops, passing on the user's interrupt and answers. Until then `agy` is this future's
+    /// alone, so that dropping the future ends it.
+    async fn follow(
+        &mut self,
+        mut connection: Connection,
+        prompt: i64,
+        kept: bool,
+        turn: &mut Turn,
+    ) -> Result<(), TurnFailed> {
+        let mut translator = Translator::new(&connection.session);
+        let mut items = HashMap::new();
+        // Whether Antigravity has begun to answer, and so has taken the message.
+        let mut taken = false;
+        loop {
+            let line = tokio::select! {
+                line = connection.adapter.line() => line,
+                action = turn.from_user() => {
+                    let _ = action;
+                    continue;
+                }
+            };
+            let Ok(Some(line)) = line else {
+                let reported = if taken { STOPPED } else { UNANSWERED };
+                let why = connection.adapter.stopped(Some(reported.to_owned())).await;
+                // What a kept `agy` wrote to its stderr may be about the turn before.
+                return Err(TurnFailed(if kept && !taken { UNANSWERED.to_owned() } else { why }));
+            };
+            match connection.calls.read(&line) {
+                Ok(Incoming::Answer { id, outcome, .. }) if id == prompt => {
+                    self.connection = Some(connection);
+                    let ended = match outcome {
+                        Ok(result) => translate::turn_ended(&result).map_err(|why| {
+                            if why == translate::UNKNOWN_REASON {
+                                eprintln!("nullcoded: Antigravity ended a turn for a reason Null Code does not know");
+                            }
+                            TurnFailed(why.to_owned())
+                        }),
+                        Err(Refusal { code: ErrorCode::AuthRequired, .. }) => Err(TurnFailed(SIGN_IN.to_owned())),
+                        Err(Refusal { message, .. }) => Err(TurnFailed(format!("Antigravity failed: {message}"))),
+                    };
+                    // What streamed of a turn that did not end well never finished, and fails with it.
+                    if ended.is_ok() {
+                        apply(translator.end(), turn, &mut items, &mut taken).await;
+                    }
+                    return ended;
+                }
+                Ok(Incoming::Notification { method, params }) if method == "session/update" => {
+                    apply(translator.update(params.as_deref()), turn, &mut items, &mut taken).await;
+                }
+                Ok(Incoming::Notification { .. }) => {
+                    eprintln!("nullcoded: skipped a notification from Antigravity of a method Null Code does not know");
+                }
+                Ok(Incoming::Request { id, method, .. }) if method == "session/request_permission" => {
+                    eprintln!("nullcoded: answered as cancelled a permission request, which Null Code cannot yet ask");
+                    connection.adapter.send(&rpc::reply(id, cancelled()));
+                }
+                Ok(Incoming::Request { id, .. }) => {
+                    eprintln!("nullcoded: refused a request of Antigravity's for a method Null Code does not serve");
+                    connection.adapter.send(&rpc::refuse(id));
+                }
+                Ok(Incoming::Answer { .. } | Incoming::Stray) => {
+                    eprintln!("nullcoded: skipped an answer from Antigravity to no call Null Code awaits");
+                }
+                Err(Unreadable) => {
+                    eprintln!("nullcoded: skipped a line from Antigravity that is not a JSON-RPC message");
+                }
+            }
+        }
+    }
+}
+
+/// Makes the changes to the turn that `steps` call for, noting in `taken` whether any answers the message.
+async fn apply(steps: Vec<Step>, turn: &mut Turn, items: &mut HashMap<Key, OpenItem>, taken: &mut bool) {
+    for step in steps {
+        *taken |= step.answers();
+        match step {
+            Step::Start { key, kind, text } => {
+                items.insert(key, turn.start_item(kind, &text));
+            }
+            Step::Append { key, text } => {
+                if let Some(item) = items.get(&key) {
+                    turn.append(item, &text);
+                }
+            }
+            Step::Complete { key } => {
+                if let Some(item) = items.remove(&key) {
+                    turn.complete(item);
+                }
+            }
+            Step::Fail { key } => {
+                if let Some(item) = items.remove(&key) {
+                    turn.fail(item);
+                }
+            }
+            Step::Attach { key, media_type, content } => {
+                if let Some(item) = items.get(&key)
+                    && let Err(error) = turn.attach(item, &media_type, content).await
+                {
+                    let missing = format!("The daemon could not keep this {media_type}: {error}");
+                    let _ = turn.attach(item, "text/plain", missing.into_bytes()).await;
+                }
+            }
+            Step::Skipped(what) => eprintln!("nullcoded: skipped {what} from Antigravity"),
+        }
+    }
+}
+
+impl Agent for AntigravityAgent {
+    fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        Box::pin(async move {
+            // Antigravity starts no turn by itself, so the thread never hands it one.
+            let Start::Message(text) = start else {
+                return Ok(());
+            };
+            let (connection, prompt, kept) = self.deliver(text, turn).await?;
+            self.follow(connection, prompt, kept, turn).await
+        })
+    }
+}

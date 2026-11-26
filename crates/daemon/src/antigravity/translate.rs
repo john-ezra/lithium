@@ -1,0 +1,560 @@
+//! Reads what Antigravity writes: its answers to the calls that open a session and end a turn, and what it tells of
+//! a turn, its `session/update` notifications, which become the changes to the turn they
+//! stand for. It depends on nothing but what it is given, so a recorded session replays exactly.
+//!
+//! The protocol's own types for these messages are strict: an update of a kind, or with a field, newer than the
+//! version Null Code was built with would fail to read whole. So they are read here with types of this module's own,
+//! which read only what Null Code uses and pass over the rest, a part at a time.
+
+use nullcode_protocol::ItemKind;
+use serde::Deserialize;
+use serde::de::{Deserializer, IgnoredAny};
+use serde_json::value::RawValue;
+use std::collections::HashMap;
+
+/// Names an item of the turn being translated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Key(u64);
+
+/// One change to the turn, in the order the messages call for them.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    Start {
+        key: Key,
+        kind: ItemKind,
+        text: String,
+    },
+    Append {
+        key: Key,
+        text: String,
+    },
+    Complete {
+        key: Key,
+    },
+    Fail {
+        key: Key,
+    },
+    /// Content for the item, such as what a tool returned.
+    Attach {
+        key: Key,
+        media_type: String,
+        content: Vec<u8>,
+    },
+    /// Part of a message was passed over: where it was and how it failed, never what it held.
+    Skipped(String),
+}
+
+impl Step {
+    /// Whether the step can only come in answer to the message the turn is for.
+    pub(crate) fn answers(&self) -> bool {
+        !matches!(self, Step::Skipped(_))
+    }
+}
+
+/// The translation of one turn in the session `session`: feed it each update and request, in order.
+pub(crate) struct Translator {
+    session: String,
+    /// The text or thinking streaming now, if any.
+    streaming: Option<Shown>,
+    /// The turn's tool calls that have not ended, by Antigravity's id for each.
+    calls: HashMap<String, Call>,
+    keys: u64,
+}
+
+struct Call {
+    key: Key,
+    /// What the call has returned so far, which each update that carries content replaces.
+    content: Vec<(String, Vec<u8>)>,
+}
+
+/// Text or thinking as far as it has streamed. It becomes an item only once it holds more than whitespace.
+struct Shown {
+    kind: ItemKind,
+    text: String,
+    item: Option<Key>,
+}
+
+/// What a call reads as when Antigravity gives it no title.
+const UNTITLED: &str = "Tool call";
+
+impl Translator {
+    pub(crate) fn new(session: &str) -> Self {
+        Self { session: session.to_owned(), streaming: None, calls: HashMap::new(), keys: 0 }
+    }
+
+    fn key(&mut self) -> Key {
+        self.keys += 1;
+        Key(self.keys)
+    }
+
+    /// The steps the parameters of a `session/update` notification call for.
+    pub(crate) fn update(&mut self, params: Option<&RawValue>) -> Vec<Step> {
+        let mut steps = Vec::new();
+        let Some(Ok(params)) = params.map(|params| serde_json::from_str::<UpdateParams>(params.get())) else {
+            steps.push(Step::Skipped("an update that is not of the expected shape".to_owned()));
+            return steps;
+        };
+        if params.session_id != self.session {
+            steps.push(Step::Skipped("an update for another session".to_owned()));
+            return steps;
+        }
+        let update = match serde_json::from_str::<SessionUpdate>(params.update.get()) {
+            Ok(update) => update,
+            Err(_) => {
+                steps.push(Step::Skipped("an update of a known kind that is not of the expected shape".to_owned()));
+                return steps;
+            }
+        };
+        match update {
+            SessionUpdate::AgentMessageChunk { content } => self.chunk(ItemKind::AssistantText, content, &mut steps),
+            SessionUpdate::AgentThoughtChunk { content } => self.chunk(ItemKind::Thinking, content, &mut steps),
+            SessionUpdate::ToolCall(call) => {
+                self.end_streaming(&mut steps);
+                self.call(call, &mut steps);
+            }
+            SessionUpdate::ToolCallUpdate(call) => {
+                if !self.calls.contains_key(&call.id) {
+                    self.end_streaming(&mut steps);
+                }
+                self.call(call, &mut steps);
+            }
+            SessionUpdate::Unknown => {
+                steps.push(Step::Skipped("an update of a kind Null Code does not know".to_owned()))
+            }
+            // Each says something of the session that the conversation does not show.
+            SessionUpdate::UserMessageChunk
+            | SessionUpdate::Plan
+            | SessionUpdate::AvailableCommandsUpdate
+            | SessionUpdate::CurrentModeUpdate
+            | SessionUpdate::ConfigOptionUpdate
+            | SessionUpdate::SessionInfoUpdate
+            | SessionUpdate::UsageUpdate => {}
+        }
+        steps
+    }
+
+    fn chunk(&mut self, kind: ItemKind, content: Block, steps: &mut Vec<Step>) {
+        let Block::Text { text } = content else {
+            steps.push(Step::Skipped("a piece of a reply that is not text".to_owned()));
+            return;
+        };
+        if self.streaming.as_ref().is_some_and(|shown| shown.kind != kind) {
+            self.end_streaming(steps);
+        }
+        let shown = self.streaming.get_or_insert_with(|| Shown { kind, text: String::new(), item: None });
+        if text.is_empty() {
+            return;
+        }
+        shown.text.push_str(&text);
+        match shown.item {
+            Some(key) => steps.push(Step::Append { key, text }),
+            None if !shown.text.trim().is_empty() => {
+                self.keys += 1;
+                let key = Key(self.keys);
+                shown.item = Some(key);
+                steps.push(Step::Start { key, kind, text: shown.text.clone() });
+            }
+            None => {}
+        }
+    }
+
+    fn end_streaming(&mut self, steps: &mut Vec<Step>) {
+        if let Some(Shown { item: Some(key), .. }) = self.streaming.take() {
+            steps.push(Step::Complete { key });
+        }
+    }
+
+    /// A call starts the first time Antigravity tells of it, and ends, with what it returned, once it says the call
+    /// completed or failed.
+    fn call(&mut self, update: CallUpdate, steps: &mut Vec<Step>) {
+        let content = update.content.map(|content| parts(content, steps));
+        if !self.calls.contains_key(&update.id) {
+            let key = self.key();
+            let title = update.title.filter(|title| !title.trim().is_empty()).unwrap_or_else(|| UNTITLED.to_owned());
+            steps.push(Step::Start { key, kind: ItemKind::ToolCall, text: title });
+            self.calls.insert(update.id.clone(), Call { key, content: Vec::new() });
+        }
+        let call = self.calls.get_mut(&update.id).expect("the call was just started if it was not already");
+        if let Some(content) = content {
+            call.content = content;
+        }
+        let failed = match update.status {
+            Some(Status::Completed) => false,
+            Some(Status::Failed) => true,
+            _ => return,
+        };
+        let Call { key, content, .. } = self.calls.remove(&update.id).expect("the call is held");
+        for (media_type, content) in content {
+            steps.push(Step::Attach { key, media_type, content });
+        }
+        steps.push(if failed { Step::Fail { key } } else { Step::Complete { key } });
+    }
+
+    /// Ends the text or thinking streaming as the turn ends.
+    pub(crate) fn end(&mut self) -> Vec<Step> {
+        let mut steps = Vec::new();
+        self.end_streaming(&mut steps);
+        steps
+    }
+}
+
+/// What a tool returned, as content for its item, each part that could not be read said to be skipped.
+fn parts(content: Each<ToolContent>, steps: &mut Vec<Step>) -> Vec<(String, Vec<u8>)> {
+    let mut parts = Vec::new();
+    for (number, part) in content.0.into_iter().enumerate() {
+        let part = match part {
+            Maybe::Expected(ToolContent::Content { content: Block::Text { text } }) => ("text/plain".to_owned(), text),
+            Maybe::Expected(ToolContent::Diff { path, new_text }) => {
+                ("text/plain".to_owned(), format!("The new text of {path}:\n{new_text}"))
+            }
+            // A terminal is one Null Code does not offer, and an image or resource is not yet shown.
+            Maybe::Expected(ToolContent::Content { content: Block::Other } | ToolContent::Other) => continue,
+            Maybe::Unexpected(_) => {
+                let number = number + 1;
+                steps.push(Step::Skipped(format!(
+                    "part {number} of what a tool returned, which is not of the expected shape"
+                )));
+                continue;
+            }
+        };
+        if !part.1.is_empty() {
+            parts.push((part.0, part.1.into_bytes()));
+        }
+    }
+    parts
+}
+
+/// What Antigravity said, in answer to `initialize`, of how it speaks the protocol.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Agreed {
+    /// The version of the protocol it speaks.
+    pub version: u64,
+}
+
+/// What the result of `initialize` says, or `None` if it does not say which version of the protocol Antigravity
+/// speaks.
+pub(crate) fn initialized(result: &RawValue) -> Option<Agreed> {
+    let answer: InitializeAnswer = serde_json::from_str(result.get()).ok()?;
+    Some(Agreed { version: answer.protocol_version })
+}
+
+/// The session the result of `session/new` names, if it names one.
+pub(crate) fn opened(result: &RawValue) -> Option<String> {
+    Some(serde_json::from_str::<NewSessionAnswer>(result.get()).ok()?.session_id).filter(|id| !id.is_empty())
+}
+
+/// Why a turn ended, when Antigravity gives a reason Null Code does not know, or none.
+pub(crate) const UNKNOWN_REASON: &str = "Antigravity ended the turn for a reason Null Code does not know.";
+
+/// How the turn whose prompt has the result `result` ended: well, or else why not, in words for the user.
+pub(crate) fn turn_ended(result: &RawValue) -> Result<(), &'static str> {
+    let reason = serde_json::from_str::<PromptAnswer>(result.get()).ok().and_then(|answer| answer.stop_reason);
+    match reason.as_deref() {
+        Some("end_turn") => Ok(()),
+        Some("cancelled") => Err("Antigravity cancelled the turn."),
+        Some("max_tokens") => Err("Antigravity ended the turn because its reply reached the longest it may be."),
+        Some("max_turn_requests") => {
+            Err("Antigravity ended the turn because it reached the most requests a turn may make.")
+        }
+        Some("refusal") => Err("Antigravity refused to go on with the turn."),
+        _ => Err(UNKNOWN_REASON),
+    }
+}
+
+// The parts of Antigravity's messages this module reads. Every other field and kind is left unread.
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InitializeAnswer {
+    protocol_version: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NewSessionAnswer {
+    session_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PromptAnswer {
+    #[serde(default, deserialize_with = "lenient")]
+    stop_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateParams {
+    session_id: String,
+    update: Box<RawValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "sessionUpdate", rename_all = "snake_case")]
+enum SessionUpdate {
+    AgentMessageChunk {
+        content: Block,
+    },
+    AgentThoughtChunk {
+        content: Block,
+    },
+    ToolCall(CallUpdate),
+    ToolCallUpdate(CallUpdate),
+    UserMessageChunk,
+    Plan,
+    AvailableCommandsUpdate,
+    CurrentModeUpdate,
+    ConfigOptionUpdate,
+    SessionInfoUpdate,
+    UsageUpdate,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CallUpdate {
+    #[serde(rename = "toolCallId")]
+    id: String,
+    #[serde(default, deserialize_with = "lenient")]
+    title: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    status: Option<Status>,
+    #[serde(default)]
+    content: Option<Each<ToolContent>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Completed,
+    Failed,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Block {
+    Text {
+        text: String,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ToolContent {
+    Content {
+        content: Block,
+    },
+    Diff {
+        path: String,
+        #[serde(rename = "newText")]
+        new_text: String,
+    },
+    #[serde(other)]
+    Other,
+}
+
+/// A list read item by item, so that an item of a shape the types do not expect costs only itself.
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct Each<T>(Vec<Maybe<T>>);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Maybe<T> {
+    Expected(T),
+    Unexpected(#[allow(dead_code, reason = "read only to tell it from what is expected")] IgnoredAny),
+}
+
+/// A value of the shape `T`, or else `None`, as for a value that is missing.
+fn lenient<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+    Ok(match Option::<Maybe<T>>::deserialize(deserializer)? {
+        Some(Maybe::Expected(value)) => Some(value),
+        Some(Maybe::Unexpected(_)) | None => None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn raw(value: &Value) -> Box<RawValue> {
+        RawValue::from_string(value.to_string()).unwrap()
+    }
+
+    fn update(update: Value) -> Box<RawValue> {
+        raw(&json!({"sessionId": "s", "update": update}))
+    }
+
+    fn read_all(updates: &[Value]) -> Vec<Step> {
+        let mut translator = Translator::new("s");
+        updates.iter().flat_map(|value| translator.update(Some(&update(value.clone())))).collect()
+    }
+
+    fn chunk(kind: &str, text: &str) -> Value {
+        json!({"sessionUpdate": kind, "content": {"type": "text", "text": text}})
+    }
+
+    fn start(key: u64, kind: ItemKind, text: &str) -> Step {
+        Step::Start { key: Key(key), kind, text: text.to_owned() }
+    }
+
+    /// Pieces of one kind make one item, a piece of the other kind or a new tool call ends it, and no item is ever
+    /// only whitespace.
+    #[test]
+    fn pieces_of_a_kind_stream_into_one_item_until_another_kind_or_a_call_comes() {
+        let steps = read_all(&[
+            chunk("agent_thought_chunk", "Thinking"),
+            chunk("agent_message_chunk", "\n"),
+            chunk("agent_message_chunk", "Ran "),
+            chunk("agent_message_chunk", "it."),
+            json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "ls", "status": "in_progress"}),
+            chunk("agent_message_chunk", "  "),
+        ]);
+
+        assert_eq!(
+            steps,
+            [
+                start(1, ItemKind::Thinking, "Thinking"),
+                Step::Complete { key: Key(1) },
+                start(2, ItemKind::AssistantText, "\nRan "),
+                Step::Append { key: Key(2), text: "it.".to_owned() },
+                Step::Complete { key: Key(2) },
+                start(3, ItemKind::ToolCall, "ls"),
+            ]
+        );
+    }
+
+    /// Antigravity's update of a call does not interrupt the reply streaming beside it, as when a call that waits on
+    /// a timer completes while the reply goes on.
+    #[test]
+    fn an_update_of_a_call_leaves_the_reply_streaming_and_a_call_ends_with_what_it_returned_last() {
+        let call = |status: &str, text: &str| {
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "c", "status": status,
+                "content": [{"type": "content", "content": {"type": "text", "text": text}}]})
+        };
+        let steps = read_all(&[
+            json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "Run schedule", "status": "in_progress"}),
+            chunk("agent_message_chunk", "Scheduled"),
+            call("in_progress", "waiting"),
+            call("completed", "done"),
+            chunk("agent_message_chunk", " tick"),
+        ]);
+
+        assert_eq!(
+            steps,
+            [
+                start(1, ItemKind::ToolCall, "Run schedule"),
+                start(2, ItemKind::AssistantText, "Scheduled"),
+                Step::Attach { key: Key(1), media_type: "text/plain".to_owned(), content: b"done".to_vec() },
+                Step::Complete { key: Key(1) },
+                Step::Append { key: Key(2), text: " tick".to_owned() },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_call_that_failed_fails_with_why_and_one_with_no_title_still_shows() {
+        let steps = read_all(&[
+            json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": " ", "status": "pending"}),
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "c", "status": "failed",
+                "content": [{"type": "content", "content": {"type": "text", "text": "denied"}},
+                    {"type": "diff", "path": "/x", "newText": "new"}, {"type": "terminal", "terminalId": "t"}]}),
+        ]);
+
+        assert_eq!(
+            steps,
+            [
+                start(1, ItemKind::ToolCall, UNTITLED),
+                Step::Attach { key: Key(1), media_type: "text/plain".to_owned(), content: b"denied".to_vec() },
+                Step::Attach {
+                    key: Key(1),
+                    media_type: "text/plain".to_owned(),
+                    content: b"The new text of /x:\nnew".to_vec()
+                },
+                Step::Fail { key: Key(1) },
+            ]
+        );
+    }
+
+    /// A newer Antigravity may send an update of a kind, or a part of a shape, that this version does not know. That
+    /// one is passed over and said to be, by where it was, never by what it held, and everything else is still read.
+    #[test]
+    fn what_cannot_be_read_is_passed_over_by_itself_and_said_to_be_without_quoting_it() {
+        let steps = read_all(&[
+            json!({"sessionUpdate": "made_up_update", "text": "MARKER-7Q"}),
+            json!({"sessionUpdate": "agent_message_chunk", "content": "MARKER-7Q"}),
+            json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "ls", "status": "completed",
+                "content": [{"type": "content", "content": "MARKER-7Q"}, {"type": "content", "content": {"type": "text", "text": "kept"}}]}),
+            json!({"sessionUpdate": "usage_update", "used": 1, "size": 2}),
+        ]);
+
+        let skipped: Vec<_> = steps
+            .iter()
+            .filter_map(|step| if let Step::Skipped(what) = step { Some(what.as_str()) } else { None })
+            .collect();
+        assert_eq!(
+            skipped,
+            [
+                "an update of a kind Null Code does not know",
+                "an update of a known kind that is not of the expected shape",
+                "part 1 of what a tool returned, which is not of the expected shape",
+            ]
+        );
+        assert!(!format!("{steps:?}").contains("MARKER"), "{steps:?}");
+        assert!(steps.contains(&Step::Attach {
+            key: Key(1),
+            media_type: "text/plain".to_owned(),
+            content: b"kept".to_vec()
+        }));
+        assert_eq!(steps.last(), Some(&Step::Complete { key: Key(1) }));
+    }
+
+    #[test]
+    fn an_update_for_another_session_changes_nothing() {
+        let mut translator = Translator::new("s");
+        let other = raw(&json!({"sessionId": "t", "update": chunk("agent_message_chunk", "Hi")}));
+
+        assert_eq!(translator.update(Some(&other)), [Step::Skipped("an update for another session".to_owned())]);
+    }
+
+    /// How Antigravity speaks the protocol is read as far as Null Code needs it, whatever else the answer holds.
+    #[test]
+    fn the_answer_to_initialize_says_the_version_or_else_nothing() {
+        let read = |answer: Value| initialized(&raw(&answer));
+
+        let resumes = json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true,
+            "sessionCapabilities": {"resume": {}, "made_up": 7}}, "authMethods": [{"made": "up"}]});
+        assert_eq!(read(resumes), Some(Agreed { version: 1 }));
+        let odd = json!({"protocolVersion": 2, "agentCapabilities": {"loadSession": "yes", "sessionCapabilities": 7}});
+        assert_eq!(read(odd), Some(Agreed { version: 2 }));
+        assert_eq!(read(json!({"protocolVersion": "1"})), None);
+        assert_eq!(read(json!({})), None);
+    }
+
+    #[test]
+    fn the_answer_to_session_new_names_the_session_or_else_nothing() {
+        assert_eq!(opened(&raw(&json!({"sessionId": "s", "models": {}}))), Some("s".to_owned()));
+        assert_eq!(opened(&raw(&json!({"sessionId": ""}))), None);
+        assert_eq!(opened(&raw(&json!({}))), None);
+    }
+
+    /// Only Antigravity saying the turn ended as it should is success: any other reason, one Null Code does not know,
+    /// or none, fails the turn, saying why.
+    #[test]
+    fn a_turn_ends_well_only_when_antigravity_says_it_ended_as_it_should() {
+        let ended = |answer: Value| turn_ended(&raw(&answer));
+
+        assert_eq!(ended(json!({"stopReason": "end_turn", "usage": {"totalTokens": 3}})), Ok(()));
+        assert_eq!(ended(json!({"stopReason": "cancelled"})), Err("Antigravity cancelled the turn."));
+        assert!(ended(json!({"stopReason": "max_tokens"})).is_err());
+        assert_eq!(ended(json!({"stopReason": "made_up"})), Err(UNKNOWN_REASON));
+        assert_eq!(ended(json!({"stopReason": 7})), Err(UNKNOWN_REASON));
+        assert_eq!(ended(json!({})), Err(UNKNOWN_REASON));
+    }
+}

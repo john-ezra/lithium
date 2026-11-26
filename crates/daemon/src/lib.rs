@@ -8,6 +8,7 @@
 //! never asks which one it holds.
 
 mod agent;
+mod antigravity;
 mod claude;
 mod connection;
 mod daemon;
@@ -17,6 +18,7 @@ mod test_agent;
 mod thread;
 
 pub use agent::{Agent, Constructor, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
+pub use antigravity::{Antigravity, AntigravityAgent};
 pub use claude::{Adapter, Claude, ClaudeAgent};
 pub use daemon::Agents;
 pub use socket::LocalSocket;
