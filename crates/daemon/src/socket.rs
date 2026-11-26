@@ -122,8 +122,10 @@ mod tests {
         for round in 0..300 {
             let path = directory.0.join(format!("{round}.sock"));
             DirBuilder::new().recursive(true).mode(0o700).create(&directory.0).unwrap();
-            // What a daemon that was killed leaves: a socket file nothing listens on.
-            drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+            // What a daemon that was killed leaves: a socket file nothing listens on. It never listened, since a
+            // process another test starts holds a copy of every descriptor until it runs its program, and would
+            // answer on a socket that had.
+            tokio::net::UnixSocket::new_stream().unwrap().bind(&path).unwrap();
             let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
             let binding: Vec<_> = (0..2)
                 .map(|_| {
