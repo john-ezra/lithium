@@ -265,7 +265,10 @@ impl ClaudeAgent {
                 line = adapter.line() => line,
                 action = turn.from_user() => {
                     let line = match action {
-                        FromUser::Interrupt => json!({"type": "interrupt"}),
+                        FromUser::Interrupt => {
+                            translator.interrupted();
+                            json!({"type": "interrupt"})
+                        }
                         FromUser::Answer { request, answer } => {
                             let Some((id, input)) = asked.remove(&request) else {
                                 continue;
