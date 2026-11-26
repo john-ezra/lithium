@@ -52,6 +52,7 @@ fn options(session: Option<&str>) -> Value {
         "systemPrompt": {"type": "preset", "preset": "claude_code"},
         "settingSources": ["user", "project", "local"],
         "permissionMode": "default",
+        "disallowedTools": ["AskUserQuestion"],
         "pathToClaudeCodeExecutable": PROGRAM,
     });
     if let Some(session) = session {

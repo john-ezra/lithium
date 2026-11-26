@@ -123,6 +123,8 @@ impl ClaudeAgent {
             "settingSources": ["user", "project", "local"],
             // Claude Code asks, through the adapter's permission callback, before whatever its settings do not allow.
             "permissionMode": "default",
+            // Null Code cannot yet put Claude's questions to the user, so Claude asks them in its reply instead.
+            "disallowedTools": ["AskUserQuestion"],
         });
         if let Some(program) = &self.claude.program {
             options["pathToClaudeCodeExecutable"] = json!(program);
@@ -338,6 +340,15 @@ mod tests {
     /// listed so that nothing ever tries.
     const DEBUGGING: &[&str] =
         &["debug", "debugFile", "extraArgs", "executableArgs", "stderr", "spawnClaudeCodeProcess"];
+
+    /// Allowed, a question to the user would come back to Claude unanswered, since Null Code cannot yet ask it, so
+    /// Claude is not given the tool, and asks in its reply instead.
+    #[test]
+    fn claude_is_not_given_the_tool_that_asks_the_user_questions() {
+        let options = printing_its_environment().agent(Path::new("/"), None).options();
+
+        assert_eq!(options["disallowedTools"], json!(["AskUserQuestion"]));
+    }
 
     #[test]
     fn no_option_that_would_turn_on_debug_output_is_set() {
