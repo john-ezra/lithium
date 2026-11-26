@@ -10,9 +10,8 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
 
-/// A connection to the daemon that has exchanged hellos and received the thread.
+/// A connection to the daemon that has exchanged hellos.
 pub struct Link {
-    thread: Thread,
     lines: Lines<BufReader<OwnedReadHalf>>,
     writer: OwnedWriteHalf,
 }
@@ -58,20 +57,29 @@ impl Link {
                 hello.protocol
             )));
         }
-        let DaemonMessage::Snapshot { thread } = decode(&next_line(&mut lines).await?)? else {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "the daemon did not open with the thread"));
-        };
-        Ok(Self { thread, lines, writer })
+        Ok(Self { lines, writer })
     }
 
-    /// Starts carrying messages on the current Tokio runtime and returns the thread the daemon sent. Each later
-    /// message from the daemon reaches `proxy` as a [`DaemonMessage`], and a [`Disconnected`] follows the last.
-    /// Messages given to the returned sender go to the daemon in order.
-    pub fn start(self, proxy: AppProxy) -> (Thread, mpsc::UnboundedSender<ClientMessage>) {
+    /// Starts a thread on the agent the daemon knows as `agent`, working in `folder`, an absolute path, and returns
+    /// it. The error says, for the user, why there is none.
+    pub async fn start(&mut self, agent: &str, folder: &str) -> io::Result<Thread> {
+        let start = ClientMessage::Start { agent: agent.to_owned(), folder: folder.to_owned() };
+        self.writer.write_all(&encode(&start)).await?;
+        match decode(&next_line(&mut self.lines).await?)? {
+            DaemonMessage::Started { thread } => Ok(thread),
+            DaemonMessage::Refused { reason } => Err(io::Error::other(format!("the daemon would not start: {reason}"))),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "the daemon did not answer the start")),
+        }
+    }
+
+    /// Starts carrying messages on the current Tokio runtime. Each later message from the daemon reaches `proxy`
+    /// as a [`DaemonMessage`], and a [`Disconnected`] follows the last. Messages given to the returned sender go to
+    /// the daemon in order.
+    pub fn carry(self, proxy: AppProxy) -> mpsc::UnboundedSender<ClientMessage> {
         let (outbox, queue) = mpsc::unbounded_channel();
         tokio::spawn(receive(self.lines, proxy));
         tokio::spawn(transmit(self.writer, queue));
-        (self.thread, outbox)
+        outbox
     }
 }
 

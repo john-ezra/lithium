@@ -1,5 +1,5 @@
 use nullcode_protocol::local_socket_path;
-use nullcoded::{LocalSocket, TestAgent, serve};
+use nullcoded::{Agents, LocalSocket, TestAgent, serve};
 use std::process::ExitCode;
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -20,10 +20,15 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     tokio::select! {
-        never = serve(socket, Box::new(TestAgent::default())) => match never {},
+        never = serve(socket, agents()) => match never {},
         _ = interrupt.recv() => {}
         _ = terminate.recv() => {}
     }
     eprintln!("nullcoded: stopped");
     ExitCode::SUCCESS
+}
+
+/// The agents a client can start threads on, by name. Each provider is registered here and nowhere else.
+fn agents() -> Agents {
+    Agents::new().register("test", |_| Box::new(TestAgent::default()))
 }

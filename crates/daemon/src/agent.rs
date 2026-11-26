@@ -3,8 +3,11 @@
 use crate::thread::Record;
 use nullcode_protocol::{ItemId, ItemKind, ThreadEvent};
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 
 /// An agent that answers a thread's messages. The thread runs one turn at a time and never asks which agent it
 /// holds.
@@ -13,11 +16,37 @@ pub trait Agent: Send + 'static {
     fn name(&self) -> &str;
 
     /// Answers `prompt`, reporting each item of the answer through `turn` as it happens. The turn completes when
-    /// the returned future does, and any item still open then is completed with it.
+    /// the returned future does, and any item still open then is completed with it. A turn that fails, or whose
+    /// future panics, ends with the reason shown in the conversation, and the agent is given the next message as
+    /// usual.
     fn run_turn<'a>(&'a mut self, prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a>;
 }
 
-pub type TurnFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+pub type TurnFuture<'a> = Pin<Box<dyn Future<Output = Result<(), TurnFailed>> + Send + 'a>>;
+
+/// Makes an agent for a thread whose agent works in the given folder, an absolute path.
+pub type Constructor = Box<dyn Fn(&Path) -> Box<dyn Agent> + Send + Sync>;
+
+/// Why a turn ended in failure, in words for the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnFailed(pub String);
+
+/// Runs `agent`'s turn, and fails it if the agent panics.
+pub(crate) async fn run_turn(agent: &mut dyn Agent, prompt: &str, turn: &mut Turn) -> Result<(), TurnFailed> {
+    let mut future = agent.run_turn(prompt, turn);
+    // The future is dropped unpolled after a panic, and only the turn, which fails, sees what it left behind.
+    std::future::poll_fn(|context| {
+        std::panic::catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(context))).unwrap_or_else(|panic| {
+            let message = match (panic.downcast_ref::<&str>(), panic.downcast_ref::<String>()) {
+                (Some(message), _) => message,
+                (None, Some(message)) => message.as_str(),
+                (None, None) => "it panicked",
+            };
+            Poll::Ready(Err(TurnFailed(format!("The agent failed unexpectedly: {message}"))))
+        })
+    })
+    .await
+}
 
 /// A turn in progress. Each report reaches the thread's record and every client as it is made.
 pub struct Turn {
@@ -34,8 +63,9 @@ impl Turn {
         Self { record, open: Vec::new() }
     }
 
-    pub fn start_item(&mut self, kind: ItemKind) -> OpenItem {
-        let id = self.record.start_item(kind, String::new());
+    /// Starts an item that holds `text` so far.
+    pub fn start_item(&mut self, kind: ItemKind, text: &str) -> OpenItem {
+        let id = self.record.start_item(kind, text.to_owned());
         self.open.push(id);
         OpenItem(id)
     }
@@ -44,15 +74,32 @@ impl Turn {
         self.record.publish(ThreadEvent::TextAppended { item: item.0, text: text.to_owned() });
     }
 
-    pub fn complete(&mut self, item: OpenItem) {
-        self.open.retain(|id| *id != item.0);
-        self.record.publish(ThreadEvent::ItemCompleted { item: item.0 });
+    pub fn complete(&mut self, OpenItem(item): OpenItem) {
+        self.close(item, ThreadEvent::ItemCompleted { item });
     }
 
-    /// Completes the items the agent left open.
-    pub(crate) fn finish(self) {
+    /// Completes the item as one that ended in failure.
+    pub fn fail(&mut self, OpenItem(item): OpenItem) {
+        self.close(item, ThreadEvent::ItemFailed { item });
+    }
+
+    fn close(&mut self, item: ItemId, event: ThreadEvent) {
+        self.open.retain(|id| *id != item);
+        self.record.publish(event);
+    }
+
+    /// Ends the turn as `outcome` says. The items the agent left open are completed, and those of a failed turn
+    /// fail with it, since they never finished; a failure then says why in an item of its own.
+    pub(crate) fn finish(self, outcome: Result<(), TurnFailed>) {
         for item in self.open {
-            self.record.publish(ThreadEvent::ItemCompleted { item });
+            self.record.publish(match outcome {
+                Ok(()) => ThreadEvent::ItemCompleted { item },
+                Err(_) => ThreadEvent::ItemFailed { item },
+            });
+        }
+        if let Err(TurnFailed(reason)) = outcome {
+            let failure = self.record.start_item(ItemKind::Failure, reason);
+            self.record.publish(ThreadEvent::ItemCompleted { item: failure });
         }
     }
 }

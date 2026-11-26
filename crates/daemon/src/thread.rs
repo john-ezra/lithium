@@ -1,4 +1,4 @@
-use crate::agent::{Agent, Turn};
+use crate::agent::{self, Agent, Turn};
 use nullcode_protocol::{ItemId, ItemKind, Thread as Snapshot, ThreadEvent, ThreadId};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{broadcast, mpsc};
@@ -14,10 +14,10 @@ pub struct Thread {
 }
 
 impl Thread {
-    /// Starts answering the thread's messages with `agent`. Must be called inside a Tokio runtime; the agent runs
-    /// until the thread is dropped.
-    pub fn start(id: ThreadId, agent: Box<dyn Agent>) -> Self {
-        let record = Arc::new(Record::new(Snapshot::new(id, agent.name())));
+    /// Starts answering the thread's messages with `agent`, which works in `folder`. Must be called inside a Tokio
+    /// runtime; the agent runs until the thread is dropped.
+    pub fn start(id: ThreadId, agent: Box<dyn Agent>, folder: String) -> Self {
+        let record = Arc::new(Record::new(Snapshot::new(id, agent.name(), folder)));
         let (prompts, queue) = mpsc::unbounded_channel();
         tokio::spawn(answer(record.clone(), agent, queue));
         Self { id, record, prompts }
@@ -34,7 +34,7 @@ impl Thread {
 
     /// Queues the user's message. Its turn starts once the turns before it complete.
     pub fn send(&self, text: String) {
-        // Fails only once the agent has panicked, which ended its task and was reported on stderr.
+        // Fails only once the runtime is shutting down, which ends the thread's task.
         let _ = self.prompts.send(text);
     }
 }
@@ -45,8 +45,8 @@ async fn answer(record: Arc<Record>, mut agent: Box<dyn Agent>, mut prompts: mps
         let message = record.start_item(ItemKind::UserMessage, prompt.clone());
         record.publish(ThreadEvent::ItemCompleted { item: message });
         let mut turn = Turn::new(record.clone());
-        agent.run_turn(&prompt, &mut turn).await;
-        turn.finish();
+        let outcome = agent::run_turn(agent.as_mut(), &prompt, &mut turn).await;
+        turn.finish(outcome);
         record.publish(ThreadEvent::TurnCompleted);
     }
 }

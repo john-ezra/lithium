@@ -2,14 +2,14 @@
 
 Null Code runs coding agents across one person's machines and shows them in a terminal interface. A daemon on each machine owns that machine's agents, state, worktrees, and terminals, and the interface is a client of it.
 
-Null Code is a working name. Today the daemon serves one thread answered by a built-in test agent, which replies to every message with the same text, streamed in pieces.
+Null Code is a working name. Today the interface starts a thread on an agent the daemon knows by name, working in a folder, and holds a conversation with it. The daemon knows one agent so far: `test`, a built-in test agent that replies to every message with the same text, streamed in pieces.
 
 ## Layout
 
 The repository is one Cargo workspace with three crates.
 
 - `crates/protocol` (`nullcode-protocol`) holds the messages the daemon and its clients exchange and how they are framed: one JSON message per line, each side opening with a hello that names its protocol version. It opens no sockets, so another transport can carry the same lines. The crate's documentation describes the conversation in full.
-- `crates/daemon` (`nullcoded`) serves threads over a local Unix socket. Each agent sits behind one `Agent` interface and reports a turn as items that start, receive appended text, and complete. The daemon applies every change to its record of the thread and hands the same change to each connected client, so a client holds a snapshot plus the changes since, never a full copy per update.
+- `crates/daemon` (`nullcoded`) serves threads over a local Unix socket. Each agent sits behind one `Agent` interface and reports a turn as items that start, receive appended text, and complete or fail; a turn that fails, or whose agent panics, ends with the reason in the conversation, and the thread takes the next message as usual. The daemon finds each agent by name in a table it is given at start, and applies every change to its record of the thread and hands the same change to each connected client, so a client holds a snapshot plus the changes since, never a full copy per update.
 - `crates/tui` (`nullcode`) is the terminal interface, built on OpenTUI. It depends on the protocol crate and on nothing else of the daemon's.
 
 ## Building
@@ -28,10 +28,10 @@ Start the daemon, then the interface in another terminal:
 
 ```sh
 cargo run --bin nullcoded
-cargo run --bin nullcode
+cargo run --bin nullcode -- --agent test
 ```
 
-They meet at `nullcode/nullcoded.sock` in `$XDG_RUNTIME_DIR`, or at `nullcode-<uid>/nullcoded.sock` in the temporary directory where that is unset. Set `NULLCODE_SOCKET` to use another path. Each side asks the kernel who is at the other end of the connection, and refuses anyone but the user's own account. In the interface, Enter sends a message, Shift+Enter or Alt+Enter starts a new line, and Ctrl+C quits.
+`nullcode [--agent <name>] [<folder>]` starts a thread on the agent the daemon knows as `<name>`, working in `<folder>`, the current directory unless given. They meet at `nullcode/nullcoded.sock` in `$XDG_RUNTIME_DIR`, or at `nullcode-<uid>/nullcoded.sock` in the temporary directory where that is unset. Set `NULLCODE_SOCKET` to use another path. Each side asks the kernel who is at the other end of the connection, and refuses anyone but the user's own account. In the interface, Enter sends a message, Shift+Enter or Alt+Enter starts a new line, and Ctrl+C quits.
 
 ## Checking
 

@@ -3,6 +3,7 @@
 use crate::link::Disconnected;
 use nullcode_protocol::{ClientMessage, DaemonMessage, ItemId, ItemKind, Thread, ThreadEvent, ThreadId};
 use opentui::prelude::*;
+use opentui::widget::MarkdownColors;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -39,6 +40,7 @@ pub fn build(app: &App, thread: Thread, mut send: impl FnMut(ClientMessage) + 's
     let screen = Rc::new(RefCell::new(Screen {
         thread: thread.id,
         agent: String::new(),
+        folder: String::new(),
         turn_running: false,
         disconnected: None,
         title,
@@ -55,7 +57,8 @@ pub fn build(app: &App, thread: Thread, mut send: impl FnMut(ClientMessage) + 's
             match message {
                 DaemonMessage::Snapshot { thread } => screen.show(cx.app(), thread.clone()),
                 DaemonMessage::Event { thread, event } if *thread == screen.thread => screen.apply(cx.app(), event),
-                DaemonMessage::Event { .. } => {}
+                // The link hands over the thread it started, and only that one's answers come later.
+                DaemonMessage::Event { .. } | DaemonMessage::Started { .. } | DaemonMessage::Refused { .. } => {}
             }
         }
     });
@@ -86,6 +89,7 @@ pub fn build(app: &App, thread: Thread, mut send: impl FnMut(ClientMessage) + 's
 struct Screen {
     thread: ThreadId,
     agent: String,
+    folder: String,
     turn_running: bool,
     /// Why the daemon is gone, once it is.
     disconnected: Option<String>,
@@ -96,14 +100,50 @@ struct Screen {
     items: HashMap<ItemId, ItemView>,
 }
 
-/// The widget that shows one item: what a person typed exactly as typed, and agent text as Markdown.
+/// The widget that shows one item: what a person typed exactly as typed, agent text and thinking as Markdown,
+/// and a tool call or a failure as plain lines marked by how they stand.
 enum ItemView {
     Typed(Text),
     Markdown(Markdown),
+    Tool(ToolView),
+}
+
+/// A tool call: a mark for how it stands, what ran, and below that why it failed, if it did.
+struct ToolView {
+    widget: Text,
+    text: String,
+    theme: Theme,
+}
+
+enum Ending {
+    Completed,
+    Failed,
+}
+
+impl ToolView {
+    fn new(app: &App, text: &str, ending: Option<Ending>) -> Self {
+        let view = Self { widget: Text::new(app, ""), text: text.to_owned(), theme: app.theme() };
+        view.draw(ending);
+        view
+    }
+
+    fn draw(&self, ending: Option<Ending>) {
+        let (mark, color) = match ending {
+            None => ("○", self.theme.muted),
+            Some(Ending::Completed) => ("✓", self.theme.success),
+            Some(Ending::Failed) => ("✗", self.theme.error),
+        };
+        let (call, reason) = self.text.split_once('\n').unwrap_or((&self.text, ""));
+        let mut spans = vec![mark.fg(color), format!(" {call}").into()];
+        if !reason.is_empty() {
+            spans.push(format!("\n  {}", reason.replace('\n', "\n  ")).fg(self.theme.error));
+        }
+        self.widget.set_text(spans);
+    }
 }
 
 impl ItemView {
-    fn append(&self, text: &str) {
+    fn append(&mut self, text: &str) {
         match self {
             Self::Typed(typed) => {
                 typed.set_text(typed.text() + text);
@@ -111,12 +151,20 @@ impl ItemView {
             Self::Markdown(markdown) => {
                 markdown.append(text);
             }
+            Self::Tool(tool) => {
+                tool.text.push_str(text);
+                tool.draw(None);
+            }
         }
     }
 
-    fn complete(&self) {
-        if let Self::Markdown(markdown) = self {
-            markdown.streaming(false);
+    fn end(&self, ending: Ending) {
+        match self {
+            Self::Typed(_) => {}
+            Self::Markdown(markdown) => {
+                markdown.streaming(false);
+            }
+            Self::Tool(tool) => tool.draw(Some(ending)),
         }
     }
 }
@@ -126,11 +174,17 @@ impl Screen {
     fn show(&mut self, app: &App, thread: Thread) {
         self.thread = thread.id;
         self.agent = thread.agent;
+        self.folder = thread.folder;
         self.turn_running = thread.turn_running;
         self.conversation.clear();
         self.items.clear();
         for item in thread.items {
-            self.add_item(app, item.id, item.kind, &item.text, item.complete);
+            let ending = match (item.complete, item.failed) {
+                (false, _) => None,
+                (true, false) => Some(Ending::Completed),
+                (true, true) => Some(Ending::Failed),
+            };
+            self.add_item(app, item.id, item.kind, &item.text, ending);
         }
         self.refresh_bar();
     }
@@ -141,50 +195,74 @@ impl Screen {
                 self.turn_running = matches!(event, ThreadEvent::TurnStarted);
                 self.refresh_bar();
             }
-            ThreadEvent::ItemStarted { item, kind, text } => self.add_item(app, *item, *kind, text, false),
+            ThreadEvent::ItemStarted { item, kind, text } => self.add_item(app, *item, *kind, text, None),
             ThreadEvent::TextAppended { item, text } => {
-                if let Some(view) = self.items.get(item) {
+                if let Some(view) = self.items.get_mut(item) {
                     view.append(text);
                 }
             }
             ThreadEvent::ItemCompleted { item } => {
                 if let Some(view) = self.items.get(item) {
-                    view.complete();
+                    view.end(Ending::Completed);
+                }
+            }
+            ThreadEvent::ItemFailed { item } => {
+                if let Some(view) = self.items.get(item) {
+                    view.end(Ending::Failed);
                 }
             }
         }
     }
 
-    fn add_item(&mut self, app: &App, id: ItemId, kind: ItemKind, text: &str, complete: bool) {
+    fn add_item(&mut self, app: &App, id: ItemId, kind: ItemKind, text: &str, ending: Option<Ending>) {
+        let theme = app.theme();
         let view = match kind {
             ItemKind::UserMessage => {
                 let typed = Text::new(app, text);
-                let quote = View::new(app)
-                    .border(BorderStyle::Heavy)
-                    .border_sides(Sides::LEFT)
-                    .border_color(app.theme().accent)
-                    .padding_x(1)
-                    .child(&typed);
-                self.conversation.add(&quote);
+                self.conversation.add(&quote(app, theme.accent, &typed));
                 ItemView::Typed(typed)
             }
-            ItemKind::AssistantText => {
-                let markdown = Markdown::new(app).streaming(!complete).set_markdown(text);
+            ItemKind::AssistantText | ItemKind::Thinking => {
+                let markdown = Markdown::new(app).streaming(ending.is_none()).set_markdown(text);
+                if kind == ItemKind::Thinking {
+                    let muted = theme.muted;
+                    markdown.colors(MarkdownColors {
+                        text: muted,
+                        heading: muted,
+                        emphasis: muted,
+                        ..MarkdownColors::from_theme(&theme)
+                    });
+                }
                 self.conversation.add(&markdown);
                 ItemView::Markdown(markdown)
+            }
+            ItemKind::ToolCall => {
+                let tool = ToolView::new(app, text, ending);
+                self.conversation.add(&tool.widget);
+                ItemView::Tool(tool)
+            }
+            ItemKind::Failure => {
+                let failure = Text::new(app, format!("Turn failed: {text}")).fg(theme.error);
+                self.conversation.add(&quote(app, theme.error, &failure));
+                ItemView::Typed(failure)
             }
         };
         self.items.insert(id, view);
     }
 
     fn refresh_bar(&self) {
-        self.title.set_text(format!("Null Code · {}", self.agent));
+        self.title.set_text(format!("Null Code · {} · {}", self.agent, self.folder));
         self.status.set_text(match (&self.disconnected, self.turn_running) {
             (Some(reason), _) => format!("disconnected: {reason}"),
             (None, true) => "working".to_owned(),
             (None, false) => "idle".to_owned(),
         });
     }
+}
+
+/// `child` set off by a heavy line in `color` down its left side.
+fn quote(app: &App, color: Color, child: &Text) -> View {
+    View::new(app).border(BorderStyle::Heavy).border_sides(Sides::LEFT).border_color(color).padding_x(1).child(child)
 }
 
 #[cfg(test)]
@@ -201,18 +279,21 @@ mod tests {
         let thread = Thread {
             id: THREAD,
             agent: "Test agent".to_owned(),
+            folder: "/home/someone/project".to_owned(),
             items: vec![
                 Item {
                     id: ItemId(0),
                     kind: ItemKind::UserMessage,
                     text: "Earlier question".to_owned(),
                     complete: true,
+                    failed: false,
                 },
                 Item {
                     id: ItemId(1),
                     kind: ItemKind::AssistantText,
                     text: "Earlier answer".to_owned(),
                     complete: true,
+                    failed: false,
                 },
             ],
             turn_running: false,
@@ -283,6 +364,78 @@ mod tests {
         for text in typed {
             assert!(frame.contains(text), "{text:?} is not shown as typed:\n{frame}");
         }
+    }
+
+    fn started(id: u64, kind: ItemKind, text: &str) -> DaemonMessage {
+        event(ThreadEvent::ItemStarted { item: ItemId(id), kind, text: text.to_owned() })
+    }
+
+    #[test]
+    fn the_bar_names_the_agent_and_the_folder_it_works_in() {
+        let (app, _) = screen();
+
+        let frame = app.render().text();
+
+        let bar = frame.lines().next().unwrap();
+        assert!(bar.contains("Test agent") && bar.contains("/home/someone/project"), "{bar}");
+    }
+
+    #[test]
+    fn a_tool_call_shows_what_ran_and_then_how_it_ended() {
+        let (app, _) = screen();
+        let proxy = app.proxy();
+        for message in [
+            event(ThreadEvent::TurnStarted),
+            started(2, ItemKind::Thinking, "Reading the notes first."),
+            event(ThreadEvent::ItemCompleted { item: ItemId(2) }),
+            started(3, ItemKind::ToolCall, "Read /home/someone/project/notes.txt"),
+            started(4, ItemKind::ToolCall, "Bash rm -rf build"),
+        ] {
+            proxy.send(message).unwrap();
+        }
+
+        let running = app.render().text();
+        for message in [
+            event(ThreadEvent::ItemCompleted { item: ItemId(3) }),
+            event(ThreadEvent::TextAppended { item: ItemId(4), text: "\nThis command requires approval".to_owned() }),
+            event(ThreadEvent::ItemFailed { item: ItemId(4) }),
+        ] {
+            proxy.send(message).unwrap();
+        }
+        let ended = app.render().text();
+
+        assert!(running.contains("Reading the notes first."), "the thinking is not shown:\n{running}");
+        assert!(running.contains("○ Read /home/someone/project/notes.txt"), "not shown running:\n{running}");
+        assert!(running.contains("○ Bash rm -rf build"), "not shown running:\n{running}");
+        assert!(ended.contains("✓ Read /home/someone/project/notes.txt"), "not shown done:\n{ended}");
+        assert!(ended.contains("✗ Bash rm -rf build"), "not shown failed:\n{ended}");
+        assert!(ended.contains("This command requires approval"), "the failure's reason is missing:\n{ended}");
+    }
+
+    #[test]
+    fn a_failed_turn_says_why_and_the_next_message_still_goes_to_the_daemon() {
+        let (app, sent) = screen();
+        let proxy = app.proxy();
+        for message in [
+            event(ThreadEvent::TurnStarted),
+            started(2, ItemKind::UserMessage, "Ping"),
+            event(ThreadEvent::ItemCompleted { item: ItemId(2) }),
+            started(3, ItemKind::AssistantText, "Po"),
+            event(ThreadEvent::ItemFailed { item: ItemId(3) }),
+            started(4, ItemKind::Failure, "The Claude adapter stopped before the turn finished."),
+            event(ThreadEvent::ItemCompleted { item: ItemId(4) }),
+            event(ThreadEvent::TurnCompleted),
+        ] {
+            proxy.send(message).unwrap();
+        }
+
+        let frame = app.render().text();
+        app.type_text("Ping again");
+        app.press("enter");
+
+        assert!(frame.contains("Turn failed: The Claude adapter stopped before the turn finished."), "{frame}");
+        assert!(frame.lines().next().unwrap().contains("idle"), "the thread still looks busy:\n{frame}");
+        assert_eq!(*sent.borrow(), [ClientMessage::Send { thread: THREAD, text: "Ping again".to_owned() }]);
     }
 
     #[test]
