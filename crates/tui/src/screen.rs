@@ -1,4 +1,5 @@
-//! The session screen: a session bar, the conversation and under it the messages that wait, and a message box.
+//! The session screen: a session bar, the conversation and under it the messages that wait, the permission request
+//! that asks, and a message box.
 //!
 //! The conversation is drawn from the thread alone, as the daemon last told it, so that a client that opens the
 //! thread late draws what one that watched every event come draws.
@@ -12,9 +13,10 @@ use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
 use opentui::widget::MarkdownColors;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::time::Duration;
 
 /// Fills `app` with the screen for `thread`. The screen then follows the [`DaemonMessage`]s and the
 /// [`Disconnected`] the app receives, and hands each message the user submits, each interrupt, and each answer to a
@@ -47,25 +49,29 @@ pub fn build(app: &App, thread: Thread, send: impl FnMut(ClientMessage) + 'stati
         .bottom_title_alignment(Alignment::Right)
         .padding_x(1)
         .child(&message);
-    app.root().add(&bar).add(&scroll).add(&message_box);
+    let panel = Panel::new(app);
+    app.root().add(&bar).add(&scroll).add(&panel.view).add(&message_box);
 
-    let screen = Rc::new(RefCell::new(Screen {
-        thread,
-        disconnected: None,
-        asking: Rc::default(),
-        ready: false,
-        theme,
-        title,
-        status,
-        scroll,
-        conversation,
-        items: HashMap::new(),
-        drawn: 0,
-        waiting,
-        waiting_messages: Vec::new(),
-        message_box,
-        send: Box::new(send),
-    }));
+    let screen = Rc::new_cyclic(|me| {
+        RefCell::new(Screen {
+            me: me.clone(),
+            thread,
+            disconnected: None,
+            asking: None,
+            arming: 0,
+            theme,
+            title,
+            status,
+            conversation,
+            items: HashMap::new(),
+            drawn: 0,
+            waiting,
+            waiting_messages: Vec::new(),
+            panel,
+            message_box,
+            send: Box::new(send),
+        })
+    });
     screen.borrow_mut().draw_afresh(app);
 
     app.on_message({
@@ -85,13 +91,18 @@ pub fn build(app: &App, thread: Thread, send: impl FnMut(ClientMessage) + 'stati
         move |cx, Disconnected(reason): &Disconnected| {
             let mut screen = screen.borrow_mut();
             screen.disconnected = Some(reason.clone());
-            screen.ready = false;
+            screen.cancel(cx.app());
+            screen.draw_panel(cx.app());
             screen.refresh_status(cx.app());
         }
     });
     app.on_resize({
         let screen = screen.clone();
-        move |cx, _, _| screen.borrow().refresh_status(cx.app())
+        move |cx, _, _| {
+            let screen = screen.borrow();
+            screen.draw_panel(cx.app());
+            screen.refresh_status(cx.app());
+        }
     });
     app.on_key_capture({
         let screen = screen.clone();
@@ -119,18 +130,19 @@ pub fn build(app: &App, thread: Thread, send: impl FnMut(ClientMessage) + 'stati
 
 /// The thread, and the widgets that show it.
 struct Screen {
+    /// The screen itself, for the timer that has the answer keys act.
+    me: Weak<RefCell<Screen>>,
     /// The thread as the daemon last told it, from which everything the conversation shows is drawn.
     thread: Thread,
     /// Why the daemon is gone, once it is.
     disconnected: Option<String>,
-    /// The request that asks, as the keys know it, shared with the step that brings it into view.
-    asking: Rc<Cell<Option<Asking>>>,
-    /// Whether the allow key has been pressed once for the request that asks, which is to be allowed deliberately.
-    ready: bool,
+    /// The request that asks, as the panel shows it.
+    asking: Option<Asking>,
+    /// Counts each start of the answer keys' moment, so that only the timer of the latest has them act.
+    arming: u64,
     theme: Theme,
     title: Text,
     status: Text,
-    scroll: ScrollBox,
     conversation: View,
     /// How each item of the thread shows.
     items: HashMap<ItemId, Shown>,
@@ -140,17 +152,72 @@ struct Screen {
     waiting: View,
     /// The messages that wait, oldest first, by their ids, each with the widget that shows it.
     waiting_messages: Vec<(ItemId, View)>,
-    /// Whose lower border names the keys that work now.
+    panel: Panel,
+    /// Whose lower border names the keys that work now, but for those that answer a request.
     message_box: View,
     send: Box<dyn FnMut(ClientMessage)>,
 }
 
-/// The permission request that asks, and, once the screen has brought it into view, how many frames had been
-/// painted before the one that first showed it there.
-#[derive(Clone, Copy)]
+/// The permission request that asks, and where the keys that answer it stand.
 struct Asking {
     request: ItemId,
-    shown_after: Option<u64>,
+    /// The request's line and how many attachments it has, as the panel shows them. A change to either starts the
+    /// answer keys' moment over.
+    shown: (String, usize),
+    /// Whether the answer keys act on it: once it has asked, unchanged, for [`ARM_AFTER`] with no answer key pressed.
+    armed: bool,
+    /// Whether ctrl+y has been pressed for it, a request to be allowed deliberately, so that enter allows it.
+    ready: bool,
+}
+
+/// Above the message box, while a request asks, whatever the conversation is scrolled to: the request's line, a
+/// glance at the input it would run with, and the keys that answer it, once they act.
+struct Panel {
+    view: View,
+    lines: Lines,
+    keys: Text,
+}
+
+/// The most rows the request's line takes in the panel.
+const LINE_ROWS: u16 = 3;
+
+impl Panel {
+    fn new(app: &App) -> Self {
+        let theme = app.theme();
+        let inside = View::new(app).column();
+        let lines = Lines::new(app, &inside);
+        lines.line.max_height(LINE_ROWS).overflow(Overflow::Hidden);
+        lines.under.overflow(Overflow::Hidden);
+        let keys = Text::new(app, "").fg(theme.muted);
+        inside.add(&keys);
+        // Set off from the conversation as its items are from each other.
+        let view = View::new(app).padding_x(1).padding_edge(Edge::Top, 1).child(&quote(app, theme.warning, &inside));
+        view.visible(false);
+        Self { view, lines, keys }
+    }
+}
+
+/// How many rows the glance at a request's input takes in the panel of a terminal `height` rows high. It takes
+/// none until the bar, the message box, the conversation, and the rest of the panel have room, and then a row for
+/// every two more.
+fn glance_rows(height: u16) -> u16 {
+    (height.saturating_sub(12) / 2).min(GLANCE_LINES as u16 + 1)
+}
+
+/// `hints` in rows of at most `width` columns, as many to a row as fit.
+fn wrapped(hints: &[&str], width: usize) -> Vec<String> {
+    let mut rows: Vec<String> = Vec::new();
+    for hint in hints {
+        match rows.last_mut() {
+            // Every hint is of characters one column wide.
+            Some(row) if row.chars().count() + 3 + hint.chars().count() <= width => {
+                row.push_str(" · ");
+                row.push_str(hint);
+            }
+            _ => rows.push((*hint).to_owned()),
+        }
+    }
+    rows
 }
 
 /// How an item shows.
@@ -176,6 +243,11 @@ enum Body {
 
 /// How many lines of each thing a tool returned show under its call, each on one row.
 const GLANCE_LINES: usize = 4;
+
+/// How long a request has asked, unchanged, with no answer key pressed, before the answer keys act on it: long
+/// enough that a key meant for something else, or held down, as the request comes is not taken for an answer, and
+/// short enough not to be waited for.
+const ARM_AFTER: Duration = Duration::from_millis(500);
 
 /// A line of text from a tool after a mark of the screen's own, and indented under it a glance at more of what came
 /// from the tool. Every text from a tool shows through these, as a terminal would leave it to read.
@@ -206,13 +278,14 @@ impl Lines {
         self.under.visible(!glance.is_empty());
     }
 
-    /// Shows the permission request `request`: asking if `asking`, else waiting its turn while it is open, and once
-    /// it has ended, how it was answered.
+    /// Shows the permission request `request` in the conversation: asking if `asking`, else waiting its turn while
+    /// it is open, and once it has ended, how it was answered.
     fn show_request(&self, request: &Item, asking: bool, theme: &Theme) {
         match request.state {
+            // The panel shows the rest.
             ItemState::Open if asking => {
-                self.show("?".fg(theme.warning).bold(), &request.text, "", false);
-                self.glance(&request.attachments, theme.muted);
+                self.show("?".fg(theme.warning).bold(), &request.text, " · asking", false);
+                self.glance(&[], theme.muted);
             }
             ItemState::Open => {
                 self.show("?".fg(theme.muted), &request.text, " · waits its turn", true);
@@ -350,7 +423,7 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
 
 /// `hints`, the most important first, as the title of the message box's lower border in a terminal `width` wide:
 /// as many as fit, dropped from the least important end.
-fn fitted(hints: &[String], width: u16) -> String {
+fn fitted(hints: &[&str], width: u16) -> String {
     // The border's two corners, and a stretch of it on each side of the title.
     let room = usize::from(width).saturating_sub(4);
     (1..=hints.len())
@@ -526,55 +599,87 @@ impl Screen {
         }
     }
 
-    /// Follows the request that asks as it changes: draws the one that stopped asking and the one that started,
-    /// starts over an allow begun on the one before, and brings the new one into view.
+    /// Follows the request that asks as it changes: draws the one that stopped asking and the one that started, and
+    /// the panel, and starts the answer keys' moment over whenever what the panel shows of it changes, which cancels
+    /// an allow begun.
     fn follow_asking(&mut self, app: &App) {
-        let now = asking(&self.thread).map(|request| request.id);
-        let before = self.asking.get().map(|asking| asking.request);
-        if now == before {
-            return;
+        let now = asking(&self.thread).map(|request| (request.id, (request.text.clone(), request.attachments.len())));
+        let before = self.asking.as_ref().map(|asking| asking.request);
+        let unchanged = match (&self.asking, &now) {
+            (Some(asking), Some((request, shown))) => asking.request == *request && asking.shown == *shown,
+            (None, None) => true,
+            _ => false,
+        };
+        if !unchanged {
+            let after = now.as_ref().map(|(request, _)| *request);
+            self.asking = now.map(|(request, shown)| Asking { request, shown, armed: false, ready: false });
+            if self.asking.is_some() {
+                self.arm(app);
+            }
+            if after != before {
+                for request in before.into_iter().chain(after) {
+                    self.draw(app, request);
+                }
+            }
         }
-        self.ready = false;
-        self.asking.set(now.map(|request| Asking { request, shown_after: None }));
-        for request in before.into_iter().chain(now) {
-            self.draw(app, request);
-        }
-        if let Some(request) = now {
-            self.bring_into_view(app, request);
-        }
+        self.draw_panel(app);
     }
 
-    /// Scrolls the request `request`, which has just come to ask, into view, and notes from when it shows there.
-    fn bring_into_view(&self, app: &App, request: ItemId) {
-        let shown = match self.items.get(&request) {
-            Some(Shown::Through(call)) => self.items.get(call),
-            shown => shown,
-        };
-        let column = match shown {
-            Some(Shown::Own { column, .. }) => Some(column.clone()),
-            Some(Shown::Through(_)) | None => None,
-        };
-        let (scroll, asking) = (self.scroll.clone(), self.asking.clone());
-        let mut frames = 0;
-        app.animate(move |cx, _| {
-            frames += 1;
-            // Scrolling goes by the latest frame's layout, which a request just added is in only once a frame has
-            // passed.
-            if frames < 2 {
-                return true;
+    /// Starts the answer keys' moment over: they act on the request that asks once [`ARM_AFTER`] has passed.
+    fn arm(&mut self, app: &App) {
+        if let Some(asking) = &mut self.asking {
+            asking.armed = false;
+        }
+        self.arming += 1;
+        let (me, arming) = (self.me.clone(), self.arming);
+        app.set_timeout(ARM_AFTER, move |cx| {
+            let Some(screen) = me.upgrade() else { return };
+            let mut screen = screen.borrow_mut();
+            if screen.arming != arming {
+                return;
             }
-            if asking.get().is_some_and(|asking| asking.request == request) {
-                if let Some(column) = &column {
-                    scroll.scroll_into_view(column);
-                }
-                asking.set(Some(Asking { request, shown_after: Some(cx.app().frame_number()) }));
+            if let Some(asking) = &mut screen.asking {
+                asking.armed = true;
             }
-            false
+            screen.draw_panel(cx.app());
         });
     }
 
+    /// Shows the request that asks in the panel, or else hides the panel.
+    fn draw_panel(&self, app: &App) {
+        let (panel, theme) = (&self.panel, &self.theme);
+        let Some((asking, request)) =
+            self.asking.as_ref().and_then(|asking| Some((asking, item(&self.thread, asking.request)?)))
+        else {
+            panel.view.visible(false);
+            return;
+        };
+        let (width, height) = app.size();
+        panel.lines.show("?".fg(theme.warning).bold(), &request.text, "", false);
+        panel.lines.glance(&request.attachments, theme.muted);
+        let rows = glance_rows(height);
+        panel.lines.under.max_height(rows);
+        if rows == 0 {
+            panel.lines.under.visible(false);
+        }
+        let deliberate = request.request.is_some_and(|request| request.deliberate);
+        let hints: &[&str] = match (deliberate, asking.ready) {
+            (false, _) => &["ctrl+y allow", "ctrl+n deny"],
+            (true, false) => &["ctrl+y then enter allow", "ctrl+n deny"],
+            (true, true) => &["enter allow", "ctrl+n deny", "any other key cancels"],
+        };
+        // The panel's margins, the line down its left side, and the space on each side of what it holds.
+        let rows = wrapped(hints, usize::from(width).saturating_sub(5));
+        // Until the keys act their rows are kept, so that nothing moves as they come.
+        let keys = if asking.armed { rows.join("\n") } else { vec![" "; rows.len()].join("\n") };
+        panel.keys.set_text(keys);
+        panel.keys.visible(self.disconnected.is_none());
+        panel.view.visible(true);
+    }
+
     /// Acts on `key` before the message box sees it, and says whether it did. The keys that answer the request that
-    /// asks are never text, so the message box keeps every other key; any other key starts over an allow begun.
+    /// asks are never text, so the message box keeps every other key; enter allows a request ctrl+y was pressed for,
+    /// and any other key cancels that.
     fn key(&mut self, app: &App, key: &KeyEvent) -> bool {
         if key.kind == KeyEventKind::Release {
             return false;
@@ -583,47 +688,57 @@ impl Screen {
         if key.matches("escape")
             && let Some(turn) = self.interruptible()
         {
-            self.start_over(app);
+            self.cancel(app);
             (self.send)(ClientMessage::Interrupt { thread, turn });
             return true;
         }
         let (allow, deny) = (key.matches("ctrl+y"), key.matches("ctrl+n"));
+        let Some(&Asking { request, armed, ready, .. }) = self.asking.as_ref().filter(|_| self.disconnected.is_none())
+        else {
+            return allow || deny;
+        };
+        let answer = |answer| ClientMessage::Answer { thread, item: request, answer };
+        if ready && key.matches("enter") {
+            (self.send)(answer(Answer::Allow));
+            return true;
+        }
         if !allow && !deny {
-            self.start_over(app);
+            self.cancel(app);
             return false;
+        }
+        // A key pressed as a request comes, or held down since one was answered, is not yet an answer.
+        if !armed {
+            self.arm(app);
+            self.draw_panel(app);
+            return true;
         }
         // A key held down is pressed once.
         if key.kind == KeyEventKind::Repeat {
             return true;
         }
-        let Some(request) = self.answerable(app) else { return true };
-        let (item, deliberate) = (request.id, request.request.is_some_and(|request| request.deliberate));
-        let answer = match (deny, deliberate, self.ready) {
-            (true, _, _) => Some(Answer::Deny),
-            (false, true, false) => None,
-            (false, false, _) | (false, true, true) => Some(Answer::Allow),
-        };
-        self.ready = answer.is_none();
-        if let Some(answer) = answer {
-            (self.send)(ClientMessage::Answer { thread, item, answer });
+        let deliberate =
+            item(&self.thread, request).and_then(|item| item.request).is_some_and(|asked| asked.deliberate);
+        match (deny, deliberate) {
+            (true, _) => (self.send)(answer(Answer::Deny)),
+            (false, false) => (self.send)(answer(Answer::Allow)),
+            (false, true) => {
+                if let Some(asking) = &mut self.asking {
+                    asking.ready = true;
+                }
+                self.draw_panel(app);
+                self.refresh_status(app);
+            }
         }
-        self.refresh_status(app);
         true
     }
 
-    /// Starts over an allow begun, if one was.
-    fn start_over(&mut self, app: &App) {
-        if self.ready {
-            self.ready = false;
+    /// Cancels an allow begun, if one was.
+    fn cancel(&mut self, app: &App) {
+        if let Some(asking) = self.asking.as_mut().filter(|asking| asking.ready) {
+            asking.ready = false;
+            self.draw_panel(app);
             self.refresh_status(app);
         }
-    }
-
-    /// The request that asks, if the screen has shown it asking and the daemon can be reached to hear the answer.
-    fn answerable(&self, app: &App) -> Option<&Item> {
-        let asking = self.asking.get().filter(|_| self.disconnected.is_none())?;
-        let shown = asking.shown_after.is_some_and(|after| app.frame_number() > after);
-        item(&self.thread, asking.request).filter(|_| shown)
     }
 
     /// The message whose running turn the user can interrupt, if there is one and the daemon can be reached.
@@ -631,7 +746,8 @@ impl Screen {
         self.thread.running_turn.filter(|_| self.disconnected.is_none())
     }
 
-    /// Shows where the thread stands in the bar, and under the message box the keys that work now, as many as fit.
+    /// Shows where the thread stands in the bar, and under the message box the keys that work now but for those that
+    /// answer a request, which the panel names, as many as fit.
     fn refresh_status(&self, app: &App) {
         let thread = &self.thread;
         self.title.set_text(format!("Null Code · thread {} · {} · {}", thread.id.0, thread.agent, thread.folder));
@@ -643,20 +759,15 @@ impl Screen {
         });
         let mut hints = Vec::new();
         if self.disconnected.is_none() {
-            if let Some(request) = asking(thread) {
-                let allow = match (request.request.is_some_and(|request| request.deliberate), self.ready) {
-                    (false, _) => "ctrl+y allow",
-                    (true, false) => "ctrl+y twice allow",
-                    (true, true) => "ctrl+y again allow",
-                };
-                hints.push(format!("{allow} · ctrl+n deny"));
-            }
             if thread.running_turn.is_some() {
-                hints.push("esc interrupt".to_owned());
+                hints.push("esc interrupt");
             }
-            hints.push("enter send".to_owned());
+            // Enter allows the request ctrl+y was pressed for.
+            if !self.asking.as_ref().is_some_and(|asking| asking.ready) {
+                hints.push("enter send");
+            }
         }
-        hints.extend(["ctrl+c quit".to_owned(), "shift+enter new line".to_owned()]);
+        hints.extend(["ctrl+c quit", "shift+enter new line"]);
         self.message_box.bottom_title(fitted(&hints, app.size().0));
     }
 }
@@ -884,6 +995,14 @@ mod tests {
     /// A screen whose running turn calls a tool, as the item 3, and asks permission for it as the item 4, about
     /// the call `call`, to be allowed only deliberately if `deliberate`.
     fn asked_with(call: Option<ItemId>, deliberate: bool) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+        let (app, sent) = asked_unarmed_with(call, deliberate);
+        app.advance(ARM_AFTER);
+        settled(&app);
+        (app, sent)
+    }
+
+    /// The screen of [`asked_with`], the moment the request comes to ask.
+    fn asked_unarmed_with(call: Option<ItemId>, deliberate: bool) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let (app, sent) = screen_of_height(30);
         for message in [
             waiting(2, "Take notes"),
@@ -935,42 +1054,144 @@ mod tests {
         assert_eq!(*sent.borrow(), [answer(4, Answer::Deny)]);
     }
 
-    /// A request the agent says a stray keystroke must not allow takes the allow key twice, and the keys say so and
-    /// then what is left. Any other key starts it over and does what it always does; a key let go or held, which some
-    /// terminals report, is not a second press. Denying it still takes one.
+    /// The panel above the message box, row by row: whatever is between the conversation and the message box,
+    /// without the line down its left side.
+    fn panel(frame: &str) -> Vec<String> {
+        let rows: Vec<&str> = frame.lines().collect();
+        let Some(top) = rows.iter().rposition(|row| row.trim_start().starts_with('╭')) else { return Vec::new() };
+        let panel = rows[..top].iter().rev().take_while(|row| row.trim_start().starts_with('┃'));
+        let mut panel: Vec<String> =
+            panel.map(|row| row.trim_start().trim_start_matches('┃').trim().to_owned()).collect();
+        panel.reverse();
+        panel
+    }
+
+    /// The request that asks is pinned above the message box: its line, a glance at the input it would run with, and
+    /// the keys that answer it. In the conversation its call stays where it is, marked as asking, and the keys under
+    /// the message box name only the other keys.
     #[test]
-    fn a_request_to_be_allowed_deliberately_takes_ctrl_y_twice_and_any_other_key_starts_it_over() {
-        let ctrl_y = KeyEvent::from_shortcut("ctrl+y").unwrap();
-        let (app, sent) = asked_with(Some(ItemId(3)), true);
-        let pending = app.render().text();
-        app.press("ctrl+y");
-        app.event(Event::Key(KeyEvent { kind: KeyEventKind::Release, ..ctrl_y }));
-        app.event(Event::Key(KeyEvent { kind: KeyEventKind::Repeat, ..ctrl_y }));
-        let after_one = app.render().text();
-        let sent_after_one = sent.borrow().clone();
-        app.press("x");
-        let started_over = app.render().text();
-        app.press("ctrl+y");
-        app.press("enter");
-        let sent_after_enter = sent.borrow().clone();
-        app.press("ctrl+y");
+    fn the_request_that_asks_is_pinned_above_the_message_box_with_its_input_and_the_keys_that_answer_it() {
+        let (app, sent) = asked();
+
+        let frame = settled(&app);
         app.press("ctrl+y");
 
-        assert_eq!(keys(&pending), "ctrl+y twice allow · ctrl+n deny · esc interrupt · enter send");
-        assert!(sent_after_one.is_empty(), "one press sent {sent_after_one:?}");
-        assert!(keys(&after_one).starts_with("ctrl+y again allow · ctrl+n deny"), "{after_one}");
-        assert!(keys(&started_over).starts_with("ctrl+y twice allow"), "{started_over}");
-        assert!(started_over.contains("│ x"), "the other key did not reach the message box:\n{started_over}");
-        assert_eq!(sent_after_enter, [send("x")], "enter did not keep its meaning");
-        assert_eq!(*sent.borrow(), [send("x"), answer(4, Answer::Allow)]);
+        let shown = [&format!("? {WRITE}") as &str, INPUT_LINES[0], INPUT_LINES[1], INPUT_LINES[2], ALLOW];
+        assert_eq!(panel(&frame), shown, "{frame}");
+        assert!(frame.contains(&format!("? {WRITE} · asking")), "the call is not marked as asking:\n{frame}");
+        assert_eq!(frame.matches("content: Two").count(), 1, "the input shows twice:\n{frame}");
+        assert_eq!(keys(&frame), "esc interrupt · enter send · ctrl+c quit · shift+enter new line");
+        assert!(frame.lines().next().unwrap().contains("needs an answer"), "{frame}");
+        assert_eq!(*sent.borrow(), [answer(4, Answer::Allow)]);
+    }
 
-        let (app, sent) = asked_with(Some(ItemId(3)), true);
+    const INPUT_LINES: [&str; 3] = ["file_path: /home/someone/project/notes.txt", "content: Two", "lines"];
+    const ALLOW: &str = "ctrl+y allow · ctrl+n deny";
+
+    /// The answer keys act only once the request has asked for a moment, and the panel names them only then, so
+    /// that a key meant for something else, pressed as a request comes, answers nothing.
+    #[test]
+    fn the_answer_keys_act_and_show_only_once_the_request_has_asked_for_a_moment() {
+        let (app, sent) = asked_unarmed_with(Some(ItemId(3)), false);
+        let coming = settled(&app);
+        app.press("ctrl+y");
         app.press("ctrl+n");
+        let sent_coming = sent.borrow().clone();
+        app.advance(ARM_AFTER);
+        let asking = settled(&app);
+        app.press("ctrl+n");
+
+        assert_eq!(panel(&coming)[..4], panel(&asking)[..4], "the panel did not show the request at once:\n{coming}");
+        assert!(!panel(&coming).iter().any(|row| row.contains("ctrl+")), "keys named before they act:\n{coming}");
+        assert!(sent_coming.is_empty(), "a key answered a request that had only just come: {sent_coming:?}");
+        assert_eq!(panel(&asking).last().map(String::as_str), Some(ALLOW), "{asking}");
         assert_eq!(*sent.borrow(), [answer(4, Answer::Deny)]);
     }
 
-    /// With more than one request open, the oldest asks and the others wait their turn, and look it; the keys answer
-    /// only the one asking. When the one asking changes, an allow begun on the one before starts over.
+    /// An answer key held down, as a terminal repeats it, answers the request that asked when it was first pressed
+    /// and nothing more: each press while the next request has only just come starts its moment over.
+    #[test]
+    fn an_answer_key_held_down_answers_only_the_request_that_asked_when_it_was_pressed() {
+        let ctrl_y = KeyEvent::from_shortcut("ctrl+y").unwrap();
+        let (app, sent) = asked();
+        for message in [started(5, ItemKind::ToolCall, "Bash ls"), asks(6, "Run ls", Some(ItemId(5)), false)] {
+            app.proxy().send(message).unwrap();
+        }
+        settled(&app);
+        app.press("ctrl+y");
+        app.proxy().send(event(ThreadEvent::Answered { item: ItemId(4), answer: Answer::Allow })).unwrap();
+        app.advance(std::time::Duration::ZERO);
+        for press in 0..30 {
+            match press % 2 {
+                0 => app.press("ctrl+y"),
+                _ => app.event(Event::Key(KeyEvent { kind: KeyEventKind::Repeat, ..ctrl_y })),
+            }
+            app.advance(std::time::Duration::from_millis(33));
+        }
+        let sent_held = sent.borrow().clone();
+        app.advance(ARM_AFTER);
+        app.press("ctrl+y");
+
+        assert_eq!(sent_held, [answer(4, Answer::Allow)], "the held key answered the next request");
+        assert_eq!(*sent.borrow(), [answer(4, Answer::Allow), answer(6, Answer::Allow)]);
+    }
+
+    /// A request whose line or input changes as it asks is answered only once the change has shown for a moment, so
+    /// that the keys answer what the panel shows.
+    #[test]
+    fn a_request_whose_input_grows_as_it_asks_is_answered_only_once_that_has_shown_for_a_moment() {
+        let (app, sent) = asked();
+        app.proxy().send(attached(4, inline("and more"))).unwrap();
+        let grown = settled(&app);
+        app.press("ctrl+y");
+        let sent_grown = sent.borrow().clone();
+        app.advance(ARM_AFTER);
+        app.press("ctrl+y");
+
+        assert!(panel(&grown).iter().any(|row| row == "and more"), "{grown}");
+        assert!(!panel(&grown).iter().any(|row| row.contains("ctrl+")), "keys named before the change had shown");
+        assert!(sent_grown.is_empty(), "a key answered before the change had shown: {sent_grown:?}");
+        assert_eq!(*sent.borrow(), [answer(4, Answer::Allow)]);
+    }
+
+    /// A request the agent says a stray keystroke must not allow takes two different keys, ctrl+y and then enter,
+    /// and the panel says what is left. Enter then allows and sends nothing; ctrl+y again, held or let go, changes
+    /// nothing; any other key cancels it and does what it always does. Denying it still takes one key.
+    #[test]
+    fn a_request_to_be_allowed_deliberately_takes_ctrl_y_then_enter_and_any_other_key_cancels() {
+        let ctrl_y = KeyEvent::from_shortcut("ctrl+y").unwrap();
+        let (app, sent) = asked_with(Some(ItemId(3)), true);
+        let before = settled(&app);
+        app.press("ctrl+y");
+        app.event(Event::Key(KeyEvent { kind: KeyEventKind::Release, ..ctrl_y }));
+        app.event(Event::Key(KeyEvent { kind: KeyEventKind::Repeat, ..ctrl_y }));
+        app.press("ctrl+y");
+        let after = settled(&app);
+        let sent_after = sent.borrow().clone();
+        app.press("x");
+        let cancelled = settled(&app);
+        app.press("ctrl+y");
+        app.press("enter");
+
+        assert_eq!(panel(&before).last().unwrap(), "ctrl+y then enter allow · ctrl+n deny", "{before}");
+        assert_eq!(panel(&after).last().unwrap(), "enter allow · ctrl+n deny · any other key cancels", "{after}");
+        assert_eq!(keys(&after), "esc interrupt · ctrl+c quit · shift+enter new line", "enter still sends:\n{after}");
+        assert!(sent_after.is_empty(), "ctrl+y alone sent {sent_after:?}");
+        assert_eq!(panel(&cancelled).last().unwrap(), "ctrl+y then enter allow · ctrl+n deny", "{cancelled}");
+        assert!(cancelled.contains("│ x"), "the other key did not reach the message box:\n{cancelled}");
+        assert_eq!(*sent.borrow(), [answer(4, Answer::Allow)], "enter sent the message box");
+        assert!(settled(&app).contains("│ x"), "the message box was emptied");
+
+        for keys in [&["ctrl+n"][..], &["ctrl+y", "ctrl+n"]] {
+            let (app, sent) = asked_with(Some(ItemId(3)), true);
+            keys.iter().for_each(|&key| app.press(key));
+            assert_eq!(*sent.borrow(), [answer(4, Answer::Deny)], "{keys:?}");
+        }
+    }
+
+    /// With more than one request open, the oldest asks, in the panel, and the others wait their turn in the
+    /// conversation; the keys answer only the one asking. When the one asking changes, the panel follows it, an
+    /// allow begun on the one before is cancelled, and the keys wait their moment again.
     #[test]
     fn with_requests_open_the_oldest_asks_the_others_wait_their_turn_and_the_keys_answer_the_one_asking() {
         let (app, sent) = asked_with(Some(ItemId(3)), true);
@@ -982,87 +1203,124 @@ mod tests {
         app.proxy().send(event(ThreadEvent::ItemFailed { item: ItemId(4) })).unwrap();
         let next = settled(&app);
         app.press("ctrl+y");
-        let sent_after_one = sent.borrow().clone();
+        app.advance(ARM_AFTER);
+        let next_asking = settled(&app);
+        app.press("enter");
+        let sent_after_enter = sent.borrow().clone();
         app.press("ctrl+y");
+        app.press("enter");
 
-        assert!(in_order(&two, &[&format!("? {WRITE}"), "  content: Two", "? Run ls · waits its turn"]), "{two}");
+        assert_eq!(panel(&two)[0], format!("? {WRITE}"), "{two}");
+        assert!(in_order(&two, &[&format!("? {WRITE} · asking"), "? Run ls · waits its turn"]), "{two}");
         assert!(!two.contains("○ Bash ls"), "the waiting request's call shows besides it:\n{two}");
-        assert!(next.contains("? Run ls") && !next.contains("waits its turn"), "the next does not ask:\n{next}");
-        assert!(keys(&next).starts_with("ctrl+y twice allow"), "the allow begun did not start over:\n{next}");
-        assert!(sent_after_one.is_empty(), "one press after the change sent {sent_after_one:?}");
+        assert_eq!(panel(&next), ["? Run ls", ""], "the panel did not follow the request that asks:\n{next}");
+        assert!(next.contains("? Run ls · asking"), "{next}");
+        assert_eq!(panel(&next_asking).last().unwrap(), "ctrl+y then enter allow · ctrl+n deny", "{next_asking}");
+        assert!(sent_after_enter.is_empty(), "an allow begun on the request before allowed this one");
         assert_eq!(*sent.borrow(), [answer(6, Answer::Allow)]);
     }
 
-    /// A key names the request the user was shown asking: one pressed after another request has become the one
-    /// asking, but before the screen has shown it so, answers nothing.
+    /// More requests arriving change nothing about the one asking: its panel stays as it was, and its keys answer it.
     #[test]
-    fn an_answer_key_pressed_before_the_request_asking_is_on_screen_answers_nothing() {
+    fn requests_that_arrive_behind_the_one_asking_leave_its_panel_and_its_keys_as_they_were() {
         let (app, sent) = asked();
-        for message in [started(5, ItemKind::ToolCall, "Bash ls"), asks(6, "Run ls", Some(ItemId(5)), false)] {
-            app.proxy().send(message).unwrap();
+        let alone = settled(&app);
+        for step in 0..7 {
+            let (call, request) = (5 + 2 * step, 6 + 2 * step);
+            for message in [
+                started(call, ItemKind::ToolCall, &format!("Bash step {step}")),
+                asks(request, &format!("Run step {step}"), Some(ItemId(call)), false),
+                attached(request, inline(&format!("command: step {step}"))),
+            ] {
+                app.proxy().send(message).unwrap();
+            }
         }
-        settled(&app);
-        app.proxy().send(event(ThreadEvent::Answered { item: ItemId(4), answer: Answer::Allow })).unwrap();
-        // Takes the answer in without drawing a frame.
-        app.advance(std::time::Duration::ZERO);
-        app.press("ctrl+y");
-        let sent_unseen = sent.borrow().clone();
-        settled(&app);
+        let behind = settled(&app);
         app.press("ctrl+y");
 
-        assert!(sent_unseen.is_empty(), "a key answered a request not yet shown asking: {sent_unseen:?}");
-        assert_eq!(*sent.borrow(), [answer(6, Answer::Allow)]);
+        assert_eq!(panel(&alone).first(), Some(&format!("? {WRITE}")), "{alone}");
+        assert_eq!(panel(&behind), panel(&alone), "the panel changed:\n{behind}");
+        assert!(behind.contains("? Run step 6 · waits its turn"), "{behind}");
+        assert_eq!(*sent.borrow(), [answer(4, Answer::Allow)]);
     }
 
-    /// The request that comes to ask is brought into view, even when the user has scrolled away from it.
+    /// The panel is there for as long as the request asks, wherever the conversation is scrolled to.
     #[test]
-    fn the_request_that_comes_to_ask_is_brought_into_view() {
+    fn the_request_that_asks_stays_pinned_while_the_conversation_is_scrolled_away() {
         let mut thread = earlier();
         for id in 2..30 {
             thread.apply(&ThreadEvent::MessageWaiting { item: ItemId(id), text: format!("Message {id:02}") });
             thread.apply(&ThreadEvent::TurnStarted { message: ItemId(id) });
             thread.apply(&ThreadEvent::TurnCompleted);
         }
-        let (app, _) = showing(80, 16, thread);
+        let (app, sent) = showing(80, 16, thread);
         for message in [
             waiting(30, "Take notes"),
             event(ThreadEvent::TurnStarted { message: ItemId(30) }),
             started(31, ItemKind::ToolCall, WRITE),
             asks(32, WRITE, Some(ItemId(31)), false),
-            started(33, ItemKind::ToolCall, "Bash ls"),
-            asks(34, "Run ls", Some(ItemId(33)), false),
+            attached(32, inline(INPUT)),
         ] {
             app.proxy().send(message).unwrap();
         }
+        app.advance(ARM_AFTER);
         settled(&app);
         for _ in 0..200 {
             app.scroll(10, 5, false);
         }
         let away = settled(&app);
-        app.proxy().send(event(ThreadEvent::Answered { item: ItemId(32), answer: Answer::Allow })).unwrap();
-        let asking = settled(&app);
+        app.press("ctrl+y");
 
-        assert!(away.contains("Message 02") && !away.contains("Run ls"), "not scrolled away:\n{away}");
-        assert!(asking.contains("? Run ls") && !asking.contains("waits its turn"), "not in view:\n{asking}");
+        assert!(away.contains("Earlier question") && !away.contains("Message 29"), "not scrolled away:\n{away}");
+        assert_eq!(panel(&away).first().map(String::as_str), Some(&format!("? {WRITE}") as &str), "{away}");
+        assert_eq!(panel(&away).last().map(String::as_str), Some(ALLOW), "{away}");
+        assert_eq!(*sent.borrow(), [answer(32, Answer::Allow)]);
     }
 
-    /// The keys say only what fits: on a narrow terminal they drop from the least important end, the keys that
-    /// answer a request kept longest, then interrupt, send, quit, and new line, and they follow the terminal's size.
+    /// On a very short terminal the glance at the input gives way first, then the conversation; the request's line
+    /// and its keys stay whole, as does the message box.
+    #[test]
+    fn on_a_short_terminal_the_glance_gives_way_and_the_requests_line_and_keys_stay_whole() {
+        let (app, _) = asked();
+        app.resize(80, 9);
+        let frame = settled(&app);
+
+        assert_eq!(panel(&frame), [&format!("? {WRITE}") as &str, ALLOW], "{frame}");
+        assert!(frame.lines().next().unwrap().contains("needs an answer"), "the bar is gone:\n{frame}");
+        assert!(frame.lines().any(|row| row.trim_start().starts_with('╭')), "the message box is cut:\n{frame}");
+        assert_eq!(keys(&frame), "esc interrupt · enter send · ctrl+c quit · shift+enter new line", "{frame}");
+    }
+
+    /// On a narrow terminal the request's line and its keys wrap, and none of them is lost.
+    #[test]
+    fn on_a_narrow_terminal_the_requests_line_and_keys_wrap_and_none_is_lost() {
+        let (app, _) = asked();
+        app.resize(30, 30);
+        let frame = settled(&app);
+
+        let shown = panel(&frame).join(" ");
+        assert!(shown.starts_with("? Write") && shown.contains("notes.txt"), "the line is cut:\n{frame}");
+        let rows = panel(&frame);
+        assert_eq!(rows[rows.len() - 2..], ["ctrl+y allow", "ctrl+n deny"], "{frame}");
+    }
+
+    /// The keys under the message box say only what fits: on a narrow terminal they drop from the least important
+    /// end, interrupt kept longest, then send, quit, and new line, and they follow the terminal's size.
     #[test]
     fn the_keys_drop_from_the_least_important_end_until_they_fit_the_terminal() {
         let (app, _) = asked();
         let mut shown = Vec::new();
-        for width in [98, 80, 60, 33, 31] {
+        for width in [70, 60, 32, 31, 19, 18] {
             app.resize(width, 30);
             shown.push(keys(&settled(&app)).to_owned());
         }
 
-        let all = "ctrl+y allow · ctrl+n deny · esc interrupt · enter send · ctrl+c quit · shift+enter new line";
         let expected = [
-            all,
-            "ctrl+y allow · ctrl+n deny · esc interrupt · enter send · ctrl+c quit",
-            "ctrl+y allow · ctrl+n deny · esc interrupt",
-            "ctrl+y allow · ctrl+n deny",
+            "esc interrupt · enter send · ctrl+c quit · shift+enter new line",
+            "esc interrupt · enter send · ctrl+c quit",
+            "esc interrupt · enter send",
+            "esc interrupt",
+            "esc interrupt",
             "",
         ];
         assert_eq!(shown, expected);
@@ -1080,24 +1338,9 @@ mod tests {
         }
 
         assert_eq!(keys(&frame), "ctrl+c quit · shift+enter new line");
+        assert_eq!(panel(&frame).first(), Some(&format!("? {WRITE}")), "the request no longer shows:\n{frame}");
+        assert!(!panel(&frame).iter().any(|row| row.contains("ctrl+")), "the panel offers the keys:\n{frame}");
         assert!(sent.borrow().is_empty(), "sent {:?} with the daemon gone", sent.borrow());
-    }
-
-    /// A request reads at a glance as its call asking: one line for what would run, marked as a question, the
-    /// input it would run with, and the keys that answer it.
-    #[test]
-    fn a_pending_request_shows_as_its_call_asking_with_its_input_and_the_keys_that_answer_it() {
-        let (app, sent) = asked();
-
-        let frame = app.render().text();
-        app.press("ctrl+y");
-
-        let order = [&format!("? {WRITE}") as &str, "  file_path: /home/someone/project/notes.txt", "  content: Two"];
-        assert!(in_order(&frame, &order), "the request does not read as its call asking:\n{frame}");
-        assert_eq!(frame.matches(WRITE).count(), 1, "the call and its request both show:\n{frame}");
-        assert!(keys(&frame).starts_with("ctrl+y allow · ctrl+n deny · esc interrupt"), "{frame}");
-        assert!(frame.lines().next().unwrap().contains("needs an answer"), "{frame}");
-        assert_eq!(*sent.borrow(), [answer(4, Answer::Allow)]);
     }
 
     /// Once a request about a call ends, however it ends, the call shows as any call does, and what became of it
@@ -1143,9 +1386,10 @@ mod tests {
         }
     }
 
-    /// A client that opens the thread late draws exactly what one that watched every event come draws, after every
-    /// event: whatever became of each request, allowed, denied, withdrawn, or ended by an interrupt, whether it asked
-    /// through its call or by itself, deliberate or not, while others wait their turn behind it.
+    /// A client that opens the thread late draws exactly what one that watched every event come draws, a moment after
+    /// every event, once the answer keys act for each: whatever became of each request, allowed, denied, withdrawn, or
+    /// ended by an interrupt, whether it asked through its call or by itself, deliberate or not, while others wait
+    /// their turn behind it.
     #[test]
     fn a_late_client_draws_what_a_watching_client_draws_after_every_event() {
         let item = ItemId;
@@ -1213,6 +1457,9 @@ mod tests {
             watching.proxy().send(DaemonMessage::Event { thread: THREAD, event: event.clone() }).unwrap();
             let (late, _) = showing(80, 120, thread.clone());
 
+            for screen in [&watching, &late] {
+                screen.advance(ARM_AFTER);
+            }
             let (watched, opened) = (settled(&watching), settled(&late));
             assert!(watched == opened, "after {event:?}, watching:\n{watched}\nopened late:\n{opened}");
         }
@@ -1246,7 +1493,7 @@ mod tests {
         }
         let answered = settled(&app);
 
-        let order = ["? Run ls", "  command: ls", "? Fetch example.com · waits its turn"];
+        let order = ["? Run ls · asking", "? Fetch example.com · waits its turn", "  command: ls"];
         assert!(in_order(&asking, &order), "{asking}");
         let order = ["✓ Bash ls", "Allowed: Fetch example.com", "  url: example.com", "Turn failed: exit 1"];
         assert!(in_order(&answered, &order), "{answered}");
