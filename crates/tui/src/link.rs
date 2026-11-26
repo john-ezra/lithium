@@ -66,7 +66,7 @@ impl Link {
         let start = ClientMessage::Start { agent: agent.to_owned(), folder: folder.to_owned() };
         self.writer.write_all(&encode(&start)).await?;
         match decode(&next_line(&mut self.lines).await?)? {
-            DaemonMessage::Started { thread } => Ok(thread),
+            DaemonMessage::Opened { thread } => Ok(thread),
             DaemonMessage::Refused { reason } => Err(io::Error::other(format!("the daemon would not start: {reason}"))),
             _ => Err(io::Error::new(io::ErrorKind::InvalidData, "the daemon did not answer the start")),
         }

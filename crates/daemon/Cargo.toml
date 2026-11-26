@@ -9,8 +9,11 @@ publish.workspace = true
 nullcode-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 
 [dev-dependencies]
+libc.workspace = true
 # Recorded sessions replay each line exactly as recorded, which needs it unparsed.
 serde_json = { workspace = true, features = ["raw_value"] }
+tokio = { workspace = true, features = ["test-util"] }

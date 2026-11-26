@@ -163,10 +163,6 @@ impl ClaudeAgent {
 }
 
 impl Agent for ClaudeAgent {
-    fn name(&self) -> &str {
-        "Claude"
-    }
-
     fn run_turn<'a>(&'a mut self, prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             let message =

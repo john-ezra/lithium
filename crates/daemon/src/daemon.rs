@@ -1,9 +1,11 @@
 use crate::agent::{Agent, Constructor};
+use crate::store::Store;
 use crate::thread::Thread;
 use nullcode_protocol::ThreadId;
 use std::collections::{BTreeMap, HashMap};
+use std::io;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The agents a daemon can start threads on, each under the name a client asks for it by.
 #[derive(Default)]
@@ -25,45 +27,65 @@ impl Agents {
     }
 }
 
-/// The threads a daemon serves, and the agents it can start them on.
+/// The threads a daemon serves, kept in its store, and the agents it can start them on.
 pub(crate) struct Daemon {
     agents: Agents,
-    threads: Mutex<Threads>,
-}
-
-#[derive(Default)]
-struct Threads {
-    by_id: HashMap<ThreadId, Arc<Thread>>,
-    last_id: u64,
+    store: Store,
+    threads: Mutex<HashMap<ThreadId, Arc<Thread>>>,
 }
 
 impl Daemon {
-    pub(crate) fn new(agents: Agents) -> Self {
-        Self { agents, threads: Mutex::default() }
+    /// A daemon serving every thread in `store` whose agent is one of `agents`. A thread file that cannot be read,
+    /// or whose agent is not among them, is reported on stderr and left as it is. Must be called inside a Tokio
+    /// runtime; the error is the failure to list the store's threads.
+    pub(crate) fn open(store: Store, agents: Agents) -> io::Result<Self> {
+        let mut threads = HashMap::new();
+        for id in store.thread_ids()? {
+            let stored = match store.load(id) {
+                Ok(stored) => stored,
+                Err(error) => {
+                    eprintln!("nullcoded: {error}");
+                    continue;
+                }
+            };
+            let Some(constructor) = agents.0.get(&stored.thread.agent) else {
+                eprintln!(
+                    "nullcoded: not loading thread {}, which is left as it is: this daemon has no agent named \"{}\"",
+                    id.0, stored.thread.agent
+                );
+                continue;
+            };
+            let agent = constructor(Path::new(&stored.thread.folder));
+            threads.insert(id, Arc::new(Thread::start(stored, store.clone(), agent)));
+        }
+        Ok(Self { agents, store, threads: Mutex::new(threads) })
     }
 
     /// Starts a thread on the agent registered as `agent`, working in `folder`. The error says, for the user, why
     /// there is none. Must be called inside a Tokio runtime.
-    pub(crate) fn start(&self, agent: &str, folder: &str) -> Result<Arc<Thread>, String> {
+    pub(crate) async fn start(&self, agent: &str, folder: &str) -> Result<Arc<Thread>, String> {
         let Some(constructor) = self.agents.0.get(agent) else {
             let known: Vec<&str> = self.agents.0.keys().map(String::as_str).collect();
             return Err(format!("this daemon has no agent named \"{agent}\"; it has {}", known.join(", ")));
         };
         let folder = resolve_folder(folder)?;
-        let agent = constructor(Path::new(&folder));
-        let mut threads = self.lock();
-        threads.last_id += 1;
-        let id = ThreadId(threads.last_id);
-        let thread = Arc::new(Thread::start(id, agent, folder));
-        threads.by_id.insert(id, thread.clone());
+        let (store, name, path) = (self.store.clone(), agent.to_owned(), folder.clone());
+        let created = tokio::task::spawn_blocking(move || store.create(&name, &path)).await;
+        let stored = created
+            .map_err(io::Error::other)
+            .flatten()
+            .map_err(|error| format!("the daemon cannot keep a new thread: {error}"))?;
+        let id = stored.thread.id;
+        let thread = Arc::new(Thread::start(stored, self.store.clone(), constructor(Path::new(&folder))));
+        self.lock().insert(id, thread.clone());
         Ok(thread)
     }
 
     pub(crate) fn thread(&self, id: ThreadId) -> Option<Arc<Thread>> {
-        self.lock().by_id.get(&id).cloned()
+        self.lock().get(&id).cloned()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Threads> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<ThreadId, Arc<Thread>>> {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.threads.lock().expect("the thread table is consistent")
     }
@@ -81,39 +103,4 @@ fn resolve_folder(folder: &str) -> Result<String, String> {
         return Err(format!("{folder} is not a folder"));
     }
     resolved.into_os_string().into_string().map_err(|_| format!("the folder {folder} has a name that is not UTF-8"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{REPLY, TestAgent};
-    use nullcode_protocol::ThreadEvent;
-    use std::time::Duration;
-
-    /// A client that subscribes mid-reply gets a snapshot and then exactly the events after it, with no gap or
-    /// overlap, whenever it arrives.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_subscriber_that_arrives_mid_reply_ends_with_the_whole_conversation() {
-        let daemon =
-            Daemon::new(Agents::new().register("test", |_| Box::new(TestAgent::new(Duration::from_millis(10)))));
-        let folder = std::env::temp_dir().into_os_string().into_string().unwrap();
-        let thread = daemon.start("test", &folder).unwrap();
-        let (_, mut first) = thread.subscribe();
-        thread.send("Hi".to_owned());
-        while !matches!(first.recv().await.unwrap(), ThreadEvent::TextAppended { .. }) {}
-
-        let (mut seen, mut late) = thread.subscribe();
-        assert!(seen.turn_running && !seen.items[1].complete, "subscribed after the reply: {seen:?}");
-        loop {
-            let event = tokio::time::timeout(Duration::from_secs(5), late.recv()).await.unwrap().unwrap();
-            seen.apply(&event);
-            if event == ThreadEvent::TurnCompleted {
-                break;
-            }
-        }
-
-        let texts: Vec<&str> = seen.items.iter().map(|item| item.text.as_str()).collect();
-        assert_eq!(texts, ["Hi", REPLY]);
-        assert!(seen.items.iter().all(|item| item.complete) && !seen.turn_running, "{seen:?}");
-    }
 }

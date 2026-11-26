@@ -13,4 +13,5 @@ nullcode-protocol = { path = "crates/protocol" }
 opentui = { version = "=0.9.9", features = ["tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11.1"
 tokio = "1.54"

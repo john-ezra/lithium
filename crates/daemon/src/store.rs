@@ -1,0 +1,558 @@
+//! The daemon's state on disk, in a directory private to the user:
+//!
+//! ```text
+//! lock                   held by the one daemon using the directory
+//! threads/<id>.jsonl     each thread: a header line, then the changes that made it, one per line, only appended
+//! content/<sha256>       an image or a long output, kept once however many conversations refer to it
+//! ```
+//!
+//! A thread's file is its only copy. Loading a thread replays its changes, and every later change is appended,
+//! so nothing on disk is ever rewritten.
+
+mod content;
+mod journal;
+
+pub(crate) use journal::Journal;
+
+use content::Content;
+use nullcode_protocol::{Attachment, Thread, ThreadEvent, ThreadId, encode};
+use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
+use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// What a thread file's header names as its format. A file that names another is not a Null Code thread.
+const FORMAT: &str = "nullcode-thread";
+
+/// The version of the thread file's shape. Any change this daemon's readers would misread raises it, including a
+/// change to how the protocol writes a `ThreadEvent`, which is how the file writes each change clients see.
+const VERSION: u32 = 2;
+
+/// The largest id a thread or an item may have, and so the largest a file may name. It is the largest integer a
+/// JavaScript number holds exactly, so a web client reads every id right, and counting on from it cannot reach the
+/// end of a `u64`, so choosing the next id never overflows.
+const MAX_ID: u64 = (1 << 53) - 1;
+
+/// Where this user's daemon keeps its state: `$NULLCODE_STATE_DIR` when it is set, else `nullcode` in
+/// `$XDG_STATE_HOME`, else `.local/state/nullcode` in the home directory, on macOS as on Linux.
+pub fn state_directory() -> io::Result<PathBuf> {
+    let variable = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    resolve_state_directory(variable("NULLCODE_STATE_DIR"), variable("XDG_STATE_HOME"), variable("HOME")).ok_or_else(
+        || io::Error::new(io::ErrorKind::NotFound, "neither NULLCODE_STATE_DIR, XDG_STATE_HOME, nor HOME is set"),
+    )
+}
+
+fn resolve_state_directory(
+    chosen: Option<OsString>,
+    state_home: Option<OsString>,
+    home: Option<OsString>,
+) -> Option<PathBuf> {
+    if let Some(chosen) = chosen {
+        return Some(chosen.into());
+    }
+    // The XDG base directory specification has a relative XDG_STATE_HOME ignored.
+    match state_home.map(PathBuf::from).filter(|path| path.is_absolute()) {
+        Some(state_home) => Some(state_home.join("nullcode")),
+        None => home.map(|home| PathBuf::from(home).join(".local/state/nullcode")),
+    }
+}
+
+/// The daemon's state directory, open for use. Clones share it.
+#[derive(Clone)]
+pub struct Store(Arc<Inner>);
+
+struct Inner {
+    threads: PathBuf,
+    content: Content,
+    next_thread: AtomicU64,
+    journals: Mutex<Vec<journal::Shared>>,
+    /// Held only for its lock, which the kernel releases however the process ends.
+    _lock: File,
+}
+
+/// A thread as its file holds it, with the file open to record what happens next.
+pub(crate) struct StoredThread {
+    pub thread: Thread,
+    /// The id the thread's next item takes, above every item the thread has had.
+    pub next_item: u64,
+    pub journal: Journal,
+}
+
+/// A thread file this daemon cannot read, and why. The file is left as it is.
+#[derive(Debug)]
+pub(crate) struct LoadError {
+    path: PathBuf,
+    reason: String,
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "not loading {}, which is left as it is: {}", self.path.display(), self.reason)
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+/// A thread file's first line.
+#[derive(Serialize, Deserialize)]
+struct Header {
+    format: String,
+    version: u32,
+    id: ThreadId,
+    agent: String,
+    folder: String,
+}
+
+/// The part of a header every version shares, read first so that a file of another version is named as one.
+#[derive(Deserialize)]
+struct Identity {
+    format: String,
+    version: u32,
+}
+
+/// One line of a thread file after the header.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Change {
+    /// A change clients see too. A change only the daemon reads, such as a provider's session, is to be a
+    /// variant of its own, tagged with a `type` no `ThreadEvent` uses.
+    Thread(ThreadEvent),
+}
+
+impl Store {
+    /// Opens the state in `directory`, creating it if it is missing and making it private to this user either way.
+    /// While the store is open no other may open the same directory; trying is a `WouldBlock` error.
+    pub fn open(directory: &Path) -> io::Result<Self> {
+        DirBuilder::new().recursive(true).mode(0o700).create(directory)?;
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
+        let lock =
+            OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(directory.join("lock"))?;
+        lock.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("another nullcoded is using the state in {}", directory.display()),
+            ),
+            TryLockError::Error(error) => error,
+        })?;
+        let threads = directory.join("threads");
+        DirBuilder::new().recursive(true).mode(0o700).create(&threads)?;
+        let highest = thread_ids(&threads)?.into_iter().rev().find(|id| id.0 <= MAX_ID);
+        let next_thread = highest.map_or(1, |id| id.0 + 1);
+        let content = Content::open(directory.join("content"))?;
+        Ok(Self(Arc::new(Inner {
+            threads,
+            content,
+            next_thread: AtomicU64::new(next_thread),
+            journals: Mutex::new(Vec::new()),
+            _lock: lock,
+        })))
+    }
+
+    /// Writes what each open thread holds back, and waits until the disk has every thread's file. Nothing more is
+    /// recorded afterwards.
+    pub fn close(&self) {
+        let journals = std::mem::take(&mut *self.0.journals.lock().expect("the list of journals is consistent"));
+        for journal in journals {
+            journal.close();
+        }
+    }
+
+    /// The ids of the threads with a file, readable or not, in increasing order.
+    pub(crate) fn thread_ids(&self) -> io::Result<Vec<ThreadId>> {
+        thread_ids(&self.0.threads)
+    }
+
+    /// Starts a new, empty thread answered by the agent registered as `agent`, working in `folder`, with an id no
+    /// thread has had.
+    pub(crate) fn create(&self, agent: &str, folder: &str) -> io::Result<StoredThread> {
+        loop {
+            let id = ThreadId(self.0.next_thread.fetch_add(1, Ordering::Relaxed));
+            if id.0 > MAX_ID {
+                return Err(io::Error::other(format!("every thread id up to {MAX_ID} is taken")));
+            }
+            let path = self.thread_path(id);
+            let file = match OpenOptions::new().append(true).create_new(true).mode(0o600).open(&path) {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                file => file?,
+            };
+            let header = Header {
+                format: FORMAT.to_owned(),
+                version: VERSION,
+                id,
+                agent: agent.to_owned(),
+                folder: folder.to_owned(),
+            };
+            // The thread is used only once its file is on disk, so it is never recorded into a file that is lost.
+            let written = (&file).write_all(&encode(&header)).and_then(|()| file.sync_all());
+            if let Err(error) = written.and_then(|()| File::open(&self.0.threads)?.sync_all()) {
+                // The file holds nothing yet but a header that may be cut short.
+                let _ = std::fs::remove_file(&path);
+                return Err(error);
+            }
+            let whole = encode(&header).len() as u64;
+            return Ok(StoredThread {
+                thread: Thread::new(id, agent, folder),
+                next_item: 0,
+                journal: self.journal(path, file, whole, false),
+            });
+        }
+    }
+
+    /// Reads the thread `id` back from its file by replaying its changes. A last line cut short, by a crash in
+    /// the middle of writing it, is passed over, and cut away when the thread next records a change.
+    pub(crate) fn load(&self, id: ThreadId) -> Result<StoredThread, LoadError> {
+        let path = self.thread_path(id);
+        let refuse = |reason: String| LoadError { path: path.clone(), reason };
+        if id.0 > MAX_ID {
+            return Err(refuse(format!("its id is above the largest a thread may have, {MAX_ID}")));
+        }
+        let mut file =
+            OpenOptions::new().read(true).append(true).open(&path).map_err(|error| refuse(error.to_string()))?;
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents).map_err(|error| refuse(error.to_string()))?;
+        let whole = contents.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
+        let text = std::str::from_utf8(&contents[..whole]).map_err(|_| refuse("it is not UTF-8 text".to_owned()))?;
+        let mut lines = text.lines();
+
+        let first = lines.next().ok_or_else(|| refuse("it has no header".to_owned()))?;
+        let identity: Identity =
+            serde_json::from_str(first).map_err(|error| refuse(format!("its header is unreadable: {error}")))?;
+        if identity.format != FORMAT {
+            return Err(refuse(format!("it is a {:?} file, not a Null Code thread", identity.format)));
+        }
+        if identity.version != VERSION {
+            return Err(refuse(format!(
+                "it is written in thread format version {}, and this nullcoded reads only version {VERSION}",
+                identity.version
+            )));
+        }
+        let header: Header =
+            serde_json::from_str(first).map_err(|error| refuse(format!("its header is unreadable: {error}")))?;
+        if header.id != id {
+            return Err(refuse(format!("its header names thread {}", header.id.0)));
+        }
+
+        let mut thread = Thread::new(id, header.agent, header.folder);
+        for (number, line) in (2..).zip(lines) {
+            let change: Change = serde_json::from_str(line)
+                .map_err(|error| refuse(format!("line {number} is not a change this nullcoded knows: {error}")))?;
+            match change {
+                Change::Thread(ThreadEvent::ItemStarted { item, .. }) if item.0 > MAX_ID => {
+                    return Err(refuse(format!(
+                        "line {number} starts item {}, above the largest id an item may have, {MAX_ID}",
+                        item.0
+                    )));
+                }
+                Change::Thread(event) => thread.apply(&event),
+            }
+        }
+        let next_item = thread.items.iter().map(|item| item.id.0 + 1).max().unwrap_or(0);
+        let torn = whole < contents.len();
+        if torn {
+            eprintln!("nullcoded: {} ends in a line cut short, which is dropped", path.display());
+        }
+        Ok(StoredThread { thread, next_item, journal: self.journal(path, file, whole as u64, torn) })
+    }
+
+    /// Keeps `bytes`, whose media type is `media_type`, for an item to refer to. Text of up to
+    /// [`content::INLINE_LIMIT`] bytes stays in the conversation whole. Anything else is kept in a file named by its
+    /// SHA-256, written under another name and renamed into place once it is on disk, so a file under a real name is
+    /// always whole; content already kept is not written again. Longer text keeps its opening as a preview. Blocks
+    /// on the disk.
+    pub(crate) fn keep(&self, media_type: &str, bytes: Vec<u8>) -> io::Result<Attachment> {
+        self.0.content.keep(media_type, bytes)
+    }
+
+    fn thread_path(&self, id: ThreadId) -> PathBuf {
+        self.0.threads.join(format!("{}.jsonl", id.0))
+    }
+
+    fn journal(&self, path: PathBuf, file: File, whole: u64, ragged: bool) -> Journal {
+        let (journal, shared) = Journal::new(path, Box::new(file), whole, ragged);
+        let mut journals = self.0.journals.lock().expect("the list of journals is consistent");
+        journals.retain(journal::Shared::is_live);
+        journals.push(shared);
+        journal
+    }
+}
+
+/// The ids of the thread files in `threads`, in increasing order. Only a file named for an id as the id is written,
+/// as `12.jsonl` and never `012.jsonl`, is a thread, so no two files claim one thread.
+fn thread_ids(threads: &Path) -> io::Result<Vec<ThreadId>> {
+    let mut ids = Vec::new();
+    for entry in std::fs::read_dir(threads)? {
+        let name = entry?.file_name();
+        let stem = name.to_str().and_then(|name| name.strip_suffix(".jsonl"));
+        let id = stem.and_then(|stem| stem.parse::<u64>().ok().filter(|id| id.to_string() == stem));
+        ids.extend(id.map(ThreadId));
+    }
+    ids.sort_unstable_by_key(|id| id.0);
+    Ok(ids)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use nullcode_protocol::{Item, ItemId, ItemKind};
+    use std::sync::atomic::AtomicU32;
+
+    /// A directory of its own for one test, removed when dropped.
+    pub(crate) struct TestDirectory(pub PathBuf);
+
+    impl TestDirectory {
+        pub(crate) fn new() -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let name = format!("nullcoded-store-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+            Self(std::env::temp_dir().join(name))
+        }
+
+        pub(crate) fn thread_file(&self, id: u64) -> PathBuf {
+            self.0.join("threads").join(format!("{id}.jsonl"))
+        }
+
+        /// The lines of thread `id`'s file after its header.
+        pub(crate) fn changes(&self, id: u64) -> Vec<String> {
+            let text = std::fs::read_to_string(self.thread_file(id)).unwrap();
+            text.lines().skip(1).map(str::to_owned).collect()
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn header(id: u64, version: u32) -> String {
+        format!(
+            "{{\"format\":\"nullcode-thread\",\"version\":{version},\"id\":{id},\"agent\":\"test\",\"folder\":\"/\"}}\n"
+        )
+    }
+
+    /// The lines of a thread with one complete exchange, and that thread.
+    fn one_exchange() -> (String, Thread) {
+        let lines = [
+            r#"{"type":"turn_started"}"#,
+            r#"{"type":"item_started","item":0,"kind":"user_message","text":"Hi"}"#,
+            r#"{"type":"item_completed","item":0}"#,
+            r#"{"type":"item_started","item":1,"kind":"assistant_text","text":""}"#,
+            r#"{"type":"text_appended","item":1,"text":"Hello "}"#,
+            r#"{"type":"text_appended","item":1,"text":"there."}"#,
+            r#"{"type":"item_completed","item":1}"#,
+            r#"{"type":"turn_completed"}"#,
+        ];
+        let thread = Thread {
+            id: ThreadId(1),
+            agent: "test".to_owned(),
+            folder: "/".to_owned(),
+            items: vec![
+                Item {
+                    id: ItemId(0),
+                    kind: ItemKind::UserMessage,
+                    text: "Hi".to_owned(),
+                    attachments: Vec::new(),
+                    complete: true,
+                    failed: false,
+                },
+                Item {
+                    id: ItemId(1),
+                    kind: ItemKind::AssistantText,
+                    text: "Hello there.".to_owned(),
+                    attachments: Vec::new(),
+                    complete: true,
+                    failed: false,
+                },
+            ],
+            turn_running: false,
+        };
+        (lines.map(|line| format!("{line}\n")).concat(), thread)
+    }
+
+    #[test]
+    fn a_thread_file_reads_back_as_the_thread_its_changes_made() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (changes, thread) = one_exchange();
+        std::fs::write(directory.thread_file(1), header(1, VERSION) + &changes).unwrap();
+
+        let stored = store.load(ThreadId(1)).unwrap();
+
+        assert_eq!(stored.thread, thread);
+        assert_eq!(stored.next_item, 2);
+    }
+
+    #[tokio::test]
+    async fn a_new_thread_is_its_header_alone_and_reads_back_empty() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+
+        let created = store.create("test", "/").unwrap();
+        store.close();
+
+        assert_eq!(created.thread, Thread::new(ThreadId(1), "test", "/"));
+        assert_eq!(std::fs::read_to_string(directory.thread_file(1)).unwrap(), header(1, VERSION));
+        let loaded = store.load(ThreadId(1)).unwrap();
+        assert_eq!((loaded.thread, loaded.next_item), (created.thread, 0));
+    }
+
+    #[tokio::test]
+    async fn a_torn_last_line_is_passed_over_and_cut_away_by_the_next_change() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (changes, thread) = one_exchange();
+        let whole = header(1, VERSION) + &changes;
+        std::fs::write(directory.thread_file(1), whole.clone() + r#"{"type":"turn_sta"#).unwrap();
+
+        let stored = store.load(ThreadId(1)).unwrap();
+        assert_eq!(stored.thread, thread);
+        assert!(std::fs::read_to_string(directory.thread_file(1)).unwrap().ends_with("turn_sta"), "loading wrote");
+
+        stored.journal.record(&ThreadEvent::TurnStarted);
+        store.close();
+        let text = std::fs::read_to_string(directory.thread_file(1)).unwrap();
+        assert_eq!(text, whole + "{\"type\":\"turn_started\"}\n");
+    }
+
+    #[test]
+    fn a_file_of_an_unknown_version_is_refused_and_left_as_it_is() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let contents = header(1, VERSION + 1) + r#"{"type":"a_change_of_a_later_version"}"# + "\n";
+        std::fs::write(directory.thread_file(1), &contents).unwrap();
+
+        let error = store.load(ThreadId(1)).err().expect("the file was refused").to_string();
+
+        assert!(error.contains(&format!("version {}", VERSION + 1)), "the refusal does not name the version: {error}");
+        assert_eq!(std::fs::read_to_string(directory.thread_file(1)).unwrap(), contents);
+    }
+
+    /// Only the last line can be torn by a crash; any other line that cannot be read means the file is not what
+    /// this daemon wrote, and replaying around it would misread the thread.
+    #[test]
+    fn a_file_with_an_unreadable_line_before_its_last_is_refused_and_left_as_it_is() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (changes, _) = one_exchange();
+        let contents = header(1, VERSION) + "{\"type\":\"turn_sta\n" + &changes;
+        std::fs::write(directory.thread_file(1), &contents).unwrap();
+
+        let error = store.load(ThreadId(1)).err().expect("the file was refused").to_string();
+
+        assert!(error.contains("line 2"), "the refusal does not name the line: {error}");
+        assert_eq!(std::fs::read_to_string(directory.thread_file(1)).unwrap(), contents);
+    }
+
+    #[test]
+    fn a_file_whose_header_names_another_thread_is_refused() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        std::fs::write(directory.thread_file(2), header(1, VERSION)).unwrap();
+
+        assert!(store.load(ThreadId(2)).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_new_thread_takes_an_id_above_every_thread_file_even_one_that_cannot_be_read() {
+        let directory = TestDirectory::new();
+        {
+            let store = Store::open(&directory.0).unwrap();
+            assert_eq!(store.create("test", "/").unwrap().thread.id, ThreadId(1));
+            store.close();
+        }
+        std::fs::write(directory.thread_file(7), "not a thread").unwrap();
+
+        let store = Store::open(&directory.0).unwrap();
+
+        assert_eq!(store.create("test", "/").unwrap().thread.id, ThreadId(8));
+        assert_eq!(store.create("test", "/").unwrap().thread.id, ThreadId(9));
+    }
+
+    /// An id read from disk is never trusted to have room after it: one bad file must not stop the daemon, and
+    /// every healthy thread with it.
+    #[tokio::test]
+    async fn a_file_whose_ids_leave_no_room_after_them_is_refused_and_the_rest_load() {
+        let directory = TestDirectory::new();
+        std::fs::create_dir_all(directory.0.join("threads")).unwrap();
+        let (changes, thread) = one_exchange();
+        let top_item = r#"{"type":"item_started","item":18446744073709551615,"kind":"user_message","text":"Hi"}"#;
+        let files = [
+            (1, header(1, VERSION) + &changes),
+            (2, header(2, VERSION) + top_item + "\n"),
+            (u64::MAX, header(u64::MAX, VERSION)),
+        ];
+        for (id, contents) in &files {
+            std::fs::write(directory.thread_file(*id), contents).unwrap();
+        }
+
+        let store = Store::open(&directory.0).unwrap();
+
+        assert_eq!(store.load(ThreadId(1)).unwrap().thread, thread);
+        for (id, contents) in &files[1..] {
+            let error = store.load(ThreadId(*id)).err().expect("the file was refused").to_string();
+            assert!(error.contains("largest"), "the refusal does not say why: {error}");
+            assert_eq!(&std::fs::read_to_string(directory.thread_file(*id)).unwrap(), contents);
+        }
+        assert_eq!(store.create("test", "/").unwrap().thread.id, ThreadId(3));
+    }
+
+    /// A thread's file is found by its id's own name, so another spelling of the same number would be a second file
+    /// claiming the thread.
+    #[test]
+    fn only_a_file_named_for_an_id_as_the_id_is_written_is_a_thread() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        for name in ["1.jsonl", "01.jsonl", "+2.jsonl", "3.jsonl.bak", "notes.jsonl", "4.json"] {
+            std::fs::write(directory.0.join("threads").join(name), header(1, VERSION)).unwrap();
+        }
+
+        assert_eq!(store.thread_ids().unwrap(), [ThreadId(1)]);
+    }
+
+    /// Two daemons appending to one thread's file would interleave their changes and ruin it.
+    #[test]
+    fn a_second_store_cannot_open_a_directory_in_use_until_the_first_is_gone() {
+        let directory = TestDirectory::new();
+        let first = Store::open(&directory.0).unwrap();
+
+        let second = Store::open(&directory.0);
+
+        assert_eq!(second.err().map(|error| error.kind()), Some(io::ErrorKind::WouldBlock));
+        drop(first);
+        Store::open(&directory.0).unwrap();
+    }
+
+    #[test]
+    fn the_state_directory_is_made_private_to_this_user_whether_new_or_not() {
+        let directory = TestDirectory::new();
+        let new = directory.0.join("new");
+        std::fs::create_dir(&directory.0).unwrap();
+        std::fs::set_permissions(&directory.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        drop(Store::open(&directory.0).unwrap());
+        drop(Store::open(&new).unwrap());
+
+        for path in [&directory.0, &new] {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{} is {mode:o}", path.display());
+        }
+    }
+
+    #[test]
+    fn the_state_directory_is_the_one_chosen_else_under_the_xdg_state_home_else_under_home() {
+        let os = |text: &str| Some(OsString::from(text));
+        let resolve = resolve_state_directory;
+
+        assert_eq!(resolve(os("/chosen"), os("/state"), os("/home/me")), Some(PathBuf::from("/chosen")));
+        assert_eq!(resolve(None, os("/state"), os("/home/me")), Some(PathBuf::from("/state/nullcode")));
+        assert_eq!(
+            resolve(None, os("relative"), os("/home/me")),
+            Some(PathBuf::from("/home/me/.local/state/nullcode"))
+        );
+        assert_eq!(resolve(None, None, os("/home/me")), Some(PathBuf::from("/home/me/.local/state/nullcode")));
+        assert_eq!(resolve(None, None, None), None);
+    }
+}

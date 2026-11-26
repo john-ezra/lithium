@@ -1,10 +1,20 @@
 use nullcode_protocol::local_socket_path;
-use nullcoded::{Agents, Claude, LocalSocket, TestAgent, serve};
+use nullcoded::{Agents, Claude, LocalSocket, Store, TestAgent, serve, state_directory};
 use std::process::ExitCode;
 use tokio::signal::unix::{SignalKind, signal};
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    let store = match state_directory().and_then(|directory| Ok((Store::open(&directory)?, directory))) {
+        Ok((store, directory)) => {
+            eprintln!("nullcoded: keeping state in {}", directory.display());
+            store
+        }
+        Err(error) => {
+            eprintln!("nullcoded: cannot open the state directory: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let path = local_socket_path();
     let socket = match LocalSocket::bind(&path) {
         Ok(socket) => socket,
@@ -20,10 +30,15 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     tokio::select! {
-        never = serve(socket, agents()) => match never {},
+        result = serve(socket, store.clone(), agents()) => {
+            let Err(error) = result;
+            eprintln!("nullcoded: cannot read the stored threads: {error}");
+            return ExitCode::FAILURE;
+        }
         _ = interrupt.recv() => {}
         _ = terminate.recv() => {}
     }
+    store.close();
     eprintln!("nullcoded: stopped");
     ExitCode::SUCCESS
 }

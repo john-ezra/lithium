@@ -42,25 +42,26 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Daemon) -> io::R
                 let Some(line) = line? else {
                     return Ok(());
                 };
-                match decode(&line)? {
-                    ClientMessage::Start { agent, folder } => {
-                        let answer = match daemon.start(&agent, &folder) {
-                            Ok(thread) => {
-                                let (snapshot, events) = thread.subscribe();
-                                followed.spawn(follow(thread, events, outbox.clone()));
-                                DaemonMessage::Started { thread: snapshot }
-                            }
-                            Err(reason) => DaemonMessage::Refused { reason },
-                        };
-                        writer.write_all(&encode(&answer)).await?;
+                let opened = match decode(&line)? {
+                    ClientMessage::Start { agent, folder } => daemon.start(&agent, &folder).await,
+                    ClientMessage::Open { thread: id } => {
+                        daemon.thread(id).ok_or_else(|| format!("this daemon has no thread {}", id.0))
                     }
-                    ClientMessage::Send { thread: id, text } => match daemon.thread(id) {
-                        Some(thread) => thread.send(text),
-                        None => {
-                            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("no thread {}", id.0)));
-                        }
-                    },
-                }
+                    ClientMessage::Send { thread: id, text } => {
+                        let unknown = || io::Error::new(io::ErrorKind::InvalidData, format!("no thread {}", id.0));
+                        daemon.thread(id).ok_or_else(unknown)?.send(text);
+                        continue;
+                    }
+                };
+                let answer = match opened {
+                    Ok(thread) => {
+                        let (snapshot, events) = thread.subscribe();
+                        followed.spawn(follow(thread, events, outbox.clone()));
+                        DaemonMessage::Opened { thread: snapshot }
+                    }
+                    Err(reason) => DaemonMessage::Refused { reason },
+                };
+                writer.write_all(&encode(&answer)).await?;
             }
             Some(message) = queue.recv() => writer.write_all(&encode(&message)).await?,
         }

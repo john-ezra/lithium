@@ -2,25 +2,28 @@
 //!
 //! A connection carries one JSON message per line in each direction ([`encode`], [`decode`]). Each side's first
 //! line is a [`Hello`] naming its protocol version, and a side that cannot speak the other's version closes the
-//! connection. After that the client sends [`ClientMessage`]s. A [`ClientMessage::Start`] asks for a thread, and
-//! the daemon answers it with the thread as [`DaemonMessage::Started`], then a [`DaemonMessage::Event`] for each
-//! change to it; applying those events in order with [`Thread::apply`] keeps a copy of the thread equal to the
-//! daemon's. A reply streams as [`ThreadEvent::TextAppended`] changes to its item, never as copies of the whole
-//! item. The daemon may send a fresh [`DaemonMessage::Snapshot`] of a thread at any time, which replaces the
-//! client's copy.
+//! connection. After that the client sends [`ClientMessage`]s. A [`ClientMessage::Start`] asks for a new thread
+//! and a [`ClientMessage::Open`] for one the daemon already has, and the daemon answers either with the thread as
+//! [`DaemonMessage::Opened`], then a [`DaemonMessage::Event`] for each change to it; applying those events in order
+//! with [`Thread::apply`] keeps a copy of the thread equal to the daemon's. A reply streams as
+//! [`ThreadEvent::TextAppended`] changes to its item, never as copies of the whole item. An image or a large output
+//! reaches an item as an [`Attachment`] that refers to content the daemon keeps once, by the content's hash. The
+//! daemon may send a fresh [`DaemonMessage::Snapshot`] of a thread at any time, which replaces the client's copy.
 //!
 //! Nothing here opens a socket, so any transport that carries lines can carry the protocol.
 
+mod attachment;
 mod frame;
 mod local;
 
+pub use attachment::{Attachment, ContentHash};
 pub use frame::{DecodeError, decode, encode};
 pub use local::{LocalUser, local_socket_path};
 
 use serde::{Deserialize, Serialize};
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,9 +47,11 @@ impl Hello {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
     /// Starts a thread answered by the agent the daemon knows by the name `agent`, working in `folder`, an
-    /// absolute path on the daemon's machine. The daemon answers each start, in the order they were sent, with
-    /// [`DaemonMessage::Started`] or [`DaemonMessage::Refused`].
+    /// absolute path on the daemon's machine. The daemon answers each start and open, in the order they were sent,
+    /// with [`DaemonMessage::Opened`] or [`DaemonMessage::Refused`].
     Start { agent: String, folder: String },
+    /// Follows the thread the daemon has as `thread`, as a start follows the thread it starts.
+    Open { thread: ThreadId },
     /// Adds the user's message to the thread and starts a turn to answer it. A message sent while a turn runs gets
     /// its own turn once the earlier ones complete.
     Send { thread: ThreadId, text: String },
@@ -55,11 +60,12 @@ pub enum ClientMessage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonMessage {
-    /// The thread a [`ClientMessage::Start`] asked for, as it stands. Its events follow.
-    Started {
+    /// The thread a [`ClientMessage::Start`] or [`ClientMessage::Open`] asked for, as it stands. Its events follow.
+    Opened {
         thread: Thread,
     },
-    /// A [`ClientMessage::Start`] the daemon will not carry out, and why, in words for the user.
+    /// A [`ClientMessage::Start`] or [`ClientMessage::Open`] the daemon will not carry out, and why, in words for
+    /// the user.
     Refused {
         reason: String,
     },
@@ -73,8 +79,8 @@ pub enum DaemonMessage {
     },
 }
 
-/// A change to a thread. A turn starts, items start, receive appended text, and complete or fail, and the turn
-/// completes.
+/// A change to a thread. A turn starts, items start, receive appended text and attachments, and complete or fail,
+/// and the turn completes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ThreadEvent {
@@ -87,6 +93,10 @@ pub enum ThreadEvent {
     TextAppended {
         item: ItemId,
         text: String,
+    },
+    AttachmentAdded {
+        item: ItemId,
+        attachment: Attachment,
     },
     ItemCompleted {
         item: ItemId,
@@ -111,7 +121,7 @@ pub struct ItemId(pub u64);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Thread {
     pub id: ThreadId,
-    /// The name people see for the agent that answers this thread.
+    /// The name the daemon knows the thread's agent by, which a [`ClientMessage::Start`] gave.
     pub agent: String,
     /// The absolute path, on the daemon's machine, of the folder the agent works in.
     pub folder: String,
@@ -127,6 +137,8 @@ pub struct Item {
     pub kind: ItemKind,
     /// Complete or as far as it has streamed, in the form its [`ItemKind`] gives.
     pub text: String,
+    /// In the order they were added.
+    pub attachments: Vec<Attachment>,
     pub complete: bool,
     /// Whether the item ended in failure. A failed item is also complete.
     pub failed: bool,
@@ -159,11 +171,23 @@ impl Thread {
             ThreadEvent::TurnStarted => self.turn_running = true,
             ThreadEvent::TurnCompleted => self.turn_running = false,
             ThreadEvent::ItemStarted { item, kind, text } => {
-                self.items.push(Item { id: *item, kind: *kind, text: text.clone(), complete: false, failed: false });
+                self.items.push(Item {
+                    id: *item,
+                    kind: *kind,
+                    text: text.clone(),
+                    attachments: Vec::new(),
+                    complete: false,
+                    failed: false,
+                });
             }
             ThreadEvent::TextAppended { item, text } => {
                 if let Some(item) = self.item_mut(*item) {
                     item.text.push_str(text);
+                }
+            }
+            ThreadEvent::AttachmentAdded { item, attachment } => {
+                if let Some(item) = self.item_mut(*item) {
+                    item.attachments.push(attachment.clone());
                 }
             }
             ThreadEvent::ItemCompleted { item } => {

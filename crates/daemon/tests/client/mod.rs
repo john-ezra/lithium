@@ -3,6 +3,8 @@
 #![allow(dead_code, reason = "each test file uses its own part")]
 
 use nullcode_protocol::{ClientMessage, DaemonMessage, Hello, Thread, ThreadEvent, ThreadId, decode, encode};
+use nullcoded::{Agents, LocalSocket, Store, serve};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -23,12 +25,53 @@ impl SocketPath {
         ));
         Self(directory.join("nullcoded.sock"))
     }
+
+    /// The daemon's state directory, beside the socket.
+    pub fn state(&self) -> PathBuf {
+        self.0.parent().unwrap().join("state")
+    }
 }
 
 impl Drop for SocketPath {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
     }
+}
+
+/// Serves a daemon on `agents` at `path`, keeping its state beside the socket, until the test's runtime ends.
+pub fn start_daemon(path: &SocketPath, agents: Agents) {
+    let socket = LocalSocket::bind(&path.0).expect("bind the socket");
+    let store = Store::open(&path.state()).expect("open the state");
+    tokio::spawn(serve(socket, store, agents));
+}
+
+/// A daemon in a runtime of its own, so that ending the run ends everything the daemon started, as the end of its
+/// process would.
+pub struct Run {
+    runtime: tokio::runtime::Runtime,
+    store: Store,
+}
+
+impl Run {
+    pub fn start(path: &SocketPath, agents: Agents) -> Self {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let store = Store::open(&path.state()).expect("open the state");
+        let socket = runtime.block_on(async { LocalSocket::bind(&path.0) }).expect("bind the socket");
+        runtime.spawn(serve(socket, store.clone(), agents));
+        Self { runtime, store }
+    }
+
+    pub fn block_on<F: Future>(&self, future: F) -> F::Output {
+        self.runtime.block_on(future)
+    }
+
+    /// Stops the daemon as a signal does: what it held back is written, and the disk has it all.
+    pub fn stop(self) {
+        self.store.close();
+    }
+
+    /// Ends the daemon as `kill -9` does: what it held back is lost, and only what it had written stays.
+    pub fn kill(self) {}
 }
 
 /// The temporary directory, as the daemon names it once its links are resolved.
@@ -65,9 +108,27 @@ impl Client {
     /// Starts a thread on this connection.
     pub async fn start(&mut self, agent: &str, folder: &str) -> Thread {
         self.send(ClientMessage::Start { agent: agent.to_owned(), folder: folder.to_owned() }).await;
+        self.opened().await
+    }
+
+    /// Follows the daemon's thread `thread` on this connection, returning it as it stands.
+    pub async fn open(&mut self, thread: ThreadId) -> Thread {
+        self.send(ClientMessage::Open { thread }).await;
+        self.opened().await
+    }
+
+    async fn opened(&mut self) -> Thread {
         match self.message().await {
-            Some(DaemonMessage::Started { thread }) => thread,
-            other => panic!("the daemon did not start the thread: {other:?}"),
+            Some(DaemonMessage::Opened { thread }) => thread,
+            other => panic!("the daemon did not open the thread: {other:?}"),
+        }
+    }
+
+    /// Sends `text` to `thread` and applies the events of its turn to `thread`.
+    pub async fn exchange(&mut self, thread: &mut Thread, text: &str) {
+        self.send(ClientMessage::Send { thread: thread.id, text: text.to_owned() }).await;
+        for event in self.events_until_turn_completes(thread.id).await {
+            thread.apply(&event);
         }
     }
 

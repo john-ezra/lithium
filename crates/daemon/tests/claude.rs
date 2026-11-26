@@ -6,7 +6,7 @@ mod client;
 use ItemKind::{AssistantText, Failure, Thinking, ToolCall, UserMessage};
 use client::{Client, SocketPath, temp_folder};
 use nullcode_protocol::{ClientMessage, ItemKind, Thread, ThreadEvent};
-use nullcoded::{Adapter, Agents, Claude, LocalSocket, serve};
+use nullcoded::{Adapter, Agents, Claude};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -21,9 +21,8 @@ use tokio::process::Command;
 const PROGRAM: &str = "/opt/claude/bin/claude";
 
 /// Serves a daemon whose `claude` agent is `claude`, until the test's runtime ends.
-fn start_daemon(path: &Path, claude: Claude) {
-    let socket = LocalSocket::bind(path).expect("bind the socket");
-    tokio::spawn(serve(socket, Agents::new().register("claude", move |folder| Box::new(claude.agent(folder)))));
+fn start_daemon(path: &SocketPath, claude: Claude) {
+    client::start_daemon(path, Agents::new().register("claude", move |folder| Box::new(claude.agent(folder))));
 }
 
 /// Starts a thread on Claude and sends it `prompts` one turn apart, returning the thread after them and every
@@ -134,7 +133,7 @@ impl Recording {
                 Ok(Adapter::from_pipes(daemon_input, daemon_output))
             }
         };
-        start_daemon(&path.0, Claude::new(launch, Some(PROGRAM.to_owned())));
+        start_daemon(&path, Claude::new(launch, Some(PROGRAM.to_owned())));
 
         let (thread, events) = converse(&path.0, &prompts).await;
 
@@ -331,7 +330,7 @@ async fn two_turns_through_processes(first: &str) -> (Thread, Vec<Value>) {
             Adapter::spawn(Command::new("sh").args(["-c", STAND_IN]).env("LAUNCHES", &launches).env("FIRST", &first))
         }
     };
-    start_daemon(&path.0, Claude::new(launch, Some(PROGRAM.to_owned())));
+    start_daemon(&path, Claude::new(launch, Some(PROGRAM.to_owned())));
 
     let (thread, _) = converse(&path.0, &["First".to_owned(), "Second".to_owned()]).await;
 
@@ -372,7 +371,7 @@ async fn an_adapter_that_exits_between_turns_is_started_again_and_resumes_the_se
 async fn an_adapter_that_cannot_start_fails_each_turn_and_the_thread_still_takes_messages() {
     let path = SocketPath::new();
     let launch = || Adapter::spawn(&mut Command::new("/no/such/adapter"));
-    start_daemon(&path.0, Claude::new(launch, None));
+    start_daemon(&path, Claude::new(launch, None));
 
     let (thread, _) = converse(&path.0, &["First".to_owned(), "Second".to_owned()]).await;
 
