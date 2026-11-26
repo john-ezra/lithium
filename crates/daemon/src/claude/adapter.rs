@@ -18,7 +18,8 @@ pub struct Adapter {
 
 impl Adapter {
     /// Starts `command` as the adapter, with its input and output piped to the daemon. Its stderr is the daemon's,
-    /// where the adapter itself writes nothing, so that Node's report of a crash still reaches the daemon's log.
+    /// where the adapter itself writes nothing, so that what Node reports of a fatal error still reaches the
+    /// daemon's log.
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
         let mut process =
             command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true).spawn()?;

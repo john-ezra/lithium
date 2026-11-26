@@ -84,3 +84,12 @@ test("an adapter whose output is closed ends without writing anything to stderr"
   assert.notEqual(code, null, "the adapter did not end by itself");
   assert.equal(stderr, "");
 });
+
+test("an error thrown outside the query is reported as one line, without the trace, and ends the adapter", async () => {
+  const { code, stdout, stderr } = await run([JSON.stringify(options), JSON.stringify(message("throw elsewhere"))]);
+
+  const lines = stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+  assert.notEqual(code, 0);
+  assert.equal(lines.at(-1).type, "adapter_error");
+  assert.equal(stderr, "");
+});

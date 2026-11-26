@@ -33,6 +33,10 @@ function fail(message) {
   process.stdout.write(JSON.stringify({ type: "adapter_error", message }) + "\n", () => process.exit(1));
 }
 
+// Whatever the SDK throws where no caller catches it would otherwise print, message and trace, on stderr.
+process.on("uncaughtException", (error) => fail(error?.message ?? String(error)));
+process.on("unhandledRejection", (error) => fail(error?.message ?? String(error)));
+
 /** The message on `line`, or undefined once its failure is reported. */
 function parse(line) {
   try {
