@@ -270,18 +270,22 @@ const FOLDER_LEAST: usize = 12;
 
 /// The thread's `title`, `folder`, and `agent`, for a bar with `room` columns for them, as many as fit in that order
 /// of importance: the agent gives way first, then the title and the folder share the room, the folder taking up to
-/// half, cut at its start so that its end stays, and on a bar too narrow for that the title is all there is.
+/// half, whole if it fits there and else cut at its start so that its end stays, and on a bar too narrow for the least
+/// of it the title is all there is.
 fn bar(app: &App, title: &str, folder: &str, agent: &str, room: usize) -> String {
     let whole = [title, folder, agent].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
     let without_agent = format!("{title} · {folder}");
-    match [whole, without_agent].into_iter().find(|shown| columns(app, shown) <= room) {
-        Some(shown) => shown,
-        None if columns(app, folder).min(room / 2) < FOLDER_LEAST => cut_end(app, title, room),
-        None => {
-            let folder = cut_start(app, folder, columns(app, folder).min(room / 2));
-            format!("{} · {folder}", cut_end(app, title, room.saturating_sub(3 + columns(app, &folder))))
-        }
+    if let Some(shown) = [whole, without_agent].into_iter().find(|shown| columns(app, shown) <= room) {
+        return shown;
     }
+    let length = columns(app, folder);
+    let kept = length.min(room / 2);
+    // Too little of the folder to tell it by.
+    if kept < length.min(FOLDER_LEAST) {
+        return cut_end(app, title, room);
+    }
+    let folder = cut_start(app, folder, kept);
+    format!("{} · {folder}", cut_end(app, title, room.saturating_sub(3 + columns(app, &folder))))
 }
 
 impl Screen {
@@ -623,6 +627,10 @@ mod tests {
         ];
         assert_eq!(shown, expected);
         assert_eq!(bar(&app, "new thread", "~/project", "", 80), "new thread · ~/project", "an unnamed agent shows");
+        let short: Vec<String> =
+            [40, 20, 17].into_iter().map(|room| bar(&app, title, "~/project", "claude", room)).collect();
+        let expected = ["Fix the flaky test in the s… · ~/project", "Fix the… · ~/project", "Fix the flaky te…"];
+        assert_eq!(short, expected, "a short folder stays whole while it takes no more than half");
     }
 
     #[test]
@@ -1005,7 +1013,7 @@ mod tests {
 
         let frame = settled(&app);
 
-        assert_eq!(rows(&frame)[0], "修复套接字模块里不稳定的测试… working", "{frame}");
+        assert_eq!(rows(&frame)[0], "修复套接字模块里… · ~/project working", "{frame}");
     }
 
     /// On a short terminal the request's line and the keys that answer it stay on screen whenever they act: the
