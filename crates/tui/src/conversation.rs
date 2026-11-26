@@ -620,12 +620,11 @@ impl Lines {
         Self { line, under, muted: app.theme().muted }
     }
 
-    /// Shows in a row of `room` columns `mark`, then `text`, from the tool, as one line, cut at its end if the row
-    /// is too short for it, then `note`, words of the screen's own, all muted if `muted`.
+    /// Shows in a row of `room` columns `mark`, then `text`, from the tool, then `note`, words of the screen's own,
+    /// as [`row`] fits them, all muted if `muted`.
     fn show(&self, app: &App, room: usize, mark: Span<'static>, text: &str, note: &str, muted: bool) {
-        // The space after the mark.
-        let beside = room.saturating_sub(columns(app, &mark.content) + 1 + columns(app, note));
-        let rest = format!(" {}{note}", cut_end(app, &one_line(text), beside));
+        let (mark_shown, rest) = row(app, room, &mark.content, &one_line(text), note);
+        let mark = Span { content: mark_shown.into(), ..mark };
         self.line.set_text(vec![mark, if muted { rest.fg(self.muted) } else { rest.into() }]);
     }
 
@@ -644,11 +643,11 @@ impl Lines {
         match request.state {
             // The panel shows the rest.
             ItemState::Open if asking => {
-                self.show(app, room, "?".fg(theme.warning).bold(), &request.text, " · asking", false);
+                self.show(app, room, "?".fg(theme.warning).bold(), &request.text, "asking", false);
                 self.glance(app, room, &[], theme.muted);
             }
             ItemState::Open => {
-                self.show(app, room, "?".fg(theme.muted), &request.text, " · waits its turn", true);
+                self.show(app, room, "?".fg(theme.muted), &request.text, "waits its turn", true);
                 self.glance(app, room, &[], theme.muted);
             }
             ItemState::Complete | ItemState::Failed => {
@@ -662,6 +661,38 @@ impl Lines {
             }
         }
     }
+}
+
+/// The least of a call's or a request's text a row shows, cut, rather than none of it, and of its note.
+const ROW_LEAST: usize = 2;
+
+/// `mark`, then `text`, then `note`, in a row of `room` columns: what of `mark` shows, and the rest of the row. The
+/// room goes, as far as it does, to the mark, cut at its end if even it is too long; then to the least of the text;
+/// then to the note, whole if it fits, else cut at its end, if there is room for the least of it; and then to the
+/// rest of the text, cut at its end. So as the room narrows, the text gives way first, down to its least; then the
+/// note, down to nothing; then the text, down to nothing; and the mark last. An empty text or note takes no room, and
+/// neither does the space or the separator before it.
+fn row(app: &App, room: usize, mark: &str, text: &str, note: &str) -> (String, String) {
+    let shown = cut_end(app, mark, room);
+    let mut left = room.saturating_sub(columns(app, &shown));
+    let (text_whole, note_whole) = (columns(app, text), columns(app, note));
+    // A row whose mark is cut has no room for more, and none goes to a part that would not show.
+    if shown != mark || text_whole == 0 || left < 1 + text_whole.min(ROW_LEAST) {
+        return (shown, String::new());
+    }
+    let mut text_room = text_whole.min(ROW_LEAST);
+    left -= 1 + text_room;
+    let mut note_room = 0;
+    if note_whole > 0 && left >= 3 + note_whole.min(ROW_LEAST) {
+        note_room = note_whole.min(left - 3);
+        left -= 3 + note_room;
+    }
+    text_room += left.min(text_whole - text_room);
+    let mut rest = format!(" {}", cut_end(app, text, text_room));
+    if note_room > 0 {
+        rest.push_str(&format!(" · {}", cut_end(app, note, note_room)));
+    }
+    (shown, rest)
 }
 
 /// The opening lines of what a tool returned, then a line for what they leave out, if anything.
@@ -1600,6 +1631,52 @@ mod tests {
         let rows = rows(&frame);
         assert!(rows.contains(&"? Run Python with provided input · asking".to_owned()), "{frame}");
         assert!(rows.contains(&"┃ ? Fetch example.com · waits its turn".to_owned()), "{frame}");
+    }
+
+    /// Each kind of a call's or a request's row, in rooms of each width: what shows. Whatever the width, the row
+    /// fits its room, and never shows two spaces together or ends in one.
+    #[test]
+    fn a_rows_mark_text_and_note_give_way_in_order_and_the_row_always_fits_its_room() {
+        let app = opentui::testing::TestApp::new(80, 24);
+        let call = ("○", "Bash cargo test --workspace", "");
+        let asking = ("?", "Write /home/someone/project/notes.txt", "asking");
+        let waits = ("?", "Run ls", "waits its turn");
+        let answered = ("Not answered:", "Fetch example.com", "");
+        #[rustfmt::skip]
+        let table = [
+            (call, 40, "○ Bash cargo test --workspace"),
+            (call, 20, "○ Bash cargo test -…"),
+            (call, 4, "○ B…"),
+            (call, 3, "○"),
+            (call, 0, ""),
+            (asking, 50, "? Write /home/someone/project/notes.txt · asking"),
+            (asking, 30, "? Write /home/someon… · asking"),
+            (asking, 13, "? W… · asking"),
+            (asking, 12, "? W… · aski…"),
+            (asking, 10, "? W… · as…"),
+            (asking, 7, "? Writ…"),
+            (asking, 4, "? W…"),
+            (asking, 3, "?"),
+            (waits, 25, "? Run ls · waits its turn"),
+            (waits, 20, "? R… · waits its tu…"),
+            (answered, 40, "Not answered: Fetch example.com"),
+            (answered, 20, "Not answered: Fetch…"),
+            (answered, 16, "Not answered: F…"),
+            (answered, 15, "Not answered:"),
+            (answered, 10, "Not answe…"),
+        ];
+        for ((mark, text, note), room, expected) in table {
+            let (mark, rest) = row(&app, room, mark, text, note);
+            assert_eq!(format!("{mark}{rest}"), expected, "{room}");
+        }
+        for (mark, text, note) in [call, asking, waits, answered] {
+            for room in 0..60 {
+                let (mark, rest) = row(&app, room, mark, text, note);
+                let shown = format!("{mark}{rest}");
+                assert!(columns(&app, &shown) <= room, "{room}: {shown:?}");
+                assert!(!shown.contains("  ") && !shown.ends_with(' '), "{room}: {shown:?}");
+            }
+        }
     }
 
     fn stored(media_type: &str, size: u64, preview: Option<&str>) -> Attachment {
