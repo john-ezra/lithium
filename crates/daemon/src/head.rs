@@ -4,10 +4,10 @@
 
 use crate::git::Git;
 use crate::thread::Thread;
-use nullcode_protocol::ThreadEvent;
-use std::path::Path;
+use nullcode_protocol::{Head, ThreadEvent};
+use std::path::PathBuf;
 use std::sync::{Arc, Weak};
-use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::broadcast::{self, error::RecvError, error::TryRecvError};
 use tokio::sync::mpsc;
 
 /// What asks for one thread's folder to be read.
@@ -17,8 +17,19 @@ impl Heads {
     /// Starts reading where `thread`'s folder stands with `git` whenever asked and whenever a turn of the thread ends,
     /// until the thread or this is gone. Must be called inside a Tokio runtime.
     pub(crate) fn follow(thread: &Arc<Thread>, git: Git) -> Self {
+        Self::follow_with(thread, move |folder| {
+            let git = git.clone();
+            async move { git.head(&folder).await }
+        })
+    }
+
+    /// Starts reading as [`Self::follow`] does, with `head`, which says where a folder stands.
+    fn follow_with<F: Future<Output = Option<Head>> + Send + 'static>(
+        thread: &Arc<Thread>,
+        head: impl Fn(PathBuf) -> F + Send + 'static,
+    ) -> Self {
         let (asking, asked) = mpsc::unbounded_channel();
-        tokio::spawn(read(Arc::downgrade(thread), thread.events(), git, asked));
+        tokio::spawn(read(Arc::downgrade(thread), thread.events(), asked, head));
         Self(asking)
     }
 
@@ -29,11 +40,11 @@ impl Heads {
     }
 }
 
-async fn read(
+async fn read<F: Future<Output = Option<Head>>>(
     thread: Weak<Thread>,
     mut events: broadcast::Receiver<ThreadEvent>,
-    git: Git,
     mut asked: mpsc::UnboundedReceiver<()>,
+    head: impl Fn(PathBuf) -> F,
 ) {
     loop {
         tokio::select! {
@@ -47,9 +58,64 @@ async fn read(
                 Err(RecvError::Closed) => return,
             },
         }
+        // One read answers every ask, and every turn's end, that came before it begins.
         while asked.try_recv().is_ok() {}
+        loop {
+            match events.try_recv() {
+                Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Closed) => return,
+            }
+        }
         let Some(thread) = thread.upgrade() else { return };
-        let head = git.head(Path::new(&thread.folder())).await;
-        thread.set_head(head);
+        let at = head(PathBuf::from(thread.folder())).await;
+        thread.set_head(at);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+    use crate::store::tests::TestDirectory;
+    use crate::test_agent::TestAgent;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::Semaphore;
+
+    /// However many turns end, and however often a read is asked for, while a read is running, one more read is
+    /// enough to say where the folder stands after all of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_ask_and_every_turns_end_during_a_read_are_answered_by_one_more_read() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (list, _) = broadcast::channel(16);
+        let agent = Box::new(TestAgent::new(Duration::ZERO));
+        let thread = Arc::new(Thread::start(store.create("test", "/", None).unwrap(), store.clone(), agent, list));
+        let (reads, gate) = (Arc::new(AtomicUsize::new(0)), Arc::new(Semaphore::new(0)));
+        let counted = (reads.clone(), gate.clone());
+        let heads = Heads::follow_with(&thread, move |_| {
+            let (reads, gate) = counted.clone();
+            async move {
+                reads.fetch_add(1, Ordering::SeqCst);
+                gate.acquire().await.unwrap().forget();
+                None
+            }
+        });
+        let (_, mut events) = thread.subscribe();
+        heads.read();
+        while reads.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        for text in ["One", "Two", "Three"] {
+            thread.send(text.to_owned());
+            while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+            heads.read();
+        }
+        gate.add_permits(10);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
     }
 }
