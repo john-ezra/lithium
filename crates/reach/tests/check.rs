@@ -5,7 +5,7 @@
 
 #![cfg(target_os = "linux")]
 
-use nullcode_reach::{Address, Allowed, Breach, Observed, Places, Reach};
+use nullcode_reach::{Address, Allowed, Breach, Held, Observed, Places, Reach};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixListener;
@@ -431,24 +431,42 @@ fn the_terminal_requests_every_c_library_makes_for_the_terminals_settings_pass()
 
 /// Node asks whether each standard stream is a terminal, which the daemon gives it as pipes.
 #[test]
-fn a_terminals_request_of_a_pipe_which_fails_it_passes() {
+fn asking_whether_a_pipe_is_a_terminal_is_held_and_any_other_terminal_request_of_one_fails() {
     let probed = Probed::new("pipe-request");
+    let of_a_pipe = |request: libc::c_ulong| {
+        let mut asking = probe(&["control", &format!("{request:#x}")]);
+        asking.stdin(std::process::Stdio::piped());
+        probed.observe(asking)
+    };
 
-    let mut asking = probe(&["control", &format!("{:#x}", libc::TCGETS2)]);
-    asking.stdin(std::process::Stdio::piped());
-    let (_, breaches) = probed.observe(asking);
-
-    assert!(breaches.is_empty(), "the request of a pipe was refused: {breaches:#?}");
+    for request in [libc::TCGETS, libc::TCGETS2] {
+        let (reached, breaches) = of_a_pipe(request);
+        let asks = Reach::Held { call: "ioctl", held: Held::AsksIfATerminal };
+        assert!(reached.contains(&asks), "request {request:#x} was not held: {reached:#?}");
+        assert!(!reported(&breaches, "not a terminal"), "request {request:#x} was refused: {breaches:#?}");
+    }
+    let (_, breaches) = of_a_pipe(libc::TCSETS2);
+    assert!(reported(&breaches, "not a terminal"), "changing a pipe's settings passed: {breaches:#?}");
 }
 
 #[test]
-fn setting_a_descriptor_to_be_read_without_waiting_passes_whatever_it_is() {
+fn setting_a_descriptor_to_be_read_without_waiting_is_held_whatever_it_is() {
     let probed = Probed::new("nonblocking");
 
     // Standard input is /dev/null.
-    let (_, breaches) = probed.run(&["control", &format!("{:#x}", libc::FIONBIO)]);
+    let (reached, _) = probed.run(&["control", &format!("{:#x}", libc::FIONBIO)]);
 
-    assert!(breaches.is_empty(), "the request was refused: {breaches:#?}");
+    assert!(reached.contains(&Reach::Held { call: "ioctl", held: Held::NoWaiting }), "it was not held: {reached:#?}");
+}
+
+#[test]
+fn a_held_call_fails_the_check_for_a_program_whose_own_rules_do_not_say_it_makes_it() {
+    let probed = Probed::new("held");
+
+    let (reached, breaches) = probed.run(&["call", &libc::SYS_getpid.to_string()]);
+
+    assert!(reached.contains(&Reach::Held { call: "getpid", held: Held::ProcessIds }), "it was not held: {reached:#?}");
+    assert!(reported(&breaches, "only a program whose own rules say it makes this call"), "it passed: {breaches:#?}");
 }
 
 #[test]
@@ -528,11 +546,79 @@ fn setting_up_an_io_uring_fails_as_on_a_kernel_without_it_and_reaches_nothing() 
 fn reading_the_capabilities_of_another_process_fails_the_check() {
     let probed = Probed::new("capabilities");
 
-    let (_, own) = probed.run(&["capabilities-of", "0"]);
+    let (reached, own) = probed.run(&["capabilities-of", "0"]);
     let (_, other) = probed.run(&["capabilities-of", "1"]);
 
-    assert!(own.is_empty(), "reading its own was refused: {own:#?}");
+    assert!(reached.contains(&Reach::Held { call: "capget", held: Held::Rights }), "it was not held: {reached:#?}");
+    assert!(!reported(&own, "capget of process"), "reading its own was refused: {own:#?}");
     assert!(reported(&other, "capget of process 1"), "reading another's passed: {other:#?}");
+}
+
+/// What `call`, made by a probe with a child that leads a process group of its own, with `arguments`, reached, and
+/// what of it is not allowed.
+fn with_child(probed: &Probed, call: libc::c_long, arguments: &[&str]) -> (Vec<Reach>, Vec<Breach>) {
+    probed.run(&[&["with-child", &call.to_string()], arguments].concat())
+}
+
+#[test]
+fn signalling_is_held_and_allowed_only_to_a_child_of_its_own_or_the_group_one_leads_with_a_signal_listed() {
+    let probed = Probed::new("kill");
+    let signals = Reach::Held { call: "kill", held: Held::SignalsChildren };
+    let (term, kill) = (libc::SIGTERM.to_string(), libc::SIGKILL.to_string());
+
+    for arguments in [["group", term.as_str()], ["group", kill.as_str()], ["child", kill.as_str()]] {
+        let (reached, breaches) = with_child(&probed, libc::SYS_kill, &arguments);
+        assert!(reached.contains(&signals), "kill {arguments:?} was not held: {reached:#?}");
+        assert!(!reported(&breaches, "kill "), "kill {arguments:?} was refused: {breaches:#?}");
+    }
+    let refused = [
+        (["group", "10"], "kill with signal 10"),
+        (["1", "15"], "kill of process 1, not a child of its own"),
+        (["0", "15"], "kill of process 0, not a child of its own"),
+        (["-2", "15"], "kill of group 2, not a child of its own"),
+    ];
+    for (arguments, words) in refused {
+        let (_, breaches) = with_child(&probed, libc::SYS_kill, &arguments);
+        assert!(reported(&breaches, words), "kill {arguments:?} passed: {breaches:#?}");
+    }
+}
+
+#[test]
+fn a_descriptor_for_a_process_is_held_and_allowed_only_for_a_child_of_its_own() {
+    let probed = Probed::new("pidfd");
+
+    let (reached, own) = with_child(&probed, libc::SYS_pidfd_open, &["child", "0"]);
+    let (_, other) = with_child(&probed, libc::SYS_pidfd_open, &["1", "0"]);
+
+    let watches = Reach::Held { call: "pidfd_open", held: Held::WatchesChildren };
+    assert!(reached.contains(&watches), "it was not held: {reached:#?}");
+    assert!(!reported(&own, "pidfd_open of"), "its own child's was refused: {own:#?}");
+    assert!(reported(&other, "pidfd_open of process 1, not a child of its own"), "another's passed: {other:#?}");
+}
+
+#[test]
+fn a_process_may_make_only_itself_the_leader_of_a_new_group_of_its_own() {
+    let probed = Probed::new("setpgid");
+
+    let (reached, itself) = with_child(&probed, libc::SYS_setpgid, &["0", "0"]);
+    let (_, child) = with_child(&probed, libc::SYS_setpgid, &["child", "0"]);
+    let (_, joined) = with_child(&probed, libc::SYS_setpgid, &["0", "1"]);
+
+    let leads = Reach::Held { call: "setpgid", held: Held::LeadsANewGroup };
+    assert!(reached.contains(&leads), "it was not held: {reached:#?}");
+    assert!(!reported(&itself, "setpgid of"), "leading a group of its own was refused: {itself:#?}");
+    assert!(reported(&child, "into group 0, not itself into a new group"), "moving its child passed: {child:#?}");
+    assert!(reported(&joined, "setpgid of process 0 into group 1"), "joining another group passed: {joined:#?}");
+}
+
+#[test]
+fn waiting_for_a_child_is_held() {
+    let probed = Probed::new("wait-for-child");
+
+    let (reached, _) = probed.run(&["call", &libc::SYS_wait4.to_string()]);
+
+    let waits = Reach::Held { call: "wait4", held: Held::WaitsForChildren };
+    assert!(reached.contains(&waits), "it was not held: {reached:#?}");
 }
 
 #[test]

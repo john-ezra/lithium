@@ -7,9 +7,11 @@
 //! the kernel reads on the way lies. An open is judged a fourth way, by the file the kernel opened. A call that only
 //! looks at a path may also look at any directory on the way to a place a rule allows, and at nothing else there.
 //! Everything else a program can reach is judged by [`Allowed::judge`] alone: Unix sockets, and of their addresses
-//! only the daemon's own; no other program but those a program's own rules say it starts; no call the call table
-//! refuses; and nothing the observer cannot see.
+//! only the daemon's own; no other program but those a program's own rules say it starts; no call only some programs
+//! make but those a program's own rules say it makes; no call the call table refuses; and nothing the observer cannot
+//! see.
 
+use crate::calls::Held;
 use crate::reach::{Address, Named, Opened, Reach, Reached};
 use std::collections::HashSet;
 use std::fmt;
@@ -40,12 +42,14 @@ pub struct Allowed {
     socket: PathBuf,
 }
 
-/// Rules, read top to bottom, and the programs they allow to be started.
+/// Rules, read top to bottom, the programs they allow to be started, and the calls only some programs make that
+/// they allow.
 struct Table {
     rules: Vec<Rule>,
     /// Every directory on the way to a place a rule allows.
     on_the_way: HashSet<PathBuf>,
     starts: Vec<Start>,
+    makes: Vec<Held>,
 }
 
 /// The rules of a program's own.
@@ -54,6 +58,8 @@ pub(crate) struct Program {
     pub program: PathBuf,
     pub rules: Vec<Rule>,
     pub starts: Vec<Start>,
+    /// The calls only some programs make that it makes.
+    pub makes: Vec<Held>,
 }
 
 #[derive(Clone)]
@@ -69,6 +75,9 @@ pub(crate) enum Covers {
     Under(PathBuf),
     /// These files.
     Each(Vec<PathBuf>),
+    /// This file of every process's own directory in `/proc`: `/proc/<id>/<file>`, by any process's id in decimal
+    /// digits, and `/proc/self/<file>`, as the observer names the program's own.
+    OfEachProcess(&'static str),
 }
 
 /// A program another may start, by the one name it is started by, leading where it leads now through the links on
@@ -202,14 +211,14 @@ impl Allowed {
                 reason: "which processors are online, which glibc reads when it counts them",
             },
         ];
-        Ok(Self { every: Table::new(rules, Vec::new()), own: Vec::new(), socket: places.socket.clone() })
+        Ok(Self { every: Table::new(rules, Vec::new(), Vec::new()), own: Vec::new(), socket: places.socket.clone() })
     }
 
     /// These rules, and `programs`, each judged by its own rules before those of every program.
     pub(crate) fn with(mut self, programs: Vec<Program>) -> Self {
-        for Program { program, rules, starts } in programs {
+        for Program { program, rules, starts, makes } in programs {
             let rules = rules.into_iter().chain(self.every.rules.iter().cloned()).collect();
-            self.own.push((program, Table::new(rules, starts)));
+            self.own.push((program, Table::new(rules, starts, makes)));
         }
         self
     }
@@ -238,6 +247,8 @@ impl Allowed {
             Reach::Exec { .. } => Some("the conversation starts no other program".to_owned()),
             Reach::Refused { why, .. } => Some((*why).to_owned()),
             Reach::Denied { .. } => None,
+            Reach::Held { held, .. } if table.makes.contains(held) => None,
+            Reach::Held { .. } => Some("only a program whose own rules say it makes this call may".to_owned()),
             Reach::Unseen { .. } => Some("what it reached cannot be seen, so it cannot be allowed".to_owned()),
         }
     }
@@ -257,8 +268,8 @@ impl Allowed {
 }
 
 impl Table {
-    fn new(rules: Vec<Rule>, starts: Vec<Start>) -> Self {
-        let mut table = Self { rules, on_the_way: HashSet::new(), starts };
+    fn new(rules: Vec<Rule>, starts: Vec<Start>, makes: Vec<Held>) -> Self {
+        let mut table = Self { rules, on_the_way: HashSet::new(), starts, makes };
         let places: Vec<PathBuf> = table
             .rules
             .iter()
@@ -266,6 +277,7 @@ impl Table {
             .flat_map(|rule| match &rule.covers {
                 Covers::Under(directory) => std::slice::from_ref(directory),
                 Covers::Each(files) => files.as_slice(),
+                Covers::OfEachProcess(_) => &[],
             })
             .filter(|place| table.judge_path(place, false).is_none())
             .cloned()
@@ -278,7 +290,9 @@ impl Table {
         if let Some(why) = self.judge_path(&path.written, looks) {
             return Some(why.to_owned());
         }
-        if let Some(why) = self.judge_path(&path.leads_to, looks) {
+        // Stopped short at a part that is missing, through no link, the kernel reached no more than the name says.
+        let stopped_short = path.links.is_empty() && path.written.starts_with(&path.leads_to);
+        if !stopped_short && let Some(why) = self.judge_path(&path.leads_to, looks) {
             return Some(as_at("it leads to", &path.leads_to, why));
         }
         self.judge_links(path)
@@ -293,6 +307,7 @@ impl Table {
         let rule = self.rules.iter().find(|rule| match &rule.covers {
             Covers::Under(directory) => path.starts_with(directory),
             Covers::Each(files) => files.iter().any(|file| file == path),
+            Covers::OfEachProcess(file) => is_of_a_process(path, file),
         });
         match rule {
             Some(rule) if rule.verdict == Verdict::Allowed => None,
@@ -302,6 +317,18 @@ impl Table {
             Some(rule) => Some(rule.reason),
             None => Some(NOT_COVERED),
         }
+    }
+}
+
+/// Whether `path` is `/proc/<id>/<file>`, by an id of decimal digits alone, or `/proc/self/<file>`.
+fn is_of_a_process(path: &Path, file: &str) -> bool {
+    let Ok(within) = path.strip_prefix("/proc") else { return false };
+    let parts: Option<Vec<_>> = within.iter().map(|part| part.to_str()).collect();
+    match parts.as_deref().unwrap_or_default() {
+        [process, named] if named == &file => {
+            *process == "self" || (!process.is_empty() && process.bytes().all(|byte| byte.is_ascii_digit()))
+        }
+        _ => false,
     }
 }
 

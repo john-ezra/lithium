@@ -26,7 +26,7 @@
 //!   requests and commands `calls.rs` lists, and a path left empty to name the working directory as that directory;
 //! - calls answered without entering the kernel, as reading the clock is, which reach nothing.
 
-use crate::calls::{self, Flags, PathArg, Treatment};
+use crate::calls::{self, Flags, Held, PathArg, Treatment};
 use crate::reach::{Address, Named, Opened, Reach, Reached};
 use libc::{c_int, c_long, c_uint, c_void, pid_t};
 use std::collections::{HashMap, HashSet};
@@ -512,22 +512,61 @@ fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6
                 vec![refused(format!("{call} of process {pid}"), calls::OTHER_PROCESSES)]
             }
         }
+        Treatment::OwnChild { pid } => {
+            let pid = args[pid] as pid_t;
+            if is_own_child(thread, pid) {
+                Vec::new()
+            } else {
+                vec![refused(format!("{call} of process {pid}, not a child of its own"), calls::OTHER_PROCESSES)]
+            }
+        }
+        Treatment::OwnNewGroup { pid, group } => {
+            let (pid, group) = (args[pid] as pid_t, args[group] as pid_t);
+            let own = process_of(thread);
+            let itself = pid == 0 || Some(pid) == own;
+            if itself && (group == 0 || Some(group) == own) {
+                Vec::new()
+            } else {
+                let what =
+                    format!("{call} of process {pid} into group {group}, not itself into a new group of its own");
+                vec![refused(what, calls::OTHER_PROCESSES)]
+            }
+        }
+        Treatment::SignalsOwnChild { pid, signal, signals } => {
+            let (pid, signal) = (args[pid] as pid_t, args[signal] as c_int);
+            // A negated id names a group, by the id of its leader; 0 and -1 name this process's group and every
+            // process there is.
+            let reached = match pid {
+                1.. => is_own_child(thread, pid),
+                ..-1 => is_own_child(thread, -pid) && group_of(-pid) == Some(-pid),
+                _ => false,
+            };
+            if !reached {
+                let whom = if pid < 0 { format!("group {}", -pid) } else { format!("process {pid}") };
+                let what = format!("{call} of {whom}, not a child of its own or the group one leads");
+                vec![refused(what, calls::OTHER_PROCESSES)]
+            } else if !signals.contains(&signal) {
+                vec![refused(format!("{call} with signal {signal}"), "sends a signal no rule lists")]
+            } else {
+                Vec::new()
+            }
+        }
         Treatment::TerminalRequest => {
             // The kernel takes the request as an int.
             let request = args[1] as u32;
-            if calls::ANY_DESCRIPTOR.contains(&request) {
-                Vec::new()
-            } else if !calls::REQUESTS.contains(&request) {
+            let held = |of: &[(u32, Held)]| of.iter().find(|(listed, _)| *listed == request).map(|&(_, held)| held);
+            let (of_a_terminal, of_a_pipe) = (calls::REQUESTS.contains(&request), held(calls::OF_A_PIPE));
+            if let Some(held) = held(calls::OF_ANY) {
+                vec![Reach::Held { call, held }]
+            } else if !of_a_terminal && of_a_pipe.is_none() {
                 vec![refused(format!("{call} request {request:#x}"), "asks for what no rule lists")]
             } else {
                 let descriptor = args[0] as c_int;
-                match takes_a_terminals_requests(thread, descriptor) {
-                    Ok(true) => Vec::new(),
-                    Ok(false) => {
-                        let what = format!(
-                            "{call} request {request:#x} of descriptor {descriptor}, \
-                             not a terminal, a pipe, or a socket"
-                        );
+                match descriptor_kind(thread, descriptor) {
+                    Ok(Kind::Terminal) if of_a_terminal => Vec::new(),
+                    Ok(Kind::Pipe) if let Some(held) = of_a_pipe => vec![Reach::Held { call, held }],
+                    Ok(_) => {
+                        let what = format!("{call} request {request:#x} of descriptor {descriptor}, not a terminal");
                         vec![refused(what, "is a terminal's request, which may mean another thing to another device")]
                     }
                     Err(error) => vec![unread(format!("the descriptor {call} names"), error)],
@@ -535,14 +574,23 @@ fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6
             }
         }
         Treatment::Denied => vec![Reach::Denied { call }],
-        Treatment::Listed { argument, what, listed } => {
+        Treatment::Listed { argument, what, listed, held } => {
             // The kernel takes each as an int.
             let asked = args[argument] as u32;
             if listed.contains(&asked) {
                 Vec::new()
+            } else if let Some(&(_, held)) = held.iter().find(|(listed, _)| *listed == asked) {
+                vec![Reach::Held { call, held }]
             } else {
                 vec![refused(format!("{call} {what} {asked:#x}"), "asks for what no rule lists")]
             }
+        }
+        Treatment::Only(held, treatment) => {
+            let mut reaches = decode(thread, call, *treatment, args)?;
+            if !reaches.iter().any(|reach| matches!(reach, Reach::Refused { .. })) {
+                reaches.push(Reach::Held { call, held });
+            }
+            reaches
         }
         Treatment::Refused(why) => vec![refused(call.to_owned(), why)],
     })
@@ -593,19 +641,28 @@ fn name(thread: pid_t, call: &str, directory: c_int, path: Vec<u8>) -> Result<Na
     })
 }
 
-/// Whether `thread`'s descriptor `fd` takes a terminal's requests as only a terminal's: a terminal, by the device it
-/// really refers to, the kernel's own numbers for its consoles and serial lines, for its one `/dev/tty`, and for the
-/// program's side of a pseudo-terminal; or a pipe or a socket, which take none of them, and fail them.
-fn takes_a_terminals_requests(thread: pid_t, fd: c_int) -> io::Result<bool> {
+/// What a descriptor refers to, as far as a terminal's requests tell kinds apart.
+enum Kind {
+    /// A terminal, by the device it really refers to: the kernel's own numbers for its consoles and serial lines, for
+    /// its one `/dev/tty`, and for the program's side of a pseudo-terminal.
+    Terminal,
+    /// A pipe, which takes none of a terminal's requests, and fails them.
+    Pipe,
+    Other,
+}
+
+/// What `thread`'s descriptor `fd` refers to.
+fn descriptor_kind(thread: pid_t, fd: c_int) -> io::Result<Kind> {
     let device = std::fs::metadata(format!("/proc/{thread}/fd/{fd}"))?;
-    if device.file_type().is_fifo() || device.file_type().is_socket() {
-        return Ok(true);
+    if device.file_type().is_fifo() {
+        return Ok(Kind::Pipe);
     }
     if !device.file_type().is_char_device() {
-        return Ok(false);
+        return Ok(Kind::Other);
     }
     let (major, minor) = (libc::major(device.rdev()), libc::minor(device.rdev()));
-    Ok(major == 4 || (major, minor) == (5, 0) || (136..=143).contains(&major))
+    let terminal = major == 4 || (major, minor) == (5, 0) || (136..=143).contains(&major);
+    Ok(if terminal { Kind::Terminal } else { Kind::Other })
 }
 
 /// Whether `first` and `second` lead to the same file.
@@ -725,8 +782,29 @@ fn as_seen_by(thread: pid_t, path: &Path) -> PathBuf {
 
 /// The process the thread `thread` belongs to.
 fn process_of(thread: pid_t) -> Option<pid_t> {
-    let status = std::fs::read_to_string(format!("/proc/{thread}/status")).ok()?;
-    status.lines().find_map(|line| line.strip_prefix("Tgid:"))?.trim().parse().ok()
+    status_field(thread, "Tgid:")
+}
+
+/// Whether the process `pid` is a child of the process `thread` belongs to: started by it and, ended or not, not yet
+/// reaped, so that its id is still its own.
+fn is_own_child(thread: pid_t, pid: pid_t) -> bool {
+    let Some(own) = process_of(thread) else { return false };
+    pid > 0 && status_field(pid, "Tgid:") == Some(pid) && status_field(pid, "PPid:") == Some(own)
+}
+
+/// The process group of the process `pid`.
+fn group_of(pid: pid_t) -> Option<pid_t> {
+    // SAFETY: getpgid takes a process id and touches no memory.
+    match unsafe { libc::getpgid(pid) } {
+        -1 => None,
+        group => Some(group),
+    }
+}
+
+/// The number the line `field` begins of the kernel's status of the thread or process `id`.
+fn status_field(id: pid_t, field: &str) -> Option<pid_t> {
+    let status = std::fs::read_to_string(format!("/proc/{id}/status")).ok()?;
+    status.lines().find_map(|line| line.strip_prefix(field))?.trim().parse().ok()
 }
 
 /// The socket address of `length` bytes at `address`, named by `call`.

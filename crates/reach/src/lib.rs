@@ -15,6 +15,7 @@ mod reach;
 
 pub use adapter::{ClaudeAdapter, SDK};
 pub use allowed::{Allowed, Breach, Places};
+pub use calls::Held;
 pub use observe::{Observation, Observed};
 pub use reach::{Address, Named, Opened, Reach, Reached};
 

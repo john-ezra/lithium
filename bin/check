@@ -24,7 +24,8 @@ node --test adapters/claude/test/
 case $reach in
 2) echo "bin/check: passed, but what the programs reach was NOT observed on this system; only Linux checks it" ;;
 3) echo "bin/check: passed, and everything the daemon and the interface reached was observed and allowed, but what" \
-    "the Claude adapter reaches was NOT observed, since the Agent SDK is not installed: (cd adapters/claude && npm ci)" ;;
+    "the Claude adapter reaches was NOT observed, since the Agent SDK is not installed:" \
+    "(cd adapters/claude && npm ci)" ;;
 *) echo "bin/check: passed, and everything the programs reached was observed and allowed, the Claude adapter's" \
     "included" ;;
 esac

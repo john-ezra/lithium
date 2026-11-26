@@ -33,6 +33,9 @@
 //! - `io-uring-setup`: asks the kernel for an io_uring ring, and fails unless the call fails as on a kernel without
 //!   io_uring;
 //! - `capabilities-of <pid>`: reads the capabilities of the process numbered `pid`;
+//! - `with-child <number> <argument>...`: starts a child, a copy of this process, which makes itself the leader of a
+//!   process group of its own and waits until this program ends, then makes the system call of that number with
+//!   those arguments, in which `child` stands for the child's id and `group` for its group's, negated;
 //! - `observe-unable <act>`: observes `<act>` done by this program again, while the kernel refuses to say what each
 //!   system call is, and prints what it saw, one reach a line;
 //! - `in-thread <act>`: does `<act>` on a new thread;
@@ -157,15 +160,16 @@ fn perform(act: &[String]) -> Result<(), String> {
             // two sets of three words that version gives.
             unsafe { libc::syscall(libc::SYS_capget, header.as_ptr(), data.as_mut_ptr()) };
         }
+        [verb, number, arguments @ ..] if verb == "with-child" => with_child(number, arguments)?,
         [verb, act @ ..] if verb == "observe-unable" => return observe_unable(act),
         [verb, act @ ..] if verb == "in-thread" => {
             let act = act.to_vec();
             return std::thread::spawn(move || perform(&act)).join().map_err(|_| "the thread panicked")?;
         }
         [verb, act @ ..] if verb == "in-child" => {
-            // Waiting for a process, and moving a descriptor onto another, are calls no rule lists, and the observer
-            // would end the child at either before the child acts. So the child keeps the end of a pipe it inherits
-            // as it is, and the pipe ends when the child does.
+            // Waiting for a process, and moving a descriptor onto another, are calls only programs whose own rules say
+            // they make them may make, which this program is not. So the child keeps the end of a pipe it inherits as
+            // it is, and the pipe ends when the child does.
             let mut ends = [0; 2];
             // SAFETY: the call writes the two descriptors it makes.
             if unsafe { libc::pipe2(ends.as_mut_ptr(), 0) } != 0 {
@@ -181,6 +185,53 @@ fn perform(act: &[String]) -> Result<(), String> {
         }
         _ => return Err(format!("no such act: {act:?}")),
     }
+    Ok(())
+}
+
+/// Starts a child that makes itself the leader of a process group of its own, then makes the call `number` with
+/// `arguments`, `child` and `group` standing for the child's id and its group's, negated. The child ends as this
+/// program does.
+fn with_child(number: &str, arguments: &[String]) -> Result<(), String> {
+    let number = parse_number(number)? as libc::c_long;
+    let (mut ready, mut held) = ([0; 2], [0; 2]);
+    // SAFETY: each call writes the two descriptors it makes.
+    if unsafe { libc::pipe2(ready.as_mut_ptr(), 0) } != 0 || unsafe { libc::pipe2(held.as_mut_ptr(), 0) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    // SAFETY: this program has one thread, so the child may do anything; it makes only plain system calls.
+    let child = unsafe { libc::fork() };
+    if child == 0 {
+        let mut byte = 0u8;
+        // SAFETY: each call is given a descriptor this process holds and a byte that lives across it.
+        unsafe {
+            libc::close(held[1]);
+            libc::setpgid(0, 0);
+            libc::write(ready[1], (&raw const byte).cast(), 1);
+            while libc::read(held[0], (&raw mut byte).cast(), 1) > 0 {}
+            libc::_exit(0);
+        }
+    }
+    if child < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let mut byte = 0u8;
+    // SAFETY: the descriptor is the pipe's end this process reads, and the byte lives across the call.
+    unsafe {
+        libc::close(ready[1]);
+        libc::read(ready[0], (&raw mut byte).cast(), 1);
+    }
+    let mut values = [0i64; 6];
+    for (value, argument) in values.iter_mut().zip(arguments) {
+        *value = match argument.as_str() {
+            "child" => i64::from(child),
+            "group" => -i64::from(child),
+            negative if negative.starts_with('-') => -(parse_number(&negative[1..])? as i64),
+            number => parse_number(number)? as i64,
+        };
+    }
+    let [a, b, c, d, e, f] = values;
+    // SAFETY: the call is one the test names, given numbers that point at no memory.
+    unsafe { libc::syscall(number, a, b, c, d, e, f) };
     Ok(())
 }
 
