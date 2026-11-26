@@ -43,8 +43,11 @@ pub struct Observed {
     /// Refers to the program's process however long it lives, so a signal can never reach another that takes its
     /// number.
     process: OwnedFd,
-    result: mpsc::Receiver<io::Result<Observation>>,
+    /// The watcher's report, until `finish` takes it.
+    result: Option<Report>,
 }
+
+type Report = mpsc::Receiver<io::Result<Observation>>;
 
 /// What a program reached for, in the order it asked, and how it ended.
 #[derive(Debug)]
@@ -90,7 +93,7 @@ impl Observed {
             let _ = ended.send(Tracer::new(root).watch());
         })?;
         let process = start.recv().map_err(io::Error::other)??;
-        Ok(Self { process, result })
+        Ok(Self { process, result: Some(result) })
     }
 
     /// Sends `signal` to the program.
@@ -99,25 +102,28 @@ impl Observed {
     }
 
     /// Waits for the program and everything it started to end, killing them if that takes longer than `within`.
-    pub fn finish(self, within: Duration) -> io::Result<Observation> {
-        match self.result.recv_timeout(within) {
+    pub fn finish(mut self, within: Duration) -> io::Result<Observation> {
+        let result = self.result.take().expect("only finish takes the report");
+        match result.recv_timeout(within) {
             Ok(result) => result,
-            Err(_) => self.end(),
+            Err(_) => self.end(&result),
         }
     }
 
-    /// Kills the program, which ends everything it started, and waits for the watcher's report.
-    fn end(&self) -> io::Result<Observation> {
+    /// Kills the program, which ends everything it started, and waits for the watcher's `result`.
+    fn end(&self, result: &Report) -> io::Result<Observation> {
         // Gone already is fine: the report is on its way.
         let _ = self.signal(libc::SIGKILL);
-        self.result.recv_timeout(BACKSTOP).map_err(|_| io::Error::other("the observer did not end"))?
+        result.recv_timeout(BACKSTOP).map_err(|_| io::Error::other("the observer did not end"))?
     }
 }
 
 impl Drop for Observed {
     fn drop(&mut self) {
-        if let Err(mpsc::TryRecvError::Empty) = self.result.try_recv() {
-            let _ = self.end();
+        if let Some(result) = self.result.take()
+            && let Err(mpsc::TryRecvError::Empty) = result.try_recv()
+        {
+            let _ = self.end(&result);
         }
     }
 }
@@ -555,10 +561,10 @@ pub(crate) fn walk(thread: pid_t, path: &Path) -> (PathBuf, Vec<PathBuf>) {
         if !metadata.file_type().is_symlink() {
             continue;
         }
-        let target = match std::fs::read_link(&at) {
-            Ok(target) if links.len() < MOST_LINKS => target,
-            _ => break,
-        };
+        if links.len() == MOST_LINKS {
+            break;
+        }
+        let Ok(target) = std::fs::read_link(&at) else { break };
         links.push(at.clone());
         if target.is_absolute() {
             at = PathBuf::from("/");
