@@ -4,9 +4,10 @@
 //! connection follows: a thread opened once stays followed, so going back to it shows it at once, as it stands.
 
 use crate::conversation::{Conversation, Key};
-use crate::fit::{columns, cut_end, cut_start, fitted, folder_as_shown, one_line};
+use crate::fit::{columns, cut_end, cut_start, fitted, folder_as_shown, one_line, wrapped, wrapped_within};
 use crate::link::Disconnected;
 use crate::list::{Chosen, List, state_word};
+use crate::page;
 use nullcode_protocol::{ClientMessage, DaemonMessage, Thread, ThreadId};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -34,36 +35,27 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
     let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
     let status = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
     let bar = View::new(app)
-        .shrink(0.0)
         .row()
         .justify(Justify::SpaceBetween)
         .padding_x(1)
         .bg(theme.highlight_bg)
         .child(&title)
         .child(&status);
-    // Where a refusal to start the new thread shows: a row down, as it would under an empty conversation.
-    let refusal = Text::new(app, "").fg(theme.error).padding_x(1).padding_edge(Edge::Top, 1).visible(false);
+    // Broken into the rows given it before it is shown.
+    let refusal = Text::new(app, "").fg(theme.error).padding_x(1).wrap(WrapMode::None).visible(false);
     let message = Textarea::new(app)
         .placeholder("Message the agent")
-        .max_height(8)
         .bind("enter", EditorAction::Submit)
         .bind("shift+enter", EditorAction::Newline)
         .bind("alt+enter", EditorAction::Newline);
     let message_box = View::new(app)
-        .shrink(1.0)
         .border(BorderStyle::Rounded)
         .border_color(theme.border)
         .bottom_title_alignment(Alignment::Right)
         .padding_x(1)
         .child(&message);
     let others = Text::new(app, "").fg(theme.warning).padding_x(2).wrap(WrapMode::None).visible(false);
-    // On a short terminal what gives way, first to last, is the glance at a request's input, which takes rows
-    // only beyond those the rest needs; the conversation, which has only the rows left over; the notice of other
-    // threads that ask; and the message box, down to one line. The bar and the request's line and keys never do,
-    // so whatever answers a request is on screen while it acts. Layout shares a shortfall among what may shrink by
-    // how readily each does, so the notice shrinks a hundred times as readily as the box, to be gone first.
-    others.shrink(100.0).overflow(Overflow::Hidden);
-    let body = View::new(app).column().grow(1.0).basis(Length::Auto).shrink(0.0);
+    let body = View::new(app).column();
     let page =
         View::new(app).column().grow(1.0).child(&bar).child(&refusal).child(&body).child(&others).child(&message_box);
     let list = List::new(app, home.clone());
@@ -86,6 +78,7 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
         home,
         disconnected: None,
         theme,
+        bar,
         title,
         status,
         message_box,
@@ -106,7 +99,7 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
             match message {
                 DaemonMessage::Snapshot { thread } if let Some(conversation) = screen.conversation_of(thread.id) => {
                     conversation.borrow_mut().show(app, thread.clone());
-                    screen.refresh_status(app);
+                    screen.refresh(app);
                 }
                 DaemonMessage::Snapshot { thread } => {
                     if let Some(followed) = screen.followed.get_mut(&thread.id) {
@@ -115,7 +108,7 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
                 }
                 DaemonMessage::Event { thread, event } if let Some(conversation) = screen.conversation_of(*thread) => {
                     conversation.borrow_mut().apply(app, event);
-                    screen.refresh_status(app);
+                    screen.refresh(app);
                 }
                 DaemonMessage::Event { thread, event } => {
                     if let Some(followed) = screen.followed.get_mut(thread) {
@@ -152,13 +145,7 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
     });
     app.on_resize({
         let screen = screen.clone();
-        move |cx, _, _| {
-            let mut screen = screen.borrow_mut();
-            if let Shown::Thread(conversation) = &screen.shown {
-                conversation.borrow().draw_panel(cx.app());
-            }
-            screen.list_changed(cx.app());
-        }
+        move |cx, _, _| screen.borrow_mut().list_changed(cx.app())
     });
     app.on_key_capture({
         let screen = screen.clone();
@@ -167,6 +154,10 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
                 cx.stop_propagation();
             }
         }
+    });
+    message.on_change({
+        let screen = screen.clone();
+        move |cx, _| screen.borrow().refresh(cx.app())
     });
     message.on_submit({
         let message = message.clone();
@@ -184,7 +175,6 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
                     *stage = Stage::Starting(text.to_owned());
                     screen.opening.push_back(Opening::Start);
                     (screen.send)(start);
-                    screen.refresh_status(cx.app());
                 }
                 Shown::Thread(conversation) => {
                     let thread = conversation.borrow().thread().id;
@@ -192,6 +182,7 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
                 }
             }
             message.set_text("");
+            screen.refresh(cx.app());
         }
     });
     message.focus();
@@ -250,6 +241,8 @@ struct Screen {
     /// Why the daemon is gone, once it is.
     disconnected: Option<String>,
     theme: Theme,
+    /// Along the top, where the thread stands.
+    bar: View,
     title: Text,
     status: Text,
     /// Whose lower border names the keys that work now, but for those that answer a request.
@@ -265,6 +258,9 @@ struct Screen {
     refusal: Text,
     send: Box<dyn FnMut(ClientMessage)>,
 }
+
+/// The most lines of the message box's text that show at once.
+const MESSAGE_LINES: u16 = 8;
 
 /// The least of a folder the bar shows, cut from its start, rather than none of it.
 const FOLDER_LEAST: usize = 12;
@@ -312,7 +308,7 @@ impl Screen {
             return false;
         };
         let did = conversation.borrow_mut().key(app, key);
-        self.refresh_status(app);
+        self.refresh(app);
         match did {
             Key::Passed => false,
             Key::Taken => true,
@@ -323,9 +319,10 @@ impl Screen {
         }
     }
 
-    /// Shows where the thread stands in the bar, why it would not start if it would not, and under the message box
-    /// the keys that work now but for those that answer a request, which the panel names, as many as fit.
-    fn refresh_status(&self, app: &App) {
+    /// Shows where the thread stands in the bar, why it would not start if it would not, the notice of other threads
+    /// that ask, and under the message box the keys that work now but for those that answer a request, which the panel
+    /// names, as many as fit; and shares the page's rows among them.
+    fn refresh(&self, app: &App) {
         let width = usize::from(app.size().0);
         let (title, folder, agent, state, running, enter_allows) = match &self.shown {
             Shown::Thread(conversation) => {
@@ -362,8 +359,6 @@ impl Screen {
             Shown::New(New { stage: Stage::Refused(reason), .. }) => Some(format!("Cannot start the thread: {reason}")),
             _ => None,
         };
-        self.refusal.visible(refusal.is_some());
-        self.refusal.set_text(refusal.unwrap_or_default());
         let reachable = self.disconnected.is_none();
         let hints = [
             (reachable && running).then_some("esc interrupt"),
@@ -388,8 +383,49 @@ impl Screen {
             }
         };
         let said = says.into_iter().find(|said| columns(app, said) <= width.saturating_sub(4));
-        self.others.visible(said.is_some());
+        let notice = said.is_some();
         self.others.set_text(said.unwrap_or_default());
+        self.lay_out(app, refusal.as_deref(), notice);
+    }
+
+    /// Gives each part of the page the rows [`page::share`] decides it gets of what there is to show: the bar, the
+    /// thread's conversation and its request, the `refusal` to start the new thread, the notice if there is to be
+    /// one, and the message box. A part given none is not drawn.
+    fn lay_out(&self, app: &App, refusal: Option<&str>, notice: bool) {
+        let (width, height) = app.size();
+        // The refusal's margins.
+        let room = usize::from(width).saturating_sub(2);
+        let refusal = refusal.map(|refusal| (refusal, wrapped(app, refusal, room)));
+        let conversation = match &self.shown {
+            Shown::Thread(conversation) => Some(conversation),
+            Shown::New(_) => None,
+        };
+        // The message box's border and the space on each side of what it holds.
+        let typed = self.message.view().measure(u32::from(width.saturating_sub(4)), u32::from(MESSAGE_LINES));
+        let rows = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
+        let wants = page::Wants {
+            request: conversation.and_then(|conversation| conversation.borrow().wants(app)),
+            refusal: refusal.as_ref().map_or(0, |(_, lines)| rows(lines.len())),
+            notice,
+            message: typed
+                .map_or(1, |(typed, _)| u16::try_from(typed).unwrap_or(MESSAGE_LINES))
+                .clamp(1, MESSAGE_LINES),
+        };
+        let given = page::share(height, wants);
+        self.bar.height(given.bar).visible(given.bar > 0);
+        let refusal = refusal.map(|(refusal, _)| wrapped_within(app, refusal, room, usize::from(given.refusal)));
+        self.refusal.set_text(refusal.unwrap_or_default().join("\n")).height(given.refusal).visible(given.refusal > 0);
+        self.body.height(given.conversation + given.gap + given.line + given.glance + given.keys);
+        if let Some(conversation) = conversation {
+            conversation.borrow_mut().fit(app, given);
+        }
+        self.others.height(given.notice).visible(given.notice > 0);
+        self.message.height(given.message);
+        self.message_box.height(given.message + 2).visible(given.message > 0);
+        // A widget hidden loses the keyboard, which the message box has whenever the page shows.
+        if given.message > 0 && self.page.is_visible() && !self.message.is_focused() {
+            self.message.focus();
+        }
     }
 
     /// The thread shown, if it is one the daemon has.
@@ -466,7 +502,7 @@ impl Screen {
             conversation.borrow_mut().set_showing(app, true);
         }
         self.message.focus();
-        self.refresh_status(app);
+        self.refresh(app);
     }
 
     /// Acts on `key` while the list is shown, and says whether it did. The list takes every key but those the app
@@ -558,7 +594,7 @@ impl Screen {
         if self.list.view.is_visible() {
             self.list.draw(app, self.disconnected.is_some());
         }
-        self.refresh_status(app);
+        self.refresh(app);
     }
 }
 
@@ -693,6 +729,53 @@ mod tests {
             assert!(!before.trim().starts_with('·'), "{width}: a separator with no title: {bar:?}");
             assert!(!frame.lines().nth(1).unwrap().contains("con"), "{width}: the bar took two rows\n{frame}");
         }
+    }
+
+    /// The message box grows a line for each line typed, up to its most, as each is begun, and shrinks back as one is
+    /// taken away and once the message is sent.
+    #[test]
+    fn the_message_box_grows_with_what_is_typed_up_to_its_most_and_shrinks_once_it_is_sent() {
+        let (app, _) = screen_of_height(24);
+        let inside = |frame: &str| frame.lines().filter(|row| row.trim_start().starts_with('│')).count();
+        app.type_text("Line 1");
+        app.press("shift+enter");
+        let begun = inside(&settled(&app));
+        app.press("backspace");
+        let taken = inside(&settled(&app));
+        for line in 2..=10 {
+            app.press("shift+enter");
+            app.type_text(&format!("Line {line}"));
+        }
+        let typed = settled(&app);
+        app.press("enter");
+        let sent = settled(&app);
+
+        assert_eq!((begun, taken), (2, 1), "the box did not follow a line begun and taken away");
+        assert_eq!(inside(&typed), usize::from(MESSAGE_LINES), "{typed}");
+        assert!(in_order(&typed, &["╭", "Line 3", "Line 10", "╰"]) && !typed.contains("Line 2"), "{typed}");
+        assert_eq!(inside(&sent), 1, "{sent}");
+        assert!(sent.contains("Earlier answer"), "{sent}");
+    }
+
+    /// A terminal too short for the message box hides it, and once there is room again the box is back with the
+    /// keyboard, so what is typed goes in it, and the conversation is back above it.
+    #[test]
+    fn the_message_box_has_the_keyboard_again_once_there_is_room_for_it() {
+        let (app, sent) = screen();
+        app.resize(80, 3);
+        settled(&app);
+        app.resize(80, 20);
+        settled(&app);
+        app.type_text("Still here");
+        let frame = settled(&app);
+        app.press("enter");
+
+        assert!(frame.contains("│ Still here"), "{frame}");
+        assert!(
+            in_order(&frame, &["Earlier question", "Earlier answer", "╭"]),
+            "the conversation is not back:\n{frame}"
+        );
+        assert_eq!(*sent.borrow(), [ClientMessage::Send { thread: THREAD, text: "Still here".to_owned() }]);
     }
 
     #[test]
@@ -1078,8 +1161,9 @@ mod tests {
         assert_eq!(rows(&frame)[0], "修复套接字模块里… · ~/project working", "{frame}");
     }
 
-    /// On a short terminal the request's line and the keys that answer it stay on screen whenever they act: the
-    /// notice of another thread that asks gives way, and so does the message box, down to a line.
+    /// On a short terminal the request's line and the keys that answer it stay on screen whenever they act, and the
+    /// notice of another thread that asks with them, as the Mac's terminal of 30 by 9 did not; the message box gives
+    /// way to them, down to a line, which shows the line typed.
     #[test]
     fn on_a_short_terminal_the_notice_and_the_message_box_give_way_to_the_keys_that_answer() {
         let (app, sent) = asked();
@@ -1096,9 +1180,90 @@ mod tests {
         app.press("ctrl+n");
 
         for frame in [&alone, &noticed, &typed] {
-            assert!(in_order(frame, &["? Write", "ctrl+y allow", "ctrl+n deny", "╰"]), "{frame}");
+            let shown =
+                ["┃ ? Write /home/someone/", "┃ project/notes.txt", "┃ ctrl+y allow", "┃ ctrl+n deny", "╭", "╰"];
+            assert!(in_order(frame, &shown), "{frame}");
             assert_eq!(frame.lines().count(), 9, "{frame}");
         }
+        for frame in [&noticed, &typed] {
+            assert!(in_order(frame, &["ctrl+n deny", "another thread is asking", "╭", "╰"]), "{frame}");
+        }
+        assert!(in_order(&typed, &["╭", "Three", "╰"]), "the line typed is not in the box:\n{typed}");
+        let deny = ClientMessage::Answer { thread: THREAD, item: ItemId(4), answer: Answer::Deny };
+        assert_eq!(sent.borrow()[..], [deny]);
+    }
+
+    const LONG: &str = "Run cargo test --workspace --all-targets in /home/someone/project and write down the results";
+
+    /// The screen of a thread whose running turn asks permission for the long command [`LONG`], to be allowed only
+    /// deliberately if `deliberate`, as the item 4, on a terminal 30 by `height`, once the request has asked for a
+    /// moment; another thread asks too if `notice`.
+    fn asked_long(height: u16, deliberate: bool, notice: bool) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+        let (app, sent) = showing(30, height, earlier());
+        for message in [
+            waiting(2, "Run the tests"),
+            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+            started(3, ItemKind::ToolCall, "Bash cargo test"),
+            asks(4, LONG, Some(ItemId(3)), deliberate),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+        if notice {
+            app.proxy().send(listed(summary(5, PROJECT, "Write the notes", ThreadState::Asking))).unwrap();
+        }
+        settled(&app);
+        app.advance(ARM_AFTER);
+        settled(&app);
+        (app, sent)
+    }
+
+    /// Whether a row of the panel ends in an ellipsis, as the request's line does where it is cut.
+    fn cut_in_panel(frame: &str) -> bool {
+        frame.lines().any(|row| row.trim_start().starts_with('┃') && row.trim_end().ends_with('…'))
+    }
+
+    /// On a short terminal what is typed shows in the box, beside a long request's line, cut to the rows left, and
+    /// the keys that answer it, whether another thread asks or not; the notice that one does shows once there is a
+    /// row for it.
+    #[test]
+    fn on_a_short_terminal_what_is_typed_shows_beside_a_long_requests_line_and_its_keys() {
+        for (height, notice) in [(9, false), (9, true), (10, true)] {
+            let (app, _) = asked_long(height, true, notice);
+            app.type_text("draft in progress");
+            let frame = settled(&app);
+
+            assert_eq!(frame.lines().count(), usize::from(height), "{frame}");
+            let shown = ["? Run cargo", "ctrl+y then enter allow", "ctrl+n deny", "╭", "draft in progress", "╰"];
+            assert!(in_order(&frame, &shown), "{frame}");
+            assert!(cut_in_panel(&frame), "the request's line is not cut to its rows:\n{frame}");
+            assert_eq!(frame.contains("another thread is asking"), height == 10, "{frame}");
+        }
+    }
+
+    /// On a terminal too short for the keys that answer a request whole, they do nothing and nothing names them;
+    /// the request's line is cut to the rows there are. Given their rows again, they act once they have shown for a
+    /// moment.
+    #[test]
+    fn on_a_terminal_too_short_for_the_keys_they_do_nothing_and_nothing_names_them() {
+        let (app, sent) = asked_long(6, false, false);
+        let frame = settled(&app);
+        app.press("ctrl+n");
+        app.press("ctrl+y");
+        let sent_short = sent.borrow().clone();
+        app.resize(30, 24);
+        settled(&app);
+        app.press("ctrl+n");
+        let sent_at_once = sent.borrow().clone();
+        app.advance(ARM_AFTER);
+        settled(&app);
+        app.press("ctrl+n");
+
+        assert_eq!(frame.lines().count(), 6, "{frame}");
+        assert!(in_order(&frame, &["? Run cargo", "╭", "╰"]), "{frame}");
+        assert!(cut_in_panel(&frame), "the request's line is not cut to its rows:\n{frame}");
+        assert!(!frame.contains("ctrl+y") && !frame.contains("ctrl+n"), "keys named that cannot act:\n{frame}");
+        assert_eq!(sent_short, [], "a key acted that the screen had no room for");
+        assert_eq!(sent_at_once, [], "a key acted the moment it came on screen");
         let deny = ClientMessage::Answer { thread: THREAD, item: ItemId(4), answer: Answer::Deny };
         assert_eq!(sent.borrow()[..], [deny]);
     }

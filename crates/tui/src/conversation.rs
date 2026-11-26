@@ -3,7 +3,8 @@
 //! client that opens the thread late draws what one that watched every event come draws. It knows nothing of other
 //! threads, and says what the user's keys asked of the daemon rather than send it.
 
-use crate::fit::printable;
+use crate::fit::{printable, wrapped, wrapped_within};
+use crate::page;
 use nullcode_protocol::{Answer, Attachment, ClientMessage, Item, ItemId, ItemKind, ItemState, Thread, ThreadEvent};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -36,6 +37,8 @@ pub struct Conversation {
     reachable: bool,
     /// Whether the conversation is on screen, which the answer keys' moment counts only while it is.
     showing: bool,
+    /// The rows the page gives the conversation and the panel's parts.
+    given: page::Rows,
     /// The request that asks, as the panel shows it.
     asking: Option<Asking>,
     /// Counts each start of the answer keys' moment, so that only the timer of the latest has them act.
@@ -50,6 +53,7 @@ pub struct Conversation {
     waiting: View,
     /// The messages that wait, oldest first, by their ids, each with the widget that shows it.
     waiting_messages: Vec<(ItemId, View)>,
+    scroll: ScrollBox,
     panel: Panel,
     /// The conversation, scrolled, above the panel.
     pub view: View,
@@ -57,23 +61,24 @@ pub struct Conversation {
 
 impl Conversation {
     /// The view of `thread`'s conversation, scrolled to its end, whose keys ask nothing of the daemon unless it is
-    /// `reachable`. It is not yet on screen, as [`Conversation::set_showing`] says it is, and its answer keys act
-    /// only once the request that asks has been on screen for a moment, whatever showed before.
+    /// `reachable`. It is not yet on screen, as [`Conversation::set_showing`] says it is, nor given rows, as
+    /// [`Conversation::fit`] gives them, and its answer keys act only once the request that asks has been on screen
+    /// with them for a moment, whatever showed before.
     pub fn new(app: &App, thread: Thread, reachable: bool) -> Rc<RefCell<Self>> {
         let column = View::new(app).column().gap(1);
         let waiting = View::new(app).column().gap(1).visible(false);
         // Never focused, so that a click in the conversation leaves the keyboard with the message box.
-        let scroll = ScrollBox::new(app).grow(1.0).sticky(true).padding_x(1).content_gap(1).focusable(false);
+        let scroll = ScrollBox::new(app).sticky(true).padding_x(1).content_gap(1).focusable(false);
         scroll.add(&column).add(&waiting);
         let panel = Panel::new(app);
-        // As tall as the panel at least, so that a page too short for both gives the panel its rows.
-        let view = View::new(app).column().grow(1.0).basis(Length::Auto).shrink(0.0).child(&scroll).child(&panel.view);
+        let view = View::new(app).column().child(&scroll).child(&panel.view);
         let conversation = Rc::new_cyclic(|me| {
             RefCell::new(Self {
                 me: me.clone(),
                 thread,
                 reachable,
                 showing: false,
+                given: page::Rows::default(),
                 asking: None,
                 arming: 0,
                 theme: app.theme(),
@@ -82,6 +87,7 @@ impl Conversation {
                 drawn: 0,
                 waiting,
                 waiting_messages: Vec::new(),
+                scroll: scroll.clone(),
                 panel,
                 view,
             })
@@ -107,19 +113,61 @@ impl Conversation {
         self.draw_panel(app);
     }
 
-    /// Takes it that the conversation is on screen, or that something covers it. Its answer keys' moment runs only
-    /// while it is on screen, and starts over each time it comes back, so that the keys never answer a request the
-    /// user has not seen as it stands.
+    /// Takes it that the conversation is on screen, or that something covers it.
     pub fn set_showing(&mut self, app: &App, showing: bool) {
-        if self.showing == showing {
+        let was = self.in_view();
+        self.showing = showing;
+        self.seen(app, was);
+        self.draw_panel(app);
+    }
+
+    /// What the panel would show of the request that asks, in rows at the terminal's width, if one asks. Its keys
+    /// want the most rows any of the ways it names them takes, so that pressing one moves nothing, and none while
+    /// they cannot act or the panel is too narrow for one of them whole.
+    pub fn wants(&self, app: &App) -> Option<page::Request> {
+        let (_, request) = self.asking_item()?;
+        let room = panel_room(app);
+        let line = wrapped(app, &request_line(request), room).len().min(LINE_ROWS);
+        let glance = request.attachments.iter().flat_map(glance).count().min(GLANCE_LINES + 1);
+        let deliberate = request.request.is_some_and(|request| request.deliberate);
+        let named: &[&[&str]] =
+            if deliberate { &[hints(true, false), hints(true, true)] } else { &[hints(false, false)] };
+        let whole = named.iter().flat_map(|hints| hints.iter()).all(|hint| hint.chars().count() <= room);
+        let keys = match self.reachable && whole {
+            true => named.iter().map(|hints| hint_rows(hints, room).len()).max().unwrap_or(0),
+            false => 0,
+        };
+        let rows = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
+        Some(page::Request { line: rows(line), glance: rows(glance), keys: rows(keys) })
+    }
+
+    /// Takes the rows the page gives the conversation, the gap above the panel, and the panel's parts, as `rows`
+    /// says, and draws them.
+    pub fn fit(&mut self, app: &App, rows: page::Rows) {
+        let was = self.in_view();
+        self.given = rows;
+        self.scroll.height(rows.conversation).visible(rows.conversation > 0);
+        self.panel.view.padding_edge(Edge::Top, rows.gap);
+        self.seen(app, was);
+        self.draw_panel(app);
+    }
+
+    /// Whether the request that asks is on screen with the keys that answer it, which is when their moment runs.
+    fn in_view(&self) -> bool {
+        self.showing && self.given.keys > 0
+    }
+
+    /// Starts the answer keys' moment over if the request that asks came into view or left it since it `was` in
+    /// view, and cancels an allow begun if it left, so that the keys never answer a request the user has not seen as
+    /// it stands with them.
+    fn seen(&mut self, app: &App, was: bool) {
+        if self.in_view() == was {
             return;
         }
-        self.showing = showing;
         self.arm(app);
-        if let Some(asking) = self.asking.as_mut().filter(|_| !showing) {
+        if let Some(asking) = self.asking.as_mut().filter(|_| was) {
             asking.ready = false;
         }
-        self.draw_panel(app);
     }
 
     /// Shows `thread`, as the daemon tells it whole, in place of everything shown.
@@ -311,14 +359,14 @@ impl Conversation {
         self.draw_panel(app);
     }
 
-    /// Starts the answer keys' moment over: they act on the request that asks once it has been on screen for
-    /// [`ARM_AFTER`].
+    /// Starts the answer keys' moment over: they act on the request that asks once it has been on screen with them
+    /// for [`ARM_AFTER`].
     fn arm(&mut self, app: &App) {
         if let Some(asking) = &mut self.asking {
             asking.armed = false;
         }
         self.arming += 1;
-        if !self.showing {
+        if !self.in_view() {
             return;
         }
         let (me, arming) = (self.me.clone(), self.arming);
@@ -335,35 +383,29 @@ impl Conversation {
         });
     }
 
-    /// Shows the request that asks in the panel, or else hides the panel.
-    pub fn draw_panel(&self, app: &App) {
-        let (panel, theme) = (&self.panel, &self.theme);
-        let Some((asking, request)) =
-            self.asking.as_ref().and_then(|asking| Some((asking, item(&self.thread, asking.request)?)))
-        else {
+    /// The request that asks, and where its keys stand.
+    fn asking_item(&self) -> Option<(&Asking, &Item)> {
+        self.asking.as_ref().and_then(|asking| Some((asking, item(&self.thread, asking.request)?)))
+    }
+
+    /// Shows the request that asks in the panel, each part in the rows given it, or else hides the panel.
+    fn draw_panel(&self, app: &App) {
+        let (panel, theme, rows) = (&self.panel, &self.theme, self.given);
+        let Some((asking, request)) = self.asking_item().filter(|_| rows.line > 0) else {
             panel.view.visible(false);
             return;
         };
-        let (width, height) = app.size();
-        panel.lines.show("?".fg(theme.warning).bold(), &request.text, "", false);
+        let room = panel_room(app);
+        let line = wrapped_within(app, &request_line(request), room, usize::from(rows.line)).join("\n");
+        let rest = line.strip_prefix('?').unwrap_or(&line).to_owned();
+        panel.lines.line.set_text(vec!["?".fg(theme.warning).bold(), rest.into()]).height(rows.line);
         panel.lines.glance(&request.attachments, theme.muted);
-        let rows = glance_rows(height);
-        panel.lines.under.max_height(rows);
-        if rows == 0 {
-            panel.lines.under.visible(false);
-        }
+        panel.lines.under.height(rows.glance).visible(rows.glance > 0);
         let deliberate = request.request.is_some_and(|request| request.deliberate);
-        let hints: &[&str] = match (deliberate, asking.ready) {
-            (false, _) => &["ctrl+y allow", "ctrl+n deny"],
-            (true, false) => &["ctrl+y then enter allow", "ctrl+n deny"],
-            (true, true) => &["enter allow", "ctrl+n deny", "any other key cancels"],
-        };
-        // The panel's margins, the line down its left side, and the space on each side of what it holds.
-        let rows = wrapped(hints, usize::from(width).saturating_sub(5));
+        let named = hint_rows(hints(deliberate, asking.ready), room);
         // Until the keys act their rows are kept, so that nothing moves as they come.
-        let keys = if asking.armed { rows.join("\n") } else { vec![" "; rows.len()].join("\n") };
-        panel.keys.set_text(keys);
-        panel.keys.visible(self.reachable);
+        let keys = if asking.armed { named.join("\n") } else { vec![" "; named.len()].join("\n") };
+        panel.keys.set_text(keys).height(rows.keys).visible(rows.keys > 0);
         panel.view.visible(true);
     }
 
@@ -450,33 +492,47 @@ struct Panel {
 }
 
 /// The most rows the request's line takes in the panel.
-const LINE_ROWS: u16 = 3;
+const LINE_ROWS: usize = 3;
 
 impl Panel {
     fn new(app: &App) -> Self {
         let theme = app.theme();
         let inside = View::new(app).column();
         let lines = Lines::new(app, &inside);
-        lines.line.max_height(LINE_ROWS).overflow(Overflow::Hidden);
+        // Broken into the rows given it before it is shown.
+        lines.line.wrap(WrapMode::None);
         lines.under.overflow(Overflow::Hidden);
         let keys = Text::new(app, "").fg(theme.muted);
         inside.add(&keys);
-        // Set off from the conversation as its items are from each other.
-        let view = View::new(app).padding_x(1).padding_edge(Edge::Top, 1).child(&quote(app, theme.warning, &inside));
+        let view = View::new(app).padding_x(1).child(&quote(app, theme.warning, &inside));
         view.visible(false);
         Self { view, lines, keys }
     }
 }
 
-/// How many rows the glance at a request's input takes in the panel of a terminal `height` rows high. It takes
-/// none until the bar, the message box, the conversation, and the rest of the panel have room, and then a row for
-/// every two more.
-fn glance_rows(height: u16) -> u16 {
-    (height.saturating_sub(12) / 2).min(GLANCE_LINES as u16 + 1)
+/// The columns inside the panel of `app`'s terminal: its width but for the panel's margins, the line down its left
+/// side, and the space on each side of what it holds.
+fn panel_room(app: &App) -> usize {
+    usize::from(app.size().0).saturating_sub(5)
+}
+
+/// The line of `request` in the panel, which says what it asks.
+fn request_line(request: &Item) -> String {
+    format!("? {}", printable(&request.text))
+}
+
+/// The keys that answer a request, to be allowed only deliberately if `deliberate`, and with ctrl+y pressed for it
+/// if `ready`.
+fn hints(deliberate: bool, ready: bool) -> &'static [&'static str] {
+    match (deliberate, ready) {
+        (false, _) => &["ctrl+y allow", "ctrl+n deny"],
+        (true, false) => &["ctrl+y then enter allow", "ctrl+n deny"],
+        (true, true) => &["enter allow", "ctrl+n deny", "any other key cancels"],
+    }
 }
 
 /// `hints` in rows of at most `width` columns, as many to a row as fit.
-fn wrapped(hints: &[&str], width: usize) -> Vec<String> {
+fn hint_rows(hints: &[&str], width: usize) -> Vec<String> {
     let mut rows: Vec<String> = Vec::new();
     for hint in hints {
         match rows.last_mut() {

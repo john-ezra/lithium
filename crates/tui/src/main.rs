@@ -2,6 +2,7 @@ mod conversation;
 mod fit;
 mod link;
 mod list;
+mod page;
 mod screen;
 #[cfg(test)]
 mod testing;
