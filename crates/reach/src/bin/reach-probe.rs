@@ -19,7 +19,6 @@
 //! - `in-thread <act>`: does `<act>` on a new thread;
 //! - `in-child <act>`: does `<act>` in a new process, this program again.
 
-use std::mem::size_of;
 use std::net::{TcpStream, ToSocketAddrs};
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd};
