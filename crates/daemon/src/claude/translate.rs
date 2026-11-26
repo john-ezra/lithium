@@ -3,7 +3,7 @@
 
 use nullcode_protocol::{DecodeError, ItemKind, decode};
 use serde::Deserialize;
-use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde::de::{DeserializeOwned, Deserializer, IgnoredAny, MapAccess, Visitor};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -42,6 +42,8 @@ pub enum Step {
     TurnEnded(Result<(), String>),
     /// The adapter failed, for the reason given in words for the user, and is ending.
     AdapterFailed(String),
+    /// Part of a message was passed over: where it was and how it failed, never what it held.
+    Skipped(String),
 }
 
 /// The translation of one turn: feed it each line the adapter writes, in order.
@@ -74,7 +76,7 @@ impl Translator {
             Message::StreamEvent { event, parent_tool_use_id: None } => self.stream(event, &mut steps),
             Message::Assistant { message, parent_tool_use_id: None } => {
                 let streamed = self.streamed.contains(&message.id);
-                for block in message.content {
+                for block in message.content.read("block", "an assistant message", &mut steps) {
                     self.whole(block, streamed, &mut steps);
                 }
             }
@@ -82,7 +84,7 @@ impl Translator {
                 message: UserMessage { content: UserContent::Blocks(blocks) },
                 parent_tool_use_id: None,
             } => {
-                for block in blocks {
+                for block in blocks.read("block", "a user message", &mut steps) {
                     if let UserBlock::ToolResult { tool_use_id, is_error, content } = block {
                         self.tool_result(&tool_use_id, is_error == Some(true), content, &mut steps);
                     }
@@ -192,7 +194,7 @@ impl Translator {
         };
         let parts = match content {
             ToolResultContent::Text(text) => vec![ToolResultPart::Text { text }],
-            ToolResultContent::Parts(parts) => parts,
+            ToolResultContent::Parts(parts) => parts.read("part", "a tool result", steps),
             ToolResultContent::None => Vec::new(),
         };
         for part in parts {
@@ -298,7 +300,7 @@ enum Delta {
 #[derive(Deserialize)]
 struct AssistantMessage {
     id: String,
-    content: Vec<ContentBlock>,
+    content: Each<ContentBlock>,
 }
 
 #[derive(Deserialize)]
@@ -324,10 +326,38 @@ struct UserMessage {
     content: UserContent,
 }
 
+/// A list read item by item, so that an item of a shape the types do not expect costs only itself.
+struct Each<T>(Vec<Result<T, serde_json::Error>>);
+
+impl<'de, T: DeserializeOwned> Deserialize<'de> for Each<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let items = Vec::<serde_json::Value>::deserialize(deserializer)?;
+        Ok(Self(items.into_iter().map(serde_json::from_value).collect()))
+    }
+}
+
+impl<T> Each<T> {
+    /// The items that could be read. Each that could not is a [`Step::Skipped`], named as the `item` of `list` it
+    /// was, counting from 1.
+    fn read(self, item: &str, list: &str, steps: &mut Vec<Step>) -> Vec<T> {
+        let mut read = Vec::new();
+        for (number, result) in (1..).zip(self.0) {
+            match result {
+                Ok(value) => read.push(value),
+                // Read from JSON already parsed, it can only be of a shape the types do not expect.
+                Err(_) => {
+                    steps.push(Step::Skipped(format!("{item} {number} of {list}, which is not of the expected shape")))
+                }
+            }
+        }
+        read
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum UserContent {
-    Blocks(Vec<UserBlock>),
+    Blocks(Each<UserBlock>),
     Text(#[allow(dead_code, reason = "read only to tell it from blocks")] IgnoredAny),
 }
 
@@ -348,7 +378,7 @@ enum UserBlock {
 #[serde(untagged)]
 enum ToolResultContent {
     Text(String),
-    Parts(Vec<ToolResultPart>),
+    Parts(Each<ToolResultPart>),
     #[default]
     None,
 }
@@ -509,6 +539,38 @@ mod tests {
                 Step::Complete { key: Key(2) },
             ]
         );
+    }
+
+    /// A newer SDK may give one block or part a shape this translation does not expect. That one is skipped and
+    /// said to be, by where it was, and every other block and part is still read.
+    #[test]
+    fn a_block_or_part_of_an_unexpected_shape_is_skipped_by_itself_and_said_to_be() {
+        let message = json!({"type": "user", "parent_tool_use_id": null, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": 7, "content": "MARKER-7Q"},
+            {"type": "tool_result", "tool_use_id": "a", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": ["MARKER-7Q"]}},
+                {"type": "text", "text": "still read"}
+            ]}
+        ]}});
+
+        let steps = read_all(&[tool_use("a", json!({"command": "ls"})), message]);
+        let assistant = read_all(&[json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "m",
+            "content": [{"type": "tool_use", "id": 7}, {"type": "text", "text": "Still shown."}]}})]);
+
+        assert_eq!(
+            assistant[1..],
+            [
+                Step::Start { key: Key(1), kind: ItemKind::AssistantText, text: "Still shown.".to_owned() },
+                Step::Complete { key: Key(1) },
+            ]
+        );
+        assert!(matches!(&assistant[0], Step::Skipped(what) if what.contains("block 1 of an assistant message")));
+        let [Step::Skipped(block), Step::Skipped(part), ..] = &steps[1..] else {
+            panic!("the unexpected shapes were not said to be skipped: {steps:?}");
+        };
+        assert_eq!(steps[3..], [attach(1, "text/plain", b"still read"), Step::Complete { key: Key(1) }]);
+        assert!(block.contains("block 1 of a user message") && part.contains("part 1 of a tool result"), "{steps:?}");
+        assert!(!format!("{steps:?}").contains("MARKER"), "a skipped block is quoted: {steps:?}");
     }
 
     #[test]

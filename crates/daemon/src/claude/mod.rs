@@ -173,6 +173,7 @@ impl ClaudeAgent {
                         return outcome.map_err(failed);
                     }
                     Step::AdapterFailed(reason) => return Err(failed(reason)),
+                    Step::Skipped(what) => eprintln!("nullcoded: skipped {what} from Claude's adapter"),
                 }
             }
         }
