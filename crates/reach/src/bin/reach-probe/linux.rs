@@ -30,6 +30,9 @@
 //! - `watch <path>`: asks to be told of every change at a path, through inotify;
 //! - `prctl <option>`: sets the process option of that number, with 0s;
 //! - `call <number>`: makes the system call of that number, with no arguments;
+//! - `io-uring-setup`: asks the kernel for an io_uring ring, and fails unless the call fails as on a kernel without
+//!   io_uring;
+//! - `capabilities-of <pid>`: reads the capabilities of the process numbered `pid`;
 //! - `observe-unable <act>`: observes `<act>` done by this program again, while the kernel refuses to say what each
 //!   system call is, and prints what it saw, one reach a line;
 //! - `in-thread <act>`: does `<act>` on a new thread;
@@ -146,6 +149,14 @@ fn perform(act: &[String]) -> Result<(), String> {
             // SAFETY: a call that takes no arguments; one of an unknown number does nothing but fail.
             unsafe { libc::syscall(number) };
         }
+        [verb] if verb == "io-uring-setup" => io_uring_setup()?,
+        [verb, pid] if verb == "capabilities-of" => {
+            let header = [0x2008_0522u32, parse_number(pid)? as u32];
+            let mut data = [0u32; 6];
+            // SAFETY: the header is the capabilities' version and the process's id, and the data has room for the
+            // two sets of three words that version gives.
+            unsafe { libc::syscall(libc::SYS_capget, header.as_ptr(), data.as_mut_ptr()) };
+        }
         [verb, act @ ..] if verb == "observe-unable" => return observe_unable(act),
         [verb, act @ ..] if verb == "in-thread" => {
             let act = act.to_vec();
@@ -171,6 +182,23 @@ fn perform(act: &[String]) -> Result<(), String> {
         _ => return Err(format!("no such act: {act:?}")),
     }
     Ok(())
+}
+
+/// Asks for an io_uring ring of one entry, which must fail as on a kernel without io_uring.
+fn io_uring_setup() -> Result<(), String> {
+    // The kernel's `io_uring_params`, which it fills in for a ring it makes.
+    let mut parameters = [0u8; 120];
+    // SAFETY: the parameters are zeroed and sized as the kernel's structure, and a ring made is closed.
+    let made = unsafe { libc::syscall(libc::SYS_io_uring_setup, 1, parameters.as_mut_ptr()) };
+    if made >= 0 {
+        // SAFETY: the descriptor was just made and nothing else owns it.
+        unsafe { libc::close(made as libc::c_int) };
+        return Err("the kernel made a ring".to_owned());
+    }
+    match std::io::Error::last_os_error() {
+        error if error.raw_os_error() == Some(libc::ENOSYS) => Ok(()),
+        error => Err(format!("io_uring_setup failed otherwise than as on a kernel without it: {error}")),
+    }
 }
 
 fn c_path(path: &str) -> std::ffi::CString {
@@ -329,7 +357,7 @@ fn observe_unable(act: &[String]) -> Result<(), String> {
     let observed = nullcode_reach::Observed::start(probe).map_err(|error| error.to_string())?;
     let observation = observed.finish(std::time::Duration::from_secs(10)).map_err(|error| error.to_string())?;
     let mut seen = Vec::new();
-    for reach in observation.reaches {
+    for reach in observation.reaches.into_iter().map(|reached| reached.reach) {
         if !seen.contains(&reach) {
             println!("{reach}");
             seen.push(reach);

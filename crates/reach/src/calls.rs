@@ -1,9 +1,9 @@
 //! Every system call Null Code's programs may make, and how each is judged. A call this table does not list is
 //! refused, whatever it is, so a call the kernel adds later is refused until a rule here says what it does.
 //!
-//! The calls allowed outright are the ones the daemon and the interface are seen to make in a conversation, each
-//! listed for what it does: it reaches nothing outside what the process already holds. Every call that names a path
-//! or an address is listed to be judged by what it names, against the rules in `allowed.rs`.
+//! The calls allowed outright are the ones the daemon, the interface, and Claude's adapter are seen to make in a
+//! conversation, each listed for what it does: it reaches nothing outside what the process already holds. Every call
+//! that names a path or an address is listed to be judged by what it names, against the rules in `allowed.rs`.
 
 use libc::c_long;
 
@@ -30,15 +30,22 @@ pub(crate) enum Treatment {
     Start(Flags),
     /// Acts on the process or thread in argument `pid`: allowed for this process and its own threads.
     OwnProcess { pid: usize },
-    /// Makes the request in its second argument of the descriptor in its first: allowed only for those [`REQUESTS`]
-    /// lists, which are a terminal's, and only of a terminal, as the descriptor really is, since the same number
-    /// can mean another thing to another device.
+    /// Reads the capabilities of the process named in the header argument `header` points to: allowed for this
+    /// process and its own threads.
+    OwnCapabilities { header: usize },
+    /// Makes the request in its second argument of the descriptor in its first: allowed for those [`ANY_DESCRIPTOR`]
+    /// lists, which the kernel answers alike for every descriptor before any device sees them, and for those
+    /// [`REQUESTS`] lists, which are a terminal's, only of a terminal, as the descriptor really is, since the same
+    /// number can mean another thing to another device, or of a pipe or a socket, which takes none of them and fails.
     TerminalRequest,
     /// Allowed only when argument `argument`, the `what` it asks for, is one of those `listed`: a call that with
     /// some arguments reaches nothing beyond what the process holds, and with others reaches more.
     Listed { argument: usize, what: &'static str, listed: &'static [u32] },
     /// Refused, for this reason.
     Refused(&'static str),
+    /// Made to fail before the kernel runs it, as a kernel without the call fails it, so that a program that can do
+    /// without it does.
+    Denied,
 }
 
 /// A path argument, read from the directory open as argument `directory`, or from the current directory.
@@ -88,6 +95,12 @@ pub(crate) const REQUESTS: &[u32] = &[
     libc::TIOCGWINSZ as u32,
 ];
 
+/// The requests the kernel answers alike for every descriptor, before any device sees them, allowed of any.
+pub(crate) const ANY_DESCRIPTOR: &[u32] = &[
+    // Sets whether it is read and written without waiting, as `F_SETFL` does.
+    libc::FIONBIO as u32,
+];
+
 /// The commands allowed of a descriptor the program holds.
 const COMMANDS: &[u32] = &[
     // Reads whether the descriptor is closed when a program starts.
@@ -98,6 +111,8 @@ const COMMANDS: &[u32] = &[
     libc::F_SETFL as u32,
     // Makes a second descriptor for the same file, closed when a program starts.
     libc::F_DUPFD_CLOEXEC as u32,
+    // Sets whether the descriptor is closed when a program starts.
+    libc::F_SETFD as u32,
 ];
 
 /// The options of its own process the program may set.
@@ -203,10 +218,30 @@ calls! {
         | SYS_shmctl | SYS_mq_open | SYS_mq_unlink | SYS_mq_timedsend | SYS_mq_timedreceive | SYS_mq_notify
         => Refused(MESSAGES);
     SYS_process_vm_readv | SYS_process_vm_writev | SYS_ptrace | SYS_pidfd_getfd => Refused(OTHER_PROCESSES);
-    SYS_io_uring_setup | SYS_io_uring_enter | SYS_io_uring_register | SYS_open_by_handle_at | SYS_name_to_handle_at
+    // Makes a ring through which the kernel opens, reads, and writes files, and makes and connects sockets, out of the
+    // observer's sight. It fails as on a kernel without it, so that libuv, Node's event loop, does each of those by a
+    // call of its own; using a ring, which nothing then has, is refused.
+    SYS_io_uring_setup => Denied;
+    SYS_io_uring_enter | SYS_io_uring_register | SYS_open_by_handle_at | SYS_name_to_handle_at
         => Refused(UNSEEN_OPENS);
     #[cfg(target_arch = "x86_64")]
     SYS_uselib => Refused(UNSEEN_OPENS);
+
+    // What Claude's adapter is seen to make besides: Node, and the program it starts for the SDK.
+    // Which process, user, and group it is, which processors and system it runs on, where its working directory is,
+    // and its own scheduling.
+    SYS_getpid | SYS_getppid | SYS_getuid | SYS_getgid | SYS_getegid | SYS_uname | SYS_getcwd => Contained;
+    SYS_sched_getparam | SYS_sched_getscheduler => OwnProcess { pid: 0 };
+    SYS_capget => OwnCapabilities { header: 0 };
+    // Signals one of its own threads, as a process does when it signals itself.
+    SYS_tgkill => OwnProcess { pid: 0 };
+    // Descriptors it holds: the options of a socket, which can only be of the Unix family, and giving one another
+    // number, as a process does to give a program it starts its standard streams.
+    SYS_setsockopt => Contained;
+    #[cfg(target_arch = "x86_64")]
+    SYS_dup2 => Contained;
+    // Waits for a process it started to end, which only its own children can be waited for.
+    SYS_wait4 => Contained;
 }
 
 #[cfg(test)]

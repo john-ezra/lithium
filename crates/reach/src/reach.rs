@@ -21,8 +21,19 @@ pub enum Reach {
     Address { call: &'static str, address: Address },
     /// A call the rules refuse, and why.
     Refused { call: String, why: &'static str },
+    /// A call the observer made fail before the kernel ran it, as a kernel without it fails it, so that it reached
+    /// nothing.
+    Denied { call: &'static str },
     /// What the observer could not see, and why, said in full, so that what the program reached there is unknown.
     Unseen { what: String },
+}
+
+/// A reach, and the program whose process made it: the file the process ran, as the kernel names it, or `None` if
+/// the observer could not learn it, which is reached as [`Reach::Unseen`] besides.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reached {
+    pub by: Option<PathBuf>,
+    pub reach: Reach,
 }
 
 /// A path as a program named it, made absolute, and where it really leads.
@@ -78,6 +89,7 @@ impl fmt::Display for Reach {
             Self::Socket { family } => write!(formatter, "socket of family {}", family_name(*family)),
             Self::Address { call, address } => write!(formatter, "{call} {address}"),
             Self::Refused { call, .. } => write!(formatter, "{call}"),
+            Self::Denied { call } => write!(formatter, "{call}, made to fail before the kernel ran it"),
             Self::Unseen { what } => write!(formatter, "{what}"),
         }
     }

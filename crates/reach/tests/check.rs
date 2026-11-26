@@ -61,7 +61,7 @@ impl Probed {
         let ended = observation.status.success() || observation.ended_at.is_some();
         assert!(ended, "the probe failed doing {act:?}");
         let breaches = Allowed::new(&self.places).unwrap().breaches(&observation.reaches);
-        (observation.reaches, breaches)
+        (observation.reaches.into_iter().map(|reached| reached.reach).collect(), breaches)
     }
 }
 
@@ -429,6 +429,28 @@ fn the_terminal_requests_every_c_library_makes_for_the_terminals_settings_pass()
     }
 }
 
+/// Node asks whether each standard stream is a terminal, which the daemon gives it as pipes.
+#[test]
+fn a_terminals_request_of_a_pipe_which_fails_it_passes() {
+    let probed = Probed::new("pipe-request");
+
+    let mut asking = probe(&["control", &format!("{:#x}", libc::TCGETS2)]);
+    asking.stdin(std::process::Stdio::piped());
+    let (_, breaches) = probed.observe(asking);
+
+    assert!(breaches.is_empty(), "the request of a pipe was refused: {breaches:#?}");
+}
+
+#[test]
+fn setting_a_descriptor_to_be_read_without_waiting_passes_whatever_it_is() {
+    let probed = Probed::new("nonblocking");
+
+    // Standard input is /dev/null.
+    let (_, breaches) = probed.run(&["control", &format!("{:#x}", libc::FIONBIO)]);
+
+    assert!(breaches.is_empty(), "the request was refused: {breaches:#?}");
+}
+
 #[test]
 fn a_terminals_request_of_what_is_not_a_terminal_fails_the_check() {
     let probed = Probed::new("not-a-terminal");
@@ -487,6 +509,30 @@ fn asking_about_another_process_fails_the_check() {
     let (_, breaches) = probed.run(&["ask-about", "1"]);
 
     assert!(reported(&breaches, "sched_getaffinity on process 1"), "asking about process 1 passed: {breaches:#?}");
+}
+
+/// Node sets up a ring as it starts, through which it would open and read files out of the observer's sight.
+#[test]
+fn setting_up_an_io_uring_fails_as_on_a_kernel_without_it_and_reaches_nothing() {
+    let probed = Probed::new("io-uring");
+
+    let (reached, breaches) = probed.run(&["io-uring-setup"]);
+    let (_, used) = probed.run(&["call", &libc::SYS_io_uring_enter.to_string()]);
+
+    assert!(reached.contains(&Reach::Denied { call: "io_uring_setup" }), "the call was not seen: {reached:#?}");
+    assert!(breaches.is_empty(), "the call was judged a breach: {breaches:#?}");
+    assert!(reported(&used, "io_uring_enter"), "using a ring passed: {used:#?}");
+}
+
+#[test]
+fn reading_the_capabilities_of_another_process_fails_the_check() {
+    let probed = Probed::new("capabilities");
+
+    let (_, own) = probed.run(&["capabilities-of", "0"]);
+    let (_, other) = probed.run(&["capabilities-of", "1"]);
+
+    assert!(own.is_empty(), "reading its own was refused: {own:#?}");
+    assert!(reported(&other, "capget of process 1"), "reading another's passed: {other:#?}");
 }
 
 #[test]

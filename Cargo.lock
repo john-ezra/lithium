@@ -131,6 +131,7 @@ dependencies = [
  "libc",
  "nullcode-protocol",
  "nullcoded",
+ "serde_json",
 ]
 
 [[package]]
