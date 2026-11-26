@@ -270,14 +270,18 @@ impl Connection {
     /// them before it could read the turn's prompt, however much of them is still to come. Returns whether `agy` is
     /// still there to be sent the prompt.
     async fn finish_between(&mut self, turn: &mut Turn) -> Result<bool, TurnFailed> {
-        for _ in 0..self.adapter.begun() {
+        let mut begun = self.adapter.begun();
+        while begun > 0 {
             let line = tokio::select! {
                 line = read(&mut self.adapter) => line,
                 action = turn.from_user() => match action {
                     FromUser::Interrupt => return Err(TurnFailed(INTERRUPTED.to_owned())),
+                    // The turn has asked nothing yet, and only its own open requests are answered, so none comes;
+                    // were one to, the same line is waited for again.
                     FromUser::Answer { .. } => continue,
                 },
             };
+            begun -= 1;
             match line {
                 Read::Line(line) => {
                     let incoming = self.calls.read(&line);
