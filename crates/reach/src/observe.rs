@@ -51,6 +51,9 @@ pub struct Observed {
 pub struct Observation {
     pub reaches: Vec<Reach>,
     pub status: ExitStatus,
+    /// The call at which the observer ended the program and everything it started, before the kernel ran it: the
+    /// first it refuses or could not see, after which nothing the program does could be trusted to be seen.
+    pub ended_at: Option<Reach>,
 }
 
 impl Observed {
@@ -165,6 +168,8 @@ struct Tracer {
     root: pid_t,
     /// How the root ended, once it has.
     ended: Option<ExitStatus>,
+    /// The call at which the tracer ended everything, once it has.
+    ended_at: Option<Reach>,
     reaches: Vec<Reach>,
     /// For each thread in the middle of an open, the open's place in `reaches`.
     opening: HashMap<pid_t, usize>,
@@ -192,7 +197,7 @@ enum Next {
 impl Tracer {
     fn new(root: pid_t) -> Self {
         let stopped_once = HashSet::from([root]);
-        Self { root, ended: None, reaches: Vec::new(), opening: HashMap::new(), stopped_once }
+        Self { root, ended: None, ended_at: None, reaches: Vec::new(), opening: HashMap::new(), stopped_once }
     }
 
     /// Lets the root run, recording what it and everything it starts reach for, until all of them have ended.
@@ -211,7 +216,10 @@ impl Tracer {
                 Next::EndOthers => self.stopped_once.iter().for_each(|&left| kill(left)),
                 Next::Call => {
                     self.syscall_stop(thread);
-                    resume(thread, 0);
+                    // A thread ended at its call is not let go on into it.
+                    if self.ended_at.is_none() {
+                        resume(thread, 0);
+                    }
                 }
                 Next::Exec => {
                     self.forget_former(thread);
@@ -222,7 +230,7 @@ impl Tracer {
             }
         }
         let status = self.ended.ok_or_else(|| io::Error::other("the program's end was never reported"))?;
-        Ok(Observation { reaches: self.reaches, status })
+        Ok(Observation { reaches: self.reaches, status, ended_at: self.ended_at })
     }
 
     /// What to do about `thread`, which `waitpid` reported with `status`.
@@ -238,7 +246,7 @@ impl Tracer {
             return Next::EndOthers;
         }
         let first = self.stopped_once.insert(thread);
-        if self.ended.is_some() {
+        if self.ended.is_some() || self.ended_at.is_some() {
             // Started too late to be killed with the rest, or still running when they were.
             return Next::End;
         }
@@ -251,6 +259,20 @@ impl Tracer {
             0 => Next::Resume(signal),
             _ => Next::Resume(0),
         }
+    }
+
+    /// Records `reaches`, ending everything at the first the rules refuse whatever else is seen, or that the observer
+    /// could not see: past either, nothing the programs do can be trusted to be seen, nor what they start to be
+    /// ended, and the check has failed already.
+    fn record(&mut self, reaches: Vec<Reach>) {
+        let ends = reaches.iter().find(|reach| matches!(reach, Reach::Refused { .. } | Reach::Unseen { .. }));
+        if let Some(ends) = ends
+            && self.ended_at.is_none()
+        {
+            self.ended_at = Some(ends.clone());
+            self.stopped_once.iter().for_each(|&left| kill(left));
+        }
+        self.reaches.extend(reaches);
     }
 
     /// Forgets the number `thread` had before it ran a new program. The thread that runs one takes the number of
@@ -269,7 +291,7 @@ impl Tracer {
             // A thread killed while stopped has nothing more to report.
             Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return,
             Err(error) => {
-                self.reaches.push(unread("a call the program made", error));
+                self.record(vec![unread("a call the program made", error)]);
                 return;
             }
             Ok(info) => info,
@@ -288,7 +310,7 @@ impl Tracer {
                     Some(at) => self.opening.insert(thread, self.reaches.len() + at),
                     None => self.opening.remove(&thread),
                 };
-                self.reaches.extend(reaches);
+                self.record(reaches);
             }
             libc::PTRACE_SYSCALL_INFO_EXIT => {
                 // SAFETY: the kernel filled the exit member for an exit stop.
@@ -303,7 +325,7 @@ impl Tracer {
                     };
                 }
             }
-            _ => self.reaches.push(unread("a call the program made", "the kernel did not say what the stop was")),
+            _ => self.record(vec![unread("a call the program made", "the kernel did not say what the stop was")]),
         }
     }
 }

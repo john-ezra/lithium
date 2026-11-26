@@ -294,7 +294,7 @@ mod tests {
     use std::os::unix::process::ExitStatusExt;
 
     fn run(reaches: Vec<Reach>) -> Run {
-        let observation = Observation { reaches, status: std::process::ExitStatus::from_raw(0) };
+        let observation = Observation { reaches, status: std::process::ExitStatus::from_raw(0), ended_at: None };
         let expected = vec![Expected::Bind("/run/d.sock".into()), Expected::Open("/state/threads/1.jsonl".into())];
         Run { name: "nullcoded", observation, expected }
     }

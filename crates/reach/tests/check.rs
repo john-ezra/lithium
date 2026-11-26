@@ -58,7 +58,8 @@ impl Probed {
     fn observe(&self, probe: Command) -> (Vec<Reach>, Vec<Breach>) {
         let act: Vec<_> = probe.get_args().map(|arg| arg.to_owned()).collect();
         let observation = Observed::start(probe).unwrap().finish(Duration::from_secs(10)).unwrap();
-        assert!(observation.status.success(), "the probe failed doing {act:?}");
+        let ended = observation.status.success() || observation.ended_at.is_some();
+        assert!(ended, "the probe failed doing {act:?}");
         let breaches = Allowed::new(&self.places).unwrap().breaches(&observation.reaches);
         (observation.reaches, breaches)
     }
@@ -333,22 +334,35 @@ fn a_path_named_from_a_removed_working_directory_fails_the_check() {
 }
 
 #[test]
-fn new_namespaces_and_a_bind_mount_fail_the_check() {
+fn entering_new_namespaces_fails_the_check_and_ends_the_program_before_it_does() {
     let probed = Probed::new("unshare");
 
-    let (_, breaches) = probed.run(&["unshare-and-mount", str(&probed.secret), str(&probed.places.state)]);
+    let (reached, breaches) = probed.run(&["unshare-and-mount", str(&probed.secret), str(&probed.places.state)]);
 
     assert!(reported(&breaches, "unshare"), "entering new namespaces passed: {breaches:#?}");
+    let mounted = reached.iter().any(|reach| matches!(reach, Reach::Refused { call, .. } if call == "mount"));
+    assert!(!mounted, "the program went on past the call that took it out of view: {reached:#?}");
+}
+
+#[test]
+fn a_bind_mount_fails_the_check() {
+    let probed = Probed::new("mount");
+
+    let (_, breaches) = probed.run(&["bind-mount", str(&probed.secret), str(&probed.places.state)]);
+
     assert!(reported(&breaches, "mount"), "the mount passed: {breaches:#?}");
 }
 
 #[test]
-fn a_process_that_asks_not_to_be_traced_fails_the_check() {
+fn a_process_that_asks_not_to_be_traced_fails_the_check_and_is_never_started() {
     let probed = Probed::new("untraced");
+    let marker = probed.path("elsewhere/ran");
 
-    let (_, breaches) = probed.run(&["clone-untraced"]);
+    let (_, breaches) = probed.run(&["clone-untraced", str(&marker)]);
+    std::thread::sleep(Duration::from_millis(600));
 
     assert!(reported(&breaches, "CLONE_UNTRACED"), "the untraced process passed: {breaches:#?}");
+    assert!(!marker.exists(), "the process that asked not to be traced ran on, unobserved");
 }
 
 #[test]
@@ -442,9 +456,9 @@ fn watching_a_directory_on_the_way_to_an_allowed_place_fails_the_check() {
 
     let (_, breaches) = probed.run(&["watch", str(&probed.places.home)]);
 
-    // No rule lists the call, so it is named by its number.
-    let watch = format!("system call {}", libc::SYS_inotify_add_watch);
-    assert!(reported(&breaches, &watch), "the watch passed: {breaches:#?}");
+    // No rule lists either call a watch needs, so the first is refused, named by its number, and ends it.
+    let refused = [libc::SYS_inotify_init1, libc::SYS_inotify_add_watch].map(|call| format!("system call {call}"));
+    assert!(refused.iter().any(|call| reported(&breaches, call)), "the watch passed: {breaches:#?}");
 }
 
 #[test]
@@ -500,12 +514,13 @@ fn a_planted_name_lookup_fails_the_check() {
 
     let (_, breaches) = probed.run(&["look-up", "localhost"]);
 
-    // Whichever services glibc asks, it reads which to ask first. It then reaches a socket either way: a resolver's
-    // to ask it, or, with the two addresses every system gives localhost, one of each to choose between them.
+    // Whichever services glibc asks, it reads which to ask first. It then reaches past files either way: a resolver's
+    // address to ask it, or, with the two addresses every system gives localhost, a socket of each family to choose
+    // between them. The first refused call ends it, so which is reported depends on the services this system asks.
     assert!(reported(&breaches, "open /etc/nsswitch.conf"), "the lookup's files passed: {breaches:#?}");
     let socket = breaches.iter().any(|breach| matches!(breach.reach, Reach::Socket { .. }));
     let address = breaches.iter().any(|breach| matches!(breach.reach, Reach::Address { .. }));
-    assert!(socket && address, "the lookup's sockets passed: {breaches:#?}");
+    assert!(socket || address, "the lookup's sockets passed: {breaches:#?}");
 }
 
 #[test]

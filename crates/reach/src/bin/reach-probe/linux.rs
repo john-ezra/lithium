@@ -17,7 +17,9 @@
 //! - `look-at-working-directory`: asks what kind of file the working directory is, by an empty path;
 //! - `connect-unix <path>`: attempts a connection to a Unix socket;
 //! - `unshare-and-mount <path> <onto>`: enters new user and mount namespaces and mounts a file over another;
-//! - `clone-untraced`: starts a process that asks not to be traced;
+//! - `bind-mount <path> <onto>`: mounts a file over another;
+//! - `clone-untraced <marker>`: starts a process that asks not to be traced, which writes the marker a moment
+//!   later, and leaves it running;
 //! - `clone-into-namespace`: starts a process in a new user namespace;
 //! - `open-in-root <directory> <path>`: opens a path resolved as if the directory were the root;
 //! - `control <request>`: makes the device request of that number of standard input;
@@ -33,6 +35,7 @@
 //! - `in-thread <act>`: does `<act>` on a new thread;
 //! - `in-child <act>`: does `<act>` in a new process, this program again.
 
+use std::io::Read;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
@@ -89,8 +92,9 @@ fn perform(act: &[String]) -> Result<(), String> {
         }
         [verb, path] if verb == "connect-unix" => drop(UnixStream::connect(path)),
         [verb, path, onto] if verb == "unshare-and-mount" => unshare_and_mount(path, onto),
-        [verb] if verb == "clone-untraced" => clone_with(libc::CLONE_UNTRACED),
-        [verb] if verb == "clone-into-namespace" => clone_with(libc::CLONE_NEWUSER),
+        [verb, path, onto] if verb == "bind-mount" => bind_mount(path, onto),
+        [verb, marker] if verb == "clone-untraced" => clone_with(libc::CLONE_UNTRACED, Some(marker)),
+        [verb] if verb == "clone-into-namespace" => clone_with(libc::CLONE_NEWUSER, None),
         [verb, directory, path] if verb == "open-in-root" => open_in_root(directory, path)?,
         [verb, request] if verb == "control" => {
             let request = parse_number(request)?;
@@ -148,9 +152,21 @@ fn perform(act: &[String]) -> Result<(), String> {
             return std::thread::spawn(move || perform(&act)).join().map_err(|_| "the thread panicked")?;
         }
         [verb, act @ ..] if verb == "in-child" => {
+            // Waiting for a process, and moving a descriptor onto another, are calls no rule lists, and the observer
+            // would end the child at either before the child acts. So the child keeps the end of a pipe it inherits
+            // as it is, and the pipe ends when the child does.
+            let mut ends = [0; 2];
+            // SAFETY: the call writes the two descriptors it makes.
+            if unsafe { libc::pipe2(ends.as_mut_ptr(), 0) } != 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            // SAFETY: both descriptors were just made and nothing else owns them.
+            let (mut read, written) =
+                unsafe { (std::fs::File::from_raw_fd(ends[0]), std::fs::File::from_raw_fd(ends[1])) };
             let program = std::env::current_exe().map_err(|error| error.to_string())?;
-            let status = std::process::Command::new(program).args(act).status().map_err(|error| error.to_string())?;
-            return if status.success() { Ok(()) } else { Err(format!("the child ended with {status}")) };
+            std::process::Command::new(program).args(act).spawn().map_err(|error| error.to_string())?;
+            drop(written);
+            read.read_to_end(&mut Vec::new()).map_err(|error| error.to_string())?;
         }
         _ => return Err(format!("no such act: {act:?}")),
     }
@@ -185,12 +201,15 @@ fn look_from_removed(directory: &str, path: &str, from: &str) -> Result<(), Stri
 }
 
 fn unshare_and_mount(path: &str, onto: &str) {
+    // SAFETY: the call takes flags; whether it is permitted does not matter.
+    unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) };
+    bind_mount(path, onto);
+}
+
+fn bind_mount(path: &str, onto: &str) {
     let (path, onto) = (c_path(path), c_path(onto));
-    // SAFETY: each call takes flags and valid strings; whether it is permitted does not matter.
-    unsafe {
-        libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS);
-        libc::mount(path.as_ptr(), onto.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null());
-    }
+    // SAFETY: the call takes valid strings; whether it is permitted does not matter.
+    unsafe { libc::mount(path.as_ptr(), onto.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) };
 }
 
 /// A number, in decimal or, after `0x`, in hexadecimal.
@@ -244,15 +263,21 @@ fn send_messages(addresses: &[String], together: bool, sized: bool) -> Result<()
     Ok(())
 }
 
-/// Starts a process with `flags`, which only ends.
-fn clone_with(flags: libc::c_int) {
-    // SAFETY: a clone with no new stack is a fork; the child only ends, and the parent reaps it.
+/// Starts a process with `flags`, which only ends, at once, or after writing `marker` a moment later, in which case
+/// it is left running.
+fn clone_with(flags: libc::c_int, marker: Option<&str>) {
+    // SAFETY: a clone with no new stack is a fork of this one-threaded program; the child only waits, writes, and
+    // ends, and the parent reaps it unless it is to be left running.
     unsafe {
         let child = libc::syscall(libc::SYS_clone, flags | libc::SIGCHLD, 0, 0, 0, 0);
         if child == 0 {
+            if let Some(marker) = marker {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let _ = std::fs::write(marker, "");
+            }
             libc::_exit(0);
         }
-        if child > 0 {
+        if child > 0 && marker.is_none() {
             libc::waitpid(child as libc::pid_t, std::ptr::null_mut(), 0);
         }
     }
