@@ -116,7 +116,7 @@ impl Groups {
     pub(crate) async fn end(&self, leader: libc::pid_t) {
         loop {
             let ended = self.0.ended.notified();
-            {
+            let first = {
                 let mut state = self.lock();
                 let Some(group) = state.groups.get_mut(&leader) else {
                     return;
@@ -124,11 +124,16 @@ impl Groups {
                 match group.stage {
                     Stage::Running => {
                         group.stage = Stage::Ending;
-                        tokio::spawn(Ending { groups: self.clone(), leader }.run());
+                        true
                     }
-                    Stage::Ending => {}
+                    Stage::Ending => false,
                     Stage::Ended => return,
                 }
+            };
+            // Spawned with the lock released: a runtime shutting down drops the task as it is spawned, and the
+            // ending, dropped, takes the lock to end the group at once.
+            if first {
+                tokio::spawn(Ending { groups: self.clone(), leader }.run());
             }
             ended.await;
         }
@@ -385,13 +390,20 @@ fn others_in(_leader: libc::pid_t) -> Option<bool> {
 mod tests {
     use super::*;
 
-    /// A command that, asked to end, takes a moment to, and then marks `done`, and else waits, asked or not, unless
-    /// `stubborn`, until killed.
-    fn ending_slowly(done: &std::path::Path, stubborn: bool) -> Command {
+    /// Starts, as an adapter in `groups`, a command that, asked to end, takes a moment to, and then marks `done`, and
+    /// else waits, asked or not, unless `stubborn`, until killed. It returns once the command is ready to be asked,
+    /// since asked before, it would end at once.
+    async fn ending_slowly(groups: &Groups, done: &std::path::Path, stubborn: bool) -> Child {
+        let ready = done.with_extension("ready");
         let trap = if stubborn { "trap '' TERM" } else { r#"trap 'sleep 1; : > "$0"; exit 0' TERM"# };
         let mut command = Command::new("sh");
-        command.arg("-c").arg(format!("{trap}; while :; do sleep 0.1; done")).arg(done);
-        command
+        command.arg("-c").arg(format!(r#"{trap}; : > "$1"; while :; do sleep 0.1; done"#)).arg(done).arg(&ready);
+        let child = groups.start(ThreadId(1), &mut command).await.unwrap();
+        while !ready.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        std::fs::remove_file(&ready).unwrap();
+        child
     }
 
     /// Where a test's command marks that it is done.
@@ -403,7 +415,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_group_is_given_its_time_to_end_even_when_whoever_ended_it_stops_waiting() {
         let (groups, done) = (Groups::default(), mark("given-time"));
-        let child = groups.start(ThreadId(1), &mut ending_slowly(&done, false)).await.unwrap();
+        let child = ending_slowly(&groups, &done, false).await;
         let leader = child.id().unwrap() as libc::pid_t;
         let held = tokio::spawn(groups.clone().end_when(child, std::future::pending::<()>()));
 
@@ -416,11 +428,38 @@ mod tests {
         assert!(ended_by_itself, "the group was killed before its time to end was up");
     }
 
+    /// A runtime shutting down cancels a task as it is spawned. A group whose ending is cancelled so is ended at
+    /// once, and whoever ended it is not left waiting.
+    #[test]
+    fn a_group_ended_as_the_runtime_shuts_down_is_ended_at_once() {
+        let (groups, running) = (Groups::default(), tokio::runtime::Runtime::new().unwrap());
+        let mut child = running.block_on(ending_slowly(&groups, &mark("shut-down"), true));
+        let leader = child.id().unwrap() as libc::pid_t;
+        let shut = tokio::runtime::Runtime::new().unwrap();
+        let shutting = shut.handle().clone();
+        shut.shutdown_background();
+
+        let (done, ended) = std::sync::mpsc::channel();
+        let ending = groups.clone();
+        std::thread::spawn(move || {
+            let _entered = shutting.enter();
+            let mut end = std::pin::pin!(ending.end(leader));
+            let ready = end.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_ready();
+            let _ = done.send(ready);
+        });
+        let ended = ended.recv_timeout(Duration::from_secs(5));
+
+        // SAFETY: kill takes integers, and the group is this test's, its leader unreaped.
+        unsafe { libc::kill(-leader, libc::SIGKILL) };
+        running.block_on(child.wait()).unwrap();
+        assert_eq!(ended, Ok(true), "whoever ended the group was left waiting");
+    }
+
     /// A daemon that cannot wait any longer for its adapters kills what is left of them as it goes.
     #[tokio::test(flavor = "multi_thread")]
     async fn killing_every_group_at_once_leaves_none() {
         let groups = Groups::default();
-        let child = groups.start(ThreadId(1), &mut ending_slowly(&mark("killed"), true)).await.unwrap();
+        let child = ending_slowly(&groups, &mark("killed"), true).await;
         let leader = child.id().unwrap() as libc::pid_t;
         let held = tokio::spawn(groups.clone().end_when(child, std::future::pending::<()>()));
 
