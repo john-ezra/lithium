@@ -6,7 +6,7 @@
 //! content/<sha256>       an image or a long output, kept once however many conversations refer to it
 //! worktrees/<repository>/<branch>
 //!                        each Git worktree the daemon made for a thread, by its repository's name and its branch's,
-//!                        each slash a hyphen
+//!                        each made a folder's own name
 //! ```
 //!
 //! A thread's file is its only copy. Loading a thread replays its changes, and every later change is appended,
@@ -32,8 +32,10 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 const FORMAT: &str = "nullcode-thread";
 
 /// The version of the thread file's shape. Any change this daemon's readers would misread raises it, including a
-/// change to how the protocol writes a `ThreadEvent`, which is how the file writes each change clients see.
-const VERSION: u32 = 5;
+/// change to how the protocol writes a `ThreadEvent`, which is how the file writes each change clients see. A member
+/// of the header that a reader of the same version can do without, as a worktree's, raises nothing: such a reader
+/// passes over what it does not know of a header.
+const VERSION: u32 = 4;
 
 /// The largest id a thread or an item may have, and so the largest a file may name. It is the largest integer a
 /// JavaScript number holds exactly, so a web client reads every id right, and counting on from it cannot reach the
@@ -605,6 +607,23 @@ pub(crate) mod tests {
         store.close();
 
         assert_eq!(std::fs::read_to_string(directory.thread_file(1)).unwrap(), replacement);
+    }
+
+    /// A thread's file as daemons before worktrees wrote it, whose header has no worktree, still loads: as the thread
+    /// it was, in no worktree the daemon made. A daemon of that time reads a file with a worktree as one in none,
+    /// since it reads past what it does not know of a header, and it neither writes a header nor removes a worktree.
+    #[tokio::test]
+    async fn a_file_written_before_worktrees_loads_as_a_thread_in_no_worktree() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (changes, thread) = one_exchange();
+        let before = "{\"format\":\"nullcode-thread\",\"version\":4,\"id\":1,\"agent\":\"test\",\"folder\":\"/\"}\n";
+        std::fs::write(directory.thread_file(1), before.to_owned() + &changes).unwrap();
+
+        let loaded = store.load(ThreadId(1)).unwrap();
+
+        assert_eq!(loaded.thread, thread);
+        assert!(!loaded.thread.worktree);
     }
 
     #[test]

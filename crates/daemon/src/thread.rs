@@ -64,11 +64,13 @@ impl Thread {
         self.record.lock().thread.folder.clone()
     }
 
-    /// Records that Git says the thread's folder stands at `head`, if Git said otherwise before.
+    /// Tells the thread's clients, and its summary, that Git says the thread's folder stands at `head`, if Git said
+    /// otherwise before. Where the folder stands is what Git says now, which is not the thread's to keep, so it is
+    /// not recorded in the thread's file.
     pub fn set_head(&self, head: Option<Head>) {
         let mut state = self.record.lock();
         if state.thread.head != head {
-            Record::publish_locked(&mut state, ThreadEvent::HeadChanged { head });
+            Record::tell_locked(&mut state, ThreadEvent::HeadChanged { head });
         }
     }
 
@@ -419,6 +421,12 @@ impl Record {
         if !state.journal.record(&event) {
             return false;
         }
+        Self::tell_locked(state, event);
+        true
+    }
+
+    /// Applies `event` to the thread, held as `state`, and tells its clients, and the list if its summary changes.
+    fn tell_locked(state: &mut State, event: ThreadEvent) {
         state.thread.apply(&event);
         // No subscribers is not a failure: the record still holds the change.
         let _ = state.events.send(event);
@@ -432,7 +440,6 @@ impl Record {
             state.summary = state.thread.summary();
             let _ = state.list.send(state.summary.clone());
         }
-        true
     }
 }
 
