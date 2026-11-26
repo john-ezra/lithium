@@ -3,9 +3,9 @@
 
 mod client;
 
-use ItemKind::{AssistantText, PermissionRequest, ToolCall, UserMessage};
+use ItemKind::{AssistantText, Interruption, PermissionRequest, Thinking, ToolCall, UserMessage};
 use client::{Client, Run, SocketPath, temp_folder};
-use nullcode_protocol::{Answer, Attachment, ClientMessage, ItemKind, ItemState, Thread};
+use nullcode_protocol::{Answer, Attachment, ClientMessage, ItemId, ItemKind, ItemState, Thread};
 use nullcoded::{Adapter, Agents, Codex};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -71,6 +71,10 @@ fn turn_start(id: i64, conversation: &str, text: &str) -> Value {
         "id": id, "method": "turn/start",
         "params": {"threadId": conversation, "input": [{"type": "text", "text": text}]}
     })
+}
+
+fn turn_interrupt(id: i64, conversation: &str, turn: &str) -> Value {
+    json!({"id": id, "method": "turn/interrupt", "params": {"threadId": conversation, "turnId": turn}})
 }
 
 /// The lines each app-server was sent, as the daemon sent them, after `handshake` and `turns`.
@@ -355,6 +359,61 @@ fn a_thread_reopened_after_the_daemon_stops_resumes_its_codex_conversation() {
     assert_eq!(conversation(&after)[3].0, AssistantText);
     let conversation = "01a0d5ef-62bd-7c20-861b-0528ff7d86bd";
     assert_eq!(given.lock().unwrap()[1], launch(Some(conversation), [turn_start(2, conversation, &prompts[1])]));
+}
+
+/// Interrupted as its turn begins, Codex ends the turn as interrupted, which the conversation says the user did.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_turn_the_user_interrupts_ends_as_interrupted() {
+    let recording = Recording::read("t3code/turn_interrupt/codex_transcript.ndjson");
+    let prompt = recording.prompts().remove(0);
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(recording.processes, given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: prompt.clone() }).await;
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+
+    assert_eq!(
+        conversation(&thread),
+        [(UserMessage, prompt.as_str(), false), (Interruption, "You interrupted this turn.", false)]
+    );
+    let (conversation, turn) = ("01a0d5ed-3804-72d0-9a3f-929885a11f32", "01a0d5ed-38b3-7a11-9203-bd9650a02764");
+    let given = given.lock().unwrap().clone();
+    assert_eq!(given, [launch(None, [turn_start(2, conversation, &prompt), turn_interrupt(3, conversation, turn)])]);
+}
+
+/// Interrupted while a command it started runs, Codex ends the turn as interrupted without ending the command's item,
+/// which ends with the turn, failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_turn_interrupted_while_its_command_runs_ends_the_command_with_the_turn() {
+    let recording = Recording::read("t3code/turn_interrupt_mid_tool/codex_transcript.ndjson");
+    let prompt = recording.prompts().remove(0);
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(recording.processes, given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: prompt.clone() }).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == ToolCall)).await;
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+
+    let command = "Run node -e \"console.log('interrupt fixture tool started'); setTimeout(() => {}, 30000)\"";
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, prompt.as_str(), false),
+            (Thinking, "**Running exact command**", false),
+            (ToolCall, command, true),
+            (Interruption, "You interrupted this turn.", false),
+        ]
+    );
+    let (conversation, turn) = ("01a0d60e-f7cc-7a50-bdff-90174e2c3b56", "01a0d60e-f90f-7f23-b6ba-9ca7ee20b5cd");
+    let given = given.lock().unwrap().clone();
+    assert_eq!(given, [launch(None, [turn_start(2, conversation, &prompt), turn_interrupt(3, conversation, turn)])]);
 }
 
 /// The lines of a new app-server's handshake, which load the conversation `conversation`, by the stand-in's id for

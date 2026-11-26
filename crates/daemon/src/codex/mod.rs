@@ -16,7 +16,7 @@ use nullcode_protocol::{Answer, ThreadId};
 use protocol::{
     AskForApproval, ClientInfo, ClientRequest, Decision, DecisionResponse, Incoming, InitializeParams,
     InitializeResponse, PermissionsResponse, RequestId, RpcError, Scope, ServerRequest, ThreadResponse,
-    ThreadResumeParams, ThreadStartParams, TurnStartParams, TurnStartResponse, UserInput,
+    ThreadResumeParams, ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnStartResponse, UserInput,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -130,6 +130,11 @@ impl Server {
         self.next += 1;
         self.adapter.send(&protocol::request(id, request));
         RequestId::Number(id)
+    }
+
+    fn interrupt(&mut self, turn: &str) -> RequestId {
+        let params = TurnInterruptParams { thread_id: self.conversation.clone(), turn_id: turn.to_owned() };
+        self.send(ClientRequest::TurnInterrupt(params))
     }
 }
 
@@ -291,6 +296,9 @@ struct Following<'t> {
     started: RequestId,
     translator: Translator,
     items: HashMap<String, OpenItem>,
+    interrupted: bool,
+    /// The id of the request that interrupted the turn, once sent.
+    interrupt: Option<RequestId>,
 }
 
 /// How following a turn ends.
@@ -301,8 +309,8 @@ struct Followed {
 }
 
 impl Following<'_> {
-    /// Follows the turn until Codex ends it or the app-server fails, keeping `conversation` once Codex has taken the
-    /// message.
+    /// Follows the turn until Codex ends it or the app-server fails, passing on the user's interrupt, and keeping
+    /// `conversation` once Codex has taken the message.
     async fn run(mut self, conversation: &mut Option<String>) -> Followed {
         loop {
             let line = tokio::select! {
@@ -340,7 +348,13 @@ impl Following<'_> {
                         self.turn.keep(&self.server.conversation);
                         *conversation = Some(self.server.conversation.clone());
                     }
+                    if self.interrupted {
+                        self.interrupt = Some(self.server.interrupt(&started.turn.id));
+                    }
                     self.translator.named(started.turn.id);
+                }
+                Ok(Incoming::Response { id, outcome: Err(_) }) if Some(&id) == self.interrupt.as_ref() => {
+                    eprintln!("nullcoded: Codex refused to interrupt a turn");
                 }
                 Ok(Incoming::Response { .. }) => {}
                 // Null Code puts no request of Codex's to the user yet.
@@ -356,8 +370,16 @@ impl Following<'_> {
         Followed { server: None, outcome: Err(TurnFailed(why)) }
     }
 
-    /// Passes on nothing the user does yet.
-    fn act(&mut self, _: FromUser) {}
+    /// Passes on what the user did.
+    fn act(&mut self, action: FromUser) {
+        if let FromUser::Interrupt = action {
+            self.interrupted = true;
+            if let Some(turn) = self.translator.turn() {
+                let turn = turn.to_owned();
+                self.interrupt = Some(self.server.interrupt(&turn));
+            }
+        }
+    }
 
     /// Takes one step of the turn, returning how the turn ended if it did.
     async fn take(&mut self, step: Step) -> Option<Result<(), TurnFailed>> {
@@ -409,8 +431,15 @@ impl Agent for CodexAgent {
                 return Ok(());
             };
             let (server, started) = self.deliver(turn.thread(), text).await?;
-            let following =
-                Following { server, turn, started, translator: Translator::default(), items: HashMap::new() };
+            let following = Following {
+                server,
+                turn,
+                started,
+                translator: Translator::default(),
+                items: HashMap::new(),
+                interrupted: false,
+                interrupt: None,
+            };
             let Followed { server, outcome } = following.run(&mut self.conversation).await;
             self.server = server;
             outcome
