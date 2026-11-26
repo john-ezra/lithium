@@ -11,14 +11,19 @@
 //! daemon may send a fresh [`DaemonMessage::Snapshot`] of a thread at any time, which replaces the client's copy.
 //!
 //! Nothing here opens a socket, so any transport that carries lines can carry the protocol.
+//!
+//! Both sides' logs hold no conversation content, so a [`DecodeError`] describes a line by how and where it fails,
+//! never by what it held, and [`log_panics_by_place_only`] has a program log its panics by where they happened.
 
 mod attachment;
 mod frame;
 mod local;
+mod log;
 
 pub use attachment::{Attachment, ContentHash};
 pub use frame::{DecodeError, decode, encode};
 pub use local::{LocalUser, local_socket_path};
+pub use log::log_panics_by_place_only;
 
 use serde::{Deserialize, Serialize};
 

@@ -2,7 +2,7 @@ mod link;
 mod screen;
 
 use link::Link;
-use nullcode_protocol::{ClientMessage, ThreadId, local_socket_path};
+use nullcode_protocol::{ClientMessage, ThreadId, local_socket_path, log_panics_by_place_only};
 use opentui::prelude::*;
 use std::ffi::OsString;
 use std::process::ExitCode;
@@ -15,6 +15,8 @@ Starts a thread on the agent the daemon knows as <name>, or on the daemon's firs
 current directory unless given. With --thread, opens the daemon's thread <id> instead, as the top bar names it.";
 
 fn main() -> ExitCode {
+    // Set before the interface takes the terminal, whose own hook restores it and then calls this one.
+    log_panics_by_place_only("nullcode");
     let request = match Request::from_args(std::env::args_os().skip(1)) {
         Ok(Some(request)) => request,
         Ok(None) => {

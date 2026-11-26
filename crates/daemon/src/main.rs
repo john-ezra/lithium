@@ -1,10 +1,11 @@
-use nullcode_protocol::local_socket_path;
+use nullcode_protocol::{local_socket_path, log_panics_by_place_only};
 use nullcoded::{Agents, Claude, LocalSocket, Store, TestAgent, serve, state_directory};
 use std::process::ExitCode;
 use tokio::signal::unix::{SignalKind, signal};
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    log_panics_by_place_only("nullcoded");
     let store = match state_directory().and_then(|directory| Ok((Store::open(&directory)?, directory))) {
         Ok((store, directory)) => {
             eprintln!("nullcoded: keeping state in {}", directory.display());
