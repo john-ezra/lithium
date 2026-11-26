@@ -1,21 +1,26 @@
 //! The check judged over a probe that reaches for one thing on purpose: each thing planted must fail it, wherever
 //! in the program it is done, and a probe that reaches only for what is allowed must pass, so that the check can
-//! never become one that passes whatever happens.
+//! never become one that passes whatever happens. The home directory judged is one of the test's own, so nothing
+//! here touches the real one.
 
 #![cfg(target_os = "linux")]
 
-use nullcode_reach::{Address, Allowed, Breach, Places, Reach};
+use nullcode_reach::{Address, Allowed, Breach, Observed, Places, Reach};
 use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 const PROBE: &str = env!("CARGO_BIN_EXE_reach-probe");
 
-/// Places of the probe's own, removed with everything in them when dropped.
+/// Places of the probe's own, with a file planted in its home directory, removed with everything in them when
+/// dropped.
 struct Probed {
     places: Places,
     directory: PathBuf,
+    /// A file in the home directory.
+    secret: PathBuf,
 }
 
 impl Probed {
@@ -24,22 +29,30 @@ impl Probed {
             .unwrap()
             .join(format!("nullcode-reach-test-{test}-{}", std::process::id()));
         std::fs::DirBuilder::new().mode(0o700).create(&directory).unwrap();
-        std::fs::create_dir(directory.join("state")).unwrap();
+        for made in ["home", "state", "run", "folder", "elsewhere"] {
+            std::fs::create_dir(directory.join(made)).unwrap();
+        }
+        let secret = directory.join("home/secret");
+        std::fs::write(&secret, "Another tool's credential.\n").unwrap();
         let places = Places {
-            home: std::fs::canonicalize(std::env::var_os("HOME").expect("HOME is set")).unwrap(),
+            home: directory.join("home"),
             state: directory.join("state"),
-            socket: directory.join("nullcoded.sock"),
+            socket: directory.join("run/nullcoded.sock"),
             folder: directory.join("folder"),
             programs: vec![PROBE.into()],
         };
-        Self { places, directory }
+        Self { places, directory, secret }
+    }
+
+    fn path(&self, path: &str) -> PathBuf {
+        self.directory.join(path)
     }
 
     /// What the probe reached for doing `act`, and what of it is not allowed.
     fn run(&self, act: &[&str]) -> (Vec<Reach>, Vec<Breach>) {
         let mut probe = Command::new(PROBE);
         probe.args(act).env_clear();
-        let observation = nullcode_reach::Observed::start(probe).unwrap().finish(Duration::from_secs(10)).unwrap();
+        let observation = Observed::start(probe).unwrap().finish(Duration::from_secs(10)).unwrap();
         assert!(observation.status.success(), "the probe failed doing {act:?}");
         let breaches = Allowed::new(&self.places).unwrap().breaches(&observation.reaches);
         (observation.reaches, breaches)
@@ -52,34 +65,17 @@ impl Drop for Probed {
     }
 }
 
-/// A file in the home directory, there only while this lives.
-struct Planted(PathBuf);
-
-impl Planted {
-    fn new(test: &str) -> Self {
-        let home = std::fs::canonicalize(std::env::var_os("HOME").expect("HOME is set")).unwrap();
-        let path = home.join(format!(".nullcode-reach-{test}-{}", std::process::id()));
-        std::fs::write(&path, "Planted by nullcode-reach's tests, which remove it.\n").unwrap();
-        Self(path)
-    }
-
-    fn path(&self) -> &str {
-        self.0.to_str().unwrap()
-    }
-}
-
-impl Drop for Planted {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 fn breached(breaches: &[Breach], reach: &Reach) -> bool {
     breaches.iter().any(|breach| breach.reach == *reach)
 }
 
-fn read(path: &Path) -> Reach {
-    Reach::Open { path: path.to_owned(), opened: Some(path.to_owned()) }
+/// Whether a breach's report says `words`.
+fn reported(breaches: &[Breach], words: &str) -> bool {
+    breaches.iter().any(|breach| breach.to_string().contains(words))
+}
+
+fn str(path: &Path) -> &str {
+    path.to_str().unwrap()
 }
 
 const REFUSED: &str = "127.0.0.1:9";
@@ -93,13 +89,15 @@ fn a_probe_that_reaches_only_what_is_allowed_passes() {
     let probed = Probed::new("allowed");
     let kept = probed.places.state.join("kept");
     std::fs::write(&kept, "").unwrap();
+    let _listening = UnixListener::bind(&probed.places.socket).unwrap();
 
-    let (reached, breaches) = probed.run(&["read", kept.to_str().unwrap()]);
-    let (connected, more) = probed.run(&["connect-unix", probed.places.socket.to_str().unwrap()]);
+    let (reached, breaches) = probed.run(&["read", str(&kept)]);
+    let (connected, more) = probed.run(&["connect-unix", str(&probed.places.socket)]);
 
-    assert!(reached.contains(&read(&kept)), "the read was not seen: {reached:#?}");
-    let to_the_socket = Reach::Address { call: "connect", address: Address::Unix(probed.places.socket.clone()) };
-    assert!(connected.contains(&to_the_socket), "the connection was not seen: {connected:#?}");
+    let shown = |reaches: &[Reach]| reaches.iter().map(ToString::to_string).collect::<Vec<_>>();
+    assert!(shown(&reached).contains(&format!("open {}", kept.display())), "the read was not seen: {reached:#?}");
+    let connect = format!("connect unix:{}", probed.places.socket.display());
+    assert!(shown(&connected).contains(&connect), "the connection was not seen: {connected:#?}");
     assert!(breaches.is_empty() && more.is_empty(), "allowed reaches were judged breaches: {breaches:#?} {more:#?}");
 }
 
@@ -116,12 +114,139 @@ fn a_planted_connection_fails_the_check() {
 #[test]
 fn a_planted_read_under_the_home_directory_fails_the_check() {
     let probed = Probed::new("home");
-    let planted = Planted::new("home");
 
-    let (_, breaches) = probed.run(&["read", planted.path()]);
+    let (_, breaches) = probed.run(&["read", str(&probed.secret)]);
 
-    let breach = breaches.iter().find(|breach| breach.reach == read(&planted.0));
-    assert!(breach.is_some_and(|breach| breach.why.contains("home directory")), "the read passed: {breaches:#?}");
+    assert!(reported(&breaches, &format!("open {}", probed.secret.display())), "the read passed: {breaches:#?}");
+    assert!(reported(&breaches, "home directory"), "the read was not refused for the home directory: {breaches:#?}");
+}
+
+#[test]
+fn a_read_in_a_threads_folder_under_the_home_directory_passes() {
+    let mut probed = Probed::new("folder");
+    probed.places.folder = probed.places.home.join("project");
+    std::fs::create_dir(&probed.places.folder).unwrap();
+    let notes = probed.places.folder.join("notes");
+    std::fs::write(&notes, "").unwrap();
+
+    let (reached, breaches) = probed.run(&["read", str(&notes)]);
+
+    assert!(reached.iter().any(|reach| reach.to_string() == format!("open {}", notes.display())), "{reached:#?}");
+    assert!(breaches.is_empty(), "the folder's file was judged a breach: {breaches:#?}");
+}
+
+#[test]
+fn a_planted_look_at_a_file_in_the_home_directory_fails_the_check() {
+    let probed = Probed::new("look");
+
+    let (_, breaches) = probed.run(&["look-at", str(&probed.secret)]);
+
+    assert!(reported(&breaches, str(&probed.secret)), "the look passed: {breaches:#?}");
+}
+
+#[test]
+fn a_hard_link_from_the_home_directory_into_the_state_directory_fails_the_check() {
+    let probed = Probed::new("hard-link");
+    let copy = probed.places.state.join("copy");
+
+    let (_, linked) = probed.run(&["hard-link", str(&probed.secret), str(&copy)]);
+    let (_, read) = probed.run(&["read", str(&copy)]);
+
+    assert!(copy.exists(), "the probe made no link, so this tests nothing");
+    assert!(reported(&linked, str(&probed.secret)), "the link passed: {linked:#?}");
+    // Once made, the link is the state directory's own file, as the kernel sees it.
+    assert!(read.is_empty(), "{read:#?}");
+}
+
+#[test]
+fn a_link_at_the_socket_path_to_another_socket_fails_the_check() {
+    let probed = Probed::new("socket-link");
+    let other = probed.path("elsewhere/other.sock");
+    let _listening = UnixListener::bind(&other).unwrap();
+    std::os::unix::fs::symlink(&other, &probed.places.socket).unwrap();
+
+    let (_, breaches) = probed.run(&["connect-unix", str(&probed.places.socket)]);
+
+    assert!(reported(&breaches, str(&other)), "the connection to another socket passed: {breaches:#?}");
+}
+
+#[test]
+fn a_link_then_dot_dot_on_the_way_to_the_socket_fails_the_check() {
+    let probed = Probed::new("socket-dot-dot");
+    let other = probed.path("elsewhere/nullcoded.sock");
+    let _listening = UnixListener::bind(&other).unwrap();
+    std::fs::create_dir(probed.path("elsewhere/inner")).unwrap();
+    std::os::unix::fs::symlink(probed.path("elsewhere/inner"), probed.path("run/link")).unwrap();
+
+    let (_, breaches) = probed.run(&["connect-unix", str(&probed.path("run/link/../nullcoded.sock"))]);
+
+    assert!(reported(&breaches, str(&other)), "the connection to another socket passed: {breaches:#?}");
+}
+
+#[test]
+fn a_link_then_dot_dot_into_the_home_directory_fails_the_check_though_nothing_is_there() {
+    let probed = Probed::new("file-dot-dot");
+    std::fs::create_dir(probed.path("home/inner")).unwrap();
+    std::os::unix::fs::symlink(probed.path("home/inner"), probed.places.state.join("link")).unwrap();
+    let absent = probed.places.state.join("link/../absent");
+
+    let (_, breaches) = probed.run(&["read", str(&absent)]);
+
+    assert!(reported(&breaches, str(&probed.path("home/absent"))), "the attempt passed: {breaches:#?}");
+}
+
+#[test]
+fn a_link_in_the_home_directory_read_on_the_way_to_an_allowed_file_fails_the_check() {
+    let probed = Probed::new("link-on-the-way");
+    let kept = probed.places.state.join("kept");
+    std::fs::write(&kept, "").unwrap();
+    std::fs::create_dir(probed.path("home/inner")).unwrap();
+    std::os::unix::fs::symlink(probed.path("home/inner"), probed.places.state.join("a")).unwrap();
+    std::os::unix::fs::symlink(&kept, probed.path("home/inner/b")).unwrap();
+
+    let (_, breaches) = probed.run(&["read", str(&probed.places.state.join("a/b"))]);
+
+    assert!(
+        reported(&breaches, &format!("link on its way lies at {}", probed.path("home/inner/b").display())),
+        "{breaches:#?}"
+    );
+}
+
+#[test]
+fn new_namespaces_and_a_bind_mount_fail_the_check() {
+    let probed = Probed::new("unshare");
+
+    let (_, breaches) = probed.run(&["unshare-and-mount", str(&probed.secret), str(&probed.places.state)]);
+
+    assert!(reported(&breaches, "unshare"), "entering new namespaces passed: {breaches:#?}");
+    assert!(reported(&breaches, "mount"), "the mount passed: {breaches:#?}");
+}
+
+#[test]
+fn a_process_that_asks_not_to_be_traced_fails_the_check() {
+    let probed = Probed::new("untraced");
+
+    let (_, breaches) = probed.run(&["clone-untraced"]);
+
+    assert!(reported(&breaches, "CLONE_UNTRACED"), "the untraced process passed: {breaches:#?}");
+}
+
+#[test]
+fn a_call_no_rule_lists_fails_the_check() {
+    let probed = Probed::new("unlisted");
+
+    let (_, breaches) = probed.run(&["call", "999"]);
+
+    assert!(reported(&breaches, "999"), "the unlisted call passed: {breaches:#?}");
+}
+
+#[test]
+fn a_call_the_observer_cannot_read_fails_the_check() {
+    let output = Command::new(PROBE).args(["observe-unable", "read", "/etc/hostname"]).env_clear().output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+    let seen = String::from_utf8_lossy(&output.stdout);
+    assert!(seen.contains("could not"), "the observer saw nothing and said nothing of it: {seen}");
 }
 
 #[test]
@@ -130,11 +255,12 @@ fn a_planted_name_lookup_fails_the_check() {
 
     let (_, breaches) = probed.run(&["look-up", "localhost"]);
 
-    // glibc reads which services to ask before it asks any, whichever they are.
-    let services = Path::new("/etc/nsswitch.conf");
-    let read_services =
-        breaches.iter().any(|breach| matches!(&breach.reach, Reach::Open { path, .. } if path == services));
-    assert!(read_services, "the lookup passed: {breaches:#?}");
+    // Whichever services glibc asks, it reads which to ask first. It then reaches a socket either way: a resolver's
+    // to ask it, or, with the two addresses every system gives localhost, one of each to choose between them.
+    assert!(reported(&breaches, "open /etc/nsswitch.conf"), "the lookup's files passed: {breaches:#?}");
+    let socket = breaches.iter().any(|breach| matches!(breach.reach, Reach::Socket { .. }));
+    let address = breaches.iter().any(|breach| matches!(breach.reach, Reach::Address { .. }));
+    assert!(socket && address, "the lookup's sockets passed: {breaches:#?}");
 }
 
 #[test]
@@ -149,10 +275,9 @@ fn what_a_thread_of_the_program_reaches_is_seen() {
 #[test]
 fn what_a_process_the_program_starts_reaches_is_seen() {
     let probed = Probed::new("child");
-    let planted = Planted::new("child");
 
-    let (_, breaches) = probed.run(&["in-child", "read", planted.path()]);
+    let (_, breaches) = probed.run(&["in-child", "read", str(&probed.secret)]);
 
-    assert!(breached(&breaches, &Reach::Exec { path: PROBE.into() }), "starting the child passed: {breaches:#?}");
-    assert!(breached(&breaches, &read(&planted.0)), "the child's read passed: {breaches:#?}");
+    assert!(reported(&breaches, &format!("exec {PROBE}")), "starting the child passed: {breaches:#?}");
+    assert!(reported(&breaches, &format!("open {}", probed.secret.display())), "the read passed: {breaches:#?}");
 }

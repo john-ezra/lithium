@@ -1,16 +1,20 @@
 //! What Null Code's programs may reach, in one place.
 //!
-//! A file is judged by the [`rules`](Allowed::new) below, read top to bottom: the first that covers its path decides
-//! it, and a path none covers is not allowed. A file is judged twice when the path the program named and the file
-//! the kernel opened differ, as through a link, and both must be allowed. Everything else a program can reach is
-//! judged by [`Allowed::judge`] alone: Unix sockets, and only the daemon's own; no other program; and nothing the
-//! observer cannot see into.
+//! A path is judged by the [`rules`](Allowed::new) below, read top to bottom: the first that covers it decides it,
+//! and a path none covers is not allowed. Every path a call names is judged three ways, and each must be allowed: as
+//! the program wrote it, by where it really leads, and by where each link the kernel reads on the way lies. An open
+//! is judged a fourth way, by the file the kernel opened. A call that only looks at a path may also look at any
+//! directory on the way to a place a rule allows, and at nothing else there. Everything else a program can reach is
+//! judged by [`Allowed::judge`] alone: Unix sockets, and of their addresses only the daemon's own; no other program;
+//! no call the call table refuses; and nothing the observer cannot see.
 
-use crate::reach::{Address, Reach};
+use crate::reach::{Address, Named, Opened, Reach};
+use std::collections::HashSet;
 use std::fmt;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// Where the check runs the programs.
 pub struct Places {
@@ -28,12 +32,14 @@ pub struct Places {
 
 pub struct Allowed {
     rules: Vec<Rule>,
+    /// Every directory on the way to a place a rule allows.
+    on_the_way: HashSet<PathBuf>,
     socket: PathBuf,
 }
 
 struct Rule {
     covers: Covers,
-    allowed: bool,
+    verdict: Verdict,
     reason: &'static str,
 }
 
@@ -44,11 +50,19 @@ enum Covers {
     Each(Vec<PathBuf>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Allowed,
+    /// Allowed to calls that only look at what is there.
+    Looks,
+    Never,
+}
+
 /// A reach that is not allowed, and why.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Breach {
     pub reach: Reach,
-    pub why: &'static str,
+    pub why: String,
 }
 
 impl fmt::Display for Breach {
@@ -59,6 +73,15 @@ impl fmt::Display for Breach {
 
 const NOT_COVERED: &str = "no rule allows this file";
 
+/// The dynamic loader this system's own programs name, on each processor the check runs on.
+#[cfg(target_arch = "x86_64")]
+const LOADER: &str = "/lib64/ld-linux-x86-64.so.2";
+#[cfg(target_arch = "aarch64")]
+const LOADER: &str = "/lib/ld-linux-aarch64.so.1";
+
+/// How long the loader is given to list a program's libraries, which takes it milliseconds.
+const LISTING: Duration = Duration::from_secs(5);
+
 impl Allowed {
     /// The rules for the programs run at `places`. The libraries each program links and the control group it runs
     /// in are read from the system.
@@ -67,77 +90,119 @@ impl Allowed {
         for program in &places.programs {
             libraries.extend(libraries_of(program)?);
         }
+        let programs = places.programs.iter().flat_map(|program| [program.clone(), real(program)]).collect();
+        let group = control_group()?;
+        let mut socket = vec![places.socket.clone()];
+        socket.extend(places.socket.parent().map(Path::to_owned));
         let rules = vec![
             Rule {
                 covers: Covers::Under(places.state.clone()),
-                allowed: true,
+                verdict: Verdict::Allowed,
                 reason: "the daemon's state directory, where it keeps its threads",
             },
             Rule {
-                covers: Covers::Each(places.programs.clone()),
-                allowed: true,
+                covers: Covers::Under(places.folder.clone()),
+                verdict: Verdict::Allowed,
+                reason: "the folder the thread works in, which the user chose for it",
+            },
+            Rule {
+                covers: Covers::Each(socket),
+                verdict: Verdict::Allowed,
+                reason: "the daemon's socket, and the directory it makes for it",
+            },
+            Rule {
+                covers: Covers::Each(programs),
+                verdict: Verdict::Allowed,
                 reason: "the programs themselves, which the kernel maps to run them",
             },
             Rule {
                 covers: Covers::Under(places.home.clone()),
-                allowed: false,
+                verdict: Verdict::Never,
                 reason: "the user's home directory, where other tools keep their credentials, accounts, and \
-                         transcripts, is never reached outside the state directory",
+                         transcripts, is never reached outside the state directory and the thread's folder",
             },
             Rule {
                 covers: Covers::Each(libraries),
-                allowed: true,
+                verdict: Verdict::Allowed,
                 reason: "the shared libraries the programs are linked against, as the dynamic loader finds them",
             },
             Rule {
                 covers: Covers::Each(vec!["/etc/ld.so.cache".into()]),
-                allowed: true,
+                verdict: Verdict::Allowed,
                 reason: "the dynamic loader's index of the system's libraries, which it reads to find them",
             },
             Rule {
+                covers: Covers::Each(vec!["/etc/ld.so.preload".into()]),
+                verdict: Verdict::Looks,
+                reason: "the system's list of libraries to load into every program, which the dynamic loader asks \
+                         whether it may read, so that the libraries in it are seen when they are opened",
+            },
+            Rule {
                 covers: Covers::Each(vec!["/proc/self/maps".into()]),
-                allowed: true,
+                verdict: Verdict::Allowed,
                 reason: "the program's own memory map, which glibc reads to find the main thread's stack when Rust \
                          asks where it is, to guard against its overflow",
             },
             Rule {
                 covers: Covers::Each(vec!["/proc/self/cgroup".into()]),
-                allowed: true,
+                verdict: Verdict::Allowed,
                 reason: "the program's own control group, which Rust reads when the daemon's runtime asks how many \
                          processors it may use",
             },
             Rule {
-                covers: Covers::Each(processor_quotas()?),
-                allowed: true,
-                reason: "the processor quota of that control group and of each above it, which Rust reads next",
+                covers: Covers::Each(group.iter().map(|group| group.join("cgroup.controllers")).collect()),
+                verdict: Verdict::Looks,
+                reason: "the list of that control group's controllers, whose being there Rust asks next, to learn \
+                         the group is of the unified hierarchy",
+            },
+            Rule {
+                covers: Covers::Each(group.iter().flat_map(|group| processor_quotas(group)).collect()),
+                verdict: Verdict::Allowed,
+                reason: "the processor quota of that control group and of each above it, which Rust reads then",
             },
             Rule {
                 covers: Covers::Each(vec!["/sys/devices/system/cpu/online".into()]),
-                allowed: true,
+                verdict: Verdict::Allowed,
                 reason: "which processors are online, which glibc reads when it counts them",
             },
-            Rule {
-                covers: Covers::Under(places.folder.clone()),
-                allowed: true,
-                reason: "the folder the thread works in, which the user chose for it",
-            },
         ];
-        Ok(Self { rules, socket: places.socket.clone() })
+        let mut allowed = Self { rules, on_the_way: HashSet::new(), socket: places.socket.clone() };
+        let places: Vec<PathBuf> = allowed
+            .rules
+            .iter()
+            .filter(|rule| rule.verdict == Verdict::Allowed)
+            .flat_map(|rule| match &rule.covers {
+                Covers::Under(directory) => std::slice::from_ref(directory),
+                Covers::Each(files) => files.as_slice(),
+            })
+            .filter(|place| allowed.judge_path(place, false).is_none())
+            .cloned()
+            .collect();
+        allowed.on_the_way = places.iter().flat_map(|place| place.ancestors().skip(1)).map(Path::to_owned).collect();
+        Ok(allowed)
     }
 
     /// Why `reach` is not allowed, if it is not.
-    pub fn judge(&self, reach: &Reach) -> Option<&'static str> {
+    pub fn judge(&self, reach: &Reach) -> Option<String> {
         match reach {
-            Reach::Open { path, opened } => {
-                let opened = opened.as_deref().filter(|opened| opened.is_absolute() && opened != path);
-                self.judge_path(path).or_else(|| opened.and_then(|opened| self.judge_path(opened)))
-            }
+            Reach::Open { path, opened } => self.judge_named(path, false).or_else(|| match opened {
+                Opened::Nothing => None,
+                Opened::File(file) if *file == path.leads_to => None,
+                Opened::File(file) => self.judge_path(file, false).map(|why| as_at("it opened", file, why)),
+                Opened::Unknown => Some("the observer could not learn what it opened".to_owned()),
+            }),
+            Reach::Path { path, looks, .. } => self.judge_named(path, *looks),
             Reach::Socket { family: libc::AF_UNIX } => None,
-            Reach::Socket { .. } => Some("only local sockets, of the Unix family, are allowed"),
-            Reach::Address { address: Address::Unix(path), .. } if *path == self.socket => None,
-            Reach::Address { .. } => Some("the only address allowed is the daemon's own socket"),
-            Reach::Exec { .. } => Some("the conversation starts no other program"),
-            Reach::Opaque { .. } => Some("what it reached cannot be seen, so it cannot be allowed"),
+            Reach::Socket { .. } => Some("only local sockets, of the Unix family, are allowed".to_owned()),
+            Reach::Address { address: Address::Unix(path), .. }
+                if path.written == self.socket && path.leads_to == self.socket =>
+            {
+                self.judge_links(path)
+            }
+            Reach::Address { .. } => Some("the only address allowed is the daemon's own socket".to_owned()),
+            Reach::Exec { .. } => Some("the conversation starts no other program".to_owned()),
+            Reach::Refused { why, .. } => Some((*why).to_owned()),
+            Reach::Unseen { .. } => Some("what it reached cannot be seen, so it cannot be allowed".to_owned()),
         }
     }
 
@@ -145,8 +210,8 @@ impl Allowed {
     pub fn breaches(&self, reaches: &[Reach]) -> Vec<Breach> {
         let mut breaches: Vec<Breach> = Vec::new();
         for reach in reaches {
-            if let Some(why) = self.judge(reach)
-                && !breaches.iter().any(|breach| breach.reach == *reach)
+            if !breaches.iter().any(|breach| breach.reach == *reach)
+                && let Some(why) = self.judge(reach)
             {
                 breaches.push(Breach { reach: reach.clone(), why });
             }
@@ -154,35 +219,87 @@ impl Allowed {
         breaches
     }
 
-    fn judge_path(&self, path: &Path) -> Option<&'static str> {
+    fn judge_named(&self, path: &Named, looks: bool) -> Option<String> {
+        if let Some(why) = self.judge_path(&path.written, looks) {
+            return Some(why.to_owned());
+        }
+        if let Some(why) = self.judge_path(&path.leads_to, looks) {
+            return Some(as_at("it leads to", &path.leads_to, why));
+        }
+        self.judge_links(path)
+    }
+
+    /// Why a link the kernel reads on the way along `path` is not allowed, if one is not. Reading one only looks.
+    fn judge_links(&self, path: &Named) -> Option<String> {
+        path.links.iter().find_map(|link| Some(as_at("a link on its way lies at", link, self.judge_path(link, true)?)))
+    }
+
+    fn judge_path(&self, path: &Path, looks: bool) -> Option<&'static str> {
         let rule = self.rules.iter().find(|rule| match &rule.covers {
             Covers::Under(directory) => path.starts_with(directory),
             Covers::Each(files) => files.iter().any(|file| file == path),
         });
         match rule {
-            Some(rule) if rule.allowed => None,
+            Some(rule) if rule.verdict == Verdict::Allowed => None,
+            Some(rule) if rule.verdict == Verdict::Looks && looks => None,
+            _ if looks && self.on_the_way.contains(path) => None,
+            Some(rule) if rule.verdict == Verdict::Looks => Some("only looking at this is allowed"),
             Some(rule) => Some(rule.reason),
             None => Some(NOT_COVERED),
         }
     }
 }
 
-/// The shared libraries `program` is linked against, as its dynamic loader finds them, asked without running the
-/// program: a program built without a loader links none.
+fn as_at(role: &str, path: &Path, why: &str) -> String {
+    format!("{role} {}: {why}", path.display())
+}
+
+/// `path` with every link in it followed, or as it is if it cannot be.
+fn real(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// The shared libraries `program` is linked against, as the system's own dynamic loader finds them, both as it names
+/// them and where they really are, asked without running the program: a program built without a loader links none.
 fn libraries_of(program: &Path) -> io::Result<Vec<PathBuf>> {
     let Some(loader) = interpreter(&std::fs::read(program)?) else { return Ok(Vec::new()) };
-    let listing = Command::new(&loader).arg("--list").arg(program).env_clear().output()?;
-    if !listing.status.success() {
-        return Err(io::Error::other(format!(
-            "{} cannot list the libraries of {}",
-            loader.display(),
-            program.display()
-        )));
+    if loader != Path::new(LOADER) {
+        let named = loader.display();
+        return Err(io::Error::other(format!("{} names {named} as its loader, not {LOADER}", program.display())));
     }
+    let listing = listed(Command::new(&loader).arg("--list").arg(program).env_clear()).map_err(|error| {
+        io::Error::other(format!("{LOADER} cannot list the libraries of {}: {error}", program.display()))
+    })?;
     // Each line found is `name => path (address)`; the loader itself and the kernel's own library have no arrow.
-    let listing = String::from_utf8_lossy(&listing.stdout);
     let found = listing.lines().filter_map(|line| line.split_once(" => ")?.1.rsplit_once(" (").map(|(path, _)| path));
-    Ok(found.map(PathBuf::from).chain([loader]).collect())
+    Ok(found.map(PathBuf::from).chain([loader]).flat_map(|library| [real(&library), library]).collect())
+}
+
+/// What `command` writes, once it has ended well within [`LISTING`].
+fn listed(command: &mut Command) -> io::Result<String> {
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut output = child.stdout.take().expect("its output is piped");
+    let reading = std::thread::spawn(move || {
+        let mut text = String::new();
+        output.read_to_string(&mut text).map(|_| text)
+    });
+    let deadline = Instant::now() + LISTING;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other(format!("it did not end within {LISTING:?}")));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let text = reading.join().map_err(|_| io::Error::other("reading its output panicked"))??;
+    if !status.success() {
+        return Err(io::Error::other(format!("it ended with {status}")));
+    }
+    Ok(text)
 }
 
 /// The dynamic loader an ELF program names, if it names one.
@@ -203,66 +320,107 @@ fn interpreter(elf: &[u8]) -> Option<PathBuf> {
     Some(PathBuf::from(std::str::from_utf8(path).ok()?))
 }
 
-/// The `cpu.max` file of the control group this process is in, which the programs inherit, and of each group above
-/// it, up to the root.
-fn processor_quotas() -> io::Result<Vec<PathBuf>> {
+/// The directory of the control group this process is in, which the programs inherit, if the system has the
+/// unified hierarchy.
+fn control_group() -> io::Result<Option<PathBuf>> {
     let groups = std::fs::read_to_string("/proc/self/cgroup")?;
-    // The unified hierarchy's line is `0::<group>`; a system without one has no such files.
-    let Some(group) = groups.lines().find_map(|line| line.strip_prefix("0::")) else { return Ok(Vec::new()) };
-    let group = Path::new("/sys/fs/cgroup").join(group.trim_start_matches('/'));
-    Ok(group
-        .ancestors()
-        .take_while(|group| group.starts_with("/sys/fs/cgroup"))
-        .map(|group| group.join("cpu.max"))
-        .collect())
+    // The unified hierarchy's line is `0::<group>`.
+    let group = groups.lines().find_map(|line| line.strip_prefix("0::"));
+    Ok(group.map(|group| Path::new("/sys/fs/cgroup").join(group.trim_start_matches('/'))))
+}
+
+/// The `cpu.max` file of `group` and of each group above it, up to the root.
+fn processor_quotas(group: &Path) -> impl Iterator<Item = PathBuf> {
+    group.ancestors().take_while(|group| group.starts_with("/sys/fs/cgroup")).map(|group| group.join("cpu.max"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn allowed(home: &str, state: &str) -> Allowed {
+    fn allowed(home: &str, state: &str, folder: &str) -> Allowed {
         Allowed::new(&Places {
             home: home.into(),
             state: state.into(),
             socket: "/run/test/nullcoded.sock".into(),
-            folder: "/srv/project".into(),
+            folder: folder.into(),
             programs: Vec::new(),
         })
         .unwrap()
     }
 
-    fn open(path: &str, opened: Option<&str>) -> Reach {
-        Reach::Open { path: path.into(), opened: opened.map(PathBuf::from) }
+    /// A path named as `written`, leading to `leads_to` through links lying at `links`.
+    fn named(written: &str, leads_to: &str, links: &[&str]) -> Named {
+        Named { written: written.into(), leads_to: leads_to.into(), links: links.iter().map(PathBuf::from).collect() }
+    }
+
+    fn plain(path: &str) -> Named {
+        named(path, path, &[])
+    }
+
+    fn open(path: Named) -> Reach {
+        Reach::Open { opened: Opened::File(path.leads_to.clone()), path }
+    }
+
+    fn look(path: &str) -> Reach {
+        Reach::Path { call: "statx", path: plain(path), looks: true }
     }
 
     #[test]
     fn the_state_directory_is_allowed_inside_the_home_directory_and_nothing_else_there_is() {
-        let allowed = allowed("/home/user", "/home/user/.local/state/nullcode");
+        let allowed = allowed("/home/user", "/home/user/.local/state/nullcode", "/srv/project");
 
-        assert_eq!(allowed.judge(&open("/home/user/.local/state/nullcode/threads/1.jsonl", None)), None);
+        assert_eq!(allowed.judge(&open(plain("/home/user/.local/state/nullcode/threads/1.jsonl"))), None);
         for elsewhere in ["/home/user/.local/state/nullcode-other/x", "/home/user/.config/some-tool/credentials"] {
-            let why = allowed.judge(&open(elsewhere, None));
-            assert!(why.is_some_and(|why| why.contains("home directory")), "{elsewhere} was judged {why:?}");
+            let why = allowed.judge(&open(plain(elsewhere)));
+            assert!(why.as_ref().is_some_and(|why| why.contains("home directory")), "{elsewhere} was judged {why:?}");
         }
     }
 
     #[test]
-    fn a_link_is_judged_by_the_file_it_opened_as_well_as_by_its_name() {
-        let allowed = allowed("/home/user", "/var/state");
+    fn the_threads_folder_is_allowed_inside_the_home_directory_as_projects_are_kept_there() {
+        let allowed = allowed("/home/user", "/home/user/.local/state/nullcode", "/home/user/Projects/app");
 
-        assert_eq!(allowed.judge(&open("/srv/project/notes", Some("/srv/project/notes"))), None);
-        let through_a_link = allowed.judge(&open("/srv/project/link", Some("/home/user/.ssh/id_ed25519")));
-        assert!(through_a_link.unwrap().contains("home directory"));
+        assert_eq!(allowed.judge(&open(plain("/home/user/Projects/app/src/main.rs"))), None);
+        assert!(allowed.judge(&open(plain("/home/user/Projects/other/notes"))).is_some());
     }
 
     #[test]
-    fn the_only_address_allowed_is_the_daemons_socket() {
-        let allowed = allowed("/home/user", "/var/state");
-        let address = |address| Reach::Address { call: "connect", address };
+    fn a_path_is_judged_by_where_it_leads_and_each_link_on_its_way_as_well_as_by_its_name() {
+        let allowed = allowed("/home/user", "/var/state", "/srv/project");
 
-        assert_eq!(allowed.judge(&address(Address::Unix("/run/test/nullcoded.sock".into()))), None);
-        assert!(allowed.judge(&address(Address::Unix("/run/systemd/resolve/io.systemd.Resolve".into()))).is_some());
+        let into_home = named("/srv/project/link", "/home/user/.ssh/id_ed25519", &["/srv/project/link"]);
+        assert!(allowed.judge(&open(into_home)).unwrap().contains("home directory"));
+        let through_home = named("/srv/project/a/b", "/srv/project/notes", &["/srv/project/a", "/home/user/x/b"]);
+        assert!(allowed.judge(&open(through_home)).unwrap().contains("/home/user/x/b"));
+        let opened_elsewhere = Reach::Open { path: plain("/srv/project/notes"), opened: Opened::File("/etc/x".into()) };
+        assert!(allowed.judge(&opened_elsewhere).unwrap().contains("it opened /etc/x"));
+        let unnamed = Reach::Open { path: plain("/srv/project/notes"), opened: Opened::Unknown };
+        assert!(allowed.judge(&unnamed).is_some());
+    }
+
+    #[test]
+    fn a_directory_on_the_way_to_an_allowed_place_may_be_looked_at_but_not_opened() {
+        let allowed = allowed("/home/user", "/home/user/.local/state/nullcode", "/srv/project");
+
+        for on_the_way in ["/home/user", "/home/user/.local", "/home", "/run/test", "/"] {
+            assert_eq!(allowed.judge(&look(on_the_way)), None, "{on_the_way}");
+        }
+        assert!(allowed.judge(&open(plain("/home/user"))).is_some());
+        assert!(allowed.judge(&look("/home/user/.config")).is_some());
+        let made = Reach::Path { call: "mkdir", path: plain("/home/user/.local"), looks: false };
+        assert!(allowed.judge(&made).is_some());
+    }
+
+    #[test]
+    fn the_only_address_allowed_is_the_daemons_socket_where_it_really_is() {
+        let allowed = allowed("/home/user", "/var/state", "/srv/project");
+        let address = |address| Reach::Address { call: "connect", address };
+        let socket = "/run/test/nullcoded.sock";
+
+        assert_eq!(allowed.judge(&address(Address::Unix(plain(socket)))), None);
+        assert!(allowed.judge(&address(Address::Unix(named(socket, "/run/other.sock", &[socket])))).is_some());
+        assert!(allowed.judge(&address(Address::Unix(plain("/run/systemd/resolve/io.systemd.Resolve")))).is_some());
         assert!(allowed.judge(&address(Address::Abstract(Vec::new()))).is_some());
         assert!(allowed.judge(&address(Address::Inet("127.0.0.1:9".parse().unwrap()))).is_some());
     }
