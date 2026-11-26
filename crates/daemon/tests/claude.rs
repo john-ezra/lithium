@@ -1789,6 +1789,23 @@ async fn a_permission_request_still_open_when_claudes_turn_ends_is_denied() {
     assert_eq!(launches, [vec![options(None), user("First"), unaskable(1), user("Second")]]);
 }
 
+/// A request Claude withdraws is no longer open, so the turn's end denies nothing for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_permission_request_claude_withdrew_is_not_denied_when_its_turn_ends() {
+    let mut first = reply("One");
+    first.splice(2..2, [asks_for_ls(1), json!({"type": "permission_withdrawn", "id": 1}).to_string()]);
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![first, reply("Two")]], given.clone()));
+
+    let thread = converse_in_time(&path.0, &["First", "Second"]).await;
+
+    let shown = conversation(&thread);
+    assert_eq!(shown[2], (PermissionRequest, "Bash ls", true), "the request was not withdrawn");
+    let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
+    assert_eq!(launches, [vec![options(None), user("First"), user("Second")]]);
+}
+
 /// A turn Claude started by itself ends at a result that, like the line that began it, names no message. One that
 /// names a message is of that message's turn, which has ended, and ends nothing.
 #[tokio::test(flavor = "multi_thread")]

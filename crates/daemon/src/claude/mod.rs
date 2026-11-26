@@ -309,6 +309,8 @@ impl ClaudeAgent {
                     }
                     Step::Fail { key } => {
                         if let Some(item) = items.remove(&key) {
+                            // A request fails when Claude withdraws it, and is then no longer open.
+                            asked.remove(&item.id());
                             turn.fail(item);
                         }
                     }
