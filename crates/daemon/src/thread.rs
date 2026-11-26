@@ -113,10 +113,13 @@ async fn run(running: impl Future<Output = Result<(), TurnFailed>>, mut interrup
             biased;
             Ok(()) = &mut interrupted, if deadline.is_none() => deadline = Some(Instant::now() + STOP_WITHIN),
             outcome = &mut running => {
-                return match (deadline, outcome) {
-                    (Some(_), _) => Ending::Interrupted("You interrupted this turn.".to_owned()),
-                    (None, Ok(())) => Ending::Completed,
-                    (None, Err(failed)) => Ending::Failed(failed),
+                // An agent that ended on hearing the interrupt heard it after the signal was sent, though this may
+                // have looked for the signal, in the same poll, before it was.
+                let interrupted = deadline.is_some() || interrupted.try_recv().is_ok();
+                return match (interrupted, outcome) {
+                    (true, _) => Ending::Interrupted("You interrupted this turn.".to_owned()),
+                    (false, Ok(())) => Ending::Completed,
+                    (false, Err(failed)) => Ending::Failed(failed),
                 };
             }
             () = stopped => {
@@ -518,6 +521,8 @@ mod tests {
     /// An agent whose every turn asks once and then notes what the user does, in `heard`, until the user interrupts.
     struct Listening {
         heard: Arc<Mutex<Vec<FromUser>>>,
+        /// Whether its turn fails as soon as it hears the interrupt, as one whose program ends when told to stop.
+        fails_when_interrupted: bool,
     }
 
     impl Agent for Listening {
@@ -528,7 +533,10 @@ mod tests {
                     let action = turn.from_user().await;
                     self.heard.lock().unwrap().push(action);
                     if action == FromUser::Interrupt {
-                        return Ok(());
+                        return match self.fails_when_interrupted {
+                            true => Err(TurnFailed("The agent's program stopped.".to_owned())),
+                            false => Ok(()),
+                        };
                     }
                 }
             })
@@ -539,10 +547,22 @@ mod tests {
     /// first, and it hears nothing the record refused.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_agent_hears_what_the_user_did_in_the_order_the_record_has_it() {
+        answer_and_interrupt_at_once(false).await;
+    }
+
+    /// A turn that ends because the agent heard the interrupt ended as interrupted, however soon it ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_that_ends_on_hearing_the_interrupt_ends_as_interrupted() {
+        answer_and_interrupt_at_once(true).await;
+    }
+
+    /// Has two clients act at once, over and over, one answering and one interrupting, for an agent that fails its
+    /// turn on hearing the interrupt if `fails_when_interrupted`.
+    async fn answer_and_interrupt_at_once(fails_when_interrupted: bool) {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let heard = Arc::new(Mutex::new(Vec::new()));
-        let agent = Listening { heard: heard.clone() };
+        let agent = Listening { heard: heard.clone(), fails_when_interrupted };
         let thread = Arc::new(Thread::start(store.create("test", "/").unwrap(), store.clone(), Box::new(agent)));
         let (_, mut events) = thread.subscribe();
 
@@ -581,6 +601,8 @@ mod tests {
                 &[FromUser::Interrupt]
             };
             assert_eq!(heard, expected, "the agent heard otherwise than the record has it");
+            let ended = items.iter().rev().find(|item| item.kind != ItemKind::PermissionRequest).map(|item| item.kind);
+            assert_eq!(ended, Some(ItemKind::Interruption), "the turn did not end as interrupted");
         }
     }
 
