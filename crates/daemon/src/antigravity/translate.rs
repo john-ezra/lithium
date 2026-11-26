@@ -57,8 +57,10 @@ impl Step {
 pub(crate) struct Asked {
     /// The request in one line.
     pub text: String,
-    /// The input the tool would run with, field by field, if it has any.
-    pub detail: Option<String>,
+    /// The input the tool would run with, field by field, or else [`UNSAID`].
+    pub detail: String,
+    /// Whether allowing it must take a deliberate step, as when Antigravity has not said what the call would run.
+    pub deliberate: bool,
     /// The tool call the request is about, if the turn holds it.
     pub call: Option<Key>,
     /// The options that allow the call once and reject it once, by their ids, if Antigravity offers them.
@@ -78,7 +80,9 @@ pub(crate) struct Translator {
 
 struct Call {
     key: Key,
+    /// The call's title and input as Antigravity last gave them.
     title: String,
+    input: Option<Input>,
     /// What the call has returned so far, which each update that carries content replaces.
     content: Vec<(String, Vec<u8>)>,
 }
@@ -92,6 +96,10 @@ struct Shown {
 
 /// What a call reads as when Antigravity gives it no title.
 const UNTITLED: &str = "Tool call";
+
+/// What a permission request shows in place of the input when Antigravity has said nothing of what the call would
+/// run, in the request or in any update of the call.
+pub(crate) const UNSAID: &str = "Antigravity has not said what this would run.";
 
 impl Translator {
     pub(crate) fn new(session: &str) -> Self {
@@ -183,14 +191,28 @@ impl Translator {
     /// A call starts the first time Antigravity tells of it, and ends, with what it returned, once it says the call
     /// completed or failed.
     fn call(&mut self, update: CallUpdate, steps: &mut Vec<Step>) {
-        let content = update.content.map(|content| parts(content, steps));
+        let content = match update.content {
+            Some(Maybe::Expected(content)) => Some(parts(content, steps)),
+            Some(Maybe::Unexpected(_)) => {
+                steps.push(Step::Skipped("what a tool returned, which is not of the expected shape".to_owned()));
+                None
+            }
+            None => None,
+        };
+        let title = update.title.filter(|title| !title.trim().is_empty());
         if !self.calls.contains_key(&update.id) {
             let key = self.key();
-            let title = update.title.filter(|title| !title.trim().is_empty()).unwrap_or_else(|| UNTITLED.to_owned());
-            steps.push(Step::Start { key, kind: ItemKind::ToolCall, text: title.clone() });
-            self.calls.insert(update.id.clone(), Call { key, title, content: Vec::new() });
+            let text = title.clone().unwrap_or_else(|| UNTITLED.to_owned());
+            steps.push(Step::Start { key, kind: ItemKind::ToolCall, text: text.clone() });
+            self.calls.insert(update.id.clone(), Call { key, title: text, input: None, content: Vec::new() });
         }
         let call = self.calls.get_mut(&update.id).expect("the call was just started if it was not already");
+        if let Some(title) = title {
+            call.title = title;
+        }
+        if let Some(input) = update.raw_input {
+            call.input = Some(input);
+        }
         if let Some(content) = content {
             call.content = content;
         }
@@ -217,7 +239,9 @@ impl Translator {
         let call = self.calls.get(&params.tool_call.id);
         let title = params.tool_call.title.filter(|title| !title.trim().is_empty());
         let text = title.or_else(|| call.map(|call| call.title.clone())).unwrap_or_else(|| UNTITLED.to_owned());
-        let detail = params.tool_call.raw_input.and_then(|input| input.detail());
+        // What the request says of the input wins over what the call's updates said.
+        let input = params.tool_call.raw_input.as_ref().or_else(|| call.and_then(|call| call.input.as_ref()));
+        let detail = input.and_then(Input::detail);
         let option = |kind: &str| {
             let options = params.options.0.iter().filter_map(|option| match option {
                 Maybe::Expected(option) => Some(option),
@@ -226,13 +250,24 @@ impl Translator {
             options.into_iter().find(|option| option.kind == kind).map(|option| option.option_id.clone())
         };
         let (allow_once, reject_once) = (option("allow_once"), option("reject_once"));
-        Ok(Asked { text, detail, call: call.map(|call| call.key), allow_once, reject_once })
+        let deliberate = detail.is_none();
+        let detail = detail.unwrap_or_else(|| UNSAID.to_owned());
+        Ok(Asked { text, detail, deliberate, call: call.map(|call| call.key), allow_once, reject_once })
     }
 
-    /// Ends the text or thinking streaming as the turn ends.
+    /// Ends what the turn left open as it ends well: the text or thinking streaming, and each call, with what it had
+    /// returned.
     pub(crate) fn end(&mut self) -> Vec<Step> {
         let mut steps = Vec::new();
         self.end_streaming(&mut steps);
+        let mut open: Vec<_> = self.calls.drain().map(|(_, call)| call).collect();
+        open.sort_by_key(|call| call.key.0);
+        for Call { key, content, .. } in open {
+            for (media_type, content) in content {
+                steps.push(Step::Attach { key, media_type, content });
+            }
+            steps.push(Step::Complete { key });
+        }
         steps
     }
 }
@@ -278,7 +313,8 @@ pub(crate) struct Agreed {
 pub(crate) fn initialized(result: &RawValue) -> Option<Agreed> {
     let answer: InitializeAnswer = serde_json::from_str(result.get()).ok()?;
     let capabilities = answer.agent_capabilities.unwrap_or_default();
-    let resume = capabilities.session_capabilities.is_some_and(|session| session.resume.is_some());
+    let resume = capabilities.session_capabilities.and_then(|session| session.resume);
+    let resume = matches!(resume, Some(serde_json::Value::Object(_) | serde_json::Value::Bool(true)));
     Some(Agreed { version: answer.protocol_version, resume, load: capabilities.load_session.unwrap_or(false) })
 }
 
@@ -326,8 +362,9 @@ struct AgentCapabilities {
 
 #[derive(Deserialize)]
 struct SessionCapabilities {
+    /// What the protocol gives as an object of resuming's own options, and what a `false` turns off.
     #[serde(default)]
-    resume: Option<IgnoredAny>,
+    resume: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -381,8 +418,11 @@ struct CallUpdate {
     title: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     status: Option<Status>,
+    #[serde(default, deserialize_with = "lenient")]
+    raw_input: Option<Input>,
+    /// Read apart from the rest, so that content of a shape the types do not expect costs only itself.
     #[serde(default)]
-    content: Option<Each<ToolContent>>,
+    content: Option<Maybe<Each<ToolContent>>>,
 }
 
 #[derive(Deserialize)]
@@ -664,11 +704,85 @@ mod tests {
             asked,
             Asked {
                 text: "touch a".to_owned(),
-                detail: Some("CommandLine: touch a\nWaitMsBeforeAsync: 5000".to_owned()),
+                detail: "CommandLine: touch a\nWaitMsBeforeAsync: 5000".to_owned(),
+                deliberate: false,
                 call: Some(Key(1)),
                 allow_once: Some("allow".to_owned()),
                 reject_once: Some("deny".to_owned()),
             }
+        );
+    }
+
+    /// A request that names only its call shows what the call's updates said it would run; where the request says
+    /// it too, the request wins.
+    #[test]
+    fn a_request_that_names_only_its_call_shows_the_input_the_calls_updates_gave() {
+        let mut translator = Translator::new("s");
+        let call = json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "Run command",
+            "rawInput": {"CommandLine": "rm -rf x"}});
+        translator.update(Some(&update(call)));
+        let only_the_call = raw(&json!({"sessionId": "s", "toolCall": {"toolCallId": "c"},
+            "options": [{"optionId": "allow", "kind": "allow_once"}]}));
+        let its_own =
+            raw(&json!({"sessionId": "s", "toolCall": {"toolCallId": "c", "rawInput": {"CommandLine": "ls"}},
+            "options": []}));
+
+        let asked = translator.permission(Some(&only_the_call)).unwrap();
+        let own = translator.permission(Some(&its_own)).unwrap();
+
+        assert_eq!(
+            (asked.text.as_str(), asked.detail.as_str(), asked.deliberate),
+            ("Run command", "CommandLine: rm -rf x", false)
+        );
+        assert_eq!((own.detail.as_str(), own.deliberate), ("CommandLine: ls", false));
+    }
+
+    /// Where neither the request nor any update of its call says what the call would run, the request says so in
+    /// Null Code's own words, and allowing it takes a deliberate step.
+    #[test]
+    fn a_request_that_says_nothing_of_what_would_run_says_so_and_must_be_allowed_deliberately() {
+        let mut translator = Translator::new("s");
+        translator
+            .update(Some(&update(json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "Run command"}))));
+        let request = raw(&json!({"sessionId": "s", "toolCall": {"toolCallId": "c"}, "options": []}));
+
+        let asked = translator.permission(Some(&request)).unwrap();
+
+        assert_eq!((asked.text.as_str(), asked.detail.as_str(), asked.deliberate), ("Run command", UNSAID, true));
+    }
+
+    /// Content of a shape the types do not expect costs only itself: the update's status still ends the call.
+    #[test]
+    fn content_of_an_unexpected_shape_costs_only_itself() {
+        let steps = read_all(&[
+            json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "ls"}),
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "c", "status": "completed", "content": "MARKER-7Q"}),
+        ]);
+
+        assert_eq!(
+            steps,
+            [
+                start(1, ItemKind::ToolCall, "ls"),
+                Step::Skipped("what a tool returned, which is not of the expected shape".to_owned()),
+                Step::Complete { key: Key(1) },
+            ]
+        );
+    }
+
+    /// A call still open as the turn ends well ends with what it had returned.
+    #[test]
+    fn a_call_open_as_the_turn_ends_well_ends_with_what_it_had_returned() {
+        let mut translator = Translator::new("s");
+        let call = json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "ls", "status": "in_progress",
+            "content": [{"type": "content", "content": {"type": "text", "text": "so far"}}]});
+        translator.update(Some(&update(call)));
+
+        assert_eq!(
+            translator.end(),
+            [
+                Step::Attach { key: Key(1), media_type: "text/plain".to_owned(), content: b"so far".to_vec() },
+                Step::Complete { key: Key(1) },
+            ]
         );
     }
 
@@ -692,6 +806,10 @@ mod tests {
         assert_eq!(read(resumes), Some(Agreed { version: 1, resume: true, load: true }));
         let odd = json!({"protocolVersion": 2, "agentCapabilities": {"loadSession": "yes", "sessionCapabilities": 7}});
         assert_eq!(read(odd), Some(Agreed { version: 2, resume: false, load: false }));
+        let turned_off = json!({"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"resume": false}}});
+        assert_eq!(read(turned_off), Some(Agreed { version: 1, resume: false, load: false }));
+        let null = json!({"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"resume": null}}});
+        assert_eq!(read(null), Some(Agreed { version: 1, resume: false, load: false }));
         assert_eq!(read(json!({"protocolVersion": "1"})), None);
         assert_eq!(read(json!({})), None);
     }

@@ -7,7 +7,7 @@
 mod rpc;
 mod translate;
 
-use crate::agent::{Agent, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture};
+use crate::agent::{Agent, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
 use crate::claude::Adapter;
 use crate::claude::group::Groups;
 use agent_client_protocol_schema::ProtocolVersion;
@@ -102,7 +102,8 @@ pub struct AntigravityAgent {
     antigravity: Antigravity,
     folder: PathBuf,
     session: Option<String>,
-    /// The `agy` of the last turn, kept only when that turn ended as Antigravity said it did.
+    /// The `agy` of the last turn, kept only when that turn ended as Antigravity said it did, and read between turns
+    /// until it ends.
     connection: Option<Connection>,
 }
 
@@ -115,7 +116,7 @@ struct Connection {
 
 /// How a turn fails when Antigravity is not signed in, which it says by refusing a call as the protocol says.
 /// Signing in is the user's to do, in `agy` itself: Null Code starts none of its ways of signing in.
-const SIGN_IN: &str = "Antigravity is not signed in, so this message was not sent. Run `agy` in a terminal and \
+const SIGN_IN: &str = "Antigravity is not signed in, so it did not take this message. Run `agy` in a terminal and \
                        sign in there, then send the message again.";
 
 /// How a turn fails when `agy` does not answer as the protocol says, before Null Code has sent it anything but the
@@ -124,8 +125,8 @@ const UNFOLLOWABLE: &str = "Antigravity did not answer as the Agent Client Proto
                             it, and this message was not sent.";
 
 /// How a turn fails when the session the thread had is gone, which the next message replaces.
-const LOST: &str = "Antigravity no longer has this thread's session, so this message was not sent. Send it again to \
-                    carry on in a new session, which will not know what was said before.";
+const LOST: &str = "Antigravity no longer has this thread's session, so it did not take this message. Send it again \
+                    to carry on in a new session, which will not know what was said before.";
 
 /// How a turn fails when `agy` stops before it is sent the message.
 const NOT_SENT: &str = "Antigravity stopped before it was sent this message, so it did not reach Antigravity.";
@@ -137,6 +138,38 @@ const UNANSWERED: &str = "Antigravity stopped before answering. This message may
 
 /// How a turn fails when `agy` stops while answering.
 const STOPPED: &str = "Antigravity stopped before the turn finished.";
+
+/// What reading `agy`'s next line came to.
+enum Read {
+    Line(String),
+    /// A line that is not UTF-8, which has been passed over.
+    NotUtf8,
+    /// Its output has ended, or can no longer be read.
+    Ended,
+}
+
+/// Reads `adapter`'s next line, writing meanwhile what has been sent to it. Dropped before it returns, it has read
+/// nothing.
+async fn read(adapter: &mut Adapter) -> Read {
+    match adapter.line().await {
+        Ok(Some(line)) => Read::Line(line),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => Read::NotUtf8,
+        Ok(None) | Err(_) => Read::Ended,
+    }
+}
+
+const NOT_UTF8: &str = "nullcoded: skipped a line from Antigravity that is not UTF-8";
+
+/// Writes out everything sent to `adapter`, as [`Adapter::write_out`] does, passing over a line it reads meanwhile
+/// that is not UTF-8.
+async fn write_out(adapter: &mut Adapter) -> io::Result<()> {
+    loop {
+        match adapter.write_out().await {
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => eprintln!("{NOT_UTF8}"),
+            written => return written,
+        }
+    }
+}
 
 /// Why a call made before the message was sent got no result.
 enum Unanswered {
@@ -163,14 +196,20 @@ impl Connection {
         self.adapter.send(&line);
         loop {
             let line = tokio::select! {
-                line = self.adapter.line() => line,
+                line = read(&mut self.adapter) => line,
                 action = turn.from_user() => match action {
                     FromUser::Interrupt => return Err(Unanswered::Interrupted),
                     FromUser::Answer { .. } => continue,
                 },
             };
-            let Ok(Some(line)) = line else {
-                return Err(Unanswered::Stopped);
+            let line = match line {
+                Read::Line(line) => line,
+                Read::NotUtf8 if method == "initialize" => return Err(Unanswered::Unfollowable),
+                Read::NotUtf8 => {
+                    eprintln!("{NOT_UTF8}");
+                    continue;
+                }
+                Read::Ended => return Err(Unanswered::Stopped),
             };
             match self.calls.read(&line) {
                 Ok(Incoming::Answer { id: answered, outcome, .. }) if answered == id => {
@@ -182,7 +221,8 @@ impl Connection {
         }
     }
 
-    /// Acts on a line `agy` wrote while no turn could ask the user anything.
+    /// Acts on a line `agy` wrote while no turn could ask the user anything: before the message was sent, or between
+    /// turns.
     fn unasked(&mut self, incoming: Result<Incoming, Unreadable>) {
         match incoming {
             Ok(Incoming::Request { id, method, .. }) if method == "session/request_permission" => {
@@ -199,22 +239,6 @@ impl Connection {
             }
             Err(Unreadable) => eprintln!("nullcoded: skipped a line from Antigravity that is not a JSON-RPC message"),
         }
-    }
-
-    /// Acts on what a kept `agy` wrote since its last turn ended, and says whether it is still there to be sent a
-    /// message.
-    async fn settle(&mut self) -> bool {
-        let Some(written) = self.adapter.written().await else {
-            return false;
-        };
-        for _ in 0..written.count() {
-            let Ok(Some(line)) = self.adapter.line().await else {
-                return false;
-            };
-            let incoming = self.calls.read(&line);
-            self.unasked(incoming);
-        }
-        true
     }
 
     /// Sends `text` as a prompt in the session, and returns the call's id. It is written as `agy` is read.
@@ -253,20 +277,18 @@ struct Open {
 
 impl AntigravityAgent {
     /// A connection that has been written the prompt `text`, the prompt's id, and whether the connection was kept
-    /// from the last turn: that one, unless it is known to have ended since, or else a new one, which resumes the
-    /// session if there is one. The prompt is written once, whichever it is.
+    /// from the last turn: that one, unless it has ended since, or else a new one, which resumes the session if there
+    /// is one. The prompt is written once, whichever it is.
     async fn deliver(&mut self, text: &str, turn: &mut Turn) -> Result<(Connection, i64, bool), TurnFailed> {
-        if let Some(mut connection) = self.connection.take()
-            && connection.settle().await
-        {
+        if let Some(mut connection) = self.connection.take() {
             let prompt = connection.prompt(text);
-            if connection.adapter.write_out().await.is_ok() {
+            if write_out(&mut connection.adapter).await.is_ok() {
                 return Ok((connection, prompt, true));
             }
         }
         let mut connection = self.connect(turn).await?;
         let prompt = connection.prompt(text);
-        match connection.adapter.write_out().await {
+        match write_out(&mut connection.adapter).await {
             Ok(()) => Ok((connection, prompt, false)),
             Err(_) => Err(TurnFailed(connection.adapter.stopped(Some(NOT_SENT.to_owned())).await)),
         }
@@ -370,7 +392,7 @@ impl AntigravityAgent {
         let mut interrupted = false;
         loop {
             let line = tokio::select! {
-                line = connection.adapter.line() => line,
+                line = read(&mut connection.adapter) => line,
                 action = turn.from_user() => {
                     match action {
                         FromUser::Interrupt if !interrupted => {
@@ -396,11 +418,18 @@ impl AntigravityAgent {
                     continue;
                 }
             };
-            let Ok(Some(line)) = line else {
-                let reported = if taken { STOPPED } else { UNANSWERED };
-                let why = connection.adapter.stopped(Some(reported.to_owned())).await;
-                // What a kept `agy` wrote to its stderr may be about the turn before.
-                return Err(TurnFailed(if kept && !taken { UNANSWERED.to_owned() } else { why }));
+            let line = match line {
+                Read::Line(line) => line,
+                Read::NotUtf8 => {
+                    eprintln!("{NOT_UTF8}");
+                    continue;
+                }
+                Read::Ended => {
+                    let reported = if taken { STOPPED } else { UNANSWERED };
+                    let why = connection.adapter.stopped(Some(reported.to_owned())).await;
+                    // What a kept `agy` wrote to its stderr may be about the turn before.
+                    return Err(TurnFailed(if kept && !taken { UNANSWERED.to_owned() } else { why }));
+                }
             };
             match connection.calls.read(&line) {
                 Ok(Incoming::Answer { id, outcome, .. }) if id == prompt => {
@@ -410,7 +439,6 @@ impl AntigravityAgent {
                         );
                         connection.adapter.send(&rpc::reply(open.request, cancelled()));
                     }
-                    self.connection = Some(connection);
                     let ended = match outcome {
                         Ok(result) => translate::turn_ended(&result).map_err(|why| {
                             if why == translate::UNKNOWN_REASON {
@@ -418,9 +446,16 @@ impl AntigravityAgent {
                             }
                             TurnFailed(why.to_owned())
                         }),
-                        Err(Refusal { code: ErrorCode::AuthRequired, .. }) => Err(TurnFailed(SIGN_IN.to_owned())),
+                        // The session is gone, so the next message opens another in a new `agy`.
+                        Err(Refusal { code: ErrorCode::ResourceNotFound, .. }) => return Err(self.lost(turn)),
+                        // Whether this `agy` would see a sign-in made since in another, the protocol does not say, so
+                        // the next message goes to a new one, which reads the sign-in as it starts.
+                        Err(Refusal { code: ErrorCode::AuthRequired, .. }) => {
+                            return Err(TurnFailed(SIGN_IN.to_owned()));
+                        }
                         Err(Refusal { message, .. }) => Err(TurnFailed(format!("Antigravity failed: {message}"))),
                     };
+                    self.connection = Some(connection);
                     // What streamed of a turn that did not end well never finished, and fails with it.
                     if ended.is_ok() {
                         apply(translator.end(), turn, &mut items, &mut taken).await;
@@ -444,7 +479,7 @@ impl AntigravityAgent {
                     };
                     taken = true;
                     let call = request.call.and_then(|call| items.get(&call));
-                    let item = turn.ask(&request.text, call, false, request.detail.as_deref()).await;
+                    let item = turn.ask(&request.text, call, request.deliberate, Some(&request.detail)).await;
                     if interrupted {
                         connection.adapter.send(&rpc::reply(id, cancelled()));
                     } else {
@@ -513,6 +548,27 @@ impl Agent for AntigravityAgent {
             };
             let (connection, prompt, kept) = self.deliver(text, turn).await?;
             self.follow(connection, prompt, kept, turn).await
+        })
+    }
+
+    /// Antigravity starts no turn by itself, so this never returns. It reads the kept `agy` between turns, which
+    /// writes what was sent to it, such as the answer to a request still open as the last turn ended, answers what
+    /// it asks as no turn can, and lets it go once its output ends. Dropped, it loses nothing.
+    fn wake(&mut self) -> WakeFuture<'_> {
+        Box::pin(async move {
+            loop {
+                let Some(connection) = &mut self.connection else {
+                    return std::future::pending().await;
+                };
+                match read(&mut connection.adapter).await {
+                    Read::Line(line) => {
+                        let incoming = connection.calls.read(&line);
+                        connection.unasked(incoming);
+                    }
+                    Read::NotUtf8 => eprintln!("{NOT_UTF8}"),
+                    Read::Ended => self.connection = None,
+                }
+            }
         })
     }
 }

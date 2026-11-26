@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 use tokio::process::Command;
+use tokio::sync::Notify;
 
 /// The folder the recordings were made in, which stands in them for the folder of the thread replaying them.
 const RECORDED_FOLDER: &str = "/tmp/nullcode-recording";
@@ -30,6 +31,12 @@ enum Step {
     Take,
     /// Writes this line.
     Write(String),
+    /// Writes these bytes as they are.
+    Bytes(Vec<u8>),
+    /// Waits until the daemon has begun to write another line, reading none of it.
+    Sent,
+    /// Waits until the test says to go on.
+    Until(Arc<Notify>),
     /// Closes its input and output, as a process that exits does.
     Exit,
 }
@@ -45,6 +52,11 @@ type Given = Arc<Mutex<Vec<Launched>>>;
 
 /// An Antigravity whose processes each play the next of `processes`, and what each was given.
 fn scripted(processes: Vec<Vec<Step>>) -> (Antigravity, Given) {
+    scripted_through(1 << 16, processes)
+}
+
+/// [`scripted`], with pipes from the daemon to each process that hold at most `holding` bytes it has not read.
+fn scripted_through(holding: usize, processes: Vec<Vec<Step>>) -> (Antigravity, Given) {
     let processes = Mutex::new(VecDeque::from(processes));
     let given = Given::default();
     let launch = {
@@ -58,7 +70,7 @@ fn scripted(processes: Vec<Vec<Step>>) -> (Antigravity, Given) {
                 given.push(Launched { folder: folder.to_owned(), sent: Vec::new() });
                 given.len() - 1
             };
-            let (daemon_input, input) = tokio::io::duplex(1 << 16);
+            let (daemon_input, input) = tokio::io::duplex(holding);
             let (output, daemon_output) = tokio::io::duplex(1 << 16);
             tokio::spawn(play(steps, input, output, given.clone(), launch));
             Ok(Adapter::from_pipes(daemon_input, daemon_output))
@@ -91,6 +103,17 @@ async fn play(steps: Vec<Step>, input: DuplexStream, mut output: DuplexStream, g
                     return;
                 }
             }
+            Step::Bytes(bytes) => {
+                if output.write_all(&bytes).await.is_err() {
+                    return;
+                }
+            }
+            Step::Sent => {
+                if lines.get_mut().fill_buf().await.is_err() {
+                    return;
+                }
+            }
+            Step::Until(go_on) => go_on.notified().await,
             Step::Exit => return,
         }
     }
@@ -290,11 +313,7 @@ async fn a_recorded_interrupt_cancels_the_turn_in_antigravity_and_the_next_messa
         ]
     );
     let sent = sent(&given, 0);
-    assert_eq!(
-        sent[..expected.len() - 1],
-        expected[..expected.len() - 1],
-        "the daemon's lines differ from the recording's"
-    );
+    assert_eq!(sent[..expected.len()], expected, "the daemon's lines differ from the recording's");
     assert_eq!(given.lock().unwrap().len(), 1, "another agy was started");
 }
 
@@ -436,6 +455,14 @@ fn methods(given: &Given, launch: usize) -> Vec<String> {
         .collect()
 }
 
+/// How a turn fails when Antigravity is not signed in.
+const SIGN_IN: &str = "Antigravity is not signed in, so it did not take this message. Run `agy` in a terminal and sign \
+                       in there, then send the message again.";
+
+/// How a turn fails when Antigravity no longer has the thread's session.
+const LOST: &str = "Antigravity no longer has this thread's session, so it did not take this message. Send it again to \
+                    carry on in a new session, which will not know what was said before.";
+
 /// How a turn fails when `agy` stops while answering.
 const STOPPED: &str = "Antigravity stopped before the turn finished.";
 
@@ -566,8 +593,6 @@ async fn an_agy_that_cannot_be_followed_fails_the_turn_at_once_without_being_sen
 /// says what to do.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agy_that_is_not_signed_in_fails_the_turn_saying_how_to_sign_in_and_null_code_signs_in_to_nothing() {
-    let sign_in = "Antigravity is not signed in, so this message was not sent. Run `agy` in a terminal and sign in \
-                   there, then send the message again.";
     let refused = [
         Step::Take,
         Step::Write(initialized(1)),
@@ -578,7 +603,7 @@ async fn an_agy_that_is_not_signed_in_fails_the_turn_saying_how_to_sign_in_and_n
 
     let thread = conversed(&antigravity, &["First"]).await;
 
-    assert_eq!(conversation(&thread)[1..], [(Failure, sign_in, false)]);
+    assert_eq!(conversation(&thread)[1..], [(Failure, SIGN_IN, false)]);
     assert_eq!(methods(&given, 0), ["initialize", "session/new"]);
 }
 
@@ -599,8 +624,6 @@ async fn a_session_antigravity_no_longer_has_is_replaced_and_one_it_failed_to_re
 
     let thread = conversed(&antigravity, &["First", "Second", "Third", "Fourth"]).await;
 
-    let lost = "Antigravity no longer has this thread's session, so this message was not sent. Send it again to carry \
-                on in a new session, which will not know what was said before.";
     assert_eq!(
         conversation(&thread)[2..],
         [
@@ -611,7 +634,7 @@ async fn a_session_antigravity_no_longer_has_is_replaced_and_one_it_failed_to_re
                 false
             ),
             (UserMessage, "Third", false),
-            (Failure, lost, false),
+            (Failure, LOST, false),
             (UserMessage, "Fourth", false),
             (AssistantText, "Four", false),
         ]
@@ -774,6 +797,258 @@ async fn a_request_with_no_option_for_the_users_answer_is_answered_as_cancelled(
 
     let sent = given.lock().unwrap()[0].sent.clone();
     assert_eq!(sent[3], json!({"jsonrpc": "2.0", "id": 4, "result": {"outcome": {"outcome": "cancelled"}}}));
+}
+
+/// A permission request of `agy`'s, with the id `id`, about the call `call`, offering to allow it once and to reject
+/// it once.
+fn permission(id: Value, call: Value) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "method": "session/request_permission", "params": {
+        "sessionId": SESSION, "toolCall": call,
+        "options": [{"optionId": "allow", "kind": "allow_once"}, {"optionId": "deny", "kind": "reject_once"}]}})
+    .to_string()
+}
+
+/// The answer that allows nothing, to the request whose id is `id`.
+fn cancelled(id: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}})
+}
+
+/// The lines the daemon wrote to its `launch`th process, once there are `count` of them, or after five seconds.
+async fn received(given: &Given, launch: usize, count: usize) -> Vec<Value> {
+    for _ in 0..50 {
+        if given.lock().unwrap()[launch].sent.len() >= count {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    given.lock().unwrap()[launch].sent.clone()
+}
+
+/// A request still open as Antigravity ends its turn is answered as cancelled then, with no further message sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_open_as_the_turn_ends_is_answered_as_cancelled_without_waiting_for_the_next_message() {
+    let process = [
+        ready(false),
+        vec![
+            Step::Take,
+            Step::Write(permission(json!("p"), json!({"toolCallId": "c", "title": "ls"}))),
+            Step::Write(ended(2, "end_turn")),
+        ],
+    ]
+    .concat();
+    let (antigravity, given) = scripted(vec![process]);
+
+    let thread = conversed(&antigravity, &["First"]).await;
+
+    assert_eq!(conversation(&thread)[1..], [(PermissionRequest, "ls", true)]);
+    assert_eq!(received(&given, 0, 4).await[3..], [cancelled(json!("p"))]);
+}
+
+/// A `session/cancel` the user's interrupt queued, which Antigravity has not yet been written as it ends the turn,
+/// is still written whole after the turn, with no further message sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_written_only_in_part_as_the_turn_ends_is_written_whole_without_waiting_for_the_next_message() {
+    let turn_seen = Arc::new(Notify::new());
+    let process = [
+        ready(false),
+        vec![
+            Step::Take,
+            Step::Write(chunk(SESSION, "Partial")),
+            Step::Sent,
+            Step::Write(ended(2, "cancelled")),
+            Step::Until(turn_seen.clone()),
+        ],
+    ]
+    .concat();
+    // One byte at a time, so that the cancel is still being written as the turn ends.
+    let (antigravity, given) = scripted_through(1, vec![process]);
+    let path = SocketPath::new();
+    client::start_daemon(&path, agents(&antigravity));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+    turn_seen.notify_one();
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "Partial", true),
+            (Interruption, "You interrupted this turn.", false)
+        ]
+    );
+    assert_eq!(
+        received(&given, 0, 4).await[3..],
+        [json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": SESSION}})]
+    );
+}
+
+/// Between turns, a permission request `agy` makes is answered as cancelled at once, since no turn can put it to the
+/// user, and a request for a method Null Code does not serve is refused, as during a turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_agy_makes_between_turns_is_answered_at_once() {
+    let between = Arc::new(Notify::new());
+    let reading = json!({"jsonrpc": "2.0", "id": 9, "method": "fs/read_text_file", "params": {"sessionId": SESSION, "path": "/etc/hosts"}});
+    let process = [
+        ready(false),
+        turn(2, "One"),
+        vec![
+            Step::Until(between.clone()),
+            Step::Write(permission(json!(8), json!({"toolCallId": "c", "title": "ls"}))),
+            Step::Write(reading.to_string()),
+        ],
+    ]
+    .concat();
+    let (antigravity, given) = scripted(vec![process]);
+    let path = SocketPath::new();
+    client::start_daemon(&path, agents(&antigravity));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
+
+    client.exchange(&mut thread, "First").await;
+    between.notify_one();
+
+    assert_eq!(
+        received(&given, 0, 5).await[3..],
+        [
+            cancelled(json!(8)),
+            json!({"jsonrpc": "2.0", "id": 9, "error": {"code": -32601, "message": "Method not found"}})
+        ]
+    );
+}
+
+/// The protocol lets `agy` answer a call with a result of `null`, as it may answer `session/resume`, which is an
+/// answer like any other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_resumed_with_a_null_result_is_resumed() {
+    let first = [ready(false), turn(2, "One"), vec![Step::Exit]].concat();
+    let second = [
+        vec![Step::Take, Step::Write(initialized(1)), Step::Take, Step::Write(answer(1, Value::Null))],
+        turn(2, "Two"),
+    ]
+    .concat();
+    let (antigravity, given) = scripted(vec![first, second]);
+
+    let thread = conversed(&antigravity, &["First", "Second"]).await;
+
+    assert_eq!(conversation(&thread)[2..], [(UserMessage, "Second", false), (AssistantText, "Two", false)]);
+    assert_eq!(methods(&given, 1), ["initialize", "session/resume", "session/prompt"]);
+}
+
+/// A permission prompt shows what it would allow: what the call's updates said of its input when the request itself
+/// names only the call, or else that Antigravity has not said, and then allowing it takes a deliberate step.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_shows_the_input_its_calls_updates_gave_or_else_says_none_was_given_and_must_be_allowed_deliberately()
+{
+    let call = update(
+        SESSION,
+        json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "Run command", "status": "pending",
+            "rawInput": {"CommandLine": "rm -rf build"}}),
+    );
+    let process = [
+        ready(false),
+        vec![
+            Step::Take,
+            Step::Write(call),
+            Step::Write(permission(json!(4), json!({"toolCallId": "c"}))),
+            Step::Take,
+            Step::Write(permission(json!(5), json!({"toolCallId": "d", "title": "Run command"}))),
+            Step::Take,
+            Step::Write(ended(2, "end_turn")),
+        ],
+    ]
+    .concat();
+    let (antigravity, given) = scripted(vec![process]);
+    let path = SocketPath::new();
+    client::start_daemon(&path, agents(&antigravity));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    for (count, answer) in [(1, Answer::Allow), (2, Answer::Deny)] {
+        let requests = |thread: &Thread| thread.items.iter().filter(|item| item.kind == PermissionRequest).count();
+        client.follow_until(&mut thread, |thread| requests(thread) == count).await;
+        let asked = thread.items.iter().rfind(|item| item.kind == PermissionRequest).unwrap().id;
+        client.send(ClientMessage::Answer { thread: thread.id, item: asked, answer }).await;
+    }
+    client.settle(&mut thread).await;
+
+    let requests: Vec<_> = thread.items.iter().filter(|item| item.kind == PermissionRequest).collect();
+    let shown: Vec<_> = requests
+        .iter()
+        .map(|item| match &item.attachments[..] {
+            [Attachment::Inline { text, .. }] => (text.as_str(), item.request.as_ref().unwrap().deliberate),
+            other => panic!("{other:#?}"),
+        })
+        .collect();
+    assert_eq!(shown, [("CommandLine: rm -rf build", false), ("Antigravity has not said what this would run.", true)]);
+    let sent = given.lock().unwrap()[0].sent.clone();
+    assert_eq!(sent[3]["result"]["outcome"], json!({"outcome": "selected", "optionId": "allow"}));
+}
+
+/// A session Antigravity says at the prompt it no longer has is forgotten, as when it says so at resuming, and the
+/// next message opens a new one in a new `agy`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_lost_at_the_prompt_is_replaced_by_the_next_message() {
+    let first = [ready(false), vec![Step::Take, Step::Write(refusal(2, -32002, "Session not found: s"))]].concat();
+    let second = [ready(false), turn(2, "Two")].concat();
+    let (antigravity, given) = scripted(vec![first, second]);
+
+    let thread = conversed(&antigravity, &["First", "Second"]).await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (Failure, LOST, false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Two", false)
+        ]
+    );
+    assert_eq!(methods(&given, 1), ["initialize", "session/new", "session/prompt"]);
+}
+
+/// Whether an `agy` that said at the prompt it is not signed in would see a sign-in made since in another, the
+/// protocol does not say, so the next message goes to a new one, which resumes the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agy_not_signed_in_at_the_prompt_is_let_go_and_the_next_message_starts_another() {
+    let first = [ready(false), vec![Step::Take, Step::Write(refusal(2, -32000, "Authentication required"))]].concat();
+    let second = [ready(true), turn(2, "Two")].concat();
+    let (antigravity, given) = scripted(vec![first, second]);
+
+    let thread = conversed(&antigravity, &["First", "Second"]).await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (Failure, SIGN_IN, false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Two", false)
+        ]
+    );
+    assert_eq!(methods(&given, 1), ["initialize", "session/resume", "session/prompt"]);
+}
+
+/// A line that is not UTF-8 is passed over by itself, and the turn goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_that_is_not_utf8_is_passed_over_and_the_turn_goes_on() {
+    let process = [
+        ready(false),
+        vec![
+            Step::Take,
+            Step::Bytes(b"\xff\n".to_vec()),
+            Step::Write(chunk(SESSION, "After")),
+            Step::Write(ended(2, "end_turn")),
+        ],
+    ]
+    .concat();
+    let (antigravity, _) = scripted(vec![process]);
+
+    let thread = conversed(&antigravity, &["First"]).await;
+
+    assert_eq!(conversation(&thread), [(UserMessage, "First", false), (AssistantText, "After", false)]);
 }
 
 /// A stand-in for `agy acp`, in POSIX sh, whose way of behaving is its first argument: it opens session "s", and
