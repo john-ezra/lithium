@@ -3,7 +3,7 @@
 //! client that opens the thread late draws what one that watched every event come draws. It knows nothing of other
 //! threads, and says what the user's keys asked of the daemon rather than send it.
 
-use crate::fit::{printable, wrapped, wrapped_within};
+use crate::fit::{columns, cut_end, printable, wrapped, wrapped_within};
 use crate::page;
 use nullcode_protocol::{Answer, Attachment, ClientMessage, Item, ItemId, ItemKind, ItemState, Thread, ThreadEvent};
 use opentui::input::{KeyEvent, KeyEventKind};
@@ -39,6 +39,8 @@ pub struct Conversation {
     showing: bool,
     /// The rows the page gives the conversation and the panel's parts.
     given: page::Rows,
+    /// The terminal's width as the conversation was last drawn for it.
+    width: u16,
     /// The request that asks, as the panel shows it.
     asking: Option<Asking>,
     /// Counts each start of the answer keys' moment, so that only the timer of the latest has them act.
@@ -81,6 +83,7 @@ impl Conversation {
                 reachable,
                 showing: false,
                 given: page::Rows::default(),
+                width: app.size().0,
                 asking: None,
                 arming: 0,
                 theme: app.theme(),
@@ -146,6 +149,11 @@ impl Conversation {
     /// Takes the rows the page gives the conversation, the gap above the panel, and the panel's parts, as `rows`
     /// says, and draws them.
     pub fn fit(&mut self, app: &App, rows: page::Rows) {
+        if self.width != app.size().0 {
+            self.width = app.size().0;
+            let items: Vec<ItemId> = self.thread.items.iter().map(|item| item.id).collect();
+            items.into_iter().for_each(|item| self.draw(app, item));
+        }
         let was = self.in_view();
         self.given = rows;
         self.scroll.height(rows.conversation).visible(rows.conversation > 0);
@@ -295,6 +303,7 @@ impl Conversation {
             }
             None => return,
         };
+        let room = conversation_room(app);
         match body {
             Body::Plain(text) => {
                 text.set_text(item.text.as_str());
@@ -313,14 +322,14 @@ impl Conversation {
                 markdown.streaming(item.state == ItemState::Open);
             }
             Body::Tool(lines) => match open_request_about(thread, id) {
-                Some(request) => lines.show_request(request, asks(request), theme),
+                Some(request) => lines.show_request(app, room, request, asks(request), theme),
                 None => {
                     let (mark, color) = match item.state {
                         ItemState::Open => ("○", theme.muted),
                         ItemState::Complete => ("✓", theme.success),
                         ItemState::Failed => ("✗", theme.error),
                     };
-                    lines.show(mark.fg(color), &item.text, "", false);
+                    lines.show(app, room, mark.fg(color), &item.text, "", false);
                     let color = if item.state == ItemState::Failed { theme.error } else { theme.muted };
                     lines.glance(&item.attachments, color);
                 }
@@ -328,7 +337,7 @@ impl Conversation {
             Body::Request { line, lines } => {
                 let asks = asks(item);
                 line.border_color(if asks { theme.warning } else { theme.muted });
-                lines.show_request(item, asks, theme);
+                lines.show_request(app, room.saturating_sub(QUOTED), item, asks, theme);
             }
         }
         if let Body::Plain(_) | Body::Note(_) | Body::Failure(_) | Body::Markdown(..) = body {
@@ -517,10 +526,15 @@ impl Panel {
     }
 }
 
-/// The columns inside the panel of `app`'s terminal: its width but for the panel's margins, the line down its left
-/// side, and the space on each side of what it holds.
+/// The columns inside the panel of `app`'s terminal: its width but for the panel's margins and what [`quote`] takes.
 fn panel_room(app: &App) -> usize {
-    usize::from(app.size().0).saturating_sub(5)
+    usize::from(app.size().0).saturating_sub(2 + QUOTED)
+}
+
+/// The columns of `app`'s terminal for what the conversation shows: its width but for the margin on its left, and on
+/// its right the scrollbar and the gap before it, kept whether or not the scrollbar shows.
+fn conversation_room(app: &App) -> usize {
+    usize::from(app.size().0).saturating_sub(3)
 }
 
 /// The line of `request` in the panel, which says what it asks.
@@ -595,15 +609,19 @@ struct Lines {
 
 impl Lines {
     fn new(app: &App, column: &View) -> Self {
-        let line = Text::new(app, "");
+        // Cut to its row before it is shown.
+        let line = Text::new(app, "").wrap(WrapMode::None);
         let under = Text::new(app, "").padding_edge(Edge::Left, 2).wrap(WrapMode::None).truncate(true).visible(false);
         column.add(&line).add(&under);
         Self { line, under, muted: app.theme().muted }
     }
 
-    /// Shows `mark`, then `text`, from the tool, then `note`, words of the screen's own, all muted if `muted`.
-    fn show(&self, mark: Span<'static>, text: &str, note: &str, muted: bool) {
-        let rest = format!(" {}{note}", printable(text));
+    /// Shows in a row of `room` columns `mark`, then `text`, from the tool, cut at its end if the row is too short
+    /// for it, then `note`, words of the screen's own, all muted if `muted`.
+    fn show(&self, app: &App, room: usize, mark: Span<'static>, text: &str, note: &str, muted: bool) {
+        // The space after the mark.
+        let beside = room.saturating_sub(columns(app, &mark.content) + 1 + columns(app, note));
+        let rest = format!(" {}{note}", cut_end(app, &printable(text), beside));
         self.line.set_text(vec![mark, if muted { rest.fg(self.muted) } else { rest.into() }]);
     }
 
@@ -614,17 +632,17 @@ impl Lines {
         self.under.visible(!glance.is_empty());
     }
 
-    /// Shows the permission request `request` in the conversation: asking if `asking`, else waiting its turn while
-    /// it is open, and once it has ended, how it was answered.
-    fn show_request(&self, request: &Item, asking: bool, theme: &Theme) {
+    /// Shows the permission request `request` in the conversation, in rows of `room` columns: asking if `asking`,
+    /// else waiting its turn while it is open, and once it has ended, how it was answered.
+    fn show_request(&self, app: &App, room: usize, request: &Item, asking: bool, theme: &Theme) {
         match request.state {
             // The panel shows the rest.
             ItemState::Open if asking => {
-                self.show("?".fg(theme.warning).bold(), &request.text, " · asking", false);
+                self.show(app, room, "?".fg(theme.warning).bold(), &request.text, " · asking", false);
                 self.glance(&[], theme.muted);
             }
             ItemState::Open => {
-                self.show("?".fg(theme.muted), &request.text, " · waits its turn", true);
+                self.show(app, room, "?".fg(theme.muted), &request.text, " · waits its turn", true);
                 self.glance(&[], theme.muted);
             }
             ItemState::Complete | ItemState::Failed => {
@@ -633,7 +651,7 @@ impl Lines {
                     Some(Answer::Deny) => "Denied:",
                     None => "Not answered:",
                 };
-                self.show(answered.fg(theme.muted), &request.text, "", true);
+                self.show(app, room, answered.fg(theme.muted), &request.text, "", true);
                 self.glance(&request.attachments, theme.muted);
             }
         }
@@ -726,6 +744,9 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::Asked { .. } => None,
     }
 }
+
+/// The columns [`quote`] takes beside its child: the line, and a space on each side of the child.
+const QUOTED: usize = 3;
 
 /// `child` set off by a heavy line in `color` down its left side.
 fn quote(app: &App, color: Color, child: &impl Widget) -> View {
@@ -1500,6 +1521,35 @@ mod tests {
 
         assert_eq!(frame.lines().filter(|line| line.contains("xxx")).count(), 1, "{frame}");
         assert!(in_order(&frame, &["✓ Bash cat bundle.min.js", "  xxx", "  second"]), "{frame}");
+    }
+
+    /// A tool call's line takes one row however long it is: what came from the tool is cut at its end, the screen's
+    /// own words after it stay, and the cut follows the terminal's width.
+    #[test]
+    fn a_long_tool_calls_line_shortens_to_one_row_rather_than_wrap() {
+        let (app, _) = showing(30, 30, earlier());
+        let call = "Bash cargo test --workspace --all-targets --locked";
+        for message in [
+            waiting(2, "Run the tests"),
+            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+            started(3, ItemKind::ToolCall, call),
+            started(4, ItemKind::ToolCall, WRITE),
+            asks(5, WRITE, Some(ItemId(4)), false),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+
+        let narrow = settled(&app);
+        app.resize(80, 30);
+        let wide = settled(&app);
+
+        let rows = rows(&narrow);
+        let running = rows.iter().find(|row| row.starts_with("○ Bash cargo")).expect(&narrow);
+        assert!(running.ends_with('…'), "{narrow}");
+        assert!(!narrow.contains("locked"), "the line wrapped:\n{narrow}");
+        let asking = rows.iter().find(|row| row.starts_with("? Write /home/") && row.ends_with("· asking"));
+        assert!(asking.is_some_and(|row| row.contains('…')), "{narrow}");
+        assert!(wide.contains(&format!("○ {call}")) && wide.contains(&format!("? {WRITE} · asking")), "{wide}");
     }
 
     fn stored(media_type: &str, size: u64, preview: Option<&str>) -> Attachment {
