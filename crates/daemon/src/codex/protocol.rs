@@ -129,6 +129,8 @@ fn params<T: DeserializeOwned>(params: Option<&RawValue>) -> Result<T, DecodeErr
 pub enum ClientRequest {
     #[serde(rename = "initialize")]
     Initialize(InitializeParams),
+    #[serde(rename = "account/read")]
+    AccountRead(AccountReadParams),
     #[serde(rename = "thread/start")]
     ThreadStart(ThreadStartParams),
     #[serde(rename = "thread/resume")]
@@ -173,6 +175,14 @@ pub struct InitializeParams {
 pub struct ClientInfo {
     pub name: String,
     pub version: String,
+}
+
+/// Definition `v2/GetAccountParams`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountReadParams {
+    /// Whether Codex is to refresh the sign-in it has, which Null Code never asks, since that would reach OpenAI.
+    pub refresh_token: bool,
 }
 
 /// Definition `v2/AskForApproval`, of which Null Code uses one policy.
@@ -239,6 +249,25 @@ impl InitializeResponse {
     pub fn version(&self) -> Option<&str> {
         let (_, after) = self.user_agent.split_once('/')?;
         after.split_whitespace().next().filter(|version| version.starts_with(|first: char| first.is_ascii_digit()))
+    }
+}
+
+/// Definition `v2/GetAccountResponse`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct AccountResponse {
+    /// The account signed in, of whatever kind, if any is.
+    pub account: Option<Box<RawValue>>,
+    /// Whether the model provider Codex is set up for needs a sign-in to OpenAI.
+    pub requires_openai_auth: bool,
+}
+
+impl AccountResponse {
+    /// Whether Codex has what it needs to take a message: someone signed in, with an API key or an account, or a
+    /// provider that needs no sign-in to OpenAI.
+    pub fn signed_in(&self) -> bool {
+        self.account.is_some() || !self.requires_openai_auth
     }
 }
 
@@ -987,6 +1016,7 @@ mod tests {
             ClientRequest::Initialize(InitializeParams {
                 client_info: ClientInfo { name: "nullcode".to_owned(), version: "0.1.0".to_owned() },
             }),
+            ClientRequest::AccountRead(AccountReadParams { refresh_token: false }),
             ClientRequest::ThreadStart(ThreadStartParams { cwd: "/work".to_owned(), approval_policy: policy }),
             ClientRequest::ThreadResume(ThreadResumeParams {
                 thread_id: thread(),
@@ -1101,6 +1131,11 @@ mod tests {
                 typed::<TurnStartResponse>,
             ),
         ];
+        let account = AccountResponse {
+            account: Some(RawValue::from_string(r#"{"type":"apiKey"}"#.to_owned()).unwrap()),
+            requires_openai_auth: true,
+        };
+        read.push(("v2/GetAccountResponse", value(account), typed::<AccountResponse>));
         for name in ["v2/ThreadStartResponse", "v2/ThreadResumeResponse"] {
             let response = ThreadResponse { thread: ThreadRef { id: "thread".to_owned() } };
             read.push((name, value(response), typed::<ThreadResponse>));

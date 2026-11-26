@@ -47,15 +47,15 @@ fn conversation(thread: &Thread) -> Vec<(ItemKind, &str, bool)> {
 }
 
 /// The lines with which the daemon begins a session with a new app-server, as the request ids it sends them with
-/// say, and starts or resumes `conversation`.
-fn handshake(conversation: Option<&str>) -> [Value; 3] {
+/// say: it asks who is signed in to Codex, and starts or resumes `conversation`.
+fn handshake(conversation: Option<&str>) -> [Value; 4] {
     let loads = match conversation {
         Some(id) => json!({
-            "id": 1, "method": "thread/resume",
+            "id": 2, "method": "thread/resume",
             "params": {"threadId": id, "approvalPolicy": "untrusted", "excludeTurns": true}
         }),
         None => json!({
-            "id": 1, "method": "thread/start", "params": {"cwd": temp_folder(), "approvalPolicy": "untrusted"}
+            "id": 2, "method": "thread/start", "params": {"cwd": temp_folder(), "approvalPolicy": "untrusted"}
         }),
     };
     [
@@ -64,6 +64,7 @@ fn handshake(conversation: Option<&str>) -> [Value; 3] {
             "params": {"clientInfo": {"name": "nullcode", "version": env!("CARGO_PKG_VERSION")}}
         }),
         json!({"method": "initialized"}),
+        json!({"id": 1, "method": "account/read", "params": {"refreshToken": false}}),
         loads,
     ]
 }
@@ -88,6 +89,11 @@ fn launch(conversation: Option<&str>, lines: impl IntoIterator<Item = Value>) ->
     handshake(conversation).into_iter().chain(lines).collect()
 }
 
+/// How Codex 0.172.0 answers who is signed in to it with an API key, as it was seen to answer.
+fn signed_in() -> Value {
+    json!({"account": {"type": "apiKey"}, "userId": null, "requiresOpenaiAuth": true, "workspaceRouting": null})
+}
+
 /// One line an app-server's client sent, and the lines the app-server wrote after it, until the next.
 #[derive(Clone)]
 struct Exchange {
@@ -97,7 +103,8 @@ struct Exchange {
 
 /// A session recorded at the level of the app-server's lines, in T3 Code's format, which Null Code's own recordings
 /// share: for each app-server process, each line its client sent that Null Code also sends, and what the app-server
-/// wrote after it.
+/// wrote after it. A client that did not ask who is signed in to Codex, as Null Code asks first, is taken to have
+/// asked, and Codex to have answered as it does for an API key.
 struct Recording {
     processes: Vec<Vec<Exchange>>,
 }
@@ -152,6 +159,13 @@ impl Recording {
             }
         }
         recording.processes.extend(process);
+        for process in &mut recording.processes {
+            if !process.iter().any(|exchange| exchange.sent["method"] == "account/read") {
+                let asked = json!({"id": "account", "method": "account/read"});
+                let answered = json!({"id": "account", "result": signed_in()});
+                process.insert(2, exchange(asked, [answered]));
+            }
+        }
         recording
     }
 
@@ -266,7 +280,7 @@ async fn a_recorded_turn_replays_as_the_users_message_and_codexs_reply() {
     let prompt = "Respond with the following text: fixture simple ok";
     assert_eq!(conversation(&thread), [(UserMessage, prompt, false), (AssistantText, "fixture simple ok", false)]);
     let conversation = "01a0d5eb-f0c0-7481-a417-5e8871805cbc";
-    assert_eq!(given, [launch(None, [turn_start(2, conversation, prompt)])]);
+    assert_eq!(given, [launch(None, [turn_start(3, conversation, prompt)])]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -285,7 +299,7 @@ async fn recorded_turns_replay_in_one_conversation_of_one_app_server() {
         ]
     );
     let conversation = "01a0d5ed-187d-70c2-b4b6-b6881a68de09";
-    assert_eq!(given, [launch(None, [turn_start(2, conversation, first), turn_start(3, conversation, second)])]);
+    assert_eq!(given, [launch(None, [turn_start(3, conversation, first), turn_start(4, conversation, second)])]);
 }
 
 /// Codex's command shows as a tool call that holds what the command wrote, between the replies that stream around it.
@@ -333,8 +347,8 @@ async fn a_turn_after_the_app_server_exited_starts_another_that_resumes_the_conv
     assert_eq!(
         given,
         [
-            launch(None, [turn_start(2, conversation, &prompts[0])]),
-            launch(Some(conversation), [turn_start(2, conversation, &prompts[1])])
+            launch(None, [turn_start(3, conversation, &prompts[0])]),
+            launch(Some(conversation), [turn_start(3, conversation, &prompts[1])])
         ]
     );
 }
@@ -367,7 +381,7 @@ fn a_thread_reopened_after_the_daemon_stops_resumes_its_codex_conversation() {
     assert_eq!(conversation(&after)[..2], conversation(&before)[..]);
     assert_eq!(conversation(&after)[3].0, AssistantText);
     let conversation = "01a0d5ef-62bd-7c20-861b-0528ff7d86bd";
-    assert_eq!(given.lock().unwrap()[1], launch(Some(conversation), [turn_start(2, conversation, &prompts[1])]));
+    assert_eq!(given.lock().unwrap()[1], launch(Some(conversation), [turn_start(3, conversation, &prompts[1])]));
 }
 
 /// Interrupted as its turn begins, Codex ends the turn as interrupted, which the conversation says the user did.
@@ -391,7 +405,7 @@ async fn a_recorded_turn_the_user_interrupts_ends_as_interrupted() {
     );
     let (conversation, turn) = ("01a0d5ed-3804-72d0-9a3f-929885a11f32", "01a0d5ed-38b3-7a11-9203-bd9650a02764");
     let given = given.lock().unwrap().clone();
-    assert_eq!(given, [launch(None, [turn_start(2, conversation, &prompt), turn_interrupt(3, conversation, turn)])]);
+    assert_eq!(given, [launch(None, [turn_start(3, conversation, &prompt), turn_interrupt(4, conversation, turn)])]);
 }
 
 /// Interrupted while a command it started runs, Codex ends the turn as interrupted without ending the command's item,
@@ -422,11 +436,11 @@ async fn a_recorded_turn_interrupted_while_its_command_runs_ends_the_command_wit
     );
     let (conversation, turn) = ("01a0d60e-f7cc-7a50-bdff-90174e2c3b56", "01a0d60e-f90f-7f23-b6ba-9ca7ee20b5cd");
     let given = given.lock().unwrap().clone();
-    assert_eq!(given, [launch(None, [turn_start(2, conversation, &prompt), turn_interrupt(3, conversation, turn)])]);
+    assert_eq!(given, [launch(None, [turn_start(3, conversation, &prompt), turn_interrupt(4, conversation, turn)])]);
 }
 
 /// The lines of a new app-server's handshake, which load the conversation `conversation`, by the stand-in's id for
-/// it, and a Codex whose version is 0.999.0.
+/// it, and a Codex whose version is 0.999.0, with someone signed in to it.
 fn greeted(resumes: bool) -> Vec<Exchange> {
     let load = if resumes { "thread/resume" } else { "thread/start" };
     vec![
@@ -435,7 +449,8 @@ fn greeted(resumes: bool) -> Vec<Exchange> {
             [json!({"id": 0, "result": {"userAgent": "nullcode/0.999.0 (stand-in)"}})],
         ),
         exchange(json!({"method": "initialized"}), []),
-        exchange(json!({"id": 1, "method": load}), [json!({"id": 1, "result": {"thread": {"id": "conversation"}}})]),
+        exchange(json!({"id": 1, "method": "account/read"}), [json!({"id": 1, "result": signed_in()})]),
+        exchange(json!({"id": 2, "method": load}), [json!({"id": 2, "result": {"thread": {"id": "conversation"}}})]),
     ]
 }
 
@@ -504,7 +519,7 @@ async fn answering(exchanges: Vec<Exchange>, prompts: &[&str], answer: Option<An
         client.send(ClientMessage::Answer { thread: thread.id, item: asked, answer }).await;
         client.settle(&mut thread).await;
     }
-    (thread, played(&given).await[0][3..].to_vec())
+    (thread, played(&given).await[0][4..].to_vec())
 }
 
 /// What each app-server of a [`scripted`] Codex was sent, once the last has played all it was given to play, or has
@@ -524,8 +539,8 @@ async fn played(given: &Mutex<Vec<Vec<Value>>>) -> Vec<Vec<Value>> {
 async fn a_command_the_user_denies_is_declined_and_codex_carries_on() {
     let exchanges = vec![
         exchange(
-            json!({"id": 2, "method": "turn/start"}),
-            [turn_started(2, "turn"), told("item/started", "turn", command("inProgress")), asks_to_run(0, "turn")],
+            json!({"id": 3, "method": "turn/start"}),
+            [turn_started(3, "turn"), told("item/started", "turn", command("inProgress")), asks_to_run(0, "turn")],
         ),
         exchange(decided(0, "decline"), {
             let [replied, completed] = reply("turn", "I left the file alone.");
@@ -551,7 +566,7 @@ async fn a_command_the_user_denies_is_declined_and_codex_carries_on() {
     );
     let [Attachment::Inline { text, .. }] = &request.attachments[..] else { panic!("{request:#?}") };
     assert_eq!(text, "command: /bin/bash -lc 'rm draft.txt'\ncwd: /work\nreason: Removing a file needs your approval.");
-    assert_eq!(given, [turn_start(2, "conversation", "Tidy up"), decided(0, "decline")]);
+    assert_eq!(given, [turn_start(3, "conversation", "Tidy up"), decided(0, "decline")]);
 }
 
 /// Allowed, Codex is granted what it asked for, for this turn alone.
@@ -567,7 +582,7 @@ async fn more_access_the_user_allows_is_granted_as_asked_for_the_turn() {
     });
     let granted = json!({"id": 0, "result": {"permissions": permissions, "scope": "turn"}});
     let exchanges = vec![
-        exchange(json!({"id": 2, "method": "turn/start"}), [turn_started(2, "turn"), asks]),
+        exchange(json!({"id": 3, "method": "turn/start"}), [turn_started(3, "turn"), asks]),
         exchange(granted.clone(), reply("turn", "Fetched.")),
     ];
 
@@ -576,16 +591,16 @@ async fn more_access_the_user_allows_is_granted_as_asked_for_the_turn() {
     let detail =
         "Codex may, for this turn:\n- use the network\ncwd: /work\nreason: Fetching the crate needs the network.";
     assert_eq!(request_shown(&thread), ("Let Codex use the network for this turn", true, detail));
-    assert_eq!(given, [turn_start(2, "conversation", "Fetch it"), granted]);
+    assert_eq!(given, [turn_start(3, "conversation", "Fetch it"), granted]);
 }
 
 /// Codex withdraws a request it no longer waits on, and the request is no longer open to be answered.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_codex_withdraws_fails_and_is_never_answered() {
     let resolved = json!({"method": "serverRequest/resolved", "params": {"threadId": "conversation", "requestId": 0}});
-    let exchanges = vec![exchange(json!({"id": 2, "method": "turn/start"}), {
+    let exchanges = vec![exchange(json!({"id": 3, "method": "turn/start"}), {
         let [replied, completed] = reply("turn", "Done another way.");
-        [turn_started(2, "turn"), told("item/started", "turn", command("inProgress")), asks_to_run(0, "turn"), resolved]
+        [turn_started(3, "turn"), told("item/started", "turn", command("inProgress")), asks_to_run(0, "turn"), resolved]
             .into_iter()
             .chain([told("item/completed", "turn", command("declined")), replied, completed])
     })];
@@ -600,7 +615,7 @@ async fn a_request_codex_withdraws_fails_and_is_never_answered() {
             (AssistantText, "Done another way.", false)
         ]
     );
-    assert_eq!(given, [turn_start(2, "conversation", "Tidy up")]);
+    assert_eq!(given, [turn_start(3, "conversation", "Tidy up")]);
 }
 
 /// Once the user interrupts, Codex is told, and then the request it waits on is declined, since no one can answer it.
@@ -608,11 +623,11 @@ async fn a_request_codex_withdraws_fails_and_is_never_answered() {
 async fn a_request_open_when_the_user_interrupts_is_declined_after_the_interrupt() {
     let exchanges = vec![
         exchange(
-            json!({"id": 2, "method": "turn/start"}),
-            [turn_started(2, "turn"), told("item/started", "turn", command("inProgress")), asks_to_run(0, "turn")],
+            json!({"id": 3, "method": "turn/start"}),
+            [turn_started(3, "turn"), told("item/started", "turn", command("inProgress")), asks_to_run(0, "turn")],
         ),
-        exchange(turn_interrupt(3, "conversation", "turn"), []),
-        exchange(decided(0, "decline"), [json!({"id": 3, "result": {}}), turn_completed("turn", "interrupted")]),
+        exchange(turn_interrupt(4, "conversation", "turn"), []),
+        exchange(decided(0, "decline"), [json!({"id": 4, "result": {}}), turn_completed("turn", "interrupted")]),
     ];
     let given = Arc::new(Mutex::new(Vec::new()));
     let path = SocketPath::new();
@@ -632,10 +647,10 @@ async fn a_request_open_when_the_user_interrupts_is_declined_after_the_interrupt
             (Interruption, "You interrupted this turn.", false)
         ]
     );
-    let given = given.lock().unwrap()[0][3..].to_vec();
+    let given = given.lock().unwrap()[0][4..].to_vec();
     assert_eq!(
         given,
-        [turn_start(2, "conversation", "Tidy up"), turn_interrupt(3, "conversation", "turn"), decided(0, "decline")]
+        [turn_start(3, "conversation", "Tidy up"), turn_interrupt(4, "conversation", "turn"), decided(0, "decline")]
     );
 }
 
@@ -648,14 +663,14 @@ async fn a_request_null_code_does_not_answer_is_refused_and_the_turn_goes_on() {
     });
     let refused = json!({"id": 0, "error": {"code": -32601, "message": "Null Code does not answer this request."}});
     let exchanges = vec![
-        exchange(json!({"id": 2, "method": "turn/start"}), [turn_started(2, "turn"), question]),
+        exchange(json!({"id": 3, "method": "turn/start"}), [turn_started(3, "turn"), question]),
         exchange(refused.clone(), reply("turn", "I will assume yes.")),
     ];
 
     let (thread, given) = answering(exchanges, &["Go"], None).await;
 
     assert_eq!(conversation(&thread)[1..], [(AssistantText, "I will assume yes.", false)]);
-    assert_eq!(given, [turn_start(2, "conversation", "Go"), refused]);
+    assert_eq!(given, [turn_start(3, "conversation", "Go"), refused]);
 }
 
 /// A message Codex will not take fails its turn with Codex's reason, and the app-server, which is well, takes the next.
@@ -663,12 +678,12 @@ async fn a_request_null_code_does_not_answer_is_refused_and_the_turn_goes_on() {
 async fn a_message_codex_will_not_take_fails_with_its_reason_and_the_next_goes_to_the_same_app_server() {
     let exchanges = vec![
         exchange(
-            json!({"id": 2, "method": "turn/start"}),
-            [json!({"id": 2, "error": {"code": -32603, "message": "The thread is busy."}})],
+            json!({"id": 3, "method": "turn/start"}),
+            [json!({"id": 3, "error": {"code": -32603, "message": "The thread is busy."}})],
         ),
-        exchange(json!({"id": 3, "method": "turn/start"}), {
+        exchange(json!({"id": 4, "method": "turn/start"}), {
             let [replied, completed] = reply("turn", "Here.");
-            [turn_started(3, "turn"), replied, completed]
+            [turn_started(4, "turn"), replied, completed]
         }),
     ];
 
@@ -683,7 +698,7 @@ async fn a_message_codex_will_not_take_fails_with_its_reason_and_the_next_goes_t
             (AssistantText, "Here.", false),
         ]
     );
-    assert_eq!(given, [turn_start(2, "conversation", "One"), turn_start(3, "conversation", "Two")]);
+    assert_eq!(given, [turn_start(3, "conversation", "One"), turn_start(4, "conversation", "Two")]);
 }
 
 /// `line`, a notification or request of Codex's, as Codex would write it of the conversation `conversation`.
@@ -706,13 +721,13 @@ fn turn_began(turn: &str) -> Value {
 async fn what_codex_writes_of_the_last_turn_before_naming_the_next_is_not_the_next_turns() {
     let late = json!({"type": "agentMessage", "id": "late", "text": "A late word."});
     let exchanges = vec![
-        exchange(json!({"id": 2, "method": "turn/start"}), {
+        exchange(json!({"id": 3, "method": "turn/start"}), {
             let [replied, completed] = reply("one", "First reply.");
-            [turn_started(2, "one"), replied, completed]
+            [turn_started(3, "one"), replied, completed]
         }),
         exchange(
-            json!({"id": 3, "method": "turn/start"}),
-            [told("item/completed", "one", late), asks_to_run(5, "one"), turn_started(3, "two")],
+            json!({"id": 4, "method": "turn/start"}),
+            [told("item/completed", "one", late), asks_to_run(5, "one"), turn_started(4, "two")],
         ),
         exchange(decided(5, "decline"), reply("two", "Second reply.")),
     ];
@@ -728,7 +743,7 @@ async fn what_codex_writes_of_the_last_turn_before_naming_the_next_is_not_the_ne
             (AssistantText, "Second reply.", false),
         ]
     );
-    let sent = [turn_start(2, "conversation", "One"), turn_start(3, "conversation", "Two"), decided(5, "decline")];
+    let sent = [turn_start(3, "conversation", "One"), turn_start(4, "conversation", "Two"), decided(5, "decline")];
     assert_eq!(given, sent);
 }
 
@@ -736,13 +751,13 @@ async fn what_codex_writes_of_the_last_turn_before_naming_the_next_is_not_the_ne
 /// ends as Codex ends it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_codex_ends_before_answering_turn_start_ends_as_codex_ended_it() {
-    let early = vec![exchange(json!({"id": 2, "method": "turn/start"}), {
+    let early = vec![exchange(json!({"id": 3, "method": "turn/start"}), {
         let [replied, completed] = reply("turn", "Quick.");
-        [replied, completed, turn_started(2, "turn")]
+        [replied, completed, turn_started(3, "turn")]
     })];
-    let named_first = vec![exchange(json!({"id": 2, "method": "turn/start"}), {
+    let named_first = vec![exchange(json!({"id": 3, "method": "turn/start"}), {
         let [replied, completed] = reply("turn", "Quick.");
-        [turn_began("turn"), replied, completed, turn_started(2, "turn")]
+        [turn_began("turn"), replied, completed, turn_started(3, "turn")]
     })];
 
     for exchanges in [early, named_first] {
@@ -761,9 +776,9 @@ async fn what_codex_writes_of_another_conversation_is_not_this_turns() {
     let stray = json!({"type": "agentMessage", "id": "stray", "text": "Not yours."});
     let exchanges = vec![
         exchange(
-            json!({"id": 2, "method": "turn/start"}),
+            json!({"id": 3, "method": "turn/start"}),
             [
-                turn_started(2, "turn"),
+                turn_started(3, "turn"),
                 elsewhere(told("item/completed", "turn", stray)),
                 elsewhere(asks_to_run(4, "turn")),
             ],
@@ -777,31 +792,31 @@ async fn what_codex_writes_of_another_conversation_is_not_this_turns() {
     let (thread, given) = answering(exchanges, &["Go"], None).await;
 
     assert_eq!(conversation(&thread), [(UserMessage, "Go", false), (AssistantText, "Mine.", false)]);
-    assert_eq!(given, [turn_start(2, "conversation", "Go"), decided(4, "decline")]);
+    assert_eq!(given, [turn_start(3, "conversation", "Go"), decided(4, "decline")]);
 }
 
 /// A request Codex made before refusing the message is declined, so that nothing of Codex's waits on it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_made_before_codex_refuses_the_message_is_declined() {
-    let refused = json!({"id": 2, "error": {"code": -32603, "message": "The thread is busy."}});
+    let refused = json!({"id": 3, "error": {"code": -32603, "message": "The thread is busy."}});
     let exchanges = vec![
-        exchange(json!({"id": 2, "method": "turn/start"}), [asks_to_run(0, "turn"), refused]),
+        exchange(json!({"id": 3, "method": "turn/start"}), [asks_to_run(0, "turn"), refused]),
         exchange(decided(0, "decline"), []),
     ];
 
     let (thread, given) = answering(exchanges, &["Go"], None).await;
 
     assert_eq!(conversation(&thread)[1], (Failure, "Codex did not take this message: The thread is busy.", false));
-    assert_eq!(given, [turn_start(2, "conversation", "Go"), decided(0, "decline")]);
+    assert_eq!(given, [turn_start(3, "conversation", "Go"), decided(0, "decline")]);
 }
 
 /// Codex's request `request`, made as its request 0 in a turn after it wrote `before`, and answered with `answered`,
 /// which the user's `answer` sends, or which Null Code sends by itself when it does not put the request to the user.
 /// Returns the thread and what Codex was sent after the turn's start.
 async fn put(before: Vec<Value>, request: Value, answer: Option<Answer>, answered: Value) -> (Thread, Vec<Value>) {
-    let written = [turn_started(2, "turn")].into_iter().chain(before).chain([request]);
+    let written = [turn_started(3, "turn")].into_iter().chain(before).chain([request]);
     let exchanges =
-        vec![exchange(json!({"id": 2, "method": "turn/start"}), written), exchange(answered, reply("turn", "Done."))];
+        vec![exchange(json!({"id": 3, "method": "turn/start"}), written), exchange(answered, reply("turn", "Done."))];
     let (thread, given) = answering(exchanges, &["Go"], answer).await;
     (thread, given[1..].to_vec())
 }
@@ -980,7 +995,7 @@ async fn a_request_null_code_cannot_read_is_refused_and_the_turn_goes_on() {
         r#"{{"id":0,"method":"item/permissions/requestApproval","params":{{"threadId":"conversation","turnId":"turn","itemId":"call","startedAtMs":0,"cwd":"/work","permissions":{{"fileSystem":{{"read":{deep}}}}}}}}}"#
     );
     let refused = json!({"id": 0, "error": {"code": -32602, "message": "Null Code cannot read this request."}});
-    let mut started = exchange(json!({"id": 2, "method": "turn/start"}), [turn_started(2, "turn")]);
+    let mut started = exchange(json!({"id": 3, "method": "turn/start"}), [turn_started(3, "turn")]);
     started.written.push(request);
     let exchanges = vec![started, exchange(refused.clone(), reply("turn", "Done."))];
 
@@ -1014,7 +1029,7 @@ async fn a_recorded_command_the_user_allows_runs() {
     );
     assert_eq!(thread.items[1].text, "**Waiting for write access**\n\n**Attempting the file edit**");
     let conversation = "01a0d604-1f8d-7522-8fe1-371c6626896e";
-    assert_eq!(given, [launch(None, [turn_start(2, conversation, &prompt), decided(0, "accept")])]);
+    assert_eq!(given, [launch(None, [turn_start(3, conversation, &prompt), decided(0, "accept")])]);
 }
 
 /// A recorded request to edit a file shows the change it would make, and allowed, the edit is made.
@@ -1096,12 +1111,12 @@ fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_th
             launch(
                 None,
                 [
-                    turn_start(2, conversation, &prompts[0]),
+                    turn_start(3, conversation, &prompts[0]),
                     decided(0, "accept"),
-                    turn_start(3, conversation, &prompts[1])
+                    turn_start(4, conversation, &prompts[1])
                 ]
             ),
-            launch(Some(conversation), [turn_start(2, conversation, &prompts[2])]),
+            launch(Some(conversation), [turn_start(3, conversation, &prompts[2])]),
         ]
     );
 }
@@ -1122,6 +1137,93 @@ async fn a_recorded_turn_codex_cannot_take_without_a_sign_in_fails_with_what_cod
             false
         )]
     );
+}
+
+/// The exchanges of a new app-server's handshake up to Codex's answer `account` to who is signed in to it, as Codex
+/// 0.999.0.
+fn asked_who(account: Value) -> Vec<Exchange> {
+    vec![
+        exchange(
+            json!({"id": 0, "method": "initialize"}),
+            [json!({"id": 0, "result": {"userAgent": "nullcode/0.999.0 (stand-in)"}})],
+        ),
+        exchange(json!({"method": "initialized"}), []),
+        exchange(json!({"id": 1, "method": "account/read"}), [account]),
+    ]
+}
+
+/// Holds a conversation of one message with a scripted Codex that plays `exchanges`, returning the thread and what
+/// the app-server was sent.
+async fn sent_one(exchanges: Vec<Exchange>) -> (Thread, Vec<Value>) {
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![exchanges], given.clone()));
+    let thread = tokio::time::timeout(Duration::from_secs(10), converse(&path.0, &["Hello"])).await.unwrap();
+    (thread, played(&given).await.remove(0))
+}
+
+/// With nobody signed in to Codex, the message is never handed to Codex, which would send it on to OpenAI unsigned:
+/// the turn fails at once, telling the user how to sign in, and Codex was asked only who is signed in, and asked not
+/// to refresh a sign-in to answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_nobody_signed_in_to_codex_the_message_is_not_sent_and_the_user_is_told_to_sign_in() {
+    let nobody = json!({"id": 1, "result": {"account": null, "userId": null, "requiresOpenaiAuth": true}});
+
+    let (thread, given) = sent_one(asked_who(nobody)).await;
+
+    let why = "This message did not reach Codex. Nobody is signed in to Codex: sign in by running `codex`, then send \
+               this message again.";
+    assert_eq!(conversation(&thread), [(UserMessage, "Hello", false), (Failure, why, false)]);
+    assert_eq!(given[..3], handshake(None)[..3]);
+    assert_eq!(given.len(), 3, "{given:?}");
+}
+
+/// A Codex that cannot say who is signed in to it cannot be followed, so the message is not sent to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_that_cannot_say_who_is_signed_in_to_it_is_not_sent_the_message() {
+    let refused = json!({"id": 1, "error": {"code": -32601, "message": "No such method."}});
+    let garbled = json!({"id": 1, "result": {"account": null}});
+    let versions = "Null Code follows codex-cli 0.172.0, and this is Codex 0.999.0.";
+    let cases = [
+        (refused, format!("Codex did not say whether anyone is signed in to it: No such method. {versions}")),
+        (garbled, format!("Codex said whether anyone is signed in to it in a way Null Code cannot follow. {versions}")),
+    ];
+
+    for (answer, why) in cases {
+        let (thread, given) = sent_one(asked_who(answer)).await;
+
+        let why = format!("This message did not reach Codex. {why}");
+        assert_eq!(conversation(&thread)[1..], [(Failure, why.as_str(), false)]);
+        assert_eq!(given.len(), 3, "{given:?}");
+    }
+}
+
+/// Anyone signed in, with an API key as with a ChatGPT account, or a Codex that needs no sign-in to OpenAI, is sent
+/// the message.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_with_someone_signed_in_or_needing_no_sign_in_is_sent_the_message() {
+    let answers = [
+        json!({"account": {"type": "apiKey"}, "requiresOpenaiAuth": true}),
+        json!({"account": {"type": "chatgpt", "email": null, "planType": "plus"}, "requiresOpenaiAuth": true}),
+        json!({"account": null, "requiresOpenaiAuth": false}),
+    ];
+
+    for answer in answers {
+        let mut exchanges = asked_who(json!({"id": 1, "result": answer}));
+        exchanges.push(exchange(
+            json!({"id": 2, "method": "thread/start"}),
+            [json!({"id": 2, "result": {"thread": {"id": "conversation"}}})],
+        ));
+        exchanges.push(exchange(json!({"id": 3, "method": "turn/start"}), {
+            let [replied, completed] = reply("turn", "Hi.");
+            [turn_started(3, "turn"), replied, completed]
+        }));
+
+        let (thread, given) = sent_one(exchanges).await;
+
+        assert_eq!(conversation(&thread), [(UserMessage, "Hello", false), (AssistantText, "Hi.", false)], "{answer}");
+        assert_eq!(given, launch(None, [turn_start(3, "conversation", "Hello")]));
+    }
 }
 
 /// Replays a recording of one turn in which Codex asked once, answering as `answer`.
@@ -1175,6 +1277,8 @@ while read -r line; do
         else
             printf '{"id":%s,"result":{"userAgent":"nullcode/0.999.0 (stand-in)","codexHome":"/codex"}}\n' "$id"
         fi ;;
+    *'"method":"account/read"'*)
+        printf '{"id":%s,"result":{"account":{"type":"apiKey"},"requiresOpenaiAuth":true}}\n' "$id" ;;
     *'"method":"thread/start"'* | *'"method":"thread/resume"'*)
         printf '{"id":%s,"result":{"thread":{"id":"conversation-1"}}}\n' "$id" ;;
     *'"method":"turn/start"'*)
@@ -1262,7 +1366,7 @@ async fn an_app_server_that_dies_mid_turn_fails_the_turn_saying_why_and_the_next
             (AssistantText, "Partial reply", false),
         ]
     );
-    assert_eq!(sent_to(&launches, 2), launch(Some("conversation-1"), [turn_start(2, "conversation-1", "Second")]));
+    assert_eq!(sent_to(&launches, 2), launch(Some("conversation-1"), [turn_start(3, "conversation-1", "Second")]));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1278,8 +1382,8 @@ async fn an_app_server_that_exits_between_turns_is_started_again_and_resumes_the
             (AssistantText, "Partial reply", false),
         ]
     );
-    assert_eq!(sent_to(&launches, 1), launch(None, [turn_start(2, "conversation-1", "First")]));
-    assert_eq!(sent_to(&launches, 2), launch(Some("conversation-1"), [turn_start(2, "conversation-1", "Second")]));
+    assert_eq!(sent_to(&launches, 1), launch(None, [turn_start(3, "conversation-1", "First")]));
+    assert_eq!(sent_to(&launches, 2), launch(Some("conversation-1"), [turn_start(3, "conversation-1", "Second")]));
 }
 
 /// Null Code never sends a message to Codex twice. An app-server that takes a message and stops before saying it
@@ -1298,8 +1402,8 @@ async fn a_message_an_app_server_took_before_stopping_unanswered_fails_its_turn_
             (AssistantText, "Partial reply", false),
         ]
     );
-    assert_eq!(sent_to(&launches, 1), launch(None, [turn_start(2, "conversation-1", "First")]));
-    assert_eq!(sent_to(&launches, 2), launch(None, [turn_start(2, "conversation-1", "Second")]));
+    assert_eq!(sent_to(&launches, 1), launch(None, [turn_start(3, "conversation-1", "First")]));
+    assert_eq!(sent_to(&launches, 2), launch(None, [turn_start(3, "conversation-1", "Second")]));
 }
 
 /// A `codex` that cannot be followed says why as it starts, and the turn fails at once, saying the message did not
@@ -1385,7 +1489,7 @@ async fn a_message_null_code_cannot_follow_fails_the_turn_naming_both_codexes_an
             (AssistantText, "Partial reply", false),
         ]
     );
-    assert_eq!(sent_to(&launches, 2)[2]["method"], "thread/resume");
+    assert_eq!(sent_to(&launches, 2)[3]["method"], "thread/resume");
 }
 
 /// Codex ends a turn it is interrupted in, and the conversation goes on in the same app-server.
@@ -1412,8 +1516,8 @@ async fn a_turn_codex_ends_once_interrupted_keeps_its_app_server_for_the_next_me
             (AssistantText, "Partial reply", false),
         ]
     );
-    let interrupt = turn_interrupt(3, "conversation-1", "turn-1");
-    let lines = [turn_start(2, "conversation-1", "First"), interrupt, turn_start(4, "conversation-1", "Second")];
+    let interrupt = turn_interrupt(4, "conversation-1", "turn-1");
+    let lines = [turn_start(3, "conversation-1", "First"), interrupt, turn_start(5, "conversation-1", "Second")];
     assert_eq!(sent_to(&launches, 1), launch(None, lines));
 }
 
@@ -1431,7 +1535,7 @@ async fn an_interrupt_before_codex_names_the_turn_reaches_codex_once_it_does() {
     client.settle(&mut thread).await;
 
     assert_eq!(conversation(&thread)[1..], [(Interruption, "You interrupted this turn.", false)]);
-    let lines = [turn_start(2, "conversation-1", "First"), turn_interrupt(3, "conversation-1", "turn-1")];
+    let lines = [turn_start(3, "conversation-1", "First"), turn_interrupt(4, "conversation-1", "turn-1")];
     assert_eq!(sent_to(&launches, 1), launch(None, lines));
 }
 
@@ -1500,10 +1604,10 @@ async fn an_app_server_that_does_not_stop_when_interrupted_is_ended_with_what_it
     );
     assert!(ended, "the app-server's group was left with a process in it");
     assert_eq!(
-        sent_to(&launches, 1)[3..],
-        [turn_start(2, "conversation-1", "First"), turn_interrupt(3, "conversation-1", "turn-1")]
+        sent_to(&launches, 1)[4..],
+        [turn_start(3, "conversation-1", "First"), turn_interrupt(4, "conversation-1", "turn-1")]
     );
-    assert_eq!(sent_to(&launches, 2)[2]["method"], "thread/resume");
+    assert_eq!(sent_to(&launches, 2)[3]["method"], "thread/resume");
 }
 
 /// A daemon that stops ends its app-servers and what they started, and waits for them to be gone.

@@ -17,10 +17,10 @@ use ask::{Asked, Question, Unasked};
 use nullcode_protocol::DecodeError;
 use nullcode_protocol::{Answer, ThreadId};
 use protocol::{
-    AskForApproval, ClientInfo, ClientRequest, INVALID_PARAMS, Incoming, InitializeParams, InitializeResponse,
-    METHOD_NOT_FOUND, Notification, PROTOCOL_ERRORS, RequestId, RpcError, SCHEMA_OF, ServerRequest, ThreadResponse,
-    ThreadResumeParams, ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnStartResponse, Unreadable,
-    UserInput,
+    AccountReadParams, AccountResponse, AskForApproval, ClientInfo, ClientRequest, INVALID_PARAMS, Incoming,
+    InitializeParams, InitializeResponse, METHOD_NOT_FOUND, Notification, PROTOCOL_ERRORS, RequestId, RpcError,
+    SCHEMA_OF, ServerRequest, ThreadResponse, ThreadResumeParams, ThreadStartParams, TurnInterruptParams,
+    TurnStartParams, TurnStartResponse, Unreadable, UserInput,
 };
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
@@ -212,6 +212,10 @@ async fn call<T: DeserializeOwned>(adapter: &mut Adapter, id: i64, request: Clie
     }
 }
 
+/// Why a message is not sent to a Codex nobody is signed in to, and what to do.
+const NOBODY_SIGNED_IN: &str =
+    "Nobody is signed in to Codex: sign in by running `codex`, then send this message again.";
+
 /// How a turn fails whose message did not reach Codex, as `why` says.
 fn unsent(why: impl std::fmt::Display) -> TurnFailed {
     TurnFailed(format!("This message did not reach Codex. {why}"))
@@ -267,6 +271,25 @@ impl Codex {
         })?;
         let version = initialized.version().map(str::to_owned);
         adapter.send(&protocol::initialized());
+        // Asked first, since Codex sends a message on to OpenAI whether or not anyone is signed in.
+        let who = ClientRequest::AccountRead(AccountReadParams { refresh_token: false });
+        let account: AccountResponse = call(&mut adapter, 1, who).await.map_err(|unanswered| {
+            unsent(match unanswered {
+                Unanswered::Refused(error) => format!(
+                    "Codex did not say whether anyone is signed in to it: {} {}",
+                    error.message,
+                    versions(version.as_deref())
+                ),
+                Unanswered::Unreadable => format!(
+                    "Codex said whether anyone is signed in to it in a way Null Code cannot follow. {}",
+                    versions(version.as_deref())
+                ),
+                Unanswered::Stopped(why) => why,
+            })
+        })?;
+        if !account.signed_in() {
+            return Err(unsent(NOBODY_SIGNED_IN));
+        }
         let (request, doing) = match conversation {
             Some(id) => {
                 let params =
@@ -278,7 +301,7 @@ impl Codex {
                 (ClientRequest::ThreadStart(ThreadStartParams { cwd, approval_policy: POLICY }), "start a conversation")
             }
         };
-        let loaded: ThreadResponse = call(&mut adapter, 1, request).await.map_err(|unanswered| {
+        let loaded: ThreadResponse = call(&mut adapter, 2, request).await.map_err(|unanswered| {
             unsent(match unanswered {
                 Unanswered::Refused(error) if PROTOCOL_ERRORS.contains(&error.code) => {
                     format!("Codex could not {doing}: {} {}", error.message, versions(version.as_deref()))
@@ -290,7 +313,7 @@ impl Codex {
                 Unanswered::Stopped(why) => why,
             })
         })?;
-        Ok(Server { adapter, conversation: loaded.thread.id, version, next: 2 })
+        Ok(Server { adapter, conversation: loaded.thread.id, version, next: 3 })
     }
 }
 
