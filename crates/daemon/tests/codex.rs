@@ -180,13 +180,18 @@ impl Recording {
     /// Replays the recording through a daemon, sending its prompts one turn apart, and returns the thread and what
     /// each app-server it started was sent.
     async fn replay(self) -> (Thread, Vec<Vec<Value>>) {
-        let path = SocketPath::new();
         let prompts = self.prompts();
+        self.replay_sending(&prompts.iter().map(String::as_str).collect::<Vec<_>>()).await
+    }
+
+    /// Replays the recording as [`replay`](Self::replay) does, sending `prompts`, as for a recording in which no
+    /// prompt reached Codex.
+    async fn replay_sending(self, prompts: &[&str]) -> (Thread, Vec<Vec<Value>>) {
+        let path = SocketPath::new();
         let given = Arc::new(Mutex::new(Vec::new()));
         start_daemon(&path, scripted(self.processes, given.clone()));
 
-        let prompts: Vec<&str> = prompts.iter().map(String::as_str).collect();
-        let thread = tokio::time::timeout(Duration::from_secs(20), converse(&path.0, &prompts)).await.unwrap();
+        let thread = tokio::time::timeout(Duration::from_secs(20), converse(&path.0, prompts)).await.unwrap();
 
         let given = given.lock().unwrap().clone();
         (thread, given)
@@ -1104,7 +1109,7 @@ fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_th
         "command: /usr/bin/bash -lc \"printf 'hi\\\\n' > note.txt\"\ncwd: /tmp/codex-replay/work\nenvironment: local\nreason: \
          May I create note.txt in the current folder? The sandbox is read-only."
     );
-    let conversation = "01a219e2-cf2d-7902-a0c1-f420c2eafcc8";
+    let conversation = "00000000-0000-7000-8000-000000000001";
     assert_eq!(
         *given.lock().unwrap(),
         [
@@ -1121,11 +1126,28 @@ fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_th
     );
 }
 
-/// With no sign-in, Codex takes the message, retries reaching OpenAI, and fails the turn, which fails with what Codex
-/// said, and the retries it reported on the way are not shown.
+/// Asked by a real Codex with nobody signed in to it, which answers so, the daemon starts no conversation and sends
+/// no message, and the turn fails telling the user to sign in.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_recorded_turn_codex_cannot_take_without_a_sign_in_fails_with_what_codex_said() {
-    let (thread, _) = Recording::read("nullcode/no_sign_in.ndjson").replay().await;
+async fn a_recorded_codex_with_nobody_signed_in_is_sent_no_message() {
+    let recording = Recording::read("nullcode/no_sign_in.ndjson");
+
+    let (thread, given) = recording.replay_sending(&["Reply with exactly: hello"]).await;
+
+    let why = "This message did not reach Codex. Nobody is signed in to Codex: sign in by running `codex`, then send \
+               this message again.";
+    assert_eq!(conversation(&thread)[1..], [(Failure, why, false)]);
+    let methods: Vec<_> =
+        given.iter().map(|sent| sent.iter().map(|line| &line["method"]).collect::<Vec<_>>()).collect();
+    assert_eq!(methods, [["initialize", "initialized", "account/read"]]);
+}
+
+/// Should Codex take a message with no sign-in OpenAI accepts, it retries reaching OpenAI and fails the turn, which
+/// fails with what Codex said, and the retries it reported on the way are not shown. This was recorded with nobody
+/// signed in, before Null Code asked who is; the replay has Codex answer that question as for an API key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_turn_openai_refuses_for_want_of_a_sign_in_fails_with_what_codex_said() {
+    let (thread, _) = Recording::read("nullcode/unauthorized.ndjson").replay().await;
 
     assert_eq!(
         conversation(&thread)[1..],
