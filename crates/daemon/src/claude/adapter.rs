@@ -207,6 +207,22 @@ impl Adapter {
         }
     }
 
+    /// The next line the adapter wrote, which [`line`](Self::line) still returns, or `None` as `line` would return it.
+    pub(crate) async fn peek(&mut self) -> io::Result<Option<&str>> {
+        if self.unread.is_empty() {
+            let Some(line) = self.line().await? else {
+                return Ok(None);
+            };
+            self.unread.push_back(line);
+        }
+        Ok(self.unread.front().map(String::as_str))
+    }
+
+    /// Passes over the line [`peek`](Self::peek) returned.
+    pub(crate) fn skip(&mut self) {
+        self.unread.pop_front();
+    }
+
     /// The lines the adapter has written that [`line`](Self::line) has not yet returned, read without waiting for
     /// more, or `None` if its output has ended after them. `line` still returns each.
     pub(crate) async fn written(&mut self) -> Option<impl Iterator<Item = &str>> {

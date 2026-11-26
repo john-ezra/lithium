@@ -204,6 +204,11 @@ impl Turn {
         self.record.id()
     }
 
+    /// The item that opened the turn: the user's message it answers, or the agent's reason for starting it.
+    pub fn opening(&self) -> ItemId {
+        self.record.running_turn().expect("a turn is running for as long as its agent holds it")
+    }
+
     /// Starts an item that holds `text` so far.
     pub fn start_item(&mut self, kind: ItemKind, text: &str) -> OpenItem {
         let text = text.to_owned();

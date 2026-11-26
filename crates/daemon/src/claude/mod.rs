@@ -9,8 +9,8 @@ mod translate;
 pub use adapter::Adapter;
 use group::Groups;
 
-use crate::agent::{Agent, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture};
-use nullcode_protocol::{Answer, ThreadId};
+use crate::agent::{Agent, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
+use nullcode_protocol::{Answer, ItemId, ThreadId};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::process::Command;
-use translate::{Step, Translator};
+use translate::{Between, Step, Translator};
 
 /// What Claude is told when the user denies it permission.
 const DENIED: &str = "The user denied permission to use this tool.";
@@ -137,7 +137,7 @@ impl Claude {
     /// An agent for a thread whose folder is `folder`, an absolute path that is valid UTF-8, resuming `session`, the
     /// identifier of the thread's session, if it has one.
     pub fn agent(&self, folder: &Path, session: Option<String>) -> ClaudeAgent {
-        ClaudeAgent { claude: self.clone(), folder: folder.to_owned(), session, adapter: None }
+        ClaudeAgent { claude: self.clone(), folder: folder.to_owned(), session, adapter: None, notified: Vec::new() }
     }
 }
 
@@ -162,7 +162,27 @@ pub struct ClaudeAgent {
     session: Option<String>,
     /// The adapter of the last turn, kept only when that turn ended as Claude said it did.
     adapter: Option<Adapter>,
+    /// What Claude has said, since its last turn, of each task of its own that ended, in words for the user.
+    notified: Vec<String>,
 }
+
+/// The identifier the user's message `message` in `thread` is sent to Claude with, by which Claude says which turn
+/// answers it: a UUID of version 8, the version whose maker chooses its bits, made of the two ids, so that no two
+/// messages of a thread, and so of a session, share one. Ids reach neither 2^60 for a thread nor 2^62 for an item,
+/// the bits the UUID has for them.
+fn message_uuid(thread: ThreadId, message: ItemId) -> String {
+    let (thread, message) = (u128::from(thread.0), u128::from(message.0));
+    let uuid = (thread >> 12 & 0xffff_ffff_ffff) << 80
+        | 0x8 << 76
+        | (thread & 0xfff) << 64
+        | 0b10 << 62
+        | message & 0x3fff_ffff_ffff_ffff;
+    let hex = format!("{uuid:032x}");
+    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
+}
+
+/// How a turn Claude starts by itself opens, when Claude has said nothing of why.
+const WOKEN: &str = "Claude started this turn by itself.";
 
 impl ClaudeAgent {
     /// The options for the SDK's `query()`, which the adapter passes on untouched.
@@ -219,11 +239,17 @@ impl ClaudeAgent {
         }
     }
 
-    /// Reports the turn `adapter`'s lines describe, until Claude ends it, which keeps the adapter for the next turn,
-    /// or the adapter fails, passing on the user's interrupt and answers. Until then the adapter is this future's
-    /// alone, so that dropping the future ends it.
-    async fn follow(&mut self, mut adapter: Adapter, turn: &mut Turn) -> Result<(), Unfinished> {
-        let mut translator = Translator::default();
+    /// Reports the turn `adapter`'s lines describe, the one that answers the message sent with the identifier
+    /// `answering`, or else one Claude started by itself, until Claude ends it, which keeps the adapter for the next
+    /// turn, or the adapter fails, passing on the user's interrupt and answers. Until then the adapter is this
+    /// future's alone, so that dropping the future ends it.
+    async fn follow(
+        &mut self,
+        mut adapter: Adapter,
+        turn: &mut Turn,
+        answering: Option<String>,
+    ) -> Result<(), Unfinished> {
+        let mut translator = Translator::answering(answering);
         let mut items: HashMap<_, OpenItem> = HashMap::new();
         // The requests the user has yet to answer: the adapter's id for each, and the input Claude asked to use.
         let mut asked = HashMap::new();
@@ -298,6 +324,8 @@ impl ClaudeAgent {
                             self.session = Some(session);
                         }
                     }
+                    // Nothing of that turn answered the message, which Claude has yet to take up.
+                    Step::OtherTurnEnded => answered = false,
                     Step::TurnEnded(outcome) => {
                         self.adapter = Some(adapter);
                         return outcome.map_err(failed);
@@ -348,14 +376,54 @@ impl Unfinished {
 impl Agent for ClaudeAgent {
     fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
+            // What Claude said of its tasks before a turn is about that turn alone.
+            self.notified.clear();
             let Start::Message(prompt) = start else {
-                return Ok(());
+                // A turn Claude started by itself is read from the adapter that started it, which is kept.
+                let Some(adapter) = self.adapter.take() else {
+                    return Ok(());
+                };
+                return self.follow(adapter, turn, None).await.map_err(|unfinished| unfinished.why);
             };
-            let message =
-                json!({"type": "user", "message": {"role": "user", "content": prompt}, "parent_tool_use_id": null});
-            let thread = turn.thread();
-            let (adapter, kept) = self.deliver(thread, &message).await?;
-            self.follow(adapter, turn).await.map_err(|unfinished| unfinished.reason(kept))
+            let uuid = message_uuid(turn.thread(), turn.opening());
+            let message = json!({
+                "type": "user", "message": {"role": "user", "content": prompt}, "parent_tool_use_id": null, "uuid": uuid
+            });
+            let (adapter, kept) = self.deliver(turn.thread(), &message).await?;
+            self.follow(adapter, turn, Some(uuid)).await.map_err(|unfinished| unfinished.reason(kept))
+        })
+    }
+
+    /// Reads what the kept adapter writes between turns until Claude starts a turn by itself, leaving that turn's
+    /// first line for the turn to read. An adapter that ends or fails meanwhile is dropped, and the next message
+    /// starts another, which resumes the session.
+    fn wake(&mut self) -> WakeFuture<'_> {
+        Box::pin(async move {
+            loop {
+                let Some(adapter) = &mut self.adapter else {
+                    return std::future::pending().await;
+                };
+                let between = match adapter.peek().await {
+                    Ok(Some(line)) => translate::between(line),
+                    Ok(None) | Err(_) => Between::Failed,
+                };
+                match between {
+                    Between::Turn => {
+                        let notified = std::mem::take(&mut self.notified);
+                        return if notified.is_empty() { WOKEN.to_owned() } else { notified.join("\n") };
+                    }
+                    Between::Failed => {
+                        self.adapter = None;
+                        continue;
+                    }
+                    Between::Notified(why) => self.notified.push(why),
+                    Between::Nothing => {}
+                    Between::Unknown(kind) => {
+                        eprintln!("nullcoded: skipped {kind} from Claude's adapter between turns")
+                    }
+                }
+                adapter.skip();
+            }
         })
     }
 }
