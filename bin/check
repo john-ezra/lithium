@@ -2,9 +2,10 @@
 # Checks the repository: formatting, lints with warnings denied, the tests, a conversation through the daemon and
 # the interface in which every system call they make, every path they name, and every address they reach must be
 # allowed, and the Claude adapter against a stand-in for the Agent SDK, which needs neither the SDK installed nor a
-# network. Where a `codex` is on PATH, it also checks that the daemon's types for Codex's protocol still match the
-# schema that codex prints. Where the conversation cannot be observed, as on macOS, that step is skipped: everything
-# else still runs, and the check passes with a last line saying what the programs reach was not observed.
+# network. Where the conversation cannot be observed, as on macOS, that step is skipped: everything else still runs,
+# and the check passes with a last line saying what the programs reach was not observed. It also compares the
+# daemon's types for Codex's protocol with the schema the installed codex prints, which never fails the check, since
+# the same commit must check the same everywhere: one line before the last says how they compare.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -12,17 +13,15 @@ bin/fetch-opentui
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- --deny warnings
 cargo test --workspace --locked
-if command -v codex > /dev/null; then
-    bin/codex-schema --check
-else
-    echo "bin/check: no codex on PATH, so the daemon's types for Codex were not checked against one"
-fi
+codex_schema=$(bin/codex-schema --check 2> /dev/null | tail -n 1)
+[ -n "$codex_schema" ] || codex_schema="bin/check: the comparison with the installed codex ended without a word"
 cargo build --locked --bin nullcoded --bin nullcode
 target=${CARGO_TARGET_DIR:-target}
 reach=0
 cargo run --locked --quiet -p nullcode-reach -- "$target/debug/nullcoded" "$target/debug/nullcode" || reach=$?
 [ "$reach" -eq 0 ] || [ "$reach" -eq 2 ] || exit "$reach"
 node --test adapters/claude/test/
+echo "$codex_schema"
 if [ "$reach" -eq 2 ]; then
     echo "bin/check: passed, but what the programs reach was NOT observed on this system; only Linux checks it"
 else

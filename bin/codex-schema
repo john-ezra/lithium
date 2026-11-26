@@ -4,36 +4,78 @@
 # types for Codex's protocol. Then run the daemon's tests, and set SCHEMA_OF in crates/daemon/src/codex/protocol.rs
 # to the version this names.
 #
-# With --check it writes nothing, and says whether the daemon's types still match what this codex prints, failing if
-# they do not.
-set -eu
+# With --check it writes nothing, and its last line says how the daemon's types compare with what this codex prints:
+# it prints the schema they were checked against, or a different one they still match, and it exits 0; they no
+# longer match it, and it says how on stderr and exits 1; or it could not compare them, and it says why and exits 3.
+#
+# Codex runs with a CODEX_HOME of its own, thrown away after, so that nothing of the user's is read or written, and
+# cargo runs offline, so that it contacts no registry.
+set -u
 cd "$(dirname "$0")/.."
 
 check=no
 [ "${1:-}" = --check ] && check=yes
 schema=crates/daemon/src/codex/schema.json
-version=$(codex --version)
+target=${CARGO_TARGET_DIR:-target}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+mkdir "$work/home"
+CARGO_NET_OFFLINE=true
+export CARGO_NET_OFFLINE
 
-codex app-server generate-json-schema --out "$work/printed" > /dev/null
-cargo run --locked --quiet -p nullcoded --example codex-schema -- "$work/printed" "$version" > "$work/schema.json"
+say() {
+    echo "bin/codex-schema: $*"
+}
+cannot() {
+    if [ "$check" = yes ]; then
+        say "the daemon's types for Codex could not be compared with the installed codex: $*"
+    else
+        say "$schema could not be made from the installed codex: $*"
+    fi
+    exit 3
+}
+codex_alone() {
+    CODEX_HOME="$work/home" codex "$@"
+}
+
+command -v codex > /dev/null || cannot "there is no codex on PATH"
+version=$(codex_alone --version 2> /dev/null) || cannot "codex --version failed"
+if ! codex_alone app-server generate-json-schema --out "$work/printed" > /dev/null 2> "$work/printing"; then
+    codex_alone app-server generate-json-schema --help > /dev/null 2>&1 ||
+        cannot "$version has no app-server schema generator, so it is older than any codex Null Code follows"
+    cannot "$version failed to print its app-server schema"
+fi
+cargo build --offline --locked --quiet -p nullcoded --example codex-schema 2> "$work/building" ||
+    cannot "cargo could not build the tool that picks out the schema"
+"$target/debug/examples/codex-schema" "$work/printed" "$version" > "$work/schema.json" 2> "$work/picking"
+picked=$?
+if [ "$picked" -eq 1 ]; then
+    cat "$work/picking" >&2
+    [ "$check" = yes ] || exit 1
+    say "the daemon's types for Codex no longer match what $version prints; bin/codex-schema --check says how"
+    exit 1
+fi
+[ "$picked" -eq 0 ] || cannot "the tool that picks out the schema failed"
 
 if [ "$check" = no ]; then
     cp "$work/schema.json" "$schema"
-    echo "bin/codex-schema: wrote $schema from $version"
+    say "wrote $schema from $version"
     exit 0
 fi
 if cmp -s "$work/schema.json" "$schema"; then
-    echo "bin/codex-schema: $version prints the schema the daemon's types for Codex were checked against"
+    say "$version prints the schema the daemon's types for Codex were checked against"
     exit 0
 fi
-if NULLCODE_CODEX_SCHEMA="$work/schema.json" cargo test --locked --quiet -p nullcoded --lib \
+cargo test --offline --locked --quiet -p nullcoded --lib --no-run 2> "$work/building" ||
+    cannot "cargo could not build the daemon's tests"
+if NULLCODE_CODEX_SCHEMA="$work/schema.json" cargo test --offline --locked --quiet -p nullcoded --lib \
     codex::protocol::tests::every_message_null_code_speaks_is_held_to_codexs_schema > "$work/test" 2>&1; then
-    echo "bin/codex-schema: $version prints a schema for the messages Null Code speaks that differs from the one" \
-        "its types were checked against, but they still match it; run bin/codex-schema to record it"
+    say "$version prints a different schema for the messages Null Code speaks, which the daemon's types still match;" \
+        "run bin/codex-schema to record it"
     exit 0
 fi
-echo "bin/codex-schema: the daemon's types for Codex no longer match what $version prints:" >&2
+grep -q "the types no longer match Codex's schema" "$work/test" ||
+    cannot "the comparison failed before it could say whether they match"
 sed -n '/the types no longer match/,/^$/p' "$work/test" >&2
+say "the daemon's types for Codex no longer match what $version prints; bin/codex-schema --check says how"
 exit 1
