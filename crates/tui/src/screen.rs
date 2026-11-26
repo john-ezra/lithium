@@ -87,7 +87,7 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
         refusal,
         send: Box::new(send),
     }));
-    screen.borrow().refresh_status(app);
+    screen.borrow_mut().reveal(app);
 
     app.on_message({
         let screen = screen.clone();
@@ -419,14 +419,14 @@ impl Screen {
             self.followed.insert(left.id, left);
         }
         self.message.set_text(draft.unwrap_or_default());
-        self.hide_list(app);
+        self.reveal(app);
     }
 
     /// Shows the list in place of the thread, choosing the first thread that asks the user's permission, if another
     /// does, and else the thread shown.
     fn show_list(&mut self, app: &App) {
         if let Shown::Thread(conversation) = &self.shown {
-            conversation.borrow_mut().cancel(app);
+            conversation.borrow_mut().set_showing(app, false);
         }
         self.list.choose_for(self.shown_id());
         self.page.visible(false);
@@ -435,10 +435,14 @@ impl Screen {
         self.list.draw(app, self.disconnected.is_some());
     }
 
-    fn hide_list(&mut self, app: &App) {
+    /// Shows the page, in the list's place if the list shows, with the conversation on it on screen.
+    fn reveal(&mut self, app: &App) {
         self.wanted = None;
         self.list.view.visible(false);
         self.page.visible(true);
+        if let Shown::Thread(conversation) = &self.shown {
+            conversation.borrow_mut().set_showing(app, true);
+        }
         self.message.focus();
         self.refresh_status(app);
     }
@@ -458,7 +462,7 @@ impl Screen {
             Some(Chosen::New { agent, folder }) => {
                 self.show_page(app, Shown::New(New { agent, folder, stage: Stage::Typing }));
             }
-            Some(Chosen::Back) => self.hide_list(app),
+            Some(Chosen::Back) => self.reveal(app),
             None => {}
         }
         self.list_changed(app);
@@ -468,7 +472,7 @@ impl Screen {
     /// Shows the thread `id`, at once if the screen follows it already, else once the daemon has opened it.
     fn open(&mut self, app: &App, id: ThreadId) {
         if self.shown_id() == Some(id) {
-            return self.hide_list(app);
+            return self.reveal(app);
         }
         if let Some(thread) = self.followed.remove(&id) {
             return self.show_thread(app, thread);
@@ -496,7 +500,7 @@ impl Screen {
                     Shown::New(New { stage: Stage::Starting(first), .. }) => first,
                     _ => unreachable!("a thread starts only from the new thread shown, which shows until it has"),
                 };
-                self.refresh_status(app);
+                self.reveal(app);
                 (self.send)(ClientMessage::Send { thread: id, text: first });
             }
             _ if self.wanted == Some(id) => self.show_thread(app, thread),
@@ -543,6 +547,7 @@ mod tests {
     use crate::testing::*;
     use nullcode_protocol::{Answer, ItemId, ItemKind, ThreadEvent, ThreadState};
     use opentui::testing::TestApp;
+    use std::time::Duration;
 
     #[test]
     fn a_typed_message_goes_to_the_daemon_whole_and_the_box_empties() {
@@ -683,6 +688,56 @@ mod tests {
         assert_eq!(sent_at_once, 1, "an answer key acted the moment the thread showed");
         let allow = ClientMessage::Answer { thread: ThreadId(5), item: ItemId(2), answer: Answer::Allow };
         assert_eq!(sent.borrow()[1..], [allow]);
+    }
+
+    /// A request's answer keys act only once it has been on screen, unchanged, for a moment: time behind the list does
+    /// not count, for a request that came or changed there.
+    #[test]
+    fn a_request_that_comes_while_the_list_shows_is_not_answered_until_it_has_shown_for_a_moment() {
+        let (app, sent) = screen_of_height(30);
+        for message in [waiting(2, "Take notes"), event(ThreadEvent::TurnStarted { message: ItemId(2) })] {
+            app.proxy().send(message).unwrap();
+        }
+        settled(&app);
+        app.press("ctrl+t");
+        for message in [started(3, ItemKind::ToolCall, WRITE), asks(4, WRITE, Some(ItemId(3)), false)] {
+            app.proxy().send(message).unwrap();
+        }
+        settled(&app);
+        app.advance(ARM_AFTER);
+        app.proxy().send(attached(4, inline(INPUT))).unwrap();
+        app.advance(ARM_AFTER);
+        app.press("escape");
+        app.advance(Duration::from_millis(20));
+        app.press("ctrl+y");
+        let sent_early = sent.borrow().clone();
+        app.advance(ARM_AFTER);
+        app.press("ctrl+y");
+
+        assert_eq!(sent_early, [], "a request never seen was answered");
+        let allow = ClientMessage::Answer { thread: THREAD, item: ItemId(4), answer: Answer::Allow };
+        assert_eq!(sent.borrow()[..], [allow]);
+    }
+
+    /// Coming back to a request from the list, whichever way, starts its moment over, though it had shown long
+    /// enough before.
+    #[test]
+    fn coming_back_to_a_request_from_the_list_starts_its_moment_over_whichever_way_it_comes_back() {
+        for back in ["escape", "ctrl+t", "enter"] {
+            let (app, sent) = asked();
+            app.proxy().send(listed(summary(1, PROJECT, "Earlier question", ThreadState::Asking))).unwrap();
+            settled(&app);
+            app.press("ctrl+t");
+            app.press(back);
+            app.press("ctrl+y");
+            let sent_early = sent.borrow().clone();
+            app.advance(ARM_AFTER);
+            app.press("ctrl+y");
+
+            assert_eq!(sent_early, [], "{back} back from the list left the keys acting");
+            let allow = ClientMessage::Answer { thread: THREAD, item: ItemId(4), answer: Answer::Allow };
+            assert_eq!(sent.borrow()[..], [allow], "{back}");
+        }
     }
 
     /// A thread opened once stays followed: going back to it asks the daemon for nothing and shows at once what

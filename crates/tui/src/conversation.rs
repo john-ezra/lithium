@@ -33,6 +33,8 @@ pub struct Conversation {
     thread: Thread,
     /// Whether the daemon can be reached, without which no key asks it for anything.
     reachable: bool,
+    /// Whether the conversation is on screen, which the answer keys' moment counts only while it is.
+    showing: bool,
     /// The request that asks, as the panel shows it.
     asking: Option<Asking>,
     /// Counts each start of the answer keys' moment, so that only the timer of the latest has them act.
@@ -54,8 +56,8 @@ pub struct Conversation {
 
 impl Conversation {
     /// The view of `thread`'s conversation, scrolled to its end, whose keys ask nothing of the daemon unless it is
-    /// `reachable`. Its answer keys act only once the request that asks has shown for a moment, whatever showed
-    /// before.
+    /// `reachable`. It is not yet on screen, as [`Conversation::set_showing`] says it is, and its answer keys act
+    /// only once the request that asks has been on screen for a moment, whatever showed before.
     pub fn new(app: &App, thread: Thread, reachable: bool) -> Rc<RefCell<Self>> {
         let column = View::new(app).column().gap(1);
         let waiting = View::new(app).column().gap(1).visible(false);
@@ -69,6 +71,7 @@ impl Conversation {
                 me: me.clone(),
                 thread,
                 reachable,
+                showing: false,
                 asking: None,
                 arming: 0,
                 theme: app.theme(),
@@ -99,6 +102,21 @@ impl Conversation {
     pub fn lose_daemon(&mut self, app: &App) {
         self.reachable = false;
         self.cancel(app);
+        self.draw_panel(app);
+    }
+
+    /// Takes it that the conversation is on screen, or that something covers it. Its answer keys' moment runs only
+    /// while it is on screen, and starts over each time it comes back, so that the keys never answer a request the
+    /// user has not seen as it stands.
+    pub fn set_showing(&mut self, app: &App, showing: bool) {
+        if self.showing == showing {
+            return;
+        }
+        self.showing = showing;
+        self.arm(app);
+        if let Some(asking) = self.asking.as_mut().filter(|_| !showing) {
+            asking.ready = false;
+        }
         self.draw_panel(app);
     }
 
@@ -291,12 +309,16 @@ impl Conversation {
         self.draw_panel(app);
     }
 
-    /// Starts the answer keys' moment over: they act on the request that asks once [`ARM_AFTER`] has passed.
+    /// Starts the answer keys' moment over: they act on the request that asks once it has been on screen for
+    /// [`ARM_AFTER`].
     fn arm(&mut self, app: &App) {
         if let Some(asking) = &mut self.asking {
             asking.armed = false;
         }
         self.arming += 1;
+        if !self.showing {
+            return;
+        }
         let (me, arming) = (self.me.clone(), self.arming);
         app.set_timeout(ARM_AFTER, move |cx| {
             let Some(screen) = me.upgrade() else { return };
