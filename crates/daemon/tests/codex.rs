@@ -5,7 +5,7 @@ mod client;
 
 use ItemKind::{AssistantText, Interruption, PermissionRequest, Thinking, ToolCall, UserMessage};
 use client::{Client, Run, SocketPath, temp_folder};
-use nullcode_protocol::{Answer, Attachment, ClientMessage, ItemId, ItemKind, ItemState, Thread};
+use nullcode_protocol::{Answer, Attachment, ClientMessage, ItemId, ItemKind, ItemState, Request, Thread};
 use nullcoded::{Adapter, Agents, Codex};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -75,6 +75,10 @@ fn turn_start(id: i64, conversation: &str, text: &str) -> Value {
 
 fn turn_interrupt(id: i64, conversation: &str, turn: &str) -> Value {
     json!({"id": id, "method": "turn/interrupt", "params": {"threadId": conversation, "turnId": turn}})
+}
+
+fn decided(id: i64, decision: &str) -> Value {
+    json!({"id": id, "result": {"decision": decision}})
 }
 
 /// The lines each app-server was sent, as the daemon sent them, after `handshake` and `turns`.
@@ -456,6 +460,24 @@ fn reply(turn: &str, text: &str) -> [Value; 2] {
     [told("item/completed", turn, item), turn_completed(turn, "completed")]
 }
 
+fn command(status: &str) -> Value {
+    json!({
+        "type": "commandExecution", "id": "call", "command": "/bin/bash -lc 'rm draft.txt'", "cwd": "/work",
+        "commandActions": [{"type": "unknown", "command": "rm draft.txt"}], "status": status
+    })
+}
+
+/// Codex asks, as its request `id`, whether it may run the command it has started.
+fn asks_to_run(id: i64, turn: &str) -> Value {
+    json!({
+        "id": id, "method": "item/commandExecution/requestApproval",
+        "params": {
+            "threadId": "conversation", "turnId": turn, "itemId": "call", "command": "/bin/bash -lc 'rm draft.txt'",
+            "cwd": "/work", "reason": "Removing a file needs your approval."
+        }
+    })
+}
+
 /// Holds a conversation with one scripted app-server, which plays `exchanges` after its handshake, answering the
 /// request each prompt's turn makes as `answer` says, and returns the thread and what the app-server was sent after
 /// the handshake.
@@ -480,6 +502,124 @@ async fn answering(exchanges: Vec<Exchange>, prompts: &[&str], answer: Option<An
     (thread, given)
 }
 
+/// The request shows what Codex asked to run, and why; denied, the command never runs and Codex carries on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_the_user_denies_is_declined_and_codex_carries_on() {
+    let exchanges = vec![
+        exchange(
+            json!({"id": 2, "method": "turn/start"}),
+            [turn_started(2, "turn"), told("item/started", "turn", command("inProgress")), asks_to_run(0, "turn")],
+        ),
+        exchange(decided(0, "decline"), {
+            let [replied, completed] = reply("turn", "I left the file alone.");
+            [told("item/completed", "turn", command("declined")), replied, completed]
+        }),
+    ];
+
+    let (thread, given) = answering(exchanges, &["Tidy up"], Some(Answer::Deny)).await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "Tidy up", false),
+            (ToolCall, "Run rm draft.txt", true),
+            (PermissionRequest, "Run rm draft.txt", false),
+            (AssistantText, "I left the file alone.", false),
+        ]
+    );
+    let request = &thread.items[2];
+    assert_eq!(
+        request.request,
+        Some(Request { call: Some(thread.items[1].id), deliberate: false, answer: Some(Answer::Deny) })
+    );
+    let [Attachment::Inline { text, .. }] = &request.attachments[..] else { panic!("{request:#?}") };
+    assert_eq!(text, "command: /bin/bash -lc 'rm draft.txt'\ncwd: /work\nreason: Removing a file needs your approval.");
+    assert_eq!(given, [turn_start(2, "conversation", "Tidy up"), decided(0, "decline")]);
+}
+
+/// Allowed, Codex is granted what it asked for, for this turn alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn more_access_the_user_allows_is_granted_as_asked_for_the_turn() {
+    let permissions = json!({"network": {"enabled": true}});
+    let asks = json!({
+        "id": 0, "method": "item/permissions/requestApproval",
+        "params": {
+            "threadId": "conversation", "turnId": "turn", "itemId": "call", "cwd": "/work",
+            "reason": "Fetching the crate needs the network.", "permissions": permissions
+        }
+    });
+    let granted = json!({"id": 0, "result": {"permissions": permissions, "scope": "turn"}});
+    let exchanges = vec![
+        exchange(json!({"id": 2, "method": "turn/start"}), [turn_started(2, "turn"), asks]),
+        exchange(granted.clone(), reply("turn", "Fetched.")),
+    ];
+
+    let (thread, given) = answering(exchanges, &["Fetch it"], Some(Answer::Allow)).await;
+
+    assert_eq!(conversation(&thread)[1].1, "Fetching the crate needs the network.");
+    assert_eq!(given, [turn_start(2, "conversation", "Fetch it"), granted]);
+}
+
+/// Codex withdraws a request it no longer waits on, and the request is no longer open to be answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_codex_withdraws_fails_and_is_never_answered() {
+    let resolved = json!({"method": "serverRequest/resolved", "params": {"threadId": "conversation", "requestId": 0}});
+    let exchanges = vec![exchange(json!({"id": 2, "method": "turn/start"}), {
+        let [replied, completed] = reply("turn", "Done another way.");
+        [turn_started(2, "turn"), told("item/started", "turn", command("inProgress")), asks_to_run(0, "turn"), resolved]
+            .into_iter()
+            .chain([told("item/completed", "turn", command("declined")), replied, completed])
+    })];
+
+    let (thread, given) = answering(exchanges, &["Tidy up"], None).await;
+
+    assert_eq!(
+        conversation(&thread)[1..],
+        [
+            (ToolCall, "Run rm draft.txt", true),
+            (PermissionRequest, "Run rm draft.txt", true),
+            (AssistantText, "Done another way.", false)
+        ]
+    );
+    assert_eq!(given, [turn_start(2, "conversation", "Tidy up")]);
+}
+
+/// Once the user interrupts, Codex is told, and then the request it waits on is declined, since no one can answer it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_open_when_the_user_interrupts_is_declined_after_the_interrupt() {
+    let exchanges = vec![
+        exchange(
+            json!({"id": 2, "method": "turn/start"}),
+            [turn_started(2, "turn"), told("item/started", "turn", command("inProgress")), asks_to_run(0, "turn")],
+        ),
+        exchange(turn_interrupt(3, "conversation", "turn"), []),
+        exchange(decided(0, "decline"), [json!({"id": 3, "result": {}}), turn_completed("turn", "interrupted")]),
+    ];
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![greeted(false).into_iter().chain(exchanges).collect()], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: "Tidy up".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+
+    assert_eq!(
+        conversation(&thread)[1..],
+        [
+            (ToolCall, "Run rm draft.txt", true),
+            (PermissionRequest, "Run rm draft.txt", true),
+            (Interruption, "You interrupted this turn.", false)
+        ]
+    );
+    let given = given.lock().unwrap()[0][3..].to_vec();
+    assert_eq!(
+        given,
+        [turn_start(2, "conversation", "Tidy up"), turn_interrupt(3, "conversation", "turn"), decided(0, "decline")]
+    );
+}
+
 /// A request Null Code cannot put to the user is refused in JSON-RPC's own terms, and the turn goes on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_null_code_does_not_answer_is_refused_and_the_turn_goes_on() {
@@ -497,4 +637,64 @@ async fn a_request_null_code_does_not_answer_is_refused_and_the_turn_goes_on() {
 
     assert_eq!(conversation(&thread)[1..], [(AssistantText, "I will assume yes.", false)]);
     assert_eq!(given, [turn_start(2, "conversation", "Go"), refused]);
+}
+
+/// A recorded request to run a command shows the command it is about, and allowed, the command runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_command_the_user_allows_runs() {
+    let recording = Recording::read("t3code/tool_call_read_only_on_request/codex_transcript.ndjson");
+    let prompt = recording.prompts().remove(0);
+    let (thread, given) = answering_recorded(recording, Answer::Allow).await;
+
+    let command = "Run printf '%s' 'codex app-server approval fixture' > .codex-probe-write-action.txt";
+    let kinds: Vec<_> =
+        conversation(&thread).iter().map(|(kind, text, failed)| (*kind, *failed, *text == command)).collect();
+    assert_eq!(
+        kinds,
+        [
+            (UserMessage, false, false),
+            (Thinking, false, false),
+            (AssistantText, false, false),
+            (ToolCall, false, true),
+            (PermissionRequest, false, true),
+            (AssistantText, false, false),
+        ],
+        "{thread:#?}"
+    );
+    assert_eq!(thread.items[1].text, "**Waiting for write access**\n\n**Attempting the file edit**");
+    let conversation = "01a0d604-1f8d-7522-8fe1-371c6626896e";
+    assert_eq!(given, [launch(None, [turn_start(2, conversation, &prompt), decided(0, "accept")])]);
+}
+
+/// A recorded request to edit a file shows the change it would make, and allowed, the edit is made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_edit_the_user_allows_shows_the_change_and_is_made() {
+    let recording = Recording::read("t3code/tool_call_restricted_granular/codex_transcript.ndjson");
+    let (thread, given) = answering_recorded(recording, Answer::Allow).await;
+
+    let edit = "Edit /home/replay-user/t3code/packages/effect-codex-app-server/.codex-probe-write-action.txt";
+    let calls: Vec<_> =
+        conversation(&thread).into_iter().filter(|(kind, ..)| [ToolCall, PermissionRequest].contains(kind)).collect();
+    assert_eq!(calls, [(ToolCall, edit, false), (PermissionRequest, edit, false)]);
+    let request = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap();
+    let [Attachment::Inline { text, .. }] = &request.attachments[..] else { panic!("{request:#?}") };
+    assert_eq!(text, &format!("{}\ncodex app-server approval fixture.\n", &edit["Edit ".len()..]));
+    assert_eq!(given[0].last(), Some(&decided(0, "accept")));
+}
+
+/// Replays a recording of one turn in which Codex asked once, answering as `answer`.
+async fn answering_recorded(recording: Recording, answer: Answer) -> (Thread, Vec<Vec<Value>>) {
+    let prompt = recording.prompts().remove(0);
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(recording.processes, given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: prompt }).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
+    let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().id;
+    client.send(ClientMessage::Answer { thread: thread.id, item: asked, answer }).await;
+    client.settle(&mut thread).await;
+    let given = given.lock().unwrap().clone();
+    (thread, given)
 }

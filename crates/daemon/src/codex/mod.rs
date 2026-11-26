@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::process::Command;
-use translate::{Step, Translator};
+use translate::{Step, Translator, first_line};
 
 /// Codex asks before running anything it does not know to be safe, and before every edit, and the user answers.
 const POLICY: AskForApproval = AskForApproval::Untrusted;
@@ -296,6 +296,9 @@ struct Following<'t> {
     started: RequestId,
     translator: Translator,
     items: HashMap<String, OpenItem>,
+    /// The requests put to the user that Codex waits on, by Codex's id for each: the request's item, and what it
+    /// asks.
+    asked: HashMap<RequestId, (OpenItem, Asked)>,
     interrupted: bool,
     /// The id of the request that interrupted the turn, once sent.
     interrupt: Option<RequestId>,
@@ -309,8 +312,8 @@ struct Followed {
 }
 
 impl Following<'_> {
-    /// Follows the turn until Codex ends it or the app-server fails, passing on the user's interrupt, and keeping
-    /// `conversation` once Codex has taken the message.
+    /// Follows the turn until Codex ends it or the app-server fails, passing on the user's interrupt and answers,
+    /// and keeping `conversation`, once Codex has taken the message.
     async fn run(mut self, conversation: &mut Option<String>) -> Followed {
         loop {
             let line = tokio::select! {
@@ -357,8 +360,7 @@ impl Following<'_> {
                     eprintln!("nullcoded: Codex refused to interrupt a turn");
                 }
                 Ok(Incoming::Response { .. }) => {}
-                // Null Code puts no request of Codex's to the user yet.
-                Ok(Incoming::Request { id, request }) => turn_away(&mut self.server.adapter, &id, &request),
+                Ok(Incoming::Request { id, request }) => self.ask(id, request).await,
                 Err(_) => return self.unfollowable(),
             }
         }
@@ -370,13 +372,25 @@ impl Following<'_> {
         Followed { server: None, outcome: Err(TurnFailed(why)) }
     }
 
-    /// Passes on what the user did.
+    /// Passes on what the user did. Once the user has interrupted, the requests still open can no longer be answered,
+    /// and are denied.
     fn act(&mut self, action: FromUser) {
-        if let FromUser::Interrupt = action {
-            self.interrupted = true;
-            if let Some(turn) = self.translator.turn() {
-                let turn = turn.to_owned();
-                self.interrupt = Some(self.server.interrupt(&turn));
+        match action {
+            FromUser::Interrupt => {
+                self.interrupted = true;
+                if let Some(turn) = self.translator.turn() {
+                    let turn = turn.to_owned();
+                    self.interrupt = Some(self.server.interrupt(&turn));
+                }
+                for (id, (_, asked)) in self.asked.drain() {
+                    self.server.adapter.send(&protocol::answer(&id, &asked.result(Answer::Deny)));
+                }
+            }
+            FromUser::Answer { request, answer } => {
+                let answered = self.asked.iter().find(|(_, (item, _))| item.id() == request).map(|(id, _)| id.clone());
+                if let Some((id, (_, asked))) = answered.and_then(|id| self.asked.remove_entry(&id)) {
+                    self.server.adapter.send(&protocol::answer(&id, &asked.result(answer)));
+                }
             }
         }
     }
@@ -408,10 +422,80 @@ impl Following<'_> {
                     self.turn.fail(item);
                 }
             }
-            Step::Resolved(_) => {}
-            Step::Ended(outcome) => return Some(outcome.map_err(TurnFailed)),
+            // Codex has moved on without the answer, so the request is no longer open.
+            Step::Resolved(id) => {
+                if let Some((item, _)) = self.asked.remove(&id) {
+                    self.turn.fail(item);
+                }
+            }
+            Step::Ended(outcome) => {
+                // Codex has resolved every request of the turn by now; any still open is answered all the same, so
+                // that nothing of Codex's could wait on it.
+                for (id, (_, asked)) in self.asked.drain() {
+                    eprintln!("nullcoded: denied a request still open when Codex's turn ended");
+                    self.server.adapter.send(&protocol::answer(&id, &asked.result(Answer::Deny)));
+                }
+                return Some(outcome.map_err(TurnFailed));
+            }
         }
         None
+    }
+
+    /// Puts Codex's request `id` to the user, or turns it away: one Null Code does not answer, one about another
+    /// turn, and any once the user has interrupted the turn.
+    async fn ask(&mut self, id: RequestId, request: ServerRequest) {
+        let Some((call, text, detail)) = self.question(&request) else {
+            return turn_away(&mut self.server.adapter, &id, &request);
+        };
+        let Some(asked) = Asked::of(&request).filter(|_| !self.interrupted) else {
+            return turn_away(&mut self.server.adapter, &id, &request);
+        };
+        let detail = detail.join("\n");
+        let call = self.items.get(&call);
+        let item = self.turn.ask(&text, call, false, (!detail.is_empty()).then_some(detail.as_str())).await;
+        self.asked.insert(id, (item, asked));
+    }
+
+    /// What the user is asked of `request`: the tool call it is about, by Codex's id for it, the request in one line,
+    /// and the lines that give it whole; or `None` for a request that is not of this turn, or not put to the user.
+    fn question(&self, request: &ServerRequest) -> Option<(String, String, Vec<String>)> {
+        let ours = |turn: &str| self.translator.turn().is_none_or(|ours| ours == turn);
+        let reason = |reason: &Option<String>| reason.iter().map(|reason| format!("reason: {reason}")).collect();
+        Some(match request {
+            ServerRequest::CommandApproval(asked) if ours(&asked.turn_id) => {
+                let text = match (self.translator.call(&asked.item_id), &asked.command) {
+                    (Some((title, _)), _) => title.to_owned(),
+                    (None, Some(command)) => format!("Run {}", first_line(command)),
+                    (None, None) => "Run a command".to_owned(),
+                };
+                let mut detail: Vec<String> = [("command", &asked.command), ("cwd", &asked.cwd)]
+                    .into_iter()
+                    .filter_map(|(name, value)| Some(format!("{name}: {}", value.as_ref()?)))
+                    .collect();
+                detail.extend::<Vec<_>>(reason(&asked.reason));
+                (asked.item_id.clone(), text, detail)
+            }
+            ServerRequest::FileChangeApproval(asked) if ours(&asked.turn_id) => {
+                let (text, mut detail) = match self.translator.call(&asked.item_id) {
+                    Some((title, changes)) => (title.to_owned(), changes.to_vec()),
+                    None => ("Edit files".to_owned(), Vec::new()),
+                };
+                detail.extend::<Vec<_>>(reason(&asked.reason));
+                (asked.item_id.clone(), text, detail)
+            }
+            ServerRequest::PermissionsApproval(asked) if ours(&asked.turn_id) => {
+                let text = asked.reason.as_deref().map_or("Give Codex more access".to_owned(), first_line);
+                let granted: Value = serde_json::from_str(asked.permissions.get()).expect("read as JSON");
+                let mut detail = vec![format!("permissions: {granted:#}")];
+                detail.extend::<Vec<_>>(reason(&asked.reason));
+                (asked.item_id.clone(), text, detail)
+            }
+            ServerRequest::Other => return None,
+            _ => {
+                eprintln!("nullcoded: denied a request of Codex's about another turn");
+                return None;
+            }
+        })
     }
 }
 
@@ -437,6 +521,7 @@ impl Agent for CodexAgent {
                 started,
                 translator: Translator::default(),
                 items: HashMap::new(),
+                asked: HashMap::new(),
                 interrupted: false,
                 interrupt: None,
             };
