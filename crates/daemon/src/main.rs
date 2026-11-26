@@ -1,7 +1,12 @@
 use nullcode_protocol::{local_socket_path, log_panics_by_place_only};
 use nullcoded::{Agents, Claude, LocalSocket, Store, TestAgent, serve, state_directory};
 use std::process::ExitCode;
+use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
+
+/// The longest a daemon that is stopping waits for its agents to end what they started. Each ending is bounded on its
+/// own, well within this; this bounds whatever no one foresaw.
+const STOPPED_WITHIN: Duration = Duration::from_secs(10);
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -41,7 +46,11 @@ async fn main() -> ExitCode {
         _ = terminate.recv() => {}
     }
     store.close();
-    claude.stop().await;
+    if tokio::time::timeout(STOPPED_WITHIN, claude.stop()).await.is_err() {
+        eprintln!("nullcoded: stopped without waiting any longer for its agents to end what they started");
+        // Returning would wait for the runtime's tasks, which are what has not ended.
+        std::process::exit(1);
+    }
     eprintln!("nullcoded: stopped");
     ExitCode::SUCCESS
 }

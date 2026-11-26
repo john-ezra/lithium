@@ -17,6 +17,7 @@ use std::ffi::OsString;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use tokio::process::Command;
 use translate::{Step, Translator};
@@ -36,11 +37,14 @@ const ADAPTER_ENVIRONMENT: &[&str] = &[
     "PATH",
 ];
 
+/// Starts an adapter for a thread.
+type Launch = dyn Fn(ThreadId) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>> + Send + Sync;
+
 /// How the daemon reaches Claude: how it starts an adapter for a thread, which `claude` program the SDK drives, and
 /// the environment `claude` runs in, if the adapter is not to hand it its own.
 #[derive(Clone)]
 pub struct Claude {
-    launch: Arc<dyn Fn(ThreadId) -> io::Result<Adapter> + Send + Sync>,
+    launch: Arc<Launch>,
     program: Option<String>,
     environment: Option<Map<String, Value>>,
     groups: Groups,
@@ -50,7 +54,11 @@ impl Claude {
     /// Reaches Claude through the adapters `launch` makes, each driving `program`, or the SDK's own copy of
     /// `claude` if there is none, in the environment the adapter has.
     pub fn new(launch: impl Fn() -> io::Result<Adapter> + Send + Sync + 'static, program: Option<String>) -> Self {
-        Self { launch: Arc::new(move |_| launch()), program, environment: None, groups: Groups::default() }
+        let launch = move |_| -> Pin<Box<dyn Future<Output = _> + Send>> {
+            let adapter = launch();
+            Box::pin(async { adapter })
+        };
+        Self { launch: Arc::new(launch), program, environment: None, groups: Groups::default() }
     }
 
     /// Reaches Claude through adapter processes, each started from the command `command` makes with only the
@@ -70,7 +78,11 @@ impl Claude {
         let groups = Groups::default();
         let launch = {
             let groups = groups.clone();
-            move |thread| Adapter::spawn(command().env_clear().envs(adapters.iter().cloned()), thread, &groups)
+            move |thread| -> Pin<Box<dyn Future<Output = _> + Send>> {
+                let (mut command, groups) = (command(), groups.clone());
+                command.env_clear().envs(adapters.iter().cloned());
+                Box::pin(async move { Adapter::spawn(&mut command, thread, &groups).await })
+            }
         };
         // As Node reads an environment that is not UTF-8.
         let claudes =
@@ -78,9 +90,9 @@ impl Claude {
         Self { launch: Arc::new(launch), program, environment: Some(claudes.collect()), groups }
     }
 
-    /// Ends every adapter this Claude started that is still running, and everything those started, asking them
-    /// first, and returns once they and every adapter already being ended have. A daemon that stops waits for it, so
-    /// that nothing outlives it.
+    /// Starts no more adapters, and ends every adapter this Claude started that is still running, and everything
+    /// those started, asking them first, and returns once they and every adapter already being ended have. A daemon
+    /// that stops waits for it, so that nothing outlives it.
     pub async fn stop(&self) {
         self.groups.stop().await;
     }
@@ -163,6 +175,7 @@ impl ClaudeAgent {
             return Ok((adapter, true));
         }
         let mut adapter = (self.claude.launch)(thread)
+            .await
             .map_err(|error| TurnFailed(format!("Claude's adapter would not start: {error}")))?;
         let options = self.options();
         match async {
@@ -333,7 +346,7 @@ mod tests {
     async fn an_adapter_sees_only_its_own_variables_and_claude_is_given_them_all() {
         let claude = printing_its_environment();
 
-        let mut adapter = (claude.launch)(ThreadId(1)).unwrap();
+        let mut adapter = (claude.launch)(ThreadId(1)).await.unwrap();
         let mut names = Vec::new();
         while let Some(line) = adapter.line().await.unwrap() {
             names.push(line.split_once('=').map_or(line.clone(), |(name, _)| name.to_owned()));

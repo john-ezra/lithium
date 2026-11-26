@@ -561,14 +561,34 @@ async fn an_adapter_that_does_not_stop_when_interrupted_is_ended_and_the_next_me
 }
 
 /// The group of a [`STAND_IN`] process that records its options in `launches`, and the process it started to
-/// outlive it.
-fn started_by(launches: &Path) -> (libc::pid_t, libc::pid_t) {
+/// outlive it, which go with the test however it ends.
+fn started_by(launches: &Path) -> Started {
     let file = format!("{}.child", launches.display());
     let ids = std::fs::read_to_string(file).unwrap();
     let [group, child] = ids.split_whitespace().map(|id| id.parse().unwrap()).collect::<Vec<_>>()[..] else {
         panic!("not two ids: {ids:?}");
     };
-    (group, child)
+    Started { group, child }
+}
+
+/// The group of a [`STAND_IN`] process and the process it started, which are killed with whatever is still in the
+/// process's group once the test is over, so that a test that fails leaves nothing behind.
+struct Started {
+    group: libc::pid_t,
+    child: libc::pid_t,
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        // SAFETY: getpgid and kill take integers and touch no memory.
+        unsafe {
+            let group = libc::getpgid(self.child);
+            // Only a process still in a group the test made is one of the test's, whatever has reused an id since.
+            if group == self.group || group == self.child {
+                libc::kill(-group, libc::SIGKILL);
+            }
+        }
+    }
 }
 
 /// Whether the process group `group` has no process left in it within ten seconds. The daemon reaps an adapter
@@ -607,7 +627,8 @@ async fn an_adapter_ended_for_not_stopping_ends_with_the_processes_it_started() 
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
     client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
-    let (group, child) = started_by(&launches);
+    let started = started_by(&launches);
+    let (group, child) = (started.group, started.child);
 
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
@@ -626,7 +647,8 @@ async fn an_adapter_ended_for_not_stopping_is_asked_first_so_claude_can_end_what
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
     client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
-    let (group, apart) = started_by(&launches);
+    let started = started_by(&launches);
+    let (group, apart) = (started.group, started.child);
 
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
@@ -644,7 +666,8 @@ async fn an_adapter_that_will_not_end_when_asked_is_made_to() {
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
     client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
-    let (group, child) = started_by(&launches);
+    let started = started_by(&launches);
+    let (group, child) = (started.group, started.child);
 
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
@@ -663,7 +686,8 @@ async fn an_adapter_that_stops_mid_turn_takes_the_processes_it_started_with_it()
     let (thread, _) = converse(&path.0, &["First".to_owned()]).await;
 
     assert_eq!(conversation(&thread)[2].0, Failure);
-    let (group, child) = started_by(&launches);
+    let started = started_by(&launches);
+    let (group, child) = (started.group, started.child);
     assert!(gone(child).await, "the process the adapter started outlived it");
     assert!(emptied(group).await, "the adapter's group was left with a process in it");
     // Until the adapter is reaped no other group can take its group's id, so the signal cannot reach a stranger.
@@ -683,7 +707,8 @@ async fn an_adapter_that_exits_while_what_it_started_holds_its_output_fails_the_
 
     let (thread, _) = conversed.expect("the turn never ended");
     assert_eq!(conversation(&thread)[2].0, Failure);
-    let (group, child) = started_by(&launches);
+    let started = started_by(&launches);
+    let (group, child) = (started.group, started.child);
     assert!(gone(child).await, "the process the adapter started outlived it");
     assert!(emptied(group).await, "the adapter's group was left with a process in it");
 }
@@ -706,13 +731,146 @@ fn a_daemon_that_stops_ends_its_adapters_and_the_processes_they_started() {
         client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
         client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     });
-    let (group, apart) = started_by(&launches);
+    let started = started_by(&launches);
+    let (group, apart) = (started.group, started.child);
 
     running.stop_after(claude.stop());
 
     let checking = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
     assert!(checking.block_on(gone(apart)), "the command run in a group of its own outlived the daemon");
     assert!(checking.block_on(emptied(group)), "the adapter's group was left with a process in it");
+}
+
+/// Sends the first message to a thread on Claude, and waits until its adapter has replied in part.
+async fn partly_replied(path: &Path) -> (Client, Thread) {
+    let (mut client, mut thread) = Client::with_thread(path, "claude", &temp_folder()).await;
+    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
+    (client, thread)
+}
+
+/// An adapter stopped, as by a debugger or a terminal's suspend, has not exited: it is left to be continued, and
+/// the turn it is in goes on when it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_that_is_stopped_is_not_taken_for_one_that_has_exited() {
+    let path = SocketPath::new();
+    let launches: PathBuf = path.0.with_file_name("launches");
+    start_daemon(&path, stand_in(&launches, "pauses"));
+    let (mut client, mut thread) = partly_replied(&path.0).await;
+    let started = started_by(&launches);
+
+    // SAFETY: kill takes integers and touches no memory, and the stand-in is the test's own.
+    unsafe { libc::kill(started.group, libc::SIGSTOP) };
+    let stopped = tokio::time::timeout(Duration::from_secs(1), client.message()).await;
+    std::fs::write(format!("{}.go", launches.display()), "").unwrap();
+    // SAFETY: as above.
+    unsafe { libc::kill(started.group, libc::SIGCONT) };
+    client.settle(&mut thread).await;
+
+    assert!(stopped.is_err(), "the daemon acted on a stopped adapter: {stopped:?}");
+    assert_eq!(conversation(&thread)[1..], [(AssistantText, "Partial reply", false)]);
+}
+
+/// A thread's session has one adapter at a time: one that is ending is gone, with everything in its group, before
+/// the next starts and resumes the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_threads_next_adapter_starts_only_once_the_last_ones_group_is_gone() {
+    let path = SocketPath::new();
+    let launches: PathBuf = path.0.with_file_name("launches");
+    start_daemon(&path, stand_in(&launches, "ignores"));
+    let (mut client, mut thread) = partly_replied(&path.0).await;
+    let _started = started_by(&launches);
+
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+    client.exchange(&mut thread, "Second").await;
+
+    let before = std::fs::read_to_string(format!("{}.before", launches.display())).unwrap();
+    assert_eq!(before.trim(), "gone", "the next adapter started while the last one's group was left");
+    assert_eq!(conversation(&thread)[3..], [(UserMessage, "Second", false), (AssistantText, "Partial reply", false)]);
+}
+
+/// A daemon that is stopping keeps its state until its adapters are gone, so that a daemon started in its place
+/// cannot start another adapter for a session while the last is still ending.
+#[test]
+fn a_daemon_that_is_stopping_keeps_its_state_until_its_adapters_are_gone() {
+    let path = SocketPath::new();
+    let launches = path.0.with_file_name("launches");
+    let claude = stand_in(&launches, "ignores");
+    let running = Run::start(
+        &path,
+        Agents::new().register("claude", {
+            let claude = claude.clone();
+            move |folder, kept| Box::new(claude.agent(folder, kept))
+        }),
+    );
+    running.block_on(partly_replied(&path.0));
+    let started = started_by(&launches);
+
+    let (state, group) = (path.state(), started.group);
+    let while_ending = running.stop_after(async move {
+        let opened = nullcoded::Store::open(&state).map(drop);
+        claude.stop().await;
+        (opened, emptied(group).await)
+    });
+
+    let (opened, emptied) = while_ending;
+    assert_eq!(opened.err().map(|error| error.kind()), Some(io::ErrorKind::WouldBlock), "the state was given up");
+    assert!(emptied, "the adapter's group was left with a process in it");
+    assert!(nullcoded::Store::open(&path.state()).is_ok(), "the daemon kept its state once it had stopped");
+}
+
+/// Once Claude is stopping, no adapter starts, so none outlives the daemon.
+#[tokio::test(flavor = "multi_thread")]
+async fn once_claude_is_stopping_no_adapter_starts() {
+    let path = SocketPath::new();
+    let launches: PathBuf = path.0.with_file_name("launches");
+    let claude = stand_in(&launches, "lasts");
+    start_daemon(&path, claude.clone());
+
+    claude.stop().await;
+    let (thread, _) = converse(&path.0, &["First".to_owned()]).await;
+
+    assert!(!launches.exists(), "an adapter started after Claude stopped");
+    assert_eq!(conversation(&thread)[1].0, Failure);
+}
+
+/// An adapter is asked to end once, however many reasons it is ended for, so that it is given the whole of its time
+/// to end what it runs, and nothing cuts that short.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_being_ended_is_asked_to_end_once_even_as_claude_stops() {
+    let path = SocketPath::new();
+    let launches: PathBuf = path.0.with_file_name("launches");
+    let claude = stand_in(&launches, "lingers");
+    start_daemon(&path, claude.clone());
+    let (_client, _thread) = partly_replied(&path.0).await;
+    let started = started_by(&launches);
+    let asked = PathBuf::from(format!("{}.asked", launches.display()));
+    while !asked.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    claude.stop().await;
+
+    assert!(gone(started.child).await, "the process the adapter started outlived it");
+    assert_eq!(std::fs::read_to_string(&asked).unwrap(), "asked\n", "it was asked to end more than once");
+}
+
+/// An adapter ending may write as it does, and its output is still read while it ends, so that what it writes can
+/// never stop it ending what it runs; only once it is gone are its pipes closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_ended_for_not_stopping_is_read_until_it_is_gone() {
+    let path = SocketPath::new();
+    let launches: PathBuf = path.0.with_file_name("launches");
+    start_daemon(&path, stand_in(&launches, "chatters"));
+    let (mut client, mut thread) = partly_replied(&path.0).await;
+    let started = started_by(&launches);
+
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+
+    assert!(gone(started.child).await, "the command run in a group of its own outlived the adapter");
+    assert!(emptied(started.group).await, "the adapter's group was left with a process in it");
 }
 
 /// A file read twice in one turn is one file on disk, however many calls returned it.
@@ -755,17 +913,29 @@ async fn a_long_tool_result_is_kept_once_in_a_content_file_that_each_call_return
 /// would outlive them, and write their own id, which is their group's, and that process's to the file named by the
 /// first argument with `.child` after it, then stop partway through the reply: `strands` hangs and `abandons` exits,
 /// its process writing to the file named with `.asked` whether the stand-in was still unreaped when the process was
-/// asked to end; `holds` exits too, its process holding its output open; `shields` starts its process in a group of
-/// its own and hangs, ending that group when it is asked to end itself; and `ignores` hangs, its process and it both
-/// ignoring the request to end.
-/// It is POSIX sh, for macOS as for Linux: there `wc` pads its count with spaces, which arithmetic drops.
+/// asked to end; `lingers` exits too, its process noting in that file each time it is asked to end, and ending only
+/// when killed; `holds` exits too, its process holding its output open; `shields` starts its process in a group of
+/// its own and hangs, ending that group when it is asked to end itself; `chatters` does as `shields` does, but
+/// writes more to its output and its stderr than either pipe holds before it ends that group; `ignores` hangs, its
+/// process and it both ignoring the request to end; and `pauses`, whose process is itself, finishes its reply only
+/// once the file named with `.go` is there. A second launch writes to the file named with `.before` whether any
+/// process was left in the first launch's group as it started.
+/// It is POSIX sh, for macOS as for Linux: there `wc` pads its count with spaces, which arithmetic drops, and only
+/// what a test reads of its stderr is written there, since each system's shell writes its own words there when a
+/// child of its is killed.
 const STAND_IN: &str = r#"
 LAUNCHES=$1 FIRST=$2 SENT=$3
+case "$FIRST" in complains | chatters) ;; *) exec 2> /dev/null ;; esac
 read -r options
 printf '%s\n' "$options" >> "$LAUNCHES"
 launch=$(($(wc -l < "$LAUNCHES")))
 first() { [ "$launch" = 1 ] && [ "$FIRST" = "$1" ]; }
 read=0
+# A second launch says whether anything of the first's group was left as it started.
+if [ "$launch" = 2 ] && [ -e "$LAUNCHES.child" ]; then
+    read -r group _ < "$LAUNCHES.child"
+    if kill -0 -- "-$group" 2> /dev/null; then echo left; else echo gone; fi > "$LAUNCHES.before"
+fi
 # Writes the ids of the stand-in's group and of the process it started whole, before the reply it starts, so a test that
 # has seen the reply finds them.
 started() {
@@ -791,14 +961,32 @@ while read -r message; do
         read -r _ < "$LAUNCHES.ready"
         started "$!"
     fi
+    if first lingers; then
+        # It notes each time it is asked to end, and is ready to be before the stand-in goes on.
+        mkfifo "$LAUNCHES.ready"
+        sh -c 'trap "echo asked >> \"\$0\"" TERM
+            echo > "$1"
+            while :; do sleep 1; done' "$LAUNCHES.asked" "$LAUNCHES.ready" < /dev/null > /dev/null 2>&1 &
+        read -r _ < "$LAUNCHES.ready"
+        started "$!"
+    fi
+    if first pauses; then started "$$"; fi
     if first holds; then
         sleep 600 < /dev/null 2> /dev/null &
         started "$!"
     fi
-    if first shields; then
+    if first shields || first chatters; then
         # As claude runs a command, in a process group of its own, which it ends when asked to end.
         own=$(node -e 'const c = require("child_process").spawn("sleep", ["600"], {detached: true, stdio: "ignore"}); console.log(c.pid); c.unref()')
         trap 'kill -TERM -- "-$own" 2> /dev/null; exit 0' TERM
+        if first chatters; then
+            # Before it ends that, it writes more to its output and its stderr than either pipe holds.
+            trap 'line=0
+                while [ "$line" -lt 2000 ]; do
+                    printf "%0100d\n" "$line"; printf "%0100d\n" "$line" >&2; line=$((line + 1))
+                done
+                kill -TERM -- "-$own" 2> /dev/null; exit 0' TERM
+        fi
         started "$own"
     fi
     printf '%s\n' '{"type":"system","subtype":"init","session_id":"session-1"}'
@@ -810,9 +998,10 @@ while read -r message; do
         while [ "$line" -lt 100 ]; do printf 'MARKER-7Q complaint %s\n' "$line" >&2; line=$((line + 1)); done
         exit 3
     fi
-    if first dies || first abandons || first holds; then exit 3; fi
+    if first dies || first abandons || first holds || first lingers; then exit 3; fi
+    if first pauses; then while [ ! -e "$LAUNCHES.go" ]; do sleep 1; done; fi
     if first hangs || first strands; then exec sleep 600; fi
-    if first shields || first ignores; then while :; do sleep 1; done; fi
+    if first shields || first chatters || first ignores; then while :; do sleep 1; done; fi
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" reply"}}}'
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}'
     if first exits; then exec 0<&-; fi

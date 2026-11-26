@@ -499,8 +499,19 @@ mod tests {
         }
 
         assert_eq!(*prompts.lock().unwrap(), ["First"], "a turn started that the file never got");
-        let reopened = Store::open(&directory.0).unwrap();
-        let waiting = reopened.load(thread.id()).unwrap().thread.waiting;
+        let id = thread.id();
+        // A closed store keeps the directory until the daemon is gone, which here is once the thread is.
+        drop((thread, events, store));
+        let reopening = async {
+            loop {
+                match Store::open(&directory.0) {
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => tokio::task::yield_now().await,
+                    reopened => break reopened.unwrap(),
+                }
+            }
+        };
+        let reopened = tokio::time::timeout(Duration::from_secs(5), reopening).await.expect("the state was kept");
+        let waiting = reopened.load(id).unwrap().thread.waiting;
         assert_eq!(waiting.iter().map(|message| message.text.as_str()).collect::<Vec<_>>(), ["Second"]);
     }
 
