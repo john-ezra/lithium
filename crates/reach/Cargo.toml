@@ -4,6 +4,9 @@ description = "A development tool that runs Null Code's programs and reports eve
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+default-run = "nullcode-reach"
 
 [dependencies]
 libc.workspace = true
+# For the reply its test agent gives, which the check waits to see drawn.
+nullcoded = { path = "../daemon" }

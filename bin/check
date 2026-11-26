@@ -1,6 +1,7 @@
 #!/bin/sh
-# Checks the repository: formatting, lints with warnings denied, the tests, and the Claude adapter against a
-# stand-in for the Agent SDK, which needs neither the SDK installed nor a network.
+# Checks the repository: formatting, lints with warnings denied, the tests, a conversation through the daemon and
+# the interface in which every file they open and every address they reach must be allowed, and the Claude adapter
+# against a stand-in for the Agent SDK, which needs neither the SDK installed nor a network.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -8,4 +9,7 @@ bin/fetch-opentui
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- --deny warnings
 cargo test --workspace --locked
+cargo build --locked --bin nullcoded --bin nullcode
+target=${CARGO_TARGET_DIR:-target}
+cargo run --locked --quiet -p nullcode-reach -- "$target/debug/nullcoded" "$target/debug/nullcode"
 node --test adapters/claude/test/
