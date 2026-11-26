@@ -28,7 +28,8 @@ use std::sync::{Arc, Mutex};
 /// What a thread file's header names as its format. A file that names another is not a Null Code thread.
 const FORMAT: &str = "nullcode-thread";
 
-/// The version of the thread file's shape. Any change this daemon's readers would misread raises it.
+/// The version of the thread file's shape. Any change this daemon's readers would misread raises it, including a
+/// change to how the protocol writes a `ThreadEvent`, which is how the file writes each change clients see.
 const VERSION: u32 = 1;
 
 /// Where this user's daemon keeps its state: `$NULLCODE_STATE_DIR` when it is set, else `nullcode` in
@@ -78,7 +79,7 @@ pub(crate) struct StoredThread {
 
 /// A thread file this daemon cannot read, and why. The file is left as it is.
 #[derive(Debug)]
-pub struct LoadError {
+pub(crate) struct LoadError {
     path: PathBuf,
     reason: String,
 }

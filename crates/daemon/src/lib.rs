@@ -14,7 +14,7 @@ mod thread;
 
 pub use agent::{Agent, OpenItem, Turn, TurnFuture};
 pub use socket::LocalSocket;
-pub use store::{LoadError, Store, state_directory};
+pub use store::{Store, state_directory};
 pub use test_agent::{REPLY, TestAgent};
 
 use std::convert::Infallible;
