@@ -64,13 +64,15 @@ pub enum ClientMessage {
     /// Adds the user's message to the thread, where it waits for the turns before it, and then gets a turn of its
     /// own to answer it.
     Send { thread: ThreadId, text: String },
-    /// Interrupts the turn that answers the message `turn`, if that turn is still running: its agent is asked to
-    /// stop, and the turn ends as interrupted, keeping what it had done, with a [`ItemKind::Interruption`] that says
-    /// so. The messages that wait are then answered in order. An interrupt of a turn that is not running changes
-    /// nothing.
+    /// Interrupts the turn that answers the message `turn`, if that turn is running when the daemon receives the
+    /// interrupt: its agent is asked to stop, the permission requests still open end unanswered at once, as does any
+    /// it asks after, and the turn ends as interrupted, keeping what it had done, with a [`ItemKind::Interruption`]
+    /// that says so. The messages that wait are then answered in order. An interrupt of a turn that is not running
+    /// then, one that has ended or has yet to start, changes nothing, then or later.
     Interrupt { thread: ThreadId, turn: ItemId },
-    /// Answers the agent's [`ItemKind::PermissionRequest`] `item`, if it is still open: the answer reaches the
-    /// agent and every client, as [`ThreadEvent::Answered`]. An answer to a request that has ended changes nothing.
+    /// Answers the agent's [`ItemKind::PermissionRequest`] `item`, if it is still open when the daemon receives the
+    /// answer: the answer reaches the agent and every client, as [`ThreadEvent::Answered`]. An answer to a request
+    /// that has ended, or whose turn the user has interrupted, changes nothing.
     Answer { thread: ThreadId, item: ItemId, answer: Answer },
 }
 
@@ -145,7 +147,9 @@ pub enum ThreadEvent {
         call: Option<ItemId>,
         deliberate: bool,
     },
-    /// The user answered the permission request `item`, which completes with the answer.
+    /// The user answered the permission request `item`, which completes with the answer. It is what the user
+    /// answered, not what came of it: the agent may have withdrawn the request just as the answer reached it, and
+    /// then the tool did not run. What became of the tool is told by its [`ItemKind::ToolCall`].
     Answered {
         item: ItemId,
         answer: Answer,

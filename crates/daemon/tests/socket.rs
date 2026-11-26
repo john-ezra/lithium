@@ -21,6 +21,7 @@ fn agents(piece_delay: Duration) -> Agents {
         .register("test", move |_, _| Box::new(TestAgent::new(piece_delay)))
         .register("asks", |_, _| Box::new(Asking { waits: true }))
         .register("asks and leaves", |_, _| Box::new(Asking { waits: false }))
+        .register("asks and holds on", |_, _| Box::new(HoldingOn))
         .register("fails", |folder, _| Box::new(Flaky::new(Break::Fails, folder)))
         .register("panics", |folder, _| Box::new(Flaky::new(Break::Panics, folder)))
         .register("panics at once", |folder, _| Box::new(Flaky::new(Break::PanicsAtOnce, folder)))
@@ -93,6 +94,28 @@ impl Agent for Asking {
             let reply = turn.start_item(ItemKind::AssistantText, &format!("{answer:?}"));
             turn.complete(reply);
             Ok(())
+        })
+    }
+}
+
+/// An agent that asks to write a file and holds on for the answer even when interrupted, asking once more then,
+/// and replies with the answer if one comes.
+struct HoldingOn;
+
+impl Agent for HoldingOn {
+    fn run_turn<'a>(&'a mut self, _prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
+        Box::pin(async move {
+            let mut asked = vec![turn.ask("Write notes.txt", None, false)];
+            loop {
+                match turn.from_user().await {
+                    FromUser::Answer { answer, .. } => {
+                        let reply = turn.start_item(ItemKind::AssistantText, &format!("{answer:?}"));
+                        turn.complete(reply);
+                        return Ok(());
+                    }
+                    FromUser::Interrupt => asked.push(turn.ask("Write more.txt", None, false)),
+                }
+            }
         })
     }
 }
@@ -173,6 +196,38 @@ async fn a_request_pending_when_its_turn_is_interrupted_ends_unanswered_and_a_la
             (ItemKind::UserMessage, "Again", Complete, None),
             (ItemKind::PermissionRequest, "Write notes.txt", Complete, Some(Answer::Deny)),
             (ItemKind::AssistantText, "Deny", Complete, None),
+        ]
+    );
+}
+
+/// Once the user interrupts, nothing they answer can reach the agent, so the requests open then end unanswered at
+/// once, as does any the agent asks after, and an answer sent while the agent takes its time to stop is no answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_end_unanswered_as_the_user_interrupts_and_no_answer_reaches_the_agent_after() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents(Duration::ZERO));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "asks and holds on", &temp_folder()).await;
+    client.send(ClientMessage::Send { thread: thread.id, text: "Take notes".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| pending(thread).is_some()).await;
+
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    let requests = |thread: &Thread| -> Vec<ItemId> {
+        thread.items.iter().filter(|item| item.kind == ItemKind::PermissionRequest).map(|item| item.id).collect()
+    };
+    client.follow_until(&mut thread, |thread| requests(thread).len() == 2).await;
+    for request in requests(&thread) {
+        client.send(ClientMessage::Answer { thread: thread.id, item: request, answer: Answer::Allow }).await;
+    }
+    client.settle(&mut thread).await;
+
+    let kinds: Vec<_> = answered(&thread).into_iter().map(|(kind, _, state, answer)| (kind, state, answer)).collect();
+    assert_eq!(
+        kinds,
+        [
+            (ItemKind::UserMessage, Complete, None),
+            (ItemKind::PermissionRequest, Failed, None),
+            (ItemKind::PermissionRequest, Failed, None),
+            (ItemKind::Interruption, Complete, None),
         ]
     );
 }
@@ -357,10 +412,13 @@ async fn an_interrupt_of_a_turn_that_is_not_running_changes_nothing() {
     for text in ["First", "Second"] {
         client.send(ClientMessage::Send { thread: thread.id, text: text.to_owned() }).await;
     }
-    client.follow_until(&mut thread, |thread| thread.items.len() == 2).await;
+    let second =
+        |thread: &Thread| thread.waiting.iter().find(|message| message.text == "Second").map(|message| message.id);
+    client.follow_until(&mut thread, |thread| second(thread).is_some()).await;
+    let second = second(&thread).unwrap();
 
-    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(1) }).await;
-    client.follow_until(&mut thread, |thread| thread.running_turn == Some(ItemId(1))).await;
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: second }).await;
+    client.follow_until(&mut thread, |thread| thread.running_turn == Some(second)).await;
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
 
@@ -507,7 +565,7 @@ async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connecti
     std::fs::remove_file(&file).unwrap();
 
     let expected = [
-        "no agent named \"codex\"; it has asks, asks and leaves, fails, panics, panics at once, test",
+        "no agent named \"codex\"; it has asks, asks and holds on, asks and leaves, fails, panics, panics at once, test",
         "is not an absolute path",
         "cannot open the folder /no/such/folder/anywhere",
         "is not a folder",

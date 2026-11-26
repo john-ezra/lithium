@@ -65,13 +65,11 @@ fn panicked(panic: Box<dyn Any + Send>) -> TurnFailed {
     TurnFailed(format!("The agent failed unexpectedly: {message}"))
 }
 
-/// A turn in progress. Each report reaches the thread's record and every client as it is made.
+/// A turn in progress. Each report reaches the thread's record and every client as it is made. The record says which
+/// items are still open, so an item ended by the user, as a request is by an answer or an interrupt, is ended once.
 pub struct Turn {
     record: Arc<Record>,
     store: Store,
-    open: Vec<ItemId>,
-    /// The open items that are requests for permission.
-    asking: Vec<ItemId>,
     from_user: mpsc::UnboundedReceiver<FromUser>,
 }
 
@@ -103,50 +101,41 @@ impl OpenItem {
 }
 
 impl Turn {
-    /// Starts the turn that answers the waiting message `message`, which joins the conversation.
+    /// Starts the turn that answers the waiting message `message`, which joins the conversation, or `None` if the
+    /// thread's file can no longer be written, as once the store has closed: a turn the file never heard of would
+    /// give the agent a message that is still waiting once the daemon comes back.
     pub(crate) fn begin(
         record: Arc<Record>,
         store: Store,
         message: ItemId,
         from_user: mpsc::UnboundedReceiver<FromUser>,
-    ) -> Self {
-        record.publish(ThreadEvent::TurnStarted { message });
-        Self { record, store, open: Vec::new(), asking: Vec::new(), from_user }
+    ) -> Option<Self> {
+        record.begin_turn(message).then_some(Self { record, store, from_user })
     }
 
-    /// The turn a daemon that stopped left running in the thread, with the items it left open, if there is one.
+    /// The turn a daemon that stopped left running in the thread, if there is one.
     pub(crate) fn left_running(record: Arc<Record>, store: Store) -> Option<Self> {
-        let open = record.running_turns_open_items()?;
-        Some(Self { record, store, open, asking: Vec::new(), from_user: mpsc::unbounded_channel().1 })
+        record.running_turn()?;
+        Some(Self { record, store, from_user: mpsc::unbounded_channel().1 })
     }
 
-    /// The next thing the user does that the agent must act on: an interrupt, or the answer to a request of this
-    /// turn's that is still open, which the thread then holds. It never comes for a turn no one can interrupt.
+    /// The next thing the user does that the agent must act on: an interrupt of this turn, or an answer to one of
+    /// its requests, which the thread holds already. An interrupt has already ended the requests that were open, and
+    /// no answer comes after it. It never comes for a turn no one can interrupt.
     pub async fn from_user(&mut self) -> FromUser {
-        loop {
-            let Some(action) = self.from_user.recv().await else {
-                return std::future::pending().await;
-            };
-            if let FromUser::Answer { request, answer } = action {
-                if !self.asking.contains(&request) {
-                    continue;
-                }
-                self.close(request, ThreadEvent::Answered { item: request, answer });
-            }
-            return action;
+        match self.from_user.recv().await {
+            Some(action) => action,
+            None => std::future::pending().await,
         }
     }
 
     /// Asks the user's permission to use a tool, in the one line `text`, about the tool call `call` if the agent has
     /// started it, and only to be allowed deliberately if `deliberate`, as [`ItemKind::PermissionRequest`] says. The
     /// request is an item that stays open until the user's answer comes from [`Self::from_user`]; an agent that no
-    /// longer needs the answer fails it, and a request still open when the turn ends fails with it.
+    /// longer needs the answer fails it, and a request still open when the turn ends fails with it. A request asked
+    /// after the user interrupted the turn is never answered, and ends at once.
     pub fn ask(&mut self, text: &str, call: Option<&OpenItem>, deliberate: bool) -> OpenItem {
-        let (text, call) = (text.to_owned(), call.map(OpenItem::id));
-        let item = self.record.start(|item| ThreadEvent::Asked { item, text, call, deliberate });
-        self.open.push(item);
-        self.asking.push(item);
-        OpenItem(item)
+        OpenItem(self.record.ask(text.to_owned(), call.map(OpenItem::id), deliberate))
     }
 
     /// The thread the turn is in.
@@ -157,9 +146,7 @@ impl Turn {
     /// Starts an item that holds `text` so far.
     pub fn start_item(&mut self, kind: ItemKind, text: &str) -> OpenItem {
         let text = text.to_owned();
-        let id = self.record.start(|item| ThreadEvent::ItemStarted { item, kind, text });
-        self.open.push(id);
-        OpenItem(id)
+        OpenItem(self.record.start(|item| ThreadEvent::ItemStarted { item, kind, text }))
     }
 
     pub fn append(&mut self, item: &OpenItem, text: &str) {
@@ -186,22 +173,12 @@ impl Turn {
     }
 
     pub fn complete(&mut self, OpenItem(item): OpenItem) {
-        self.close(item, ThreadEvent::ItemCompleted { item });
+        self.record.end(item, ThreadEvent::ItemCompleted { item });
     }
 
     /// Completes the item as one that ended in failure.
     pub fn fail(&mut self, OpenItem(item): OpenItem) {
-        self.close(item, ThreadEvent::ItemFailed { item });
-    }
-
-    /// Publishes `event`, which ends `item`, unless the item has ended already, as an answered request has.
-    fn close(&mut self, item: ItemId, event: ThreadEvent) {
-        let Some(position) = self.open.iter().position(|id| *id == item) else {
-            return;
-        };
-        self.open.remove(position);
-        self.asking.retain(|id| *id != item);
-        self.record.publish(event);
+        self.record.end(item, ThreadEvent::ItemFailed { item });
     }
 
     /// Ends the turn as `ending` says. The items the agent left open are completed, and those of a turn that failed
@@ -213,12 +190,10 @@ impl Turn {
             Ending::Failed(TurnFailed(reason)) => Some((ItemKind::Failure, reason)),
             Ending::Interrupted(reason) => Some((ItemKind::Interruption, reason)),
         };
-        for item in self.open {
-            self.record.publish(match why {
-                None if !self.asking.contains(&item) => ThreadEvent::ItemCompleted { item },
-                _ => ThreadEvent::ItemFailed { item },
-            });
-        }
+        self.record.end_open(|item, kind| match why {
+            None if kind != ItemKind::PermissionRequest => ThreadEvent::ItemCompleted { item },
+            _ => ThreadEvent::ItemFailed { item },
+        });
         if let Some((kind, why)) = why {
             let item = self.record.start(|item| ThreadEvent::ItemStarted { item, kind, text: why });
             self.record.publish(ThreadEvent::ItemCompleted { item });
