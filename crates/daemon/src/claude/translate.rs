@@ -3,7 +3,7 @@
 
 use nullcode_protocol::{DecodeError, ItemKind, decode};
 use serde::Deserialize;
-use serde::de::{DeserializeOwned, Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use std::collections::HashMap;
 use std::fmt;
 
@@ -397,13 +397,17 @@ struct UserMessage {
 }
 
 /// A list read item by item, so that an item of a shape the types do not expect costs only itself.
-struct Each<T>(Vec<Result<T, serde_json::Error>>);
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct Each<T>(Vec<Maybe<T>>);
 
-impl<'de, T: DeserializeOwned> Deserialize<'de> for Each<T> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let items = Vec::<serde_json::Value>::deserialize(deserializer)?;
-        Ok(Self(items.into_iter().map(serde_json::from_value).collect()))
-    }
+/// An item of an [`Each`]. It is not read by way of a JSON value, which would put the fields of a tool's input in
+/// alphabetical order.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Maybe<T> {
+    Expected(T),
+    Unexpected(#[allow(dead_code, reason = "read only to tell it from what is expected")] IgnoredAny),
 }
 
 impl<T> Each<T> {
@@ -414,9 +418,8 @@ impl<T> Each<T> {
         for (position, result) in self.0.into_iter().enumerate() {
             let number = position + 1;
             match result {
-                Ok(value) => read.push((position, value)),
-                // Read from JSON already parsed, it can only be of a shape the types do not expect.
-                Err(_) => {
+                Maybe::Expected(value) => read.push((position, value)),
+                Maybe::Unexpected(_) => {
                     steps.push(Step::Skipped(format!("{item} {number} of {list}, which is not of the expected shape")))
                 }
             }
@@ -559,10 +562,15 @@ mod tests {
 
     #[test]
     fn a_tool_call_is_summed_up_by_the_first_text_in_its_input_in_the_order_written() {
-        let steps = read_all(&[
+        let mut steps = read_all(&[
             tool_use("a", json!({"timeout": 5, "command": "\n  cargo test\n  --locked", "description": "Run"})),
             tool_use("b", json!({"todos": [{"content": "nested text is not the gist"}]})),
         ]);
+        // Written out, since a JSON object built here would put the fields in alphabetical order.
+        let written = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"id":"c","content":[
+            {"type":"tool_use","id":"c","name":"Write","input":{"file_path":"/notes.txt","content":"Notes"}}
+        ]}}"#;
+        steps.extend(Translator::default().read(&written.replace('\n', "")).unwrap());
 
         let texts: Vec<_> = steps
             .iter()
@@ -571,7 +579,7 @@ mod tests {
                 other => panic!("{other:?}"),
             })
             .collect();
-        assert_eq!(texts, ["Bash cargo test", "Bash"]);
+        assert_eq!(texts, ["Bash cargo test", "Bash", "Write /notes.txt"]);
     }
 
     fn tool_result(id: &str, is_error: bool, content: serde_json::Value) -> serde_json::Value {
