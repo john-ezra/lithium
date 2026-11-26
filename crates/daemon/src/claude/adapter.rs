@@ -51,15 +51,10 @@ impl Input {
         Self { pipe: Box::new(pipe), unsent: Vec::new(), unflushed: false, broken: false }
     }
 
-    /// Whether everything sent has been written and flushed.
-    fn all_written(&self) -> bool {
-        self.unsent.is_empty() && !self.unflushed
-    }
-
     /// Writes some of what has been sent, or flushes what was written, and returns; or, with nothing to do, never
     /// returns. Dropped before it returns, it has written nothing.
     async fn write_some(&mut self) {
-        if self.broken || self.all_written() {
+        if self.broken || (self.unsent.is_empty() && !self.unflushed) {
             return std::future::pending().await;
         }
         let written = if self.unsent.is_empty() {
@@ -232,7 +227,7 @@ impl Adapter {
     }
 
     /// Sends `message` as one line, which is written, after the lines sent before it, while the adapter is read, or
-    /// as [`flush`](Self::flush) waits for it to be. Sending never waits on the adapter.
+    /// as [`write_out`](Self::write_out) waits for it to be. Sending never waits on the adapter.
     pub(crate) fn send(&mut self, message: &Value) {
         self.input.unsent.extend(message.to_string().into_bytes());
         self.input.unsent.push(b'\n');
@@ -240,9 +235,11 @@ impl Adapter {
 
     /// Returns once everything sent has been written whole, reading meanwhile what the adapter writes, which
     /// [`line`](Self::line) still returns. It fails if the adapter stops reading, closes its output, or ends first.
-    pub(crate) async fn flush(&mut self) -> io::Result<()> {
+    /// Whatever is still to be flushed is flushed as the adapter is read.
+    pub(crate) async fn write_out(&mut self) -> io::Result<()> {
         loop {
-            if self.input.all_written() {
+            // Written whole, it may have been taken, whatever becomes of the adapter now.
+            if self.input.unsent.is_empty() {
                 return Ok(());
             }
             if self.input.broken || self.process.as_ref().is_some_and(|process| process.ended.is_some()) {
@@ -397,9 +394,10 @@ impl Tail {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::task::Context;
 
     /// Sending never waits on the adapter, and never holds up reading it, though it is not reading what it is sent:
-    /// each line goes out while the adapter is read, or as a flush waits, whole and in the order sent, however often
+    /// each line goes out while the adapter is read, or as writing out waits, whole and in the order sent, however often
     /// a read is dropped partway, as the thread drops its wait for Claude to start a turn whenever a message is to be
     /// answered first.
     #[tokio::test]
@@ -420,7 +418,7 @@ mod tests {
             input.read_to_string(&mut read).await.unwrap();
             read
         });
-        adapter.flush().await.unwrap();
+        adapter.write_out().await.unwrap();
         drop(adapter);
 
         assert!(cut.is_err(), "a line was read before the adapter wrote one");
@@ -428,9 +426,9 @@ mod tests {
         assert_eq!(reading.await.unwrap(), sent.map(|line| format!("{line}\n")).concat());
     }
 
-    /// A flush fails once the adapter has stopped reading, so that a message is known not to have been written whole.
+    /// Writing out fails once the adapter has stopped reading, so that a message is known not to have been written whole.
     #[tokio::test]
-    async fn a_flush_fails_once_the_adapter_stops_reading() {
+    async fn writing_out_fails_once_the_adapter_stops_reading() {
         let (daemon_input, input) = tokio::io::duplex(8);
         let (_output, daemon_output) = tokio::io::duplex(64);
         let mut adapter = Adapter::from_pipes(daemon_input, daemon_output);
@@ -438,7 +436,37 @@ mod tests {
         adapter.send(&json!({"type": "user", "message": "a line longer than the pipe holds"}));
         drop(input);
 
-        assert!(adapter.flush().await.is_err());
+        assert!(adapter.write_out().await.is_err());
+    }
+
+    /// A pipe that takes everything written to it and never finishes flushing it.
+    struct Unflushed;
+
+    impl AsyncWrite for Unflushed {
+        fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, written: &[u8]) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(written.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    /// A line is sent once it has been written whole, whatever becomes of it after, as when the adapter takes it and
+    /// exits before anything flushes it: a message is never taken for one not sent, and sent again.
+    #[tokio::test]
+    async fn a_line_written_whole_is_sent_though_nothing_has_flushed_it() {
+        let (_output, daemon_output) = tokio::io::duplex(64);
+        let mut adapter = Adapter::from_pipes(Unflushed, daemon_output);
+
+        adapter.send(&json!({"type": "user"}));
+
+        let written = tokio::time::timeout(Duration::from_secs(5), adapter.write_out()).await;
+        assert!(written.expect("a line written whole was not taken as sent").is_ok());
     }
 
     fn kept(written: &[u8]) -> Option<String> {

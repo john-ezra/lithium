@@ -231,7 +231,7 @@ impl ClaudeAgent {
             && adapter.written().await.is_some_and(|mut lines| !lines.any(translate::reports_failure))
         {
             adapter.send(message);
-            if adapter.flush().await.is_ok() {
+            if adapter.write_out().await.is_ok() {
                 return Ok((adapter, true));
             }
         }
@@ -240,7 +240,7 @@ impl ClaudeAgent {
             .map_err(|error| TurnFailed(format!("Claude's adapter would not start: {error}")))?;
         adapter.send(&self.options());
         adapter.send(message);
-        match adapter.flush().await {
+        match adapter.write_out().await {
             Ok(()) => Ok((adapter, false)),
             Err(_) => Err(TurnFailed(adapter.stopped(None).await)),
         }
