@@ -75,10 +75,16 @@ impl Content {
             .open(&incoming)
             .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
             .and_then(|()| std::fs::rename(&incoming, path));
-        if written.is_err() {
+        if let Err(error) = written {
             let _ = std::fs::remove_file(&incoming);
+            return Err(error);
         }
-        written.and_then(|()| File::open(&self.directory)?.sync_all())
+        let synced = File::open(&self.directory).and_then(|directory| directory.sync_all());
+        if synced.is_err() {
+            // A power cut could undo the rename, and a later keep trusts whatever is under the name.
+            let _ = std::fs::remove_file(path);
+        }
+        synced
     }
 }
 
@@ -171,6 +177,28 @@ mod tests {
             (written.ino(), written.mtime_nsec()),
             "the file was written again"
         );
+    }
+
+    /// A content file under its name is taken to be on disk, so one whose rename might not be cannot stay there for
+    /// a later keep to trust.
+    #[test]
+    fn content_whose_directory_cannot_be_synced_is_not_left_under_its_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let content = directory.0.join("content");
+        let mode = |mode| std::fs::set_permissions(&content, std::fs::Permissions::from_mode(mode)).unwrap();
+
+        // Writable and searchable but not readable: the file is written and renamed, and the directory cannot be
+        // opened to sync it.
+        mode(0o300);
+        let failed = store.keep("image/png", b"abc".to_vec());
+        mode(0o700);
+
+        assert!(failed.is_err(), "the directory was synced after all: {failed:?}");
+        assert_eq!(stored_files(&directory), Vec::<PathBuf>::new(), "the content was left under its name");
+        store.keep("image/png", b"abc".to_vec()).unwrap();
+        assert_eq!(stored_files(&directory).len(), 1);
     }
 
     #[test]
