@@ -180,11 +180,13 @@ impl Store {
         Self::unlock(&mut lock);
     }
 
-    /// Gives the directory up. Unlocking frees it even while a program this process is starting still holds a
-    /// copy of the file's descriptor, which closing the file alone would not.
+    /// Gives the directory up.
     fn unlock(lock: &mut Option<File>) {
         if let Some(file) = lock.take() {
-            // Fails only for a descriptor that is not open, and then no lock is held.
+            // Dropping the file is not enough. The lock belongs to the open file description, which a child this
+            // process is starting shares through its copy of the descriptor until its exec closes that copy, and
+            // until then another daemon is refused the directory. Unlocking frees it at once, and fails only for a
+            // descriptor that is not open, when no lock is held.
             let _ = file.unlock();
         }
     }
