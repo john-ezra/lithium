@@ -20,6 +20,7 @@ fn agents(piece_delay: Duration) -> Agents {
         .register("test", move |_, _| Box::new(TestAgent::new(piece_delay)))
         .register("fails", |folder, _| Box::new(Flaky::new(Break::Fails, folder)))
         .register("panics", |folder, _| Box::new(Flaky::new(Break::Panics, folder)))
+        .register("panics at once", |folder, _| Box::new(Flaky::new(Break::PanicsAtOnce, folder)))
 }
 
 /// An agent whose first turn starts a reply and then breaks, and whose later turns reply with the folder it was
@@ -33,6 +34,8 @@ struct Flaky {
 enum Break {
     Fails,
     Panics,
+    /// In the call that starts the turn, before there is a future to poll.
+    PanicsAtOnce,
 }
 
 impl Flaky {
@@ -43,6 +46,10 @@ impl Flaky {
 
 impl Agent for Flaky {
     fn run_turn<'a>(&'a mut self, _prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a> {
+        if self.turns == 0 && matches!(self.breaks, Break::PanicsAtOnce) {
+            self.turns += 1;
+            panic!("the flaky agent broke at once");
+        }
         Box::pin(async move {
             self.turns += 1;
             let reply = turn.start_item(ItemKind::AssistantText, "Working");
@@ -50,6 +57,7 @@ impl Agent for Flaky {
                 match self.breaks {
                     Break::Fails => return Err(TurnFailed("The model is overloaded.".to_owned())),
                     Break::Panics => panic!("the flaky agent broke"),
+                    Break::PanicsAtOnce => unreachable!("it broke before"),
                 }
             }
             turn.append(&reply, &format!(" in {}", self.folder.display()));
@@ -205,7 +213,7 @@ async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connecti
     std::fs::remove_file(&file).unwrap();
 
     let expected = [
-        "no agent named \"codex\"; it has fails, panics, test",
+        "no agent named \"codex\"; it has fails, panics, panics at once, test",
         "is not an absolute path",
         "cannot open the folder /no/such/folder/anywhere",
         "is not a folder",
@@ -259,6 +267,25 @@ async fn a_turn_whose_agent_panics_fails_and_the_thread_answers_the_next_message
     assert!(thread.items[2].text.contains("the flaky agent broke"), "{:?}", thread.items[2].text);
     assert_eq!(thread.items[4].text, format!("Working in {}", temp_folder()));
     assert!(thread.items.iter().all(|item| item.state != ItemState::Open) && !thread.turn_running, "{thread:?}");
+}
+
+/// An agent can panic in the call that starts its turn as well as in the turn itself, and either is the same failed
+/// turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_whose_agent_panics_as_it_starts_fails_and_the_thread_answers_the_next_message() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents(Duration::ZERO));
+
+    let thread = two_turns(&path.0, "panics at once").await;
+
+    let kinds: Vec<_> = thread.items.iter().map(|item| (item.kind, item.state)).collect();
+    use ItemKind::{AssistantText, Failure, UserMessage};
+    assert_eq!(
+        kinds,
+        [(UserMessage, Complete), (Failure, Complete), (UserMessage, Complete), (AssistantText, Complete)]
+    );
+    assert!(thread.items[1].text.contains("the flaky agent broke at once"), "{:?}", thread.items[1].text);
+    assert!(!thread.turn_running, "{thread:?}");
 }
 
 /// Starts a thread on `agent`, sends it two messages one turn apart, and returns the thread after both.

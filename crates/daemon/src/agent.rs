@@ -3,6 +3,7 @@
 use crate::store::Store;
 use crate::thread::Record;
 use nullcode_protocol::{ItemId, ItemKind, ThreadEvent};
+use std::any::Any;
 use std::future::Future;
 use std::io;
 use std::panic::AssertUnwindSafe;
@@ -16,8 +17,8 @@ use std::task::Poll;
 pub trait Agent: Send + 'static {
     /// Answers `prompt`, reporting each item of the answer through `turn` as it happens. The turn completes when
     /// the returned future does, and any item still open then is completed with it. A turn that fails, or whose
-    /// future panics, ends with the reason shown in the conversation, and the agent is given the next message as
-    /// usual.
+    /// agent panics, in this call or in the future, ends with the reason shown in the conversation, and the agent is
+    /// given the next message as usual.
     fn run_turn<'a>(&'a mut self, prompt: &'a str, turn: &'a mut Turn) -> TurnFuture<'a>;
 }
 
@@ -31,21 +32,30 @@ pub type Constructor = Box<dyn Fn(&Path, Option<String>) -> Box<dyn Agent> + Sen
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnFailed(pub String);
 
-/// Runs `agent`'s turn, and fails it if the agent panics.
+/// Runs `agent`'s turn, and fails it if the agent panics, whether in the call that starts the turn or in the turn.
 pub(crate) async fn run_turn(agent: &mut dyn Agent, prompt: &str, turn: &mut Turn) -> Result<(), TurnFailed> {
-    let mut future = agent.run_turn(prompt, turn);
+    let start = move || {
+        // Moved in, so that the future may borrow them for as long as they were lent.
+        let (agent, turn) = (agent, turn);
+        agent.run_turn(prompt, turn)
+    };
+    let mut future = std::panic::catch_unwind(AssertUnwindSafe(start)).map_err(panicked)?;
     // The future is dropped unpolled after a panic, and only the turn, which fails, sees what it left behind.
     std::future::poll_fn(|context| {
-        std::panic::catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(context))).unwrap_or_else(|panic| {
-            let message = match (panic.downcast_ref::<&str>(), panic.downcast_ref::<String>()) {
-                (Some(message), _) => message,
-                (None, Some(message)) => message.as_str(),
-                (None, None) => "it panicked",
-            };
-            Poll::Ready(Err(TurnFailed(format!("The agent failed unexpectedly: {message}"))))
-        })
+        std::panic::catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(context)))
+            .unwrap_or_else(|panic| Poll::Ready(Err(panicked(panic))))
     })
     .await
+}
+
+/// The failure of a turn whose agent panicked with `panic`.
+fn panicked(panic: Box<dyn Any + Send>) -> TurnFailed {
+    let message = match (panic.downcast_ref::<&str>(), panic.downcast_ref::<String>()) {
+        (Some(message), _) => message,
+        (None, Some(message)) => message.as_str(),
+        (None, None) => "it panicked",
+    };
+    TurnFailed(format!("The agent failed unexpectedly: {message}"))
 }
 
 /// A turn in progress. Each report reaches the thread's record and every client as it is made.
