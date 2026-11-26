@@ -59,6 +59,9 @@ pub struct Conversation {
     panel: Panel,
     /// The conversation, scrolled, above the panel.
     pub view: View,
+    /// Each item drawn, in the order drawn, for the tests to count.
+    #[cfg(test)]
+    redrawn: Vec<ItemId>,
 }
 
 impl Conversation {
@@ -95,6 +98,8 @@ impl Conversation {
                 scroll: scroll.clone(),
                 panel,
                 view,
+                #[cfg(test)]
+                redrawn: Vec::new(),
             })
         });
         conversation.borrow_mut().draw_afresh(app);
@@ -150,9 +155,7 @@ impl Conversation {
     /// says, and draws them.
     pub fn fit(&mut self, app: &App, rows: page::Rows) {
         if self.width != app.size().0 {
-            self.width = app.size().0;
-            let items: Vec<ItemId> = self.thread.items.iter().map(|item| item.id).collect();
-            items.into_iter().for_each(|item| self.draw(app, item));
+            self.refit(app);
         }
         let was = self.in_view();
         self.given = rows;
@@ -186,8 +189,32 @@ impl Conversation {
         self.draw_afresh(app);
     }
 
-    /// Draws the thread afresh, in new widgets.
+    /// Draws again, for the terminal's width, what is cut to it: the rows of calls and of requests, in one pass over
+    /// the thread, since a thread may hold thousands of them.
+    fn refit(&mut self, app: &App) {
+        self.width = app.size().0;
+        let (thread, theme, room) = (&self.thread, &self.theme, conversation_room(app));
+        let asking = asking(thread).map(|request| request.id);
+        let mut open: HashMap<ItemId, &Item> = HashMap::new();
+        for item in thread.items.iter().filter(|item| item.state == ItemState::Open) {
+            if let Some(call) = item.request.and_then(|request| request.call) {
+                open.entry(call).or_insert(item);
+            }
+        }
+        for item in &thread.items {
+            if let Some(Shown::Own { body: body @ (Body::Tool(_) | Body::Request { .. }), .. }) =
+                self.items.get(&item.id)
+            {
+                #[cfg(test)]
+                self.redrawn.push(item.id);
+                draw_rows(body, app, room, item, open.get(&item.id).copied(), asking, theme);
+            }
+        }
+    }
+
+    /// Draws the thread afresh, in new widgets, for the terminal's width.
     fn draw_afresh(&mut self, app: &App) {
+        self.width = app.size().0;
         self.column.clear();
         self.items.clear();
         self.drawn = 0;
@@ -294,9 +321,12 @@ impl Conversation {
     fn draw(&mut self, app: &App, id: ItemId) {
         let (thread, theme) = (&self.thread, &self.theme);
         let Some(item) = item(thread, id) else { return };
-        let asks = |request: &Item| asking(thread).is_some_and(|asking| asking.id == request.id);
         let (column, body, attached) = match self.items.get_mut(&id) {
-            Some(Shown::Own { column, body, attached }) => (column, body, attached),
+            Some(Shown::Own { column, body, attached }) => {
+                #[cfg(test)]
+                self.redrawn.push(id);
+                (column, body, attached)
+            }
             Some(Shown::Through(call)) => {
                 let call = *call;
                 return self.draw(app, call);
@@ -321,23 +351,9 @@ impl Conversation {
                 *held = item.text.len();
                 markdown.streaming(item.state == ItemState::Open);
             }
-            Body::Tool(lines) => match open_request_about(thread, id) {
-                Some(request) => lines.show_request(app, room, request, asks(request), theme),
-                None => {
-                    let (mark, color) = match item.state {
-                        ItemState::Open => ("○", theme.muted),
-                        ItemState::Complete => ("✓", theme.success),
-                        ItemState::Failed => ("✗", theme.error),
-                    };
-                    lines.show(app, room, mark.fg(color), &item.text, "", false);
-                    let color = if item.state == ItemState::Failed { theme.error } else { theme.muted };
-                    lines.glance(app, room, &item.attachments, color);
-                }
-            },
-            Body::Request { line, lines } => {
-                let asks = asks(item);
-                line.border_color(if asks { theme.warning } else { theme.muted });
-                lines.show_request(app, room.saturating_sub(QUOTED), item, asks, theme);
+            Body::Tool(_) | Body::Request { .. } => {
+                let asking = asking(thread).map(|request| request.id);
+                draw_rows(body, app, room, item, open_request_about(thread, id), asking, theme);
             }
         }
         if let Body::Plain(_) | Body::Note(_) | Body::Failure(_) | Body::Markdown(..) = body {
@@ -484,6 +500,40 @@ impl Conversation {
     /// reached.
     fn interruptible(&self) -> Option<ItemId> {
         self.thread.running_turn.filter(|_| self.reachable)
+    }
+}
+
+/// Draws the rows of `item`, as `body` shows it, if it shows as a call or a request, cut to `room`: `open` is the
+/// oldest request still open about it, and `asking` the request that asks, if one does.
+fn draw_rows(
+    body: &Body,
+    app: &App,
+    room: usize,
+    item: &Item,
+    open: Option<&Item>,
+    asking: Option<ItemId>,
+    theme: &Theme,
+) {
+    match body {
+        Body::Tool(lines) => match open {
+            Some(request) => lines.show_request(app, room, request, asking == Some(request.id), theme),
+            None => {
+                let (mark, color) = match item.state {
+                    ItemState::Open => ("○", theme.muted),
+                    ItemState::Complete => ("✓", theme.success),
+                    ItemState::Failed => ("✗", theme.error),
+                };
+                lines.show(app, room, mark.fg(color), &item.text, "", false);
+                let color = if item.state == ItemState::Failed { theme.error } else { theme.muted };
+                lines.glance(app, room, &item.attachments, color);
+            }
+        },
+        Body::Request { line, lines } => {
+            let asks = asking == Some(item.id);
+            line.border_color(if asks { theme.warning } else { theme.muted });
+            lines.show_request(app, room.saturating_sub(QUOTED), item, asks, theme);
+        }
+        Body::Plain(_) | Body::Note(_) | Body::Failure(_) | Body::Markdown(..) => {}
     }
 }
 
@@ -1580,6 +1630,53 @@ mod tests {
         let rows = rows(&frame);
         assert!(rows.iter().any(|row| row.starts_with("(Bash completed with") && row.ends_with('…')), "{frame}");
         assert!(rows.iter().any(|row| row.starts_with("┃ file_path: /home/") && row.ends_with('…')), "{frame}");
+    }
+
+    /// A change of the terminal's width redraws only what was cut to the width, the rows of calls and of requests, and
+    /// fitting again at the same width redraws nothing; a thread shown whole at a new width is drawn once.
+    #[test]
+    fn a_change_of_width_redraws_only_what_was_cut_to_it_and_only_once() {
+        let mut thread = earlier();
+        for event in [
+            ThreadEvent::MessageWaiting { item: ItemId(2), text: "Run it".to_owned() },
+            ThreadEvent::TurnStarted { message: ItemId(2) },
+            ThreadEvent::ItemStarted { item: ItemId(3), kind: ItemKind::ToolCall, text: "Bash ls".to_owned() },
+            ThreadEvent::AttachmentAdded { item: ItemId(3), attachment: inline("notes.txt") },
+            ThreadEvent::ItemCompleted { item: ItemId(3) },
+            ThreadEvent::Asked {
+                item: ItemId(4),
+                text: "Fetch".to_owned(),
+                call: None,
+                deliberate: false,
+                input: None,
+            },
+            ThreadEvent::Answered { item: ItemId(4), answer: Answer::Allow },
+            ThreadEvent::ItemStarted { item: ItemId(5), kind: ItemKind::Failure, text: "It broke".to_owned() },
+            ThreadEvent::ItemCompleted { item: ItemId(5) },
+            ThreadEvent::TurnCompleted,
+        ] {
+            thread.apply(&event);
+        }
+        let app = opentui::testing::TestApp::new(80, 30);
+        let conversation = Conversation::new(&app, thread.clone(), true);
+        let rows = page::share(30, page::Wants { message: 1, ..page::Wants::default() });
+        let mut conversation = conversation.borrow_mut();
+        conversation.fit(&app, rows);
+        conversation.redrawn.clear();
+
+        app.resize(79, 30);
+        conversation.fit(&app, rows);
+        let resized = std::mem::take(&mut conversation.redrawn);
+        conversation.fit(&app, rows);
+        let again = std::mem::take(&mut conversation.redrawn);
+        app.resize(78, 30);
+        conversation.show(&app, thread);
+        conversation.fit(&app, rows);
+
+        assert_eq!(resized, [ItemId(3), ItemId(4)]);
+        assert_eq!(again, []);
+        let each_once: Vec<ItemId> = (0..6).map(ItemId).collect();
+        assert_eq!(conversation.redrawn, each_once);
     }
 
     /// A tool call's line takes one row however long it is: what came from the tool is cut at its end, the screen's
