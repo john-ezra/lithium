@@ -342,13 +342,18 @@ async fn a_long_tool_result_is_kept_once_in_a_content_file_that_each_call_return
 
 /// A shell script that stands in for the adapter. It writes each set of options it is given to the file
 /// `$LAUNCHES`, and answers each message with a session's first reply. Its first launch stops as `$FIRST` says:
-/// `dies` exits partway through the reply, and `exits` exits once it has replied, having already stopped reading.
+/// `dies` exits partway through the reply; `exits` exits once it has replied, having already stopped reading;
+/// `quits` exits once it has replied, still reading, as the adapter does when its query ends; and `swallows` reads
+/// its second message and exits without a word, as an adapter that was exiting just as the message reached it.
 /// It is POSIX sh, for macOS as for Linux: there `wc` pads its count with spaces, which arithmetic drops.
 const STAND_IN: &str = r#"
 read -r options
 printf '%s\n' "$options" >> "$LAUNCHES"
 launch=$(($(wc -l < "$LAUNCHES")))
+read=0
 while read -r message; do
+    read=$((read + 1))
+    if [ "$launch" = 1 ] && [ "$FIRST" = swallows ] && [ "$read" = 2 ]; then exit 0; fi
     printf '%s\n' '{"type":"system","subtype":"init","session_id":"session-1"}'
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"m"}}}'
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'
@@ -358,7 +363,7 @@ while read -r message; do
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}'
     if [ "$launch" = 1 ] && [ "$FIRST" = exits ]; then exec 0<&-; fi
     printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"Partial reply"}'
-    if [ "$launch" = 1 ] && [ "$FIRST" = exits ]; then exit 0; fi
+    if [ "$launch" = 1 ] && { [ "$FIRST" = exits ] || [ "$FIRST" = quits ]; }; then exit 0; fi
 done
 "#;
 
@@ -408,6 +413,20 @@ async fn an_adapter_that_exits_between_turns_is_started_again_and_resumes_the_se
         ]
     );
     assert_eq!(options_given, [options(None), options(Some("session-1"))]);
+}
+
+/// An adapter whose query has ended exits, and the message after it must reach Claude through a new adapter that
+/// resumes the session, whether the old one had gone by the time the message was sent or was going just then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_to_an_adapter_whose_query_ended_is_answered_by_a_new_one_that_resumes_the_session() {
+    for first in ["quits", "swallows"] {
+        let (thread, options_given) = two_turns_through_processes(first).await;
+
+        let answered = [(UserMessage, "First", false), (AssistantText, "Partial reply", false)];
+        let again = [(UserMessage, "Second", false), (AssistantText, "Partial reply", false)];
+        assert_eq!(conversation(&thread), [answered, again].concat(), "when the first adapter {first}");
+        assert_eq!(options_given, [options(None), options(Some("session-1"))], "when the first adapter {first}");
+    }
 }
 
 /// The agents of a daemon whose `claude` runs [`STAND_IN`] processes that record their options in `launches`.

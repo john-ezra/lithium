@@ -91,13 +91,13 @@ impl ClaudeAgent {
         options
     }
 
-    /// An adapter that has taken `message`: the one kept from the last turn, unless it has exited since, or else
-    /// a new one, which resumes the session if there is one.
-    async fn deliver(&mut self, message: &Value) -> Result<Adapter, TurnFailed> {
+    /// An adapter that has taken `message`, and whether it was kept from the last turn: that one, unless it has
+    /// exited since, or else a new one, which resumes the session if there is one.
+    async fn deliver(&mut self, message: &Value) -> Result<(Adapter, bool), TurnFailed> {
         if let Some(mut adapter) = self.adapter.take()
             && adapter.send(message).await.is_ok()
         {
-            return Ok(adapter);
+            return Ok((adapter, true));
         }
         let mut adapter =
             (self.claude.launch)().map_err(|error| TurnFailed(format!("Claude's adapter would not start: {error}")))?;
@@ -108,21 +108,24 @@ impl ClaudeAgent {
         }
         .await
         {
-            Ok(()) => Ok(adapter),
+            Ok(()) => Ok((adapter, false)),
             Err(_) => Err(TurnFailed(adapter.ended().await)),
         }
     }
 
     /// Reports the turn `adapter`'s lines describe, until Claude ends it, which keeps the adapter for the next turn,
     /// or the adapter fails.
-    async fn follow(&mut self, mut adapter: Adapter, turn: &mut Turn) -> Result<(), TurnFailed> {
+    async fn follow(&mut self, mut adapter: Adapter, turn: &mut Turn) -> Result<(), Unfinished> {
         let mut translator = Translator::default();
         let mut items: HashMap<_, OpenItem> = HashMap::new();
+        let mut answered = false;
+        let failed = |why| Unfinished { why: TurnFailed(why), answered: true };
         loop {
             let line = match adapter.line().await {
                 Ok(Some(line)) => line,
-                Ok(None) | Err(_) => return Err(TurnFailed(adapter.ended().await)),
+                Ok(None) | Err(_) => return Err(Unfinished { why: TurnFailed(adapter.ended().await), answered }),
             };
+            answered = true;
             let steps = match translator.read(&line) {
                 Ok(steps) => steps,
                 Err(error) => {
@@ -167,13 +170,19 @@ impl ClaudeAgent {
                     }
                     Step::TurnEnded(outcome) => {
                         self.adapter = Some(adapter);
-                        return outcome.map_err(TurnFailed);
+                        return outcome.map_err(failed);
                     }
-                    Step::AdapterFailed(reason) => return Err(TurnFailed(reason)),
+                    Step::AdapterFailed(reason) => return Err(failed(reason)),
                 }
             }
         }
     }
+}
+
+/// A turn whose adapter stopped before Claude ended it: why, and whether the adapter had written anything for it.
+struct Unfinished {
+    why: TurnFailed,
+    answered: bool,
 }
 
 impl Agent for ClaudeAgent {
@@ -181,8 +190,16 @@ impl Agent for ClaudeAgent {
         Box::pin(async move {
             let message =
                 json!({"type": "user", "message": {"role": "user", "content": prompt}, "parent_tool_use_id": null});
-            let adapter = self.deliver(&message).await?;
-            self.follow(adapter, turn).await
+            let (adapter, kept) = self.deliver(&message).await?;
+            match self.follow(adapter, turn).await {
+                // A kept adapter that ends without a word was ending as the message reached it, which then never
+                // reached Claude, so it goes to a new adapter, once.
+                Err(Unfinished { answered: false, .. }) if kept => {
+                    let (adapter, _) = self.deliver(&message).await?;
+                    self.follow(adapter, turn).await.map_err(|unfinished| unfinished.why)
+                }
+                outcome => outcome.map_err(|unfinished| unfinished.why),
+            }
         })
     }
 }
