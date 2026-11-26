@@ -3,7 +3,7 @@
 //! client that opens the thread late draws what one that watched every event come draws. It knows nothing of other
 //! threads, and says what the user's keys asked of the daemon rather than send it.
 
-use crate::fit::{columns, cut_end, one_line, printable, wrapped, wrapped_within};
+use crate::fit::{columns, cut_end, least, one_line, printable, wrapped, wrapped_within};
 use crate::page;
 use nullcode_protocol::{Answer, Attachment, ClientMessage, Item, ItemId, ItemKind, ItemState, Thread, ThreadEvent};
 use opentui::input::{KeyEvent, KeyEventKind};
@@ -673,7 +673,7 @@ impl Lines {
     /// Shows in a row of `room` columns `mark`, then `text`, from the tool, then `note`, words of the screen's own,
     /// as [`row`] fits them, all muted if `muted`.
     fn show(&self, app: &App, room: usize, mark: Span<'static>, text: &str, note: &str, muted: bool) {
-        let (mark_shown, rest) = row(app, room, &mark.content, &one_line(text), note);
+        let (mark_shown, rest) = row(app, room, &mark.content, text, note);
         let mark = Span { content: mark_shown.into(), ..mark };
         self.line.set_text(vec![mark, if muted { rest.fg(self.muted) } else { rest.into() }]);
     }
@@ -713,35 +713,42 @@ impl Lines {
     }
 }
 
-/// The least of a call's or a request's text a row shows, cut, rather than none of it, and of its note.
-const ROW_LEAST: usize = 2;
-
-/// `mark`, then `text`, then `note`, in a row of `room` columns: what of `mark` shows, and the rest of the row. The
-/// room goes, as far as it does, to the mark, cut at its end if even it is too long; then to the least of the text;
-/// then to the note, whole if it fits, else cut at its end, if there is room for the least of it; and then to the
-/// rest of the text, cut at its end. So as the room narrows, the text gives way first, down to its least; then the
-/// note, down to nothing; then the text, down to nothing; and the mark last. An empty text or note takes no room, and
-/// neither does the space or the separator before it.
+/// `mark`, then `text`, from outside, as [`one_line`] makes it, then `note`, in a row of `room` columns: what of
+/// `mark` shows, and the rest of the row. The room goes, as far as it does, to the mark, cut at its end if even it is
+/// too long; then to the [`least`] of the text, its first character and an ellipsis; then to the note, whole if it
+/// fits, else cut at its end, if there is room for the least of it; and then to the rest of the text, cut at its end.
+/// So as the room narrows, the text gives way first, down to its least; then the note, down to nothing; then the
+/// text, down to nothing; and the mark last. A space parts the mark from what follows it, and ` · ` the text from
+/// the note; an empty text or note takes no room, and neither does what would part it. Each part starts with a
+/// character of its own, so the row is as wide as its parts together, and fits its room whatever the text holds.
 fn row(app: &App, room: usize, mark: &str, text: &str, note: &str) -> (String, String) {
     let shown = cut_end(app, mark, room);
+    let text = one_line(app, text);
     let mut left = room.saturating_sub(columns(app, &shown));
-    let (text_whole, note_whole) = (columns(app, text), columns(app, note));
-    // A row whose mark is cut has no room for more, and none goes to a part that would not show.
-    if shown != mark || text_whole == 0 || left < 1 + text_whole.min(ROW_LEAST) {
+    // Gives a part, after the `gap` that parts it from what comes before it, the `wanted` columns, or as many as are
+    // left if they are at least `least`; an empty part takes none.
+    let mut give = |gap: usize, least: usize, wanted: usize| {
+        if wanted == 0 || left < gap + least {
+            return 0;
+        }
+        let given = wanted.min(left - gap);
+        left -= gap + given;
+        given
+    };
+    let text_least = least(app, &text);
+    let mut text_room = give(1, text_least, text_least);
+    // Nothing comes after a mark that is cut, or a text without room for its least.
+    if shown != mark || text_room < text_least {
         return (shown, String::new());
     }
-    let mut text_room = text_whole.min(ROW_LEAST);
-    left -= 1 + text_room;
-    let mut note_room = 0;
-    if note_whole > 0 && left >= 3 + note_whole.min(ROW_LEAST) {
-        note_room = note_whole.min(left - 3);
-        left -= 3 + note_room;
-    }
-    text_room += left.min(text_whole - text_room);
-    let mut rest = format!(" {}", cut_end(app, text, text_room));
-    if note_room > 0 {
-        rest.push_str(&format!(" · {}", cut_end(app, note, note_room)));
-    }
+    let note_room = give(if text_room > 0 { 3 } else { 1 }, least(app, note), columns(app, note));
+    text_room += give(0, 0, columns(app, &text) - text_room);
+    let parts: Vec<String> = [(text.as_str(), text_room), (note, note_room)]
+        .into_iter()
+        .filter(|&(_, room)| room > 0)
+        .map(|(part, room)| cut_end(app, part, room))
+        .collect();
+    let rest = if parts.is_empty() { String::new() } else { format!(" {}", parts.join(" · ")) };
     (shown, rest)
 }
 
@@ -1731,8 +1738,9 @@ mod tests {
         assert!(rows.contains(&"┃ ? Fetch example.com · waits its turn".to_owned()), "{frame}");
     }
 
-    /// Each kind of a call's or a request's row, in rooms of each width: what shows. Whatever the width, the row
-    /// fits its room, and never shows two spaces together or ends in one.
+    /// Each kind of a call's or a request's row, in rooms of each width: what shows. Whatever the width and the
+    /// text, the row, measured whole, fits its room, and never shows two spaces together, ends in one, or a
+    /// separator with nothing before it.
     #[test]
     fn a_rows_mark_text_and_note_give_way_in_order_and_the_row_always_fits_its_room() {
         let app = opentui::testing::TestApp::new(80, 24);
@@ -1740,6 +1748,11 @@ mod tests {
         let asking = ("?", "Write /home/someone/project/notes.txt", "asking");
         let waits = ("?", "Run ls", "waits its turn");
         let answered = ("Not answered:", "Fetch example.com", "");
+        let wide = ("?", "修复套接字模块", "asking");
+        let nameless = ("?", "", "asking");
+        let blank = ("?", "\x1b[31m\x1b[0m", "waits its turn");
+        let attached = ("?", "\u{FE0F}x", "asking");
+        let broken = ("?", "\nfoo\n\nbar\n", "asking");
         #[rustfmt::skip]
         let table = [
             (call, 40, "○ Bash cargo test --workspace"),
@@ -1762,19 +1775,88 @@ mod tests {
             (answered, 16, "Not answered: F…"),
             (answered, 15, "Not answered:"),
             (answered, 10, "Not answe…"),
+            (wide, 13, "? 修… · aski…"),
+            (wide, 7, "? 修复…"),
+            (wide, 5, "? 修…"),
+            (wide, 4, "?"),
+            (nameless, 20, "? asking"),
+            (nameless, 5, "? as…"),
+            (nameless, 3, "?"),
+            (blank, 20, "? waits its turn"),
+            (attached, 12, "? x · asking"),
+            (broken, 20, "? foo bar · asking"),
         ];
         for ((mark, text, note), room, expected) in table {
             let (mark, rest) = row(&app, room, mark, text, note);
             assert_eq!(format!("{mark}{rest}"), expected, "{room}");
         }
-        for (mark, text, note) in [call, asking, waits, answered] {
-            for room in 0..60 {
-                let (mark, rest) = row(&app, room, mark, text, note);
-                let shown = format!("{mark}{rest}");
-                assert!(columns(&app, &shown) <= room, "{room}: {shown:?}");
-                assert!(!shown.contains("  ") && !shown.ends_with(' '), "{room}: {shown:?}");
+        let texts = [
+            "Bash cargo test --workspace",
+            "修复套接字模块",
+            "",
+            "\x07",
+            "\x1b[31m\x1b[0m",
+            "\u{FE0F}x",
+            "\u{FE0F}Bash cargo test",
+            "\u{0301}Bash cargo test",
+            "\u{200D}Bash cargo test",
+            "\nfoo\n\n bar\n",
+        ];
+        for (mark, _, note) in [call, asking, waits, answered] {
+            for text in texts {
+                for room in 0..60 {
+                    let (mark, rest) = row(&app, room, mark, text, note);
+                    let shown = format!("{mark}{rest}");
+                    assert!(columns(&app, &shown) <= room, "{room}: {shown:?}");
+                    assert!(!shown.contains("  ") && !shown.ends_with(' '), "{room}: {shown:?}");
+                    assert!(!rest.starts_with(" ·"), "{room}: {shown:?}");
+                }
             }
         }
+    }
+
+    /// A request's text from outside that leaves nothing to show, or that begins with a character attached to none,
+    /// or with line breaks at its ends or together, shows in its row as one tidy line that fits the row.
+    #[test]
+    fn a_requests_text_shows_in_its_row_as_one_line_that_fits_whatever_the_text_holds() {
+        for (width, text, expected) in [
+            (20, "", "? asking"),
+            (20, "\x07", "? asking"),
+            (20, "\x1b[31m\x1b[0m", "? asking"),
+            (15, "\u{FE0F}x", "? x · asking"),
+            (20, "foo\n", "? foo · asking"),
+            (20, "\nfoo", "? foo · asking"),
+            (24, "foo\n\nbar", "? foo bar · asking"),
+        ] {
+            let (app, _) = showing(width, 20, earlier());
+            for message in [
+                waiting(2, "Run it"),
+                event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+                started(3, ItemKind::ToolCall, "Bash ls"),
+                asks(4, text, Some(ItemId(3)), false),
+            ] {
+                app.proxy().send(message).unwrap();
+            }
+
+            let frame = settled(&app);
+
+            let lines: Vec<&str> = frame.lines().map(str::trim).collect();
+            assert!(lines.contains(&expected), "{text:?}:\n{frame}");
+            for line in frame.lines() {
+                assert!(columns(&app, line) <= usize::from(width), "{text:?}: {line:?}");
+            }
+        }
+        let (app, _) = showing(40, 20, earlier());
+        for message in [
+            waiting(2, "Run it"),
+            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+            asks(4, "Run it", None, false),
+            asks(5, "\x07", None, false),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+        let frame = settled(&app);
+        assert!(frame.lines().map(str::trim).any(|line| line == "┃ ? waits its turn"), "{frame}");
     }
 
     fn stored(media_type: &str, size: u64, preview: Option<&str>) -> Attachment {

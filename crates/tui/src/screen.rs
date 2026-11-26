@@ -349,9 +349,9 @@ impl Screen {
         };
         // The bar's margins.
         let status = cut_end(app, &status, width.saturating_sub(2));
-        let (title, agent) = (one_line(&title), one_line(&agent));
+        let (title, agent) = (one_line(app, &title), one_line(app, &agent));
         let title = if title.is_empty() { "new thread" } else { &title };
-        let folder = one_line(&folder_as_shown(&folder, self.home.as_deref()));
+        let folder = one_line(app, &folder_as_shown(&folder, self.home.as_deref()));
         // The bar's margins, and a gap before the status.
         let room = width.saturating_sub(4 + columns(app, &status));
         let title = bar(app, title, &folder, &agent, room);
