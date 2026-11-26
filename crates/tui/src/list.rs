@@ -229,7 +229,7 @@ impl List {
             let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
             match row {
                 Row::Folder(folder) => {
-                    let folder = cut_start(app, &one_line(&folder_as_shown(folder, self.home.as_deref())), inside);
+                    let folder = cut_start(app, &one_line(app, &folder_as_shown(folder, self.home.as_deref())), inside);
                     view.add(&Text::new(app, folder).fg(theme.muted).wrap(WrapMode::None));
                 }
                 Row::Thread(thread) => {
@@ -239,7 +239,7 @@ impl List {
                     }
                     let (word, color) = state_word(thread.state, theme);
                     let mut room = inside.saturating_sub(2 + STATE_COLUMNS);
-                    let (title, agent_name) = (one_line(&thread.title), one_line(&thread.agent));
+                    let (title, agent_name) = (one_line(app, &thread.title), one_line(app, &thread.agent));
                     let agent = 2 + columns(app, &agent_name);
                     let shows_agent = room >= TITLE_LEAST + agent;
                     if shows_agent {
