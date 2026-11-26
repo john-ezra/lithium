@@ -1,6 +1,6 @@
 use crate::agent::{Agent, Constructor};
 use crate::store::Store;
-use crate::thread::{Listing, Thread};
+use crate::thread::{HeldSummary, Listing, Thread};
 use nullcode_protocol::{ThreadId, ThreadSummary};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -110,18 +110,22 @@ impl Daemon {
         self.lock().get(&id).cloned()
     }
 
-    /// Every thread's summary, in increasing order of id, and every summary sent from then on: each thread's that
-    /// starts, and each thread's whose summary changes. A summary may come again unchanged, but never after a later
-    /// one of its thread's, so a list that takes each as it comes ends as every thread stands.
     /// The names of the agents threads start on, the first being the one a start that names none is on.
     pub(crate) fn agents(&self) -> Vec<String> {
         self.agents.names()
     }
 
+    /// Every thread's summary, in increasing order of id, and every summary sent from then on: each thread's that
+    /// starts, and each thread's whose summary changes. A summary may come again unchanged, but never after a later
+    /// one of its thread's, so a list that takes each as it comes ends as every thread stands.
     pub(crate) fn list(&self) -> (Vec<ThreadSummary>, broadcast::Receiver<ThreadSummary>) {
         let threads = self.lock();
+        // Each summary is held as the list is followed, so that each change is either in the summary read or among
+        // those that follow it, never both.
+        let held: Vec<HeldSummary> = threads.values().map(|thread| thread.hold_summary()).collect();
         let changes = self.list.subscribe();
-        let mut summaries: Vec<ThreadSummary> = threads.values().map(|thread| thread.summary()).collect();
+        let mut summaries: Vec<ThreadSummary> = held.iter().map(|held| held.summary().clone()).collect();
+        drop(held);
         summaries.sort_unstable_by_key(|summary| summary.id.0);
         (summaries, changes)
     }
@@ -233,7 +237,7 @@ mod tests {
                 listing.wait();
                 thread.send(format!("message {turn}"));
                 let ended = Instant::now() + Duration::from_secs(10);
-                while thread.summary().state != ThreadState::Idle {
+                while thread.hold_summary().summary().state != ThreadState::Idle {
                     assert!(Instant::now() < ended, "turn {turn} did not end within ten seconds");
                     std::thread::yield_now();
                 }
@@ -241,13 +245,70 @@ mod tests {
                 listers.into_iter().flat_map(|lister| lister.join().unwrap()).collect()
             });
 
-            let now = thread.summary();
+            let now = thread.hold_summary().summary().clone();
             for (threads, mut changes) in taken {
                 let mut last = threads.into_iter().next_back();
                 while let Ok(change) = changes.try_recv() {
                     last = Some(change);
                 }
                 assert_eq!(last.as_ref(), Some(&now), "turn {turn}: a list ended with the thread as it stood before");
+            }
+        }
+    }
+
+    /// A list taken as a thread changes is never told of a summary older than one it has: what it takes, the list
+    /// and then each change, follows the thread forward.
+    #[test]
+    fn a_list_taken_as_a_thread_changes_is_never_told_of_it_as_it_stood_before() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let agents = Agents::new().register("quiet", |_, _| -> Box<dyn Agent> { Box::new(Quiet) });
+        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents).unwrap();
+        const LISTERS: usize = 4;
+        for round in 0..500 {
+            // A new thread's summaries each differ from the last: untitled and idle, working on its first message,
+            // and idle under that message's title.
+            let thread = runtime.block_on(daemon.start(None, directory.0.to_str().unwrap())).unwrap();
+            let title = format!("message {round}");
+            let (taking, listing) = (AtomicBool::new(true), Barrier::new(LISTERS + 1));
+            let taken: Vec<_> = std::thread::scope(|scope| {
+                let listers: Vec<_> = (0..LISTERS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            listing.wait();
+                            let mut taken = Vec::new();
+                            while taking.load(Ordering::Relaxed) {
+                                taken.push(daemon.list());
+                            }
+                            taken
+                        })
+                    })
+                    .collect();
+                listing.wait();
+                thread.send(title.clone());
+                let ended = Instant::now() + Duration::from_secs(10);
+                while thread.hold_summary().summary().state != ThreadState::Idle {
+                    assert!(Instant::now() < ended, "round {round}: the turn did not end within ten seconds");
+                    std::thread::yield_now();
+                }
+                taking.store(false, Ordering::Relaxed);
+                listers.into_iter().flat_map(|lister| lister.join().unwrap()).collect()
+            });
+
+            let stage = |summary: &ThreadSummary| match (summary.title.is_empty(), summary.state) {
+                (true, _) => 0,
+                (false, ThreadState::Working) => 1,
+                (false, _) => 2,
+            };
+            for (threads, mut changes) in taken {
+                let mut seen: Vec<_> = threads.iter().filter(|listed| listed.id == thread.id()).map(stage).collect();
+                while let Ok(change) = changes.try_recv() {
+                    if change.id == thread.id() {
+                        seen.push(stage(&change));
+                    }
+                }
+                assert!(seen.is_sorted(), "round {round}: a list was told of the thread going back: {seen:?}");
             }
         }
     }

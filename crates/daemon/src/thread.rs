@@ -53,9 +53,10 @@ impl Thread {
         self.record.subscribe()
     }
 
-    /// The thread as a list shows it now.
-    pub fn summary(&self) -> ThreadSummary {
-        self.record.lock().summary.clone()
+    /// The thread as a list shows it now, held so: no change to it is made, and so none sent to the list, until
+    /// the hold is let go.
+    pub fn hold_summary(&self) -> HeldSummary<'_> {
+        HeldSummary(self.record.lock())
     }
 
     /// Adds the user's message to the thread, where it waits until the turns before it complete.
@@ -140,6 +141,15 @@ async fn run(running: impl Future<Output = Result<(), TurnFailed>>, mut interrup
                 ));
             }
         }
+    }
+}
+
+/// A thread's summary, which stays as it is while this lives.
+pub struct HeldSummary<'a>(MutexGuard<'a, State>);
+
+impl HeldSummary<'_> {
+    pub fn summary(&self) -> &ThreadSummary {
+        &self.0.summary
     }
 }
 
