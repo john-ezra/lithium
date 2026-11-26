@@ -60,6 +60,13 @@ fn options(session: Option<&str>) -> Value {
     options
 }
 
+/// `options` as the daemon sends them to an adapter process, which hand `claude` the daemon's whole environment:
+/// in these tests, `PATH` alone.
+fn spawned(mut options: Value) -> Value {
+    options["env"] = json!({"PATH": std::env::var("PATH").unwrap()});
+    options
+}
+
 /// The conversation as kinds, texts, and whether each item failed, after checking every item has ended.
 fn conversation(thread: &Thread) -> Vec<(ItemKind, &str, bool)> {
     assert!(!thread.turn_running && thread.items.iter().all(|item| item.state != ItemState::Open), "{thread:#?}");
@@ -340,14 +347,16 @@ async fn a_long_tool_result_is_kept_once_in_a_content_file_that_each_call_return
     assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), long);
 }
 
-/// A shell script that stands in for the adapter. It writes each set of options it is given to the file
-/// `$LAUNCHES`, and answers each message with a session's first reply. Its first launch stops as `$FIRST` says:
+/// A shell script that stands in for the adapter. It writes each set of options it is given to the file named by
+/// its first argument, and answers each message with a session's first reply. Its first launch stops as its second
+/// argument says:
 /// `dies` exits partway through the reply; `complains` does too, having first written more to its stderr than the
 /// daemon keeps; `exits` exits once it has replied, having already stopped reading; `quits` exits once it has
 /// replied, still reading, as the adapter does when its query ends; and `swallows` reads its second message and exits
 /// without a word, as an adapter that was exiting just as the message reached it.
 /// It is POSIX sh, for macOS as for Linux: there `wc` pads its count with spaces, which arithmetic drops.
 const STAND_IN: &str = r#"
+LAUNCHES=$1 FIRST=$2
 read -r options
 printf '%s\n' "$options" >> "$LAUNCHES"
 launch=$(($(wc -l < "$LAUNCHES")))
@@ -397,7 +406,7 @@ async fn an_adapter_that_dies_mid_turn_fails_the_turn_and_the_next_turn_resumes_
     assert_eq!(conversation[2].0, Failure);
     assert!(conversation[2].1.contains("exit status: 3"), "{:?}", conversation[2].1);
     assert_eq!(conversation[3..], [(UserMessage, "Second", false), (AssistantText, "Partial reply", false)]);
-    assert_eq!(options_given, [options(None), options(Some("session-1"))]);
+    assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -413,7 +422,7 @@ async fn an_adapter_that_exits_between_turns_is_started_again_and_resumes_the_se
             (AssistantText, "Partial reply", false),
         ]
     );
-    assert_eq!(options_given, [options(None), options(Some("session-1"))]);
+    assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
 }
 
 /// An adapter whose query has ended exits, and the message after it must reach Claude through a new adapter that
@@ -426,7 +435,11 @@ async fn a_message_to_an_adapter_whose_query_ended_is_answered_by_a_new_one_that
         let answered = [(UserMessage, "First", false), (AssistantText, "Partial reply", false)];
         let again = [(UserMessage, "Second", false), (AssistantText, "Partial reply", false)];
         assert_eq!(conversation(&thread), [answered, again].concat(), "when the first adapter {first}");
-        assert_eq!(options_given, [options(None), options(Some("session-1"))], "when the first adapter {first}");
+        assert_eq!(
+            options_given,
+            [spawned(options(None)), spawned(options(Some("session-1")))],
+            "when the first adapter {first}"
+        );
     }
 }
 
@@ -546,17 +559,13 @@ fn an_adapters_stderr_is_shown_in_a_turn_it_fails_and_never_in_the_daemons_log()
 /// A Claude whose adapters are [`STAND_IN`] processes that record their options in `launches`, the first of which
 /// stops as `first` says.
 fn stand_in(launches: &Path, first: &str) -> Claude {
-    let environment = [
-        ("PATH".into(), std::env::var_os("PATH").unwrap()),
-        ("LAUNCHES".into(), launches.into()),
-        ("FIRST".into(), first.into()),
-    ];
-    let command = || {
+    let (launches, first) = (launches.to_owned(), first.to_owned());
+    let command = move || {
         let mut command = Command::new("sh");
-        command.args(["-c", STAND_IN]);
+        command.args(["-c", STAND_IN, "stand-in"]).arg(&launches).arg(&first);
         command
     };
-    Claude::spawning(command, environment, Some(PROGRAM.to_owned()))
+    Claude::spawning(command, [("PATH".into(), std::env::var_os("PATH").unwrap())], Some(PROGRAM.to_owned()))
 }
 
 /// The agents of a daemon whose `claude` runs [`STAND_IN`] processes that record their options in `launches`.
@@ -590,7 +599,7 @@ fn a_thread_reopened_after_the_daemon_stops_resumes_its_claude_session() {
 
     let given: Vec<Value> =
         std::fs::read_to_string(&launches).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-    assert_eq!(given, [options(None), options(Some("session-1"))]);
+    assert_eq!(given, [spawned(options(None)), spawned(options(Some("session-1")))]);
     assert_eq!(reopened, before, "what the agent keeps reached the thread clients see");
     assert_eq!(conversation(&after)[2..], [(UserMessage, "Second", false), (AssistantText, "Partial reply", false)]);
     let file = std::fs::read_to_string(path.state().join("threads").join(format!("{}.jsonl", before.id.0))).unwrap();

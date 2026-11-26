@@ -72,6 +72,17 @@ test("a line that is not JSON is reported, without what it held, as one line and
   assert.doesNotMatch(stdout + stderr, /secret/);
 });
 
+// The options carry the daemon's whole environment for claude, its secrets with it.
+test("options that are not JSON are reported, without what they held, as one line and end the adapter", async () => {
+  const { code, stdout, stderr } = await run(['{"env":{"ANTHROPIC_API_KEY":"a secret"} cut short']);
+
+  const lines = stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+  assert.notEqual(code, 0);
+  const failure = "the daemon sent the adapter something that is not a line of JSON";
+  assert.deepEqual(lines, [{ type: "adapter_error", message: failure }]);
+  assert.doesNotMatch(stdout + stderr, /secret/);
+});
+
 test("an adapter whose input closes before any options ends quietly", async () => {
   const { code, stdout } = await run([]);
 
