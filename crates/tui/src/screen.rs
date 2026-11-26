@@ -287,7 +287,7 @@ impl Screen {
     }
 
     fn refresh_bar(&self) {
-        self.title.set_text(format!("Null Code · {} · {}", self.agent, self.folder));
+        self.title.set_text(format!("Null Code · thread {} · {} · {}", self.thread.0, self.agent, self.folder));
         self.status.set_text(match (&self.disconnected, self.turn_running) {
             (Some(reason), _) => format!("disconnected: {reason}"),
             (None, true) => "working".to_owned(),
@@ -314,7 +314,7 @@ mod tests {
         let app = TestApp::new(80, 20);
         let thread = Thread {
             id: THREAD,
-            agent: "Test agent".to_owned(),
+            agent: "test".to_owned(),
             folder: "/home/someone/project".to_owned(),
             items: vec![
                 Item {
@@ -407,13 +407,13 @@ mod tests {
     }
 
     #[test]
-    fn the_bar_names_the_agent_and_the_folder_it_works_in() {
+    fn the_bar_names_the_thread_its_agent_and_the_folder_it_works_in() {
         let (app, _) = screen();
 
         let frame = app.render().text();
 
         let bar = frame.lines().next().unwrap();
-        assert!(bar.contains("Test agent") && bar.contains("/home/someone/project"), "{bar}");
+        assert!(bar.contains("thread 1 · test · /home/someone/project"), "{bar}");
     }
 
     #[test]
@@ -541,7 +541,7 @@ mod tests {
     #[test]
     fn a_snapshot_shows_each_items_attachments() {
         let (app, _) = screen();
-        let mut thread = Thread::new(THREAD, "Test agent", "/home/someone/project");
+        let mut thread = Thread::new(THREAD, "test", "/home/someone/project");
         for event in [
             ThreadEvent::ItemStarted { item: ItemId(0), kind: ItemKind::AssistantText, text: "Look:".to_owned() },
             ThreadEvent::AttachmentAdded { item: ItemId(0), attachment: stored("image/png", 999, None) },

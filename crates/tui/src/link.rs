@@ -60,15 +60,14 @@ impl Link {
         Ok(Self { lines, writer })
     }
 
-    /// Starts a thread on the agent the daemon knows as `agent`, working in `folder`, an absolute path, and returns
-    /// it. The error says, for the user, why there is none.
-    pub async fn start(&mut self, agent: &str, folder: &str) -> io::Result<Thread> {
-        let start = ClientMessage::Start { agent: agent.to_owned(), folder: folder.to_owned() };
-        self.writer.write_all(&encode(&start)).await?;
+    /// Sends `request`, a [`ClientMessage::Start`] or [`ClientMessage::Open`], and returns the thread the daemon
+    /// opens for it. The error says, for the user, why there is none.
+    pub async fn open(&mut self, request: ClientMessage) -> io::Result<Thread> {
+        self.writer.write_all(&encode(&request)).await?;
         match decode(&next_line(&mut self.lines).await?)? {
             DaemonMessage::Opened { thread } => Ok(thread),
-            DaemonMessage::Refused { reason } => Err(io::Error::other(format!("the daemon would not start: {reason}"))),
-            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "the daemon did not answer the start")),
+            DaemonMessage::Refused { reason } => Err(io::Error::other(format!("the daemon refused: {reason}"))),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "the daemon did not answer")),
         }
     }
 
