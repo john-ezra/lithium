@@ -224,7 +224,8 @@ pub struct Translator {
     answers: Option<Vec<String>>,
     /// Whether Claude has named a message the turn answers, and so has taken it.
     taken: bool,
-    /// The last failure Claude Code reported in a result that names no message.
+    /// The last failure Claude Code reported in a result that names no message, since the last line that named the
+    /// turn.
     nameless_failure: Option<NamelessFailure>,
     /// What the stream has shown of the message streaming now.
     streaming: Option<Streaming>,
@@ -328,7 +329,7 @@ impl Translator {
 
     /// The last failure Claude Code reported, while the turn ran, in a result that names no message, such as one that
     /// refused to start or a worker that crashed: no turn's own end, but why the turn failed if the adapter stops
-    /// before that.
+    /// before that, unless a line naming the turn has come since.
     pub fn nameless_failure(&self) -> Option<&NamelessFailure> {
         self.nameless_failure.as_ref()
     }
@@ -353,7 +354,11 @@ impl Translator {
         {
             self.answers = Some(named.clone());
         }
-        self.taken |= !named.is_empty() && self.of_this_turn(&named);
+        if !named.is_empty() && self.of_this_turn(&named) {
+            self.taken = true;
+            // A failure that came before was not of this turn, or this turn has gone on past it.
+            self.nameless_failure = None;
+        }
         match message {
             Message::System { subtype, session_id, claude_code_version } if subtype == "init" => {
                 if let Some(session) = session_id {

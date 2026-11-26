@@ -1695,6 +1695,28 @@ async fn a_nameless_failure_before_the_adapter_stops_is_why_the_turn_failed() {
     }
 }
 
+/// A failure in a result that names no message is why the turn failed only while nothing of the turn's own has come
+/// after it. One may come first from a turn Claude started by itself as the message reached it, or in the middle of
+/// the turn from a worker of Claude Code's, after which the turn goes on; once a line names the turn, the failure is
+/// not the turn's, and why the adapter then stops is why the turn failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nameless_failure_a_line_of_the_turns_own_follows_is_not_why_the_turn_failed() {
+    let begun = reply("Two")[0].clone();
+    let going_on = named(serde_json::from_str(&unnamed_reply("More")).unwrap()).to_string();
+    let broke = nameless_failure("A task of Claude's own broke.", false);
+    let cases = [vec![broke.clone(), begun.clone(), failure()], vec![begun, broke, going_on, failure()]];
+    for lines in cases {
+        let path = SocketPath::new();
+        start_daemon(&path, scripted(vec![vec![reply("One"), lines.clone()]], Arc::default()));
+
+        let thread = converse_in_time(&path.0, &["First", "Second"]).await;
+
+        let shown = conversation(&thread);
+        let failed = (Failure, "Claude's adapter failed: the script failed", false);
+        assert_eq!((shown[2], shown.last().copied()), ((UserMessage, "Second", false), Some(failed)), "{lines:?}");
+    }
+}
+
 /// A failure in a result that names no message changes nothing once the turn's own result comes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_nameless_failure_followed_by_the_turns_own_result_changes_nothing() {
