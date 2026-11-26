@@ -2,6 +2,7 @@
 //! ways to read their frames.
 
 use crate::conversation::ARM_AFTER;
+use crate::link::Disconnected;
 use crate::screen::{Start, build};
 use nullcode_protocol::{
     Attachment, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Thread, ThreadEvent, ThreadId,
@@ -79,6 +80,11 @@ pub(crate) fn settled(app: &TestApp) -> String {
         frame = app.render().text();
     }
     frame
+}
+
+/// The link's word that its connection to the daemon ended, and that it is bringing the link back.
+pub(crate) fn dropped() -> Disconnected {
+    Disconnected { reason: "the daemon closed the connection".to_owned(), retrying: true }
 }
 
 pub(crate) fn event(event: ThreadEvent) -> DaemonMessage {

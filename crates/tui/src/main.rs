@@ -3,6 +3,8 @@ mod fit;
 mod link;
 mod list;
 mod page;
+#[cfg(test)]
+mod reconnecting;
 mod screen;
 #[cfg(test)]
 mod testing;
@@ -12,6 +14,7 @@ use nullcode_protocol::{ClientMessage, ThreadId, local_socket_path, log_panics_b
 use opentui::prelude::*;
 use screen::Start;
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 const USAGE: &str = "\
@@ -101,21 +104,26 @@ fn run(request: Request) -> Result<(), Box<dyn std::error::Error>> {
     let _entered = runtime.enter();
     // Connecting, and opening a thread asked for by its id, before the app takes the terminal leaves any failure
     // readable in the shell.
-    let mut link = runtime.block_on(Link::connect(&local_socket_path()))?;
+    let path = local_socket_path();
+    let mut link = runtime.block_on(Link::connect(&path))?;
     let start = match request {
         Request::Start { agent, folder } => Start::New { agent, folder },
         Request::Open(thread) => Start::Thread(runtime.block_on(link.open(thread))?),
     };
 
     let app = App::new(AppOptions::default().with_title("Null Code"))?;
-    let outbox = link.carry(app.proxy());
-    // A closed outbox means the link is gone, and the screen says so once the app runs.
-    let _ = outbox.send(ClientMessage::List);
-    screen::build(&app, start, std::env::var("HOME").ok(), move |message| {
-        let _ = outbox.send(message);
-    });
+    show(&app, link, path, start, std::env::var("HOME").ok());
     app.run()?;
     Ok(())
+}
+
+/// Fills `app` with the screen, showing `start`, and folders in `home` from a `~`, and carries what passes between it
+/// and the daemon over `link`, and over a new connection to the daemon at `path` each time one ends, on the current
+/// Tokio runtime.
+fn show(app: &App, link: Link, path: PathBuf, start: Start, home: Option<String>) {
+    let outbox = link.carry(path, app.proxy());
+    outbox.send(ClientMessage::List);
+    screen::build(app, start, home, move |message| outbox.send(message));
 }
 
 #[cfg(test)]

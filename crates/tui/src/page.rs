@@ -8,7 +8,8 @@
 pub struct Wants {
     /// The request that asks, pinned above the message box.
     pub request: Option<Request>,
-    /// Why the daemon would not start the new thread shown.
+    /// What the page says of the daemon, under the bar: why the link to it is down, why it does not yet follow the
+    /// thread shown, and why it would not start the new thread shown.
     pub refusal: u16,
     /// Whether other threads ask, which the notice above the message box says.
     pub notice: bool,
@@ -48,8 +49,8 @@ pub const CONVERSATION_LEAST: u16 = 5;
 
 /// The rows of a page `height` rows high that each part of `wants` gets. Kept first, in this order: the bar; the
 /// message box with one line; and the keys that answer the request with the first row of its line, which says what
-/// they answer, whole or not at all. Then, as far as the rows go: the rest of the request's line; why a new thread
-/// would not start; the notice; the message box's further lines; the conversation, to [`CONVERSATION_LEAST`]; the
+/// they answer, whole or not at all. Then, as far as the rows go: the rest of the request's line; what the page says
+/// of the daemon; the notice; the message box's further lines; the conversation, to [`CONVERSATION_LEAST`]; the
 /// glance; and the conversation all that is left. The conversation gives the request its gap once it has a row
 /// besides.
 pub fn share(height: u16, wants: Wants) -> Rows {

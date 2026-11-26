@@ -111,6 +111,7 @@ name = "nullcode"
 version = "0.1.0"
 dependencies = [
  "nullcode-protocol",
+ "nullcoded",
  "opentui",
  "tokio",
 ]

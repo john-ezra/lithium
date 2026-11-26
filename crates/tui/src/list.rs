@@ -191,8 +191,9 @@ impl List {
         lines.min(usize::from(height).saturating_sub(2))
     }
 
-    /// Draws the list as it stands, from the row that keeps the cursor in view.
-    pub fn draw(&mut self, app: &App, disconnected: bool) {
+    /// Draws the list as it stands, from the row that keeps the cursor in view, with the word for the link to the
+    /// daemon while it is `down`.
+    pub fn draw(&mut self, app: &App, down: Option<&str>) {
         if self.cursor.is_none_or(|cursor| !self.threads.contains_key(&cursor)) {
             self.cursor = None;
             self.step(0);
@@ -200,10 +201,10 @@ impl List {
         let (width, theme) = (app.size().0, &self.theme);
         let inside = inside(width);
         let asking = self.asking_besides(None);
-        let status = match (disconnected, asking) {
-            (true, _) => "disconnected".to_owned(),
-            (false, 0) => String::new(),
-            (false, asking) => format!("{asking} asking"),
+        let status = match (down, asking) {
+            (Some(down), _) => down.to_owned(),
+            (None, 0) => String::new(),
+            (None, asking) => format!("{asking} asking"),
         };
         let title = cut_end(app, "Threads", inside);
         // The status shows whole, a column clear of the title, or not at all.
