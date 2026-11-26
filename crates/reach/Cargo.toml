@@ -10,3 +10,5 @@ default-run = "nullcode-reach"
 libc.workspace = true
 # For the reply its test agent gives, which the check waits to see drawn.
 nullcoded = { path = "../daemon" }
+# For the daemon's hello, and the changes a thread's file records, which the check reads to prove the conversation.
+nullcode-protocol = { path = "../protocol" }
