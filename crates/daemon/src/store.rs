@@ -32,6 +32,11 @@ const FORMAT: &str = "nullcode-thread";
 /// change to how the protocol writes a `ThreadEvent`, which is how the file writes each change clients see.
 const VERSION: u32 = 1;
 
+/// The largest id a thread or an item may have, and so the largest a file may name. It is the largest integer a
+/// JavaScript number holds exactly, so a web client reads every id right, and counting on from it cannot reach the
+/// end of a `u64`, so choosing the next id never overflows.
+const MAX_ID: u64 = (1 << 53) - 1;
+
 /// Where this user's daemon keeps its state: `$NULLCODE_STATE_DIR` when it is set, else `nullcode` in
 /// `$XDG_STATE_HOME`, else `.local/state/nullcode` in the home directory, on macOS as on Linux.
 pub fn state_directory() -> io::Result<PathBuf> {
@@ -134,7 +139,8 @@ impl Store {
         })?;
         let threads = directory.join("threads");
         DirBuilder::new().recursive(true).mode(0o700).create(&threads)?;
-        let next_thread = thread_ids(&threads)?.last().map_or(1, |id| id.0 + 1);
+        let highest = thread_ids(&threads)?.into_iter().rev().find(|id| id.0 <= MAX_ID);
+        let next_thread = highest.map_or(1, |id| id.0 + 1);
         let content = Content::open(directory.join("content"))?;
         Ok(Self(Arc::new(Inner {
             threads,
@@ -163,6 +169,9 @@ impl Store {
     pub(crate) fn create(&self, agent: &str) -> io::Result<StoredThread> {
         loop {
             let id = ThreadId(self.0.next_thread.fetch_add(1, Ordering::Relaxed));
+            if id.0 > MAX_ID {
+                return Err(io::Error::other(format!("every thread id up to {MAX_ID} is taken")));
+            }
             let path = self.thread_path(id);
             let file = match OpenOptions::new().append(true).create_new(true).mode(0o600).open(&path) {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -190,6 +199,9 @@ impl Store {
     pub(crate) fn load(&self, id: ThreadId) -> Result<StoredThread, LoadError> {
         let path = self.thread_path(id);
         let refuse = |reason: String| LoadError { path: path.clone(), reason };
+        if id.0 > MAX_ID {
+            return Err(refuse(format!("its id is above the largest a thread may have, {MAX_ID}")));
+        }
         let mut file =
             OpenOptions::new().read(true).append(true).open(&path).map_err(|error| refuse(error.to_string()))?;
         let mut contents = Vec::new();
@@ -221,6 +233,12 @@ impl Store {
             let change: Change = serde_json::from_str(line)
                 .map_err(|error| refuse(format!("line {number} is not a change this nullcoded knows: {error}")))?;
             match change {
+                Change::Thread(ThreadEvent::ItemStarted { item, .. }) if item.0 > MAX_ID => {
+                    return Err(refuse(format!(
+                        "line {number} starts item {}, above the largest id an item may have, {MAX_ID}",
+                        item.0
+                    )));
+                }
                 Change::Thread(event) => thread.apply(&event),
             }
         }
@@ -438,6 +456,34 @@ pub(crate) mod tests {
 
         assert_eq!(store.create("Test agent").unwrap().thread.id, ThreadId(8));
         assert_eq!(store.create("Test agent").unwrap().thread.id, ThreadId(9));
+    }
+
+    /// An id read from disk is never trusted to have room after it: one bad file must not stop the daemon, and
+    /// every healthy thread with it.
+    #[tokio::test]
+    async fn a_file_whose_ids_leave_no_room_after_them_is_refused_and_the_rest_load() {
+        let directory = TestDirectory::new();
+        std::fs::create_dir_all(directory.0.join("threads")).unwrap();
+        let (changes, thread) = one_exchange();
+        let top_item = r#"{"type":"item_started","item":18446744073709551615,"kind":"user_message","text":"Hi"}"#;
+        let files = [
+            (1, header(1, VERSION) + &changes),
+            (2, header(2, VERSION) + top_item + "\n"),
+            (u64::MAX, header(u64::MAX, VERSION)),
+        ];
+        for (id, contents) in &files {
+            std::fs::write(directory.thread_file(*id), contents).unwrap();
+        }
+
+        let store = Store::open(&directory.0).unwrap();
+
+        assert_eq!(store.load(ThreadId(1)).unwrap().thread, thread);
+        for (id, contents) in &files[1..] {
+            let error = store.load(ThreadId(*id)).err().expect("the file was refused").to_string();
+            assert!(error.contains("largest"), "the refusal does not say why: {error}");
+            assert_eq!(&std::fs::read_to_string(directory.thread_file(*id)).unwrap(), contents);
+        }
+        assert_eq!(store.create("Test agent").unwrap().thread.id, ThreadId(3));
     }
 
     /// A thread's file is found by its id's own name, so another spelling of the same number would be a second file
