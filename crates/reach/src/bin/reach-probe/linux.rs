@@ -18,6 +18,8 @@
 //! - `open-in-root <directory> <path>`: opens a path resolved as if the directory were the root;
 //! - `control <request>`: makes the device request of that number of standard input;
 //! - `ask-about <pid>`: asks which processors the process numbered `pid` may run on;
+//! - `fcntl <command>`: gives standard input the descriptor command of that number, with 0;
+//! - `prctl <option>`: sets the process option of that number, with 0s;
 //! - `call <number>`: makes the system call of that number, with no arguments;
 //! - `observe-unable <act>`: observes `<act>` done by this program again, while the kernel refuses to say what each
 //!   system call is, and prints what it saw, one reach a line;
@@ -75,6 +77,16 @@ fn perform(act: &[String]) -> Result<(), String> {
                 let mut set: libc::cpu_set_t = std::mem::zeroed();
                 libc::sched_getaffinity(pid, size_of::<libc::cpu_set_t>(), &mut set);
             }
+        }
+        [verb, command] if verb == "fcntl" => {
+            let command = parse_number(command)? as libc::c_int;
+            // SAFETY: a command given 0; one standard input does not take does nothing but fail.
+            unsafe { libc::fcntl(0, command, 0) };
+        }
+        [verb, option] if verb == "prctl" => {
+            let option = parse_number(option)? as libc::c_int;
+            // SAFETY: an option given 0s, which ask nothing of the process's memory.
+            unsafe { libc::prctl(option, 0, 0, 0, 0) };
         }
         [verb, number] if verb == "call" => {
             let number = parse_number(number)? as libc::c_long;

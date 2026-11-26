@@ -29,9 +29,9 @@ pub(crate) enum Treatment {
     Start(Flags),
     /// Acts on the process or thread in argument `pid`: allowed for this process and its own threads.
     OwnProcess { pid: usize },
-    /// Makes the device request in its second argument of a descriptor it holds: allowed only for those
-    /// [`REQUESTS`] lists.
-    DeviceRequest,
+    /// Allowed only when argument `argument`, the `what` it asks for, is one of those `listed`: a call that with
+    /// some arguments reaches nothing beyond what the process holds, and with others reaches more.
+    Listed { argument: usize, what: &'static str, listed: &'static [u32] },
     /// Refused, for this reason.
     Refused(&'static str),
 }
@@ -61,16 +61,44 @@ const MESSAGES: &str = "exchanges messages with other programs through no file o
 pub(crate) const OTHER_PROCESSES: &str = "reaches into another process";
 const UNSEEN_OPENS: &str = "opens files or connections in a way the observer cannot see into";
 
-/// The device requests allowed, each a terminal's, made of the terminal the program runs in.
-pub(crate) const REQUESTS: &[libc::Ioctl] = &[
+// Each list is of values the kernel takes as an int.
+
+/// The device requests allowed, each a terminal's, made of the terminal the program runs in. A C library reads and
+/// changes the terminal's settings with the first of each pair below or the second, by its version.
+const REQUESTS: &[u32] = &[
     // Reads the terminal's settings.
-    libc::TCGETS2,
-    // Changes them, as to take each key as it is pressed, and back.
-    libc::TCSETS2,
+    libc::TCGETS as u32,
+    libc::TCGETS2 as u32,
+    // Changes them, as to take each key as it is pressed, and back: at once, once what was written has been sent,
+    // or once that has been sent and input not yet read discarded.
+    libc::TCSETS as u32,
+    libc::TCSETSW as u32,
+    libc::TCSETSF as u32,
+    libc::TCSETS2 as u32,
+    libc::TCSETSW2 as u32,
+    libc::TCSETSF2 as u32,
     // Discards input typed but not yet read.
-    libc::TCFLSH,
+    libc::TCFLSH as u32,
     // Reads the terminal's size.
-    libc::TIOCGWINSZ,
+    libc::TIOCGWINSZ as u32,
+];
+
+/// The commands allowed of a descriptor the program holds.
+const COMMANDS: &[u32] = &[
+    // Reads whether the descriptor is closed when a program starts.
+    libc::F_GETFD as u32,
+    // Reads and changes how it is read and written, as without waiting. Asking there to be signalled when it is
+    // ready signals no process until one is named, which only the refused `F_SETOWN` and `F_SETOWN_EX` do.
+    libc::F_GETFL as u32,
+    libc::F_SETFL as u32,
+    // Makes a second descriptor for the same file, closed when a program starts.
+    libc::F_DUPFD_CLOEXEC as u32,
+];
+
+/// The options of its own process the program may set.
+const OPTIONS: &[u32] = &[
+    // Names the calling thread, as tools that list threads show it.
+    libc::PR_SET_NAME as u32,
 ];
 
 macro_rules! calls {
@@ -98,23 +126,26 @@ calls! {
     SYS_brk | SYS_mmap | SYS_munmap | SYS_mprotect | SYS_madvise => Contained;
     // Its own threads: waiting on and waking each other, and each thread's own records for the kernel.
     SYS_futex | SYS_set_robust_list | SYS_set_tid_address | SYS_rseq | SYS_gettid | SYS_exit | SYS_exit_group
-        | SYS_arch_prctl | SYS_prctl => Contained;
+        | SYS_arch_prctl => Contained;
     // Its own signals.
     SYS_rt_sigaction | SYS_rt_sigprocmask | SYS_rt_sigreturn | SYS_sigaltstack => Contained;
     // Descriptors it holds: reading and writing them, waiting on them, and making new ones that name nothing,
     // a pipe, an event counter, a waiting list, and a pair of sockets joined to each other.
-    SYS_read | SYS_write | SYS_writev | SYS_lseek | SYS_close | SYS_fstat | SYS_getdents64 | SYS_fsync | SYS_fcntl
+    SYS_read | SYS_write | SYS_writev | SYS_lseek | SYS_close | SYS_fstat | SYS_getdents64 | SYS_fsync
         | SYS_flock | SYS_epoll_create1 | SYS_epoll_ctl | SYS_eventfd2 | SYS_pipe2 | SYS_socketpair => Contained;
     #[cfg(target_arch = "x86_64")]
     SYS_poll | SYS_epoll_wait => Contained;
-    // Sockets it holds: listening and accepting on one bound already, and receiving, and its options.
+    // Sockets it holds: listening and accepting on one bound already, and receiving, and its options. Listening on
+    // one not yet bound gives an Internet socket an address of the kernel's choosing, but making one is refused.
     SYS_listen | SYS_accept4 | SYS_recvfrom | SYS_getsockopt | SYS_shutdown => Contained;
     // Time, randomness, and which user it runs as.
     SYS_clock_nanosleep | SYS_getrandom | SYS_geteuid => Contained;
 
     // Which processors it may run on, and its own limits.
     SYS_sched_getaffinity | SYS_prlimit64 => OwnProcess { pid: 0 };
-    SYS_ioctl => DeviceRequest;
+    SYS_ioctl => Listed { argument: 1, what: "request", listed: REQUESTS };
+    SYS_fcntl => Listed { argument: 1, what: "command", listed: COMMANDS };
+    SYS_prctl => Listed { argument: 0, what: "option", listed: OPTIONS };
     SYS_clone => Start(Flags::Argument(0));
     SYS_clone3 => Start(Flags::Structure(0));
     #[cfg(target_arch = "x86_64")]

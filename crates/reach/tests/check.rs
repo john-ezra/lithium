@@ -56,7 +56,7 @@ impl Probed {
     /// What the probe reached for doing `act` in the working directory `directory`, and what of it is not allowed.
     fn run_in(&self, directory: &Path, act: &[&str]) -> (Vec<Reach>, Vec<Breach>) {
         let mut probe = Command::new(PROBE);
-        probe.args(act).env_clear().current_dir(directory);
+        probe.args(act).env_clear().current_dir(directory).stdin(std::process::Stdio::null());
         let observation = Observed::start(probe).unwrap().finish(Duration::from_secs(10)).unwrap();
         assert!(observation.status.success(), "the probe failed doing {act:?}");
         let breaches = Allowed::new(&self.places).unwrap().breaches(&observation.reaches);
@@ -338,6 +338,45 @@ fn pushing_input_into_the_terminal_as_if_typed_fails_the_check() {
     let (_, breaches) = probed.run(&["control", "0x5412"]);
 
     assert!(reported(&breaches, "ioctl request 0x5412"), "the request passed: {breaches:#?}");
+}
+
+#[test]
+fn the_terminal_requests_every_c_library_makes_for_the_terminals_settings_pass() {
+    let probed = Probed::new("terminal-settings");
+
+    let requests = [
+        libc::TCGETS,
+        libc::TCSETS,
+        libc::TCSETSW,
+        libc::TCSETSF,
+        libc::TCGETS2,
+        libc::TCSETS2,
+        libc::TCSETSW2,
+        libc::TCSETSF2,
+    ];
+    for request in requests {
+        let (_, breaches) = probed.run(&["control", &format!("{request:#x}")]);
+        assert!(breaches.is_empty(), "request {request:#x} was refused: {breaches:#?}");
+    }
+}
+
+#[test]
+fn a_descriptor_set_to_signal_a_process_fails_the_check() {
+    let probed = Probed::new("fcntl");
+
+    let (_, breaches) = probed.run(&["fcntl", &libc::F_SETOWN.to_string()]);
+
+    assert!(reported(&breaches, &format!("fcntl command {:#x}", libc::F_SETOWN)), "the command passed: {breaches:#?}");
+}
+
+#[test]
+fn a_process_option_that_reaches_another_process_fails_the_check() {
+    let probed = Probed::new("prctl");
+
+    let (_, breaches) = probed.run(&["prctl", &libc::PR_SCHED_CORE.to_string()]);
+
+    let option = format!("prctl option {:#x}", libc::PR_SCHED_CORE);
+    assert!(reported(&breaches, &option), "the option passed: {breaches:#?}");
 }
 
 #[test]

@@ -420,13 +420,13 @@ fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6
                 vec![refused(format!("{call} on process {pid}"), calls::OTHER_PROCESSES)]
             }
         }
-        Treatment::DeviceRequest => {
-            // The kernel takes the request as an unsigned int.
-            let request = args[1] as u32;
-            if calls::REQUESTS.iter().any(|&listed| listed as u32 == request) {
+        Treatment::Listed { argument, what, listed } => {
+            // The kernel takes each as an int.
+            let asked = args[argument] as u32;
+            if listed.contains(&asked) {
                 Vec::new()
             } else {
-                vec![refused(format!("{call} request {request:#x}"), "makes a device request no rule lists")]
+                vec![refused(format!("{call} {what} {asked:#x}"), "asks for what no rule lists")]
             }
         }
         Treatment::Refused(why) => vec![refused(call.to_owned(), why)],
