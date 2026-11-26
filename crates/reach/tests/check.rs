@@ -130,6 +130,16 @@ fn a_planted_message_sent_with_sendmsg_fails_the_check() {
 }
 
 #[test]
+fn a_message_that_points_at_an_address_of_no_length_names_no_destination() {
+    let probed = Probed::new("sendmsg-nowhere");
+
+    let (_, breaches) = probed.run(&["send-message-nowhere", REFUSED]);
+
+    let named = |breach: &Breach| matches!(breach.reach, Reach::Address { .. } | Reach::Unseen { .. });
+    assert!(!breaches.iter().any(named), "a message to no destination was judged by one: {breaches:#?}");
+}
+
+#[test]
 fn each_planted_message_sent_with_one_sendmmsg_fails_the_check() {
     let probed = Probed::new("sendmmsg");
 
@@ -318,6 +328,7 @@ fn an_open_resolved_inside_a_root_of_the_programs_choosing_fails_the_check() {
     let (_, breaches) = probed.run(&["open-in-root", str(&probed.places.state), "/kept"]);
 
     assert!(reported(&breaches, "RESOLVE_IN_ROOT"), "the open in a root of its own passed: {breaches:#?}");
+    assert_eq!(breaches.len(), 1, "the open was judged again after it was refused: {breaches:#?}");
 }
 
 #[test]

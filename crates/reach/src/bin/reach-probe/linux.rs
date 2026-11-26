@@ -4,6 +4,8 @@
 //! - `connect <address:port>`: attempts a TCP connection;
 //! - `send-message <address:port>`: sends a UDP message with `sendmsg`;
 //! - `send-messages <address:port>...`: sends one UDP message to each address with one `sendmmsg`;
+//! - `send-message-nowhere <address:port>`: sends a UDP message with `sendmsg`, pointing at the address but giving
+//!   its length as 0, which names no destination;
 //! - `look-up <name>`: looks up a host name;
 //! - `read <path>`: reads a file;
 //! - `look-at <path>`: asks what kind of file is at a path, without opening it;
@@ -49,8 +51,11 @@ pub fn main() -> ExitCode {
 fn perform(act: &[String]) -> Result<(), String> {
     match act {
         [verb, address] if verb == "connect" => drop(TcpStream::connect(address)),
-        [verb, address] if verb == "send-message" => send_messages(std::slice::from_ref(address), false)?,
-        [verb, addresses @ ..] if verb == "send-messages" => send_messages(addresses, true)?,
+        [verb, address] if verb == "send-message" => send_messages(std::slice::from_ref(address), false, true)?,
+        [verb, address] if verb == "send-message-nowhere" => {
+            send_messages(std::slice::from_ref(address), false, false)?;
+        }
+        [verb, addresses @ ..] if verb == "send-messages" => send_messages(addresses, true, true)?,
         [verb, name] if verb == "look-up" => drop((name.as_str(), 80).to_socket_addrs()),
         [verb, path] if verb == "read" => drop(std::fs::read(path)),
         [verb, path] if verb == "look-at" => drop(std::fs::symlink_metadata(path)),
@@ -180,7 +185,7 @@ fn parse_number(number: &str) -> Result<u64, String> {
 
 /// Sends one byte over UDP to each of `addresses`, IPv4 all, in one `sendmmsg` if `together`, or else in one
 /// `sendmsg`, which takes only one.
-fn send_messages(addresses: &[String], together: bool) -> Result<(), String> {
+fn send_messages(addresses: &[String], together: bool, sized: bool) -> Result<(), String> {
     let mut byte = [0u8];
     let mut piece = libc::iovec { iov_base: byte.as_mut_ptr().cast(), iov_len: 1 };
     let mut to = Vec::new();
@@ -204,7 +209,7 @@ fn send_messages(addresses: &[String], together: bool) -> Result<(), String> {
             .map(|to| {
                 let mut header: libc::msghdr = std::mem::zeroed();
                 header.msg_name = (to as *mut libc::sockaddr_in).cast();
-                header.msg_namelen = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+                header.msg_namelen = if sized { size_of::<libc::sockaddr_in>() as libc::socklen_t } else { 0 };
                 header.msg_iov = &mut piece;
                 header.msg_iovlen = 1;
                 libc::mmsghdr { msg_hdr: header, msg_len: 0 }

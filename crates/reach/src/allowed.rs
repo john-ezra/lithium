@@ -273,9 +273,19 @@ fn libraries_of(program: &Path) -> io::Result<Vec<PathBuf>> {
     let listing = listed(Command::new(&loader).arg("--list").arg(program).env_clear()).map_err(|error| {
         io::Error::other(format!("{LOADER} cannot list the libraries of {}: {error}", program.display()))
     })?;
-    // Each line found is `name => path (address)`; the loader itself and the kernel's own library have no arrow.
-    let found = listing.lines().filter_map(|line| line.split_once(" => ")?.1.rsplit_once(" (").map(|(path, _)| path));
-    Ok(found.map(PathBuf::from).chain([loader]).flat_map(|library| on_the_way_to(&library)).collect())
+    Ok(listed_libraries(&listing).into_iter().chain([loader]).flat_map(|library| on_the_way_to(&library)).collect())
+}
+
+/// The paths of the libraries in the loader's `listing`.
+fn listed_libraries(listing: &str) -> Vec<PathBuf> {
+    // Each line is `name => path (address)`, or `path (address)` for a library a program names by its path; the
+    // kernel's own library has neither arrow nor path.
+    let found = listing.lines().filter_map(|line| {
+        let (listed, _) = line.trim().rsplit_once(" (")?;
+        let path = listed.split_once(" => ").map_or(listed, |(_, path)| path);
+        path.starts_with('/').then_some(path)
+    });
+    found.map(PathBuf::from).collect()
 }
 
 /// What `command` writes, once it has ended well within [`LISTING`].
@@ -438,6 +448,19 @@ mod tests {
         assert_eq!(links.len(), 2, "the layout is not as the test means it: {links:?}");
         let path = Named { written: named, leads_to, links };
         assert_eq!(allowed.judge(&open(path)), None);
+    }
+
+    #[test]
+    fn every_library_the_loader_lists_is_found_however_it_lists_it() {
+        let listing = "\tlinux-vdso.so.1 (0x00007ffd0c3f2000)\n\
+                       \tlibc.so.6 => /usr/lib/libc.so.6 (0x00007f2a1c000000)\n\
+                       \t/usr/lib/libnamed.so (0x00007f2a1be00000)\n\
+                       \t/lib64/ld-linux-x86-64.so.2 => /usr/lib64/ld-linux-x86-64.so.2 (0x00007f2a1c400000)\n";
+
+        let found = listed_libraries(listing);
+
+        let expected = ["/usr/lib/libc.so.6", "/usr/lib/libnamed.so", "/usr/lib64/ld-linux-x86-64.so.2"];
+        assert_eq!(found, expected.map(PathBuf::from));
     }
 
     #[test]

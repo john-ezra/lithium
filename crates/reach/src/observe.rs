@@ -349,7 +349,6 @@ fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6
     Ok(match treatment {
         Treatment::Contained => Vec::new(),
         Treatment::Open { path, how } => {
-            let mut reaches = Vec::new();
             if let Some(how) = how {
                 let [_, _, resolve] =
                     read_value::<[u64; 3]>(thread, args[how]).map_err(|error| unseen("resolution flags", error))?;
@@ -357,13 +356,11 @@ fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6
                 // unnarrowed judges at least all it can reach.
                 if resolve & libc::RESOLVE_IN_ROOT != 0 {
                     let why = "resolves the path as if a directory of the program's choosing were the root";
-                    reaches.push(refused(format!("{call} with RESOLVE_IN_ROOT"), why));
+                    return Ok(vec![refused(format!("{call} with RESOLVE_IN_ROOT"), why)]);
                 }
             }
-            if let Some(path) = path_arg(thread, call, path, &args, false)? {
-                reaches.push(Reach::Open { path, opened: Opened::Nothing });
-            }
-            reaches
+            let path = path_arg(thread, call, path, &args, false)?;
+            path.map(|path| Reach::Open { path, opened: Opened::Nothing }).into_iter().collect()
         }
         Treatment::Names { paths, looks } => {
             let mut reaches = Vec::new();
@@ -378,7 +375,8 @@ fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6
             path_arg(thread, call, arg, &args, true)?.map(|path| Reach::Exec { path }).into_iter().collect()
         }
         Treatment::Socket => vec![Reach::Socket { family: args[0] as c_int }],
-        Treatment::Address { address, .. } if args[address] == 0 => Vec::new(),
+        // An address of no length names no destination.
+        Treatment::Address { address, length } if args[address] == 0 || args[length] == 0 => Vec::new(),
         Treatment::Address { address, length } => vec![socket_address(thread, call, args[address], args[length])?],
         Treatment::Messages { headers, count } => {
             let (count, size) = match count {
@@ -659,7 +657,7 @@ fn message_addresses(
     for index in 0..count {
         let header = read_value::<libc::msghdr>(thread, headers + index * size as u64)
             .map_err(|error| unread(format!("the messages {call} sends"), error))?;
-        if !header.msg_name.is_null() {
+        if !header.msg_name.is_null() && header.msg_namelen != 0 {
             reaches.push(socket_address(thread, call, header.msg_name as u64, u64::from(header.msg_namelen))?);
         }
     }
