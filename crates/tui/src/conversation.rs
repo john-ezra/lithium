@@ -68,7 +68,9 @@ impl Conversation {
         let column = View::new(app).column().gap(1);
         let waiting = View::new(app).column().gap(1).visible(false);
         // Never focused, so that a click in the conversation leaves the keyboard with the message box.
-        let scroll = ScrollBox::new(app).sticky(true).padding_x(1).content_gap(1).focusable(false);
+        let scroll = ScrollBox::new(app).sticky(true).padding_edge(Edge::Left, 1).content_gap(1).focusable(false);
+        // The content's own margin on the right, which sets it off from the scrollbar at the terminal's edge.
+        scroll.content_view().padding_edge(Edge::Right, 1);
         scroll.add(&column).add(&waiting);
         let panel = Panel::new(app);
         let view = View::new(app).column().child(&scroll).child(&panel.view);
@@ -1137,6 +1139,27 @@ mod tests {
         assert_eq!(panel(&away).first().map(String::as_str), Some(&format!("? {WRITE}") as &str), "{away}");
         assert_eq!(panel(&away).last().map(String::as_str), Some(ALLOW), "{away}");
         assert_eq!(*sent.borrow(), [answer(32, Answer::Allow)]);
+    }
+
+    /// Text that wraps to the edge of the conversation keeps a column clear before the scrollbar, once the
+    /// conversation is long enough to scroll.
+    #[test]
+    fn wrapped_text_keeps_a_gap_before_the_scrollbar() {
+        let mut thread = Thread::new(THREAD, "test", "/home/someone/project");
+        let (text, kind) = ("x".repeat(300), ItemKind::AssistantText);
+        thread.apply(&ThreadEvent::ItemStarted { item: ItemId(2), kind, text });
+        thread.apply(&ThreadEvent::ItemCompleted { item: ItemId(2) });
+        let (app, _) = showing(40, 8, thread);
+
+        let frame = settled(&app);
+
+        let thumb = |char: char| matches!(char, '█' | '▀' | '▄');
+        let bar: Vec<&str> = frame.lines().filter(|row| row.contains(thumb)).collect();
+        assert!(bar.len() > 1, "the conversation does not scroll:\n{frame}");
+        for row in bar {
+            let before = row.chars().take_while(|&char| !thumb(char)).last();
+            assert_eq!(before, Some(' '), "text runs up against the scrollbar: {row:?}\n{frame}");
+        }
     }
 
     /// On a very short terminal the glance at the input gives way first, then the conversation; the request's line
