@@ -13,4 +13,5 @@ sha2.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
 [dev-dependencies]
+libc.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

@@ -35,6 +35,14 @@ They meet at `nullcode/nullcoded.sock` in `$XDG_RUNTIME_DIR`, or at `nullcode-<u
 
 The daemon keeps its threads in `nullcode` in `$XDG_STATE_HOME`, or in `~/.local/state/nullcode` where that is unset, on macOS as on Linux. Set `NULLCODE_STATE_DIR` to use another directory. The directory is made private to the user, and one daemon at a time may use it. Each thread is one file, `threads/<id>.jsonl`: a header line naming the file's format version, the thread, and its agent, then the changes that made the thread, one JSON object per line, only ever appended. An image or an output an agent attaches is kept once in `content/`, in a file named by the content's SHA-256, and the conversation refers to it by that hash, its size, and its media type, keeping the opening of a long text as a preview; text of up to 8 KiB stays in the conversation whole. A daemon that is stopped or killed comes back with every thread as it was; a turn it was in the middle of ends there, keeping what had been written of it, which is everything but about the last second of a reply. A thread's file is synced to disk when the daemon stops, not after each turn: a sync costs the filesystem a fixed amount however little it syncs, so syncing each turn would write many times what a short turn keeps. A power cut can therefore lose the changes the system had not yet written back, about the last half minute; a content file is synced before anything refers to it, so a conversation never refers to content the disk lacks. A file this daemon cannot read is reported and left as it is. Each side asks the kernel who is at the other end of the connection, and refuses anyone but the user's own account. In the interface, Enter sends a message, Shift+Enter or Alt+Enter starts a new line, and Ctrl+C quits.
 
+## Measuring
+
+```sh
+bin/measure
+```
+
+It runs the daemon's storage through two loads, the built-in agent's short replies and a working agent's long replies, outputs, and repeated screenshots, then reports the bytes the process wrote to disk, as the kernel counts them, against the bytes kept on disk, and the bytes kept against the conversation's text. The loads stream at a real agent's pace on a paused clock, so many minutes of use take a second or two. The state goes in `target/`, which must be on a disk rather than in memory, and is removed afterwards.
+
 ## Checking
 
 ```sh

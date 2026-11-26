@@ -1,0 +1,7 @@
+#!/bin/sh
+# Measures what the daemon's storage writes to disk against what it keeps, on realistic loads. The state goes in a
+# directory of its own under target/, which must be on a disk, and is removed afterwards.
+set -eu
+cd "$(dirname "$0")/.."
+
+cargo run --quiet --release --locked -p nullcoded --example measure -- target
