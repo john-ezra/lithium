@@ -1,4 +1,4 @@
-use crate::agent::{self, Agent, Turn};
+use crate::agent::{self, Agent, Turn, TurnFailed};
 use crate::store::{Journal, Store, StoredThread};
 use nullcode_protocol::{ItemId, ItemKind, ItemState, Thread as Snapshot, ThreadEvent, ThreadId};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -15,11 +15,14 @@ pub struct Thread {
 }
 
 impl Thread {
-    /// Starts answering the stored thread's messages with `agent`, first ending any turn the daemon was stopped in
+    /// Starts answering the stored thread's messages with `agent`, first failing any turn the daemon was stopped in
     /// the middle of. Must be called inside a Tokio runtime; the agent runs until the thread is dropped.
     pub fn start(stored: StoredThread, store: Store, agent: Box<dyn Agent>) -> Self {
         let id = stored.thread.id;
         let record = Arc::new(Record::open(stored));
+        if let Some(turn) = Turn::interrupted(record.clone(), store.clone()) {
+            turn.finish(Err(TurnFailed("The daemon stopped during this turn, so it ended here.".to_owned())));
+        }
         let (prompts, queue) = mpsc::unbounded_channel();
         tokio::spawn(answer(record.clone(), store, agent, queue));
         Self { id, record, prompts }
@@ -48,13 +51,9 @@ async fn answer(
     mut prompts: mpsc::UnboundedReceiver<String>,
 ) {
     while let Some(prompt) = prompts.recv().await {
-        record.publish(ThreadEvent::TurnStarted);
-        let message = record.start_item(ItemKind::UserMessage, prompt.clone());
-        record.publish(ThreadEvent::ItemCompleted { item: message });
-        let mut turn = Turn::new(record.clone(), store.clone());
+        let mut turn = Turn::begin(record.clone(), store.clone(), &prompt);
         let outcome = agent::run_turn(agent.as_mut(), &prompt, &mut turn).await;
         turn.finish(outcome);
-        record.publish(ThreadEvent::TurnCompleted);
     }
 }
 
@@ -76,22 +75,14 @@ impl Record {
     fn open(stored: StoredThread) -> Self {
         let StoredThread { thread, next_item, journal } = stored;
         let (events, _) = broadcast::channel(EVENT_BACKLOG);
-        let record = Self { state: Mutex::new(State { thread, next_item, journal, events }) };
-        record.end_interrupted_turn();
-        record
+        Self { state: Mutex::new(State { thread, next_item, journal, events }) }
     }
 
-    /// Completes the items and ends the turn a stopped daemon left open, so the thread can take a new message.
-    fn end_interrupted_turn(&self) {
-        let mut state = self.lock();
-        let open: Vec<ItemId> =
-            state.thread.items.iter().filter(|item| item.state == ItemState::Open).map(|item| item.id).collect();
-        for item in open {
-            Self::publish_locked(&mut state, ThreadEvent::ItemCompleted { item });
-        }
-        if state.thread.turn_running {
-            Self::publish_locked(&mut state, ThreadEvent::TurnCompleted);
-        }
+    /// The items still open, if a turn is running.
+    pub(crate) fn running_turns_open_items(&self) -> Option<Vec<ItemId>> {
+        let state = self.lock();
+        let open = state.thread.items.iter().filter(|item| item.state == ItemState::Open).map(|item| item.id);
+        state.thread.turn_running.then(|| open.collect())
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

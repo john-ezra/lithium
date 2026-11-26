@@ -324,7 +324,7 @@ fn a_conversation_comes_back_whole_after_the_daemon_stops_and_its_next_items_tak
 }
 
 #[test]
-fn a_daemon_killed_mid_reply_comes_back_with_the_turn_ended_and_what_it_wrote_kept_and_answers_again() {
+fn a_daemon_killed_mid_reply_comes_back_with_the_turn_failed_and_what_it_wrote_kept_and_answers_again() {
     let path = SocketPath::new();
     let first = Run::start(&path, agents(Duration::from_millis(40)));
     let id = first.block_on(async {
@@ -351,11 +351,18 @@ fn a_daemon_killed_mid_reply_comes_back_with_the_turn_ended_and_what_it_wrote_ke
     });
 
     assert!(!recovered.turn_running, "the cut-off turn is still running: {recovered:?}");
-    assert!(recovered.items.iter().all(|item| item.state != ItemState::Open), "an item is still open: {recovered:?}");
-    let cut = &recovered.items[1].text;
+    let [message, reply, failure] = &recovered.items[..] else {
+        panic!("not the message, the cut-off reply, and why it stopped: {recovered:#?}");
+    };
+    assert_eq!(
+        (message.state, reply.state, failure.kind, failure.state),
+        (Complete, Failed, ItemKind::Failure, Complete)
+    );
+    let cut = &reply.text;
     assert!(!cut.is_empty() && cut.len() < REPLY.len() && REPLY.starts_with(cut.as_str()), "the reply kept: {cut:?}");
-    assert_eq!(answered.items.len(), 4);
-    assert_eq!(answered.items[3].text, REPLY);
+    assert!(failure.text.contains("daemon stopped"), "the failure does not say why: {:?}", failure.text);
+    assert_eq!(answered.items.len(), 5);
+    assert_eq!(answered.items[4].text, REPLY);
 }
 
 #[test]
