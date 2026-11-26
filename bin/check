@@ -1,7 +1,9 @@
 #!/bin/sh
 # Checks the repository: formatting, lints with warnings denied, the tests, a conversation through the daemon and
-# the interface in which every file they open and every address they reach must be allowed, and the Claude adapter
-# against a stand-in for the Agent SDK, which needs neither the SDK installed nor a network.
+# the interface in which every system call they make, every path they name, and every address they reach must be
+# allowed, and the Claude adapter against a stand-in for the Agent SDK, which needs neither the SDK installed nor a
+# network. Where the conversation cannot be observed, as on macOS, everything else still runs, and the check ends
+# with 2 and a last line that says it did not pass.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -11,5 +13,11 @@ cargo clippy --workspace --all-targets --locked -- --deny warnings
 cargo test --workspace --locked
 cargo build --locked --bin nullcoded --bin nullcode
 target=${CARGO_TARGET_DIR:-target}
-cargo run --locked --quiet -p nullcode-reach -- "$target/debug/nullcoded" "$target/debug/nullcode"
+reach=0
+cargo run --locked --quiet -p nullcode-reach -- "$target/debug/nullcoded" "$target/debug/nullcode" || reach=$?
+[ "$reach" -eq 0 ] || [ "$reach" -eq 2 ] || exit "$reach"
 node --test adapters/claude/test/
+if [ "$reach" -eq 2 ]; then
+    echo "bin/check: NOT PASSED: what the programs reach was not observed on this system; only Linux checks it" >&2
+    exit 2
+fi
