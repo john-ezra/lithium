@@ -1,12 +1,16 @@
-//! The session screen: a session bar, the conversation and under it the messages that wait, the permission request
-//! that asks, and a message box.
+//! The screen: a thread, or the list of the daemon's threads, which ctrl+t shows in its place.
 //!
-//! The conversation is drawn from the thread alone, as the daemon last told it, so that a client that opens the
-//! thread late draws what one that watched every event come draws.
+//! A thread shows as a bar, the conversation and under it the messages that wait, the permission request that asks,
+//! and a message box. The conversation is drawn from the thread alone, as the daemon last told it, so that a client
+//! that opens the thread late draws what one that watched every event come draws.
+//!
+//! A thread opened once stays followed, so going back to it shows it at once, as it stands.
 
+use crate::fit::{columns, cut_end, cut_start, fitted, folder_as_shown};
 use crate::link::Disconnected;
+use crate::list::{Chosen, List, state_word};
 use nullcode_protocol::{
-    Answer, Attachment, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Thread, ThreadEvent,
+    Answer, Attachment, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Thread, ThreadEvent, ThreadId,
 };
 use opentui::input::{KeyEvent, KeyEventKind, strip_ansi_sequences};
 use opentui::native::WrapMode;
@@ -14,14 +18,24 @@ use opentui::prelude::*;
 use opentui::style::Span;
 use opentui::widget::MarkdownColors;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
-/// Fills `app` with the screen for `thread`. The screen then follows the [`DaemonMessage`]s and the
-/// [`Disconnected`] the app receives, and hands each message the user submits, each interrupt, and each answer to a
-/// request, to `send`.
-pub fn build(app: &App, thread: Thread, send: impl FnMut(ClientMessage) + 'static) {
+/// What the screen shows first.
+pub enum Start {
+    /// A thread the daemon has, which the connection follows.
+    Thread(Thread),
+    /// A thread to start on `agent`, or on the daemon's first agent, in `folder` once its first message is sent.
+    New { agent: Option<String>, folder: String },
+}
+
+/// Fills `app` with the screen, showing `start`, and folders in `home`, the home directory, from a `~`. The screen then
+/// follows the [`DaemonMessage`]s and the [`Disconnected`] the app receives, and hands to `send` each message the user
+/// submits, each interrupt, each answer to a request, each thread the user opens, and each thread the user starts. It
+/// follows the threads that come to it by [`DaemonMessage::Opened`], and the list that comes by
+/// [`DaemonMessage::List`], and asks for neither.
+pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(ClientMessage) + 'static) {
     let theme = app.theme();
     let title = Text::new(app, "").fg(theme.highlight_fg).bold();
     let status = Text::new(app, "").fg(theme.highlight_fg);
@@ -34,9 +48,10 @@ pub fn build(app: &App, thread: Thread, send: impl FnMut(ClientMessage) + 'stati
         .child(&status);
     let conversation = View::new(app).column().gap(1);
     let waiting = View::new(app).column().gap(1).visible(false);
+    let refusal = Text::new(app, "").fg(theme.error).visible(false);
     // Never focused, so that a click in the conversation leaves the keyboard with the message box.
     let scroll = ScrollBox::new(app).grow(1.0).sticky(true).padding_x(1).content_gap(1).focusable(false);
-    scroll.add(&conversation).add(&waiting);
+    scroll.add(&conversation).add(&waiting).add(&refusal);
     let message = Textarea::new(app)
         .placeholder("Message the agent")
         .max_height(8)
@@ -50,12 +65,32 @@ pub fn build(app: &App, thread: Thread, send: impl FnMut(ClientMessage) + 'stati
         .padding_x(1)
         .child(&message);
     let panel = Panel::new(app);
-    app.root().add(&bar).add(&scroll).add(&panel.view).add(&message_box);
+    let others = Text::new(app, "").fg(theme.warning).padding_x(2).wrap(WrapMode::None).visible(false);
+    let page = View::new(app)
+        .column()
+        .grow(1.0)
+        .child(&bar)
+        .child(&scroll)
+        .child(&panel.view)
+        .child(&others)
+        .child(&message_box);
+    let list = List::new(app, home.clone());
+    app.root().add(&page).add(&list.view);
+    let (thread, new) = match start {
+        Start::Thread(thread) => (thread, None),
+        Start::New { agent, folder } => (unstarted(agent.as_deref(), folder), Some(New { agent, starting: false })),
+    };
 
     let screen = Rc::new_cyclic(|me| {
         RefCell::new(Screen {
             me: me.clone(),
             thread,
+            new,
+            followed: HashMap::new(),
+            opening: VecDeque::new(),
+            drafts: HashMap::new(),
+            list,
+            home,
             disconnected: None,
             asking: None,
             arming: 0,
@@ -69,6 +104,11 @@ pub fn build(app: &App, thread: Thread, send: impl FnMut(ClientMessage) + 'stati
             waiting_messages: Vec::new(),
             panel,
             message_box,
+            message: message.clone(),
+            others,
+            page,
+            scroll: scroll.clone(),
+            refusal,
             send: Box::new(send),
         })
     });
@@ -78,16 +118,30 @@ pub fn build(app: &App, thread: Thread, send: impl FnMut(ClientMessage) + 'stati
         let screen = screen.clone();
         move |cx, message: &DaemonMessage| {
             let mut screen = screen.borrow_mut();
+            let app = cx.app();
             match message {
-                DaemonMessage::Snapshot { thread } => screen.show(cx.app(), thread.clone()),
-                DaemonMessage::Event { thread, event } if *thread == screen.thread.id => screen.apply(cx.app(), event),
-                // The link hands over the thread it opened, and only that one's answers come later; the screen
-                // asks for no list.
-                DaemonMessage::Event { .. }
-                | DaemonMessage::Opened { .. }
-                | DaemonMessage::Refused { .. }
-                | DaemonMessage::List { .. }
-                | DaemonMessage::Listed { .. } => {}
+                DaemonMessage::Snapshot { thread } if screen.shows(thread.id) => screen.show(app, thread.clone()),
+                DaemonMessage::Snapshot { thread } => {
+                    if let Some(followed) = screen.followed.get_mut(&thread.id) {
+                        *followed = thread.clone();
+                    }
+                }
+                DaemonMessage::Event { thread, event } if screen.shows(*thread) => screen.apply(app, event),
+                DaemonMessage::Event { thread, event } => {
+                    if let Some(followed) = screen.followed.get_mut(thread) {
+                        followed.apply(event);
+                    }
+                }
+                DaemonMessage::Opened { thread } => screen.opened(app, thread.clone()),
+                DaemonMessage::Refused { reason } => screen.refused(app, reason),
+                DaemonMessage::List { threads } => {
+                    screen.list.replace(threads.clone());
+                    screen.list_changed(app);
+                }
+                DaemonMessage::Listed { thread } => {
+                    screen.list.update(thread.clone());
+                    screen.list_changed(app);
+                }
             }
         }
     });
@@ -99,14 +153,16 @@ pub fn build(app: &App, thread: Thread, send: impl FnMut(ClientMessage) + 'stati
             screen.cancel(cx.app());
             screen.draw_panel(cx.app());
             screen.refresh_status(cx.app());
+            screen.list_changed(cx.app());
         }
     });
     app.on_resize({
         let screen = screen.clone();
         move |cx, _, _| {
-            let screen = screen.borrow();
+            let mut screen = screen.borrow_mut();
             screen.draw_panel(cx.app());
             screen.refresh_status(cx.app());
+            screen.list_changed(cx.app());
         }
     });
     app.on_key_capture({
@@ -119,26 +175,75 @@ pub fn build(app: &App, thread: Thread, send: impl FnMut(ClientMessage) + 'stati
     });
     message.on_submit({
         let message = message.clone();
-        move |_cx, text| {
+        move |cx, text| {
             let mut screen = screen.borrow_mut();
+            let screen = &mut *screen;
             // A message that cannot reach the daemon stays in the box rather than vanish.
             if text.trim().is_empty() || screen.disconnected.is_some() {
                 return;
             }
-            let thread = screen.thread.id;
-            (screen.send)(ClientMessage::Send { thread, text: text.to_owned() });
+            match &mut screen.new {
+                // One thread starts at a time, so that the daemon's answer to a start is known to be for the thread
+                // shown as new while that thread is starting.
+                Some(_) if screen.opening.iter().any(|opening| matches!(opening, Opening::Start(_))) => return,
+                Some(new) => {
+                    new.starting = true;
+                    let start = ClientMessage::Start { agent: new.agent.clone(), folder: screen.thread.folder.clone() };
+                    screen.refusal.visible(false);
+                    screen.opening.push_back(Opening::Start(text.to_owned()));
+                    (screen.send)(start);
+                    screen.refresh_status(cx.app());
+                }
+                None => {
+                    let thread = screen.thread.id;
+                    (screen.send)(ClientMessage::Send { thread, text: text.to_owned() });
+                }
+            }
             message.set_text("");
         }
     });
     message.focus();
 }
 
-/// The thread, and the widgets that show it.
+/// The thread a new thread shows as until its first message starts it. Nothing is sent that names its id, which is
+/// no thread's.
+fn unstarted(agent: Option<&str>, folder: String) -> Thread {
+    Thread::new(ThreadId(0), agent.unwrap_or_default(), folder)
+}
+
+/// A thread the screen shows that has yet to start: its first message starts it, on `agent`, or on the daemon's first
+/// agent.
+struct New {
+    agent: Option<String>,
+    /// Whether its first message has been sent, and the daemon not yet answered.
+    starting: bool,
+}
+
+/// What the screen has asked the daemon to open, which it answers in the order asked.
+enum Opening {
+    /// A thread it has, chosen in the list.
+    Thread,
+    /// The thread the screen shows as new, which is sent this, its first message, once it has started.
+    Start(String),
+}
+
+/// The thread shown, the others followed, the list, and the widgets that show them.
 struct Screen {
     /// The screen itself, for the timer that has the answer keys act.
     me: Weak<RefCell<Screen>>,
     /// The thread as the daemon last told it, from which everything the conversation shows is drawn.
     thread: Thread,
+    /// Whether the thread shown has yet to start, and how it will.
+    new: Option<New>,
+    /// Every other thread the connection follows, as the daemon last told it.
+    followed: HashMap<ThreadId, Thread>,
+    /// What the daemon has yet to answer: at most a thread to open and a thread to start, in the order asked.
+    opening: VecDeque<Opening>,
+    /// What was typed in the message box of each thread followed and not shown, and not sent.
+    drafts: HashMap<ThreadId, String>,
+    list: List,
+    /// The home directory, which folders show from as `~`.
+    home: Option<String>,
     /// Why the daemon is gone, once it is.
     disconnected: Option<String>,
     /// The request that asks, as the panel shows it.
@@ -160,6 +265,14 @@ struct Screen {
     panel: Panel,
     /// Whose lower border names the keys that work now, but for those that answer a request.
     message_box: View,
+    message: Textarea,
+    /// Above the message box, while other threads ask the user's permission: how many, and the key to see them.
+    others: Text,
+    /// Everything that shows the thread, which the list takes the place of.
+    page: View,
+    scroll: ScrollBox,
+    /// Why the daemon would not start the thread shown as new, until it is asked again.
+    refusal: Text,
     send: Box<dyn FnMut(ClientMessage)>,
 }
 
@@ -426,17 +539,23 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
     }
 }
 
-/// `hints`, the most important first, as the title of the message box's lower border in a terminal `width` wide:
-/// as many as fit, dropped from the least important end.
-fn fitted(hints: &[&str], width: u16) -> String {
-    // The border's two corners, and a stretch of it on each side of the title.
-    let room = usize::from(width).saturating_sub(4);
-    (1..=hints.len())
-        .rev()
-        .map(|kept| format!(" {} ", hints[..kept].join(" · ")))
-        // Every hint is of characters one column wide.
-        .find(|title| title.chars().count() <= room)
-        .unwrap_or_default()
+/// The least of a folder the bar shows, cut from its start, rather than none of it.
+const FOLDER_LEAST: usize = 12;
+
+/// The thread's `title`, `folder`, and `agent`, for a bar with `room` columns for them, as many as fit in that order
+/// of importance: the agent gives way first, then the title and the folder share the room, the folder taking up to
+/// half, cut at its start so that its end stays, and on a bar too narrow for that the title is all there is.
+fn bar(title: &str, folder: &str, agent: &str, room: usize) -> String {
+    let whole = [title, folder, agent].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+    let without_agent = format!("{title} · {folder}");
+    match [whole, without_agent].into_iter().find(|shown| columns(shown) <= room) {
+        Some(shown) => shown,
+        None if columns(folder).min(room / 2) < FOLDER_LEAST => cut_end(title, room),
+        None => {
+            let folder = cut_start(folder, columns(folder).min(room / 2));
+            format!("{} · {folder}", cut_end(title, room.saturating_sub(3 + columns(&folder))))
+        }
+    }
 }
 
 impl Screen {
@@ -689,6 +808,13 @@ impl Screen {
         if key.kind == KeyEventKind::Release {
             return false;
         }
+        if self.list.view.is_visible() {
+            return self.list_key(app, key);
+        }
+        if key.matches("ctrl+t") {
+            self.show_list(app);
+            return true;
+        }
         let thread = self.thread.id;
         if key.matches("escape")
             && let Some(turn) = self.interruptible()
@@ -754,14 +880,19 @@ impl Screen {
     /// Shows where the thread stands in the bar, and under the message box the keys that work now but for those that
     /// answer a request, which the panel names, as many as fit.
     fn refresh_status(&self, app: &App) {
-        let thread = &self.thread;
-        self.title.set_text(format!("Null Code · thread {} · {} · {}", thread.id.0, thread.agent, thread.folder));
-        self.status.set_text(match (&self.disconnected, asking(thread), thread.running_turn) {
-            (Some(reason), _, _) => format!("disconnected: {reason}"),
-            (None, Some(_), _) => "needs an answer".to_owned(),
-            (None, None, Some(_)) => "working".to_owned(),
-            (None, None, None) => "idle".to_owned(),
-        });
+        let (thread, width) = (&self.thread, usize::from(app.size().0));
+        let status = match &self.disconnected {
+            Some(reason) => format!("disconnected: {reason}"),
+            None if self.new.as_ref().is_some_and(|new| new.starting) => "starting".to_owned(),
+            None => state_word(thread.state(), &self.theme).0.to_owned(),
+        };
+        let title = thread.title();
+        let title = if title.is_empty() { "new thread" } else { &title };
+        let folder = folder_as_shown(&thread.folder, self.home.as_deref());
+        // The bar's margins, and a gap before the status.
+        let room = width.saturating_sub(4 + columns(&status));
+        self.title.set_text(bar(title, &folder, &thread.agent, room));
+        self.status.set_text(status);
         let mut hints = Vec::new();
         if self.disconnected.is_none() {
             if thread.running_turn.is_some() {
@@ -772,8 +903,152 @@ impl Screen {
                 hints.push("enter send");
             }
         }
-        hints.extend(["ctrl+c quit", "shift+enter new line"]);
-        self.message_box.bottom_title(fitted(&hints, app.size().0));
+        hints.extend(["ctrl+t threads", "ctrl+c quit", "shift+enter new line"]);
+        // The border's two corners, and a stretch of it on each side of the title.
+        self.message_box.bottom_title(fitted(&hints, width.saturating_sub(4)));
+        let others = match self.disconnected {
+            Some(_) => 0,
+            None => self.list.asking_besides(self.new.is_none().then_some(thread.id)),
+        };
+        let says = match others {
+            0 => Vec::new(),
+            1 => vec!["another thread is asking · ctrl+t".to_owned(), "another thread is asking".to_owned()],
+            others => {
+                vec![format!("{others} other threads are asking · ctrl+t"), format!("{others} others are asking")]
+            }
+        };
+        let said = says.into_iter().find(|said| columns(said) <= width.saturating_sub(4));
+        self.others.visible(said.is_some());
+        self.others.set_text(said.unwrap_or_default());
+    }
+
+    /// Whether the screen shows the thread `id` the daemon has.
+    fn shows(&self, id: ThreadId) -> bool {
+        self.new.is_none() && self.thread.id == id
+    }
+
+    /// Shows `thread` in place of the thread shown, which stays followed with what was typed for it, or which is
+    /// forgotten if it had yet to start. `new` says how `thread` starts, if it has yet to.
+    fn show_page(&mut self, app: &App, thread: Thread, new: Option<New>) {
+        let typed = self.message.text();
+        let shown = std::mem::replace(&mut self.thread, thread);
+        if std::mem::replace(&mut self.new, new).is_none() {
+            if !typed.is_empty() {
+                self.drafts.insert(shown.id, typed);
+            }
+            self.followed.insert(shown.id, shown);
+        }
+        // Ids are a thread's own, so a request of the thread before must not pass for one of this thread's, nor may
+        // its answer keys act here before this thread's own moment.
+        self.asking = None;
+        self.refusal.visible(false);
+        self.message.set_text(self.drafts.remove(&self.thread.id).unwrap_or_default());
+        self.draw_afresh(app);
+        self.scroll.scroll_to_bottom();
+        self.hide_list(app);
+    }
+
+    /// Shows the list in place of the thread, choosing the first thread that asks the user's permission, if another
+    /// does, and else the thread shown.
+    fn show_list(&mut self, app: &App) {
+        self.cancel(app);
+        self.list.choose_for(self.new.is_none().then_some(self.thread.id));
+        self.page.visible(false);
+        self.list.view.visible(true);
+        app.blur();
+        self.list.draw(app, self.disconnected.is_some());
+    }
+
+    fn hide_list(&mut self, app: &App) {
+        self.list.view.visible(false);
+        self.page.visible(true);
+        self.message.focus();
+        self.refresh_status(app);
+    }
+
+    /// Acts on `key` while the list is shown, and says whether it did. The list takes every key but those the app
+    /// acts on itself, such as ctrl+c.
+    fn list_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        let folder = self.thread.folder.clone();
+        let agent = match &self.new {
+            Some(new) => new.agent.clone(),
+            None => Some(self.thread.agent.clone()),
+        };
+        match self.list.key(app, key, (&folder, agent.as_deref())) {
+            Some(Chosen::Open(id)) => self.open(app, id),
+            Some(Chosen::New { agent, folder }) => {
+                self.show_page(app, unstarted(agent.as_deref(), folder), Some(New { agent, starting: false }));
+            }
+            Some(Chosen::Back) => self.hide_list(app),
+            None => {}
+        }
+        self.list_changed(app);
+        !key.matches("ctrl+c")
+    }
+
+    /// Shows the thread `id`, at once if the screen follows it already, else once the daemon has opened it.
+    fn open(&mut self, app: &App, id: ThreadId) {
+        if self.shows(id) {
+            return self.hide_list(app);
+        }
+        if let Some(thread) = self.followed.remove(&id) {
+            return self.show_page(app, thread, None);
+        }
+        if self.disconnected.is_some() {
+            return self.list.refuse("Cannot open it: the daemon cannot be reached");
+        }
+        // A key pressed again while the daemon opens the thread chosen asks for nothing more.
+        if !self.opening.iter().any(|opening| matches!(opening, Opening::Thread)) {
+            self.opening.push_back(Opening::Thread);
+            (self.send)(ClientMessage::Open { thread: id });
+        }
+    }
+
+    /// Follows `thread`, which the daemon opened as the screen asked. A thread chosen in the list shows if the user
+    /// still waits for it there. A thread started is sent its first message, and the thread shown as new becomes it,
+    /// with whatever has been typed since, if that is the thread that was starting.
+    fn opened(&mut self, app: &App, thread: Thread) {
+        let (id, listing) = (thread.id, self.list.view.is_visible());
+        match self.opening.pop_front() {
+            Some(Opening::Start(text)) => {
+                if self.new.as_ref().is_some_and(|new| new.starting) {
+                    self.new = None;
+                    self.show(app, thread);
+                } else {
+                    self.followed.insert(id, thread);
+                }
+                (self.send)(ClientMessage::Send { thread: id, text });
+            }
+            Some(Opening::Thread) if listing => self.show_page(app, thread, None),
+            _ => drop(self.followed.insert(id, thread)),
+        }
+    }
+
+    /// Says why the daemon would not open or start what the screen asked for: on the thread shown as new for the one
+    /// it would have started, with its first message back in the box, and otherwise in the list.
+    fn refused(&mut self, app: &App, reason: &str) {
+        match (self.opening.pop_front(), &mut self.new) {
+            (Some(Opening::Start(text)), Some(new)) if new.starting => {
+                new.starting = false;
+                if self.message.text().is_empty() {
+                    self.message.set_text(text);
+                }
+                self.refusal.set_text(format!("Cannot start the thread: {reason}"));
+                self.refusal.visible(true);
+            }
+            (Some(Opening::Start(_)), _) => self.list.refuse(&format!("Cannot start the thread: {reason}")),
+            (Some(Opening::Thread), _) => self.list.refuse(&format!("Cannot open it: {reason}")),
+            (None, _) => {}
+        }
+        self.list_changed(app);
+    }
+
+    /// Redraws what shows the list: the list, if it is shown, and the thread's word of the others that ask.
+    fn list_changed(&mut self, app: &App) {
+        if self.list.view.is_visible() {
+            self.list.draw(app, self.disconnected.is_some());
+        }
+        self.refresh_status(app);
     }
 }
 
@@ -785,7 +1060,7 @@ fn quote(app: &App, color: Color, child: &impl Widget) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nullcode_protocol::{Answer, Attachment, ContentHash, Item, ThreadId};
+    use nullcode_protocol::{Answer, Attachment, ContentHash, Item, ThreadId, ThreadState, ThreadSummary};
     use opentui::input::{Event, KeyEvent, KeyEventKind};
     use opentui::testing::TestApp;
 
@@ -832,9 +1107,15 @@ mod tests {
     /// A screen `width` by `height` that shows `thread`, as a client that opens it does, and the messages it hands
     /// to the daemon.
     fn showing(width: u16, height: u16, thread: Thread) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+        starting(width, height, Start::Thread(thread))
+    }
+
+    /// A screen `width` by `height` that shows `start` first, for a user whose home directory is `/home/someone`, and
+    /// the messages it hands to the daemon.
+    fn starting(width: u16, height: u16, start: Start) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let app = TestApp::new(width, height);
         let sent = Rc::new(RefCell::new(Vec::new()));
-        build(&app, thread, {
+        build(&app, start, Some("/home/someone".to_owned()), {
             let sent = sent.clone();
             move |message| sent.borrow_mut().push(message)
         });
@@ -1085,8 +1366,8 @@ mod tests {
         assert_eq!(panel(&frame), shown, "{frame}");
         assert!(frame.contains(&format!("? {WRITE} · asking")), "the call is not marked as asking:\n{frame}");
         assert_eq!(frame.matches("content: Two").count(), 1, "the input shows twice:\n{frame}");
-        assert_eq!(keys(&frame), "esc interrupt · enter send · ctrl+c quit · shift+enter new line");
-        assert!(frame.lines().next().unwrap().contains("needs an answer"), "{frame}");
+        assert_eq!(keys(&frame), "esc interrupt · enter send · ctrl+t threads · ctrl+c quit");
+        assert!(frame.lines().next().unwrap().ends_with("asking"), "{frame}");
         assert_eq!(*sent.borrow(), [answer(4, Answer::Allow)]);
     }
 
@@ -1180,7 +1461,7 @@ mod tests {
 
         assert_eq!(panel(&before).last().unwrap(), "ctrl+y then enter allow · ctrl+n deny", "{before}");
         assert_eq!(panel(&after).last().unwrap(), "enter allow · ctrl+n deny · any other key cancels", "{after}");
-        assert_eq!(keys(&after), "esc interrupt · ctrl+c quit · shift+enter new line", "enter still sends:\n{after}");
+        assert_eq!(keys(&after), "esc interrupt · ctrl+t threads · ctrl+c quit · shift+enter new line", "{after}");
         assert!(sent_after.is_empty(), "ctrl+y alone sent {sent_after:?}");
         assert_eq!(panel(&cancelled).last().unwrap(), "ctrl+y then enter allow · ctrl+n deny", "{cancelled}");
         assert!(cancelled.contains("│ x"), "the other key did not reach the message box:\n{cancelled}");
@@ -1291,9 +1572,9 @@ mod tests {
         let frame = settled(&app);
 
         assert_eq!(panel(&frame), [&format!("? {WRITE}") as &str, ALLOW], "{frame}");
-        assert!(frame.lines().next().unwrap().contains("needs an answer"), "the bar is gone:\n{frame}");
+        assert!(frame.lines().next().unwrap().ends_with("asking"), "the bar is gone:\n{frame}");
         assert!(frame.lines().any(|row| row.trim_start().starts_with('╭')), "the message box is cut:\n{frame}");
-        assert_eq!(keys(&frame), "esc interrupt · enter send · ctrl+c quit · shift+enter new line", "{frame}");
+        assert_eq!(keys(&frame), "esc interrupt · enter send · ctrl+t threads · ctrl+c quit", "{frame}");
     }
 
     /// On a narrow terminal the request's line and its keys wrap, and none of them is lost.
@@ -1310,19 +1591,22 @@ mod tests {
     }
 
     /// The keys under the message box say only what fits: on a narrow terminal they drop from the least important
-    /// end, interrupt kept longest, then send, quit, and new line, and they follow the terminal's size.
+    /// end, interrupt kept longest, then send, the list of threads, quit, and new line, and they follow the
+    /// terminal's size.
     #[test]
     fn the_keys_drop_from_the_least_important_end_until_they_fit_the_terminal() {
         let (app, _) = asked();
         let mut shown = Vec::new();
-        for width in [70, 60, 32, 31, 19, 18] {
+        for width in [86, 85, 49, 48, 32, 31, 19, 18] {
             app.resize(width, 30);
             shown.push(keys(&settled(&app)).to_owned());
         }
 
         let expected = [
-            "esc interrupt · enter send · ctrl+c quit · shift+enter new line",
-            "esc interrupt · enter send · ctrl+c quit",
+            "esc interrupt · enter send · ctrl+t threads · ctrl+c quit · shift+enter new line",
+            "esc interrupt · enter send · ctrl+t threads · ctrl+c quit",
+            "esc interrupt · enter send · ctrl+t threads",
+            "esc interrupt · enter send",
             "esc interrupt · enter send",
             "esc interrupt",
             "esc interrupt",
@@ -1342,7 +1626,7 @@ mod tests {
             app.press(key);
         }
 
-        assert_eq!(keys(&frame), "ctrl+c quit · shift+enter new line");
+        assert_eq!(keys(&frame), "ctrl+t threads · ctrl+c quit · shift+enter new line");
         assert_eq!(panel(&frame).first(), Some(&format!("? {WRITE}")), "the request no longer shows:\n{frame}");
         assert!(!panel(&frame).iter().any(|row| row.contains("ctrl+")), "the panel offers the keys:\n{frame}");
         assert!(sent.borrow().is_empty(), "sent {:?} with the daemon gone", sent.borrow());
@@ -1530,13 +1814,32 @@ mod tests {
     }
 
     #[test]
-    fn the_bar_names_the_thread_its_agent_and_the_folder_it_works_in() {
+    fn the_bar_names_the_thread_by_its_opening_line_then_its_folder_from_home_then_its_agent() {
         let (app, _) = screen();
 
         let frame = app.render().text();
 
         let bar = frame.lines().next().unwrap();
-        assert!(bar.contains("thread 1 · test · /home/someone/project"), "{bar}");
+        assert_eq!(bar.split_whitespace().collect::<Vec<_>>().join(" "), "Earlier question · ~/project · test idle");
+    }
+
+    /// What the bar names gives way, as the room for it narrows, in order of importance: the agent first, then the
+    /// folder down to its end, and at last all but the title.
+    #[test]
+    fn the_bar_gives_way_to_fit_the_agent_first_then_the_folder_from_its_start_then_all_but_the_title() {
+        let (title, folder) = ("Fix the flaky test in the socket module", "~/projects/nullcode/crates/daemon");
+        let shown: Vec<String> =
+            [84, 83, 74, 40, 23].into_iter().map(|room| bar(title, folder, "claude", room)).collect();
+
+        let expected = [
+            "Fix the flaky test in the socket module · ~/projects/nullcode/crates/daemon · claude",
+            "Fix the flaky test in the socket module · ~/projects/nullcode/crates/daemon",
+            "Fix the flaky test in the socket modu… · ~/projects/nullcode/crates/daemon",
+            "Fix the flaky te… · …lcode/crates/daemon",
+            "Fix the flaky test in…",
+        ];
+        assert_eq!(shown, expected);
+        assert_eq!(bar("new thread", "~/project", "", 80), "new thread · ~/project", "an unnamed agent shows");
     }
 
     #[test]
@@ -1593,7 +1896,7 @@ mod tests {
         app.press("enter");
 
         assert!(frame.contains("Turn failed: The agent's program stopped before the turn finished."), "{frame}");
-        assert!(frame.lines().next().unwrap().contains("idle"), "the thread still looks busy:\n{frame}");
+        assert!(frame.lines().next().unwrap().ends_with("failed"), "the thread looks busy:\n{frame}");
         assert_eq!(*sent.borrow(), [ClientMessage::Send { thread: THREAD, text: "Ping again".to_owned() }]);
     }
 
@@ -1757,5 +2060,344 @@ mod tests {
 
         let frame = app.render().text();
         assert!(in_order(&frame, &["Look:", "image/png · 999 B"]), "the attachment is missing:\n{frame}");
+    }
+
+    const PROJECT: &str = "/home/someone/project";
+
+    fn summary(id: u64, folder: &str, title: &str, state: ThreadState) -> ThreadSummary {
+        let (id, agent, folder, title) = (ThreadId(id), "test".to_owned(), folder.to_owned(), title.to_owned());
+        ThreadSummary { id, agent, folder, title, state }
+    }
+
+    /// The daemon's threads: the one [`earlier`] is, and three more in two folders, one of which asks.
+    fn threads() -> Vec<ThreadSummary> {
+        vec![
+            summary(1, PROJECT, "Earlier question", ThreadState::Idle),
+            summary(2, PROJECT, "Fix the flaky test", ThreadState::Working),
+            summary(3, "/srv/site", "Deploy the site", ThreadState::Failed),
+            summary(4, PROJECT, "Write the notes", ThreadState::Asking),
+        ]
+    }
+
+    /// A screen `width` by `height` that shows [`earlier`], to which the daemon has listed `threads`.
+    fn listing(width: u16, height: u16, threads: Vec<ThreadSummary>) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+        let (app, sent) = showing(width, height, earlier());
+        app.proxy().send(DaemonMessage::List { threads }).unwrap();
+        settled(&app);
+        (app, sent)
+    }
+
+    fn listed(thread: ThreadSummary) -> DaemonMessage {
+        DaemonMessage::Listed { thread }
+    }
+
+    /// The thread `id` as the daemon opens it, as the thread 4 of [`threads`] is: its turn asks to write the notes, as
+    /// the item 2, through its call, the item 1.
+    fn notes(id: u64) -> Thread {
+        let mut thread = Thread::new(ThreadId(id), "test", PROJECT);
+        for event in [
+            ThreadEvent::MessageWaiting { item: ItemId(0), text: "Write the notes".to_owned() },
+            ThreadEvent::TurnStarted { message: ItemId(0) },
+            ThreadEvent::ItemStarted { item: ItemId(1), kind: ItemKind::ToolCall, text: "Write notes.txt".to_owned() },
+            ThreadEvent::Asked {
+                item: ItemId(2),
+                text: "Write notes.txt".to_owned(),
+                call: Some(ItemId(1)),
+                deliberate: false,
+                input: None,
+            },
+        ] {
+            thread.apply(&event);
+        }
+        thread
+    }
+
+    /// The frame's rows that show anything, each without the spaces at its ends and with each run of spaces inside
+    /// it as one.
+    fn rows(frame: &str) -> Vec<String> {
+        let rows = frame.lines().map(|row| row.split_whitespace().collect::<Vec<_>>().join(" "));
+        rows.filter(|row| !row.is_empty()).collect()
+    }
+
+    /// The row directly above the message box, trimmed.
+    fn above_box(frame: &str) -> &str {
+        let rows: Vec<&str> = frame.lines().collect();
+        let top = rows.iter().rposition(|row| row.trim_start().starts_with('╭')).unwrap();
+        rows[top - 1].trim()
+    }
+
+    /// The list shows each folder, from home as `~`, above its threads, newest first, each with where it stands, what
+    /// it is about, and its agent; and it follows each change the daemon tells, as it comes.
+    #[test]
+    fn the_list_shows_each_folder_above_its_threads_and_follows_each_change_as_it_comes() {
+        let (app, _) = listing(80, 24, threads());
+        app.press("ctrl+t");
+        let listed_first = settled(&app);
+        app.proxy().send(listed(summary(2, PROJECT, "Fix the flaky test", ThreadState::Idle))).unwrap();
+        app.proxy().send(listed(summary(5, "/srv/site", "Plan the release", ThreadState::Asking))).unwrap();
+        let changed = settled(&app);
+
+        let expected = [
+            "Threads 1 asking",
+            "~/project",
+            "› asking Write the notes test",
+            "working Fix the flaky test test",
+            "idle Earlier question test",
+            "/srv/site",
+            "failed Deploy the site test",
+            "enter open · n new thread · esc back · ↑↓ choose · ctrl+c quit",
+        ];
+        assert_eq!(rows(&listed_first), expected, "{listed_first}");
+        let expected = [
+            "Threads 2 asking",
+            "~/project",
+            "› asking Write the notes test",
+            "idle Fix the flaky test test",
+            "idle Earlier question test",
+            "/srv/site",
+            "asking Plan the release test",
+            "failed Deploy the site test",
+        ];
+        assert_eq!(rows(&changed)[..8], expected, "{changed}");
+    }
+
+    /// Ctrl+t from a thread chooses, in the list, the first other thread that asks, and enter opens it once the
+    /// daemon has. Its answer keys act only once its request has shown for a moment, as on any thread, though the
+    /// thread shown before asked as it does, by a request of the same id, for long enough.
+    #[test]
+    fn ctrl_t_chooses_the_thread_that_asks_and_enter_opens_it_once_the_daemon_has() {
+        let (app, sent) = showing(80, 24, notes(4));
+        let mut threads = threads();
+        threads.push(summary(5, PROJECT, "Write the notes", ThreadState::Asking));
+        app.proxy().send(DaemonMessage::List { threads }).unwrap();
+        app.advance(ARM_AFTER);
+        settled(&app);
+        app.press("ctrl+t");
+        app.press("enter");
+        let asked = settled(&app);
+        let sent_asking = sent.borrow().clone();
+        app.proxy().send(DaemonMessage::Opened { thread: notes(5) }).unwrap();
+        let opened = settled(&app);
+        app.press("ctrl+y");
+        let sent_at_once = sent.borrow().len();
+        app.advance(ARM_AFTER);
+        app.press("ctrl+y");
+
+        assert_eq!(sent_asking, [ClientMessage::Open { thread: ThreadId(5) }]);
+        assert!(asked.starts_with(" Threads"), "the list went before the thread was opened:\n{asked}");
+        assert_eq!(rows(&opened)[0], "Write the notes · ~/project · test asking", "{opened}");
+        assert!(opened.contains("? Write notes.txt · asking"), "{opened}");
+        assert_eq!(sent_at_once, 1, "an answer key acted the moment the thread showed");
+        let allow = ClientMessage::Answer { thread: ThreadId(5), item: ItemId(2), answer: Answer::Allow };
+        assert_eq!(sent.borrow()[1..], [allow]);
+    }
+
+    /// A thread opened once stays followed: going back to it asks the daemon for nothing and shows at once what
+    /// happened while it was away, and what was typed for each thread waits in its own box.
+    #[test]
+    fn going_back_to_a_thread_shows_at_once_what_happened_while_away_and_what_was_typed_for_it() {
+        let (app, sent) = listing(80, 24, threads());
+        app.type_text("Half a thought");
+        app.press("ctrl+t");
+        app.press("enter");
+        app.proxy().send(DaemonMessage::Opened { thread: notes(4) }).unwrap();
+        let opened = settled(&app);
+        app.type_text("For the notes");
+        for message in [
+            waiting(2, "While away"),
+            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+            started(3, ItemKind::AssistantText, "Answered while away"),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+        let away = settled(&app);
+        app.press("ctrl+t");
+        for key in ["down", "down", "enter"] {
+            app.press(key);
+        }
+        let back = settled(&app);
+        app.press("ctrl+t");
+        app.press("enter");
+        let again = settled(&app);
+
+        assert_eq!(*sent.borrow(), [ClientMessage::Open { thread: ThreadId(4) }], "going back asked the daemon");
+        assert!(!opened.contains("Half a thought"), "what was typed for one thread shows in another:\n{opened}");
+        assert!(!away.contains("Answered while away"), "{away}");
+        assert_eq!(rows(&back)[0], "Earlier question · ~/project · test working", "{back}");
+        assert!(in_order(&back, &["Earlier answer", "While away", "Answered while away"]), "{back}");
+        assert!(back.contains("│ Half a thought") && !back.contains("For the notes"), "{back}");
+        assert_eq!(rows(&again)[0], "Write the notes · ~/project · test asking", "{again}");
+        assert!(again.contains("│ For the notes") && !again.contains("Half a thought"), "{again}");
+    }
+
+    /// While another thread asks the user's permission, the thread shown says so above its message box, with the key
+    /// that shows the list, however quiet it is itself; a request of its own is not another's.
+    #[test]
+    fn while_another_thread_asks_the_thread_shown_says_so_above_its_message_box() {
+        let alone = vec![summary(1, PROJECT, "Earlier question", ThreadState::Asking)];
+        let (app, _) = listing(80, 24, alone);
+        let own = settled(&app);
+        app.proxy().send(listed(summary(2, PROJECT, "Fix the flaky test", ThreadState::Asking))).unwrap();
+        let one = settled(&app);
+        app.proxy().send(listed(summary(3, "/srv/site", "Deploy the site", ThreadState::Asking))).unwrap();
+        let two = settled(&app);
+        app.resize(30, 24);
+        let narrow = settled(&app);
+        app.resize(80, 24);
+        for id in [2, 3] {
+            app.proxy().send(listed(summary(id, PROJECT, "Answered", ThreadState::Working))).unwrap();
+        }
+        let none = settled(&app);
+
+        assert_eq!(above_box(&own), "", "{own}");
+        assert_eq!(above_box(&one), "another thread is asking · ctrl+t", "{one}");
+        assert_eq!(above_box(&two), "2 other threads are asking · ctrl+t", "{two}");
+        assert_eq!(above_box(&narrow), "2 others are asking", "{narrow}");
+        assert_eq!(above_box(&none), "", "{none}");
+    }
+
+    /// A screen that shows a new thread, yet to start, on `agent` in `folder`.
+    fn new_thread(agent: Option<&str>, folder: &str) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+        starting(80, 24, Start::New { agent: agent.map(str::to_owned), folder: folder.to_owned() })
+    }
+
+    fn start(agent: Option<&str>, folder: &str) -> ClientMessage {
+        ClientMessage::Start { agent: agent.map(str::to_owned), folder: folder.to_owned() }
+    }
+
+    /// A new thread shows before it starts, with its folder and agent, and starts with the first message sent to it,
+    /// which the daemon is sent once it has started the thread. Until then another message stays in the box.
+    #[test]
+    fn a_new_thread_starts_with_its_first_message_which_the_daemon_is_sent_once_the_thread_has_started() {
+        let (app, sent) = new_thread(Some("test"), PROJECT);
+        let new = settled(&app);
+        app.type_text("Hello");
+        app.press("enter");
+        let started_asked = settled(&app);
+        app.type_text("And then");
+        app.press("enter");
+        let sent_starting = sent.borrow().clone();
+        app.proxy().send(DaemonMessage::Opened { thread: Thread::new(ThreadId(7), "test", PROJECT) }).unwrap();
+        let hello = ThreadEvent::MessageWaiting { item: ItemId(0), text: "Hello".to_owned() };
+        app.proxy().send(DaemonMessage::Event { thread: ThreadId(7), event: hello }).unwrap();
+        let started_thread = settled(&app);
+        app.press("enter");
+
+        assert_eq!(rows(&new)[0], "new thread · ~/project · test idle", "{new}");
+        assert_eq!(sent_starting, [start(Some("test"), PROJECT)]);
+        assert_eq!(rows(&started_asked)[0], "new thread · ~/project · test starting", "{started_asked}");
+        assert!(!started_asked.contains("│ Hello"), "the first message stayed in the box:\n{started_asked}");
+        assert_eq!(rows(&started_thread)[0], "Hello · ~/project · test working", "{started_thread}");
+        let send = |text: &str| ClientMessage::Send { thread: ThreadId(7), text: text.to_owned() };
+        assert_eq!(sent.borrow()[1..], [send("Hello"), send("And then")]);
+    }
+
+    /// A new thread the daemon will not start says why, and its first message goes back in the box to send again.
+    #[test]
+    fn a_new_thread_the_daemon_will_not_start_says_why_and_keeps_its_first_message() {
+        let (app, sent) = new_thread(Some("nope"), PROJECT);
+        app.type_text("Hello");
+        app.press("enter");
+        app.proxy().send(DaemonMessage::Refused { reason: "this daemon has no agent nope".to_owned() }).unwrap();
+        let refused = settled(&app);
+        app.press("enter");
+
+        assert!(refused.contains("Cannot start the thread: this daemon has no agent nope"), "{refused}");
+        assert!(refused.contains("│ Hello"), "the first message is lost:\n{refused}");
+        assert_eq!(rows(&refused)[0], "new thread · ~/project · nope idle", "{refused}");
+        assert_eq!(*sent.borrow(), [start(Some("nope"), PROJECT), start(Some("nope"), PROJECT)]);
+    }
+
+    /// N in the list shows a new thread in the folder and on the agent of the thread chosen; escape goes back to the
+    /// thread shown before; and keys typed in the list type nothing, but ctrl+c, which quits there too.
+    #[test]
+    fn n_in_the_list_shows_a_new_thread_where_the_thread_chosen_works_and_escape_goes_back() {
+        let mut threads = threads();
+        threads[2].agent = "claude".to_owned();
+        let (app, sent) = listing(80, 24, threads);
+        app.press("ctrl+t");
+        app.type_text("x");
+        app.press("escape");
+        let back = settled(&app);
+        app.press("ctrl+t");
+        for key in ["down", "down", "down", "n"] {
+            app.press(key);
+        }
+        let new = settled(&app);
+        app.type_text("Deploy it");
+        app.press("enter");
+        app.press("ctrl+t");
+        app.press("ctrl+c");
+
+        assert_eq!(rows(&back)[0], "Earlier question · ~/project · test idle", "{back}");
+        assert!(!back.contains("│ x"), "a key typed in the list reached the message box:\n{back}");
+        assert_eq!(rows(&new)[0], "new thread · /srv/site · claude idle", "{new}");
+        assert!(new.contains("│ Message the agent"), "the key that chose the new thread typed in its box:\n{new}");
+        assert_eq!(*sent.borrow(), [start(Some("claude"), "/srv/site")]);
+        assert!(app.is_quitting(), "ctrl+c in the list did not quit");
+    }
+
+    /// Once the daemon is gone the list says so, and a thread not opened before cannot be, while one opened before
+    /// still shows, as it last stood; and a thread the daemon will not open says why in the list.
+    #[test]
+    fn a_thread_that_cannot_be_opened_says_why_in_the_list_and_one_opened_before_still_shows() {
+        let (app, sent) = listing(80, 24, threads());
+        app.press("ctrl+t");
+        app.press("enter");
+        app.proxy().send(DaemonMessage::Refused { reason: "this daemon has no thread 4".to_owned() }).unwrap();
+        let refused = settled(&app);
+        app.press("down");
+        let moved = settled(&app);
+        app.proxy().send(Disconnected("the daemon closed the connection".to_owned())).unwrap();
+        settled(&app);
+        app.press("enter");
+        let gone = settled(&app);
+        app.press("down");
+        app.press("enter");
+        let shown = settled(&app);
+
+        assert!(rows(&refused).contains(&"Cannot open it: this daemon has no thread 4".to_owned()), "{refused}");
+        assert!(!moved.contains("Cannot open it"), "{moved}");
+        assert_eq!(rows(&gone)[0], "Threads disconnected", "{gone}");
+        assert!(rows(&gone).contains(&"Cannot open it: the daemon cannot be reached".to_owned()), "{gone}");
+        assert_eq!(*sent.borrow(), [ClientMessage::Open { thread: ThreadId(4) }]);
+        assert!(rows(&shown)[0].starts_with("Earlier question · ~/project disconnected"), "{shown}");
+    }
+
+    /// The list holds on a small terminal: at 30 columns and in 9 rows, a long folder is cut from its start and a
+    /// long title at its end, the agent gives way, and the thread chosen stays in view with any folder above it.
+    #[test]
+    fn the_list_holds_at_30_columns_and_in_9_rows_and_keeps_the_thread_chosen_in_view() {
+        let long = "/home/someone/work/clients/northwind/website";
+        let mut threads: Vec<ThreadSummary> = (1..=12)
+            .map(|id| summary(id, long, &format!("Thread {id} on a rather long subject"), ThreadState::Idle))
+            .collect();
+        threads.push(summary(13, "/srv/api", "Short", ThreadState::Working));
+        let (app, _) = listing(30, 9, threads);
+        app.press("ctrl+t");
+        let first = settled(&app);
+        for _ in 0..12 {
+            app.press("down");
+        }
+        let last = settled(&app);
+        for _ in 0..12 {
+            app.press("up");
+        }
+        let top = settled(&app);
+
+        for frame in [&first, &last, &top] {
+            assert_eq!(frame.lines().count(), 9, "{frame}");
+            assert!(frame.lines().all(|row| row.chars().count() <= 30), "{frame}");
+        }
+        let thread = |id| format!("idle Thread {id} on a ra…");
+        let mut expected = vec!["Threads".to_owned()];
+        expected.extend((2..=7).rev().map(thread));
+        expected.extend(["› idle Thread 1 on a ra…".to_owned(), "enter open · n new thread".to_owned()]);
+        assert_eq!(rows(&first), expected, "{first}");
+        let expected = ["/srv/api", "› working Short", "enter open · n new thread"];
+        assert_eq!(rows(&last)[6..], expected, "{last}");
+        let expected =
+            ["Threads", "…k/clients/northwind/website", "› idle Thread 12 on a r…", "idle Thread 11 on a r…"];
+        assert_eq!(rows(&top)[..4], expected, "{top}");
     }
 }

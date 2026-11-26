@@ -181,7 +181,7 @@ fn converse(places: &Places, log: &Path, runs: &RefCell<Vec<Run>>) -> Result<(),
     let (starting, mut terminal) =
         start_interface(places, interface, &["--agent".as_ref(), "test".as_ref(), places.folder.as_os_str()])?;
     let starting = Running::new("nullcode, starting a thread and sending a message", starting, runs);
-    // The session bar names the folder, and says the thread is idle after it once the thread is open.
+    // The bar names the folder of the new thread, and says it is idle after it, once the interface has connected.
     terminal.wait_for(&places.folder.to_string_lossy(), WAIT)?;
     terminal.wait_for("idle", WAIT)?;
     terminal.type_keys(format!("{MESSAGE}\r").as_bytes()).map_err(|error| format!("cannot type: {error}"))?;

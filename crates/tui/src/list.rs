@@ -1,0 +1,257 @@
+//! The list of the daemon's threads, under each folder: where each stands, what it is about, and its agent.
+//!
+//! The list is drawn from the daemon's summaries alone, as it last told them, and only the rows that fit are given
+//! widgets, so a list of hundreds costs what a screenful does.
+
+use crate::fit::{columns, cut_end, cut_start, fitted, folder_as_shown};
+use nullcode_protocol::{ThreadId, ThreadState, ThreadSummary};
+use opentui::input::KeyEvent;
+use opentui::native::WrapMode;
+use opentui::prelude::*;
+use opentui::style::Span;
+use std::collections::HashMap;
+
+/// What the user chose in the list.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Chosen {
+    Open(ThreadId),
+    /// A new thread on `agent`, or on the daemon's first agent, in `folder`, as the thread chosen has.
+    New {
+        agent: Option<String>,
+        folder: String,
+    },
+    /// Back to the thread shown before.
+    Back,
+}
+
+pub struct List {
+    pub view: View,
+    status: Text,
+    rows: View,
+    /// What the daemon would not do of what the list asked, and why, until the next key.
+    notice: Text,
+    keys: Text,
+    threads: HashMap<ThreadId, ThreadSummary>,
+    /// The thread chosen, which enter opens.
+    cursor: Option<ThreadId>,
+    /// The first of the list's rows shown.
+    top: usize,
+    home: Option<String>,
+    theme: Theme,
+}
+
+/// A row of the list: a folder, above its threads, or a thread.
+enum Row<'a> {
+    Folder(&'a str),
+    Thread(&'a ThreadSummary),
+}
+
+/// The columns a thread's state takes, its longest word and a gap.
+const STATE_COLUMNS: usize = 9;
+
+/// The fewest columns a title is cut to before the agent's name gives way to it.
+const TITLE_LEAST: usize = 12;
+
+/// The keys that work in the list, the most important first.
+const KEYS: &[&str] = &["enter open", "n new thread", "esc back", "↑↓ choose", "ctrl+c quit"];
+
+/// The word for `state`, as the list and a thread's bar both show it, and its color.
+pub fn state_word(state: ThreadState, theme: &Theme) -> (&'static str, Color) {
+    match state {
+        ThreadState::Idle => ("idle", theme.muted),
+        ThreadState::Working => ("working", theme.foreground),
+        ThreadState::Asking => ("asking", theme.warning),
+        ThreadState::Failed => ("failed", theme.error),
+    }
+}
+
+impl List {
+    /// An empty list, hidden, which shows folders in `home`, the home directory, from a `~`.
+    pub fn new(app: &App, home: Option<String>) -> Self {
+        let theme = app.theme();
+        let status = Text::new(app, "").fg(theme.highlight_fg);
+        let bar = View::new(app)
+            .row()
+            .justify(Justify::SpaceBetween)
+            .padding_x(1)
+            .bg(theme.highlight_bg)
+            .child(&Text::new(app, "Threads").fg(theme.highlight_fg).bold())
+            .child(&status);
+        let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
+        let notice = Text::new(app, "").fg(theme.error).padding_x(1).visible(false);
+        let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+        let view = View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&notice).child(&keys);
+        view.visible(false);
+        Self { view, status, rows, notice, keys, threads: HashMap::new(), cursor: None, top: 0, home, theme }
+    }
+
+    /// Replaces every summary with `threads`.
+    pub fn replace(&mut self, threads: Vec<ThreadSummary>) {
+        self.threads = threads.into_iter().map(|thread| (thread.id, thread)).collect();
+    }
+
+    /// Takes `thread`'s summary in place of any the list holds.
+    pub fn update(&mut self, thread: ThreadSummary) {
+        self.threads.insert(thread.id, thread);
+    }
+
+    /// How many threads but `besides` ask the user's permission.
+    pub fn asking_besides(&self, besides: Option<ThreadId>) -> usize {
+        let asks = |thread: &&ThreadSummary| thread.state == ThreadState::Asking && Some(thread.id) != besides;
+        self.threads.values().filter(asks).count()
+    }
+
+    /// Chooses the first thread that asks, but `shown`, the thread the screen shows; else `shown`; else the thread
+    /// chosen before.
+    pub fn choose_for(&mut self, shown: Option<ThreadId>) {
+        let rows = rows(&self.threads);
+        let threads = rows.iter().filter_map(|row| match row {
+            Row::Thread(thread) => Some(*thread),
+            Row::Folder(_) => None,
+        });
+        let asking = threads.clone().find(|thread| thread.state == ThreadState::Asking && Some(thread.id) != shown);
+        let chosen = asking.map(|thread| thread.id).or(shown.filter(|shown| self.threads.contains_key(shown)));
+        let chosen = chosen.or(self.cursor.filter(|cursor| self.threads.contains_key(cursor)));
+        self.cursor = chosen.or(threads.map(|thread| thread.id).next());
+        self.notice.visible(false);
+    }
+
+    /// Says, until the next key or until the list is next shown, `what` the daemon would not do, and why.
+    pub fn refuse(&mut self, what: &str) {
+        self.notice.set_text(what);
+        self.notice.visible(true);
+    }
+
+    /// Acts on `key`, and says what the user chose by it, if anything. `here` is the folder and agent of the thread
+    /// the screen shows, for a new thread when the list has none to take them from.
+    pub fn key(&mut self, app: &App, key: &KeyEvent, here: (&str, Option<&str>)) -> Option<Chosen> {
+        self.notice.visible(false);
+        let page = isize::try_from(self.room(app)).unwrap_or(1).max(1);
+        let moved = match () {
+            () if key.matches("up") => Some(-1),
+            () if key.matches("down") => Some(1),
+            () if key.matches("pageup") => Some(-page),
+            () if key.matches("pagedown") => Some(page),
+            () => None,
+        };
+        if let Some(by) = moved {
+            self.step(by);
+            return None;
+        }
+        let chosen = self.cursor.and_then(|cursor| self.threads.get(&cursor));
+        if key.matches("enter") {
+            return chosen.map(|thread| Chosen::Open(thread.id));
+        }
+        if key.matches("n") {
+            let (folder, agent) = chosen.map_or(here, |thread| (&thread.folder, Some(&thread.agent)));
+            return Some(Chosen::New { agent: agent.map(str::to_owned), folder: folder.to_owned() });
+        }
+        if key.matches("escape") || key.matches("ctrl+t") {
+            return Some(Chosen::Back);
+        }
+        None
+    }
+
+    /// Moves the cursor `by` threads, down for more, and no further than the first or the last.
+    fn step(&mut self, by: isize) {
+        let rows = rows(&self.threads);
+        let threads: Vec<ThreadId> = rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Thread(thread) => Some(thread.id),
+                Row::Folder(_) => None,
+            })
+            .collect();
+        let Some(last) = threads.len().checked_sub(1) else { return };
+        let at = self.cursor.and_then(|cursor| threads.iter().position(|id| *id == cursor)).unwrap_or(0);
+        self.cursor = Some(threads[at.saturating_add_signed(by).min(last)]);
+    }
+
+    /// How many rows of the list fit: all the page's but the bar's, the keys', and the notice's.
+    fn room(&self, app: &App) -> usize {
+        let (width, height) = app.size();
+        let notice = match self.notice.is_visible() {
+            true => columns(&self.notice.text()).div_ceil(usize::from(width).saturating_sub(2).max(1)),
+            false => 0,
+        };
+        usize::from(height).saturating_sub(2 + notice)
+    }
+
+    /// Draws the list as it stands, from the row that keeps the cursor in view.
+    pub fn draw(&mut self, app: &App, disconnected: bool) {
+        if self.cursor.is_none_or(|cursor| !self.threads.contains_key(&cursor)) {
+            self.cursor = None;
+            self.step(0);
+        }
+        let (width, theme) = (usize::from(app.size().0), &self.theme);
+        let asking = self.asking_besides(None);
+        self.status.set_text(match (disconnected, asking) {
+            (true, _) => "disconnected".to_owned(),
+            (false, 0) => String::new(),
+            (false, asking) => format!("{asking} asking"),
+        });
+        self.keys.set_text(fitted(KEYS, width));
+        let room = self.room(app);
+        let rows = rows(&self.threads);
+        let at = rows.iter().position(|row| matches!(row, Row::Thread(thread) if Some(thread.id) == self.cursor));
+        if let Some(at) = at {
+            // A folder directly above the thread chosen comes into view with it.
+            let from = if at > 0 && matches!(rows[at - 1], Row::Folder(_)) { at - 1 } else { at };
+            self.top = self.top.min(from).max((at + 1).saturating_sub(room));
+        }
+        self.top = self.top.min(rows.len().saturating_sub(room));
+        self.rows.clear();
+        // The page's margins.
+        let inside = width.saturating_sub(2);
+        for row in rows.iter().skip(self.top).take(room) {
+            let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
+            match row {
+                Row::Folder(folder) => {
+                    let folder = cut_start(&folder_as_shown(folder, self.home.as_deref()), inside);
+                    view.add(&Text::new(app, folder).fg(theme.muted).wrap(WrapMode::None));
+                }
+                Row::Thread(thread) => {
+                    let chosen = Some(thread.id) == self.cursor;
+                    if chosen {
+                        view.bg(theme.surface);
+                    }
+                    let (word, color) = state_word(thread.state, theme);
+                    let mut room = inside.saturating_sub(2 + STATE_COLUMNS);
+                    let agent = 2 + columns(&thread.agent);
+                    let shows_agent = room >= TITLE_LEAST + agent;
+                    if shows_agent {
+                        room -= agent;
+                    }
+                    let title: Span<'static> = match thread.title.as_str() {
+                        "" => cut_end("new thread", room).fg(theme.muted),
+                        title => cut_end(title, room).into(),
+                    };
+                    view.add(&Text::new(app, if chosen { "› " } else { "  " }).wrap(WrapMode::None));
+                    view.add(&Text::new(app, word).fg(color).width(STATE_COLUMNS as u16).wrap(WrapMode::None));
+                    view.add(&Text::new(app, vec![title]).grow(1.0).wrap(WrapMode::None));
+                    if shows_agent {
+                        let name = format!("  {}", thread.agent);
+                        view.add(&Text::new(app, name).fg(theme.muted).wrap(WrapMode::None));
+                    }
+                }
+            }
+            self.rows.add(&view);
+        }
+    }
+}
+
+/// The rows of a list of `threads`: each folder, in the order of its path, above its threads, newest first.
+fn rows(threads: &HashMap<ThreadId, ThreadSummary>) -> Vec<Row<'_>> {
+    let mut threads: Vec<&ThreadSummary> = threads.values().collect();
+    threads.sort_unstable_by(|one, other| one.folder.cmp(&other.folder).then(other.id.0.cmp(&one.id.0)));
+    let mut rows = Vec::with_capacity(threads.len() * 2);
+    let mut folder = None;
+    for thread in threads {
+        if folder != Some(&thread.folder) {
+            folder = Some(&thread.folder);
+            rows.push(Row::Folder(&thread.folder));
+        }
+        rows.push(Row::Thread(thread));
+    }
+    rows
+}

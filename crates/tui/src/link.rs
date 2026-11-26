@@ -1,7 +1,7 @@
 //! The interface's connection to its daemon.
 
 use nullcode_protocol::{
-    ClientMessage, DaemonMessage, DecodeError, Hello, LocalUser, PROTOCOL_VERSION, Thread, decode, encode,
+    ClientMessage, DaemonMessage, DecodeError, Hello, LocalUser, PROTOCOL_VERSION, Thread, ThreadId, decode, encode,
 };
 use opentui::app::{AppProxy, ProxyError};
 use std::io;
@@ -80,10 +80,10 @@ impl Link {
         Ok(Self { lines, received: 1, writer })
     }
 
-    /// Sends `request`, a [`ClientMessage::Start`] or [`ClientMessage::Open`], and returns the thread the daemon
-    /// opens for it. The error says, for the user, why there is none.
-    pub async fn open(&mut self, request: ClientMessage) -> io::Result<Thread> {
-        self.writer.write_all(&encode(&request)).await?;
+    /// Follows the daemon's thread `thread`, and returns it as it stands. The error says, for the user, why there is
+    /// none. It is the first message the link sends, so its answer is the first that comes.
+    pub async fn open(&mut self, thread: ThreadId) -> io::Result<Thread> {
+        self.writer.write_all(&encode(&ClientMessage::Open { thread })).await?;
         let line = next_line(&mut self.lines).await?;
         self.received += 1;
         match decode(&line).map_err(|error| unreadable(self.received, error))? {
