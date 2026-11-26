@@ -806,6 +806,36 @@ mod tests {
         );
     }
 
+    /// A branch's name comes from outside, so it shows in the bar as one line of its words, starting with a character
+    /// of its own, and the bar, measured whole, fits the terminal at every width, whatever the name holds.
+    #[test]
+    fn a_branch_shows_in_the_bar_as_one_tidy_line_and_the_bar_fits_whatever_the_branch_holds() {
+        let names = [
+            ("feat/login\n", "worktree feat/login"),
+            ("\u{0301}feat \x1b[31mlogin\x1b[0m", "worktree feat login"),
+            ("\u{FE0F}修复/套接字", "worktree 修复/套接字"),
+            ("\u{2764}\u{FE0F}", "worktree \u{2764}\u{FE0F}"),
+            ("\x07", "worktree"),
+        ];
+        for (name, expected) in names {
+            let thread = Thread {
+                head: Some(Head::Branch(name.to_owned())),
+                worktree: true,
+                ..Thread::new(THREAD, "test", "/home/someone/project")
+            };
+            let (app, _) = showing(120, 10, thread);
+            let bar = rows(&settled(&app))[0].clone();
+            assert_eq!(bar, format!("new thread · ~/project · {expected} · test idle"), "{name:?}");
+            for width in 1..90 {
+                app.resize(width, 10);
+                let frame = settled(&app);
+                for line in frame.lines() {
+                    assert!(columns(&app, line) <= usize::from(width), "{name:?} at {width}: {line:?}\n{frame}");
+                }
+            }
+        }
+    }
+
     /// What comes from outside, a folder's name and a title, shows in the bar as one printable line.
     #[test]
     fn the_bar_shows_a_folder_and_a_title_as_one_printable_line() {

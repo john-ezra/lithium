@@ -501,6 +501,44 @@ mod tests {
         );
     }
 
+    /// A branch's name comes from outside, so it shows in a thread's row as one line of its words, starting with a
+    /// character of its own, and every row, measured whole, fits the terminal at every width, whatever the name holds.
+    #[test]
+    fn a_branch_shows_in_its_row_as_one_tidy_line_and_the_row_fits_whatever_the_branch_holds() {
+        let on = |id, head: &str| ThreadSummary {
+            head: Some(Head::Branch(head.to_owned())),
+            worktree: true,
+            ..summary(id, PROJECT, "Fix it", ThreadState::Idle)
+        };
+        let threads = vec![
+            on(1, "feat/login\n"),
+            on(2, "\u{0301}feat \x1b[31mlogin\x1b[0m"),
+            on(3, "\u{FE0F}修复/套接字"),
+            on(4, "\u{2764}\u{FE0F}"),
+            on(5, "\x07"),
+        ];
+        let (app, _) = listing(80, 12, threads);
+        app.press("ctrl+t");
+
+        let frame = settled(&app);
+
+        let expected = [
+            "idle Fix it worktree test",
+            "idle Fix it worktree \u{2764}\u{FE0F} test",
+            "idle Fix it worktree 修复/套接字 test",
+            "idle Fix it worktree feat login test",
+            "› idle Fix it worktree feat/login test",
+        ];
+        assert_eq!(rows(&frame)[2..7], expected, "{frame}");
+        for width in 1..60 {
+            app.resize(width, 12);
+            let frame = settled(&app);
+            for line in frame.lines() {
+                assert!(columns(&app, line) <= usize::from(width), "at {width}: {line:?}\n{frame}");
+            }
+        }
+    }
+
     /// Each thread names where its folder stands in Git between its title and its agent, marked when the folder is a
     /// worktree the daemon made; as the row narrows the agent gives way first, then the branch, whole, and a thread
     /// in no repository names none.
