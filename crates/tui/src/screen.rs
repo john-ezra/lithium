@@ -265,13 +265,14 @@ const MESSAGE_LINES: u16 = 8;
 /// The least of a folder the bar shows, cut from its start, rather than none of it.
 const FOLDER_LEAST: usize = 12;
 
-/// The least of the title the bar shows beside a folder, rather than no folder.
+/// The least of the title the bar shows, cut, rather than none of it, and beside a folder, rather than no folder.
 const TITLE_LEAST: usize = 2;
 
 /// The thread's `title`, `folder`, and `agent`, for a bar with `room` columns for them, as many as fit in that order
 /// of importance: the agent gives way first, then the title and the folder share the room, the folder taking up to
 /// half, whole if it fits there and else cut at its start so that its end stays, and on a bar too narrow for the least
-/// of it, with the separator and some of the title beside it, the title is all there is.
+/// of it, with the separator and some of the title beside it, the title is all there is, if there is room for the
+/// least of it.
 fn bar(app: &App, title: &str, folder: &str, agent: &str, room: usize) -> String {
     let whole = [title, folder, agent].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
     let without_agent = format!("{title} · {folder}");
@@ -282,7 +283,8 @@ fn bar(app: &App, title: &str, folder: &str, agent: &str, room: usize) -> String
     let kept = length.min(room / 2);
     // Too little of the folder to tell it by, or no room beside it for the separator and some of the title.
     if kept < length.min(FOLDER_LEAST) || room < kept + 3 + TITLE_LEAST {
-        return cut_end(app, title, room);
+        let whole = columns(app, title) <= room;
+        return if whole || room >= TITLE_LEAST { cut_end(app, title, room) } else { String::new() };
     }
     let folder = cut_start(app, folder, kept);
     format!("{} · {folder}", cut_end(app, title, room.saturating_sub(3 + columns(app, &folder))))
@@ -692,8 +694,9 @@ mod tests {
         assert!(!rows(&frame)[1].contains("ject"), "{frame}");
     }
 
-    /// A folder stays in the bar only with its separator and at least two columns of the title beside it, so the bar
-    /// never shows a separator with no title before it, and never runs into where the thread stands.
+    /// A folder stays in the bar only with its separator and at least two columns of the title beside it, and the
+    /// title shows only in two columns or more, so the bar never shows a separator with no title before it or an
+    /// ellipsis of nothing, and never runs into where the thread stands.
     #[test]
     fn the_bar_keeps_a_folder_only_with_some_of_the_title_and_never_runs_past_its_room() {
         let app = TestApp::new(80, 24);
@@ -702,6 +705,7 @@ mod tests {
             for room in 0..90 {
                 let shown = bar(&app, title, folder, "claude", room);
                 assert!(columns(&app, &shown) <= room, "{folder:?} in {room}: {shown:?}");
+                assert_ne!(shown, "…", "{folder:?} in {room}: an ellipsis of nothing");
                 if let Some((before, _)) = shown.split_once(" · ") {
                     assert!(columns(&app, before) >= 2, "{folder:?} in {room}: {shown:?}");
                 }
