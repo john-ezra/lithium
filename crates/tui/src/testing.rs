@@ -1,0 +1,193 @@
+//! What the interface's tests share: screens built as the program builds them, the threads and lists they show, and
+//! ways to read their frames.
+
+use crate::conversation::ARM_AFTER;
+use crate::screen::{Start, build};
+use nullcode_protocol::{
+    Attachment, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Thread, ThreadEvent, ThreadId,
+    ThreadState, ThreadSummary,
+};
+use opentui::testing::TestApp;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+pub(crate) const THREAD: ThreadId = ThreadId(1);
+
+/// A screen for a thread that already holds one exchange, and the messages it hands to the daemon.
+pub(crate) fn screen() -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+    screen_of_height(20)
+}
+
+pub(crate) fn screen_of_height(height: u16) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+    showing(80, height, earlier())
+}
+
+/// A thread that holds one exchange.
+pub(crate) fn earlier() -> Thread {
+    Thread {
+        id: THREAD,
+        agent: "test".to_owned(),
+        folder: "/home/someone/project".to_owned(),
+        items: vec![
+            Item {
+                id: ItemId(0),
+                kind: ItemKind::UserMessage,
+                text: "Earlier question".to_owned(),
+                attachments: Vec::new(),
+                state: ItemState::Complete,
+                request: None,
+            },
+            Item {
+                id: ItemId(1),
+                kind: ItemKind::AssistantText,
+                text: "Earlier answer".to_owned(),
+                attachments: Vec::new(),
+                state: ItemState::Complete,
+                request: None,
+            },
+        ],
+        waiting: Vec::new(),
+        running_turn: None,
+    }
+}
+
+/// A screen `width` by `height` that shows `thread`, as a client that opens it does, and the messages it hands
+/// to the daemon.
+pub(crate) fn showing(width: u16, height: u16, thread: Thread) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+    starting(width, height, Start::Thread(thread))
+}
+
+/// A screen `width` by `height` that shows `start` first, for a user whose home directory is `/home/someone`, and
+/// the messages it hands to the daemon.
+pub(crate) fn starting(width: u16, height: u16, start: Start) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+    let app = TestApp::new(width, height);
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    build(&app, start, Some("/home/someone".to_owned()), {
+        let sent = sent.clone();
+        move |message| sent.borrow_mut().push(message)
+    });
+    (app, sent)
+}
+
+/// The frame once the screen has drawn everything it was sent and stopped moving.
+pub(crate) fn settled(app: &TestApp) -> String {
+    let mut frame = app.render().text();
+    for _ in 0..8 {
+        if !app.needs_frame() {
+            break;
+        }
+        frame = app.render().text();
+    }
+    frame
+}
+
+pub(crate) fn event(event: ThreadEvent) -> DaemonMessage {
+    DaemonMessage::Event { thread: THREAD, event }
+}
+
+pub(crate) fn waiting(id: u64, text: &str) -> DaemonMessage {
+    event(ThreadEvent::MessageWaiting { item: ItemId(id), text: text.to_owned() })
+}
+
+pub(crate) fn started(id: u64, kind: ItemKind, text: &str) -> DaemonMessage {
+    event(ThreadEvent::ItemStarted { item: ItemId(id), kind, text: text.to_owned() })
+}
+
+/// The keys named in the message box's lower border, which is the last thing on the screen.
+pub(crate) fn keys(frame: &str) -> &str {
+    let border = frame.lines().rfind(|line| !line.trim().is_empty()).unwrap();
+    border.trim_matches(|char| matches!(char, '╰' | '╯' | '─' | ' '))
+}
+
+pub(crate) const WRITE: &str = "Write /home/someone/project/notes.txt";
+
+pub(crate) const INPUT: &str = "file_path: /home/someone/project/notes.txt\ncontent: Two\nlines";
+
+/// A screen whose running turn calls a tool, as the item 3, and asks permission for it as the item 4, about
+/// the call `call`, to be allowed only deliberately if `deliberate`.
+pub(crate) fn asked_with(call: Option<ItemId>, deliberate: bool) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+    let (app, sent) = asked_unarmed_with(call, deliberate);
+    app.advance(ARM_AFTER);
+    settled(&app);
+    (app, sent)
+}
+
+/// The screen of [`asked_with`], the moment the request comes to ask.
+pub(crate) fn asked_unarmed_with(call: Option<ItemId>, deliberate: bool) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+    let (app, sent) = screen_of_height(30);
+    for message in [
+        waiting(2, "Take notes"),
+        event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+        started(3, ItemKind::ToolCall, WRITE),
+        asks(4, WRITE, call, deliberate),
+        attached(4, inline(INPUT)),
+    ] {
+        app.proxy().send(message).unwrap();
+    }
+    settled(&app);
+    (app, sent)
+}
+
+pub(crate) fn asks(item: u64, text: &str, call: Option<ItemId>, deliberate: bool) -> DaemonMessage {
+    event(ThreadEvent::Asked { item: ItemId(item), text: text.to_owned(), call, deliberate, input: None })
+}
+
+/// A screen whose running turn asks permission to write notes, as the item 4, about the call it shows as the
+/// item 3.
+pub(crate) fn asked() -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+    asked_with(Some(ItemId(3)), false)
+}
+
+pub(crate) fn attached(item: u64, attachment: Attachment) -> DaemonMessage {
+    event(ThreadEvent::AttachmentAdded { item: ItemId(item), attachment })
+}
+
+pub(crate) fn inline(text: &str) -> Attachment {
+    Attachment::Inline { media_type: "text/plain".to_owned(), text: text.to_owned() }
+}
+
+/// Whether each of `texts` is in `frame`, in order.
+pub(crate) fn in_order(frame: &str, texts: &[&str]) -> bool {
+    let positions: Vec<_> = texts.iter().map(|text| frame.find(text)).collect();
+    positions.iter().all(Option::is_some) && positions.is_sorted()
+}
+
+pub(crate) const PROJECT: &str = "/home/someone/project";
+
+pub(crate) fn summary(id: u64, folder: &str, title: &str, state: ThreadState) -> ThreadSummary {
+    let (id, agent, folder, title) = (ThreadId(id), "test".to_owned(), folder.to_owned(), title.to_owned());
+    ThreadSummary { id, agent, folder, title, state }
+}
+
+/// The daemon's threads: the one [`earlier`] is, and three more in two folders, one of which asks.
+pub(crate) fn threads() -> Vec<ThreadSummary> {
+    vec![
+        summary(1, PROJECT, "Earlier question", ThreadState::Idle),
+        summary(2, PROJECT, "Fix the flaky test", ThreadState::Working),
+        summary(3, "/srv/site", "Deploy the site", ThreadState::Failed),
+        summary(4, PROJECT, "Write the notes", ThreadState::Asking),
+    ]
+}
+
+/// A screen `width` by `height` that shows [`earlier`], to which the daemon has listed `threads`.
+pub(crate) fn listing(
+    width: u16,
+    height: u16,
+    threads: Vec<ThreadSummary>,
+) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+    let (app, sent) = showing(width, height, earlier());
+    app.proxy().send(DaemonMessage::List { threads }).unwrap();
+    settled(&app);
+    (app, sent)
+}
+
+pub(crate) fn listed(thread: ThreadSummary) -> DaemonMessage {
+    DaemonMessage::Listed { thread }
+}
+
+/// The frame's rows that show anything, each without the spaces at its ends and with each run of spaces inside
+/// it as one.
+pub(crate) fn rows(frame: &str) -> Vec<String> {
+    let rows = frame.lines().map(|row| row.split_whitespace().collect::<Vec<_>>().join(" "));
+    rows.filter(|row| !row.is_empty()).collect()
+}

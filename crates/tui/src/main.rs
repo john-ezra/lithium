@@ -1,7 +1,10 @@
+mod conversation;
 mod fit;
 mod link;
 mod list;
 mod screen;
+#[cfg(test)]
+mod testing;
 
 use link::Link;
 use nullcode_protocol::{ClientMessage, ThreadId, local_socket_path, log_panics_by_place_only};

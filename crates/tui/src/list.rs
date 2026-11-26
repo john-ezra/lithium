@@ -255,3 +255,82 @@ fn rows(threads: &HashMap<ThreadId, ThreadSummary>) -> Vec<Row<'_>> {
     }
     rows
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::rows;
+    use crate::testing::*;
+
+    /// The list shows each folder, from home as `~`, above its threads, newest first, each with where it stands, what
+    /// it is about, and its agent; and it follows each change the daemon tells, as it comes.
+    #[test]
+    fn the_list_shows_each_folder_above_its_threads_and_follows_each_change_as_it_comes() {
+        let (app, _) = listing(80, 24, threads());
+        app.press("ctrl+t");
+        let listed_first = settled(&app);
+        app.proxy().send(listed(summary(2, PROJECT, "Fix the flaky test", ThreadState::Idle))).unwrap();
+        app.proxy().send(listed(summary(5, "/srv/site", "Plan the release", ThreadState::Asking))).unwrap();
+        let changed = settled(&app);
+
+        let expected = [
+            "Threads 1 asking",
+            "~/project",
+            "› asking Write the notes test",
+            "working Fix the flaky test test",
+            "idle Earlier question test",
+            "/srv/site",
+            "failed Deploy the site test",
+            "enter open · n new thread · esc back · ↑↓ choose · ctrl+c quit",
+        ];
+        assert_eq!(rows(&listed_first), expected, "{listed_first}");
+        let expected = [
+            "Threads 2 asking",
+            "~/project",
+            "› asking Write the notes test",
+            "idle Fix the flaky test test",
+            "idle Earlier question test",
+            "/srv/site",
+            "asking Plan the release test",
+            "failed Deploy the site test",
+        ];
+        assert_eq!(rows(&changed)[..8], expected, "{changed}");
+    }
+
+    /// The list holds on a small terminal: at 30 columns and in 9 rows, a long folder is cut from its start and a
+    /// long title at its end, the agent gives way, and the thread chosen stays in view with any folder above it.
+    #[test]
+    fn the_list_holds_at_30_columns_and_in_9_rows_and_keeps_the_thread_chosen_in_view() {
+        let long = "/home/someone/work/clients/northwind/website";
+        let mut threads: Vec<ThreadSummary> = (1..=12)
+            .map(|id| summary(id, long, &format!("Thread {id} on a rather long subject"), ThreadState::Idle))
+            .collect();
+        threads.push(summary(13, "/srv/api", "Short", ThreadState::Working));
+        let (app, _) = listing(30, 9, threads);
+        app.press("ctrl+t");
+        let first = settled(&app);
+        for _ in 0..12 {
+            app.press("down");
+        }
+        let last = settled(&app);
+        for _ in 0..12 {
+            app.press("up");
+        }
+        let top = settled(&app);
+
+        for frame in [&first, &last, &top] {
+            assert_eq!(frame.lines().count(), 9, "{frame}");
+            assert!(frame.lines().all(|row| row.chars().count() <= 30), "{frame}");
+        }
+        let thread = |id| format!("idle Thread {id} on a ra…");
+        let mut expected = vec!["Threads".to_owned()];
+        expected.extend((2..=7).rev().map(thread));
+        expected.extend(["› idle Thread 1 on a ra…".to_owned(), "enter open · n new thread".to_owned()]);
+        assert_eq!(rows(&first), expected, "{first}");
+        let expected = ["/srv/api", "› working Short", "enter open · n new thread"];
+        assert_eq!(rows(&last)[6..], expected, "{last}");
+        let expected =
+            ["Threads", "…k/clients/northwind/website", "› idle Thread 12 on a r…", "idle Thread 11 on a r…"];
+        assert_eq!(rows(&top)[..4], expected, "{top}");
+    }
+}
