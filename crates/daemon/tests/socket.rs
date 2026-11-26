@@ -291,7 +291,7 @@ async fn the_daemon_listens_at_a_socket_in_a_directory_others_can_enter() {
 }
 
 #[test]
-fn a_conversation_comes_back_whole_after_the_daemon_stops_and_its_next_items_take_new_ids() {
+fn a_thread_reopened_by_id_after_the_daemon_stops_comes_back_whole_and_answers_with_new_ids() {
     let path = SocketPath::new();
     let first = Run::start(&path, agents(Duration::ZERO));
     let before = first.block_on(async {
@@ -303,24 +303,54 @@ fn a_conversation_comes_back_whole_after_the_daemon_stops_and_its_next_items_tak
     first.stop();
 
     let second = Run::start(&path, agents(Duration::ZERO));
-    let (after, started) = second.block_on(async {
+    let (after, answered) = second.block_on(async {
         let mut client = Client::join(&path.0).await;
-        let thread = client.open(before.id).await;
-        client.send(ClientMessage::Send { thread: thread.id, text: "Three".to_owned() }).await;
-        let events = client.events_until_turn_completes(thread.id).await;
-        let started: Vec<ItemId> = events
-            .iter()
-            .filter_map(|event| match event {
-                ThreadEvent::ItemStarted { item, .. } => Some(*item),
-                _ => None,
-            })
-            .collect();
-        (thread, started)
+        let mut thread = client.open(before.id).await;
+        let after = thread.clone();
+        client.exchange(&mut thread, "Three").await;
+        (after, thread)
     });
 
     assert_eq!(before.items.len(), 4, "the first run did not hold two exchanges: {before:?}");
     assert_eq!(after, before);
-    assert_eq!(started, [ItemId(4), ItemId(5)]);
+    let answer: Vec<_> = answered.items[4..].iter().map(|item| (item.id, item.text.as_str())).collect();
+    assert_eq!(answer, [(ItemId(4), "Three"), (ItemId(5), REPLY)]);
+}
+
+/// A thread whose agent this daemon lacks may belong to a daemon that has it, so loading must not touch its file,
+/// not even to fail the turn it was cut off in.
+#[test]
+fn a_stored_thread_whose_agent_is_not_registered_is_left_as_it_is_and_the_others_load() {
+    let path = SocketPath::new();
+    let first =
+        Run::start(&path, agents(Duration::ZERO).register("gone", |_| Box::new(TestAgent::new(Duration::ZERO))));
+    let (kept, orphan) = first.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        let mut kept = client.start("test", &temp_folder()).await;
+        let mut orphan = client.start("gone", &temp_folder()).await;
+        client.exchange(&mut kept, "One").await;
+        client.exchange(&mut orphan, "One").await;
+        (kept, orphan)
+    });
+    first.stop();
+    let orphan_file = path.state().join("threads").join(format!("{}.jsonl", orphan.id.0));
+    let mut contents = std::fs::read_to_string(&orphan_file).unwrap();
+    contents.push_str("{\"type\":\"turn_started\"}\n");
+    std::fs::write(&orphan_file, &contents).unwrap();
+
+    let second = Run::start(&path, agents(Duration::ZERO));
+    let (refused, answered) = second.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        client.send(ClientMessage::Open { thread: orphan.id }).await;
+        let refused = client.message().await;
+        let mut thread = client.open(kept.id).await;
+        client.exchange(&mut thread, "Two").await;
+        (refused, thread)
+    });
+
+    assert!(matches!(refused, Some(DaemonMessage::Refused { .. })), "the orphan was opened: {refused:?}");
+    assert_eq!(std::fs::read_to_string(&orphan_file).unwrap(), contents, "the orphan's file was changed");
+    assert_eq!(answered.items.last().unwrap().text, REPLY);
 }
 
 #[test]
