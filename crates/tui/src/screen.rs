@@ -55,6 +55,7 @@ pub fn build(app: &App, thread: Thread, send: impl FnMut(ClientMessage) + 'stati
         waiting,
         waiting_messages: Vec::new(),
         requests: Vec::new(),
+        asking_through: HashMap::new(),
         message: message.clone(),
         message_box,
         send: Box::new(send),
@@ -132,6 +133,9 @@ struct Screen {
     waiting_messages: Vec<(WaitingMessage, View)>,
     /// The permission requests still open, oldest first. The oldest takes the keyboard until it is answered.
     requests: Vec<ItemId>,
+    /// The open requests that show as the calls they are about, asking, each with its call. Such a request has no
+    /// widget of its own, and once it ends shows nothing: what became of its call says how it was answered.
+    asking_through: HashMap<ItemId, ItemId>,
     message: Textarea,
     /// Whose border names the keys that work now.
     message_box: View,
@@ -157,13 +161,15 @@ enum Body {
 const GLANCE_LINES: usize = 4;
 
 /// A tool call: a mark for how it stands and what ran, and indented under that a glance at what the tool returned,
-/// which for a call that failed is why.
+/// which for a call that failed is why. While a request about the call waits for an answer, the call shows the
+/// request in their place.
 struct ToolView {
     call: Text,
     output: Text,
     text: String,
     glance: Vec<String>,
     state: ItemState,
+    asking: Option<Asking>,
     theme: Theme,
 }
 
@@ -172,7 +178,8 @@ impl ToolView {
     fn new(app: &App, column: &View, text: &str, state: ItemState) -> Self {
         let (call, output) = (Text::new(app, ""), Text::new(app, "").padding_edge(Edge::Left, 2).visible(false));
         column.add(&call).add(&output);
-        let view = Self { call, output, text: text.to_owned(), glance: Vec::new(), state, theme: app.theme() };
+        let (text, glance, theme) = (text.to_owned(), Vec::new(), app.theme());
+        let view = Self { call, output, text, glance, state, asking: None, theme };
         view.draw();
         view
     }
@@ -182,7 +189,18 @@ impl ToolView {
         self.draw();
     }
 
+    /// Changes what the request the call shows asks, if it shows one.
+    fn change_asking(&mut self, change: impl FnOnce(&mut Asking)) {
+        if let Some(asking) = &mut self.asking {
+            change(asking);
+            self.draw();
+        }
+    }
+
     fn draw(&self) {
+        if let Some(asking) = &self.asking {
+            return asking.draw(&self.theme, &self.call, &self.output);
+        }
         let (mark, color) = match self.state {
             ItemState::Open => ("○", self.theme.muted),
             ItemState::Complete => ("✓", self.theme.success),
@@ -195,14 +213,32 @@ impl ToolView {
     }
 }
 
-/// A permission request: what the agent asks to do, and indented under that a glance at the tool's input, set off
-/// by a line that draws the eye until the request is answered; then how it was answered.
+/// What a permission request asks while it waits for an answer: its line, marked as a question, and indented
+/// under that a glance at the input the tool would run with.
+struct Asking {
+    text: String,
+    input: Vec<String>,
+}
+
+impl Asking {
+    fn new(text: &str) -> Self {
+        Self { text: text.to_owned(), input: Vec::new() }
+    }
+
+    fn draw(&self, theme: &Theme, line: &Text, under: &Text) {
+        line.set_text(vec!["?".fg(theme.warning).bold(), format!(" {}", self.text).into()]);
+        under.set_text(self.input.join("\n").fg(theme.muted));
+        under.visible(!self.input.is_empty());
+    }
+}
+
+/// A permission request about no call the screen shows, which asks by itself, set off by a line that draws the eye
+/// until it is answered, and then says how it was answered.
 struct RequestView {
     line: View,
     asked: Text,
     input: Text,
-    text: String,
-    glance: Vec<String>,
+    asking: Asking,
     state: ItemState,
     answer: Option<Answer>,
     theme: Theme,
@@ -214,24 +250,25 @@ impl RequestView {
         let (asked, input) = (Text::new(app, ""), Text::new(app, "").padding_edge(Edge::Left, 2).visible(false));
         let line = quote(app, app.theme().warning, &View::new(app).column().child(&asked).child(&input));
         column.add(&line);
-        let theme = app.theme();
-        let view = Self { line, asked, input, text: text.to_owned(), glance: Vec::new(), state, answer: None, theme };
+        let (asking, theme) = (Asking::new(text), app.theme());
+        let view = Self { line, asked, input, asking, state, answer: None, theme };
         view.draw();
         view
     }
 
     fn draw(&self) {
-        let open = self.state == ItemState::Open;
-        let asked = match (open, self.answer) {
-            (true, _) => format!("Allow {}?", self.text),
-            (false, Some(Answer::Allow)) => format!("Allowed: {}", self.text),
-            (false, Some(Answer::Deny)) => format!("Denied: {}", self.text),
-            (false, None) => format!("Not answered: {}", self.text),
+        if self.state == ItemState::Open {
+            self.line.border_color(self.theme.warning);
+            return self.asking.draw(&self.theme, &self.asked, &self.input);
+        }
+        let answered = match self.answer {
+            Some(Answer::Allow) => "Allowed",
+            Some(Answer::Deny) => "Denied",
+            None => "Not answered",
         };
-        self.line.border_color(if open { self.theme.warning } else { self.theme.muted });
-        self.asked.set_text(if open { asked.into() } else { asked.fg(self.theme.muted) });
-        self.input.set_text(self.glance.join("\n").fg(self.theme.muted));
-        self.input.visible(!self.glance.is_empty());
+        self.line.border_color(self.theme.muted);
+        self.asked.set_text(format!("{answered}: {}", self.asking.text).fg(self.theme.muted));
+        self.input.set_text(self.asking.input.join("\n").fg(self.theme.muted));
     }
 }
 
@@ -292,7 +329,7 @@ impl ItemView {
     fn append(&mut self, text: &str) {
         match &mut self.body {
             Body::Request(request) => {
-                request.text.push_str(text);
+                request.asking.text.push_str(text);
                 request.draw();
             }
             Body::Typed(typed) => {
@@ -314,7 +351,7 @@ impl ItemView {
         match &mut self.body {
             Body::Tool(tool) => return tool.attach(attachment),
             Body::Request(request) => {
-                request.glance.extend(glance(attachment));
+                request.asking.input.extend(glance(attachment));
                 return request.draw();
             }
             Body::Typed(_) | Body::Markdown(_) => {}
@@ -376,18 +413,20 @@ impl Screen {
         self.waiting.clear();
         self.waiting_messages.clear();
         self.requests.clear();
+        self.asking_through.clear();
         for message in thread.waiting {
             self.add_waiting(app, message);
         }
         for item in thread.items {
-            self.add_item(app, item.id, item.kind, &item.text, item.state);
-            if let Some(view) = self.items.get_mut(&item.id) {
-                for attachment in &item.attachments {
-                    view.attach(app, attachment);
-                }
-                if item.state != ItemState::Open {
-                    view.end(item.state, item.request.and_then(|request| request.answer));
-                }
+            match item.request {
+                Some(request) => self.add_request(app, item.id, &item.text, request.call, item.state),
+                None => self.add_item(app, item.id, item.kind, &item.text, item.state),
+            }
+            for attachment in &item.attachments {
+                self.attach(app, item.id, attachment);
+            }
+            if item.state != ItemState::Open {
+                self.end(app, item.id, item.state, item.request.and_then(|request| request.answer));
             }
         }
         self.refresh_status(app);
@@ -413,27 +452,37 @@ impl Screen {
                 self.refresh_status(app);
             }
             ThreadEvent::ItemStarted { item, kind, text } => self.add_item(app, *item, *kind, text, ItemState::Open),
-            ThreadEvent::Asked { item, text, .. } => {
-                self.add_item(app, *item, ItemKind::PermissionRequest, text, ItemState::Open);
-            }
-            ThreadEvent::TextAppended { item, text } => {
-                if let Some(view) = self.items.get_mut(item) {
-                    view.append(text);
+            ThreadEvent::Asked { item, text, call, .. } => self.add_request(app, *item, text, *call, ItemState::Open),
+            ThreadEvent::TextAppended { item, text } => match self.asked_through(*item) {
+                Some(call) => call.change_asking(|asking| asking.text.push_str(text)),
+                None => {
+                    if let Some(view) = self.items.get_mut(item) {
+                        view.append(text);
+                    }
                 }
-            }
-            ThreadEvent::AttachmentAdded { item, attachment } => {
-                if let Some(view) = self.items.get_mut(item) {
-                    view.attach(app, attachment);
-                }
-            }
+            },
+            ThreadEvent::AttachmentAdded { item, attachment } => self.attach(app, *item, attachment),
             ThreadEvent::ItemCompleted { item } => self.end(app, *item, ItemState::Complete, None),
             ThreadEvent::ItemFailed { item } => self.end(app, *item, ItemState::Failed, None),
             ThreadEvent::Answered { item, answer } => self.end(app, *item, ItemState::Complete, Some(*answer)),
         }
     }
 
-    fn end(&mut self, app: &App, item: ItemId, state: ItemState, answer: Option<Answer>) {
+    fn attach(&mut self, app: &App, item: ItemId, attachment: &Attachment) {
+        if let Some(call) = self.asked_through(item) {
+            return call.change_asking(|asking| asking.input.extend(glance(attachment)));
+        }
         if let Some(view) = self.items.get_mut(&item) {
+            view.attach(app, attachment);
+        }
+    }
+
+    fn end(&mut self, app: &App, item: ItemId, state: ItemState, answer: Option<Answer>) {
+        if let Some(call) = self.asked_through(item) {
+            call.asking = None;
+            call.draw();
+            self.asking_through.remove(&item);
+        } else if let Some(view) = self.items.get_mut(&item) {
             view.end(state, answer);
         }
         if let Some(position) = self.requests.iter().position(|request| *request == item) {
@@ -466,12 +515,7 @@ impl Screen {
                 Body::Markdown(markdown)
             }
             ItemKind::ToolCall => Body::Tool(ToolView::new(app, &column, text, state)),
-            ItemKind::PermissionRequest => {
-                if state == ItemState::Open {
-                    self.requests.push(id);
-                }
-                Body::Request(RequestView::new(app, &column, text, state))
-            }
+            ItemKind::PermissionRequest => return self.add_request(app, id, text, None, state),
             ItemKind::Interruption => {
                 let interruption = Text::new(app, text).fg(theme.muted);
                 column.add(&quote(app, theme.muted, &interruption));
@@ -485,8 +529,41 @@ impl Screen {
         };
         self.conversation.add(&column);
         self.items.insert(id, ItemView { body, column });
-        if kind == ItemKind::PermissionRequest {
+    }
+
+    /// Adds the permission request `id`, about the call `call`, to the conversation. An open request about a call
+    /// the screen shows asks through that call, and one that has ended shows nothing; any other asks by itself.
+    fn add_request(&mut self, app: &App, id: ItemId, text: &str, call: Option<ItemId>, state: ItemState) {
+        let open = state == ItemState::Open;
+        let shown = call.and_then(|call| match self.items.get_mut(&call) {
+            Some(ItemView { body: Body::Tool(tool), .. }) => Some((call, tool)),
+            _ => None,
+        });
+        match shown {
+            Some((call, tool)) if open => {
+                tool.asking = Some(Asking::new(text));
+                tool.draw();
+                self.asking_through.insert(id, call);
+            }
+            Some(_) => {}
+            None => {
+                let column = View::new(app).column();
+                let body = Body::Request(RequestView::new(app, &column, text, state));
+                self.conversation.add(&column);
+                self.items.insert(id, ItemView { body, column });
+            }
+        }
+        if open {
+            self.requests.push(id);
             self.refresh_status(app);
+        }
+    }
+
+    /// The call the open request `request` shows as, asking, if it shows as one.
+    fn asked_through(&mut self, request: ItemId) -> Option<&mut ToolView> {
+        match self.items.get_mut(self.asking_through.get(&request)?)? {
+            ItemView { body: Body::Tool(tool), .. } => Some(tool),
+            _ => None,
         }
     }
 
@@ -732,21 +809,18 @@ mod tests {
     }
 
     const WRITE: &str = "Write /home/someone/project/notes.txt";
+    const INPUT: &str = "file_path: /home/someone/project/notes.txt\ncontent: Two\nlines";
 
-    /// A screen whose running turn asks permission to write notes, as the item 4.
-    fn asked() -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+    /// A screen whose running turn calls a tool, as the item 3, and asks permission for it as the item 4, about
+    /// the call `call`.
+    fn asked_about(call: Option<ItemId>) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let (app, sent) = screen_of_height(30);
         for message in [
             waiting(2, "Take notes"),
             event(ThreadEvent::TurnStarted { message: ItemId(2) }),
             started(3, ItemKind::ToolCall, WRITE),
-            event(ThreadEvent::Asked {
-                item: ItemId(4),
-                text: WRITE.to_owned(),
-                call: Some(ItemId(3)),
-                deliberate: false,
-            }),
-            attached(4, inline("file_path: /home/someone/project/notes.txt\ncontent: Two\nlines")),
+            event(ThreadEvent::Asked { item: ItemId(4), text: WRITE.to_owned(), call, deliberate: false }),
+            attached(4, inline(INPUT)),
         ] {
             app.proxy().send(message).unwrap();
         }
@@ -755,17 +829,25 @@ mod tests {
         (app, sent)
     }
 
-    /// A request reads at a glance: the tool, what it would do, and the keys that answer it, which then take the
-    /// keyboard, so an answer never lands in the message box.
+    /// A screen whose running turn asks permission to write notes, as the item 4, about the call it shows as the
+    /// item 3.
+    fn asked() -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+        asked_about(Some(ItemId(3)))
+    }
+
+    /// A request reads at a glance as its call asking: one line for what would run, marked as a question, the
+    /// input it would run with, and the keys that answer it, which then take the keyboard, so an answer never lands
+    /// in the message box.
     #[test]
-    fn a_pending_request_shows_what_the_agent_asks_and_the_keys_that_answer_it() {
+    fn a_pending_request_shows_as_its_call_asking_with_its_input_and_the_keys_that_answer_it() {
         let (app, sent) = asked();
 
         let frame = app.render().text();
         app.press("y");
 
-        let order = ["○ Write", "Allow Write /home/someone/project/notes.txt?", "  content: Two", "  lines"];
-        assert!(in_order(&frame, &order), "the request does not read as asked:\n{frame}");
+        let order = [&format!("? {WRITE}") as &str, "  file_path: /home/someone/project/notes.txt", "  content: Two"];
+        assert!(in_order(&frame, &order), "the request does not read as its call asking:\n{frame}");
+        assert_eq!(frame.matches(WRITE).count(), 1, "the call and its request both show:\n{frame}");
         assert!(keys(&frame).contains("y allow · n deny · esc interrupt"), "the keys are not offered:\n{frame}");
         assert!(frame.lines().next().unwrap().contains("needs an answer"), "{frame}");
         assert_eq!(*sent.borrow(), [ClientMessage::Answer { thread: THREAD, item: ItemId(4), answer: Answer::Allow }]);
@@ -773,13 +855,11 @@ mod tests {
         assert!(after.contains("Message the agent"), "the answer reached the message box:\n{after}");
     }
 
+    /// Once a request about a call ends, however it ends, the call shows as any call does, and what became of it
+    /// says what the answer was.
     #[test]
-    fn a_request_shows_how_it_was_answered_and_the_message_box_takes_the_keyboard_again() {
-        for (key, answered, shown) in [
-            ("y", Some(Answer::Allow), "Allowed: "),
-            ("n", Some(Answer::Deny), "Denied: "),
-            ("", None, "Not answered: "),
-        ] {
+    fn a_request_about_a_call_draws_nothing_once_it_ends_and_the_message_box_takes_the_keyboard_again() {
+        for (key, answered) in [("y", Some(Answer::Allow)), ("n", Some(Answer::Deny)), ("", None)] {
             let (app, sent) = asked();
             if !key.is_empty() {
                 app.press(key);
@@ -796,10 +876,60 @@ mod tests {
             let sent_answer = sent.borrow().first().cloned();
             let answer = answered.map(|answer| ClientMessage::Answer { thread: THREAD, item: ItemId(4), answer });
             assert_eq!(sent_answer, answer);
-            assert!(frame.contains(&format!("{shown}{WRITE}")), "not shown as {shown:?}:\n{frame}");
+            assert!(frame.contains(&format!("○ {WRITE}")), "the call does not show as a call:\n{frame}");
+            assert_eq!(frame.matches(WRITE).count(), 1, "the request still shows:\n{frame}");
+            assert!(!frame.contains("content: Two"), "the request's input still shows:\n{frame}");
             assert!(!keys(&frame).contains("y allow"), "still offered:\n{frame}");
             assert!(frame.contains("Next"), "the message box did not take the keyboard again:\n{frame}");
         }
+    }
+
+    /// A request about no call the screen shows has no call to ask through, so it asks, and then says how it was
+    /// answered, by itself.
+    #[test]
+    fn a_request_about_no_call_shown_asks_by_itself_and_says_how_it_was_answered() {
+        for call in [None, Some(ItemId(99))] {
+            let (app, _) = asked_about(call);
+
+            let pending = app.render().text();
+            app.proxy().send(event(ThreadEvent::Answered { item: ItemId(4), answer: Answer::Deny })).unwrap();
+            let answered = app.render().text();
+
+            let order = [&format!("○ {WRITE}") as &str, &format!("? {WRITE}"), "  content: Two"];
+            assert!(in_order(&pending, &order), "the request does not ask by itself:\n{pending}");
+            assert!(in_order(&answered, &[&format!("○ {WRITE}"), &format!("Denied: {WRITE}")]), "{answered}");
+        }
+    }
+
+    /// A client that opens the thread later shows its requests as one that watched them come would.
+    #[test]
+    fn a_snapshot_shows_a_pending_request_as_its_call_asking_and_an_answered_one_not_at_all() {
+        let (app, _) = screen();
+        let mut thread = Thread::new(THREAD, "test", "/home/someone/project");
+        let asked =
+            |item, call| ThreadEvent::Asked { item: ItemId(item), text: "Write".to_owned(), call, deliberate: false };
+        for event in [
+            ThreadEvent::MessageWaiting { item: ItemId(0), text: "Take notes".to_owned() },
+            ThreadEvent::TurnStarted { message: ItemId(0) },
+            ThreadEvent::ItemStarted { item: ItemId(1), kind: ItemKind::ToolCall, text: "Write a.txt".to_owned() },
+            asked(2, Some(ItemId(1))),
+            ThreadEvent::AttachmentAdded { item: ItemId(2), attachment: inline("file_path: a.txt") },
+            ThreadEvent::Answered { item: ItemId(2), answer: Answer::Allow },
+            ThreadEvent::ItemCompleted { item: ItemId(1) },
+            ThreadEvent::ItemStarted { item: ItemId(3), kind: ItemKind::ToolCall, text: "Write b.txt".to_owned() },
+            asked(4, Some(ItemId(3))),
+            ThreadEvent::AttachmentAdded { item: ItemId(4), attachment: inline("file_path: b.txt") },
+        ] {
+            thread.apply(&event);
+        }
+
+        app.proxy().send(DaemonMessage::Snapshot { thread }).unwrap();
+
+        let frame = app.render().text();
+        assert!(in_order(&frame, &["✓ Write a.txt", "? Write", "  file_path: b.txt"]), "{frame}");
+        assert!(!frame.contains("file_path: a.txt"), "the answered request shows:\n{frame}");
+        assert!(!frame.contains("Write b.txt"), "the pending request's call shows besides it:\n{frame}");
+        assert!(keys(&frame).contains("y allow"), "the keys are not offered:\n{frame}");
     }
 
     #[test]
