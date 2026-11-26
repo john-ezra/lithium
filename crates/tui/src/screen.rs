@@ -30,8 +30,9 @@ pub enum Start {
 /// [`DaemonMessage::List`], and asks for neither.
 pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(ClientMessage) + 'static) {
     let theme = app.theme();
-    let title = Text::new(app, "").fg(theme.highlight_fg).bold();
-    let status = Text::new(app, "").fg(theme.highlight_fg);
+    // Each is cut to fit, so that the bar is a row.
+    let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
+    let status = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
     let bar = View::new(app)
         .shrink(0.0)
         .row()
@@ -268,10 +269,13 @@ struct Screen {
 /// The least of a folder the bar shows, cut from its start, rather than none of it.
 const FOLDER_LEAST: usize = 12;
 
+/// The least of the title the bar shows beside a folder, rather than no folder.
+const TITLE_LEAST: usize = 2;
+
 /// The thread's `title`, `folder`, and `agent`, for a bar with `room` columns for them, as many as fit in that order
 /// of importance: the agent gives way first, then the title and the folder share the room, the folder taking up to
 /// half, whole if it fits there and else cut at its start so that its end stays, and on a bar too narrow for the least
-/// of it the title is all there is.
+/// of it, with the separator and some of the title beside it, the title is all there is.
 fn bar(app: &App, title: &str, folder: &str, agent: &str, room: usize) -> String {
     let whole = [title, folder, agent].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
     let without_agent = format!("{title} · {folder}");
@@ -280,8 +284,8 @@ fn bar(app: &App, title: &str, folder: &str, agent: &str, room: usize) -> String
     }
     let length = columns(app, folder);
     let kept = length.min(room / 2);
-    // Too little of the folder to tell it by.
-    if kept < length.min(FOLDER_LEAST) {
+    // Too little of the folder to tell it by, or no room beside it for the separator and some of the title.
+    if kept < length.min(FOLDER_LEAST) || room < kept + 3 + TITLE_LEAST {
         return cut_end(app, title, room);
     }
     let folder = cut_start(app, folder, kept);
@@ -342,12 +346,17 @@ impl Screen {
             Some(reason) => format!("disconnected: {reason}"),
             None => state.to_owned(),
         };
+        // The bar's margins.
+        let status = cut_end(app, &status, width.saturating_sub(2));
         let (title, agent) = (one_line(&title), one_line(&agent));
         let title = if title.is_empty() { "new thread" } else { &title };
         let folder = one_line(&folder_as_shown(&folder, self.home.as_deref()));
         // The bar's margins, and a gap before the status.
         let room = width.saturating_sub(4 + columns(app, &status));
-        self.title.set_text(bar(app, title, &folder, &agent, room));
+        let title = bar(app, title, &folder, &agent, room);
+        // An empty title would still take a column of the bar, which the status may need.
+        self.title.visible(!title.is_empty());
+        self.title.set_text(title);
         self.status.set_text(status);
         let refusal = match &self.shown {
             Shown::New(New { stage: Stage::Refused(reason), .. }) => Some(format!("Cannot start the thread: {reason}")),
@@ -645,6 +654,45 @@ mod tests {
 
         assert_eq!(rows(&frame)[0], "Fix the test · ~/pro ject · test working", "{frame}");
         assert!(!rows(&frame)[1].contains("ject"), "{frame}");
+    }
+
+    /// A folder stays in the bar only with its separator and at least two columns of the title beside it, so the bar
+    /// never shows a separator with no title before it, and never runs into where the thread stands.
+    #[test]
+    fn the_bar_keeps_a_folder_only_with_some_of_the_title_and_never_runs_past_its_room() {
+        let app = TestApp::new(80, 24);
+        let title = "Fix the flaky test in the socket module";
+        for folder in ["~", "/", "~/project", "~/projects/nullcode/crates/daemon"] {
+            for room in 0..90 {
+                let shown = bar(&app, title, folder, "claude", room);
+                assert!(columns(&app, &shown) <= room, "{folder:?} in {room}: {shown:?}");
+                if let Some((before, _)) = shown.split_once(" · ") {
+                    assert!(columns(&app, before) >= 2, "{folder:?} in {room}: {shown:?}");
+                }
+            }
+        }
+        assert_eq!(bar(&app, title, "/", "claude", 5), "Fix…");
+        assert_eq!(bar(&app, title, "/", "claude", 6), "F… · /");
+    }
+
+    /// However narrow the terminal, the bar is one row, and where the thread stands shows at its end, cut there if it
+    /// must be, set off from whatever of the title shows.
+    #[test]
+    fn the_bar_is_one_row_and_its_state_is_never_run_into() {
+        let mut thread = Thread::new(THREAD, "test", "/");
+        thread.apply(&ThreadEvent::MessageWaiting { item: ItemId(0), text: "Fix the flaky test".to_owned() });
+        for width in [6, 10, 30, 52, 80] {
+            let (app, _) = showing(width, 10, thread.clone());
+            app.proxy().send(Disconnected("the daemon closed the connection".to_owned())).unwrap();
+            let frame = settled(&app);
+
+            let status = cut_end(&app, "disconnected: the daemon closed the connection", usize::from(width) - 2);
+            let bar = frame.lines().next().unwrap().trim_end();
+            let before = bar.strip_suffix(status.as_str()).unwrap_or_else(|| panic!("{width}: {bar:?}\n{frame}"));
+            assert!(before.ends_with(' '), "{width}: the state was run into: {bar:?}");
+            assert!(!before.trim().starts_with('·'), "{width}: a separator with no title: {bar:?}");
+            assert!(!frame.lines().nth(1).unwrap().contains("con"), "{width}: the bar took two rows\n{frame}");
+        }
     }
 
     #[test]
