@@ -485,4 +485,16 @@ mod tests {
         let set: Vec<_> = DEBUGGING.iter().filter(|&&option| options.get(option).is_some()).collect();
         assert!(set.is_empty(), "set {set:?}");
     }
+
+    /// Each message's id spends every bit a UUID of version 8 leaves its maker on the thread and the item, so the
+    /// highest of both still makes a well-formed UUID and two messages differing in any of those bits never share one.
+    #[test]
+    fn a_message_is_sent_with_a_uuid_of_version_8_made_of_its_thread_and_its_own_id() {
+        let (highest_thread, highest_item) = (ThreadId((1 << 60) - 1), ItemId((1 << 62) - 1));
+
+        assert_eq!(message_uuid(ThreadId(0x1234), ItemId(0)), "00000000-0001-8234-8000-000000000000");
+        assert_eq!(message_uuid(ThreadId(0x1234), ItemId(1)), "00000000-0001-8234-8000-000000000001");
+        assert_eq!(message_uuid(highest_thread, highest_item), "ffffffff-ffff-8fff-bfff-ffffffffffff");
+        assert_eq!(message_uuid(ThreadId(1 << 59), ItemId(1 << 61)), "80000000-0000-8000-a000-000000000000");
+    }
 }

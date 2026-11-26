@@ -592,40 +592,43 @@ mod tests {
     /// first, since the message has yet to reach it: it would only reach the agent in the middle of that turn.
     #[tokio::test]
     async fn an_agent_that_woke_while_a_message_waited_takes_its_own_turn_before_the_message_is_answered() {
-        let directory = TestDirectory::new();
-        let store = Store::open(&directory.0).unwrap();
-        let (thread, [gate, bell], opened) = ringing(&store);
-        let (_, mut events) = thread.subscribe();
-        thread.send("First".to_owned());
-        while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnStarted { .. }) {}
+        // Both are ready at once, so an even choice between them would pass a single round half the time.
+        for _ in 0..20 {
+            let directory = TestDirectory::new();
+            let store = Store::open(&directory.0).unwrap();
+            let (thread, [gate, bell], opened) = ringing(&store);
+            let (_, mut events) = thread.subscribe();
+            thread.send("First".to_owned());
+            while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnStarted { .. }) {}
 
-        bell.notify_one();
-        thread.send("Second".to_owned());
-        waits(&mut events, "Second").await;
-        gate.notify_one();
-        let three_turns = async {
-            let mut completed = 0;
-            while completed < 3 {
-                completed += usize::from(events.recv().await.unwrap() == ThreadEvent::TurnCompleted);
-            }
-        };
-        let ended = tokio::time::timeout(Duration::from_secs(5), three_turns).await;
+            bell.notify_one();
+            thread.send("Second".to_owned());
+            waits(&mut events, "Second").await;
+            gate.notify_one();
+            let three_turns = async {
+                let mut completed = 0;
+                while completed < 3 {
+                    completed += usize::from(events.recv().await.unwrap() == ThreadEvent::TurnCompleted);
+                }
+            };
+            let ended = tokio::time::timeout(Duration::from_secs(5), three_turns).await;
 
-        assert!(ended.is_ok(), "the turns did not all run: {:?}", opened.lock().unwrap());
-        assert_eq!(*opened.lock().unwrap(), [r#"Message("First")"#, "Woke", r#"Message("Second")"#]);
-        let items = thread.subscribe().0.items;
-        let kinds: Vec<_> = items.iter().map(|item| (item.kind, item.text.as_str())).collect();
-        assert_eq!(
-            kinds,
-            [
-                (ItemKind::UserMessage, "First"),
-                (ItemKind::AssistantText, "Answered"),
-                (ItemKind::Wake, "Rang"),
-                (ItemKind::AssistantText, "Answered"),
-                (ItemKind::UserMessage, "Second"),
-                (ItemKind::AssistantText, "Answered"),
-            ]
-        );
+            assert!(ended.is_ok(), "the turns did not all run: {:?}", opened.lock().unwrap());
+            assert_eq!(*opened.lock().unwrap(), [r#"Message("First")"#, "Woke", r#"Message("Second")"#]);
+            let items = thread.subscribe().0.items;
+            let kinds: Vec<_> = items.iter().map(|item| (item.kind, item.text.as_str())).collect();
+            assert_eq!(
+                kinds,
+                [
+                    (ItemKind::UserMessage, "First"),
+                    (ItemKind::AssistantText, "Answered"),
+                    (ItemKind::Wake, "Rang"),
+                    (ItemKind::AssistantText, "Answered"),
+                    (ItemKind::UserMessage, "Second"),
+                    (ItemKind::AssistantText, "Answered"),
+                ]
+            );
+        }
     }
 
     /// A turn the file never heard of could not be told of once the daemon comes back, so an agent that wakes once
