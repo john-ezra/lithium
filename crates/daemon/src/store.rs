@@ -245,7 +245,7 @@ impl Store {
     }
 
     fn journal(&self, path: PathBuf, file: File, torn_after: Option<u64>) -> Journal {
-        let (journal, shared) = Journal::new(path, file, torn_after);
+        let (journal, shared) = Journal::new(path, Box::new(file), torn_after);
         let mut journals = self.0.journals.lock().expect("the list of journals is consistent");
         journals.retain(journal::Shared::is_live);
         journals.push(shared);

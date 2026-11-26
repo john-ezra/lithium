@@ -1,7 +1,7 @@
 use super::Change;
 use nullcode_protocol::{ItemId, ThreadEvent, encode};
 use std::fs::File;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
@@ -20,13 +20,35 @@ pub(crate) const COMBINE_FOR: Duration = Duration::from_secs(1);
 /// file to disk within its interval, 30 seconds by default on Linux.
 pub(crate) struct Journal(Arc<Mutex<Open>>);
 
+/// What a journal writes its lines to: a thread's file, which only grows but for being cut back to its whole lines.
+/// Tests stand a failing file in for it.
+pub(super) trait Target: Send {
+    fn cut(&mut self, length: u64) -> io::Result<()>;
+    fn append(&mut self, bytes: &[u8]) -> io::Result<()>;
+    fn sync(&mut self) -> io::Result<()>;
+}
+
+impl Target for File {
+    fn cut(&mut self, length: u64) -> io::Result<()> {
+        self.set_len(length)
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.write_all(bytes)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.sync_data()
+    }
+}
+
 /// The store's hold on a journal, so it can close the journal without keeping its thread alive.
 pub(super) struct Shared(Weak<Mutex<Open>>);
 
 struct Open {
     path: PathBuf,
     /// `None` once the store has closed, or a write has failed: nothing more is written.
-    file: Option<File>,
+    file: Option<Box<dyn Target>>,
     /// Where the file's whole lines end, while a line cut short by a crash follows them.
     torn_after: Option<u64>,
     /// Text appended to one item and not yet written.
@@ -41,7 +63,7 @@ struct Run {
 }
 
 impl Journal {
-    pub(super) fn new(path: PathBuf, file: File, torn_after: Option<u64>) -> (Self, Shared) {
+    pub(super) fn new(path: PathBuf, file: Box<dyn Target>, torn_after: Option<u64>) -> (Self, Shared) {
         let open = Arc::new(Mutex::new(Open { path, file: Some(file), torn_after, run: None, runs: 0 }));
         let shared = Shared(Arc::downgrade(&open));
         (Self(open), shared)
@@ -98,8 +120,8 @@ impl Shared {
         let mut open = lock(&journal);
         let lines = open.take_run();
         open.write(&lines);
-        if let Some(file) = open.file.take()
-            && let Err(error) = file.sync_data()
+        if let Some(mut file) = open.file.take()
+            && let Err(error) = file.sync()
         {
             eprintln!("nullcoded: cannot sync {} to disk: {error}", open.path.display());
         }
@@ -119,8 +141,8 @@ impl Open {
             return;
         };
         let written = match self.torn_after.take() {
-            Some(whole) => file.set_len(whole).and_then(|()| file.write_all(lines)),
-            None => file.write_all(lines),
+            Some(whole) => file.cut(whole).and_then(|()| file.append(lines)),
+            None => file.append(lines),
         };
         if let Err(error) = written {
             // Writing on after a failure could leave a broken line inside the file, where it cannot be told from
