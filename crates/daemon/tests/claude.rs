@@ -1806,6 +1806,89 @@ async fn a_permission_request_claude_withdrew_is_not_denied_when_its_turn_ends()
     assert_eq!(launches, [vec![options(None), user("First"), user("Second")]]);
 }
 
+/// A Claude of one adapter, which `play` plays from the lines it is sent, through a pipe that holds `holds` bytes,
+/// and its output, a pipe that holds 64.
+fn through_small_pipes<Playing: Future<Output = ()> + Send + 'static>(
+    holds: usize,
+    play: impl FnOnce(Lines<BufReader<DuplexStream>>, DuplexStream) -> Playing + Send + 'static,
+) -> Claude {
+    let play = Mutex::new(Some(play));
+    let launch = move || {
+        let play = play.lock().unwrap().take().ok_or_else(|| io::Error::other("the script has no more adapters"))?;
+        let (daemon_input, input) = tokio::io::duplex(holds);
+        let (output, daemon_output) = tokio::io::duplex(64);
+        tokio::spawn(play(BufReader::new(input).lines(), output));
+        Ok(Adapter::from_pipes(daemon_input, daemon_output))
+    };
+    Claude::new(launch, Some(PROGRAM.to_owned()))
+}
+
+/// The daemon never waits on an adapter to send it a line, so a turn that ends with a request still open ends at
+/// once, though its adapter is not reading, and the denial the turn's end sends does not fit in the pipe.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_ends_at_once_though_its_adapter_is_not_reading_the_denial_its_end_sends() {
+    let claude = through_small_pipes(64, |mut lines, mut output| async move {
+        let (_options, message) = (next(&mut lines).await, next(&mut lines).await);
+        let mut turn = reply("One");
+        turn.insert(2, asks_for_ls(1));
+        write(&mut output, &turn, message["uuid"].as_str().unwrap()).await;
+        // It reads nothing more, and keeps its pipes open.
+        let _open = (lines, output);
+        std::future::pending().await
+    });
+    let path = SocketPath::new();
+    start_daemon(&path, claude);
+
+    let thread = converse_in_time(&path.0, &["First"]).await;
+
+    let kinds: Vec<_> = conversation(&thread).iter().map(|&(kind, text, _)| (kind, text)).collect();
+    assert_eq!(kinds, [(UserMessage, "First"), (AssistantText, "One"), (PermissionRequest, "Bash ls")]);
+}
+
+/// Nor does sending a line hold up reading: an adapter that writes more than its output holds while it is not
+/// reading what it is sent is still read, and the interrupt sent meanwhile reaches it once it reads again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_that_writes_while_not_reading_is_still_read_and_hears_the_interrupt_once_it_reads() {
+    let pieces = 1000;
+    let (go, told) = tokio::sync::oneshot::channel::<()>();
+    let claude = through_small_pipes(8, move |mut lines, mut output| async move {
+        let (_options, message) = (next(&mut lines).await, next(&mut lines).await);
+        let uuid = message["uuid"].as_str().unwrap().to_owned();
+        write(&mut output, &partial(), &uuid).await;
+        told.await.unwrap();
+        let piece = json!({"type": "stream_event", "parent_tool_use_id": null,
+            "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "x"}}});
+        write(&mut output, &vec![piece.to_string(); pieces], &uuid).await;
+        let why = match next(&mut lines).await {
+            line if line == json!({"type": "interrupt"}) => "Request was aborted.".to_owned(),
+            line => format!("The adapter was sent {line} instead of the interrupt."),
+        };
+        let stopped = json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "errors": [why]});
+        write(&mut output, &[named(stopped).to_string()], &uuid).await;
+        let _open = (lines, output);
+        std::future::pending().await
+    });
+    let path = SocketPath::new();
+    start_daemon(&path, claude);
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    go.send(()).unwrap();
+    client.settle(&mut thread).await;
+
+    let said = format!("Partial{}", "x".repeat(pieces));
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, said.as_str(), true),
+            (Interruption, "You interrupted this turn.", false),
+        ]
+    );
+}
+
 /// A turn Claude started by itself ends at a result that, like the line that began it, names no message. One that
 /// names a message is of that message's turn, which has ended, and ends nothing.
 #[tokio::test(flavor = "multi_thread")]

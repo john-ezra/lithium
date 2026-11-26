@@ -229,20 +229,18 @@ impl ClaudeAgent {
     async fn deliver(&mut self, thread: ThreadId, message: &Value) -> Result<(Adapter, bool), TurnFailed> {
         if let Some(mut adapter) = self.adapter.take()
             && adapter.written().await.is_some_and(|mut lines| !lines.any(translate::reports_failure))
-            && adapter.send(message).await.is_ok()
         {
-            return Ok((adapter, true));
+            adapter.send(message);
+            if adapter.flush().await.is_ok() {
+                return Ok((adapter, true));
+            }
         }
         let mut adapter = (self.claude.launch)(thread)
             .await
             .map_err(|error| TurnFailed(format!("Claude's adapter would not start: {error}")))?;
-        let options = self.options();
-        match async {
-            adapter.send(&options).await?;
-            adapter.send(message).await
-        }
-        .await
-        {
+        adapter.send(&self.options());
+        adapter.send(message);
+        match adapter.flush().await {
             Ok(()) => Ok((adapter, false)),
             Err(_) => Err(TurnFailed(adapter.stopped(None).await)),
         }
@@ -279,8 +277,7 @@ impl ClaudeAgent {
                             }
                         }
                     };
-                    // An adapter that cannot take it has stopped, and its output ends.
-                    let _ = adapter.send(&line).await;
+                    adapter.send(&line);
                     continue;
                 }
             };
@@ -337,7 +334,7 @@ impl ClaudeAgent {
                         // be asked, and what made it would wait for an answer for ever.
                         for (id, _) in asked.into_values() {
                             eprintln!("nullcoded: denied a permission request still open when Claude's turn ended");
-                            let _ = adapter.send(&denial(id, UNASKABLE)).await;
+                            adapter.send(&denial(id, UNASKABLE));
                         }
                         self.adapter = Some(adapter);
                         return outcome.map_err(|why| Unfinished::Failed(TurnFailed(why)));
@@ -464,8 +461,7 @@ impl Agent for ClaudeAgent {
                     Between::Asked(id) => {
                         adapter.skip();
                         eprintln!("nullcoded: denied a permission request Claude's adapter made while no turn ran");
-                        // An adapter that cannot take it has stopped, and its output ends.
-                        let _ = adapter.send(&denial(id, UNASKABLE)).await;
+                        adapter.send(&denial(id, UNASKABLE));
                         continue;
                     }
                     Between::Nothing => {}

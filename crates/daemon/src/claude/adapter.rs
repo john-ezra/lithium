@@ -1,6 +1,6 @@
 use super::group::{self, Groups};
 use nullcode_protocol::ThreadId;
-use serde::Serialize;
+use serde_json::Value;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::io;
@@ -27,13 +27,64 @@ type Output = Lines<BufReader<Box<dyn AsyncRead + Send + Unpin>>>;
 
 /// A running Claude adapter, or a stand-in for one: lines of JSON go in, and lines of JSON come out.
 pub struct Adapter {
-    input: Box<dyn AsyncWrite + Send + Unpin>,
-    /// What [`send`](Self::send) has yet to write, which a send dropped partway leaves for the next to write first.
-    unsent: Vec<u8>,
+    input: Input,
     output: Output,
     /// Lines [`written`](Self::written) read ahead, oldest first.
     unread: VecDeque<String>,
     process: Option<Process>,
+}
+
+/// What goes to an adapter. Lines sent are written while the adapter is read, so that sending never waits on the
+/// adapter, which may be writing more than its output holds while it is not reading.
+struct Input {
+    pipe: Box<dyn AsyncWrite + Send + Unpin>,
+    /// What has been sent and not yet written, in the order sent.
+    unsent: Vec<u8>,
+    /// Whether what was written has yet to be flushed.
+    unflushed: bool,
+    /// Whether writing failed, as it does once the adapter has stopped reading, after which nothing is written.
+    broken: bool,
+}
+
+impl Input {
+    fn new(pipe: impl AsyncWrite + Send + Unpin + 'static) -> Self {
+        Self { pipe: Box::new(pipe), unsent: Vec::new(), unflushed: false, broken: false }
+    }
+
+    /// Whether everything sent has been written and flushed.
+    fn all_written(&self) -> bool {
+        self.unsent.is_empty() && !self.unflushed
+    }
+
+    /// Writes some of what has been sent, or flushes what was written, and returns; or, with nothing to do, never
+    /// returns. Dropped before it returns, it has written nothing.
+    async fn write_some(&mut self) {
+        if self.broken || self.all_written() {
+            return std::future::pending().await;
+        }
+        let written = if self.unsent.is_empty() {
+            self.pipe.flush().await.map(|()| self.unflushed = false)
+        } else {
+            match self.pipe.write(&self.unsent).await {
+                Ok(0) => Err(io::ErrorKind::WriteZero.into()),
+                Ok(written) => {
+                    self.unsent.drain(..written);
+                    self.unflushed = true;
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        };
+        self.broken = written.is_err();
+    }
+}
+
+/// Returns once `process` has ended, as [`Process::ended`] says, or, if there is none, never.
+async fn ending(process: &mut Option<Process>) {
+    match process {
+        Some(process) => process.ended(None).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// An adapter's process, the leader of a process group of its own, and the end of what it has written to its
@@ -112,7 +163,7 @@ impl Drop for Adapter {
             return;
         };
         drop(end);
-        let input = std::mem::replace(&mut self.input, Box::new(tokio::io::sink()));
+        let input = std::mem::replace(&mut self.input.pipe, Box::new(tokio::io::sink()));
         let mut output = std::mem::replace(&mut self.output, lines(tokio::io::empty()));
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
@@ -156,8 +207,7 @@ impl Adapter {
         let tail = Arc::default();
         let reading = Reading(tokio::spawn(keep_the_end(stderr, thread, Arc::clone(&tail))));
         Ok(Self {
-            input: Box::new(input),
-            unsent: Vec::new(),
+            input: Input::new(input),
             output: lines(output),
             unread: VecDeque::new(),
             process: Some(Process {
@@ -178,27 +228,35 @@ impl Adapter {
         input: impl AsyncWrite + Send + Unpin + 'static,
         output: impl AsyncRead + Send + Unpin + 'static,
     ) -> Self {
-        Self {
-            input: Box::new(input),
-            unsent: Vec::new(),
-            output: lines(output),
-            unread: VecDeque::new(),
-            process: None,
-        }
+        Self { input: Input::new(input), output: lines(output), unread: VecDeque::new(), process: None }
     }
 
-    /// Writes `message` as one line. It fails if the adapter has stopped reading, as one that has exited has. A
-    /// send dropped partway loses nothing: the rest of its line goes ahead of the next one sent.
-    pub(crate) async fn send(&mut self, message: &impl Serialize) -> io::Result<()> {
-        self.unsent.extend(serde_json::to_vec(message)?);
-        self.unsent.push(b'\n');
-        while !self.unsent.is_empty() {
-            match self.input.write(&self.unsent).await? {
-                0 => return Err(io::ErrorKind::WriteZero.into()),
-                written => drop(self.unsent.drain(..written)),
+    /// Sends `message` as one line, which is written, after the lines sent before it, while the adapter is read, or
+    /// as [`flush`](Self::flush) waits for it to be. Sending never waits on the adapter.
+    pub(crate) fn send(&mut self, message: &Value) {
+        self.input.unsent.extend(message.to_string().into_bytes());
+        self.input.unsent.push(b'\n');
+    }
+
+    /// Returns once everything sent has been written whole, reading meanwhile what the adapter writes, which
+    /// [`line`](Self::line) still returns. It fails if the adapter stops reading, closes its output, or ends first.
+    pub(crate) async fn flush(&mut self) -> io::Result<()> {
+        loop {
+            if self.input.all_written() {
+                return Ok(());
+            }
+            if self.input.broken || self.process.as_ref().is_some_and(|process| process.ended.is_some()) {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            tokio::select! {
+                line = self.output.next_line() => match line? {
+                    Some(line) => self.unread.push_back(line),
+                    None => return Err(io::ErrorKind::UnexpectedEof.into()),
+                },
+                () = self.input.write_some() => {}
+                () = ending(&mut self.process) => {}
             }
         }
-        self.input.flush().await
     }
 
     /// The next line the adapter wrote, or `None` once its output has ended, or once it has exited and what it wrote
@@ -208,16 +266,14 @@ impl Adapter {
             if let Some(line) = self.unread.pop_front() {
                 return Ok(Some(line));
             }
-            let Some(process) = &mut self.process else {
-                return self.output.next_line().await;
-            };
-            if let Some(ended) = &process.ended {
+            if let Some(ended) = self.process.as_ref().and_then(|process| process.ended.as_ref()) {
                 return tokio::time::timeout_at(ended.reading_until, self.output.next_line()).await.unwrap_or(Ok(None));
             }
-            // What it writes is still read while it ends.
+            // What it writes is still read while it ends, and what it is sent is written while it is read.
             tokio::select! {
                 line = self.output.next_line() => return line,
-                () = process.ended(None) => {}
+                () = self.input.write_some() => {}
+                () = ending(&mut self.process) => {}
             }
         }
     }
@@ -342,26 +398,47 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// A send dropped partway, as the thread drops its wait for Claude to start a turn whenever a message is to be
-    /// answered first, loses nothing: the rest of its line goes ahead of the next one sent.
+    /// Sending never waits on the adapter, and never holds up reading it, though it is not reading what it is sent:
+    /// each line goes out while the adapter is read, or as a flush waits, whole and in the order sent, however often
+    /// a read is dropped partway, as the thread drops its wait for Claude to start a turn whenever a message is to be
+    /// answered first.
     #[tokio::test]
-    async fn a_send_dropped_partway_loses_nothing_and_its_line_goes_first() {
+    async fn lines_sent_go_out_whole_and_in_order_as_the_adapter_is_read_and_never_hold_up_reading() {
         let (daemon_input, mut input) = tokio::io::duplex(8);
-        let (_output, daemon_output) = tokio::io::duplex(8);
+        let (mut output, daemon_output) = tokio::io::duplex(64);
         let mut adapter = Adapter::from_pipes(daemon_input, daemon_output);
-        let (first, next) = (json!({"type": "permission_result", "id": 1}), json!({"type": "interrupt"}));
+        let sent = [json!({"type": "permission_result", "id": 1}), json!({"type": "interrupt"}), json!({"id": 2})];
 
-        let cut = tokio::time::timeout(Duration::from_millis(20), adapter.send(&first)).await;
+        adapter.send(&sent[0]);
+        adapter.send(&sent[1]);
+        let cut = tokio::time::timeout(Duration::from_millis(20), adapter.line()).await;
+        output.write_all(b"{\"type\":\"status\"}\n").await.unwrap();
+        let read = tokio::time::timeout(Duration::from_secs(5), adapter.line()).await;
+        adapter.send(&sent[2]);
         let reading = tokio::spawn(async move {
             let mut read = String::new();
             input.read_to_string(&mut read).await.unwrap();
             read
         });
-        adapter.send(&next).await.unwrap();
+        adapter.flush().await.unwrap();
         drop(adapter);
 
-        assert!(cut.is_err(), "the first send was not cut short");
-        assert_eq!(reading.await.unwrap(), format!("{first}\n{next}\n"));
+        assert!(cut.is_err(), "a line was read before the adapter wrote one");
+        assert_eq!(read.expect("sending held up reading").unwrap().as_deref(), Some(r#"{"type":"status"}"#));
+        assert_eq!(reading.await.unwrap(), sent.map(|line| format!("{line}\n")).concat());
+    }
+
+    /// A flush fails once the adapter has stopped reading, so that a message is known not to have been written whole.
+    #[tokio::test]
+    async fn a_flush_fails_once_the_adapter_stops_reading() {
+        let (daemon_input, input) = tokio::io::duplex(8);
+        let (_output, daemon_output) = tokio::io::duplex(64);
+        let mut adapter = Adapter::from_pipes(daemon_input, daemon_output);
+
+        adapter.send(&json!({"type": "user", "message": "a line longer than the pipe holds"}));
+        drop(input);
+
+        assert!(adapter.flush().await.is_err());
     }
 
     fn kept(written: &[u8]) -> Option<String> {
