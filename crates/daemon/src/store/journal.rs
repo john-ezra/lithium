@@ -57,8 +57,10 @@ impl Target for File {
     }
 }
 
-/// The store's hold on a journal, so it can close the journal without keeping its thread alive.
-pub(super) struct Shared(Weak<Mutex<Open>>);
+/// The store's hold on a journal, which lasts until the store closes, so that closing writes and syncs the file of
+/// every thread the store has opened, whether or not anything still holds the thread. A daemon that stops lets its
+/// threads go as it stops taking clients, before its store closes.
+pub(super) struct Shared(Arc<Mutex<Open>>);
 
 /// How long a journal whose last write failed waits before trying again, if no change comes first.
 const RETRY_AFTER: Duration = Duration::from_secs(1);
@@ -107,7 +109,7 @@ impl Journal {
             runs: 0,
         };
         let open = Arc::new(Mutex::new(open));
-        let shared = Shared(Arc::downgrade(&open));
+        let shared = Shared(open.clone());
         (Self(open), shared)
     }
 
@@ -165,16 +167,9 @@ impl Journal {
 }
 
 impl Shared {
-    pub(super) fn is_live(&self) -> bool {
-        self.0.strong_count() > 0
-    }
-
     /// Writes what the journal holds back, syncs its file to disk, and ends its recording.
     pub(super) fn close(&self) {
-        let Some(journal) = self.0.upgrade() else {
-            return;
-        };
-        let mut open = lock(&journal);
+        let mut open = lock(&self.0);
         if open.closed {
             return;
         }
@@ -277,13 +272,15 @@ fn lock(open: &Mutex<Open>) -> MutexGuard<'_, Open> {
 
 #[cfg(test)]
 mod tests {
-    use super::{COMBINE_FOR, Journal, Shared, Target, Unwritten};
+    use super::{COMBINE_FOR, Journal, Target, Unwritten};
     use crate::store::Store;
     use crate::store::tests::TestDirectory;
     use nullcode_protocol::{ItemId, ItemKind, Thread, ThreadEvent, ThreadId};
     use std::collections::VecDeque;
     use std::fs::File;
     use std::io;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     /// How one write to a [`Failing`] file goes wrong.
@@ -293,10 +290,12 @@ mod tests {
         CutShort(usize),
     }
 
-    /// A thread's file whose next writes go wrong as its faults say, in order, and then succeed.
+    /// A thread's file whose next writes go wrong as its faults say, in order, and then succeed, and which notes
+    /// when it is synced to disk.
     struct Failing {
         file: File,
         faults: VecDeque<Fault>,
+        synced: Arc<AtomicBool>,
     }
 
     impl Target for Failing {
@@ -318,17 +317,22 @@ mod tests {
         }
 
         fn sync(&mut self) -> io::Result<()> {
-            self.file.sync()
+            self.file.sync()?;
+            self.synced.store(true, Ordering::SeqCst);
+            Ok(())
         }
     }
 
-    /// Thread 1's journal over a file whose writes go wrong as `faults` say.
-    fn failing_journal(directory: &TestDirectory, store: &Store, faults: Vec<Fault>) -> (Journal, Shared) {
-        drop(store.create("test", "/").unwrap());
-        let path = directory.thread_file(1);
+    /// The journal the store keeps for a new thread, the next it numbers, over a file whose writes go wrong as
+    /// `faults` say, and whether the file has been synced to disk.
+    fn failing_journal(directory: &TestDirectory, store: &Store, faults: Vec<Fault>) -> (Journal, Arc<AtomicBool>) {
+        let id = store.create("test", "/").unwrap().thread.id;
+        let path = directory.thread_file(id.0);
         let file = File::options().append(true).open(&path).unwrap();
         let whole = file.metadata().unwrap().len();
-        Journal::new(path, Box::new(Failing { file, faults: faults.into() }), whole, false)
+        let synced = Arc::new(AtomicBool::new(false));
+        let file = Failing { file, faults: faults.into(), synced: synced.clone() };
+        (store.journal(path, Box::new(file), whole, false), synced)
     }
 
     /// The changes of one exchange whose items start at `first`, the reply streamed in `pieces`.
@@ -356,7 +360,7 @@ mod tests {
     async fn changes_recorded_while_writes_fail_reach_the_file_whole_and_in_order_once_writes_succeed() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let (journal, shared) = failing_journal(&directory, &store, vec![Fault::Refused, Fault::Refused]);
+        let (journal, _) = failing_journal(&directory, &store, vec![Fault::Refused, Fault::Refused]);
         let events = [exchange(0, "One", &["Hel", "lo"]), exchange(2, "Two", &["Again"])].concat();
 
         journal.record(&events[0]);
@@ -365,9 +369,10 @@ mod tests {
             journal.record(event);
         }
         let caught_up = journal.behind().is_none();
-        shared.close();
+        store.close();
+        drop(store);
 
-        let stored = store.load(ThreadId(1)).unwrap();
+        let stored = Store::open(&directory.0).unwrap().load(ThreadId(1)).unwrap();
         assert_eq!(stored.thread, replayed(&events));
         assert_eq!(stored.next_item, 4, "an item id would be handed out again");
         assert!(behind && caught_up, "the journal does not tell when it is behind");
@@ -379,15 +384,16 @@ mod tests {
     async fn a_write_cut_short_is_cut_away_and_written_again_whole() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let (journal, shared) = failing_journal(&directory, &store, vec![Fault::CutShort(10)]);
+        let (journal, _) = failing_journal(&directory, &store, vec![Fault::CutShort(10)]);
         let events = [exchange(0, "One", &["Hel", "lo"]), exchange(2, "Two", &["Again"])].concat();
 
         for event in &events {
             journal.record(event);
         }
-        shared.close();
+        store.close();
+        drop(store);
 
-        let stored = store.load(ThreadId(1)).unwrap();
+        let stored = Store::open(&directory.0).unwrap().load(ThreadId(1)).unwrap();
         assert_eq!(stored.thread, replayed(&events));
         assert_eq!(stored.next_item, 4);
     }
@@ -400,7 +406,7 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let waiting = "{\"type\":\"message_waiting\",\"item\":0,\"text\":\"One\"}\n".len();
         let faults = vec![Fault::Refused, Fault::CutShort(waiting + 5), Fault::Refused];
-        let (journal, _shared) = failing_journal(&directory, &store, faults);
+        let (journal, _) = failing_journal(&directory, &store, faults);
         let events = exchange(0, "One", &[]);
 
         // Refused; then that line and part of the next land; then refused again.
@@ -418,7 +424,7 @@ mod tests {
     async fn a_failed_write_is_tried_again_while_the_thread_is_idle() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let (journal, _shared) = failing_journal(&directory, &store, vec![Fault::Refused]);
+        let (journal, _) = failing_journal(&directory, &store, vec![Fault::Refused]);
         let events = exchange(0, "One", &[]);
         for event in &events[..events.len() - 1] {
             journal.record(event);
@@ -428,6 +434,31 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(5)).await;
 
         assert_eq!(store.load(ThreadId(1)).unwrap().thread, replayed(&events));
+    }
+
+    /// A thread's file is synced to disk only as the store closes, so closing must write and sync the file of every
+    /// thread the store has opened, whether or not anything still holds the thread: one in the middle of a reply, one
+    /// let go with its reply held back, and one let go while a write that failed waits to be tried again.
+    #[tokio::test]
+    async fn closing_the_store_writes_and_syncs_every_threads_file_whether_or_not_its_thread_is_still_held() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (held, held_synced) = failing_journal(&directory, &store, vec![]);
+        let (gone, gone_synced) = failing_journal(&directory, &store, vec![]);
+        let (failed, failed_synced) = failing_journal(&directory, &store, vec![Fault::Refused]);
+        held.record(&appended(0, "Held"));
+        gone.record(&appended(0, "Gone"));
+        failed.record(&ThreadEvent::TurnCompleted);
+        drop((gone, failed));
+
+        store.close();
+
+        assert_eq!(directory.changes(1), [appended_line(0, "Held")]);
+        assert_eq!(directory.changes(2), [appended_line(0, "Gone")]);
+        assert_eq!(directory.changes(3), [r#"{"type":"turn_completed"}"#]);
+        let synced = [held_synced, gone_synced, failed_synced].map(|synced| synced.load(Ordering::SeqCst));
+        assert_eq!(synced, [true; 3], "not every thread's file was synced to disk");
+        drop(held);
     }
 
     fn appended(item: u64, text: &str) -> ThreadEvent {

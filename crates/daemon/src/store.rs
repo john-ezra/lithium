@@ -177,8 +177,9 @@ impl Store {
         })))
     }
 
-    /// Writes what each open thread holds back, and waits until the disk has every thread's file. Nothing more is
-    /// written afterwards. Another daemon may open the directory once every clone of the store is gone.
+    /// Writes what every thread the store has opened holds back, whether or not the thread is still held, and waits
+    /// until the disk has every thread's file. Nothing more is written afterwards. Another daemon may open the
+    /// directory once every clone of the store is gone.
     pub fn close(&self) {
         let mut open = self.0.open.write().expect("the store's state is consistent");
         let journals = std::mem::take(&mut *self.0.journals.lock().expect("the list of journals is consistent"));
@@ -232,7 +233,7 @@ impl Store {
                 thread: Thread::new(id, agent, folder),
                 next_item: 0,
                 kept: None,
-                journal: self.journal(path, file, whole, false),
+                journal: self.journal(path, Box::new(file), whole, false),
             });
         }
     }
@@ -296,7 +297,7 @@ impl Store {
         if torn {
             eprintln!("nullcoded: {} ends in a line cut short, which is dropped", path.display());
         }
-        Ok(StoredThread { thread, next_item, kept, journal: self.journal(path, file, whole as u64, torn) })
+        Ok(StoredThread { thread, next_item, kept, journal: self.journal(path, Box::new(file), whole as u64, torn) })
     }
 
     /// Keeps `bytes`, whose media type is `media_type`, for an item to refer to. Text of up to
@@ -313,11 +314,10 @@ impl Store {
         self.0.threads.join(format!("{}.jsonl", id.0))
     }
 
-    fn journal(&self, path: PathBuf, file: File, whole: u64, ragged: bool) -> Journal {
-        let (journal, shared) = Journal::new(path, Box::new(file), whole, ragged);
-        let mut journals = self.0.journals.lock().expect("the list of journals is consistent");
-        journals.retain(journal::Shared::is_live);
-        journals.push(shared);
+    /// A journal over `file`, the file at `path`, which this store closes.
+    fn journal(&self, path: PathBuf, file: Box<dyn journal::Target>, whole: u64, ragged: bool) -> Journal {
+        let (journal, shared) = Journal::new(path, file, whole, ragged);
+        self.0.journals.lock().expect("the list of journals is consistent").push(shared);
         journal
     }
 }
