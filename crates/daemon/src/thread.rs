@@ -52,7 +52,14 @@ async fn answer(
 ) {
     while let Some(prompt) = prompts.recv().await {
         let mut turn = Turn::begin(record.clone(), store.clone(), &prompt);
-        let outcome = agent::run_turn(agent.as_mut(), &prompt, &mut turn).await;
+        // Beginning the turn tried the file again, so a thread is refused only while writing it still fails.
+        let outcome = match record.unsaved() {
+            Some(reason) => Err(TurnFailed(format!(
+                "This conversation cannot be saved, so the message was not sent to the agent: {reason}. Messages \
+                 are answered again once it can be saved."
+            ))),
+            None => agent::run_turn(agent.as_mut(), &prompt, &mut turn).await,
+        };
         turn.finish(outcome);
     }
 }
@@ -92,6 +99,11 @@ impl Record {
 
     pub(crate) fn publish(&self, event: ThreadEvent) {
         Self::publish_locked(&mut self.lock(), event);
+    }
+
+    /// Why changes to the thread are missing from its file, if they are.
+    fn unsaved(&self) -> Option<String> {
+        self.lock().journal.behind()
     }
 
     /// Records `kept` for the thread's agent alone: no client is sent it, and the thread does not hold it.
