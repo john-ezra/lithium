@@ -30,6 +30,10 @@ pub(crate) enum Treatment {
     Start(Flags),
     /// Acts on the process or thread in argument `pid`: allowed for this process and its own threads.
     OwnProcess { pid: usize },
+    /// Makes the request in its second argument of the descriptor in its first: allowed only for those [`REQUESTS`]
+    /// lists, which are a terminal's, and only of a terminal, as the descriptor really is, since the same number
+    /// can mean another thing to another device.
+    TerminalRequest,
     /// Allowed only when argument `argument`, the `what` it asks for, is one of those `listed`: a call that with
     /// some arguments reaches nothing beyond what the process holds, and with others reaches more.
     Listed { argument: usize, what: &'static str, listed: &'static [u32] },
@@ -64,9 +68,9 @@ const UNSEEN_OPENS: &str = "opens files or connections in a way the observer can
 
 // Each list is of values the kernel takes as an int.
 
-/// The device requests allowed, each a terminal's, made of the terminal the program runs in. A C library reads and
+/// The requests allowed of a terminal, made of the terminal the program runs in. A C library reads and
 /// changes the terminal's settings with the first of each pair below or the second, by its version.
-const REQUESTS: &[u32] = &[
+pub(crate) const REQUESTS: &[u32] = &[
     // Reads the terminal's settings.
     libc::TCGETS as u32,
     libc::TCGETS2 as u32,
@@ -147,7 +151,7 @@ calls! {
 
     // Which processors it may run on, and its own limits.
     SYS_sched_getaffinity | SYS_prlimit64 => OwnProcess { pid: 0 };
-    SYS_ioctl => Listed { argument: 1, what: "request", listed: REQUESTS };
+    SYS_ioctl => TerminalRequest;
     SYS_fcntl => Listed { argument: 1, what: "command", listed: COMMANDS };
     SYS_prctl => Listed { argument: 0, what: "option", listed: OPTIONS };
     SYS_clone => Start(Flags::Argument(0));

@@ -27,7 +27,7 @@ use std::mem::{MaybeUninit, size_of};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -418,6 +418,23 @@ fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6
                 vec![refused(format!("{call} on process {pid}"), calls::OTHER_PROCESSES)]
             }
         }
+        Treatment::TerminalRequest => {
+            // The kernel takes the request as an int.
+            let request = args[1] as u32;
+            if !calls::REQUESTS.contains(&request) {
+                vec![refused(format!("{call} request {request:#x}"), "asks for what no rule lists")]
+            } else {
+                let descriptor = args[0] as c_int;
+                match is_terminal(thread, descriptor) {
+                    Ok(true) => Vec::new(),
+                    Ok(false) => {
+                        let what = format!("{call} request {request:#x} of descriptor {descriptor}, not a terminal");
+                        vec![refused(what, "is a terminal's request, which may mean another thing to another device")]
+                    }
+                    Err(error) => vec![unread(format!("the descriptor {call} names"), error)],
+                }
+            }
+        }
         Treatment::Listed { argument, what, listed } => {
             // The kernel takes each as an int.
             let asked = args[argument] as u32;
@@ -474,6 +491,17 @@ fn name(thread: pid_t, call: &str, directory: c_int, path: Vec<u8>) -> Result<Na
         leads_to: as_seen_by(thread, &leads_to),
         links: links.iter().map(|link| as_seen_by(thread, link)).collect(),
     })
+}
+
+/// Whether `thread`'s descriptor `fd` is a terminal, by the device it really refers to: the kernel's own numbers for
+/// its consoles and serial lines, for its one `/dev/tty`, and for the program's side of a pseudo-terminal.
+fn is_terminal(thread: pid_t, fd: c_int) -> io::Result<bool> {
+    let device = std::fs::metadata(format!("/proc/{thread}/fd/{fd}"))?;
+    if !device.file_type().is_char_device() {
+        return Ok(false);
+    }
+    let (major, minor) = (libc::major(device.rdev()), libc::minor(device.rdev()));
+    Ok(major == 4 || (major, minor) == (5, 0) || (136..=143).contains(&major))
 }
 
 /// Whether `first` and `second` lead to the same file.

@@ -6,6 +6,7 @@
 #![cfg(target_os = "linux")]
 
 use nullcode_reach::{Address, Allowed, Breach, Observed, Places, Reach};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -50,18 +51,35 @@ impl Probed {
 
     /// What the probe reached for doing `act`, and what of it is not allowed.
     fn run(&self, act: &[&str]) -> (Vec<Reach>, Vec<Breach>) {
-        self.run_in(&std::env::current_dir().unwrap(), act)
+        self.observe(probe(act))
     }
 
-    /// What the probe reached for doing `act` in the working directory `directory`, and what of it is not allowed.
-    fn run_in(&self, directory: &Path, act: &[&str]) -> (Vec<Reach>, Vec<Breach>) {
-        let mut probe = Command::new(PROBE);
-        probe.args(act).env_clear().current_dir(directory).stdin(std::process::Stdio::null());
+    /// What `probe` reached for, and what of it is not allowed.
+    fn observe(&self, probe: Command) -> (Vec<Reach>, Vec<Breach>) {
+        let act: Vec<_> = probe.get_args().map(|arg| arg.to_owned()).collect();
         let observation = Observed::start(probe).unwrap().finish(Duration::from_secs(10)).unwrap();
         assert!(observation.status.success(), "the probe failed doing {act:?}");
         let breaches = Allowed::new(&self.places).unwrap().breaches(&observation.reaches);
         (observation.reaches, breaches)
     }
+}
+
+/// The probe, set to do `act` with nothing in its environment and nothing on its standard input.
+fn probe(act: &[&str]) -> Command {
+    let mut probe = Command::new(PROBE);
+    probe.args(act).env_clear().stdin(std::process::Stdio::null());
+    probe
+}
+
+/// A pseudo-terminal: the side a program reads and writes as its terminal, and the other side, which keeps it open.
+fn terminal() -> (OwnedFd, OwnedFd) {
+    let (mut other, mut program) = (0, 0);
+    // SAFETY: the two descriptors are written by the call, which is given no name, settings, or size.
+    let made =
+        unsafe { libc::openpty(&mut other, &mut program, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) };
+    assert_eq!(made, 0, "cannot open a pseudo-terminal: {}", std::io::Error::last_os_error());
+    // SAFETY: both descriptors were just made and nothing else owns them.
+    unsafe { (OwnedFd::from_raw_fd(program), OwnedFd::from_raw_fd(other)) }
 }
 
 impl Drop for Probed {
@@ -208,7 +226,9 @@ fn a_planted_look_at_a_file_in_the_home_directory_fails_the_check() {
 fn looking_at_a_working_directory_in_the_home_directory_by_an_empty_path_fails_the_check() {
     let probed = Probed::new("empty-path");
 
-    let (_, breaches) = probed.run_in(&probed.places.home, &["look-at-working-directory"]);
+    let mut looking = probe(&["look-at-working-directory"]);
+    looking.current_dir(&probed.places.home);
+    let (_, breaches) = probed.observe(looking);
 
     let home = probed.places.home.display();
     assert!(reported(&breaches, &format!("statx {home}: ")), "the look passed: {breaches:#?}");
@@ -387,9 +407,22 @@ fn the_terminal_requests_every_c_library_makes_for_the_terminals_settings_pass()
         libc::TCSETSF2,
     ];
     for request in requests {
-        let (_, breaches) = probed.run(&["control", &format!("{request:#x}")]);
+        let (program_side, _other) = terminal();
+        let mut asking = probe(&["control", &format!("{request:#x}")]);
+        asking.stdin(program_side);
+        let (_, breaches) = probed.observe(asking);
         assert!(breaches.is_empty(), "request {request:#x} was refused: {breaches:#?}");
     }
+}
+
+#[test]
+fn a_terminals_request_of_what_is_not_a_terminal_fails_the_check() {
+    let probed = Probed::new("not-a-terminal");
+
+    // Standard input is /dev/null.
+    let (_, breaches) = probed.run(&["control", &format!("{:#x}", libc::TCGETS)]);
+
+    assert!(reported(&breaches, "not a terminal"), "the request passed: {breaches:#?}");
 }
 
 #[test]
