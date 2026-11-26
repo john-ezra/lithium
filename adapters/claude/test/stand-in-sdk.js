@@ -44,7 +44,11 @@ export function query({ prompt, options }) {
       yield { type: "stand_in_echo", message };
     }
   })();
-  conversation.interrupt = async () => interrupt();
+  // With the option `refusesInterrupts`, an interrupt is refused, as the SDK refuses one once its query has closed.
+  conversation.interrupt = async () => {
+    if (options.refusesInterrupts) throw new Error("the stand-in SDK has no query to interrupt");
+    interrupt();
+  };
   return conversation;
 }
 

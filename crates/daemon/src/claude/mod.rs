@@ -230,7 +230,9 @@ impl ClaudeAgent {
                     }
                     Step::Ask { key, request, text, detail, input, call, deliberate } => {
                         let item = turn.ask(&text, call.and_then(|call| items.get(&call)), deliberate);
-                        attach(turn, &item, "text/plain", detail.into_bytes()).await;
+                        if let Some(detail) = detail {
+                            attach(turn, &item, "text/plain", detail.into_bytes()).await;
+                        }
                         asked.insert(item.id(), (request, input));
                         // Failed if Claude withdraws it, which changes nothing once it is answered.
                         items.insert(key, item);

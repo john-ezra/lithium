@@ -30,14 +30,15 @@ pub enum Step {
         key: Key,
     },
     /// Claude asks the user's permission to use a tool, as the adapter's request `request`: the request is the item
-    /// `key`, which `text` sums up and `detail` gives whole, and `input` is the tool's input as Claude gave it. It is
+    /// `key`, which `text` sums up and `detail` gives whole, if the input has any fields, and `input` is the tool's
+    /// input as Claude gave it. It is
     /// about the tool call `call`, when the turn holds that call, and allowing it must be `deliberate` when Claude
     /// says so.
     Ask {
         key: Key,
         request: u64,
         text: String,
-        detail: String,
+        detail: Option<String>,
         input: serde_json::Value,
         call: Option<Key>,
         deliberate: bool,
@@ -74,8 +75,9 @@ pub struct Translator {
     streaming: Option<Streaming>,
     /// The turn's tool calls, by the id their results name.
     tools: HashMap<String, Key>,
-    /// The turn's permission requests, by the adapter's id for each.
-    requests: HashMap<u64, Key>,
+    /// The turn's permission requests, by the adapter's id for each, and the id of the call each is about, if the
+    /// turn holds that call.
+    requests: HashMap<u64, (Key, Option<String>)>,
     keys: Keys,
 }
 
@@ -190,16 +192,22 @@ impl Translator {
             }
             Message::PermissionRequest { id, tool_name, input, options } => {
                 let key = self.keys.next();
-                self.requests.insert(id, key);
+                let options = options.unwrap_or_default();
+                let call_id = options.tool_use_id.filter(|call| self.tools.contains_key(call));
+                let call = call_id.as_ref().map(|call| self.tools[call]);
+                self.requests.insert(id, (key, call_id));
                 let title = options.title.filter(|title| !title.trim().is_empty());
                 let (text, detail) = (title.unwrap_or_else(|| input.summary(tool_name)), input.detail());
-                let call = options.tool_use_id.and_then(|id| self.tools.get(&id).copied());
-                let (input, deliberate) = (input.into_value(), options.default_to_no);
+                let (input, deliberate) = (input.into_value(), options.default_to_no.unwrap_or(false));
                 steps.push(Step::Ask { key, request: id, text, detail, input, call, deliberate });
             }
             Message::PermissionWithdrawn { id } => {
-                if let Some(key) = self.requests.remove(&id) {
+                if let Some((key, call)) = self.requests.remove(&id) {
                     steps.push(Step::Fail { key });
+                    // Claude withdraws a request when the tool is not to run after all.
+                    if let Some(call) = call.and_then(|call| self.tools.remove(&call)) {
+                        steps.push(Step::Fail { key: call });
+                    }
                 }
             }
             Message::AdapterError { message } => {
@@ -357,8 +365,8 @@ enum Message {
         id: u64,
         tool_name: String,
         input: Input,
-        #[serde(default)]
-        options: RequestOptions,
+        #[serde(default, deserialize_with = "lenient")]
+        options: Option<RequestOptions>,
     },
     PermissionWithdrawn {
         id: u64,
@@ -367,16 +375,26 @@ enum Message {
     Other,
 }
 
-/// What the SDK tells the permission callback about a request, as far as Null Code uses it.
+/// What the SDK tells the permission callback about a request, as far as Null Code uses it. Each is read as absent
+/// if it is not of the shape expected.
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RequestOptions {
-    #[serde(rename = "toolUseID")]
+    #[serde(rename = "toolUseID", default, deserialize_with = "lenient")]
     tool_use_id: Option<String>,
     /// The whole sentence Claude Code would ask the user, when it has one.
+    #[serde(default, deserialize_with = "lenient")]
     title: Option<String>,
-    #[serde(default)]
-    default_to_no: bool,
+    #[serde(default, deserialize_with = "lenient")]
+    default_to_no: Option<bool>,
+}
+
+/// A value of the shape `T`, or else `None`, as for a value that is missing.
+fn lenient<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+    Ok(match Option::<Maybe<T>>::deserialize(deserializer)? {
+        Some(Maybe::Expected(value)) => Some(value),
+        Some(Maybe::Unexpected(_)) | None => None,
+    })
 }
 
 #[derive(Deserialize)]
@@ -565,23 +583,24 @@ struct Input(Vec<(String, serde_json::Value)>);
 
 impl Input {
     /// The tool named `name` and what this input of its is about, in one line: the first line of the first text
-    /// among its fields. That is the path, command, pattern, or address for most tools, so no tool needs naming
-    /// here.
+    /// among its fields that is more than whitespace. That is the path, command, pattern, or address for most tools,
+    /// so no tool needs naming here.
     fn summary(&self, name: String) -> String {
-        let text = self.0.iter().find_map(|(_, value)| value.as_str());
-        match text.and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty())) {
+        let first_line = |text: &str| text.lines().map(str::trim).find(|line| !line.is_empty()).map(str::to_owned);
+        match self.0.iter().find_map(|(_, value)| value.as_str().and_then(first_line)) {
             Some(gist) => format!("{name} {gist}"),
             None => name,
         }
     }
 
-    /// Each field on lines of its own, as its name and its text, or its JSON if it is not text.
-    fn detail(&self) -> String {
+    /// Each field on lines of its own, as its name and its text, or its JSON if it is not text, or `None` if there
+    /// are no fields.
+    fn detail(&self) -> Option<String> {
         let fields = self.0.iter().map(|(name, value)| match value {
             serde_json::Value::String(text) => format!("{name}: {text}"),
             value => format!("{name}: {value}"),
         });
-        fields.collect::<Vec<_>>().join("\n")
+        Some(fields.collect::<Vec<_>>().join("\n")).filter(|detail| !detail.is_empty())
     }
 
     fn into_value(self) -> serde_json::Value {
@@ -927,7 +946,7 @@ mod tests {
             panic!("not asked: {asked:?}");
         };
         assert_eq!(text, "Write /notes.txt");
-        assert_eq!(detail, "file_path: /notes.txt\ncontent: Two\nlines\nmode: 420");
+        assert_eq!(detail.as_deref(), Some("file_path: /notes.txt\ncontent: Two\nlines\nmode: 420"));
         assert_eq!(given, &serde_json::from_str::<serde_json::Value>(input).unwrap());
         assert_eq!(withdrawn, [Step::Fail { key: *key }]);
     }
@@ -954,5 +973,54 @@ mod tests {
         };
         assert_eq!(asked(&known), ("Claude wants to remove build".to_owned(), Some(call), true));
         assert_eq!(asked(&unknown), ("Write".to_owned(), None, false));
+    }
+
+    /// A field of only whitespace says nothing of what a call is about, so the summary goes on to the next.
+    #[test]
+    fn a_tool_calls_summary_passes_over_a_field_of_only_whitespace() {
+        // Written out, since the fields' order matters, which a JSON object built here would not keep.
+        let line = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"description":" \n ","command":"ls -la"}}]}}"#;
+        let steps = Translator::default().read(line).unwrap();
+
+        assert_eq!(item_texts(&steps), ["Bash ls -la"]);
+    }
+
+    /// The options are Claude Code's to add to and change, so one of a shape Null Code does not expect is read as
+    /// absent, and the request is still asked.
+    #[test]
+    fn a_request_whose_options_are_of_unexpected_shapes_is_still_asked() {
+        for options in [r#"{"defaultToNo":null,"title":7,"toolUseID":null}"#, "null", "[]"] {
+            let asked = Translator::default().read(&request(1, r#"{"file_path":"/notes.txt"}"#, options)).unwrap();
+
+            let [Step::Ask { text, call: None, deliberate: false, .. }] = &asked[..] else {
+                panic!("not asked with {options}: {asked:?}");
+            };
+            assert_eq!(text, "Write /notes.txt");
+        }
+    }
+
+    #[test]
+    fn a_request_for_a_tool_with_no_input_has_no_detail() {
+        let asked = Translator::default().read(&request(1, "{}", "{}")).unwrap();
+
+        let [Step::Ask { detail, .. }] = &asked[..] else { panic!("not asked: {asked:?}") };
+        assert_eq!(*detail, None);
+    }
+
+    /// Claude withdraws a request when it will not run the tool after all, so the call it was about ends failed,
+    /// whatever answer was on its way.
+    #[test]
+    fn a_request_withdrawn_fails_with_the_call_it_was_about() {
+        let mut translator = Translator::default();
+        let called = translator.read(&tool_use("toolu_1", json!({"command": "rm -rf build"})).to_string()).unwrap();
+        let [Step::Start { key: call, .. }] = called[..] else { panic!("no call: {called:?}") };
+        let asked = translator.read(&request(1, r#"{"command":"rm -rf build"}"#, r#"{"toolUseID":"toolu_1"}"#));
+        let [Step::Ask { key: request, .. }] = asked.unwrap()[..] else { panic!("not asked") };
+
+        let withdrawn = translator.read(r#"{"type":"permission_withdrawn","id":1}"#).unwrap();
+        let result = translator.read(&tool_result("toolu_1", true, json!("Interrupted")).to_string()).unwrap();
+
+        assert_eq!(withdrawn, [Step::Fail { key: request }, Step::Fail { key: call }]);
+        assert_eq!(result, [], "the call was ended already");
     }
 }

@@ -94,8 +94,10 @@ async function dispatch(conversation) {
     const message = parse(line);
     if (message === undefined) return;
     if (message.type === "interrupt") {
-      // A rejection is the SDK's own failure, which the handler of unhandled rejections reports.
-      conversation.interrupt();
+      // The SDK refuses an interrupt once its query has closed, or if claude does, as for one that came just after
+      // the turn it was meant for ended. Either way there is nothing left to stop, and a query that has closed says so
+      // itself.
+      conversation.interrupt().catch(() => {});
     } else if (message.type === "permission_result") {
       // A request withdrawn before its answer came has gone.
       asking.get(message.id)?.(message.result);

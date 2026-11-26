@@ -125,6 +125,23 @@ test("an interrupt line interrupts the query and never reaches its prompt", asyn
   );
 });
 
+// An interrupt can reach the adapter just after the turn it was for has ended, when the SDK may refuse it. That is
+// no failure of the adapter's, and the next message is answered as usual.
+test("an interrupt the SDK refuses changes nothing, and the next message is answered", async () => {
+  const refusing = { ...options, refusesInterrupts: true };
+  const lines = [refusing, { type: "interrupt" }, message("Next")].map((line) => JSON.stringify(line));
+  const { stdout, stderr } = await run(lines, { open: true });
+
+  assert.deepEqual(
+    stdout.trimEnd().split("\n").map((line) => JSON.parse(line)),
+    [
+      { type: "stand_in_options", options: refusing },
+      { type: "stand_in_echo", message: message("Next") },
+    ],
+  );
+  assert.equal(stderr, "");
+});
+
 /**
  * A fresh adapter, to be fed lines one at a time and read one line at a time, as the daemon does. Reading past the
  * last line of an adapter that has ended fails.
