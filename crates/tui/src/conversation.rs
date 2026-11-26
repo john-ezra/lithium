@@ -1717,7 +1717,7 @@ mod tests {
             waiting(2, "Run it"),
             event(ThreadEvent::TurnStarted { message: ItemId(2) }),
             started(3, ItemKind::ToolCall, "Bash python3\nprint(1)"),
-            asks(4, "Run Python\nwith provided input", Some(ItemId(3)), false),
+            asks(4, "Run Python\nwith provided input", None, false),
             asks(5, "Fetch\nexample.com", None, false),
         ] {
             app.proxy().send(message).unwrap();
@@ -1726,7 +1726,8 @@ mod tests {
         let frame = settled(&app);
 
         let rows = rows(&frame);
-        assert!(rows.contains(&"? Run Python with provided input · asking".to_owned()), "{frame}");
+        assert!(rows.contains(&"○ Bash python3 print(1)".to_owned()), "{frame}");
+        assert!(rows.contains(&"┃ ? Run Python with provided input · asking".to_owned()), "{frame}");
         assert!(rows.contains(&"┃ ? Fetch example.com · waits its turn".to_owned()), "{frame}");
     }
 
