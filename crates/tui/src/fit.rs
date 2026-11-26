@@ -90,6 +90,53 @@ pub fn folder_as_shown(folder: &str, home: Option<&str>) -> String {
     }
 }
 
+/// `text` in lines of at most `room` columns: broken where it breaks, and else between words, a word too long for
+/// a line in pieces that fill it.
+pub fn wrapped(app: &App, text: &str, room: usize) -> Vec<String> {
+    if room == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut line = String::new();
+        for word in paragraph.split(' ').filter(|word| !word.is_empty()) {
+            let longer = if line.is_empty() { word.to_owned() } else { format!("{line} {word}") };
+            if columns(app, &longer) <= room {
+                line = longer;
+                continue;
+            }
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            let mut rest = word;
+            while columns(app, rest) > room {
+                let piece = longest(app, rest.char_indices().skip(1).map(|(at, _)| &rest[..at]), room);
+                // A character wider than the line goes on a line of its own, where the row clips it.
+                let piece =
+                    if piece.is_empty() { &rest[..rest.chars().next().map_or(0, char::len_utf8)] } else { piece };
+                lines.push(piece.to_owned());
+                rest = &rest[piece.len()..];
+            }
+            line = rest.to_owned();
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+/// `text` as [`wrapped`] breaks it into lines of `room` columns, but in at most `rows` of them, the last cut where it
+/// runs on, which an ellipsis then marks.
+pub fn wrapped_within(app: &App, text: &str, room: usize, rows: usize) -> Vec<String> {
+    let mut lines = wrapped(app, text, room);
+    if lines.len() > rows {
+        let rest = lines.split_off(rows.saturating_sub(1)).join(" ");
+        if rows > 0 {
+            lines.push(cut_end(app, &rest, room));
+        }
+    }
+    lines
+}
+
 /// `hints`, the most important first, joined in a title that takes at most `room` of `app`'s columns: as many as
 /// fit, dropped from the least important end.
 pub fn fitted(app: &App, hints: &[&str], room: usize) -> String {
@@ -158,6 +205,23 @@ mod tests {
         ];
         for (written, read) in cases {
             assert_eq!(printable(written), read, "{written:?}");
+        }
+    }
+
+    #[test]
+    fn a_text_is_wrapped_between_words_into_lines_that_fit_and_cut_where_it_has_too_few() {
+        let app = TestApp::new(80, 24);
+        let reason = "Cannot open it: this daemon has no thread by that number";
+
+        assert_eq!(wrapped(&app, reason, 28), ["Cannot open it: this daemon", "has no thread by that number"]);
+        assert_eq!(wrapped(&app, "one\ntwo  three", 20), ["one", "two three"]);
+        assert_eq!(wrapped(&app, "/a/very/long/path/name", 8), ["/a/very/", "long/pat", "h/name"]);
+        assert_eq!(wrapped(&app, "修复套接字", 4), ["修复", "套接", "字"]);
+        assert_eq!(wrapped_within(&app, reason, 28, 1), ["Cannot open it: this daemon…"]);
+        assert_eq!(wrapped_within(&app, reason, 28, 5), wrapped(&app, reason, 28));
+        assert!(wrapped_within(&app, reason, 28, 0).is_empty());
+        for room in 1..30 {
+            assert!(wrapped(&app, reason, room).iter().all(|line| columns(&app, line) <= room), "{room}");
         }
     }
 

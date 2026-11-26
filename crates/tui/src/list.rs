@@ -3,7 +3,7 @@
 //! The list is drawn from the daemon's summaries alone, as it last told them, and only the rows that fit are given
 //! widgets, so a list of hundreds costs what a screenful does.
 
-use crate::fit::{columns, cut_end, cut_start, fitted, folder_as_shown, one_line};
+use crate::fit::{columns, cut_end, cut_start, fitted, folder_as_shown, one_line, wrapped, wrapped_within};
 use nullcode_protocol::{ThreadId, ThreadState, ThreadSummary};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -174,9 +174,21 @@ impl List {
         self.cursor = Some(threads[at.saturating_add_signed(by).min(last)]);
     }
 
-    /// How many rows of the list fit: all the page's but the bar's, the keys', and a refusal's.
+    /// How many rows of the list's threads fit: all the page's but the bar's, the keys', and a refusal's, and none
+    /// on a page too narrow to mark the thread chosen.
     fn room(&self, app: &App) -> usize {
-        usize::from(app.size().1).saturating_sub(2 + usize::from(self.refusal.is_some()))
+        let (width, height) = app.size();
+        if width < 3 {
+            return 0;
+        }
+        usize::from(height).saturating_sub(2 + self.refusal_rows(app))
+    }
+
+    /// The rows a refusal takes: as many as its reason needs, of all but the bar's and the keys'.
+    fn refusal_rows(&self, app: &App) -> usize {
+        let (width, height) = app.size();
+        let lines = self.refusal.as_deref().map_or(0, |refusal| wrapped(app, refusal, inside(width)).len());
+        lines.min(usize::from(height).saturating_sub(2))
     }
 
     /// Draws the list as it stands, from the row that keeps the cursor in view.
@@ -185,9 +197,8 @@ impl List {
             self.cursor = None;
             self.step(0);
         }
-        let (width, theme) = (usize::from(app.size().0), &self.theme);
-        // The page's margins.
-        let inside = width.saturating_sub(2);
+        let (width, theme) = (app.size().0, &self.theme);
+        let inside = inside(width);
         let asking = self.asking_besides(None);
         let status = match (disconnected, asking) {
             (true, _) => "disconnected".to_owned(),
@@ -199,9 +210,11 @@ impl List {
         let fits = columns(app, &title) + 1 + columns(app, &status) <= inside;
         self.status.set_text(if fits { status } else { String::new() });
         self.title.set_text(title);
-        self.notice.visible(self.refusal.is_some());
-        self.notice.set_text(self.refusal.as_deref().map(|refusal| cut_end(app, refusal, inside)).unwrap_or_default());
-        self.keys.set_text(fitted(app, KEYS, width));
+        let refusal = self.refusal.as_deref().unwrap_or_default();
+        let refusal = wrapped_within(app, refusal, inside, self.refusal_rows(app));
+        self.notice.visible(!refusal.is_empty());
+        self.notice.set_text(refusal.join("\n"));
+        self.keys.set_text(fitted(app, KEYS, usize::from(width)));
         let room = self.room(app);
         let rows = rows(&self.threads);
         let at = rows.iter().position(|row| matches!(row, Row::Thread(thread) if Some(thread.id) == self.cursor));
@@ -236,7 +249,9 @@ impl List {
                         "" => cut_end(app, "new thread", room).fg(theme.muted),
                         title => cut_end(app, title, room).into(),
                     };
-                    view.add(&Text::new(app, if chosen { "› " } else { "  " }).wrap(WrapMode::None));
+                    // The mark keeps its columns, however narrow the row, so that a thread chosen is seen to be.
+                    let mark = Text::new(app, if chosen { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None);
+                    view.add(&mark);
                     view.add(&Text::new(app, word).fg(color).width(STATE_COLUMNS as u16).wrap(WrapMode::None));
                     view.add(&Text::new(app, vec![title]).grow(1.0).wrap(WrapMode::None));
                     if shows_agent {
@@ -248,6 +263,11 @@ impl List {
             self.rows.add(&view);
         }
     }
+}
+
+/// The columns inside the page's margins, of `width`.
+fn inside(width: u16) -> usize {
+    usize::from(width).saturating_sub(2)
 }
 
 /// The rows of a list of `threads`: each folder, in the order of its path, above its threads, newest first.
@@ -377,7 +397,7 @@ mod tests {
                 })
                 .collect()
         };
-        let sizes = [(16, 5), (16, 4), (16, 3), (16, 2), (30, 9), (10, 6)];
+        let sizes = [(16, 5), (16, 4), (16, 3), (16, 2), (30, 9), (10, 6), (5, 6), (4, 6), (3, 6), (2, 6)];
         for (folder, (width, height)) in
             [PROJECT, "/srv/one\ntwo\r\nthree"].into_iter().flat_map(|folder| sizes.map(|size| (folder, size)))
         {
@@ -417,14 +437,40 @@ mod tests {
                         );
                         let again = if after.contains('›') { 2 } else { 1 };
                         assert_eq!(opens().len(), again, "{size}: enter after the refusal\n{after}");
-                        assert!(after.contains('›') || height < 4, "{size}: the refusal hid the thread\n{after}");
                     }
                     None => {
                         assert!(opened.is_empty(), "{size}: opened {opened:?}, not drawn\n{frame}");
-                        assert!(height < 3, "{size}: no thread is drawn\n{frame}");
+                        assert!(height < 3 || width < 3, "{size}: no thread is drawn\n{frame}");
                     }
                 }
             }
         }
+    }
+
+    /// Why the daemon would not open a thread shows whole, in as many rows as it needs, taken from the threads';
+    /// only when the list has fewer rows than that is it cut, and then the threads give way to it.
+    #[test]
+    fn a_refusal_shows_whole_in_the_rows_it_needs_taken_from_the_threads() {
+        let refused = || DaemonMessage::Refused { reason: "this daemon has no thread by that number".to_owned() };
+        let mut frames = Vec::new();
+        for height in [9, 4, 3] {
+            let (app, _) = listing(30, height, threads());
+            app.press("ctrl+t");
+            app.press("down");
+            app.press("enter");
+            app.proxy().send(refused()).unwrap();
+            frames.push(settled(&app));
+        }
+
+        let whole = ["Cannot open it: this daemon", "has no thread by that number", "enter open · n new thread"];
+        assert_eq!(rows(&frames[0])[6..], whole, "{}", frames[0]);
+        assert!(frames[0].contains('›'), "{}", frames[0]);
+        assert_eq!(rows(&frames[1])[1..], whole, "{}", frames[1]);
+        assert_eq!(
+            rows(&frames[2])[1..],
+            ["Cannot open it: this daemon…", "enter open · n new thread"],
+            "{}",
+            frames[2]
+        );
     }
 }
