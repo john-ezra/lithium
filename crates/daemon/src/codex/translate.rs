@@ -218,17 +218,24 @@ impl Translator {
 
 /// The id and title of `item`, if it is a tool call: what it runs, edits, or looks at, on one line.
 fn call(item: &ThreadItem) -> Option<(&str, String)> {
-    let (id, title) = match item {
+    Some(match item {
         ThreadItem::CommandExecution { id, command, command_actions, .. } => {
-            (id, format!("Run {}", command_title(command, command_actions)))
+            (id, titled("Run", &command_title(command, command_actions)))
         }
         ThreadItem::FileChange { id, changes, .. } => (id, edit_title(changes)),
-        ThreadItem::McpToolCall { id, server, tool, .. } => (id, format!("{server}/{tool}")),
-        ThreadItem::WebSearch { id, query } => (id, format!("Search {query}")),
-        ThreadItem::ImageView { id, path } => (id, format!("View {path}")),
+        ThreadItem::McpToolCall { id, server, tool, .. } => (id, titled("", &format!("{server}/{tool}"))),
+        ThreadItem::WebSearch { id, query } => (id, titled("Search", query)),
+        ThreadItem::ImageView { id, path } => (id, titled("View", path)),
         _ => return None,
-    };
-    Some((id, first_line(&title)))
+    })
+}
+
+/// `verb` followed by the first line of `subject` with something on it, if it has one.
+fn titled(verb: &str, subject: &str) -> String {
+    match first_line(subject) {
+        Some(line) => format!("{verb} {line}").trim_start().to_owned(),
+        None => verb.to_owned(),
+    }
 }
 
 /// What a command runs, as the one command Codex parsed out of the shell that runs it, or else the shell's command.
@@ -243,8 +250,8 @@ pub fn command_title(command: &str, actions: &[CommandAction]) -> String {
 pub fn edit_title(changes: &[FileChange]) -> String {
     match changes {
         [] => "Edit files".to_owned(),
-        [only] => format!("Edit {}", only.path),
-        [first, rest @ ..] => format!("Edit {} and {} more", first.path, rest.len()),
+        [only] => titled("Edit", &only.path),
+        [first, rest @ ..] => format!("{} and {} more", titled("Edit", &first.path), rest.len()),
     }
 }
 
@@ -253,8 +260,9 @@ pub fn changes_text(changes: &[FileChange]) -> Vec<String> {
     changes.iter().map(|change| format!("{}\n{}", change.path, change.diff)).collect()
 }
 
-pub fn first_line(text: &str) -> String {
-    text.lines().next().unwrap_or("").to_owned()
+/// The first line of `text` with something on it, without the space around it.
+pub fn first_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|line| !line.is_empty())
 }
 
 fn status(item: &ThreadItem) -> Option<ToolStatus> {
