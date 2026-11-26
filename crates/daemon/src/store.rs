@@ -23,7 +23,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 
 /// What a thread file's header names as its format. A file that names another is not a Null Code thread.
 const FORMAT: &str = "nullcode-thread";
@@ -70,8 +70,15 @@ struct Inner {
     content: Content,
     next_thread: AtomicU64,
     journals: Mutex<Vec<journal::Shared>>,
-    /// Held only for its lock, which the kernel releases however the process ends.
-    _lock: File,
+    /// The file whose lock keeps other daemons out, until the store closes or is gone, when it is `None`. Read
+    /// while the store writes, so that closing waits for those writes and nothing is written after it.
+    lock: RwLock<Option<File>>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        Store::unlock(self.lock.get_mut().expect("the lock file is consistent"));
+    }
 }
 
 /// A thread as its file holds it, with the file open to record what happens next.
@@ -158,16 +165,36 @@ impl Store {
             content,
             next_thread: AtomicU64::new(next_thread),
             journals: Mutex::new(Vec::new()),
-            _lock: lock,
+            lock: RwLock::new(Some(lock)),
         })))
     }
 
     /// Writes what each open thread holds back, and waits until the disk has every thread's file. Nothing more is
-    /// recorded afterwards.
+    /// written afterwards, and another daemon may open the directory as soon as this returns.
     pub fn close(&self) {
+        let mut lock = self.0.lock.write().expect("the lock file is consistent");
         let journals = std::mem::take(&mut *self.0.journals.lock().expect("the list of journals is consistent"));
         for journal in journals {
             journal.close();
+        }
+        Self::unlock(&mut lock);
+    }
+
+    /// Gives the directory up. Unlocking frees it even while a program this process is starting still holds a
+    /// copy of the file's descriptor, which closing the file alone would not.
+    fn unlock(lock: &mut Option<File>) {
+        if let Some(file) = lock.take() {
+            // Fails only for a descriptor that is not open, and then no lock is held.
+            let _ = file.unlock();
+        }
+    }
+
+    /// The store, kept open until the guard is dropped, or the error that it has closed.
+    fn writing(&self) -> io::Result<RwLockReadGuard<'_, Option<File>>> {
+        let lock = self.0.lock.read().expect("the lock file is consistent");
+        match *lock {
+            Some(_) => Ok(lock),
+            None => Err(io::Error::other("the state has closed")),
         }
     }
 
@@ -179,6 +206,7 @@ impl Store {
     /// Starts a new, empty thread answered by the agent registered as `agent`, working in `folder`, with an id no
     /// thread has had.
     pub(crate) fn create(&self, agent: &str, folder: &str) -> io::Result<StoredThread> {
+        let _open = self.writing()?;
         loop {
             let id = ThreadId(self.0.next_thread.fetch_add(1, Ordering::Relaxed));
             if id.0 > MAX_ID {
@@ -218,6 +246,7 @@ impl Store {
     pub(crate) fn load(&self, id: ThreadId) -> Result<StoredThread, LoadError> {
         let path = self.thread_path(id);
         let refuse = |reason: String| LoadError { path: path.clone(), reason };
+        let _open = self.writing().map_err(|error| refuse(error.to_string()))?;
         if id.0 > MAX_ID {
             return Err(refuse(format!("its id is above the largest a thread may have, {MAX_ID}")));
         }
@@ -274,6 +303,7 @@ impl Store {
     /// always whole; content already kept is not written again. Longer text keeps its opening as a preview. Blocks
     /// on the disk.
     pub(crate) fn keep(&self, media_type: &str, bytes: Vec<u8>) -> io::Result<Attachment> {
+        let _open = self.writing()?;
         self.0.content.keep(media_type, bytes)
     }
 
@@ -408,7 +438,7 @@ pub(crate) mod tests {
         }
         store.close();
 
-        let stored = store.load(ThreadId(1)).unwrap();
+        let stored = Store::open(&directory.0).unwrap().load(ThreadId(1)).unwrap();
 
         assert_eq!((stored.thread, stored.kept.as_deref()), (thread, Some("second")));
         let kept = directory.changes(1).into_iter().filter(|line| line.contains("agent_kept")).collect::<Vec<_>>();
@@ -425,7 +455,7 @@ pub(crate) mod tests {
 
         assert_eq!(created.thread, Thread::new(ThreadId(1), "test", "/"));
         assert_eq!(std::fs::read_to_string(directory.thread_file(1)).unwrap(), header(1, VERSION));
-        let loaded = store.load(ThreadId(1)).unwrap();
+        let loaded = Store::open(&directory.0).unwrap().load(ThreadId(1)).unwrap();
         assert_eq!((loaded.thread, loaded.next_item), (created.thread, 0));
     }
 
@@ -583,6 +613,63 @@ pub(crate) mod tests {
         assert_eq!(second.err().map(|error| error.kind()), Some(io::ErrorKind::WouldBlock));
         drop(first);
         Store::open(&directory.0).unwrap();
+    }
+
+    /// Opens the store in `directory`, ends it with `end` while a program this process is starting holds a copy
+    /// of every descriptor the process has, and opens the directory again before the program runs.
+    fn reopen_while_a_program_starts(directory: &Path, end: impl FnOnce(Store) -> Option<Store>) -> io::Result<Store> {
+        use std::os::unix::process::CommandExt;
+        let first = Store::open(directory).unwrap();
+        let (mut forked, mut go) = ([0; 2], [0; 2]);
+        // SAFETY: each is given an array of the two descriptors it writes.
+        unsafe { assert!(libc::pipe(forked.as_mut_ptr()) == 0 && libc::pipe(go.as_mut_ptr()) == 0) };
+        let mut command = std::process::Command::new("true");
+        // SAFETY: between fork and exec the child only writes and reads a byte, which is safe there.
+        unsafe {
+            command.pre_exec(move || {
+                let mut byte = 0u8;
+                libc::write(forked[1], (&raw const byte).cast(), 1);
+                libc::read(go[0], (&raw mut byte).cast(), 1);
+                Ok(())
+            });
+        }
+        let starting = std::thread::spawn(move || command.status());
+        let mut byte = 0u8;
+        // SAFETY: a byte is read into a byte.
+        assert_eq!(unsafe { libc::read(forked[0], (&raw mut byte).cast(), 1) }, 1, "the child did not fork");
+
+        let kept = end(first);
+        let reopened = Store::open(directory);
+
+        // SAFETY: a byte is written from a byte.
+        unsafe { libc::write(go[1], (&raw const byte).cast(), 1) };
+        starting.join().unwrap().unwrap();
+        for descriptor in [forked, go].concat() {
+            // SAFETY: the descriptor is this test's, and nothing uses it again.
+            unsafe { libc::close(descriptor) };
+        }
+        drop(kept);
+        reopened
+    }
+
+    /// Starting a program copies every descriptor the process has into the child, and the copies last until the
+    /// program runs. A store must give its directory up all the same, so that a daemon restarted at once never finds
+    /// it in use: once the store has closed, while a clone of it is still about, and once every clone is gone.
+    #[test]
+    fn a_store_frees_its_directory_once_closed_or_gone_even_while_a_program_is_starting() {
+        let directory = TestDirectory::new();
+
+        let closed = reopen_while_a_program_starts(&directory.0, |store| {
+            store.close();
+            Some(store)
+        });
+        assert!(closed.is_ok(), "a closed store still held the directory: {:?}", closed.err());
+        drop(closed);
+        let gone = reopen_while_a_program_starts(&directory.0, |store| {
+            drop(store);
+            None
+        });
+        assert!(gone.is_ok(), "a store that is gone still held the directory: {:?}", gone.err());
     }
 
     #[test]
