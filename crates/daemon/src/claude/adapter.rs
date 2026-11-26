@@ -27,16 +27,34 @@ pub struct Adapter {
     process: Option<Process>,
 }
 
-/// An adapter's process, killed when the adapter is dropped, and the end of what it has written to its stderr.
+/// An adapter's process, the leader of a process group of its own, and the end of what it has written to its
+/// stderr. The group is ended when the adapter stops or is dropped, so that nothing the adapter started, such as
+/// `claude` or a tool it runs, outlives it, unless it has left the group.
 struct Process {
     child: Child,
+    /// The adapter's own id, which is the group's.
+    group: libc::pid_t,
     stderr: Arc<Mutex<Tail>>,
     reading: JoinHandle<()>,
 }
 
+impl Process {
+    /// Kills every process left in the adapter's group.
+    fn end_group(&self) {
+        // SAFETY: kill takes two integers and touches no memory. It is called before the adapter is reaped, while
+        // the group's id is surely the adapter's, or just after, when the id stays taken while any process of the
+        // group is left, and the system hands out ids in turn, so one freed a moment before is not yet reused.
+        unsafe { libc::kill(-self.group, libc::SIGKILL) };
+    }
+}
+
 impl Drop for Process {
     fn drop(&mut self) {
-        // A process the adapter started could hold its stderr open after the adapter is killed.
+        // Once reaped, the adapter's group was ended as it was.
+        if self.child.id().is_some() {
+            self.end_group();
+        }
+        // A process that left the group could hold the adapter's stderr open.
         self.reading.abort();
     }
 }
@@ -46,8 +64,14 @@ impl Adapter {
     /// quote the conversation, so it never reaches the daemon's: the daemon keeps the end of it, to say why the
     /// adapter failed, and logs only that the adapter wrote there.
     pub(crate) fn spawn(command: &mut Command, thread: ThreadId) -> io::Result<Self> {
-        let mut child =
-            command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn()?;
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()?;
+        let group = child.id().expect("a process just started is unreaped") as libc::pid_t;
         let (Some(input), Some(output), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
             unreachable!("all three were asked to be piped");
@@ -58,7 +82,7 @@ impl Adapter {
             input: Box::new(input),
             output: BufReader::new(Box::new(output) as Box<_>).lines(),
             unread: VecDeque::new(),
-            process: Some(Process { child, stderr: tail, reading }),
+            process: Some(Process { child, group, stderr: tail, reading }),
         })
     }
 
@@ -117,6 +141,9 @@ impl Adapter {
         };
         let deadline = Instant::now() + EXIT_GRACE;
         let exited = tokio::time::timeout_at(deadline, process.child.wait()).await;
+        if exited.is_ok() {
+            process.end_group();
+        }
         let why = reported.unwrap_or_else(|| match exited {
             Ok(Ok(status)) => format!("Claude's adapter stopped ({status}) before the turn finished."),
             Ok(Err(error)) => {

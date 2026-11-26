@@ -551,6 +551,81 @@ async fn an_adapter_that_does_not_stop_when_interrupted_is_ended_and_the_next_me
     assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
 }
 
+/// The process a [`STAND_IN`] process that records its options in `launches` started to outlive it.
+fn child_of(launches: &Path) -> libc::pid_t {
+    let file = format!("{}.child", launches.display());
+    std::fs::read_to_string(file).unwrap().trim().parse().unwrap()
+}
+
+/// Whether the process `pid` has gone within a few seconds. A process killed is gone once its parent, here
+/// whichever process adopted it, has reaped it.
+async fn gone(pid: libc::pid_t) -> bool {
+    for _ in 0..50 {
+        // SAFETY: a signal of 0 is never sent; kill only checks that the process exists.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// The daemon says it ended an agent that did not stop, so nothing the adapter started may go on, such as a tool
+/// still writing to the user's files.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_ended_for_not_stopping_ends_with_the_processes_it_started() {
+    let path = SocketPath::new();
+    let launches: PathBuf = path.0.with_file_name("launches");
+    start_daemon(&path, stand_in(&launches, "strands"));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
+    let child = child_of(&launches);
+
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+
+    assert!(gone(child).await, "the process the adapter started outlived it");
+}
+
+/// An adapter that stops by itself is gone, and so is whatever it left running.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_that_stops_mid_turn_takes_the_processes_it_started_with_it() {
+    let path = SocketPath::new();
+    let launches: PathBuf = path.0.with_file_name("launches");
+    start_daemon(&path, stand_in(&launches, "abandons"));
+
+    let (thread, _) = converse(&path.0, &["First".to_owned()]).await;
+
+    assert_eq!(conversation(&thread)[2].0, Failure);
+    assert!(gone(child_of(&launches)).await, "the process the adapter started outlived it");
+}
+
+/// A daemon that stops ends its adapters, and what they started with them.
+#[test]
+fn a_daemon_that_stops_ends_its_adapters_and_the_processes_they_started() {
+    let path = SocketPath::new();
+    let launches = path.0.with_file_name("launches");
+    let running = Run::start(
+        &path,
+        Agents::new().register("claude", {
+            let claude = stand_in(&launches, "strands");
+            move |folder, kept| Box::new(claude.agent(folder, kept))
+        }),
+    );
+    running.block_on(async {
+        let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+        client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+        client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
+    });
+    let child = child_of(&launches);
+
+    running.stop();
+
+    let checking = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    assert!(checking.block_on(gone(child)), "the process the adapter started outlived the daemon");
+}
+
 /// A file read twice in one turn is one file on disk, however many calls returned it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_tool_result_is_kept_once_in_a_content_file_that_each_call_returning_it_refers_to() {
@@ -586,8 +661,10 @@ async fn a_long_tool_result_is_kept_once_in_a_content_file_that_each_call_return
 /// its first argument and each message to the file named by its third, and answers each message with a session's
 /// first reply. Its first launch stops as its second argument says: `dies` exits partway through the reply;
 /// `complains` does too, having first written more to its stderr than the daemon keeps; `exits` exits once it has
-/// replied, having already stopped reading; `swallows` takes its second message and exits without a word; and
-/// `hangs` stops partway through the reply and then neither reads nor writes again.
+/// replied, having already stopped reading; `swallows` takes its second message and exits without a word;
+/// `hangs` stops partway through the reply and then neither reads nor writes again; and `strands` and `abandons`
+/// start a process partway through the reply that would outlive them, write its id to the file named by the first
+/// argument with `.child` after it, and then hang and exit, as `hangs` and `dies` do.
 /// It is POSIX sh, for macOS as for Linux: there `wc` pads its count with spaces, which arithmetic drops.
 const STAND_IN: &str = r#"
 LAUNCHES=$1 FIRST=$2 SENT=$3
@@ -609,8 +686,12 @@ while read -r message; do
         while [ "$line" -lt 100 ]; do printf 'MARKER-7Q complaint %s\n' "$line" >&2; line=$((line + 1)); done
         exit 3
     fi
-    if first dies; then exit 3; fi
-    if first hangs; then exec sleep 600; fi
+    if first strands || first abandons; then
+        sleep 600 < /dev/null > /dev/null 2>&1 &
+        printf '%s\n' "$!" > "$LAUNCHES.child"
+    fi
+    if first dies || first abandons; then exit 3; fi
+    if first hangs || first strands; then exec sleep 600; fi
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" reply"}}}'
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}'
     if first exits; then exec 0<&-; fi
