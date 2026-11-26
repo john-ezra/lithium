@@ -19,6 +19,9 @@
 //! - `control <request>`: makes the device request of that number of standard input;
 //! - `ask-about <pid>`: asks which processors the process numbered `pid` may run on;
 //! - `fcntl <command>`: gives standard input the descriptor command of that number, with 0;
+//! - `wait-without-poll`: waits on nothing, without waiting, with the calls 64-bit ARM has in place of `poll` and
+//!   `epoll_wait`;
+//! - `watch <path>`: asks to be told of every change at a path, through inotify;
 //! - `prctl <option>`: sets the process option of that number, with 0s;
 //! - `call <number>`: makes the system call of that number, with no arguments;
 //! - `observe-unable <act>`: observes `<act>` done by this program again, while the kernel refuses to say what each
@@ -76,6 +79,28 @@ fn perform(act: &[String]) -> Result<(), String> {
             unsafe {
                 let mut set: libc::cpu_set_t = std::mem::zeroed();
                 libc::sched_getaffinity(pid, size_of::<libc::cpu_set_t>(), &mut set);
+            }
+        }
+        [verb] if verb == "wait-without-poll" => {
+            let at_once = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: no descriptors are waited on, the list of ready ones has room for one, and the waiting list
+            // is closed once done with.
+            unsafe {
+                libc::ppoll(std::ptr::null_mut(), 0, &at_once, std::ptr::null());
+                let waiting = libc::epoll_create1(libc::EPOLL_CLOEXEC);
+                let mut ready: libc::epoll_event = std::mem::zeroed();
+                libc::epoll_pwait(waiting, &mut ready, 1, 0, std::ptr::null());
+                libc::syscall(libc::SYS_epoll_pwait2, waiting, &mut ready, 1, &at_once, 0, 0);
+                libc::close(waiting);
+            }
+        }
+        [verb, path] if verb == "watch" => {
+            let path = c_path(path);
+            // SAFETY: the path outlives the call, and the descriptor is closed once done with.
+            unsafe {
+                let watching = libc::inotify_init1(libc::IN_CLOEXEC);
+                libc::inotify_add_watch(watching, path.as_ptr(), libc::IN_ALL_EVENTS);
+                libc::close(watching);
             }
         }
         [verb, command] if verb == "fcntl" => {

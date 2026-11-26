@@ -126,13 +126,16 @@ calls! {
     SYS_brk | SYS_mmap | SYS_munmap | SYS_mprotect | SYS_madvise => Contained;
     // Its own threads: waiting on and waking each other, and each thread's own records for the kernel.
     SYS_futex | SYS_set_robust_list | SYS_set_tid_address | SYS_rseq | SYS_gettid | SYS_exit | SYS_exit_group
-        | SYS_arch_prctl => Contained;
+        => Contained;
+    #[cfg(target_arch = "x86_64")]
+    SYS_arch_prctl => Contained;
     // Its own signals.
     SYS_rt_sigaction | SYS_rt_sigprocmask | SYS_rt_sigreturn | SYS_sigaltstack => Contained;
     // Descriptors it holds: reading and writing them, waiting on them, and making new ones that name nothing,
     // a pipe, an event counter, a waiting list, and a pair of sockets joined to each other.
     SYS_read | SYS_write | SYS_writev | SYS_lseek | SYS_close | SYS_fstat | SYS_getdents64 | SYS_fsync
-        | SYS_flock | SYS_epoll_create1 | SYS_epoll_ctl | SYS_eventfd2 | SYS_pipe2 | SYS_socketpair => Contained;
+        | SYS_flock | SYS_epoll_create1 | SYS_epoll_ctl | SYS_eventfd2 | SYS_pipe2 | SYS_socketpair | SYS_ppoll
+        | SYS_epoll_pwait | SYS_epoll_pwait2 => Contained;
     #[cfg(target_arch = "x86_64")]
     SYS_poll | SYS_epoll_wait => Contained;
     // Sockets it holds: listening and accepting on one bound already, and receiving, and its options. Listening on
@@ -160,14 +163,15 @@ calls! {
 
     SYS_newfstatat | SYS_statx | SYS_faccessat | SYS_faccessat2 | SYS_readlinkat => Names { paths: &[AT_FIRST], looks: true };
     SYS_getxattr | SYS_lgetxattr | SYS_listxattr | SYS_llistxattr | SYS_statfs => Names { paths: &[FIRST], looks: true };
-    SYS_inotify_add_watch => Names { paths: &[SECOND], looks: true };
     #[cfg(target_arch = "x86_64")]
     SYS_stat | SYS_lstat | SYS_access | SYS_readlink => Names { paths: &[FIRST], looks: true };
     SYS_chdir | SYS_truncate | SYS_setxattr | SYS_lsetxattr | SYS_removexattr | SYS_lremovexattr
         => Names { paths: &[FIRST], looks: false };
     SYS_unlinkat | SYS_mkdirat | SYS_mknodat | SYS_fchmodat | SYS_fchownat | SYS_utimensat
         => Names { paths: &[AT_FIRST], looks: false };
-    SYS_linkat | SYS_renameat | SYS_renameat2 => Names { paths: &[AT_FIRST, AT_SECOND], looks: false };
+    SYS_linkat | SYS_renameat2 => Names { paths: &[AT_FIRST, AT_SECOND], looks: false };
+    #[cfg(target_arch = "x86_64")]
+    SYS_renameat => Names { paths: &[AT_FIRST, AT_SECOND], looks: false };
     // A new link reaches nothing until it is followed, and following it is judged then.
     SYS_symlinkat => Names { paths: &[PathArg { directory: Some(1), path: 2 }], looks: false };
     #[cfg(target_arch = "x86_64")]

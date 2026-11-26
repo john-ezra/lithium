@@ -361,6 +361,28 @@ fn the_terminal_requests_every_c_library_makes_for_the_terminals_settings_pass()
 }
 
 #[test]
+fn waiting_with_the_calls_64_bit_arm_has_in_place_of_poll_passes() {
+    let probed = Probed::new("wait");
+
+    let (_, breaches) = probed.run(&["wait-without-poll"]);
+
+    assert!(breaches.is_empty(), "waiting was refused: {breaches:#?}");
+}
+
+#[test]
+fn watching_a_directory_on_the_way_to_an_allowed_place_fails_the_check() {
+    let mut probed = Probed::new("watch");
+    probed.places.folder = probed.places.home.join("project");
+    std::fs::create_dir(&probed.places.folder).unwrap();
+
+    let (_, breaches) = probed.run(&["watch", str(&probed.places.home)]);
+
+    // No rule lists the call, so it is named by its number.
+    let watch = format!("system call {}", libc::SYS_inotify_add_watch);
+    assert!(reported(&breaches, &watch), "the watch passed: {breaches:#?}");
+}
+
+#[test]
 fn a_descriptor_set_to_signal_a_process_fails_the_check() {
     let probed = Probed::new("fcntl");
 
