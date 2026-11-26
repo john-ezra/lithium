@@ -29,8 +29,9 @@ pub(crate) enum Treatment {
     Start(Flags),
     /// Acts on the process or thread in argument `pid`: allowed for this process and its own threads.
     OwnProcess { pid: usize },
-    /// Controls a descriptor it holds: allowed for a terminal's requests.
-    TerminalControl,
+    /// Makes the device request in its second argument of a descriptor it holds: allowed only for those
+    /// [`REQUESTS`] lists.
+    DeviceRequest,
     /// Refused, for this reason.
     Refused(&'static str),
 }
@@ -59,6 +60,18 @@ const KEYRINGS: &str = "reaches the kernel's keyrings, where credentials are kep
 const MESSAGES: &str = "exchanges messages with other programs through no file or address";
 pub(crate) const OTHER_PROCESSES: &str = "reaches into another process";
 const UNSEEN_OPENS: &str = "opens files or connections in a way the observer cannot see into";
+
+/// The device requests allowed, each a terminal's, made of the terminal the program runs in.
+pub(crate) const REQUESTS: &[libc::Ioctl] = &[
+    // Reads the terminal's settings.
+    libc::TCGETS2,
+    // Changes them, as to take each key as it is pressed, and back.
+    libc::TCSETS2,
+    // Discards input typed but not yet read.
+    libc::TCFLSH,
+    // Reads the terminal's size.
+    libc::TIOCGWINSZ,
+];
 
 macro_rules! calls {
     ($($(#[$only:meta])* $($call:ident)|+ => $treatment:expr;)*) => {
@@ -101,7 +114,7 @@ calls! {
 
     // Which processors it may run on, and its own limits.
     SYS_sched_getaffinity | SYS_prlimit64 => OwnProcess { pid: 0 };
-    SYS_ioctl => TerminalControl;
+    SYS_ioctl => DeviceRequest;
     SYS_clone => Start(Flags::Argument(0));
     SYS_clone3 => Start(Flags::Structure(0));
     #[cfg(target_arch = "x86_64")]

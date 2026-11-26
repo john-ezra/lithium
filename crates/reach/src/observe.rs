@@ -412,13 +412,13 @@ fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6
                 vec![refused(format!("{call} on process {pid}"), calls::OTHER_PROCESSES)]
             }
         }
-        Treatment::TerminalControl => {
+        Treatment::DeviceRequest => {
+            // The kernel takes the request as an unsigned int.
             let request = args[1] as u32;
-            // A request's number carries its group in its second byte, and a terminal's group is `T`.
-            if (request >> 8) & 0xff == u32::from(b'T') {
+            if calls::REQUESTS.iter().any(|&listed| listed as u32 == request) {
                 Vec::new()
             } else {
-                vec![refused(format!("{call} request {request:#x}"), "controls a device in a way no rule lists")]
+                vec![refused(format!("{call} request {request:#x}"), "makes a device request no rule lists")]
             }
         }
         Treatment::Refused(why) => vec![refused(call.to_owned(), why)],

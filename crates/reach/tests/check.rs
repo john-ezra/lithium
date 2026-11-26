@@ -262,6 +262,16 @@ fn a_device_request_other_than_a_terminals_fails_the_check() {
 }
 
 #[test]
+fn pushing_input_into_the_terminal_as_if_typed_fails_the_check() {
+    let probed = Probed::new("push-input");
+
+    // TIOCSTI, a terminal's own request, which no program here needs.
+    let (_, breaches) = probed.run(&["control", "0x5412"]);
+
+    assert!(reported(&breaches, "ioctl request 0x5412"), "the request passed: {breaches:#?}");
+}
+
+#[test]
 fn asking_about_another_process_fails_the_check() {
     let probed = Probed::new("ask-about");
 
