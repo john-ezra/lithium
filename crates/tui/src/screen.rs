@@ -116,33 +116,99 @@ enum Body {
     Tool(ToolView),
 }
 
-/// A tool call: a mark for how it stands, what ran, and below that why it failed, if it did.
+/// How many lines of each thing a tool returned show under its call.
+const GLANCE_LINES: usize = 4;
+
+/// A tool call: a mark for how it stands and what ran, and indented under that a glance at what the tool returned,
+/// which for a call that failed is why.
 struct ToolView {
-    widget: Text,
+    call: Text,
+    output: Text,
     text: String,
+    glance: Vec<String>,
+    state: ItemState,
     theme: Theme,
 }
 
 impl ToolView {
-    fn new(app: &App, text: &str, state: ItemState) -> Self {
-        let view = Self { widget: Text::new(app, ""), text: text.to_owned(), theme: app.theme() };
-        view.draw(state);
+    /// A view of the call `text`, standing as `state`, added to `column`.
+    fn new(app: &App, column: &View, text: &str, state: ItemState) -> Self {
+        let (call, output) = (Text::new(app, ""), Text::new(app, "").padding_edge(Edge::Left, 2).visible(false));
+        column.add(&call).add(&output);
+        let view = Self { call, output, text: text.to_owned(), glance: Vec::new(), state, theme: app.theme() };
+        view.draw();
         view
     }
 
-    fn draw(&self, state: ItemState) {
-        let (mark, color) = match state {
+    fn attach(&mut self, attachment: &Attachment) {
+        self.glance.extend(glance(attachment));
+        self.draw();
+    }
+
+    fn draw(&self) {
+        let (mark, color) = match self.state {
             ItemState::Open => ("○", self.theme.muted),
             ItemState::Complete => ("✓", self.theme.success),
             ItemState::Failed => ("✗", self.theme.error),
         };
-        let (call, reason) = self.text.split_once('\n').unwrap_or((&self.text, ""));
-        let mut spans = vec![mark.fg(color), format!(" {call}").into()];
-        if !reason.is_empty() {
-            spans.push(format!("\n  {}", reason.replace('\n', "\n  ")).fg(self.theme.error));
-        }
-        self.widget.set_text(spans);
+        self.call.set_text(vec![mark.fg(color), format!(" {}", self.text).into()]);
+        let color = if self.state == ItemState::Failed { self.theme.error } else { self.theme.muted };
+        self.output.set_text(self.glance.join("\n").fg(color));
+        self.output.visible(!self.glance.is_empty());
     }
+}
+
+/// The opening lines of what a tool returned, then a line for what they leave out, if anything.
+fn glance(attachment: &Attachment) -> Vec<String> {
+    let (text, kept) = match attachment {
+        Attachment::Inline { text, .. } => (text.as_str(), None),
+        Attachment::Stored { media_type, size, preview, .. } => {
+            (preview.as_deref().unwrap_or(""), Some(format!("{media_type} · {}", size_in_words(*size))))
+        }
+    };
+    let text = printable(text);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut glance: Vec<String> = lines.iter().take(GLANCE_LINES).map(|line| (*line).to_owned()).collect();
+    let hidden = lines.len().saturating_sub(GLANCE_LINES);
+    match kept {
+        Some(kept) if glance.is_empty() => glance.push(kept),
+        Some(kept) => glance.push(format!("… {kept}")),
+        None if hidden == 1 => glance.push("… 1 more line".to_owned()),
+        None if hidden > 1 => glance.push(format!("… {hidden} more lines")),
+        None => {}
+    }
+    glance
+}
+
+/// `text` as a terminal would leave it to read: without escape sequences or control characters, each line only
+/// what its last carriage return left, and tabs as spaces.
+fn printable(text: &str) -> String {
+    let mut printable = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(char) = chars.next() {
+        match char {
+            '\x1b' => match chars.next() {
+                // A control sequence: parameters, then one final character.
+                Some('[') => while chars.next().is_some_and(|char| !('\x40'..='\x7e').contains(&char)) {},
+                // An operating system command, such as a window title: up to a bell or a string terminator.
+                Some(']') => {
+                    while let Some(char) = chars.next() {
+                        if char == '\x07' || (char == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\r' => printable.truncate(printable.rfind('\n').map_or(0, |end| end + 1)),
+            '\t' => printable.push_str("    "),
+            '\n' => printable.push('\n'),
+            char if char.is_control() => {}
+            char => printable.push(char),
+        }
+    }
+    printable
 }
 
 impl ItemView {
@@ -156,30 +222,38 @@ impl ItemView {
             }
             Body::Tool(tool) => {
                 tool.text.push_str(text);
-                tool.draw(ItemState::Open);
+                tool.draw();
             }
         }
     }
 
-    /// Shows an inline attachment as its text, and stored content as what it is and how large, under its preview.
-    fn attach(&self, app: &App, attachment: &Attachment) {
+    /// Shows an inline attachment as its text, and stored content as what it is and how large, under its preview;
+    /// a tool call shows a glance at each.
+    fn attach(&mut self, app: &App, attachment: &Attachment) {
+        if let Body::Tool(tool) = &mut self.body {
+            tool.attach(attachment);
+            return;
+        }
         let shown = match attachment {
-            Attachment::Inline { text, .. } => text.clone(),
+            Attachment::Inline { text, .. } => printable(text),
             Attachment::Stored { media_type, size, preview, .. } => {
                 let label = format!("{media_type} · {}", size_in_words(*size));
-                preview.as_ref().map_or_else(|| label.clone(), |preview| format!("{preview}\n… {label}"))
+                preview.as_ref().map_or_else(|| label.clone(), |preview| format!("{}\n… {label}", printable(preview)))
             }
         };
         self.column.add(&Text::new(app, shown).fg(app.theme().muted));
     }
 
-    fn end(&self, state: ItemState) {
-        match &self.body {
+    fn end(&mut self, state: ItemState) {
+        match &mut self.body {
             Body::Typed(_) => {}
             Body::Markdown(markdown) => {
                 markdown.streaming(false);
             }
-            Body::Tool(tool) => tool.draw(state),
+            Body::Tool(tool) => {
+                tool.state = state;
+                tool.draw();
+            }
         }
     }
 }
@@ -212,7 +286,9 @@ impl Screen {
         for item in thread.items {
             self.add_item(app, item.id, item.kind, &item.text, item.state);
             for attachment in &item.attachments {
-                self.items[&item.id].attach(app, attachment);
+                if let Some(view) = self.items.get_mut(&item.id) {
+                    view.attach(app, attachment);
+                }
             }
         }
         self.refresh_bar();
@@ -231,17 +307,17 @@ impl Screen {
                 }
             }
             ThreadEvent::AttachmentAdded { item, attachment } => {
-                if let Some(view) = self.items.get(item) {
+                if let Some(view) = self.items.get_mut(item) {
                     view.attach(app, attachment);
                 }
             }
             ThreadEvent::ItemCompleted { item } => {
-                if let Some(view) = self.items.get(item) {
+                if let Some(view) = self.items.get_mut(item) {
                     view.end(ItemState::Complete);
                 }
             }
             ThreadEvent::ItemFailed { item } => {
-                if let Some(view) = self.items.get(item) {
+                if let Some(view) = self.items.get_mut(item) {
                     view.end(ItemState::Failed);
                 }
             }
@@ -271,11 +347,7 @@ impl Screen {
                 column.add(&markdown);
                 Body::Markdown(markdown)
             }
-            ItemKind::ToolCall => {
-                let tool = ToolView::new(app, text, state);
-                column.add(&tool.widget);
-                Body::Tool(tool)
-            }
+            ItemKind::ToolCall => Body::Tool(ToolView::new(app, &column, text, state)),
             ItemKind::Failure => {
                 let failure = Text::new(app, format!("Turn failed: {text}")).fg(theme.error);
                 column.add(&quote(app, theme.error, &failure));
@@ -311,7 +383,11 @@ mod tests {
 
     /// A screen for a thread that already holds one exchange, and the messages it hands to the daemon.
     fn screen() -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
-        let app = TestApp::new(80, 20);
+        screen_of_height(20)
+    }
+
+    fn screen_of_height(height: u16) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+        let app = TestApp::new(80, height);
         let thread = Thread {
             id: THREAD,
             agent: "test".to_owned(),
@@ -433,7 +509,7 @@ mod tests {
         let running = app.render().text();
         for message in [
             event(ThreadEvent::ItemCompleted { item: ItemId(3) }),
-            event(ThreadEvent::TextAppended { item: ItemId(4), text: "\nThis command requires approval".to_owned() }),
+            attached(4, inline("This command requires approval")),
             event(ThreadEvent::ItemFailed { item: ItemId(4) }),
         ] {
             proxy.send(message).unwrap();
@@ -488,6 +564,44 @@ mod tests {
         assert!(frame.contains("disconnected"), "the screen does not say the daemon is gone:\n{frame}");
     }
 
+    fn attached(item: u64, attachment: Attachment) -> DaemonMessage {
+        event(ThreadEvent::AttachmentAdded { item: ItemId(item), attachment })
+    }
+
+    /// What a tool returned is a glance under the call, not the whole of it, and never the terminal's own codes.
+    #[test]
+    fn a_tool_calls_output_shows_its_opening_lines_indented_under_the_call() {
+        let (app, _) = screen_of_height(30);
+        let output: Vec<String> = (1..=6).map(|n| format!("\x1b[32mline {n}\x1b[0m")).collect();
+        for message in [
+            started(2, ItemKind::ToolCall, "Bash cargo test"),
+            attached(2, inline(&output.join("\n"))),
+            event(ThreadEvent::ItemCompleted { item: ItemId(2) }),
+            started(3, ItemKind::ToolCall, "Read /home/someone/project/long.txt"),
+            attached(3, stored("text/plain", 12_000, Some("first\nsecond"))),
+            attached(3, stored("image/png", 2_048, None)),
+            event(ThreadEvent::ItemCompleted { item: ItemId(3) }),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+
+        let frame = app.render().text();
+
+        let order = [
+            "✓ Bash cargo test",
+            "  line 1",
+            "  line 4",
+            "  … 2 more lines",
+            "✓ Read /home/someone/project/long.txt",
+            "  first",
+            "  second",
+            "  … text/plain · 12.0 kB",
+            "  image/png · 2.0 kB",
+        ];
+        assert!(in_order(&frame, &order), "not shown under each call:\n{frame}");
+        assert!(!frame.contains("line 5") && !frame.contains('\x1b'), "shown too much:\n{frame:?}");
+    }
+
     fn inline(text: &str) -> Attachment {
         Attachment::Inline { media_type: "text/plain".to_owned(), text: text.to_owned() }
     }
@@ -506,7 +620,6 @@ mod tests {
     #[test]
     fn an_attachment_shows_under_its_item_as_its_text_or_as_what_the_daemon_kept() {
         let (app, _) = screen();
-        let attached = |item, attachment| event(ThreadEvent::AttachmentAdded { item: ItemId(item), attachment });
         for message in [
             event(ThreadEvent::ItemStarted {
                 item: ItemId(2),
