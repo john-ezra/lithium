@@ -24,8 +24,14 @@ pub(crate) struct Journal(Arc<Mutex<Open>>);
 /// Tests stand a failing file in for it.
 pub(super) trait Target: Send {
     fn cut(&mut self, length: u64) -> io::Result<()>;
-    fn append(&mut self, bytes: &[u8]) -> io::Result<()>;
+    fn append(&mut self, bytes: &[u8]) -> Result<(), Unwritten>;
     fn sync(&mut self) -> io::Result<()>;
+}
+
+/// An append that failed after its first `landed` bytes reached the file.
+pub(super) struct Unwritten {
+    pub landed: usize,
+    pub error: io::Error,
 }
 
 impl Target for File {
@@ -33,8 +39,17 @@ impl Target for File {
         self.set_len(length)
     }
 
-    fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.write_all(bytes)
+    fn append(&mut self, bytes: &[u8]) -> Result<(), Unwritten> {
+        let mut landed = 0;
+        while landed < bytes.len() {
+            match self.write(&bytes[landed..]) {
+                Ok(0) => return Err(Unwritten { landed, error: io::ErrorKind::WriteZero.into() }),
+                Ok(count) => landed += count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(Unwritten { landed, error }),
+            }
+        }
+        Ok(())
     }
 
     fn sync(&mut self) -> io::Result<()> {
@@ -53,7 +68,7 @@ struct Open {
     file: Box<dyn Target>,
     /// The file's length up to the end of the last line known to have been written whole.
     whole: u64,
-    /// Whether anything may follow `whole` in the file: a line a crash tore, or what a failed write left.
+    /// Whether part of a line may follow `whole` in the file, torn by a crash or left by a failed write.
     ragged: bool,
     /// The lines recorded and not yet known to be in the file, in order. However long writing fails, they are no
     /// more than the part of the thread the daemon holds anyway.
@@ -76,8 +91,8 @@ struct Run {
 }
 
 impl Journal {
-    /// A journal for the file at `path`, whose first `whole` bytes are whole lines; `ragged` says whether anything
-    /// follows them.
+    /// A journal for the file at `path`, whose first `whole` bytes are whole lines; `ragged` says whether part of a
+    /// line follows them.
     pub(super) fn new(path: PathBuf, file: Box<dyn Target>, whole: u64, ragged: bool) -> (Self, Shared) {
         let open = Open {
             path,
@@ -173,37 +188,50 @@ impl Open {
         }
     }
 
-    /// Writes every pending line after the file's whole lines, first cutting away anything a crash or a failed
-    /// write left after them, so the file never has a gap, nor a broken line anywhere but its end. Returns whether
-    /// nothing is left pending.
+    /// Writes every pending line after the file's whole lines, first cutting away the part of a line a crash or a
+    /// failed write left after them, so the file never has a gap, nor a broken line anywhere but its end. Every
+    /// line that lands whole counts as written, even when the write then fails, so no cut removes it. Returns
+    /// whether nothing is left pending.
     fn write_pending(&mut self) -> bool {
         if self.pending.is_empty() {
             return true;
         }
-        let cut = if self.ragged { self.file.cut(self.whole) } else { Ok(()) };
-        match cut.and_then(|()| self.file.append(&self.pending)) {
-            Ok(()) => {
-                self.whole += self.pending.len() as u64;
-                self.pending.clear();
-                self.ragged = false;
+        if self.ragged {
+            if let Err(error) = self.file.cut(self.whole) {
+                return self.failed(error);
+            }
+            self.ragged = false;
+        }
+        let (landed, failure) = match self.file.append(&self.pending) {
+            Ok(()) => (self.pending.len(), None),
+            Err(Unwritten { landed, error }) => (landed, Some(error)),
+        };
+        let whole_lines = self.pending[..landed].iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
+        self.whole += whole_lines as u64;
+        self.pending.drain(..whole_lines);
+        self.ragged = landed > whole_lines;
+        match failure {
+            Some(error) => self.failed(error),
+            None => {
                 if self.behind {
                     self.behind = false;
                     eprintln!("nullcoded: {} is being saved again", self.path.display());
                 }
                 true
             }
-            Err(error) => {
-                self.ragged = true;
-                if !self.behind {
-                    self.behind = true;
-                    eprintln!(
-                        "nullcoded: cannot write to {}, so its thread is not being saved until it can be: {error}",
-                        self.path.display()
-                    );
-                }
-                false
-            }
         }
+    }
+
+    /// Notes that writing failed, saying so if it had not been failing, and returns that something is pending.
+    fn failed(&mut self, error: io::Error) -> bool {
+        if !self.behind {
+            self.behind = true;
+            eprintln!(
+                "nullcoded: cannot write to {}, so its thread is not being saved until it can be: {error}",
+                self.path.display()
+            );
+        }
+        false
     }
 }
 
@@ -240,7 +268,7 @@ fn lock(open: &Mutex<Open>) -> MutexGuard<'_, Open> {
 
 #[cfg(test)]
 mod tests {
-    use super::{COMBINE_FOR, Journal, Shared, Target};
+    use super::{COMBINE_FOR, Journal, Shared, Target, Unwritten};
     use crate::store::Store;
     use crate::store::tests::TestDirectory;
     use nullcode_protocol::{ItemId, ItemKind, Thread, ThreadEvent, ThreadId};
@@ -267,13 +295,15 @@ mod tests {
             self.file.cut(length)
         }
 
-        fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+        fn append(&mut self, bytes: &[u8]) -> Result<(), Unwritten> {
+            let full = || io::Error::other("no space left");
             match self.faults.pop_front() {
                 None => self.file.append(bytes),
-                Some(Fault::Refused) => Err(io::Error::other("no space left")),
+                Some(Fault::Refused) => Err(Unwritten { landed: 0, error: full() }),
                 Some(Fault::CutShort(landed)) => {
-                    self.file.append(&bytes[..landed.min(bytes.len())])?;
-                    Err(io::Error::other("no space left"))
+                    let landed = landed.min(bytes.len());
+                    self.file.append(&bytes[..landed])?;
+                    Err(Unwritten { landed, error: full() })
                 }
             }
         }
@@ -352,6 +382,26 @@ mod tests {
         let stored = store.load(ThreadId(1)).unwrap();
         assert_eq!(stored.thread, replayed(&events));
         assert_eq!(stored.next_item, 4);
+    }
+
+    /// A write that lands whole lines and then part of another has put those lines on disk, so no later attempt may
+    /// cut them away again: a crash after it still finds them.
+    #[tokio::test]
+    async fn whole_lines_a_failed_write_landed_stay_in_the_file_when_the_next_attempt_fails() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let turn_started = "{\"type\":\"turn_started\"}\n".len();
+        let faults = vec![Fault::Refused, Fault::CutShort(turn_started + 5), Fault::Refused];
+        let (journal, _shared) = failing_journal(&directory, &store, faults);
+        let events = exchange(0, "One", &[]);
+
+        // Refused; then that line and part of the next land; then refused again.
+        for event in &events[..3] {
+            journal.record(event);
+        }
+
+        // Read as a crash would leave the file, without closing the journal.
+        assert_eq!(store.load(ThreadId(1)).unwrap().thread, replayed(&events[..1]));
     }
 
     /// The end of a turn is the last write before a thread sits idle, perhaps for hours, so a failure there must not
