@@ -9,8 +9,9 @@ use std::path::PathBuf;
 pub enum Reach {
     /// A file asked to be opened, and what the kernel opened for it.
     Open { path: Named, opened: Opened },
-    /// A path a call names without opening it, by the call that named it. A call that `looks` only learns what is
-    /// there; any other makes, changes, moves, or removes it, or moves the program to it.
+    /// A path a call names without opening it, by the call that named it. A call that `looks` learns only whether
+    /// something is there, of what kind, and where a link there leads; any other reads more of it, as its
+    /// attributes, or makes, changes, moves, or removes it, or moves the program to it.
     Path { call: &'static str, path: Named, looks: bool },
     /// A program asked to be started.
     Exec { path: Named },

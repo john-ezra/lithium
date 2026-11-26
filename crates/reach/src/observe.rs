@@ -4,16 +4,24 @@
 //! At each entry the watcher asks the kernel which call it is and with what arguments, and judges it by the table in
 //! `calls.rs`: every path or address it names is read out of the program's memory and followed, as the kernel will
 //! follow it, from where the watcher stands. At the exit of an open it asks the kernel which file the new descriptor
-//! refers to. Whatever it cannot learn is recorded as unseen, which no rule allows.
+//! refers to. Whatever it cannot learn is recorded as unseen, which no rule allows. The first call refused, or unseen,
+//! ends every program at once, before the kernel runs it.
 //!
 //! This proves what a program does when it is not trying to hide. It is no proof against code written to deceive a
-//! tracer: a second thread can change a path in memory, or a link on disk, between the watcher reading it and the
-//! kernel using it.
+//! tracer: a second thread can change any argument the kernel reads from the program's memory (a path, an address, a
+//! message header, the open or clone parameters), or any link on disk, between the watcher's look and the kernel's.
+//!
+//! Following a path, it judges at least what the kernel reaches, and sometimes more: it follows a last link even for
+//! a call that acts on the link itself, ignores a trailing slash, and stops at the first part that is missing. A path
+//! into `/proc/thread-self` is written as one into `/proc/self`, though the kernel resolves it by thread.
 //!
 //! What it does not see, and why that leaves nothing unjudged:
 //! - the program's own start, which the check chooses, and what the kernel maps for it there, the program and its
 //!   loader;
-//! - what is done through a descriptor the program already holds, which reaches only what opening it reached;
+//! - what is done through a descriptor the program holds, which reaches only what the descriptor refers to: one it
+//!   opened, judged as it was opened, or one it was started with, its standard streams and its working directory,
+//!   which the check chooses. The calls that can reach past a descriptor are judged: `ioctl` and `fcntl` by the
+//!   requests and commands `calls.rs` lists, and a path left empty to name the working directory as that directory;
 //! - calls answered without entering the kernel, as reading the clock is, which reach nothing.
 
 use crate::calls::{self, Flags, PathArg, Treatment};
