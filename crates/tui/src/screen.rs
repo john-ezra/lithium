@@ -342,17 +342,16 @@ impl Screen {
         };
         self.refusal.visible(refusal.is_some());
         self.refusal.set_text(refusal.unwrap_or_default());
-        let mut hints = Vec::new();
-        if self.disconnected.is_none() {
-            if running {
-                hints.push("esc interrupt");
-            }
+        let reachable = self.disconnected.is_none();
+        let hints = [
+            Some("esc interrupt").filter(|_| reachable && running),
+            Some("ctrl+t threads"),
             // Enter allows the request ctrl+y was pressed for.
-            if !enter_allows {
-                hints.push("enter send");
-            }
-        }
-        hints.extend(["ctrl+t threads", "ctrl+c quit", "shift+enter new line"]);
+            Some("enter send").filter(|_| reachable && !enter_allows),
+            Some("ctrl+c quit"),
+            Some("shift+enter new line"),
+        ];
+        let hints: Vec<&str> = hints.into_iter().flatten().collect();
         // The border's two corners, and a stretch of it on each side of the title.
         self.message_box.bottom_title(fitted(&hints, width.saturating_sub(4)));
         let others = match self.disconnected {
@@ -567,17 +566,19 @@ mod tests {
     fn the_keys_drop_from_the_least_important_end_until_they_fit_the_terminal() {
         let (app, _) = asked();
         let mut shown = Vec::new();
-        for width in [86, 85, 49, 48, 32, 31, 19, 18] {
+        for width in [86, 85, 63, 62, 49, 48, 36, 35, 19, 18] {
             app.resize(width, 30);
             shown.push(keys(&settled(&app)).to_owned());
         }
 
         let expected = [
-            "esc interrupt · enter send · ctrl+t threads · ctrl+c quit · shift+enter new line",
-            "esc interrupt · enter send · ctrl+t threads · ctrl+c quit",
-            "esc interrupt · enter send · ctrl+t threads",
-            "esc interrupt · enter send",
-            "esc interrupt · enter send",
+            "esc interrupt · ctrl+t threads · enter send · ctrl+c quit · shift+enter new line",
+            "esc interrupt · ctrl+t threads · enter send · ctrl+c quit",
+            "esc interrupt · ctrl+t threads · enter send · ctrl+c quit",
+            "esc interrupt · ctrl+t threads · enter send",
+            "esc interrupt · ctrl+t threads · enter send",
+            "esc interrupt · ctrl+t threads",
+            "esc interrupt · ctrl+t threads",
             "esc interrupt",
             "esc interrupt",
             "",

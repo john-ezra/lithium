@@ -845,7 +845,7 @@ mod tests {
         assert_eq!(panel(&frame), shown, "{frame}");
         assert!(frame.contains(&format!("? {WRITE} · asking")), "the call is not marked as asking:\n{frame}");
         assert_eq!(frame.matches("content: Two").count(), 1, "the input shows twice:\n{frame}");
-        assert_eq!(keys(&frame), "esc interrupt · enter send · ctrl+t threads · ctrl+c quit");
+        assert_eq!(keys(&frame), "esc interrupt · ctrl+t threads · enter send · ctrl+c quit");
         assert!(frame.lines().next().unwrap().ends_with("asking"), "{frame}");
         assert_eq!(*sent.borrow(), [answer(4, Answer::Allow)]);
     }
@@ -1054,7 +1054,7 @@ mod tests {
         assert_eq!(panel(&frame), [&format!("? {WRITE}") as &str, ALLOW], "{frame}");
         assert!(frame.lines().next().unwrap().ends_with("asking"), "the bar is gone:\n{frame}");
         assert!(frame.lines().any(|row| row.trim_start().starts_with('╭')), "the message box is cut:\n{frame}");
-        assert_eq!(keys(&frame), "esc interrupt · enter send · ctrl+t threads · ctrl+c quit", "{frame}");
+        assert_eq!(keys(&frame), "esc interrupt · ctrl+t threads · enter send · ctrl+c quit", "{frame}");
     }
 
     /// On a narrow terminal the request's line and its keys wrap, and none of them is lost.
