@@ -4,7 +4,7 @@
 //! connection follows: a thread opened once stays followed, so going back to it shows it at once, as it stands.
 
 use crate::conversation::{Conversation, Key};
-use crate::fit::{columns, cut_end, cut_start, fitted, folder_as_shown, one_line, wrapped, wrapped_within};
+use crate::fit::{columns, cut_end, cut_start, fitted, folder_as_shown, one_line, printable, wrapped, wrapped_within};
 use crate::link::Disconnected;
 use crate::list::{Chosen, List, branch_shown, state_word};
 use crate::page;
@@ -403,7 +403,9 @@ impl Screen {
         self.title.set_text(title);
         self.status.set_text(status);
         let refusal = match &self.shown {
-            Shown::New(New { stage: Stage::Refused(reason), .. }) => Some(format!("Cannot start the thread: {reason}")),
+            Shown::New(New { stage: Stage::Refused(reason), .. }) => {
+                Some(format!("Cannot start the thread: {}", printable(reason)))
+            }
             _ => None,
         };
         let reachable = self.disconnected.is_none();
@@ -589,13 +591,17 @@ impl Screen {
         !key.matches("ctrl+c")
     }
 
-    /// Shows the thread `id`, at once if the screen follows it already, else once the daemon has opened it.
+    /// Shows the thread `id`, at once if the screen follows it already, asking the daemon to look where its folder
+    /// stands now, as opening it does, else once the daemon has opened it.
     fn open(&mut self, app: &App, id: ThreadId) {
-        if self.shown_id() == Some(id) {
-            return self.reveal(app);
-        }
-        if let Some(thread) = self.followed.remove(&id) {
-            return self.show_thread(app, thread);
+        if self.shown_id() == Some(id) || self.followed.contains_key(&id) {
+            if self.disconnected.is_none() {
+                (self.send)(ClientMessage::Look { thread: id });
+            }
+            return match self.followed.remove(&id) {
+                Some(thread) => self.show_thread(app, thread),
+                None => self.reveal(app),
+            };
         }
         if self.disconnected.is_some() {
             return self.list.refuse("the daemon cannot be reached");
@@ -1063,21 +1069,26 @@ mod tests {
             let (app, sent) = asked();
             app.proxy().send(listed(summary(1, PROJECT, "Earlier question", ThreadState::Asking))).unwrap();
             settled(&app);
+            // Choosing the thread asks the daemon to look where it stands, which answers nothing.
+            let answers = || -> Vec<ClientMessage> {
+                sent.borrow().iter().filter(|sent| matches!(sent, ClientMessage::Answer { .. })).cloned().collect()
+            };
             app.press("ctrl+t");
             app.press(back);
             app.press("ctrl+y");
-            let sent_early = sent.borrow().clone();
+            let sent_early = answers();
             app.advance(ARM_AFTER);
             app.press("ctrl+y");
 
             assert_eq!(sent_early, [], "{back} back from the list left the keys acting");
             let allow = ClientMessage::Answer { thread: THREAD, item: ItemId(4), answer: Answer::Allow };
-            assert_eq!(sent.borrow()[..], [allow], "{back}");
+            assert_eq!(answers(), [allow], "{back}");
         }
     }
 
-    /// A thread opened once stays followed: going back to it asks the daemon for nothing and shows at once what
-    /// happened while it was away, and what was typed for each thread waits in its own box.
+    /// A thread opened once stays followed: going back to it shows at once what happened while it was away, and
+    /// what was typed for each thread waits in its own box. Choosing a thread asks the daemon only to look where its
+    /// folder stands now, as opening one does, whether it was away or shown.
     #[test]
     fn going_back_to_a_thread_shows_at_once_what_happened_while_away_and_what_was_typed_for_it() {
         let (app, sent) = listing(80, 24, threads());
@@ -1104,7 +1115,8 @@ mod tests {
         app.press("enter");
         let again = settled(&app);
 
-        assert_eq!(*sent.borrow(), [ClientMessage::Open { thread: ThreadId(4) }], "going back asked the daemon");
+        let look = |id| ClientMessage::Look { thread: ThreadId(id) };
+        assert_eq!(*sent.borrow(), [ClientMessage::Open { thread: ThreadId(4) }, look(1), look(4)]);
         assert!(!opened.contains("Half a thought"), "what was typed for one thread shows in another:\n{opened}");
         assert!(!away.contains("Answered while away"), "{away}");
         assert_eq!(rows(&back)[0], "Earlier question · ~/project · test working", "{back}");
@@ -1382,6 +1394,27 @@ mod tests {
         assert!(new.contains("│ Message the agent"), "the key that chose the new thread typed in its box:\n{new}");
         assert_eq!(*sent.borrow(), [start(Some("claude"), "/srv/site")]);
         assert!(app.is_quitting(), "ctrl+c in the list did not quit");
+    }
+
+    /// What the daemon says when it will not start or open a thread is from outside, and holds what Git or the
+    /// system said, so it shows as printable text: its escape sequences, and what they carry, show nothing.
+    #[test]
+    fn why_the_daemon_will_not_start_or_open_a_thread_shows_as_printable_text() {
+        let reason = "Git said \x1b]8;;https://example.com\x07link\x1b]8;;\x07 and \x1b[31mred\x1b[0m\x07";
+        let (app, _) = new_thread(Some("test"), PROJECT);
+        app.type_text("Hello");
+        app.press("enter");
+        app.proxy().send(DaemonMessage::Refused { reason: reason.to_owned() }).unwrap();
+        let started = settled(&app);
+        let (app, _) = listing(80, 24, threads());
+        app.press("ctrl+t");
+        app.press("enter");
+        app.proxy().send(DaemonMessage::Refused { reason: reason.to_owned() }).unwrap();
+        let opened = settled(&app);
+
+        assert!(rows(&started).contains(&"Cannot start the thread: Git said link and red".to_owned()), "{started}");
+        assert!(rows(&opened).contains(&"Cannot open it: Git said link and red".to_owned()), "{opened}");
+        assert!(!started.contains("example") && !opened.contains("example"), "{started}{opened}");
     }
 
     /// Once the daemon is gone the list says so, and a thread not opened before cannot be, while one opened before

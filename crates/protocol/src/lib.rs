@@ -4,9 +4,9 @@
 //! line is a [`Hello`] naming its protocol version, and a side that cannot speak the other's version closes the
 //! connection. After that the client sends [`ClientMessage`]s. A [`ClientMessage::Start`] asks for a new thread, in
 //! its folder or in a new Git worktree the daemon makes for it, and a [`ClientMessage::Open`] for one the daemon
-//! already has, and the daemon answers either with the thread as
-//! [`DaemonMessage::Opened`], then a [`DaemonMessage::Event`] for each change to it; applying those events in order
-//! with [`Thread::apply`] keeps a copy of the thread equal to the daemon's. A message the user sends waits in
+//! already has, and the daemon answers either with the thread as [`DaemonMessage::Opened`], then a
+//! [`DaemonMessage::Event`] for each change to it; applying those events in order with [`Thread::apply`] keeps a
+//! copy of the thread equal to the daemon's. A message the user sends waits in
 //! [`Thread::waiting`] until the turns before it complete, and joins the conversation when its own turn starts, so
 //! every client sees it from the moment it is sent. An agent may also start a turn by itself, with no message to
 //! answer, as when a background task of its own finishes: that turn opens with the agent's reason for it,
@@ -19,10 +19,10 @@
 //! daemon may send a fresh [`DaemonMessage::Snapshot`] of a thread at any time, which replaces the client's copy.
 //!
 //! A [`ClientMessage::List`] asks for every thread the daemon has, each as a [`ThreadSummary`]: what it is about, where
-//! it works, on which agent and which branch, and where it stands. The daemon answers with the list as [`DaemonMessage::List`], which
-//! also names the agents a thread can start on, then a
-//! [`DaemonMessage::Listed`] for each thread that starts and each change to a thread's summary, so a client keeps a
-//! list of hundreds of threads current without following any of them.
+//! it works, on which agent and which branch, and where it stands. The daemon answers with the list as
+//! [`DaemonMessage::List`], which also names the agents a thread can start on, then a [`DaemonMessage::Listed`] for
+//! each thread that starts and each change to a thread's summary, so a client keeps a list of hundreds of threads
+//! current without following any of them.
 //!
 //! Nothing here opens a socket, so any transport that carries lines can carry the protocol.
 //!
@@ -99,6 +99,10 @@ pub enum ClientMessage {
     /// answer: the answer reaches the agent and every client, as [`ThreadEvent::Answered`]. An answer to a request
     /// that has ended, or whose turn the user has interrupted, changes nothing.
     Answer { thread: ThreadId, item: ItemId, answer: Answer },
+    /// Asks the daemon where the folder of `thread` stands in Git now, as opening the thread does, for a client that
+    /// shows a thread it follows again. The daemon answers only with a [`ThreadEvent::HeadChanged`], once Git has
+    /// said, if Git says otherwise than before.
+    Look { thread: ThreadId },
 }
 
 /// A new Git worktree for a thread to start in, on a new branch from the commit the folder's repository is at.

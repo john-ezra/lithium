@@ -4,7 +4,7 @@
 //! The list is drawn from the daemon's summaries alone, as it last told them, and only the rows that fit are given
 //! widgets, so a list of hundreds costs what a screenful does.
 
-use crate::fit::{columns, cut_end, cut_start, fitted, folder_as_shown, one_line, wrapped, wrapped_within};
+use crate::fit::{columns, cut_end, cut_start, fitted, folder_as_shown, one_line, printable, wrapped, wrapped_within};
 use nullcode_protocol::{Head, ThreadId, ThreadState, ThreadSummary};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -140,7 +140,7 @@ impl List {
 
     /// Says, until the next key, why the daemon would not open the thread chosen.
     pub fn refuse(&mut self, reason: &str) {
-        self.refusal = Some(format!("Cannot open it: {reason}"));
+        self.refusal = Some(format!("Cannot open it: {}", printable(reason)));
     }
 
     /// Acts on `key`, and says what the user chose by it, if anything. `here` is the folder and agent of the thread

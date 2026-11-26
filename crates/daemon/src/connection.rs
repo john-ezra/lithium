@@ -9,7 +9,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::mpsc;
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 
 /// How many messages of the threads and the list a client follows may wait for its socket. Beyond that a thread's
 /// events back up in its own feed, and the list's changes in the list's, so a client that cannot keep up falls behind
@@ -43,16 +43,32 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
     let mut following = HashSet::new();
     let mut listing = false;
     let mut number = 1;
+    // A start under way, which runs on its own, so that a client that leaves cuts nothing short. While one is, the
+    // client's next lines wait, so that every answer still comes in the order asked, and what it follows still
+    // reaches it.
+    let mut starting: Option<JoinHandle<Result<Arc<Thread>, String>>> = None;
     loop {
         tokio::select! {
-            line = lines.next_line() => {
+            started = async { starting.as_mut().expect("polled only while a start is under way").await },
+                if starting.is_some() =>
+            {
+                starting = None;
+                let opened = started.unwrap_or_else(|_| Err("the daemon failed in starting the thread".to_owned()));
+                let answer = opened_answer(opened, &mut following, &mut followed, &outbox);
+                writer.write_all(&encode(&answer)).await?;
+            }
+            line = lines.next_line(), if starting.is_none() => {
                 let Some(line) = line? else {
                     return Ok(());
                 };
                 number += 1;
                 let opened = match decode(&line).map_err(|error| unreadable(number, error))? {
                     ClientMessage::Start { agent, folder, worktree } => {
-                        daemon.start(agent.as_deref(), &folder, worktree.as_ref()).await
+                        let daemon = daemon.clone();
+                        starting = Some(tokio::spawn(async move {
+                            daemon.start(agent.as_deref(), &folder, worktree.as_ref()).await
+                        }));
+                        continue;
                     }
                     ClientMessage::Open { thread: id } => {
                         daemon.open_thread(id).ok_or_else(|| format!("this daemon has no thread {}", id.0))
@@ -82,23 +98,38 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                         daemon.thread(id).ok_or_else(|| unknown(id))?.answer(item, answer);
                         continue;
                     }
-                };
-                let answer = match opened {
-                    Ok(thread) if following.contains(&thread.id()) => DaemonMessage::Refused {
-                        reason: format!("this connection already follows thread {}", thread.id().0),
-                    },
-                    Ok(thread) => {
-                        following.insert(thread.id());
-                        let (snapshot, events) = thread.subscribe();
-                        followed.spawn(follow(thread, events, outbox.clone()));
-                        DaemonMessage::Opened { thread: snapshot }
+                    ClientMessage::Look { thread: id } => {
+                        daemon.look(id).ok_or_else(|| unknown(id))?;
+                        continue;
                     }
-                    Err(reason) => DaemonMessage::Refused { reason },
                 };
+                let answer = opened_answer(opened, &mut following, &mut followed, &outbox);
                 writer.write_all(&encode(&answer)).await?;
             }
             Some(message) = queue.recv() => writer.write_all(&encode(&message)).await?,
         }
+    }
+}
+
+/// The answer to a start or an open that came to `opened`: the thread, which the connection then follows, handing
+/// its changes to `outbox`, unless it does already; or why not.
+fn opened_answer(
+    opened: Result<Arc<Thread>, String>,
+    following: &mut HashSet<ThreadId>,
+    followed: &mut JoinSet<()>,
+    outbox: &mpsc::Sender<DaemonMessage>,
+) -> DaemonMessage {
+    match opened {
+        Ok(thread) if following.contains(&thread.id()) => {
+            DaemonMessage::Refused { reason: format!("this connection already follows thread {}", thread.id().0) }
+        }
+        Ok(thread) => {
+            following.insert(thread.id());
+            let (snapshot, events) = thread.subscribe();
+            followed.spawn(follow(thread, events, outbox.clone()));
+            DaemonMessage::Opened { thread: snapshot }
+        }
+        Err(reason) => DaemonMessage::Refused { reason },
     }
 }
 

@@ -52,8 +52,6 @@ pub(crate) struct Daemon {
     agents: Agents,
     store: Store,
     git: Git,
-    /// Held while a worktree is made, so that no two starts make the same branch.
-    making: tokio::sync::Mutex<()>,
     /// Held while a thread joins it and while the list is taken, so that a client that asks for the list is told
     /// of every thread, as it stands or as it joins.
     threads: Mutex<HashMap<ThreadId, Served>>,
@@ -99,8 +97,7 @@ impl Daemon {
             let agent = constructor(Path::new(&stored.thread.folder), stored.kept.take());
             threads.insert(id, Served::new(Thread::start(stored, store.clone(), agent, list.clone()), &git));
         }
-        let making = tokio::sync::Mutex::new(());
-        Ok(Self { agents, store, git, making, threads: Mutex::new(threads), list })
+        Ok(Self { agents, store, git, threads: Mutex::new(threads), list })
     }
 
     /// Starts a thread on the agent registered as `agent`, or on the first registered if `agent` is `None`, working
@@ -123,9 +120,7 @@ impl Daemon {
         let folder = resolve_folder(folder)?;
         let made = match worktree {
             Some(NewWorktree { branch }) => {
-                let _making = self.making.lock().await;
-                let worktrees = self.store.worktrees();
-                Some(self.git.make_worktree(Path::new(&folder), branch.as_deref(), worktrees).await?)
+                Some(self.git.make_worktree(Path::new(&folder), branch.as_deref(), self.store.worktrees()).await?)
             }
             None => None,
         };
@@ -139,13 +134,11 @@ impl Daemon {
         let stored = match created.map_err(io::Error::other).flatten() {
             Ok(stored) => stored,
             Err(error) => {
-                let mut why = format!("the daemon cannot keep a new thread: {error}");
-                if let Some(made) = &made
-                    && let Err(left) = self.git.unmake(Path::new(&folder), &made.worktree).await
-                {
-                    why = format!("{why}, and {left}");
-                }
-                return Err(why);
+                let why = format!("the daemon cannot keep a new thread: {error}");
+                return Err(match &made {
+                    Some(made) => self.git.undone(Path::new(&folder), &made.worktree, why).await,
+                    None => why,
+                });
             }
         };
         let (id, agent) = (stored.thread.id, constructor(Path::new(&path), None));
@@ -167,6 +160,11 @@ impl Daemon {
         let served = threads.get(&id)?;
         served.head.read();
         Some(served.thread.clone())
+    }
+
+    /// Asks where the folder of the thread `id` stands now, for a client that shows it again, if there is one.
+    pub(crate) fn look(&self, id: ThreadId) -> Option<()> {
+        self.lock().get(&id).map(|served| served.head.read())
     }
 
     /// Asks where each thread's folder stands now, for a client that has begun to follow the list.
