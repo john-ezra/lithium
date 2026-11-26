@@ -56,6 +56,9 @@ pub enum Step {
     TurnEnded(Result<(), String>),
     /// The adapter failed, for the reason given in words for the user, and is ending.
     AdapterFailed(String),
+    /// The turn is of a Claude Code that Null Code does not follow, for the reason given in words for the user, and
+    /// the adapter is to be ended before Claude answers.
+    Unfollowable(String),
     /// Part of a message was passed over.
     Skipped(Passed),
 }
@@ -352,8 +355,13 @@ impl Translator {
         }
         self.taken |= !named.is_empty() && self.of_this_turn(&named);
         match message {
-            Message::System { subtype, session_id: Some(session) } if subtype == "init" => {
-                steps.push(Step::Session(session));
+            Message::System { subtype, session_id, claude_code_version } if subtype == "init" => {
+                if let Some(session) = session_id {
+                    steps.push(Step::Session(session));
+                }
+                if let Err(why) = followed(claude_code_version.as_deref()) {
+                    steps.push(Step::Unfollowable(why));
+                }
             }
             Message::StreamEvent { event, parent_tool_use_id: None } => self.stream(event, &mut steps),
             Message::Assistant { message, parent_tool_use_id: None } => self.whole(message, &mut steps),
@@ -524,6 +532,8 @@ enum Message {
     System {
         subtype: String,
         session_id: Option<String>,
+        #[serde(default, deserialize_with = "lenient")]
+        claude_code_version: Option<String>,
     },
     StreamEvent {
         event: StreamEvent,
@@ -577,6 +587,36 @@ fn outcome(subtype: &str, is_error: bool, result: Option<String>, errors: Vec<St
     } else {
         Err(format!("Claude ended the turn early ({subtype})."))
     }
+}
+
+/// The first Claude Code that names, in the result of each turn it ends, well or not, the message the turn answered,
+/// which is how Null Code tells when the turn ends. The Agent SDK's declarations, whose version 0.3.N bundles Claude
+/// Code 2.1.N, first carry `user_message_uuid` on a successful result in 0.3.216, and on a failed one, which must
+/// end its turn too, in 0.3.246. Results have been seen named by 2.1.282 and 2.1.332.
+const NAMES_ITS_TURNS: &str = "2.1.246";
+
+/// What a turn's failure says of a Claude Code that gives no version that reads as one.
+const NO_VERSION: &str = "this Claude Code gives no version that Null Code can read";
+
+/// Whether Null Code follows a turn of the Claude Code of version `found`, or else why not, in words for the user.
+fn followed(found: Option<&str>) -> Result<(), String> {
+    let needed = dotted(NAMES_ITS_TURNS).expect("the version needed is dotted numbers");
+    let found = match found.and_then(|version| Some((version, dotted(version)?))) {
+        Some((_, numbers)) if numbers >= needed => return Ok(()),
+        Some((version, _)) => format!("this is Claude Code {version}"),
+        None => NO_VERSION.to_owned(),
+    };
+    Err(format!(
+        "Null Code follows only Claude Code {NAMES_ITS_TURNS} or later, which names the message each turn answers, \
+         and {found}. Null Code could tell only once Claude Code had begun the turn, after any message it answers had \
+         been sent, so it stopped Claude Code before it answered."
+    ))
+}
+
+/// The numbers of `version`, which are dotted, or `None` if it is not that.
+fn dotted(version: &str) -> Option<Vec<u64>> {
+    let number = |part: &str| part.bytes().all(|digit| digit.is_ascii_digit()).then(|| part.parse().ok()).flatten();
+    version.split('.').map(number).collect()
 }
 
 /// The messages a line names, by the identifiers they were sent with: a line of a turn names those the turn
@@ -1408,6 +1448,39 @@ mod tests {
         for (line, said) in unknown {
             let Between::Skipped(what) = between(line) else { panic!("{line} is not passed over") };
             assert!(what.starts_with(said) && !what.contains("new_thing"), "{line}: {what}");
+        }
+    }
+
+    /// A turn is followed only if the line that begins it gives the version of a Claude Code that names the message
+    /// each turn answers, as dotted numbers, compared number by number.
+    #[test]
+    fn a_turn_is_followed_only_if_claude_code_gives_a_version_that_names_its_turns() {
+        let begun = |version: Option<serde_json::Value>| {
+            let mut init = json!({"type": "system", "subtype": "init"});
+            if let Some(version) = version {
+                init["claude_code_version"] = version;
+            }
+            init.to_string()
+        };
+        for followed in ["2.1.246", "2.1.332", "2.1.1000", "2.2.0", "3.0", "10.0.0"] {
+            let steps = Translator::default().read(&begun(Some(json!(followed)))).unwrap();
+            assert_eq!(steps, [], "{followed}");
+        }
+        let older = ["2.1.245", "2.1.216", "2.0.999", "1.9.300", "2.1"];
+        let unreadable = [json!("2.1.x"), json!(""), json!("2..300"), json!("v2.1.300"), json!(2.1), json!(null)];
+        let cases = older
+            .map(|version| (Some(json!(version)), format!("this is Claude Code {version}")))
+            .into_iter()
+            .chain(unreadable.map(|version| (Some(version), NO_VERSION.to_owned())))
+            .chain([(None, NO_VERSION.to_owned())]);
+        for (version, found) in cases {
+            let steps = Translator::default().read(&begun(version.clone())).unwrap();
+            let [Step::Unfollowable(why)] = &steps[..] else { panic!("{version:?} is followed: {steps:?}") };
+            assert!(
+                why.contains(&format!(", and {found}."))
+                    && why.contains(&format!("only Claude Code {NAMES_ITS_TURNS} or later")),
+                "{version:?}: {why}"
+            );
         }
     }
 

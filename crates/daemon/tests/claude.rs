@@ -91,6 +91,14 @@ fn conversation(thread: &Thread) -> Vec<(ItemKind, &str, bool)> {
 /// Claude echoes it.
 const MESSAGE_UUID: &str = "MESSAGE-UUID";
 
+/// The version of the Claude Code these tests stand in for, one that names the message each turn answers.
+const CLAUDE_CODE: &str = "2.1.332";
+
+/// The line with which Claude Code begins a turn in session `s`.
+fn init() -> Value {
+    json!({"type": "system", "subtype": "init", "session_id": "s", "claude_code_version": CLAUDE_CODE})
+}
+
 /// `lines`, which the daemon sent, without the identifiers it sent its messages with.
 fn without_ids(lines: &[Value]) -> Vec<Value> {
     let mut lines = lines.to_vec();
@@ -192,11 +200,15 @@ impl Recording {
                         Some(uuid) => frame.unwrap().replace(uuid.as_str(), MESSAGE_UUID),
                         None => frame.unwrap().to_owned(),
                     };
-                    // Each of these turns answers the message just sent, and the Claude Code the daemon now drives
-                    // names that message in the turn's result; the versions recorded here are older than that.
+                    // Each of these turns answers the message just sent, and the Claude Code the daemon follows names
+                    // that message in the turn's result, and says it is of a version that does; the versions
+                    // recorded here are older than that.
                     let mut line: Value = serde_json::from_str(&frame).unwrap();
                     if line["type"] == "result" && line.get("user_message_uuid").is_none() {
                         frame = named(line.take()).to_string();
+                    } else if line["type"] == "system" && line["subtype"] == "init" {
+                        line["claude_code_version"] = json!(CLAUDE_CODE);
+                        frame = line.to_string();
                     }
                     let turns = recording.processes.last_mut().unwrap();
                     turns.last_mut().unwrap().push(frame);
@@ -562,7 +574,7 @@ async fn a_recorded_request_the_user_denies_fails_the_call_and_claude_carries_on
 fn partial() -> Vec<String> {
     let event = |event: Value| json!({"type": "stream_event", "parent_tool_use_id": null, "event": event});
     [
-        json!({"type": "system", "subtype": "init", "session_id": "s"}),
+        init(),
         event(json!({"type": "message_start", "message": {"id": "m"}})),
         event(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})),
         event(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Partial"}})),
@@ -972,7 +984,7 @@ async fn a_long_tool_result_is_kept_once_in_a_content_file_that_each_call_return
     let read = |id: &str| json!({"type": "tool_use", "id": id, "name": "Read", "input": {"file_path": "/long.txt"}});
     let result = |id: &str| json!({"type": "tool_result", "tool_use_id": id, "content": long});
     let turn = [
-        json!({"type": "system", "subtype": "init", "session_id": "s"}),
+        init(),
         json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "m", "content": [read("a"), read("b")]}}),
         json!({"type": "user", "parent_tool_use_id": null, "message": {"content": [result("a"), result("b")]}}),
         json!({"type": "result", "subtype": "success", "is_error": false, "result": ""}),
@@ -1001,7 +1013,9 @@ async fn a_long_tool_result_is_kept_once_in_a_content_file_that_each_call_return
 /// first reply, naming the message as Claude does. Its first launch stops as its second argument says: `dies` exits partway through the reply;
 /// `complains` does too, having first written more to its stderr than the daemon keeps; `exits` exits once it has
 /// replied, having already stopped reading; `swallows` takes its second message and exits without a word;
-/// `hangs` stops partway through the reply and then neither reads nor writes again. The rest start a process that
+/// `hangs` stops partway through the reply and then neither reads nor writes again; `outdated` answers as a Claude Code
+/// too old to name the message would, and `unversioned` as one that gives no version, and each then waits for the
+/// next message. The rest start a process that
 /// would outlive them, and write their own id, which is their group's, and that process's to the file named by the
 /// first argument with `.child` after it, then stop partway through the reply: `strands` hangs and `abandons` exits,
 /// its process writing to the file named with `.asked` whether the stand-in was still unreaped when the process was
@@ -1085,7 +1099,13 @@ while read -r message; do
         fi
         started "$own"
     fi
-    printf '{"type":"system","subtype":"init","session_id":"session-1","user_message_uuids":["%s"]}\n' "$uuid"
+    if first outdated || first unversioned; then
+        version=; if first outdated; then version='"claude_code_version":"2.1.245",'; fi
+        printf '{"type":"system","subtype":"init",%s"session_id":"session-1"}\n' "$version"
+        printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"Partial reply"}'
+        continue
+    fi
+    printf '{"type":"system","subtype":"init","claude_code_version":"2.1.332","session_id":"session-1","user_message_uuids":["%s"]}\n' "$uuid"
     printf '{"type":"stream_event","parent_tool_use_id":null,"user_message_uuid":"%s","event":{"type":"message_start","message":{"id":"m"}}}\n' "$uuid"
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Partial"}}}'
@@ -1194,12 +1214,49 @@ async fn a_message_an_adapter_took_before_stopping_unanswered_fails_its_turn_and
     assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
 }
 
+/// Null Code follows only a Claude Code that names the message each turn answers, as no turn of one that does not
+/// could be seen to end. It can tell only from the line that begins the turn, once the message has been sent, so the
+/// turn fails at once and says so, the adapter is ended, and the next message goes to a new one, which resumes the
+/// session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claude_code_that_does_not_name_its_turns_fails_the_turn_at_once_and_the_next_message_starts_another() {
+    let found = [
+        ("outdated", "this is Claude Code 2.1.245"),
+        ("unversioned", "this Claude Code gives no version that Null Code can read"),
+    ];
+    for (first, found) in found {
+        let conversing = through_processes(first, &["First", "Second"]);
+        let (thread, options_given, sent) =
+            tokio::time::timeout(Duration::from_secs(10), conversing).await.expect("a turn never ended");
+
+        let why = format!(
+            "Null Code follows only Claude Code 2.1.246 or later, which names the message each turn answers, and \
+             {found}. Null Code could tell only once Claude Code had begun the turn, after any message it answers had \
+             been sent, so it stopped Claude Code before it answered."
+        );
+        assert_eq!(
+            conversation(&thread),
+            [
+                (UserMessage, "First", false),
+                (Failure, why.as_str(), false),
+                (UserMessage, "Second", false),
+                (AssistantText, "Partial reply", false),
+            ],
+            "when Claude Code is {first}"
+        );
+        assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
+        assert_eq!(sent, ["First", "Second"], "not each message was sent once");
+    }
+}
+
 /// The lines of a turn in session `s` that answers the message last sent with `text`, sent whole: as Claude
 /// writes them, the line that begins the turn and its result name the message.
 fn reply(text: &str) -> Vec<String> {
     let message = json!({"id": text, "content": [{"type": "text", "text": text}]});
+    let mut begun = init();
+    begun["user_message_uuids"] = json!([MESSAGE_UUID]);
     [
-        json!({"type": "system", "subtype": "init", "session_id": "s", "user_message_uuids": [MESSAGE_UUID]}),
+        begun,
         json!({"type": "assistant", "parent_tool_use_id": null, "message": message}),
         named(json!({"type": "result", "subtype": "success", "is_error": false, "result": text})),
     ]
@@ -1336,7 +1393,7 @@ fn notified(summary: &str) -> String {
 
 /// The lines of a turn Claude starts by itself in session `s`, saying `text`, if anything, and ending as `result`.
 fn own_turn(text: Option<&str>, mut result: Value) -> Vec<String> {
-    let mut lines = vec![json!({"type": "system", "subtype": "init", "session_id": "s"}).to_string()];
+    let mut lines = vec![init().to_string()];
     if let Some(text) = text {
         lines.push(reply(text)[1].clone());
     }
@@ -1444,7 +1501,7 @@ async fn a_message_sent_as_claude_starts_a_turn_by_itself_is_answered_by_its_own
 /// What they show is in the message's turn, and their results end nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_turn_ends_only_at_the_result_that_names_its_message() {
-    let begins = json!({"type": "system", "subtype": "init", "session_id": "s"}).to_string();
+    let begins = init().to_string();
     let plain = || json!({"type": "result", "subtype": "success", "is_error": false, "result": "Mine"});
     let others = [
         own_turn(Some("Mine"), succeeded()),
@@ -1479,7 +1536,7 @@ async fn a_message_turn_ends_only_at_the_result_that_names_its_message() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resumed_session_that_re_runs_an_earlier_turn_first_ends_the_message_turn_only_at_its_own_result() {
     let rerun = [
-        json!({"type": "system", "subtype": "init", "session_id": "s"}).to_string(),
+        init().to_string(),
         unnamed_reply("Earlier"),
         json!({"type": "result", "subtype": "success", "is_error": false, "result": "Earlier",
             "resume_reason": "interrupted_turn"})
@@ -1754,10 +1811,7 @@ async fn a_turn_claude_starts_by_itself_ends_only_at_a_result_of_its_own() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_claude_starts_by_itself_asks_permission_and_hears_the_answer() {
     let mut first = reply("One");
-    first.extend([
-        notified("Command \"Wait\" completed"),
-        json!({"type": "system", "subtype": "init", "session_id": "s"}).to_string(),
-    ]);
+    first.extend([notified("Command \"Wait\" completed"), init().to_string()]);
     first.push(
         json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "m", "content": [
             {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "ls"}}

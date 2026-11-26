@@ -338,12 +338,13 @@ impl ClaudeAgent {
                             let _ = adapter.send(&denial(id, UNASKABLE)).await;
                         }
                         self.adapter = Some(adapter);
-                        let taken = translator.taken();
-                        return outcome.map_err(|why| Unfinished { why: TurnFailed(why), taken, nameless: None });
+                        return outcome.map_err(|why| Unfinished::Failed(TurnFailed(why)));
                     }
                     Step::AdapterFailed(reason) => {
                         return Err(Unfinished::stopped(adapter.stopped(Some(reason)).await, &translator));
                     }
+                    // Dropped, the adapter is ended.
+                    Step::Unfollowable(why) => return Err(Unfinished::Failed(TurnFailed(why))),
                     Step::Skipped(what) => eprintln!("nullcoded: skipped {what} from Claude's adapter"),
                 }
             }
@@ -360,12 +361,13 @@ async fn attach(turn: &mut Turn, item: &OpenItem, media_type: &str, content: Vec
     }
 }
 
-/// A turn that ended before Claude ended it well: why, whether Claude had said it took the message, and what Claude
-/// Code said of a failure of its own, in a result that names no message, before its adapter stopped.
-struct Unfinished {
-    why: TurnFailed,
-    taken: bool,
-    nameless: Option<NamelessFailure>,
+/// A turn that ended before Claude ended it well.
+enum Unfinished {
+    /// Claude ended it as failed, or Null Code would not follow it, for this reason, which is the whole of it.
+    Failed(TurnFailed),
+    /// Its adapter stopped first: why, as the adapter says, whether Claude had said it took the message, and what
+    /// Claude Code said of a failure of its own, in a result that names no message, before the adapter stopped.
+    Stopped { why: TurnFailed, taken: bool, nameless: Option<NamelessFailure> },
 }
 
 /// How a turn fails when its adapter stopped after it was sent the message and before Claude said it took it.
@@ -379,24 +381,36 @@ const REFUSED: &str = "Claude Code did not start, so this message did not reach 
 impl Unfinished {
     /// A turn whose adapter stopped, as its adapter says `why`, once `translator` had read what it wrote.
     fn stopped(why: String, translator: &Translator) -> Self {
-        Self { why: TurnFailed(why), taken: translator.taken(), nameless: translator.nameless_failure().cloned() }
+        let (taken, nameless) = (translator.taken(), translator.nameless_failure().cloned());
+        Self::Stopped { why: TurnFailed(why), taken, nameless }
     }
 
-    /// Why the turn failed, in words for the user, its adapter having been `kept` from the turn before or not.
-    /// What Claude Code said of its own failure says more than how its adapter stopped.
+    /// Why the turn, which answers the user's message, failed, in words for the user, its adapter having been `kept`
+    /// from the turn before or not. What Claude Code said of its own failure says more than how its adapter stopped.
     fn reason(self, kept: bool) -> TurnFailed {
-        if let Some(NamelessFailure { reason, refused }) = self.nameless {
-            return TurnFailed(match (refused, self.taken) {
+        let (why, taken, nameless) = match self {
+            Self::Failed(why) => return why,
+            Self::Stopped { why, taken, nameless } => (why, taken, nameless),
+        };
+        if let Some(NamelessFailure { reason, refused }) = nameless {
+            return TurnFailed(match (refused, taken) {
                 (true, _) => format!("{REFUSED}\n\n{reason}"),
                 (false, true) => reason,
                 (false, false) => format!("{UNANSWERED}\n\n{reason}"),
             });
         }
-        match (self.taken, kept) {
-            (true, _) => self.why,
+        match (taken, kept) {
+            (true, _) => why,
             // What a kept adapter says of why it stopped may be about the turn before.
             (false, true) => TurnFailed(UNANSWERED.to_owned()),
-            (false, false) => TurnFailed(format!("{UNANSWERED}\n\n{}", self.why.0)),
+            (false, false) => TurnFailed(format!("{UNANSWERED}\n\n{}", why.0)),
+        }
+    }
+
+    /// Why the turn, which Claude started by itself and so answers no message, failed, in words for the user.
+    fn why(self) -> TurnFailed {
+        match self {
+            Self::Failed(why) | Self::Stopped { why, .. } => why,
         }
     }
 }
@@ -411,7 +425,7 @@ impl Agent for ClaudeAgent {
                 let Some(adapter) = self.adapter.take() else {
                     return Ok(());
                 };
-                return self.follow(adapter, turn, None).await.map_err(|unfinished| unfinished.why);
+                return self.follow(adapter, turn, None).await.map_err(Unfinished::why);
             };
             let uuid = message_uuid(turn.thread(), turn.opening());
             let message = json!({
