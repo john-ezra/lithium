@@ -1362,6 +1362,34 @@ async fn an_agy_process_that_dies_mid_turn_fails_the_turn_with_its_stderr_and_ta
     assert!(gone(started(&out).child).await, "what agy started outlived it");
 }
 
+/// An `agy` that takes the user's interrupt and says nothing more is ended, with what it started, once Antigravity
+/// has had its time to stop, and the next message goes to a new `agy`, which this stand-in cannot resume the session
+/// in.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agy_that_does_not_stop_when_interrupted_is_ended_with_what_it_started_and_the_next_goes_to_a_new_one() {
+    let path = SocketPath::new();
+    let out = path.0.with_file_name("started");
+    client::start_daemon(&path, agents(&stand_in("hangs", &out)));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
+    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
+    let started = started(&out);
+
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+    let (child_gone, agy_gone) = (gone(started.child).await, gone(started.group).await);
+    client.exchange(&mut thread, "Second").await;
+
+    let stopped_late = "You interrupted this turn. The agent had not stopped 5 seconds after being asked, so the \
+                        daemon ended the turn without it, and is stopping the agent.";
+    assert_eq!(
+        conversation(&thread)[2..],
+        [(Interruption, stopped_late, false), (UserMessage, "Second", false), (Failure, LOST, false)]
+    );
+    assert!(child_gone && agy_gone, "agy or what it started outlived the interrupted turn");
+    assert!(out.with_extension("asked").exists(), "agy was not asked to end");
+}
+
 /// Set for the copy of a test whose daemon's stderr the test reads.
 const LOGGING: &str = "NULLCODE_TEST_LOGGING";
 
