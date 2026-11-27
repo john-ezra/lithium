@@ -281,7 +281,7 @@ pub(super) mod tests {
     use crate::store::Store;
     use crate::store::tests::TestDirectory;
     use nullcode_protocol::SendId;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     thread_local! {
         /// Each directory this thread has synced, as it was listed once synced.
@@ -289,11 +289,17 @@ pub(super) mod tests {
         /// The directory whose syncs on this thread fail, if one does.
         pub(in crate::store) static FAILING: std::cell::RefCell<Option<PathBuf>> =
             const { std::cell::RefCell::new(None) };
+        /// Whether that directory, once a sync of it fails, lets nothing more be made in it or removed from it.
+        pub(in crate::store) static SEALED_ON_FAILING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// Whether syncing `directory` is to fail on this thread.
     pub(super) fn failing(directory: &Path) -> bool {
-        FAILING.with_borrow(|failing| failing.as_deref() == Some(directory))
+        let failing = FAILING.with_borrow(|failing| failing.as_deref() == Some(directory));
+        if failing && SEALED_ON_FAILING.get() {
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        failing
     }
 
     /// `directory`, and the names of what it holds, in order.
@@ -390,7 +396,6 @@ pub(super) mod tests {
     /// a later keep to trust.
     #[test]
     fn content_whose_directory_cannot_be_synced_is_not_left_under_its_name() {
-        use std::os::unix::fs::PermissionsExt;
         let directory = TestDirectory::new();
         let (store, thread) = keeping(&directory);
         let content = directory.0.join("content");

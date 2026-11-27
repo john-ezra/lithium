@@ -174,8 +174,8 @@ impl Daemon {
 
     /// Starts a thread on the agent registered as `agent`, or on the first registered if `agent` is `None`, working
     /// in `folder`, or with `worktree` in a new worktree of the repository `folder` is in, unless the start its
-    /// client named `send_id` started one the daemon still has, or is under way, when it is a start sent again,
-    /// answered as the first is. The error says, for the user, why there is none, and then there is no new worktree or
+    /// client named `send_id` started one the daemon still has, the one of lowest id should several carry its name, or
+    /// is under way, when it is a start sent again, answered as the first is. The error says, for the user, why there is none, and then there is no new worktree or
     /// branch either, and the start, sent again, is carried out afresh. Must be called inside a Tokio runtime.
     pub(crate) async fn start(
         &self,
@@ -190,10 +190,12 @@ impl Daemon {
                 let threads = self.lock();
                 // A thread deleted stays in the table a moment after the list is told it left, and is passed over, as
                 // a start of it sent after that moment finds none.
-                let started = threads.values().find(|served| {
+                // More than one carries it only where a power cut brought back a thread whose deletion the disk had
+                // yet to keep, or a file was copied by hand; the first is the start's.
+                let started = threads.iter().filter(|(_, served)| {
                     served.thread.started_by() == Some(send_id) && served.thread.hold_summary().is_some()
                 });
-                if let Some(served) = started {
+                if let Some((_, served)) = started.min_by_key(|(id, _)| id.0) {
                     return Ok(served.thread.clone());
                 }
                 match starting.get(&send_id) {
@@ -673,6 +675,30 @@ mod tests {
 
         assert_ne!(again.id(), first.id(), "the start sent again was given the thread being deleted");
         assert!(again.subscribe().is_some(), "the thread started again cannot be followed");
+    }
+
+    /// Thread files carrying one start's identifier, as a power cut may leave by bringing back a thread whose deletion
+    /// the disk had yet to keep after the start, sent again, was carried out afresh, are each loaded as the thread it
+    /// is, and the start sent again is answered with the first of them, the lowest id, every time.
+    #[test]
+    fn a_start_that_several_threads_carry_is_answered_with_the_first() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let send_id = SendId::new().unwrap();
+        let store = Store::open(&directory.0).unwrap();
+        for _ in 0..6 {
+            store.create("test", "/", None, send_id).unwrap();
+        }
+        store.close();
+        drop(store);
+        let (daemon, _store, folder) = testing(&directory, || Box::new(TestAgent::default()));
+
+        let listed = daemon.list().0.len();
+        let again = runtime.block_on(daemon.start(send_id, None, &folder, None)).unwrap();
+
+        assert_eq!(listed, 6, "a thread file carrying a start another carries was not loaded");
+        assert_eq!(again.id(), ThreadId(1), "the start sent again was answered with a later thread");
     }
 
     /// Two starts of one identifier, the second sent while the first is still being made, are answered with the one

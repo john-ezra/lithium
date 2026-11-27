@@ -111,8 +111,8 @@ pub enum ClientMessage {
     /// [`DaemonMessage::List`], or [`DaemonMessage::Deleted`], or with [`DaemonMessage::Refused`]. With `worktree`,
     /// the thread works in a new worktree of the repository `folder` is in, which the daemon makes for it, and a start
     /// that cannot make one is refused, leaving nothing behind. A start whose `send_id` started a thread the daemon
-    /// still has, or one under way, is answered as that start is, with that thread as it stands then, and starts
-    /// nothing; one whose start was refused, or whose thread has been deleted, is carried out afresh, as is one whose
+    /// still has, the one of lowest id should several carry it, or one under way, is answered as that start is, with
+    /// that thread as it stands then, and starts nothing; one whose start was refused, or whose thread has been deleted, is carried out afresh, as is one whose
     /// thread is deleted before the daemon answers it. On a connection that follows the thread already, the answer
     /// takes the place of what came of the thread before it, as a [`DaemonMessage::Snapshot`] does, and the thread's
     /// events go on after it, once each.

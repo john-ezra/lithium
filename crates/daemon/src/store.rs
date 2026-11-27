@@ -351,7 +351,7 @@ impl Store {
 
     /// Starts a new, empty thread answered by the agent registered as `agent`, working in `folder`, which is in
     /// `worktree` if the daemon made one for it, with an id no thread has had, for the start its client named
-    /// `send_id`.
+    /// `send_id`. The error says why none was started, and then no file of it is read as a thread.
     pub(crate) fn create(
         &self,
         agent: &str,
@@ -380,18 +380,28 @@ impl Store {
                 worktree: worktree.cloned(),
                 send_id: Some(send_id),
             };
-            // The thread is used only once its file is on disk, so it is never recorded into a file that is lost.
-            let written = (&file).write_all(&encode(&header)).and_then(|()| file.sync_all());
-            let made = written.and_then(|()| sync_directory(&self.0.threads)).and_then(|()| file.metadata());
-            let metadata = match made {
+            let line = encode(&header);
+            let metadata = match file.metadata().and_then(|metadata| (&file).write_all(&line).map(|()| metadata)) {
                 Ok(metadata) => metadata,
                 Err(error) => {
-                    // The file holds nothing yet but a header that may be cut short.
+                    // Without its header whole the file is no thread, which the daemon, starting, says of it and
+                    // leaves it, whether or not it goes.
                     let _ = std::fs::remove_file(&path);
                     return Err(error);
                 }
             };
-            let (file_id, whole) = (FileId::of(&metadata), encode(&header).len() as u64);
+            // The thread is used only once its file is on disk, so that it is never recorded into a file that is
+            // lost, unless the file cannot be taken back: with its header whole it is the thread whenever it is read,
+            // so it is the thread this start made, and a start sent again finds it rather than make another.
+            if let Err(error) = file.sync_all().and_then(|()| sync_directory(&self.0.threads)) {
+                let Err(removal) = std::fs::remove_file(&path) else { return Err(error) };
+                eprintln!(
+                    "nullcoded: thread {} is started though the disk may not keep its file, which cannot be removed \
+                     ({removal}): {error}",
+                    id.0
+                );
+            }
+            let (file_id, whole) = (FileId::of(&metadata), line.len() as u64);
             let file = ThreadFile { path, file: Arc::new(file), file_id, length: whole, whole };
             self.0.content.begin(id);
             return Ok(StoredThread {
@@ -1512,6 +1522,33 @@ pub(crate) mod tests {
 
         assert!(refused.contains("replaced by another"), "the deletion does not say why it was refused: {refused}");
         assert_eq!(std::fs::read_to_string(directory.thread_file(1)).unwrap(), header(1, VERSION));
+    }
+
+    /// A new thread's file that the disk may not keep, as when its directory cannot be synced, and that cannot be taken
+    /// back is the thread started, since its header is whole and the daemon, starting, reads it as the thread: the
+    /// start is not refused, to be sent again and make a second file with its identifier, and the thread it is is the
+    /// one the next daemon loads.
+    #[test]
+    fn a_new_threads_file_that_cannot_be_taken_back_is_the_thread_started() {
+        let directory = TestDirectory::new();
+        let store = started(&directory);
+        let threads = directory.0.join("threads");
+        let send_id = SendId::new().unwrap();
+        content::tests::FAILING.set(Some(threads.clone()));
+        content::tests::SEALED_ON_FAILING.set(true);
+        let created = store.create("test", "/", None, send_id).map(|stored| stored.thread.id);
+        content::tests::FAILING.set(None);
+        content::tests::SEALED_ON_FAILING.set(false);
+        std::fs::set_permissions(&threads, std::fs::Permissions::from_mode(0o700)).unwrap();
+        store.close();
+        drop(store);
+        let mut loaded = Vec::new();
+        Store::open(&directory.0).unwrap().load_threads(|thread| loaded.push(thread.unwrap().thread)).unwrap();
+
+        let started: Vec<ThreadId> =
+            loaded.iter().filter(|thread| thread.started_by == Some(send_id)).map(|thread| thread.id).collect();
+        assert_eq!(created.ok(), Some(ThreadId(1)));
+        assert_eq!(started, [ThreadId(1)]);
     }
 
     /// A deletion whose thread's removal the disk may not keep, as when its directory cannot be synced, removes no
