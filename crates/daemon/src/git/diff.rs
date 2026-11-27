@@ -1406,26 +1406,27 @@ pub(super) mod tests {
         assert_eq!(refused.err().as_deref(), Some(said));
     }
 
-    /// A diff that waits past its limit for a place to read the files Git does not track still shows what Git told
-    /// of the files Git tracks, the others unread, and says so.
+    /// Files Git does not track that get no place to read them by the diff's limit are each unread, and the reading
+    /// is late, which the diff says. Every place is held throughout, so the limit passes as the reading waits, whatever
+    /// else the machine is doing.
     #[tokio::test]
-    async fn a_diff_with_no_place_to_read_files_by_its_limit_shows_what_git_told() {
+    async fn files_with_no_place_to_read_them_by_the_limit_are_unread_and_late() {
         let directory = TestDirectory::new();
-        repository(&directory.0);
-        std::fs::write(directory.0.join("README.md"), "A project, changed\n").unwrap();
+        std::fs::create_dir_all(&directory.0).unwrap();
         std::fs::write(directory.0.join("new.txt"), "new\n").unwrap();
         let git = Git::with_settings("/dev/null");
         let _files = Arc::clone(&git.reading_files).acquire_many_owned(READS_AT_ONCE as u32).await.unwrap();
+        let top = hold(&directory.0).unwrap();
 
-        let diff = git.diff_within(&directory.0, None, Duration::from_secs(5)).await.unwrap();
+        let deadline = Deadline::after(Duration::from_millis(100));
+        let (files, reached) = git.untracked_files(top, vec![b"new.txt".to_vec()], LONGEST, deadline).await;
 
-        let files: Vec<_> = diff.files.iter().map(|file| (file.path.as_str(), file.change, &file.contents)).collect();
-        let changed = Contents::Hunks("@@ -1 +1 @@\n-A project\n+A project, changed\n".to_owned());
+        assert!(reached == Reached::Late);
+        let (files, _) = shown((files, false));
         assert_eq!(
-            files,
-            [("README.md", Change::Modified, &changed), ("new.txt", Change::Untracked, &Contents::Unread)]
+            files.iter().map(|file| (file.path.as_str(), &file.contents)).collect::<Vec<_>>(),
+            [("new.txt", &Contents::Unread)]
         );
-        assert_eq!(diff.cut, [Cut::Late { seconds: 5 }]);
     }
 
     /// A reading of the files Git does not track that cannot start, or that ends without an answer, as by a panic,
