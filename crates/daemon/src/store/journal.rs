@@ -229,15 +229,18 @@ impl Shared {
         open.files.release(open.key);
     }
 
-    /// Writes what the journal holds back, syncs its file to disk if the journal has changed it since it was last
-    /// synced, opening it again for that if it was closed, and ends its recording, closing the file. Returns whether
-    /// the disk has every change the journal recorded.
-    pub(super) fn close(&self) -> bool {
+    /// Ends the journal's recording, once a write it has under way has ended, after which only [`Self::save`] writes
+    /// to its file, opens it, or closes it. The wait is short: a write holds the journal only to open its file, which
+    /// waits on nothing, and to cut and append to a regular file, which the system finishes or fails.
+    pub(super) fn stop(&self) {
+        lock(&self.0).closed = true;
+    }
+
+    /// Writes what the stopped journal holds back, syncs its file to disk if the journal has changed it since it was
+    /// last synced, opening it again for that if it was closed, and closes the file. Returns whether the disk has
+    /// every change the journal recorded.
+    pub(super) fn save(&self) -> bool {
         let mut open = lock(&self.0);
-        if open.closed {
-            return true;
-        }
-        open.closed = true;
         open.end_run();
         let written = open.write_pending();
         if open.unsynced {
@@ -401,7 +404,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::fs::File;
     use std::io::{self, Write};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -756,30 +759,68 @@ mod tests {
         assert_eq!(stopped, Some(false), "the stop waited on the pipe, or said it synced the file");
     }
 
-    /// A thread file opened again, which counts, by its path, how many times it is synced to disk.
-    struct Counted {
-        file: File,
-        path: std::path::PathBuf,
-        syncs: Syncs,
+    /// What has been done to the thread files the store opened again, in order, each with its path.
+    type Log = Arc<Mutex<Vec<(Done, PathBuf)>>>;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Done {
+        Opened,
+        Appended,
+        Synced,
     }
 
-    /// How many times each thread file opened again has been synced, by its path.
-    type Syncs = Arc<Mutex<std::collections::BTreeMap<std::path::PathBuf, usize>>>;
+    /// A write held inside its append: it says it has begun, and goes on once let go.
+    struct Held {
+        begun: std::sync::mpsc::Sender<()>,
+        go: std::sync::mpsc::Receiver<()>,
+    }
 
-    impl Target for Counted {
+    /// A thread file opened again, which notes in its log what is done to it, and whose first append is held, if a
+    /// hold was put on it.
+    struct Watched {
+        file: File,
+        path: PathBuf,
+        log: Log,
+        held: Mutex<Option<Held>>,
+    }
+
+    impl Target for Watched {
         fn cut(&self, length: u64) -> io::Result<()> {
             self.file.cut(length)
         }
 
         fn append(&self, bytes: &[u8]) -> Result<(), Unwritten> {
-            self.file.append(bytes)
+            if let Some(held) = self.held.lock().unwrap().take() {
+                held.begun.send(()).unwrap();
+                held.go.recv().unwrap();
+            }
+            self.file.append(bytes)?;
+            self.log.lock().unwrap().push((Done::Appended, self.path.clone()));
+            Ok(())
         }
 
         fn sync(&self) -> io::Result<()> {
             self.file.sync()?;
-            *self.syncs.lock().unwrap().entry(self.path.clone()).or_default() += 1;
+            self.log.lock().unwrap().push((Done::Synced, self.path.clone()));
             Ok(())
         }
+    }
+
+    /// A set of at most `most` open files, each opened again watched, noting in `log`, and the first opened at the
+    /// path of `held` holding its first append.
+    fn watched(most: usize, log: &Log, held: Option<(PathBuf, Held)>) -> OpenFiles {
+        let (log, held) = (log.clone(), Mutex::new(held));
+        OpenFiles::new(most).standing_in(Box::new(move |file, path| {
+            log.lock().unwrap().push((Done::Opened, path.to_owned()));
+            let mut held = held.lock().unwrap();
+            let hold = held.take_if(|(at, _)| at == path).map(|(_, hold)| hold);
+            Arc::new(Watched { file, path: path.to_owned(), log: log.clone(), held: Mutex::new(hold) })
+        }))
+    }
+
+    /// How many times `log` says `done` was done to the file at `path`.
+    fn times(log: &Log, done: Done, path: &Path) -> usize {
+        log.lock().unwrap().iter().filter(|entry| **entry == (done, path.to_owned())).count()
     }
 
     /// Closing the store syncs every thread file this daemon has changed since it was last synced, once, opening
@@ -788,12 +829,8 @@ mod tests {
     #[tokio::test]
     async fn closing_the_store_syncs_each_file_it_changed_though_closed_and_no_other() {
         let directory = TestDirectory::new();
-        let syncs = Syncs::default();
-        let files = OpenFiles::new(1).standing_in(Box::new({
-            let syncs = syncs.clone();
-            move |file, path| Arc::new(Counted { file, path: path.to_owned(), syncs: syncs.clone() })
-        }));
-        let store = Store::open_with(&directory.0, files).unwrap();
+        let log = Log::default();
+        let store = Store::open_with(&directory.0, watched(1, &log, None)).unwrap();
         std::fs::write(directory.thread_file(1), header(1, VERSION)).unwrap();
         let _unchanged_and_closed = store.resume(store.load(ThreadId(1)).unwrap()).journal;
         let changed: Vec<Journal> = (0..4).map(|_| store.create("test", "/").unwrap().journal).collect();
@@ -804,13 +841,121 @@ mod tests {
 
         let saved = store.close();
 
-        let expected: Vec<_> = (2..=5).map(|id| (directory.thread_file(id), 1)).collect();
-        assert_eq!(syncs.lock().unwrap().clone().into_iter().collect::<Vec<_>>(), expected);
+        let synced: Vec<_> = (1..=5).map(|id| times(&log, Done::Synced, &directory.thread_file(id))).collect();
+        assert_eq!(synced, [0, 1, 1, 1, 1], "how many times each of threads 1 to 5 was synced");
         assert!(!open_synced.load(Ordering::SeqCst), "a file left as it was, and open, was synced");
         assert!(saved, "the store did not say the disk has every change");
         for id in 2..=5 {
             assert_eq!(directory.changes(id), [r#"{"type":"turn_completed"}"#]);
         }
+    }
+
+    /// Every descriptor this process may still open, each held open until the files are dropped.
+    fn exhaust() -> Vec<File> {
+        let mut held = Vec::new();
+        loop {
+            match File::open("/dev/null") {
+                Ok(file) => held.push(file),
+                Err(error) if error.raw_os_error() == Some(libc::EMFILE) => return held,
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+
+    /// Whether this is the process of its own that the test `test` of this module runs alone in, for one that uses up
+    /// what the whole process may have. In any other, runs the test there, failing if it fails, and returns false.
+    fn alone_in_a_process(test: &str) -> bool {
+        const ALONE: &str = "NULLCODE_TEST_ALONE";
+        // The harness names a test by its path within the crate.
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_, module)| module);
+        let name = format!("{module}::{test}");
+        if std::env::var_os(ALONE).is_some_and(|alone| *alone == *name) {
+            return true;
+        }
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name.as_str(), "--exact", "--nocapture", "--test-threads", "1"])
+            .env(ALONE, &name)
+            .output()
+            .unwrap();
+        let output = [run.stdout, run.stderr].concat();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&output));
+        assert!(String::from_utf8_lossy(&output).contains("1 passed"), "the test did not run alone");
+        false
+    }
+
+    /// Lets this process have at most 64 files open.
+    fn limit_open_files() {
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: both calls only read and change this process's own limit, from a value valid for it.
+        unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0, "{}", io::Error::last_os_error());
+            limit.rlim_cur = limit.rlim_cur.min(64);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0, "{}", io::Error::last_os_error());
+        }
+    }
+
+    /// Once the store begins to close, no write opens a thread's file, writes to it, or closes one to make room, so
+    /// what the close found open stays open until it is saved, and the close needs no descriptor to spare. A write
+    /// under way as the close begins ends whole before its file is synced, and a change after it is refused.
+    #[test]
+    fn a_write_under_way_as_the_store_closes_ends_before_the_save_and_none_begins_after() {
+        if !alone_in_a_process("a_write_under_way_as_the_store_closes_ends_before_the_save_and_none_begins_after") {
+            return;
+        }
+        limit_open_files();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let ((begun, has_begun), (let_go, go)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        let (log, held) = (Log::default(), Held { begun, go });
+        let store = Store::open_with(&directory.0, watched(2, &log, Some((directory.thread_file(3), held)))).unwrap();
+        let [closed, open, under_way] = [(); 3].map(|_| Arc::new(store.create("test", "/").unwrap().journal));
+        // Each writes once, opening its file again, so that the first's file is the one closed to make room as the
+        // third writes, and the third's write is held inside its append.
+        closed.record(&waiting(0, "Closed"));
+        open.record(&waiting(0, "Open"));
+        let writing = std::thread::spawn({
+            let (under_way, runtime) = (under_way.clone(), runtime.handle().clone());
+            move || {
+                let _entered = runtime.enter();
+                under_way.record(&waiting(0, "Under way"))
+            }
+        });
+        has_begun.recv().unwrap();
+        let exhausted = exhaust();
+
+        let closing = std::thread::spawn({
+            let store = store.clone();
+            move || store.close()
+        });
+        // The journals stop in the order they were made, so the second refusing a change means the close has begun,
+        // and waits on the write under way in the third.
+        let (mut probes, began) = (0, std::time::Instant::now());
+        while open.record(&waiting(probes + 1, "Probe")) {
+            probes += 1;
+            assert!(began.elapsed() < Duration::from_secs(5), "the store went on taking changes as it closed");
+        }
+        let refused = !closed.record(&waiting(1, "Refused"));
+        let opened_while_closing = times(&log, Done::Opened, &directory.thread_file(1));
+        let_go.send(()).unwrap();
+        let recorded = writing.join().unwrap();
+        let saved = closing.join().unwrap();
+        drop(exhausted);
+
+        assert!(saved, "the close did not save every change");
+        assert!(recorded, "the write under way as the close began was refused");
+        assert!(refused, "a change to a thread whose file was closed was taken as the store closed");
+        assert_eq!(opened_while_closing, 1, "a change opened a closed file again as the store closed");
+        let synced: Vec<_> = (1..=3).map(|id| times(&log, Done::Synced, &directory.thread_file(id))).collect();
+        assert_eq!(synced, [1, 1, 1], "how many times each of threads 1 to 3 was synced");
+        let third = directory.thread_file(3);
+        let third: Vec<_> =
+            log.lock().unwrap().iter().filter(|(_, path)| *path == third).map(|(done, _)| *done).collect();
+        assert_eq!(third, [Done::Opened, Done::Appended, Done::Synced], "what was done to the third thread's file");
+        assert_eq!(directory.changes(1), [waiting_line(0, "Closed")]);
+        let probed = (1..=probes).map(|n| waiting_line(n, "Probe"));
+        assert_eq!(directory.changes(2), [waiting_line(0, "Open")].into_iter().chain(probed).collect::<Vec<_>>());
+        assert_eq!(directory.changes(3), [waiting_line(0, "Under way")]);
     }
 
     /// A write that failed waits to be tried again, and the file it failed on may be closed meanwhile. Trying again

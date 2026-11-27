@@ -10,6 +10,7 @@ use nullcoded::{Adapter, Agents, Claude, REPLY, TestAgent};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -126,10 +127,6 @@ impl Exhausted {
             }
         }
     }
-
-    fn free(&mut self, count: usize) {
-        self.0.truncate(self.0.len() - count);
-    }
 }
 
 /// The `claude` program the daemon is told to drive, which no test runs.
@@ -170,10 +167,9 @@ fn reading_a_long_file() -> Claude {
 }
 
 /// Running out of descriptors for another reason than the threads' files, as when many clients connect, costs only
-/// what needed one: a client that connects while none is free is not served, a thread is not started, a message to a thread whose
-/// file is closed waits unanswered, an adapter does not start, and an output is not kept, each saying why in
-/// words for the user, and the daemon goes on serving, greeting the next client and catching every file up once
-/// descriptors are free again.
+/// what needed one: a thread is not started, a message to a thread whose file is closed waits unanswered, an adapter
+/// does not start, and an output is not kept, each saying why in words for the user, and the daemon goes on serving,
+/// catching every file up once descriptors are free again.
 #[test]
 fn running_out_of_descriptors_fails_only_what_needed_one_and_says_why_and_the_daemon_serves_on() {
     let _alone = limit_open_files();
@@ -204,32 +200,13 @@ fn running_out_of_descriptors_fails_only_what_needed_one_and_says_why_and_the_da
     let (closed, spawning, scripted) = (ThreadId(1), ThreadId(LIMIT / 4 + 5), ThreadId(LIMIT / 4 + 6));
 
     let run = Run::start(&path, agents());
-    let (greeted_early, refused, threads, listed) = run.block_on(async {
+    let (refused, threads, listed) = run.block_on(async {
         let mut client = Client::join(&path.0).await;
         let mut threads = Vec::new();
         for id in [closed, spawning, scripted] {
             threads.push(client.open(id).await);
         }
-        let mut exhausted = Exhausted::new();
-
-        // One descriptor is enough for a client to connect, and none is left for the daemon to accept it with. Linux
-        // keeps the client waiting to be accepted and macOS drops it, which the client may see as it connects or as it
-        // reads, so none of these is being greeted. The client is kept to the end, since Linux would accept it once a
-        // descriptor is free, and its closing would free one whenever the daemon came to it.
-        exhausted.free(1);
-        let mut early = UnixStream::connect(&path.0).await.ok();
-        let greeted_early = match &mut early {
-            Some(early) => {
-                let mut greeting = [0; 1];
-                let read = tokio::time::timeout(Duration::from_millis(500), early.read(&mut greeting)).await;
-                matches!(read, Ok(Ok(read)) if read > 0)
-            }
-            None => false,
-        };
-        // Enough for the next client's end and the daemon's ends of both.
-        exhausted.free(3);
-        let mut late = Client::join(&path.0).await;
-        exhausted.again();
+        let exhausted = Exhausted::new();
 
         client.send(ClientMessage::Start { agent: Some("test".to_owned()), folder: temp_folder() }).await;
         let refused = match client.message().await {
@@ -240,15 +217,14 @@ fn running_out_of_descriptors_fails_only_what_needed_one_and_says_why_and_the_da
             client.exchange(thread, text).await;
         }
 
-        drop((exhausted, early));
+        drop(exhausted);
         client.exchange(&mut threads[0], "Saved").await;
-        let listed = late.list().await.len();
-        (greeted_early, refused, threads, listed)
+        let listed = Client::join(&path.0).await.list().await.len();
+        (refused, threads, listed)
     });
     run.stop();
     let reloaded = Run::start(&path, agents()).block_on(async { Client::join(&path.0).await.open(closed).await });
 
-    assert!(!greeted_early, "the daemon greeted a client it had no descriptor to accept");
     assert!(refused.contains("Too many open files"), "the start does not say why it was refused: {refused}");
     let because = |thread: &Thread| {
         let failure = thread.items.iter().find(|item| item.kind == ItemKind::Failure);
@@ -268,6 +244,102 @@ fn running_out_of_descriptors_fails_only_what_needed_one_and_says_why_and_the_da
     assert_eq!(answered, [(ItemKind::UserMessage, "Saved"), (ItemKind::AssistantText, REPLY)]);
     assert_eq!(listed, (LIMIT / 4 + 6) as usize, "the daemon stopped serving its threads");
     assert_eq!(reloaded, threads[0], "the file of the thread it could not save did not catch up");
+}
+
+/// The most files the daemon run by itself may have open, few enough for its clients to use them all up.
+const DAEMON_LIMIT: libc::rlim_t = 32;
+
+/// A client that connects while the daemon has no descriptor to accept it with is not served, and the daemon says so
+/// and stays up, greeting the next client once descriptors are free. This runs the daemon itself, with a limit of its
+/// own that its clients use up, so that its log shows that accepting failed for want of a descriptor. Linux keeps such
+/// a client waiting and macOS drops it, and both say so in the daemon's log.
+#[test]
+fn a_client_the_daemon_has_no_descriptor_to_accept_is_not_served_and_the_next_one_is() {
+    let _alone = limit_open_files();
+    let path = SocketPath::new();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_nullcoded"));
+    command
+        .env("NULLCODE_STATE_DIR", path.state())
+        .env("NULLCODE_SOCKET", &path.0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    // SAFETY: between the fork and the exec the closure makes only the two calls, which allocate nothing, and change
+    // only the new process's own limit.
+    unsafe {
+        command.pre_exec(|| {
+            let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            limit.rlim_cur = DAEMON_LIMIT;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut daemon = Daemon(command.spawn().unwrap());
+    let (said, mut log) = tokio::sync::mpsc::unbounded_channel();
+    let stderr = daemon.0.stderr.take().unwrap();
+    std::thread::spawn(move || {
+        for line in io::BufRead::lines(io::BufReader::new(stderr)) {
+            if said.send(line.unwrap()).is_err() {
+                return;
+            }
+        }
+    });
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let exchange = async {
+        while !log.recv().await.expect("the daemon ended").starts_with("nullcoded: listening at") {}
+        // Each client the daemon greets holds one of its descriptors, until a client connects that it has none for.
+        let mut served = Vec::new();
+        let failed = 'connecting: loop {
+            assert!(served.len() < DAEMON_LIMIT as usize, "the daemon greeted more clients than it may have files");
+            let client = UnixStream::connect(&path.0).await;
+            // A client macOS drops may see so as it connects or as it reads, and is not greeted either way.
+            let greeted = async move {
+                let mut client = client.ok()?;
+                matches!(client.read(&mut [0]).await, Ok(1)).then_some(client)
+            };
+            tokio::pin!(greeted);
+            let mut ungreeted = false;
+            loop {
+                tokio::select! {
+                    client = &mut greeted, if !ungreeted => match client {
+                        Some(client) => {
+                            served.push(client);
+                            continue 'connecting;
+                        }
+                        None => ungreeted = true,
+                    },
+                    line = log.recv() => {
+                        let line = line.expect("the daemon ended");
+                        if line.starts_with("nullcoded: accepting a client failed") {
+                            break 'connecting line;
+                        }
+                    }
+                }
+            }
+        };
+        // Enough for the next client and the one the daemon could not accept, which Linux kept waiting.
+        served.truncate(served.len() - 3);
+        let greeted = Client::join(&path.0).await.list().await.is_empty();
+        (failed, greeted)
+    };
+    // Bounds only a daemon that never says it could not accept a client; nothing waits on time passing.
+    let (failed, greeted) = runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(30), exchange).await })
+        .expect("the daemon neither greeted a client nor said it could not accept one");
+    // SAFETY: kill takes integers and touches no memory, and the daemon is this test's child, not yet reaped.
+    unsafe { libc::kill(daemon.0.id() as libc::pid_t, libc::SIGTERM) };
+    let ended = daemon.0.wait().unwrap();
+    let rest: Vec<String> = std::iter::from_fn(|| log.blocking_recv()).collect();
+
+    assert!(failed.contains("Too many open files"), "accepting failed for another reason: {failed}");
+    assert!(greeted, "the next client was not served the daemon's empty list");
+    assert!(ended.success(), "the daemon did not stop cleanly: {rest:?}");
+    assert_eq!(rest.last().map(String::as_str), Some("nullcoded: stopped"), "the rest of the log: {rest:?}");
 }
 
 /// The daemon's own process, which ends with the test however the test ends, showing its log if the test failed.

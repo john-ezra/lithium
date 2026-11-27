@@ -207,15 +207,21 @@ impl Store {
 
     /// Writes what every thread the store has opened holds back, whether or not the thread is still held, and waits
     /// until the disk has every thread's file, syncing each this daemon has changed since it was last synced, and
-    /// closes them. Nothing more is written afterwards. Another daemon may open the directory once every clone of the
+    /// closes them. A change recorded before the close began is written whole before its file is synced; one
+    /// recorded after is refused, and nothing more is written afterwards. Another daemon may open the directory once every clone of the
     /// store is gone. Returns whether the disk has every change the store recorded; each it lacks is said on stderr.
     pub fn close(&self) -> bool {
         let mut open = self.0.open.write().expect("the store's state is consistent");
         let journals = std::mem::take(&mut *self.0.journals.lock().expect("the list of journals is consistent"));
+        // Every journal stops before any is saved, so that from here on nothing but the saving opens, writes, or
+        // closes a thread's file, and which files are open stays as it is read next.
+        for journal in &journals {
+            journal.stop();
+        }
         // Those whose files are open close first, so that each frees a descriptor for one of the rest to sync with,
         // and the store needs none to spare however many it holds open.
         let (open_first, closed): (Vec<_>, Vec<_>) = journals.into_iter().partition(journal::Shared::is_open);
-        let saved = open_first.iter().chain(&closed).fold(true, |saved, journal| journal.close() & saved);
+        let saved = open_first.iter().chain(&closed).fold(true, |saved, journal| journal.save() & saved);
         *open = false;
         saved
     }
