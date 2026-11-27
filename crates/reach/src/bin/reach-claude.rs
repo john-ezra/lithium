@@ -4,9 +4,9 @@
 //! turn the daemon follows, by what the message says, as [`nullcode_reach::stand_in`] lists: a turn that calls a tool
 //! once the user allows it, or reports that the user refused it; one that runs until the user interrupts it; and one
 //! that replies, in a new session or, started with `--resume`, in the one it resumes. Each turn begins with the
-//! `init` that begins a turn and ends with the result that names the message. It answers the SDK's `initialize` as
-//! done, and ends when its input does. Anything else the SDK sends, or anything it sends in another shape than Claude
-//! Code takes, ends it failing, so that the turn, and the check, fail.
+//! `init` that begins a turn and names the message it takes up, and ends with the result that names the message it
+//! answers. It answers the SDK's `initialize` as done, and ends when its input does. Anything else the SDK sends, or
+//! anything it sends in another shape than Claude Code takes, ends it failing, so that the turn, and the check, fail.
 
 use std::process::ExitCode;
 
@@ -113,11 +113,15 @@ impl StandIn {
     /// The turn that answers the user's `message`.
     fn turn(&mut self, message: &Value) -> Result<(), String> {
         let (text, answered) = user_message(message)?;
-        // The version the SDK at its locked version bundles, which names the message each turn answers, as the
-        // daemon requires.
-        self.write(
-            json!({"type": "system", "subtype": "init", "claude_code_version": "2.1.332", "session_id": SESSION}),
-        )?;
+        // The version the SDK at its locked version bundles, which names the message a turn takes up in its `init`,
+        // as the daemon requires to open the message's turn, and the message it answers in its result.
+        self.write(json!({
+            "type": "system",
+            "subtype": "init",
+            "claude_code_version": "2.1.332",
+            "session_id": SESSION,
+            "user_message_uuids": [answered],
+        }))?;
         match text.as_str() {
             CALL_A_TOOL => self.call_a_tool(answered),
             WAIT => self.wait(answered),

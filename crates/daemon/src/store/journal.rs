@@ -1,5 +1,5 @@
 use super::open_files::OpenFiles;
-use super::{Change, Kept};
+use super::{Change, HandedOver, Kept};
 use nullcode_protocol::{ItemId, ThreadEvent, encode};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Write};
@@ -203,9 +203,50 @@ impl Journal {
         true
     }
 
+    /// Records that the daemon is handing the waiting message `message` to the thread's agent, in its place among the
+    /// changes, once the file has it, or else says why not: the store has closed, or writing the file failed, which
+    /// leaves nothing of the hand-over to be written later. Must be called inside a Tokio runtime.
+    pub(crate) fn hand_over(&self, message: ItemId) -> Result<(), String> {
+        let mut open = lock(&self.0);
+        if open.closed {
+            return Err("the daemon is stopping".to_owned());
+        }
+        open.end_run();
+        let line = encode(&Change::HandedOver(HandedOver { message }));
+        open.pending.extend(&line);
+        catch_up(&Arc::downgrade(&self.0), &mut open);
+        if open.pending.is_empty() {
+            return Ok(());
+        }
+        // Still whole in what is pending, as only lines that landed whole leave it, and last.
+        let unwritten = open.pending.len() - line.len();
+        open.pending.truncate(unwritten);
+        let why = open.behind.clone().expect("a write that failed says why");
+        if open.pending.is_empty() {
+            open.behind = None;
+        }
+        Err(why)
+    }
+
+    /// Whether the store has closed, after which nothing is recorded.
+    pub(crate) fn closed(&self) -> bool {
+        lock(&self.0).closed
+    }
+
     /// Why changes clients have seen are missing from the file, if they are: how writing it last failed.
+    #[cfg(test)]
     pub(crate) fn behind(&self) -> Option<String> {
         lock(&self.0).behind.clone()
+    }
+
+    /// Why changes clients have seen are missing from the file, if they still are once the journal has tried to write
+    /// them now. Must be called inside a Tokio runtime.
+    pub(crate) fn behind_now(&self) -> Option<String> {
+        let mut open = lock(&self.0);
+        if !open.closed {
+            catch_up(&Arc::downgrade(&self.0), &mut open);
+        }
+        open.behind.clone()
     }
 }
 
@@ -395,11 +436,11 @@ fn lock(open: &Mutex<Open>) -> MutexGuard<'_, Open> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{COMBINE_FOR, FileId, Journal, Target, ThreadFile, Unwritten};
     use crate::store::open_files::OpenFiles;
     use crate::store::tests::{TestDirectory, header, held_open};
-    use crate::store::{LoadedThread, Store, VERSION};
+    use crate::store::{LoadedThread, Store, StoredThread, VERSION};
     use nullcode_protocol::{ItemId, ItemKind, Thread, ThreadEvent, ThreadId};
     use std::collections::VecDeque;
     use std::fs::File;
@@ -410,7 +451,9 @@ mod tests {
     use std::time::Duration;
 
     /// How one write to a [`Failing`] file goes wrong.
-    enum Fault {
+    #[derive(Clone, Copy)]
+    pub(crate) enum Fault {
+        Succeeds,
         Refused,
         /// The first so many bytes land, and the rest do not.
         CutShort(usize),
@@ -420,9 +463,12 @@ mod tests {
     /// when it is synced to disk.
     struct Failing {
         file: File,
-        faults: Mutex<VecDeque<Fault>>,
+        faults: Faults,
         synced: Arc<AtomicBool>,
     }
+
+    /// How a [`Failing`] file's next writes go wrong, in order, to which more may be added as it is written.
+    pub(crate) type Faults = Arc<Mutex<VecDeque<Fault>>>;
 
     impl Target for Failing {
         fn cut(&self, length: u64) -> io::Result<()> {
@@ -433,7 +479,7 @@ mod tests {
             let full = || io::Error::other("no space left");
             let fault = self.faults.lock().unwrap().pop_front();
             match fault {
-                None => self.file.append(bytes),
+                None | Some(Fault::Succeeds) => self.file.append(bytes),
                 Some(Fault::Refused) => Err(Unwritten { landed: 0, error: full() }),
                 Some(Fault::CutShort(landed)) => {
                     let landed = landed.min(bytes.len());
@@ -458,16 +504,31 @@ mod tests {
         id: u64,
         faults: Vec<Fault>,
     ) -> (Journal, Arc<AtomicBool>) {
+        let (stored, synced) = failing_file(directory, store, id, Arc::new(Mutex::new(faults.into())));
+        (stored.journal, synced)
+    }
+
+    /// A new thread `id` as the store keeps it, over a file whose writes go wrong as `faults` say.
+    pub(crate) fn failing_thread(directory: &TestDirectory, store: &Store, id: u64, faults: Faults) -> StoredThread {
+        failing_file(directory, store, id, faults).0
+    }
+
+    fn failing_file(
+        directory: &TestDirectory,
+        store: &Store,
+        id: u64,
+        faults: Faults,
+    ) -> (StoredThread, Arc<AtomicBool>) {
         let path = directory.thread_file(id);
         std::fs::write(&path, header(id, VERSION)).unwrap();
         let file = File::options().append(true).open(&path).unwrap();
         let metadata = file.metadata().unwrap();
         let (file_id, whole) = (FileId::of(&metadata), metadata.len());
         let synced = Arc::new(AtomicBool::new(false));
-        let file = Arc::new(Failing { file, faults: Mutex::new(faults.into()), synced: synced.clone() });
+        let file = Arc::new(Failing { file, faults, synced: synced.clone() });
         let (thread, kept) = (Thread::new(ThreadId(id), "test", "/"), None);
         let file = ThreadFile { path, file, file_id, length: whole, whole };
-        (store.resume(LoadedThread { thread, next_item: 0, kept, file }).journal, synced)
+        (store.resume(LoadedThread { thread, next_item: 0, kept, handed: None, file }), synced)
     }
 
     /// The changes of one exchange whose items start at `first`, the reply streamed in `pieces`.
@@ -551,6 +612,53 @@ mod tests {
 
         // Read as a crash would leave the file, without closing the journal.
         assert_eq!(store.load(ThreadId(1)).unwrap().thread, replayed(&events[..1]));
+    }
+
+    /// A hand-over the file could not take is one the daemon never made, as the agent is never sent the message, so
+    /// nothing of it may reach the file later: not by the next change, nor as the store closes. Part of it that landed
+    /// is cut away before the next write, and, if none follows, is a torn last line, which loading passes over.
+    #[tokio::test]
+    async fn a_hand_over_the_file_could_not_take_never_reaches_it() {
+        for fault in [Fault::Refused, Fault::CutShort(10)] {
+            for changed_after in [false, true] {
+                let directory = TestDirectory::new();
+                let store = Store::open(&directory.0).unwrap();
+                let (journal, _) = failing_journal(&directory, &store, 1, vec![Fault::Succeeds, fault]);
+                let waiting = ThreadEvent::MessageWaiting { item: ItemId(0), text: "One".to_owned() };
+                journal.record(&waiting);
+
+                let handed = journal.hand_over(ItemId(0)).is_ok();
+                if changed_after {
+                    journal.record(&ThreadEvent::MessageWaiting { item: ItemId(1), text: "Two".to_owned() });
+                }
+                store.close();
+                drop(store);
+
+                assert!(!handed, "the hand-over was taken as written");
+                let stored = Store::open(&directory.0).unwrap().load(ThreadId(1)).unwrap();
+                assert_eq!(stored.handed, None, "a hand-over the file refused was read back");
+                let file = std::fs::read_to_string(directory.thread_file(1)).unwrap();
+                let whole = &file[..file.rfind('\n').map_or(0, |end| end + 1)];
+                assert!(!whole.contains("handed_over"), "the hand-over was written whole");
+            }
+        }
+    }
+
+    /// A hand-over the file could not take leaves nothing of itself behind, so the journal is behind afterwards only
+    /// if something else is still to be written.
+    #[tokio::test]
+    async fn a_hand_over_the_file_could_not_take_leaves_the_journal_behind_only_with_something_else_to_write() {
+        for (faults, behind) in [(vec![Fault::Succeeds, Fault::Refused], false), (vec![Fault::Refused; 2], true)] {
+            let directory = TestDirectory::new();
+            let store = Store::open(&directory.0).unwrap();
+            let (journal, _) = failing_journal(&directory, &store, 1, faults);
+            journal.record(&ThreadEvent::MessageWaiting { item: ItemId(0), text: "One".to_owned() });
+
+            let handed = journal.hand_over(ItemId(0));
+
+            assert!(handed.is_err(), "the hand-over was taken as written");
+            assert_eq!(journal.behind().is_some(), behind, "the journal says otherwise of whether it is behind");
+        }
     }
 
     /// The end of a turn is the last write before a thread sits idle, perhaps for hours, so a failure there must not
