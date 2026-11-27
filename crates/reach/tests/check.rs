@@ -469,6 +469,17 @@ fn a_held_call_fails_the_check_for_a_program_whose_own_rules_do_not_say_it_makes
     assert!(reported(&breaches, "only a program whose own rules say it makes this call"), "it passed: {breaches:#?}");
 }
 
+/// V8's threads, waiting on one another, now and then give up the processor.
+#[test]
+fn giving_up_the_processor_is_held() {
+    let probed = Probed::new("yield");
+
+    let (reached, _) = probed.run(&["call", &libc::SYS_sched_yield.to_string()]);
+
+    let yields = Reach::Held { call: "sched_yield", held: Held::Yields };
+    assert!(reached.contains(&yields), "it was not held: {reached:#?}");
+}
+
 #[test]
 fn a_terminals_request_of_what_is_not_a_terminal_fails_the_check() {
     let probed = Probed::new("not-a-terminal");

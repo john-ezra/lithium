@@ -81,6 +81,8 @@ pub enum Held {
     WorkingDirectory,
     /// Reading its own threads' scheduling policy and priority.
     Scheduling,
+    /// Giving up the processor to another thread, which reaches nothing.
+    Yields,
     /// Raising a signal at the thread that makes the call.
     SignalsItself,
     /// Setting the sizes of the buffers for sending and receiving of a socket it holds, which can only be of the
@@ -112,6 +114,7 @@ impl std::fmt::Display for Held {
             Self::SystemName => "reading the system's name and version",
             Self::WorkingDirectory => "reading where its working directory is",
             Self::Scheduling => "reading its own threads' scheduling",
+            Self::Yields => "giving up the processor to another thread",
             Self::SignalsItself => "raising a signal at the thread that makes the call",
             Self::SocketBuffers => "setting the sizes of a socket's buffers",
             Self::Renumbers => "giving a descriptor it holds another number",
@@ -344,6 +347,7 @@ calls! {
     SYS_uname => Only(SystemName, &Contained);
     SYS_getcwd => Only(WorkingDirectory, &Contained);
     SYS_sched_getparam | SYS_sched_getscheduler => Only(Scheduling, &OwnProcess { pid: 0 });
+    SYS_sched_yield => Only(Yields, &Contained);
     SYS_tgkill => Only(SignalsItself, &SignalsCallingThread { process: 0, thread: 1, signal: 2, signals: &[libc::SIGTERM] });
     SYS_setsockopt => Only(SocketBuffers, &Listed { argument: 1, what: "level", listed: &[], uses: SOCKET_LEVELS });
     #[cfg(target_arch = "x86_64")]

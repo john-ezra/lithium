@@ -157,6 +157,8 @@ impl Allowed {
                 // The scheduling of Node's threads, which glibc asks the kernel for the first time Node's runtime reads
                 // a thread's.
                 Held::Scheduling,
+                // The processor, which V8's threads now and then give up as they wait on one another.
+                Held::Yields,
                 // SIGTERM, which, as Node ends on the daemon's, the thread that took it raises at itself again with
                 // Node's own handling of it undone, to end as killed by it.
                 Held::SignalsItself,
