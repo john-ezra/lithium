@@ -6,8 +6,8 @@ mod repository;
 
 use client::{Client, HUNG, Run, SocketPath};
 use nullcode_protocol::{
-    Bytes, Change, ClientMessage, DaemonMessage, Hello, TerminalEvent, TerminalId, TerminalSession, TerminalSize,
-    ThreadEvent, ThreadId, decode, encode,
+    Bytes, Change, ClientMessage, DaemonMessage, Hello, SendId, TerminalEvent, TerminalId, TerminalSession,
+    TerminalSize, ThreadEvent, ThreadId, decode, encode,
 };
 use nullcoded::{Agents, TestAgent};
 use std::io::{self, BufRead, Write};
@@ -604,7 +604,12 @@ impl Connection {
     }
 
     fn thread(&mut self, folder: &str) -> ThreadId {
-        self.opened(&ClientMessage::Start { agent: Some("test".to_owned()), folder: folder.to_owned(), worktree: None })
+        self.opened(&ClientMessage::Start {
+            agent: Some("test".to_owned()),
+            folder: folder.to_owned(),
+            worktree: None,
+            send_id: SendId::new().unwrap(),
+        })
     }
 
     /// Takes what the daemon sends of the threads of `shown`, each into its own, until `until` holds of them all.

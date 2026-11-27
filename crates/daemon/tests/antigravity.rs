@@ -8,7 +8,7 @@ use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Thinking
 use agent_client_protocol_schema::v1::InitializeRequest;
 use client::{Client, Run, SocketPath, temp_folder};
 use nullcode_protocol::{
-    Answer, Attachment, ClientMessage, ItemId, ItemKind, ItemState, Limits, Request, Setting, Settings, Thread,
+    Answer, Attachment, ClientMessage, ItemId, ItemKind, ItemState, Limits, Request, SendId, Setting, Settings, Thread,
 };
 use nullcoded::{Adapter, Agents, Antigravity};
 use serde_json::{Value, json};
@@ -301,7 +301,7 @@ async fn a_recorded_interrupt_cancels_the_turn_in_antigravity_and_the_next_messa
     client::start_daemon(&path, agents(&antigravity));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
-    client.send(ClientMessage::Send { thread: thread.id, text: prompt }).await;
+    client.send(ClientMessage::Send { thread: thread.id, text: prompt, send_id: SendId::new().unwrap() }).await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "one\n")).await;
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
@@ -335,7 +335,7 @@ async fn replay_answering(answers: [Answer; 2]) -> Thread {
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
     for (turn, (prompt, answer)) in prompts.into_iter().zip(answers).enumerate() {
-        client.send(ClientMessage::Send { thread: thread.id, text: prompt }).await;
+        client.send(ClientMessage::Send { thread: thread.id, text: prompt, send_id: SendId::new().unwrap() }).await;
         let requests = |thread: &Thread| thread.items.iter().filter(|item| item.kind == PermissionRequest).count();
         client.follow_until(&mut thread, |thread| requests(thread) == turn + 1).await;
         let asked = thread.items.iter().rfind(|item| item.kind == PermissionRequest).unwrap().id;
@@ -811,7 +811,9 @@ async fn a_request_open_as_the_user_interrupts_is_answered_as_cancelled() {
     client::start_daemon(&path, agents(&antigravity));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
-    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
@@ -847,7 +849,9 @@ async fn a_request_with_no_option_for_the_users_answer_is_answered_as_cancelled(
     client::start_daemon(&path, agents(&antigravity));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
-    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
     let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().id;
     client.send(ClientMessage::Answer { thread: thread.id, item: asked, answer: Answer::Allow }).await;
@@ -924,7 +928,9 @@ async fn an_interrupt_written_only_in_part_as_the_turn_ends_is_written_whole_wit
     client::start_daemon(&path, agents(&antigravity));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
-    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
@@ -1023,7 +1029,9 @@ async fn a_request_shows_the_input_its_calls_updates_gave_or_else_says_none_was_
     client::start_daemon(&path, agents(&antigravity));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
-    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     for (count, answer) in [(1, Answer::Allow), (2, Answer::Deny)] {
         let requests = |thread: &Thread| thread.items.iter().filter(|item| item.kind == PermissionRequest).count();
         client.follow_until(&mut thread, |thread| requests(thread) == count).await;
@@ -1137,7 +1145,9 @@ async fn a_line_begun_between_turns_and_finished_as_the_next_turn_starts_is_not_
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
     client.exchange(&mut thread, "First").await;
-    client.send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     client.follow_until(&mut thread, |thread| thread.waiting.iter().any(|message| message.text == "Second")).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     go_on.notify_one();
@@ -1325,7 +1335,9 @@ fn agy_runs_in_the_threads_folder_and_a_daemon_that_stops_ends_it_and_what_it_st
     let running = Run::start(&path, agents(&antigravity));
     running.block_on(async {
         let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
-        client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+        client
+            .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+            .await;
         client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     });
     let started = started(&out);
@@ -1371,7 +1383,9 @@ async fn an_agy_that_does_not_stop_when_interrupted_is_ended_with_what_it_starte
     let out = path.0.with_file_name("started");
     client::start_daemon(&path, agents(&stand_in("hangs", &out)));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
-    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     let started = started(&out);
 
@@ -1435,7 +1449,9 @@ async fn a_message_is_answered_while_agy_writes_without_pause_between_turns() {
     // Long enough for the thread to be waiting for a message as the daemon reads the flood.
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    client.send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     let answered = |thread: &Thread| {
         let sent = thread.items.iter().any(|item| item.kind == UserMessage && item.text == "Second");
         sent && thread.running_turn.is_none() && thread.waiting.is_empty()

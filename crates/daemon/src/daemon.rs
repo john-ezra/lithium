@@ -2,15 +2,17 @@ use crate::account::Account;
 use crate::agent::{Agent, Constructor};
 use crate::git::Git;
 use crate::head::Heads;
-use crate::store::{Origin, Store};
+use crate::store::{Origin, Store, StoredThread};
 use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
-use nullcode_protocol::{Diff, NewWorktree, TerminalId, TerminalSession, TerminalSize, ThreadId, ThreadSummary};
+use nullcode_protocol::{
+    Diff, NewWorktree, SendId, TerminalId, TerminalSession, TerminalSize, ThreadId, ThreadSummary,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 /// The most changes to the list a client may fall behind by before it is sent the whole list again instead.
 const LIST_BACKLOG: usize = 1024;
@@ -58,6 +60,9 @@ pub(crate) struct Daemon {
     /// Held while a thread joins it and while the list is taken, so that a client that asks for the list is told
     /// of every thread, as it stands or as it joins.
     threads: Mutex<HashMap<ThreadId, Served>>,
+    /// The starts under way, by what their clients named them, each the one place its outcome comes to, so that a
+    /// start sent again while it is under way is answered with that outcome. Taken before `threads`, never after.
+    starting: Mutex<HashMap<SendId, Arc<Starting>>>,
     list: Listing,
     /// The account each agent's threads run under, by the agent's name, once a thread of it has started.
     accounts: Accounts,
@@ -91,6 +96,40 @@ pub(crate) enum Opened {
     Failed(String),
 }
 
+/// A start under way, where its outcome comes once it has one. One whose making ends without one, as a making that
+/// panics does, closes, once it is no longer under way.
+struct Starting(watch::Receiver<Option<Result<Arc<Thread>, String>>>);
+
+/// A start's making, which tells the start's outcome to those that wait on it, and has the start no longer under way
+/// however the making ends, a panic included, if the thread it made has not already, as it joined the table, before
+/// they hear of it.
+struct Ending<'a> {
+    daemon: &'a Daemon,
+    send_id: SendId,
+    under_way: &'a Arc<Starting>,
+    telling: watch::Sender<Option<Result<Arc<Thread>, String>>>,
+}
+
+impl Ending<'_> {
+    fn tell(self, outcome: &Result<Arc<Thread>, String>) {
+        self.telling.send_replace(Some(outcome.clone()));
+    }
+}
+
+impl Drop for Ending<'_> {
+    fn drop(&mut self) {
+        forget(&mut self.daemon.starting(), self.send_id, self.under_way);
+    }
+}
+
+/// Has the start named `send_id`, whose outcome `under_way` holds, no longer under way among `starting`, unless another
+/// of that name has taken its place there.
+fn forget(starting: &mut HashMap<SendId, Arc<Starting>>, send_id: SendId, under_way: &Arc<Starting>) {
+    if starting.get(&send_id).is_some_and(|other| Arc::ptr_eq(other, under_way)) {
+        starting.remove(&send_id);
+    }
+}
+
 /// A thread the daemon serves, what reads where its folder stands in Git, the commit the folder was at when the
 /// thread started, if Git could say, which what has changed in it is told from, and its terminal, if it has had one,
 /// which ends as it is dropped.
@@ -102,8 +141,18 @@ struct Served {
 }
 
 impl Served {
-    fn new(thread: Thread, started_at: Option<String>, git: &Git) -> Self {
-        let thread = Arc::new(thread);
+    /// The thread `stored` in `store`, answered by `agent`, as the daemon serves it, whether it has just made it or
+    /// found it on starting, telling `list` of its changes, run under the account of its agent's among `accounts`.
+    fn taken_up(
+        mut stored: StoredThread,
+        agent: Box<dyn Agent>,
+        store: &Store,
+        list: &Listing,
+        accounts: &Accounts,
+        git: &Git,
+    ) -> Self {
+        let (account, started_at) = (accounts.of(&stored.thread.agent, agent.as_ref()), stored.started_at.take());
+        let thread = Arc::new(Thread::start(stored, store.clone(), agent, list.clone(), account));
         Self { head: Heads::follow(&thread, git.clone()), thread, started_at, terminal: None }
     }
 }
@@ -134,11 +183,8 @@ impl Daemon {
                 return;
             };
             let mut stored = store.resume(loaded);
-            let (agent, started_at) =
-                (constructor(Path::new(&stored.thread.folder), stored.kept.take()), stored.started_at.take());
-            let account = accounts.of(&stored.thread.agent, agent.as_ref());
-            let thread = Thread::start(stored, store.clone(), agent, list.clone(), account);
-            threads.insert(id, Served::new(thread, started_at, &git));
+            let agent = constructor(Path::new(&stored.thread.folder), stored.kept.take());
+            threads.insert(id, Served::taken_up(stored, agent, &store, &list, &accounts, &git));
         })?;
         if let Some(why) = unknown {
             eprintln!(
@@ -146,15 +192,77 @@ impl Daemon {
                  content is removed until the daemon starts again: {why}"
             );
         }
-        Ok(Self { agents, store, git, terminals, threads: Mutex::new(threads), list, accounts })
+        Ok(Self {
+            agents,
+            store,
+            git,
+            terminals,
+            threads: Mutex::new(threads),
+            starting: Mutex::default(),
+            list,
+            accounts,
+        })
     }
 
     /// Starts a thread on the agent registered as `agent`, or on the first registered if `agent` is `None`, working
     /// in `folder`, or with `worktree` in a new worktree of the repository `folder` is in, and keeps the commit the
-    /// folder is at as it starts, if Git can say. The error says, for the user, why there is none, and then there is
-    /// no new worktree or branch either. Must be called inside a Tokio runtime.
+    /// folder is at as it starts, if Git can say, unless the start its client named `send_id` started one the daemon
+    /// still has, the one of lowest id should several carry its name, or is under way, when it is a start sent again,
+    /// answered as the first is. The error says, for the user, why there is none, and then there is no new worktree or
+    /// branch either, and the start, sent again, is carried out afresh. Must be called inside a Tokio runtime.
     pub(crate) async fn start(
         &self,
+        send_id: SendId,
+        agent: Option<&str>,
+        folder: &str,
+        worktree: Option<&NewWorktree>,
+    ) -> Result<Arc<Thread>, String> {
+        loop {
+            let (under_way, making) = {
+                let mut starting = self.starting();
+                let threads = self.lock();
+                // A thread deleted stays in the table a moment after the list is told it left, and is passed over, as
+                // a start of it sent after that moment finds none.
+                // More than one carries it only where a power cut brought back a thread whose deletion the disk had
+                // yet to keep, or a file was copied by hand; the first is the start's.
+                let started = threads.iter().filter(|(_, served)| {
+                    served.thread.started_by() == Some(send_id) && served.thread.hold_summary().is_some()
+                });
+                if let Some((_, served)) = started.min_by_key(|(id, _)| id.0) {
+                    return Ok(served.thread.clone());
+                }
+                match starting.get(&send_id) {
+                    Some(under_way) => (under_way.clone(), None),
+                    None => {
+                        let (telling, outcome) = watch::channel(None);
+                        let under_way = Arc::new(Starting(outcome));
+                        starting.insert(send_id, under_way.clone());
+                        (under_way, Some(telling))
+                    }
+                }
+            };
+            // Only the start that put its making among those under way makes it, and only while it is there.
+            if let Some(telling) = making {
+                let ending = Ending { daemon: self, send_id, under_way: &under_way, telling };
+                let outcome = self.make(send_id, &under_way, agent, folder, worktree).await;
+                ending.tell(&outcome);
+                return outcome;
+            }
+            let mut outcome = under_way.0.clone();
+            // A making that ended without an outcome is no longer under way, so the start goes back to find where it
+            // stands now.
+            if let Ok(told) = outcome.wait_for(Option::is_some).await {
+                return told.clone().expect("waited for an outcome");
+            }
+        }
+    }
+
+    /// Makes the thread a start named `send_id`, which `under_way` holds the outcome of, asks for, as
+    /// [`Self::start`] says, and has the start no longer under way in the moment the thread joins the table.
+    async fn make(
+        &self,
+        send_id: SendId,
+        under_way: &Arc<Starting>,
         agent: Option<&str>,
         folder: &str,
         worktree: Option<&NewWorktree>,
@@ -181,9 +289,11 @@ impl Daemon {
             }
             None => (folder.clone(), Origin { worktree: None, started_at: self.git.commit(Path::new(&folder)).await }),
         };
+        // Made before the thread's file is, so that a making that fails in the agent's own code leaves no thread.
+        let agent = constructor(Path::new(&path), None);
         let kept = path.clone();
-        let created = tokio::task::spawn_blocking(move || store.create(&name, &kept, &origin)).await;
-        let mut stored = match created.map_err(io::Error::other).flatten() {
+        let created = tokio::task::spawn_blocking(move || store.create(&name, &kept, &origin, send_id)).await;
+        let stored = match created.map_err(io::Error::other).flatten() {
             Ok(stored) => stored,
             Err(error) => {
                 let why = format!("the daemon cannot keep a new thread: {error}");
@@ -193,14 +303,14 @@ impl Daemon {
                 });
             }
         };
-        let (id, agent, started_at) = (stored.thread.id, constructor(Path::new(&path), None), stored.started_at.take());
-        let account = self.accounts.of(&stored.thread.agent, agent.as_ref());
+        let id = stored.thread.id;
+        let mut starting = self.starting();
         let mut threads = self.lock();
-        let thread = Thread::start(stored, self.store.clone(), agent, self.list.clone(), account);
-        let served = Served::new(thread, started_at, &self.git);
+        let served = Served::taken_up(stored, agent, &self.store, &self.list, &self.accounts, &self.git);
         served.head.read();
         let thread = served.thread.clone();
         threads.insert(id, served);
+        forget(&mut starting, send_id, under_way);
         Ok(thread)
     }
 
@@ -329,6 +439,11 @@ impl Daemon {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.threads.lock().expect("the thread table is consistent")
     }
+
+    fn starting(&self) -> MutexGuard<'_, HashMap<SendId, Arc<Starting>>> {
+        // Nothing panics while the lock is held, so it is never poisoned.
+        self.starting.lock().expect("the starts under way are consistent")
+    }
 }
 
 /// The folder at the absolute path `folder`, with every link resolved, so that a thread names its folder the same
@@ -366,6 +481,15 @@ mod tests {
         Terminals::with_shell(["/bin/false"])
     }
 
+    /// Returns once `holds` does, which it must within a few seconds, or else fails, saying `what` never came.
+    fn until(what: &str, holds: &dyn Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !holds() {
+            assert!(Instant::now() < deadline, "{what} never came");
+            std::thread::yield_now();
+        }
+    }
+
     /// A client that takes the list as a thread starts is told of that thread, in the list or after it, so that a
     /// list followed from any moment holds every thread there is.
     #[test]
@@ -389,7 +513,7 @@ mod tests {
                     }
                     taken
                 });
-                let started = runtime.block_on(daemon.start(None, folder, None)).unwrap().id();
+                let started = runtime.block_on(daemon.start(SendId::new().unwrap(), None, folder, None)).unwrap().id();
                 taking.store(false, Ordering::Relaxed);
                 (started, lister.join().unwrap())
             });
@@ -414,7 +538,7 @@ mod tests {
         {
             let store = Store::open(&directory.0).unwrap();
             for agent in ["gone", "test", "gone"] {
-                store.create(agent, "/", &Origin::default()).unwrap();
+                store.create(agent, "/", &Origin::default(), SendId::new().unwrap()).unwrap();
             }
             store.close();
         }
@@ -454,7 +578,8 @@ mod tests {
         let directory = TestDirectory::new();
         let agents = Agents::new().register("quiet", |_, _| -> Box<dyn Agent> { Box::new(Quiet) });
         let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), no_terminals()).unwrap();
-        let thread = runtime.block_on(daemon.start(None, directory.0.to_str().unwrap(), None)).unwrap();
+        let thread =
+            runtime.block_on(daemon.start(SendId::new().unwrap(), None, directory.0.to_str().unwrap(), None)).unwrap();
         // Each turn changes the thread to working and back to idle, in a window of a few instructions that lists
         // taken over and over, by several clients at once, meet in enough turns.
         const LISTERS: usize = 4;
@@ -474,7 +599,7 @@ mod tests {
                     })
                     .collect();
                 listing.wait();
-                thread.send(format!("message {turn}"));
+                thread.send(format!("message {turn}"), SendId::new().unwrap()).unwrap();
                 let ended = Instant::now() + Duration::from_secs(10);
                 while thread.hold_summary().unwrap().summary().state != ThreadState::Idle {
                     assert!(Instant::now() < ended, "turn {turn} did not end within ten seconds");
@@ -508,7 +633,9 @@ mod tests {
         for round in 0..500 {
             // A new thread's summaries each differ from the last: untitled and idle, working on its first message,
             // and idle under that message's title.
-            let thread = runtime.block_on(daemon.start(None, directory.0.to_str().unwrap(), None)).unwrap();
+            let thread = runtime
+                .block_on(daemon.start(SendId::new().unwrap(), None, directory.0.to_str().unwrap(), None))
+                .unwrap();
             let title = format!("message {round}");
             let (taking, listing) = (AtomicBool::new(true), Barrier::new(LISTERS + 1));
             let taken: Vec<_> = std::thread::scope(|scope| {
@@ -525,7 +652,7 @@ mod tests {
                     })
                     .collect();
                 listing.wait();
-                thread.send(title.clone());
+                thread.send(title.clone(), SendId::new().unwrap()).unwrap();
                 let ended = Instant::now() + Duration::from_secs(10);
                 while thread.hold_summary().unwrap().summary().state != ThreadState::Idle {
                     assert!(Instant::now() < ended, "round {round}: the turn did not end within ten seconds");
@@ -561,8 +688,8 @@ mod tests {
         let directory = TestDirectory::new();
         let (header, image) = {
             let store = Store::open(&directory.0).unwrap();
-            let first = store.create("test", "/", &Origin::default()).unwrap();
-            let second = store.create("test", "/", &Origin::default()).unwrap();
+            let first = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
+            let second = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
             let Attachment::Stored { sha256, .. } = store.keep(second.thread.id, "image/png", vec![7; 1000]).unwrap()
             else {
                 panic!("the image was not stored")
@@ -596,7 +723,7 @@ mod tests {
         let directory = TestDirectory::new();
         let image = {
             let store = Store::open(&directory.0).unwrap();
-            let thread = store.create("test", "/", &Origin::default()).unwrap();
+            let thread = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
             let Attachment::Stored { sha256, .. } = store.keep(thread.thread.id, "image/png", vec![7; 1000]).unwrap()
             else {
                 panic!("the image was not stored")
@@ -605,7 +732,7 @@ mod tests {
             drop(thread);
             directory.0.join("content").join(sha256.to_string())
         };
-        let waiting = ThreadEvent::MessageWaiting { item: ItemId(0), text: "First".to_owned() };
+        let waiting = ThreadEvent::MessageWaiting { item: ItemId(0), text: "First".to_owned(), send_id: None };
         let lines = [
             String::from_utf8(nullcode_protocol::encode(&waiting)).unwrap(),
             "{\"type\":\"handed_over\",\"message\":0}\n".to_owned(),
@@ -621,6 +748,172 @@ mod tests {
         let kinds: Vec<_> = thread.items.iter().map(|item| item.kind).collect();
         assert_eq!(kinds, [ItemKind::UserMessage, ItemKind::Failure], "the handed message's turn: {thread:?}");
         assert!(image.exists(), "content the thread refers to was swept");
+    }
+
+    /// A daemon serving the test agent, as each agent `made` makes it, from a store of its own in `directory`, and
+    /// that directory as a folder to start threads in.
+    fn testing(
+        directory: &TestDirectory,
+        made: impl Fn() -> Box<dyn Agent> + Send + Sync + 'static,
+    ) -> (Arc<Daemon>, Store, String) {
+        let store = Store::open(&directory.0).unwrap();
+        let agents = Agents::new().register("test", move |_, _| made());
+        let daemon = Arc::new(Daemon::open(store.clone(), agents, isolated(), no_terminals()).unwrap());
+        (daemon, store, directory.0.to_str().unwrap().to_owned())
+    }
+
+    /// A start sent again just after its thread was deleted, in the moment between the deletion's telling the list
+    /// and the daemon's letting go of the thread, finds no thread, as one sent once the daemon has let go does: it
+    /// starts another, which is not the one being deleted.
+    #[test]
+    fn a_start_sent_again_as_its_thread_is_being_deleted_starts_another() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let (daemon, store, folder) = testing(&directory, || Box::new(TestAgent::default()));
+        let send_id = SendId::new().unwrap();
+        let first = runtime.block_on(daemon.start(send_id, None, &folder, None)).unwrap();
+
+        // All that [`Daemon::delete`] does before it takes the thread out of the table.
+        runtime.block_on(first.delete(store)).unwrap();
+        let again = runtime.block_on(daemon.start(send_id, None, &folder, None)).unwrap();
+
+        assert_ne!(again.id(), first.id(), "the start sent again was given the thread being deleted");
+        assert!(again.subscribe().is_some(), "the thread started again cannot be followed");
+    }
+
+    /// Thread files carrying one start's identifier, as a power cut may leave by bringing back a thread whose deletion
+    /// the disk had yet to keep after the start, sent again, was carried out afresh, are each loaded as the thread it
+    /// is, and the start sent again is answered with the first of them, the lowest id, every time.
+    #[test]
+    fn a_start_that_several_threads_carry_is_answered_with_the_first() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let send_id = SendId::new().unwrap();
+        let store = Store::open(&directory.0).unwrap();
+        for _ in 0..6 {
+            store.create("test", "/", &Origin::default(), send_id).unwrap();
+        }
+        store.close();
+        drop(store);
+        let (daemon, _store, folder) = testing(&directory, || Box::new(TestAgent::default()));
+
+        let listed = daemon.list().0.len();
+        let again = runtime.block_on(daemon.start(send_id, None, &folder, None)).unwrap();
+
+        assert_eq!(listed, 6, "a thread file carrying a start another carries was not loaded");
+        assert_eq!(again.id(), ThreadId(1), "the start sent again was answered with a later thread");
+    }
+
+    /// Two starts of one identifier, the second sent while the first is still being made, are answered with the one
+    /// thread the first makes.
+    #[test]
+    fn a_start_sent_again_while_the_first_is_being_made_is_answered_with_the_thread_the_first_makes() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let (daemon, _store, folder) = testing(&directory, move || {
+            held.lock().unwrap().recv().unwrap();
+            Box::new(TestAgent::default())
+        });
+        let send_id = SendId::new().unwrap();
+        let start = || {
+            let (daemon, folder) = (daemon.clone(), folder.clone());
+            runtime.spawn(async move { daemon.start(send_id, None, &folder, None).await.map(|thread| thread.id()) })
+        };
+
+        let first = start();
+        let under_way = || daemon.starting().get(&send_id).map(Arc::strong_count);
+        // The start's own hold, and the table's.
+        until("the first making", &|| under_way() == Some(2));
+        let second = start();
+        until("the second waiting", &|| under_way() == Some(3));
+        release.send(()).unwrap();
+        let (first, second) = (runtime.block_on(first).unwrap(), runtime.block_on(second).unwrap());
+
+        assert_eq!(first, second, "two starts of one identifier were answered with two threads");
+        assert!(first.is_ok(), "{first:?}");
+        assert!(daemon.starting().is_empty(), "a start that ended is still under way");
+    }
+
+    /// A start that fails in the middle of its making, as one whose agent panics as it is made does, is no longer
+    /// under way however it ended: the daemon holds nothing of it, and the same start sent again is carried out.
+    #[test]
+    fn a_start_that_panicked_is_no_longer_under_way_and_is_carried_out_when_sent_again() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let first = AtomicBool::new(true);
+        let (daemon, _store, folder) = testing(&directory, move || {
+            assert!(!first.swap(false, Ordering::SeqCst), "the agent would not start");
+            Box::new(TestAgent::default())
+        });
+        let send_id = SendId::new().unwrap();
+
+        let panicked = runtime.block_on(runtime.spawn({
+            let (daemon, folder) = (daemon.clone(), folder.clone());
+            async move { daemon.start(send_id, None, &folder, None).await.map(|thread| thread.id()) }
+        }));
+        let left = daemon.starting().len();
+        let again = runtime.block_on(daemon.start(send_id, None, &folder, None));
+
+        // What a daemon that comes back loads, each file a thread of its own.
+        let files = std::fs::read_dir(directory.0.join("threads")).unwrap().count();
+
+        assert!(panicked.is_err_and(|error| error.is_panic()), "the start did not panic");
+        assert_eq!(left, 0, "the start that panicked is still under way");
+        assert!(again.is_ok(), "the start sent again was not carried out");
+        assert_eq!(files, 1, "the start left a thread's file beside the one it was answered with");
+    }
+
+    /// Three starts of one identifier, the second waiting on the first's making, which panics, and the third coming
+    /// once it has: one making runs at a time, however its waiters and the start that comes after meet, so the two
+    /// left are answered with one thread, and the start made one file.
+    #[test]
+    fn a_start_whose_making_panics_while_others_wait_on_it_is_made_once_by_one_of_them() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(3).enable_all().build().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (held, made) = (Mutex::new(held), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let (daemon, _store, folder) = testing(&directory, {
+            let made = made.clone();
+            move || {
+                let call = made.fetch_add(1, Ordering::SeqCst);
+                held.lock().unwrap().recv().unwrap();
+                assert!(call > 0, "the agent would not start");
+                Box::new(TestAgent::default())
+            }
+        });
+        let send_id = SendId::new().unwrap();
+        let start = || {
+            let (daemon, folder) = (daemon.clone(), folder.clone());
+            runtime.spawn(async move { daemon.start(send_id, None, &folder, None).await.map(|thread| thread.id()) })
+        };
+        let under_way = || daemon.starting().get(&send_id).map(Arc::strong_count);
+
+        let first = start();
+        until("the first making", &|| made.load(Ordering::SeqCst) == 1);
+        let second = start();
+        // The table's hold, the first's, and the second's.
+        until("the second waiting", &|| under_way() == Some(3));
+        release.send(()).unwrap();
+        until("the first's end", &|| first.is_finished());
+        until("a making after it", &|| made.load(Ordering::SeqCst) == 2);
+        let third = start();
+        until("the third making or waiting", &|| made.load(Ordering::SeqCst) == 3 || under_way() == Some(3));
+        let makings = made.load(Ordering::SeqCst);
+        for _ in 0..2 {
+            let _ = release.send(());
+        }
+        let (second, third) = (runtime.block_on(second).unwrap(), runtime.block_on(third).unwrap());
+
+        assert_eq!(makings, 2, "a making ran beside another of the same start");
+        assert_eq!(second, third, "the starts left were answered with two threads");
+        assert_eq!(std::fs::read_dir(directory.0.join("threads")).unwrap().count(), 1, "one start made more files");
     }
 
     /// What a terminal's feed hands on, until `until` holds of all of it, as text.
@@ -655,7 +948,8 @@ mod tests {
         let script = "echo \"shell $$.\"; while [ ! -e go ]; do sleep 0.01; done; rm go; exit 0";
         let terminals = Terminals::with_shell(["/bin/sh", "-c", script]);
         let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), terminals).unwrap();
-        let thread = daemon.start(None, directory.0.to_str().unwrap(), None).await.unwrap().id();
+        let thread =
+            daemon.start(SendId::new().unwrap(), None, directory.0.to_str().unwrap(), None).await.unwrap().id();
         let size = TerminalSize { cols: 80, rows: 24 };
         let shows_shell = |handed: &str| handed.split("shell ").skip(1).any(|after| after.contains('.'));
 

@@ -5,8 +5,8 @@ use crate::conversation::ARM_AFTER;
 use crate::link::Disconnected;
 use crate::screen::{Start, build};
 use nullcode_protocol::{
-    Attachment, Choice, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Question, Thread, ThreadEvent,
-    ThreadId, ThreadState, ThreadSummary,
+    Attachment, Choice, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Question, SendId, Thread,
+    ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode,
 };
 use opentui::testing::TestApp;
 use std::cell::RefCell;
@@ -14,6 +14,29 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 pub(crate) const THREAD: ThreadId = ThreadId(1);
+
+/// The name a test writes for a message or a start in place of the one the screen made for it, which it cannot know.
+pub(crate) fn unnamed_id() -> SendId {
+    decode("\"00000000000000000000000000000000\"").unwrap()
+}
+
+/// `sent`, each message and start in it named [`unnamed_id`], for a test that says what was sent but not by which
+/// names.
+pub(crate) fn unnamed(sent: &[ClientMessage]) -> Vec<ClientMessage> {
+    let unnamed = |message: &ClientMessage| match message.clone() {
+        ClientMessage::Send { thread, text, .. } => ClientMessage::Send { thread, text, send_id: unnamed_id() },
+        ClientMessage::Start { agent, folder, worktree, .. } => {
+            ClientMessage::Start { agent, folder, worktree, send_id: unnamed_id() }
+        }
+        other => other,
+    };
+    sent.iter().map(unnamed).collect()
+}
+
+/// The message `text` for the thread `thread`, as [`unnamed`] has it.
+pub(crate) fn message(thread: ThreadId, text: &str) -> ClientMessage {
+    ClientMessage::Send { thread, text: text.to_owned(), send_id: unnamed_id() }
+}
 
 /// A screen for a thread that already holds one exchange, and the messages it hands to the daemon.
 pub(crate) fn screen() -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
@@ -24,10 +47,16 @@ pub(crate) fn screen_of_height(height: u16) -> (TestApp, Rc<RefCell<Vec<ClientMe
     showing(80, height, earlier())
 }
 
+/// The identifier of the start that made the thread [`earlier`] gives, the same each time.
+pub(crate) fn started_by() -> SendId {
+    decode("\"5e7e5e7e5e7e5e7e5e7e5e7e5e7e5e7e\"").unwrap()
+}
+
 /// A thread that holds one exchange.
 pub(crate) fn earlier() -> Thread {
     Thread {
         id: THREAD,
+        started_by: Some(started_by()),
         agent: "test".to_owned(),
         folder: "/home/someone/project".to_owned(),
         items: vec![
@@ -39,6 +68,7 @@ pub(crate) fn earlier() -> Thread {
                 state: ItemState::Complete,
                 request: None,
                 questions: None,
+                send_id: None,
             },
             Item {
                 id: ItemId(1),
@@ -48,6 +78,7 @@ pub(crate) fn earlier() -> Thread {
                 state: ItemState::Complete,
                 request: None,
                 questions: None,
+                send_id: None,
             },
         ],
         waiting: Vec::new(),
@@ -128,7 +159,7 @@ pub(crate) fn event(event: ThreadEvent) -> DaemonMessage {
 }
 
 pub(crate) fn waiting(id: u64, text: &str) -> DaemonMessage {
-    event(ThreadEvent::MessageWaiting { item: ItemId(id), text: text.to_owned() })
+    event(ThreadEvent::MessageWaiting { item: ItemId(id), text: text.to_owned(), send_id: None })
 }
 
 pub(crate) fn started(id: u64, kind: ItemKind, text: &str) -> DaemonMessage {

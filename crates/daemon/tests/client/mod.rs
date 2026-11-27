@@ -3,7 +3,7 @@
 #![allow(dead_code, reason = "each test file uses its own part")]
 
 use nullcode_protocol::{
-    ClientMessage, DaemonMessage, Hello, Thread, ThreadEvent, ThreadId, ThreadSummary, decode, encode,
+    ClientMessage, DaemonMessage, Hello, SendId, Thread, ThreadEvent, ThreadId, ThreadSummary, decode, encode,
 };
 use nullcoded::{Agents, Git, LocalSocket, Store, Terminals, serve};
 use std::future::Future;
@@ -176,8 +176,13 @@ impl Client {
 
     /// Starts a thread on this connection.
     pub async fn start(&mut self, agent: &str, folder: &str) -> Thread {
-        self.send(ClientMessage::Start { agent: Some(agent.to_owned()), folder: folder.to_owned(), worktree: None })
-            .await;
+        self.send(ClientMessage::Start {
+            agent: Some(agent.to_owned()),
+            folder: folder.to_owned(),
+            worktree: None,
+            send_id: SendId::new().unwrap(),
+        })
+        .await;
         self.opened().await
     }
 
@@ -213,7 +218,8 @@ impl Client {
 
     /// Sends `text` to `thread` and applies the events of its turn to `thread`.
     pub async fn exchange(&mut self, thread: &mut Thread, text: &str) {
-        self.send(ClientMessage::Send { thread: thread.id, text: text.to_owned() }).await;
+        self.send(ClientMessage::Send { thread: thread.id, text: text.to_owned(), send_id: SendId::new().unwrap() })
+            .await;
         for event in self.events_until_turn_completes(thread.id).await {
             thread.apply(&event);
         }

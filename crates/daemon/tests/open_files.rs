@@ -5,7 +5,7 @@
 mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
-use nullcode_protocol::{Attachment, ClientMessage, DaemonMessage, ItemKind, Thread, ThreadId};
+use nullcode_protocol::{Attachment, ClientMessage, DaemonMessage, ItemKind, SendId, Thread, ThreadId};
 use nullcoded::{Adapter, Agents, Claude, REPLY, TestAgent};
 use serde_json::{Value, json};
 use std::fs::File;
@@ -167,8 +167,8 @@ fn reading_a_long_file() -> Claude {
 }
 
 /// Running out of descriptors for another reason than the threads' files, as when many clients connect, costs only
-/// what needed one: a thread is not started, a message to a thread whose file is closed waits unanswered, an adapter
-/// does not start, and an output is not kept, each saying why in words for the user, and the daemon goes on serving,
+/// what needed one: a thread is not started, a message to a thread whose file is closed is not taken, an adapter does
+/// not start, and an output is not kept, each saying why in words for the user, and the daemon goes on serving,
 /// catching every file up once descriptors are free again.
 #[test]
 fn running_out_of_descriptors_fails_only_what_needed_one_and_says_why_and_the_daemon_serves_on() {
@@ -200,7 +200,7 @@ fn running_out_of_descriptors_fails_only_what_needed_one_and_says_why_and_the_da
     let (closed, spawning, scripted) = (ThreadId(1), ThreadId(LIMIT / 4 + 5), ThreadId(LIMIT / 4 + 6));
 
     let run = Run::start(&path, agents());
-    let (refused, threads, listed) = run.block_on(async {
+    let (refused, not_kept, threads, listed) = run.block_on(async {
         let mut client = Client::join(&path.0).await;
         // Taken up before the threads are opened, so that each read of where a thread's folder stands, which opening
         // it starts, fails for want of a descriptor, rather than free its own for the start below to take.
@@ -211,20 +211,33 @@ fn running_out_of_descriptors_fails_only_what_needed_one_and_says_why_and_the_da
         }
 
         client
-            .send(ClientMessage::Start { agent: Some("test".to_owned()), folder: temp_folder(), worktree: None })
+            .send(ClientMessage::Start {
+                agent: Some("test".to_owned()),
+                folder: temp_folder(),
+                worktree: None,
+                send_id: SendId::new().unwrap(),
+            })
             .await;
         let refused = match client.message().await {
             Some(DaemonMessage::Refused { reason }) => reason,
             other => panic!("the start was not refused: {other:?}"),
         };
-        for (thread, text) in threads.iter_mut().zip(["Unsaved", "Unstarted", "Unkept"]) {
+        let unsaved = SendId::new().unwrap();
+        client.send(ClientMessage::Send { thread: closed, text: "Unsaved".to_owned(), send_id: unsaved }).await;
+        let not_kept = match client.message().await {
+            Some(DaemonMessage::NotKept { thread, send_id, reason }) if (thread, send_id) == (closed, unsaved) => {
+                reason
+            }
+            other => panic!("the daemon did not say it could not keep the message: {other:?}"),
+        };
+        for (thread, text) in threads[1..].iter_mut().zip(["Unstarted", "Unkept"]) {
             client.exchange(thread, text).await;
         }
 
         drop(exhausted);
         client.exchange(&mut threads[0], "Saved").await;
         let listed = Client::join(&path.0).await.list().await.len();
-        (refused, threads, listed)
+        (refused, not_kept, threads, listed)
     });
     run.stop();
     let reloaded = Run::start(&path, agents()).block_on(async { Client::join(&path.0).await.open(closed).await });
@@ -234,8 +247,10 @@ fn running_out_of_descriptors_fails_only_what_needed_one_and_says_why_and_the_da
         let failure = thread.items.iter().find(|item| item.kind == ItemKind::Failure);
         failure.map(|failure| failure.text.clone()).unwrap_or_default()
     };
-    let unsaved = because(&threads[0]);
-    assert!(unsaved.contains("cannot be saved") && unsaved.contains("Too many open files"), "{unsaved}");
+    assert!(
+        not_kept.contains("Too many open files"),
+        "the daemon does not say why it could not keep the message: {not_kept}"
+    );
     let unstarted = because(&threads[1]);
     assert!(unstarted.contains("would not start") && unstarted.contains("Too many open files"), "{unstarted}");
     let call = threads[2].items.iter().find(|item| item.kind == ItemKind::ToolCall).expect("the call shows");
@@ -414,7 +429,13 @@ fn a_stop_that_cannot_sync_a_changed_file_says_so_and_ends_failing() {
             client.open(ThreadId(id)).await;
         }
         for id in 2..=threads {
-            client.send(ClientMessage::Send { thread: ThreadId(id), text: "Also".to_owned() }).await;
+            client
+                .send(ClientMessage::Send {
+                    thread: ThreadId(id),
+                    text: "Also".to_owned(),
+                    send_id: SendId::new().unwrap(),
+                })
+                .await;
         }
         let mut completed = 1;
         while completed < threads {

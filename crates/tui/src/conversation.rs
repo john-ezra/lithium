@@ -1257,9 +1257,9 @@ mod tests {
         let (app, _) = screen();
         let mut thread = Thread::new(THREAD, "test", "/home/someone/project");
         for event in [
-            ThreadEvent::MessageWaiting { item: ItemId(0), text: "Running".to_owned() },
+            ThreadEvent::MessageWaiting { item: ItemId(0), text: "Running".to_owned(), send_id: None },
             ThreadEvent::TurnStarted { message: ItemId(0) },
-            ThreadEvent::MessageWaiting { item: ItemId(1), text: "Next".to_owned() },
+            ThreadEvent::MessageWaiting { item: ItemId(1), text: "Next".to_owned(), send_id: None },
         ] {
             thread.apply(&event);
         }
@@ -1293,7 +1293,7 @@ mod tests {
         assert!(keys(&being_given).contains("esc interrupt"), "not offered as the message is given:\n{being_given}");
         assert!(keys(&running).contains("esc interrupt"), "not offered while a turn runs:\n{running}");
         let interrupt = ClientMessage::Interrupt { thread: THREAD, turn: ItemId(2) };
-        assert_eq!(*sent.borrow(), [interrupt.clone(), interrupt]);
+        assert_eq!(unnamed(&sent.borrow()), [interrupt.clone(), interrupt]);
     }
 
     /// A turn the agent starts by itself answers no message, so its reason stands where a message would, setting the
@@ -1315,7 +1315,7 @@ mod tests {
         assert!(in_order(&frame, &["Earlier answer", why, "The command printed marker-done."]), "{frame}");
         assert!(frame.lines().next().unwrap().contains("working"), "the turn does not show as running:\n{frame}");
         assert!(keys(&frame).contains("esc interrupt"), "no interrupt is offered:\n{frame}");
-        assert_eq!(*sent.borrow(), [ClientMessage::Interrupt { thread: THREAD, turn: ItemId(2) }]);
+        assert_eq!(unnamed(&sent.borrow()), [ClientMessage::Interrupt { thread: THREAD, turn: ItemId(2) }]);
     }
 
     /// Why the agent started a turn is its own words about a task, which may hold the terminal's codes, and shows
@@ -1340,7 +1340,7 @@ mod tests {
     }
 
     fn send(text: &str) -> ClientMessage {
-        ClientMessage::Send { thread: THREAD, text: text.to_owned() }
+        message(THREAD, text)
     }
 
     /// A request changes nothing about typing and sending, wherever the user clicked: it is answered by keys that are
@@ -1355,11 +1355,11 @@ mod tests {
         app.press("ctrl+y");
 
         assert!(typed.contains("│ yes, and n"), "the typing did not reach the message box:\n{typed}");
-        assert_eq!(*sent.borrow(), [send("yes, and n"), answer(4, Answer::Allow)]);
+        assert_eq!(unnamed(&sent.borrow()), [send("yes, and n"), answer(4, Answer::Allow)]);
 
         let (app, sent) = asked();
         app.press("ctrl+n");
-        assert_eq!(*sent.borrow(), [answer(4, Answer::Deny)]);
+        assert_eq!(unnamed(&sent.borrow()), [answer(4, Answer::Deny)]);
     }
 
     /// The panel above the message box, row by row: whatever is between the conversation and the message box,
@@ -1390,7 +1390,7 @@ mod tests {
         assert_eq!(frame.matches("content: Two").count(), 1, "the input shows twice:\n{frame}");
         assert_eq!(keys(&frame), "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit");
         assert!(frame.lines().next().unwrap().ends_with("asking"), "{frame}");
-        assert_eq!(*sent.borrow(), [answer(4, Answer::Allow)]);
+        assert_eq!(unnamed(&sent.borrow()), [answer(4, Answer::Allow)]);
     }
 
     const INPUT_LINES: [&str; 3] = ["file_path: /home/someone/project/notes.txt", "content: Two", "lines"];
@@ -1414,7 +1414,7 @@ mod tests {
         assert!(!panel(&coming).iter().any(|row| row.contains("ctrl+")), "keys named before they act:\n{coming}");
         assert!(sent_coming.is_empty(), "a key answered a request that had only just come: {sent_coming:?}");
         assert_eq!(panel(&asking).last().map(String::as_str), Some(ALLOW), "{asking}");
-        assert_eq!(*sent.borrow(), [answer(4, Answer::Deny)]);
+        assert_eq!(unnamed(&sent.borrow()), [answer(4, Answer::Deny)]);
     }
 
     /// An answer key held down, as a terminal repeats it, answers the request that asked when it was first pressed
@@ -1442,7 +1442,7 @@ mod tests {
         app.press("ctrl+y");
 
         assert_eq!(sent_held, [answer(4, Answer::Allow)], "the held key answered the next request");
-        assert_eq!(*sent.borrow(), [answer(4, Answer::Allow), answer(6, Answer::Allow)]);
+        assert_eq!(unnamed(&sent.borrow()), [answer(4, Answer::Allow), answer(6, Answer::Allow)]);
     }
 
     /// A request whose line or input changes as it asks is answered only once the change has shown for a moment, so
@@ -1460,7 +1460,7 @@ mod tests {
         assert!(panel(&grown).iter().any(|row| row == "and more"), "{grown}");
         assert!(!panel(&grown).iter().any(|row| row.contains("ctrl+")), "keys named before the change had shown");
         assert!(sent_grown.is_empty(), "a key answered before the change had shown: {sent_grown:?}");
-        assert_eq!(*sent.borrow(), [answer(4, Answer::Allow)]);
+        assert_eq!(unnamed(&sent.borrow()), [answer(4, Answer::Allow)]);
     }
 
     /// A request the agent says a stray keystroke must not allow takes two different keys, ctrl+y and then enter,
@@ -1488,13 +1488,13 @@ mod tests {
         assert!(sent_after.is_empty(), "ctrl+y alone sent {sent_after:?}");
         assert_eq!(panel(&cancelled).last().unwrap(), "ctrl+y then enter allow · ctrl+n deny", "{cancelled}");
         assert!(cancelled.contains("│ x"), "the other key did not reach the message box:\n{cancelled}");
-        assert_eq!(*sent.borrow(), [answer(4, Answer::Allow)], "enter sent the message box");
+        assert_eq!(unnamed(&sent.borrow()), [answer(4, Answer::Allow)], "enter sent the message box");
         assert!(settled(&app).contains("│ x"), "the message box was emptied");
 
         for keys in [&["ctrl+n"][..], &["ctrl+y", "ctrl+n"]] {
             let (app, sent) = asked_with(Some(ItemId(3)), true);
             keys.iter().for_each(|&key| app.press(key));
-            assert_eq!(*sent.borrow(), [answer(4, Answer::Deny)], "{keys:?}");
+            assert_eq!(unnamed(&sent.borrow()), [answer(4, Answer::Deny)], "{keys:?}");
         }
     }
 
@@ -1526,7 +1526,7 @@ mod tests {
         assert!(next.contains("? Run ls · asking"), "{next}");
         assert_eq!(panel(&next_asking).last().unwrap(), "ctrl+y then enter allow · ctrl+n deny", "{next_asking}");
         assert!(sent_after_enter.is_empty(), "an allow begun on the request before allowed this one");
-        assert_eq!(*sent.borrow(), [answer(6, Answer::Allow)]);
+        assert_eq!(unnamed(&sent.borrow()), [answer(6, Answer::Allow)]);
     }
 
     /// More requests arriving change nothing about the one asking: its panel stays as it was, and its keys answer it.
@@ -1550,7 +1550,7 @@ mod tests {
         assert_eq!(panel(&alone).first(), Some(&format!("? {WRITE}")), "{alone}");
         assert_eq!(panel(&behind), panel(&alone), "the panel changed:\n{behind}");
         assert!(behind.contains("? Run step 6 · waits its turn"), "{behind}");
-        assert_eq!(*sent.borrow(), [answer(4, Answer::Allow)]);
+        assert_eq!(unnamed(&sent.borrow()), [answer(4, Answer::Allow)]);
     }
 
     /// The panel is there for as long as the request asks, wherever the conversation is scrolled to.
@@ -1558,7 +1558,11 @@ mod tests {
     fn the_request_that_asks_stays_pinned_while_the_conversation_is_scrolled_away() {
         let mut thread = earlier();
         for id in 2..30 {
-            thread.apply(&ThreadEvent::MessageWaiting { item: ItemId(id), text: format!("Message {id:02}") });
+            thread.apply(&ThreadEvent::MessageWaiting {
+                item: ItemId(id),
+                text: format!("Message {id:02}"),
+                send_id: None,
+            });
             thread.apply(&ThreadEvent::TurnStarted { message: ItemId(id) });
             thread.apply(&ThreadEvent::TurnCompleted);
         }
@@ -1583,7 +1587,7 @@ mod tests {
         assert!(away.contains("Earlier question") && !away.contains("Message 29"), "not scrolled away:\n{away}");
         assert_eq!(panel(&away).first().map(String::as_str), Some(&format!("? {WRITE}") as &str), "{away}");
         assert_eq!(panel(&away).last().map(String::as_str), Some(ALLOW), "{away}");
-        assert_eq!(*sent.borrow(), [answer(32, Answer::Allow)]);
+        assert_eq!(unnamed(&sent.borrow()), [answer(32, Answer::Allow)]);
     }
 
     /// Text that wraps to the edge of the conversation keeps a column clear before the scrollbar, once the
@@ -1751,7 +1755,7 @@ mod tests {
         assert_eq!(panel(&coming), ["? Which library?", choices[0], choices[1], &panel(&asking)[3], ""], "{coming}");
         assert!(sent_coming.is_empty(), "a key chose for a question that had only just come: {sent_coming:?}");
         assert_eq!(panel(&asking)[1..3], [format!("› {}", choices[0]), choices[1].to_owned()], "{asking}");
-        assert_eq!(*sent.borrow(), [reply(3, 0, Reply::Chose(vec![1]))]);
+        assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, Reply::Chose(vec![1]))]);
     }
 
     /// Where a question takes several choices, ctrl+y picks the choice marked, or lets it go, and choosing done
@@ -1783,7 +1787,7 @@ mod tests {
             CHOOSE,
         ];
         assert_eq!(panel(&picked), shown, "{picked}");
-        assert_eq!(*sent.borrow(), [reply(3, 0, Reply::Chose(vec![0, 2]))]);
+        assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, Reply::Chose(vec![0, 2]))]);
     }
 
     /// The user's own words are typed in the message box, which keeps the keyboard, and show in their row as they
@@ -1807,7 +1811,7 @@ mod tests {
         assert!(nothing_typed.is_empty(), "own words replied with nothing typed: {nothing_typed:?}");
         assert_eq!(panel(&typed)[3], "› In your own words · Neither, try Temporal", "{typed}");
         assert!(typed.contains("│ Neither, try Temporal"), "the typing did not reach the message box:\n{typed}");
-        assert_eq!(*sent.borrow(), [reply(3, 0, Reply::Wrote("Neither, try Temporal".to_owned()))]);
+        assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, Reply::Wrote("Neither, try Temporal".to_owned()))]);
         assert!(
             sent_typed.contains("│ Neither, try Temporal"),
             "the words left before the reply was taken:\n{sent_typed}"
@@ -1827,7 +1831,7 @@ mod tests {
         app.type_text("Neither");
         app.press("shift+tab");
         app.press("enter");
-        assert_eq!(*sent.borrow(), [send("Neither")]);
+        assert_eq!(unnamed(&sent.borrow()), [send("Neither")]);
     }
 
     /// What the user marked and picked belongs to the question it was marked on: once the next question shows, its
@@ -1913,7 +1917,7 @@ mod tests {
             "{second}"
         );
         assert_eq!(sent_early, [reply(3, 0, Reply::Chose(vec![0]))], "a key chose for the next question at once");
-        assert_eq!(*sent.borrow(), [reply(3, 0, Reply::Chose(vec![0])), reply(3, 1, Reply::Chose(vec![1]))]);
+        assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, Reply::Chose(vec![0])), reply(3, 1, Reply::Chose(vec![1]))]);
         assert!(panel(&after).is_empty(), "the panel still shows:\n{after}");
         assert!(in_order(&after, &["Answered: Which library?", "  Luxon"]), "{after}");
     }
@@ -1941,7 +1945,7 @@ mod tests {
         );
         assert!(in_order(&waits, &["? Which library? · asking", "? Run ls · waits its turn"]), "{waits}");
         assert_eq!(panel(&asks)[0], "? Run ls", "{asks}");
-        assert_eq!(*sent.borrow(), [reply(3, 0, Reply::Chose(vec![1])), answer(6, Answer::Allow)]);
+        assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, Reply::Chose(vec![1])), answer(6, Answer::Allow)]);
     }
 
     /// A question shown as the terminal's width changes is drawn again to fit the new width, where the user stands
@@ -1975,7 +1979,7 @@ mod tests {
         assert!(rows(&narrow).windows(2).any(|pair| pair == whole), "{narrow}");
         assert_eq!(panel(&wide)[2], "› ● Export · To CSV", "{wide}");
         assert_eq!(panel(&wide)[4], "In your own words · type them in the message box", "{wide}");
-        assert_eq!(*sent.borrow(), [reply(3, 0, Reply::Chose(vec![1]))]);
+        assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, Reply::Chose(vec![1]))]);
     }
 
     /// A key that chooses, held down as a terminal repeats it, acts once: a held tab moves the mark a row, a held
@@ -2020,7 +2024,7 @@ mod tests {
         );
         assert_eq!(sent_once, [reply(3, 0, Reply::Chose(vec![1]))], "a held ctrl+y replied more than once");
         assert_eq!(sent_held, sent_once, "the held key chose for the next question");
-        assert_eq!(*sent.borrow(), [reply(3, 0, Reply::Chose(vec![1])), reply(3, 1, Reply::Chose(vec![0]))]);
+        assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, Reply::Chose(vec![1])), reply(3, 1, Reply::Chose(vec![0]))]);
     }
 
     /// Once questions are replied to, the conversation shows each with how it was answered under it, the choices
@@ -2123,7 +2127,7 @@ mod tests {
         assert!(waits.contains("? Which library? · waits its turn"), "{waits}");
         assert_eq!(panel(&waits).last().map(String::as_str), Some(ALLOW), "{waits}");
         assert_eq!(panel(&asks)[0], "? Which library?", "{asks}");
-        assert_eq!(*sent.borrow(), [answer(4, Answer::Allow), reply(5, 0, Reply::Chose(vec![0]))]);
+        assert_eq!(unnamed(&sent.borrow()), [answer(4, Answer::Allow), reply(5, 0, Reply::Chose(vec![0]))]);
     }
 
     /// Once the daemon cannot be reached, the question still shows, but nothing offers to reply to it, and no key
@@ -2224,9 +2228,9 @@ mod tests {
         };
         let input = |id, text: &str| ThreadEvent::AttachmentAdded { item: ItemId(id), attachment: inline(text) };
         let events = [
-            ThreadEvent::MessageWaiting { item: item(2), text: text("Take notes") },
+            ThreadEvent::MessageWaiting { item: item(2), text: text("Take notes"), send_id: None },
             ThreadEvent::TurnStarted { message: item(2) },
-            ThreadEvent::MessageWaiting { item: item(3), text: text("And then?") },
+            ThreadEvent::MessageWaiting { item: item(3), text: text("And then?"), send_id: None },
             ThreadEvent::ItemStarted { item: item(4), kind: ItemKind::Thinking, text: text("Planning") },
             ThreadEvent::TextAppended { item: item(4), text: text(" the notes.") },
             ThreadEvent::ItemCompleted { item: item(4) },
@@ -2411,7 +2415,7 @@ mod tests {
 
         assert!(frame.contains("Turn failed: The agent's program stopped before the turn finished."), "{frame}");
         assert!(frame.lines().next().unwrap().ends_with("failed"), "the thread looks busy:\n{frame}");
-        assert_eq!(*sent.borrow(), [ClientMessage::Send { thread: THREAD, text: "Ping again".to_owned() }]);
+        assert_eq!(unnamed(&sent.borrow()), [message(THREAD, "Ping again")]);
     }
 
     /// An item with nothing to show, as a reply that failed before any of its text was written, or wrote only white
@@ -2421,7 +2425,7 @@ mod tests {
     fn a_reply_that_failed_before_any_text_takes_no_rows_and_leaves_one_gap() {
         for (text, width) in ["", "\n \n"].into_iter().flat_map(|text| [100, 60, 30].map(|width| (text, width))) {
             let events = [
-                ThreadEvent::MessageWaiting { item: ItemId(2), text: "Ping".to_owned() },
+                ThreadEvent::MessageWaiting { item: ItemId(2), text: "Ping".to_owned(), send_id: None },
                 ThreadEvent::TurnStarted { message: ItemId(2) },
                 ThreadEvent::ItemStarted { item: ItemId(3), kind: ItemKind::AssistantText, text: text.to_owned() },
                 ThreadEvent::ItemFailed { item: ItemId(3) },
@@ -2533,7 +2537,7 @@ mod tests {
     fn a_change_of_width_redraws_only_what_was_cut_to_it_and_only_once() {
         let mut thread = earlier();
         for event in [
-            ThreadEvent::MessageWaiting { item: ItemId(2), text: "Run it".to_owned() },
+            ThreadEvent::MessageWaiting { item: ItemId(2), text: "Run it".to_owned(), send_id: None },
             ThreadEvent::TurnStarted { message: ItemId(2) },
             ThreadEvent::ItemStarted { item: ItemId(3), kind: ItemKind::ToolCall, text: "Bash ls".to_owned() },
             ThreadEvent::AttachmentAdded { item: ItemId(3), attachment: inline("notes.txt") },
