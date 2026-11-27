@@ -6,6 +6,8 @@
 /// What the page has to show, each in the rows it would take at the terminal's width.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Wants {
+    /// Whether there is a thread for the session row to say what it runs on and its limits.
+    pub session: bool,
     /// The request that asks, pinned above the message box.
     pub request: Option<Request>,
     /// What the page says of the daemon, under the bar: why the link to it is down, or that it does not yet follow
@@ -34,6 +36,8 @@ pub struct Request {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rows {
     pub bar: u16,
+    /// The session row, under the bar.
+    pub session: u16,
     pub conversation: u16,
     /// The row that sets the request off from the conversation above it.
     pub gap: u16,
@@ -50,12 +54,16 @@ pub struct Rows {
 /// The rows the conversation keeps before the glance at a request's input takes any.
 pub const CONVERSATION_LEAST: u16 = 5;
 
+/// The rows the conversation keeps of its own before the session row takes one.
+pub const CONVERSATION_BESIDE_SESSION: u16 = 3;
+
 /// The rows of a page `height` rows high that each part of `wants` gets. Kept first, in this order: the bar; the
 /// message box with one line; and the keys that answer the request with the first row of its line, which says what
 /// they answer, whole or not at all. Then, as far as the rows go: the rest of the request's line; the choice of a
 /// worktree for a new thread; what the page says of the daemon; the notice; the message box's further lines; the
 /// conversation, to [`CONVERSATION_LEAST`]; the glance; and the conversation all that is left. The conversation gives
-/// the request its gap once it has a row besides.
+/// the session row its row while it keeps [`CONVERSATION_BESIDE_SESSION`] of its own, and then the request its gap
+/// once it has a row besides.
 pub fn share(height: u16, wants: Wants) -> Rows {
     let mut left = Left(height);
     let mut rows = Rows { bar: left.take(1), ..Rows::default() };
@@ -78,6 +86,10 @@ pub fn share(height: u16, wants: Wants) -> Rows {
     rows.conversation = left.take(CONVERSATION_LEAST);
     rows.glance = left.take(wants.request.map_or(0, |request| request.glance));
     rows.conversation += left.take(u16::MAX);
+    if wants.session && rows.conversation > CONVERSATION_BESIDE_SESSION {
+        rows.session = 1;
+        rows.conversation -= 1;
+    }
     if rows.line > 0 && rows.conversation > 1 {
         rows.gap = 1;
         rows.conversation -= 1;
@@ -110,7 +122,8 @@ mod tests {
     #[test]
     fn the_rows_go_to_what_is_kept_first_then_in_order_and_the_conversation_takes_what_is_left() {
         let asks = |line, glance, keys| Some(Request { line, glance, keys });
-        let wants = |request, refusal, notice, message| Wants { request, refusal, notice, message, choice: 0 };
+        let wants =
+            |request, refusal, notice, message| Wants { request, refusal, notice, message, choice: 0, session: false };
         let rows = |bar, conversation, gap, line, glance, keys, refusal, notice, message| Rows {
             bar,
             conversation,
@@ -122,6 +135,7 @@ mod tests {
             notice,
             message,
             choice: 0,
+            session: 0,
         };
         #[rustfmt::skip]
         let table = [
@@ -160,12 +174,20 @@ mod tests {
             (24, Wants { choice: 1, ..wants(None, 2, false, 1) }, Rows { choice: 1, ..rows(1, 17, 0, 0, 0, 0, 2, 0, 1) }),
             (5, Wants { choice: 1, ..wants(None, 3, false, 1) }, Rows { choice: 1, ..rows(1, 0, 0, 0, 0, 0, 0, 0, 1) }),
             (4, Wants { choice: 1, ..wants(None, 0, false, 1) }, rows(1, 0, 0, 0, 0, 0, 0, 0, 1)),
+            // A thread's session row, which takes a row of the conversation while it keeps three of its own: from 8
+            // rows on a page that shows nothing else, and later as more shows.
+            (24, Wants { session: true, ..wants(None, 0, false, 1) }, Rows { session: 1, ..rows(1, 19, 0, 0, 0, 0, 0, 0, 1) }),
+            (8, Wants { session: true, ..wants(None, 0, false, 1) }, Rows { session: 1, ..rows(1, 3, 0, 0, 0, 0, 0, 0, 1) }),
+            (7, Wants { session: true, ..wants(None, 0, false, 1) }, rows(1, 3, 0, 0, 0, 0, 0, 0, 1)),
+            (14, Wants { session: true, ..wants(asks(1, 6, 1), 0, false, 1) }, Rows { session: 1, ..rows(1, 3, 1, 1, 3, 1, 0, 0, 1) }),
+            (13, Wants { session: true, ..wants(asks(1, 6, 1), 0, false, 1) }, Rows { session: 1, ..rows(1, 3, 1, 1, 2, 1, 0, 0, 1) }),
+            (9, Wants { session: true, ..wants(asks(1, 6, 1), 0, false, 1) }, rows(1, 2, 1, 1, 0, 1, 0, 0, 1)),
         ];
         for (height, wants, expected) in table {
             let given = share(height, wants);
             assert_eq!(given, expected, "{height} rows for {wants:?}");
             let message = if given.message > 0 { given.message + 2 } else { 0 };
-            let parts = [given.bar, given.conversation, given.gap, given.line, given.glance, given.keys];
+            let parts = [given.bar, given.session, given.conversation, given.gap, given.line, given.glance, given.keys];
             let total: u16 = parts.iter().sum::<u16>() + given.choice + given.refusal + given.notice + message;
             assert!(total <= height, "{height} rows for {wants:?}: {total} given");
         }

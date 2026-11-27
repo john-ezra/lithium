@@ -1,14 +1,16 @@
 //! The screen: a thread, or the list of the daemon's threads, which ctrl+t shows in its place.
 //!
-//! A thread shows as a bar, its conversation, and a message box. The screen decides which shows, and keeps what the
-//! connection follows: a thread opened once stays followed, so going back to it shows it at once, as it stands, and
-//! each new connection the link brings after one drops is asked again for every thread followed.
+//! A thread shows as a bar, a row under it of what its agent runs on and its limits, its conversation, and a message
+//! box. The screen decides which shows, and keeps what the connection follows: a thread opened once stays followed, so
+//! going back to it shows it at once, as it stands, and each new connection the link brings after one drops is asked
+//! again for every thread followed.
 
 use crate::catch_up::{continues, gained, settle};
 use crate::conversation::{Conversation, Key};
 use crate::fit::{
     columns, cut_end, cut_start, fitted, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
 };
+use crate::limits::{self, Form, Said};
 use crate::link::{Disconnected, Reconnected};
 use crate::list::{Chosen, List, branch_shown, state_word};
 use crate::page;
@@ -20,6 +22,7 @@ use opentui::prelude::*;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::time::Duration;
 
 /// What the screen shows first.
 pub enum Start {
@@ -29,13 +32,20 @@ pub enum Start {
     New { agent: Option<String>, folder: String },
 }
 
-/// Fills `app` with the screen, showing `start`, and folders in `home`, the home directory, from a `~`. The screen then
-/// follows the [`DaemonMessage`]s, the [`Disconnected`], and the [`Reconnected`] the app receives, and hands to `send`
-/// each message the user submits, each interrupt, each answer to a request, each thread the user opens, and each
-/// thread the user starts. It follows the threads that come to it by [`DaemonMessage::Opened`], and the list that comes
-/// by [`DaemonMessage::List`], and asks for neither but on a new connection, which it asks for both again. While the
-/// link is down it sends nothing and keeps nothing to send later: what is typed stays in the box.
-pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(ClientMessage) -> bool + 'static) {
+/// Fills `app` with the screen, showing `start`, and folders in `home`, the home directory, from a `~`, telling how old
+/// what it shows is by `now`, which says the time in seconds since the Unix epoch. The screen then follows the
+/// [`DaemonMessage`]s, the [`Disconnected`], and the [`Reconnected`] the app receives, and hands to `send` each message
+/// the user submits, each interrupt, each answer to a request, each thread the user opens, and each thread the user
+/// starts. It follows the threads that come to it by [`DaemonMessage::Opened`], and the list that comes by
+/// [`DaemonMessage::List`], and asks for neither but on a new connection, which it asks for both again. While the link
+/// is down it sends nothing and keeps nothing to send later: what is typed stays in the box.
+pub fn build(
+    app: &App,
+    start: Start,
+    home: Option<String>,
+    now: impl Fn() -> u64 + 'static,
+    send: impl FnMut(ClientMessage) -> bool + 'static,
+) {
     let theme = app.theme();
     // Each is cut to fit, so that the bar is a row.
     let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
@@ -47,6 +57,12 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
         .bg(theme.highlight_bg)
         .child(&title)
         .child(&status);
+    // Quieter than the bar above it, but for a window near its limit. The model and the mode grow, so that the limits
+    // stay at the row's end when nothing is before them.
+    let settings = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None).grow(1.0);
+    let limits = Text::new(app, "").wrap(WrapMode::None);
+    let session =
+        View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).child(&settings).child(&limits).visible(false);
     // Broken into the rows given it before it is shown.
     let refusal = Text::new(app, "").fg(theme.error).padding_x(1).wrap(WrapMode::None).visible(false);
     let message = Textarea::new(app)
@@ -66,6 +82,7 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
         .column()
         .grow(1.0)
         .child(&bar)
+        .child(&session)
         .child(&refusal)
         .child(&body)
         .child(&others)
@@ -102,6 +119,10 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
         bar,
         title,
         status,
+        session,
+        settings,
+        limits,
+        now: Box::new(now),
         message_box,
         message: message.clone(),
         others,
@@ -112,6 +133,15 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
         send: Box::new(send),
     }));
     screen.borrow_mut().reveal(app);
+    // What the session row says of the limits ages as time passes.
+    app.set_interval(AGES_EVERY, {
+        let screen = Rc::downgrade(&screen);
+        move |cx| {
+            if let Some(screen) = screen.upgrade() {
+                screen.borrow().refresh(cx.app());
+            }
+        }
+    });
 
     app.on_message({
         let screen = screen.clone();
@@ -335,6 +365,13 @@ struct Screen {
     bar: View,
     title: Text,
     status: Text,
+    /// Under the bar, the session row: what the thread's agent runs on, and the user's limits on the account it runs
+    /// under, as the daemon last heard of them.
+    session: View,
+    settings: Text,
+    limits: Text,
+    /// The time, in seconds since the Unix epoch.
+    now: Box<dyn Fn() -> u64>,
     /// Whose lower border names the keys that work now, but for those that answer a request.
     message_box: View,
     message: Textarea,
@@ -401,6 +438,38 @@ fn with_folder(app: &App, title: &str, folder: &str, room: usize) -> Option<Stri
     }
     let folder = cut_start(app, folder, kept);
     Some(format!("{} · {folder}", cut_end(app, title, room.saturating_sub(3 + columns(app, &folder)))))
+}
+
+/// The columns between what the session row says on its left and its right.
+const SESSION_GAP: usize = 2;
+
+/// How often the session row says again how long ago the limits were heard, and how long until they reset.
+const AGES_EVERY: Duration = Duration::from_secs(30);
+
+/// What the session row says, in `room` columns: on its left the `model` and the `mode`, and on its right the limits,
+/// as many as fit of the ways `said` to say them. Limits heard give way first by their reset times, then by every
+/// window but the most used, and then the model and then the mode give way, so that the most used window is the last
+/// to go; words that say nothing is known of the limits give way before the model and the mode.
+fn session<'a>(app: &App, model: &str, mode: &str, said: &'a Said, room: usize) -> (String, Option<&'a Form>) {
+    let both = [model, mode].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+    let lefts = [both.as_str(), mode, ""];
+    let candidates: Vec<(&str, Option<&Form>)> = match said.forms.split_last() {
+        Some((least, fuller)) if said.heard => {
+            let fuller = fuller.iter().map(|form| (lefts[0], Some(form)));
+            fuller.chain(lefts.iter().map(|left| (*left, Some(least)))).collect()
+        }
+        _ => {
+            let forms: Vec<Option<&Form>> = said.forms.iter().map(Some).chain([None]).collect();
+            lefts.iter().flat_map(|left| forms.iter().map(move |form| (*left, *form))).collect()
+        }
+    };
+    let fits = |(left, form): &(&str, Option<&Form>)| {
+        let right = form.map_or(0, |form| form.columns(app));
+        let gap = if left.is_empty() || right == 0 { 0 } else { SESSION_GAP };
+        columns(app, left) + gap + right <= room
+    };
+    let (left, form) = candidates.into_iter().find(fits).unwrap_or(("", None));
+    (left.to_owned(), form)
 }
 
 /// The word for the link to the daemon while it is down, which the bar and the list show in place of where the thread
@@ -507,6 +576,7 @@ impl Screen {
         self.title.visible(!title.is_empty());
         self.title.set_text(title);
         self.status.set_text(status);
+        let session = self.say_session(app, width);
         let about = self.about_daemon(app);
         let reachable = self.reachable();
         let choosing = matches!(&self.shown, Shown::New(New { stage, .. }) if !matches!(stage, Stage::Starting(_)));
@@ -540,7 +610,24 @@ impl Screen {
         let said = says.into_iter().find(|said| columns(app, said) <= width.saturating_sub(4));
         let notice = said.is_some();
         self.others.set_text(said.unwrap_or_default());
-        self.lay_out(app, about.as_deref(), notice);
+        self.lay_out(app, about.as_deref(), notice, session);
+    }
+
+    /// Has the session row say what the thread shown runs on and its limits, in a terminal `width` columns wide, and
+    /// says whether it has anything to say.
+    fn say_session(&self, app: &App, width: usize) -> bool {
+        let Shown::Thread(conversation) = &self.shown else { return false };
+        let conversation = conversation.borrow();
+        let thread = conversation.thread();
+        let shown = |part: &Option<String>| part.as_deref().map(|part| one_line(app, part)).unwrap_or_default();
+        let (model, mode) = (shown(&thread.settings.model), shown(&thread.settings.mode));
+        let said = limits::said(app, &thread.limits, (self.now)(), &self.theme);
+        // The row's margins.
+        let (left, right) = session(app, &model, &mode, &said, width.saturating_sub(2));
+        let says = !left.is_empty() || right.is_some();
+        self.settings.set_text(left);
+        self.limits.visible(right.is_some()).set_text(right.map(|form| form.0.clone()).unwrap_or_default());
+        says
     }
 
     /// What the page says of the daemon, under the bar: why the link to it is down, and else that it does not yet
@@ -570,9 +657,9 @@ impl Screen {
     }
 
     /// Gives each part of the page the rows [`page::share`] decides it gets of what there is to show: the bar, the
-    /// thread's conversation and its request, the new thread's worktree choice, what is said `about` the daemon, the
+    /// `session` row if it has anything to say, the thread's conversation and its request, the new thread's worktree choice, what is said `about` the daemon, the
     /// notice if there is to be one, and the message box. A part given none is not drawn.
-    fn lay_out(&self, app: &App, about: Option<&str>, notice: bool) {
+    fn lay_out(&self, app: &App, about: Option<&str>, notice: bool, session: bool) {
         let (width, height) = app.size();
         // The refusal's margins.
         let room = usize::from(width).saturating_sub(2);
@@ -588,6 +675,7 @@ impl Screen {
         let typed = self.message.view().measure(u32::from(inside), u32::from(MESSAGE_LINES));
         let rows = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
         let wants = page::Wants {
+            session,
             request: conversation.and_then(|conversation| conversation.borrow().wants(app)),
             refusal: refusal.as_ref().map_or(0, |(_, lines)| rows(lines.len())),
             notice,
@@ -598,6 +686,7 @@ impl Screen {
         };
         let given = page::share(height, wants);
         self.bar.height(given.bar).visible(given.bar > 0);
+        self.session.height(given.session).visible(given.session > 0);
         let refusal = refusal.map(|(refusal, _)| wrapped_within(app, refusal, room, usize::from(given.refusal)));
         self.refusal.set_text(refusal.unwrap_or_default().join("\n")).height(given.refusal).visible(given.refusal > 0);
         self.body.height(given.conversation + given.gap + given.line + given.glance + given.keys);
@@ -1044,7 +1133,10 @@ mod tests {
     use super::*;
     use crate::conversation::ARM_AFTER;
     use crate::testing::*;
-    use nullcode_protocol::{Answer, Head, ItemId, ItemKind, NewWorktree, Question, Reply, ThreadEvent, ThreadState};
+    use nullcode_protocol::{
+        Answer, Head, Heard, ItemId, ItemKind, Limit, Limits, NewWorktree, Question, Reply, Settings, ThreadEvent,
+        ThreadState,
+    };
     use opentui::testing::TestApp;
     use std::time::Duration;
 
@@ -1265,7 +1357,9 @@ mod tests {
             let before = bar.strip_suffix(status.as_str()).unwrap_or_else(|| panic!("{width}: {bar:?}\n{frame}"));
             assert!(before.ends_with(' '), "{width}: the state was run into: {bar:?}");
             assert!(!before.trim().starts_with('·'), "{width}: a separator with no title: {bar:?}");
-            let under = frame.lines().nth(1).unwrap().trim_start();
+            // The session row, if there is room for it, says only that the limits are not yet known.
+            let mut under = frame.lines().skip(1).map(str::trim_start).skip_while(|row| row.starts_with("limits:"));
+            let under = under.next().unwrap();
             assert!(under.starts_with("No"), "{width}: the bar took two rows\n{frame}");
         }
     }
@@ -1354,7 +1448,7 @@ mod tests {
             "No link to the daemon: the daemon closed the connection. Reconnecting; until",
             "then nothing is sent, and what you type stays in the box.",
         ];
-        assert_eq!(rows(&frame)[1..3], said, "{frame}");
+        assert_eq!(rows(&frame)[2..4], said, "{frame}");
         assert!(frame.contains("│ Are you there?"), "the message left the box:\n{frame}");
         assert_eq!(rows(&list)[0], "Threads reconnecting", "{list}");
     }
@@ -1374,7 +1468,7 @@ mod tests {
             "the daemon speaks protocol 99, and this nullcode speaks 7.",
             "Nothing is sent, and what you type stays in the box.",
         ];
-        assert_eq!(rows(&frame)[1..4], said, "{frame}");
+        assert_eq!(rows(&frame)[2..5], said, "{frame}");
     }
 
     /// `thread` changed by `events`.
@@ -1494,7 +1588,7 @@ mod tests {
             assert!(caught_up.contains("┃   In your own words · Neither"), "{caught_up}");
             assert!(armed.contains("┃ › In your own words · Neither"), "{armed}");
             assert!(caught_up.contains("│ Neither"), "the words typed left the box:\n{caught_up}");
-            assert_eq!(rows(&caught_up)[1], "┃ Earlier question", "the page says something of the reply:\n{caught_up}");
+            assert_eq!(rows(&caught_up)[2], "┃ Earlier question", "the page says something of the reply:\n{caught_up}");
             let open = ClientMessage::Open { thread: THREAD };
             assert_eq!(sent_at_once, [reply.clone(), ClientMessage::List, open.clone()], "written: {written}");
             assert_eq!(*sent.borrow(), [reply.clone(), ClientMessage::List, open, reply], "written: {written}");
@@ -1564,7 +1658,7 @@ mod tests {
         app.press("enter");
 
         assert_eq!(sent_catching_up, [ClientMessage::List, ClientMessage::Open { thread: THREAD }]);
-        assert_eq!(rows(&catching_up)[1], "Catching up with the daemon; nothing is sent until then.", "{catching_up}");
+        assert_eq!(rows(&catching_up)[2], "Catching up with the daemon; nothing is sent until then.", "{catching_up}");
         assert!(catching_up.contains("│ Too soon"), "{catching_up}");
         assert_eq!(sent_at_once, 2, "an answer key acted the moment the thread was caught up");
         let allow = ClientMessage::Answer { thread: THREAD, item: ItemId(4), answer: Answer::Allow };
@@ -1589,7 +1683,10 @@ mod tests {
 
     /// What the page says under its bar, its rows joined as [`wrapped`] broke them: between words, or after a slash.
     fn under_bar(frame: &str) -> String {
-        let rows: Vec<&str> = frame.lines().skip(1).take_while(|row| !row.trim().is_empty()).collect();
+        // A thread's session row, which for the threads here says no more than that their limits are not yet known.
+        let session = |row: &&str| row.trim().starts_with("limits:");
+        let rows: Vec<&str> =
+            frame.lines().skip(1).skip_while(session).take_while(|row| !row.trim().is_empty()).collect();
         let rows: Vec<String> = rows
             .iter()
             .take_while(|row| !row.contains('┃') && !row.contains('╭'))
@@ -1749,7 +1846,7 @@ mod tests {
 
         assert!(sent.borrow().is_empty(), "{:?}", sent.borrow());
         assert!(refused.contains("│ Not taken"), "{refused}");
-        assert_eq!(rows(&refused)[1], not_sent, "{refused}");
+        assert_eq!(rows(&refused)[2], not_sent, "{refused}");
 
         let (app, sent) = screen();
         app.type_text("Taken, not written");
@@ -1790,7 +1887,7 @@ mod tests {
 
         let said = "The link to the daemon dropped before the daemon showed it took what is back in the box, and the \
                     thread does not hold it. It may still arrive, so look before sending it again.";
-        assert_eq!(rows(&untaken)[1..4].join(" "), said, "{untaken}");
+        assert_eq!(rows(&untaken)[2..5].join(" "), said, "{untaken}");
         assert!(untaken.contains("│ Asked as it dropped"), "{untaken}");
         assert!(!taken.contains("│ Asked as it dropped") && !taken.contains("may still arrive"), "{taken}");
         assert_eq!(taken.matches("Asked as it dropped").count(), 1, "{taken}");
@@ -2020,7 +2117,7 @@ mod tests {
         app.proxy().send(DaemonMessage::Refused { reason: "\x07".to_owned() }).unwrap();
         let list = settled(&app);
 
-        assert!(rows(&down)[1].starts_with("No link to the daemon: the reason given shows as nothing."), "{down}");
+        assert!(rows(&down)[2].starts_with("No link to the daemon: the reason given shows as nothing."), "{down}");
         assert!(list.contains("Cannot open it: the reason given shows as nothing"), "{list}");
     }
 
@@ -2077,7 +2174,7 @@ mod tests {
 
         let said = "No link to the daemon: off by this. Reconnecting; until then nothing is sent, and what you type \
                     stays in the box.";
-        assert_eq!(rows(&down)[1..3].join(" "), said, "{down}");
+        assert_eq!(rows(&down)[2..4].join(" "), said, "{down}");
         assert!(list.contains("Cannot open it: off by this"), "{list}");
     }
 
@@ -2757,5 +2854,124 @@ mod tests {
         assert_eq!(sent_at_once, [], "a key acted the moment it came on screen");
         let deny = ClientMessage::Answer { thread: THREAD, item: ItemId(4), answer: Answer::Deny };
         assert_eq!(sent.borrow()[..], [deny]);
+    }
+
+    /// A thread on Claude in a long folder on a branch, running on `settings` and with `limits`.
+    fn in_session(settings: Settings, limits: Limits) -> Thread {
+        let mut thread = Thread::new(THREAD, "claude", "/home/someone/Projects/Apps/NullCode");
+        let text = "Fix the flaky test in the socket module".to_owned();
+        thread.apply(&ThreadEvent::MessageWaiting { item: ItemId(0), text });
+        Thread { head: Some(Head::Branch("feat/session-information".to_owned())), settings, limits, ..thread }
+    }
+
+    fn claude_settings() -> Settings {
+        Settings { model: Some("claude-fable-5-2".to_owned()), mode: Some("accept edits".to_owned()) }
+    }
+
+    /// A window heard a minute before [`EPOCH`], resetting `resets` seconds after it.
+    fn heard(window: &str, used: u8, resets: u64) -> Heard {
+        let limit = Limit { window: window.to_owned(), used: Some(used), resets: Some(EPOCH + resets) };
+        Heard { limit, heard: EPOCH - 60 }
+    }
+
+    fn two_windows() -> Limits {
+        Limits::Heard { windows: vec![heard("5h", 12, 2 * 3600 + 900), heard("7d", 77, 5 * 86_400 + 3 * 3600)] }
+    }
+
+    /// The session row of `thread` at each of `widths`, or what shows under the bar where it gives way.
+    fn session_rows(thread: &Thread, widths: &[u16]) -> Vec<String> {
+        let shown = |width: u16| {
+            let (app, _) = showing(width, 10, thread.clone());
+            rows(&settled(&app))[1].clone()
+        };
+        widths.iter().map(|width| shown(*width)).collect()
+    }
+
+    /// The session row says under the bar what the thread runs on and how its limits stand, leaving the bar as it was;
+    /// as the terminal narrows, the reset times give way first, then the windows but the most used, then the model,
+    /// then the mode, so that the most used window is the last thing of the row to go.
+    #[test]
+    fn the_session_row_gives_way_by_reset_times_then_other_windows_then_the_model_then_the_mode() {
+        let thread = in_session(claude_settings(), two_windows());
+
+        let shown = session_rows(&thread, &[100, 80, 60, 40, 20, 8]);
+
+        let (app, _) = showing(100, 10, thread.clone());
+        let bar = "Fix the flaky test in the socket m… · ~/Projects/Apps/NullCode · feat/session-information working";
+        assert_eq!(rows(&settled(&app))[0], bar);
+        let expected = [
+            "claude-fable-5-2 · accept edits 5h 12%, resets in 2h · 7d 77%, resets in 5d",
+            "claude-fable-5-2 · accept edits 5h 12%, resets in 2h · 7d 77%, resets in 5d",
+            "claude-fable-5-2 · accept edits 5h 12% · 7d 77%",
+            "accept edits 7d 77%",
+            "7d 77%",
+            "7d 77%",
+        ];
+        assert_eq!(shown, expected);
+        let narrowest = session_rows(&thread, &[7]).remove(0);
+        assert!(narrowest.starts_with('┃'), "a row with no room for the least of it: {narrowest:?}");
+    }
+
+    /// Words that say nothing is known of the limits give way before what the thread runs on; a thread whose model
+    /// and mode are not yet known shows only them, at the row's end; and a provider with no source for the limits
+    /// says so.
+    #[test]
+    fn what_says_nothing_is_known_of_the_limits_gives_way_before_the_model_and_the_mode() {
+        let unknown = in_session(claude_settings(), Limits::NotYetKnown);
+        let no_source = in_session(claude_settings(), Limits::NoSource);
+        let unsaid = in_session(Settings::default(), Limits::NotYetKnown);
+
+        let expected = [
+            "claude-fable-5-2 · accept edits limits: not yet known",
+            "claude-fable-5-2 · accept edits limits: unknown",
+            "claude-fable-5-2 · accept edits",
+        ];
+        assert_eq!(session_rows(&unknown, &[60, 50, 40]), expected);
+        let no_source_rows = ["claude-fable-5-2 · accept edits limits: no source", expected[2]];
+        assert_eq!(session_rows(&no_source, &[60, 50]), no_source_rows);
+        assert_eq!(session_rows(&unsaid, &[60, 22]), ["limits: not yet known", "limits: unknown"]);
+        let (app, _) = showing(60, 10, unsaid);
+        let row = settled(&app).lines().nth(1).unwrap().to_owned();
+        // The row's margin.
+        assert!(row.ends_with("limits: not yet known") && row.chars().count() == 59, "not at the row's end: {row:?}");
+    }
+
+    /// A limit says how old it is once that matters, and when its window resets, as time passes; once a window has
+    /// reset, what was heard of it no longer holds, and it says so.
+    #[test]
+    fn a_limit_says_how_old_it_is_once_that_matters_and_its_reset_draws_nearer_as_time_passes() {
+        let limits = Limits::Heard { windows: vec![heard("5h", 12, 2 * 3600 + 900)] };
+        let (app, _) = showing(100, 10, in_session(claude_settings(), limits));
+        let mut shown = Vec::new();
+        for later in [0, 20 * 60, 2 * 3600 + 900] {
+            set_now(EPOCH + later);
+            app.advance(AGES_EVERY);
+            shown.push(rows(&settled(&app))[1].clone());
+        }
+        set_now(EPOCH);
+
+        let expected = [
+            "claude-fable-5-2 · accept edits 5h 12%, resets in 2h",
+            "claude-fable-5-2 · accept edits 5h 12%, resets in 115m (21m ago)",
+            "claude-fable-5-2 · accept edits 5h has reset (2h ago)",
+        ];
+        assert_eq!(shown, expected);
+    }
+
+    /// The session row is the thread's, so the list covers it with the rest of the page; and on a terminal too short
+    /// to leave the conversation three rows of its own beside it, it gives way whole.
+    #[test]
+    fn the_session_row_goes_with_the_page_and_gives_way_whole_on_a_short_terminal() {
+        let (app, _) = showing(60, 8, in_session(claude_settings(), two_windows()));
+        let kept = settled(&app);
+        app.resize(60, 7);
+        let short = settled(&app);
+        app.resize(60, 10);
+        app.press("ctrl+t");
+        let list = settled(&app);
+
+        assert_eq!(rows(&kept)[1], "claude-fable-5-2 · accept edits 5h 12% · 7d 77%", "{kept}");
+        assert!(!short.contains("7d 77%") && short.contains("┃ Fix"), "{short}");
+        assert!(list.starts_with(" Threads") && !list.contains("7d 77%"), "{list}");
     }
 }

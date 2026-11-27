@@ -1593,7 +1593,7 @@ mod tests {
         let (text, kind) = ("x".repeat(300), ItemKind::AssistantText);
         thread.apply(&ThreadEvent::ItemStarted { item: ItemId(2), kind, text });
         thread.apply(&ThreadEvent::ItemCompleted { item: ItemId(2) });
-        let (app, _) = showing(40, 8, thread);
+        let (app, _) = showing(40, 9, thread);
 
         let frame = settled(&app);
 
