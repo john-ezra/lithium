@@ -1902,16 +1902,15 @@ async fn a_turn_ends_at_once_though_its_adapter_is_not_reading_the_denial_its_en
     assert_eq!(kinds, [(UserMessage, "First"), (AssistantText, "One"), (PermissionRequest, "Bash ls")]);
 }
 
-/// The conversation with one adapter that answers "One" and then "Two", writing a line that is not UTF-8 after the
-/// first of the first turn's lines, if `in_the_turn`, or else after that turn's last.
-async fn answered_writing_a_line_that_is_not_utf8(in_the_turn: bool) -> Thread {
+/// The conversation with one adapter that answers "One" and then "Two", writing `not_utf8`, a line that is not
+/// UTF-8, after the first of the first turn's lines.
+async fn answered_writing_in_the_turn(not_utf8: &'static [u8]) -> Thread {
     let claude = through_small_pipes(1 << 16, move |mut lines, mut output| async move {
         let (_options, message) = (next(&mut lines).await, next(&mut lines).await);
         let (turn, uuid) = (reply("One"), message["uuid"].as_str().unwrap().to_owned());
-        let (before, after) = turn.split_at(if in_the_turn { 1 } else { turn.len() });
-        write(&mut output, before, &uuid).await;
-        output.write_all(b"not \xc3 UTF-8\n").await.unwrap();
-        write(&mut output, after, &uuid).await;
+        write(&mut output, &turn[..1], &uuid).await;
+        output.write_all(not_utf8).await.unwrap();
+        write(&mut output, &turn[1..], &uuid).await;
         let message = next(&mut lines).await;
         write(&mut output, &reply("Two"), message["uuid"].as_str().unwrap()).await;
         let _open = (lines, output);
@@ -1925,16 +1924,42 @@ async fn answered_writing_a_line_that_is_not_utf8(in_the_turn: bool) -> Thread {
 /// A line from the adapter that is not UTF-8 is passed over by itself, and the turn goes on, as does the adapter.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_line_that_is_not_utf8_in_a_turn_is_passed_over_and_the_turn_goes_on() {
-    let thread = answered_writing_a_line_that_is_not_utf8(true).await;
+    let thread = answered_writing_in_the_turn(b"not \xc3 UTF-8\n").await;
 
     assert_eq!(conversation(&thread), ANSWERED);
 }
 
-/// Between turns too, a line that is not UTF-8 is passed over, and the next message goes to the same adapter.
+/// Between turns too, a line that is not UTF-8 is passed over as the daemon listens to the adapter, and the next
+/// message goes to the same adapter. The adapter asks permission after the line, and is denied only once the daemon
+/// has read past it, before the next message is sent; what the adapter wrote is read as a message is delivered only
+/// as its own unit test says.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_line_that_is_not_utf8_between_turns_is_passed_over_and_the_adapter_is_kept() {
-    let thread = answered_writing_a_line_that_is_not_utf8(false).await;
+    let read_past = Arc::new(tokio::sync::Notify::new());
+    let claude = through_small_pipes(1 << 16, {
+        let read_past = Arc::clone(&read_past);
+        move |mut lines, mut output| async move {
+            let (_options, message) = (next(&mut lines).await, next(&mut lines).await);
+            write(&mut output, &reply("One"), message["uuid"].as_str().unwrap()).await;
+            output.write_all(b"not \xc3 UTF-8\n").await.unwrap();
+            write(&mut output, &[asks_for_ls(1)], "").await;
+            assert_eq!(next(&mut lines).await, unaskable(1));
+            read_past.notify_one();
+            let message = next(&mut lines).await;
+            write(&mut output, &reply("Two"), message["uuid"].as_str().unwrap()).await;
+            let _open = (lines, output);
+            std::future::pending().await
+        }
+    });
+    let path = SocketPath::new();
+    start_daemon(&path, claude);
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
+    client.exchange(&mut thread, "First").await;
+    let read = tokio::time::timeout(Duration::from_secs(5), read_past.notified()).await;
+    client.exchange(&mut thread, "Second").await;
+
+    assert!(read.is_ok(), "the daemon did not read past the line between turns");
     assert_eq!(conversation(&thread), ANSWERED);
 }
 
@@ -2293,6 +2318,31 @@ fn a_line_from_claudes_adapter_that_is_passed_over_is_logged_by_where_and_how_ne
     assert_eq!((between, within), (4, 1), "not each line passed over is logged once:\n{stderr}");
     let undecoded = stderr.matches("nullcoded: skipped a line from Claude's adapter, which is").count();
     assert_eq!(undecoded, 2, "not each line that could not be read is logged once:\n{stderr}");
+}
+
+/// A line from the adapter that is not UTF-8 is logged in fixed words and the adapter's name alone: nothing of the
+/// line, not its bytes, its length, or where in it the fault was.
+#[test]
+fn a_line_that_is_not_utf8_is_logged_by_who_wrote_it_alone() {
+    if std::env::var_os(LOGGING).is_some() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let thread = runtime.block_on(answered_writing_in_the_turn(b"MARKER-7Q \xc3 MARKER-7Q\n"));
+        assert_eq!(conversation(&thread), ANSWERED);
+        return;
+    }
+
+    let name = "a_line_that_is_not_utf8_is_logged_by_who_wrote_it_alone";
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(LOGGING, "1")
+        .output()
+        .unwrap();
+
+    let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "the copy failed:\n{stdout}\n{stderr}");
+    assert!(!stderr.contains("MARKER"), "the line's own bytes reached the daemon's log:\n{stderr}");
+    let logged: Vec<_> = stderr.lines().filter(|line| line.contains("UTF-8")).collect();
+    assert_eq!(logged, ["nullcoded: Claude's adapter wrote a line that is not UTF-8"], "{stderr}");
 }
 
 /// A Claude whose adapters are [`STAND_IN`] processes that record their options in `launches`, the first of which
