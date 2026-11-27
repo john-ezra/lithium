@@ -355,7 +355,7 @@ impl Git {
 
     /// Runs no more `git` but to take away what a start made, ends every `git` running, waits for every start it cut
     /// off to take away what it made, and then ends the last of those too. It returns once every session has ended,
-    /// which each ending bounds, as [`UNDO_LIMIT`] bounds the taking away.
+    /// which each ending bounds, as a limit of its own bounds the taking away.
     pub async fn stop(&self) {
         self.groups.stop().await;
         let _ = self.starts.subscribe().wait_for(|starts| *starts == 0).await;
@@ -678,8 +678,9 @@ impl Git {
     /// value, which outrank every other of the same name but the daemon's own, and leave all others as they are, the
     /// user's given in the environment among them. Each is given on the command line, which Git reads after every
     /// other way it takes settings, with its value in the environment, so that its name may hold `=`, as a filter's
-    /// may. A caller that set `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS` itself would drop the user's settings given
-    /// there, and be outranked by those it did not drop.
+    /// may. The values are so in the environment of every program Git starts, as a hook or a filter, which may read
+    /// them, so nothing secret is given through it. A caller that set `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS`
+    /// itself would drop the user's settings given there, and be outranked by those it did not drop.
     fn command_given(
         &self,
         folder: &Path,
