@@ -782,14 +782,16 @@ pub(crate) mod tests {
 
     /// A test's state directory, `0`, which is left for the store to make, inside a directory of the test's own that
     /// goes, with all it holds, once the test is done, so that whatever the test keeps [beside](Self::beside) the
-    /// state goes with it.
+    /// state goes with it. Both are named with every link resolved, as the system and Git name them, so that a test's
+    /// paths compare with theirs where the temporary directory is reached through a link, as macOS's is.
     pub(crate) struct TestDirectory(pub PathBuf, PathBuf);
 
     impl TestDirectory {
         pub(crate) fn new() -> Self {
             static NEXT: AtomicU32 = AtomicU32::new(0);
             let name = format!("nullcoded-store-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-            let own = std::env::temp_dir().join(name);
+            let temporary = std::fs::canonicalize(std::env::temp_dir()).expect("the temporary directory is there");
+            let own = temporary.join(name);
             std::fs::create_dir(&own).unwrap();
             Self(own.join("state"), own)
         }

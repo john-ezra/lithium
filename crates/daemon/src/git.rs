@@ -400,13 +400,7 @@ impl Git {
         let starting = Starting::new(&self.starts);
         let until = Instant::now() + MAKING_LIMIT;
         let Found { repository, prefix, commit } = self.find(folder, until).await?;
-        let making = self
-            .making
-            .lock()
-            .expect("the locks are only ever looked up")
-            .entry(repository.clone())
-            .or_default()
-            .clone();
+        let making = self.making_of(&repository);
         let Ok(_making) = tokio::time::timeout_at(until, making.lock()).await else {
             return Err(format!(
                 "another worktree was still being made in this repository after {}, so the daemon did not begin this \
@@ -450,6 +444,12 @@ impl Git {
         let folder =
             working.to_str().expect("a folder in a UTF-8 folder, named in UTF-8, is named in UTF-8").to_owned();
         Ok(Made { folder, worktree, made, _starting: starting })
+    }
+
+    /// What is held while a worktree of the repository whose Git directory is `repository`, as Git names it, is made.
+    fn making_of(&self, repository: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut making = self.making.lock().expect("the locks are only ever looked up");
+        making.entry(repository.to_owned()).or_default().clone()
     }
 
     /// Makes the branch `made` names, at its commit, and then `worktree` of the repository `folder` is in, checked out
@@ -1244,10 +1244,11 @@ mod tests {
         clone
     }
 
-    /// What `git_runs` holds while a worktree of `repository`, named by its Git directory, is made.
-    fn making_of(git_runs: &Git, repository: &Path) -> Arc<tokio::sync::Mutex<()>> {
-        let mut making = git_runs.making.lock().unwrap();
-        making.entry(repository.to_str().unwrap().to_owned()).or_default().clone()
+    /// What `git_runs` holds while a worktree of the repository `folder` is in is made, found as a start finds it.
+    async fn held_while_making(git_runs: &Git, folder: &Path) -> Arc<tokio::sync::Mutex<()>> {
+        let found =
+            git_runs.find(folder, Instant::now() + MAKING_LIMIT).await.unwrap_or_else(|reason| panic!("{reason}"));
+        git_runs.making_of(&found.repository)
     }
 
     /// Whether nothing a start made in `repository` is left: no folder in `worktrees`, no branch but `main`, and no
@@ -1270,7 +1271,7 @@ mod tests {
         let partial = partial_clone_never_answered(beside, &origin(beside, "origin"), "partial", &answering);
         let git_runs = Git::with_settings("/dev/null");
         let worktrees = beside.join("worktrees");
-        let another = making_of(&git_runs, &partial.join(".git"));
+        let another = held_while_making(&git_runs, &partial).await;
         let held = another.lock().await;
 
         let making = tokio::spawn({
@@ -1300,7 +1301,7 @@ mod tests {
         let repository = origin(&directory.0, "project");
         let git_runs = Git::with_settings("/dev/null");
         let worktrees = directory.0.join("worktrees");
-        let another = making_of(&git_runs, &repository.join(".git"));
+        let another = held_while_making(&git_runs, &repository).await;
         let _held = another.lock().await;
 
         let making = tokio::spawn({
