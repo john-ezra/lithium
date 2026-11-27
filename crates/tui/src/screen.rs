@@ -152,7 +152,12 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
                     screen.list.remove(*thread);
                     screen.list_changed(app);
                 }
-                DaemonMessage::Deleted { .. } => drop(screen.opening.pop_front()),
+                DaemonMessage::Deleted { thread } => {
+                    if let Some(Opening::Delete(asked)) = screen.opening.pop_front() {
+                        screen.list.answered(app, asked, asked == *thread);
+                    }
+                    screen.list_changed(app);
+                }
                 DaemonMessage::Gone { thread } => screen.gone(app, *thread),
             }
         }
@@ -425,7 +430,7 @@ impl Screen {
         if key.kind == KeyEventKind::Release {
             return false;
         }
-        if self.list.view.is_visible() {
+        if self.list.is_shown() {
             return self.list_key(app, key);
         }
         if key.matches("ctrl+t") {
@@ -664,17 +669,15 @@ impl Screen {
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_showing(app, false);
         }
-        self.list.choose_for(self.shown_id());
         self.page.visible(false);
-        self.list.view.visible(true);
         app.blur();
-        self.list.draw(app, self.disconnected.as_ref().map(down_word));
+        self.list.show(app, self.shown_id(), self.disconnected.as_ref().map(down_word));
     }
 
     /// Shows the page, in the list's place if the list shows, with the conversation on it on screen.
     fn reveal(&mut self, app: &App) {
         self.wanted = None;
-        self.list.view.visible(false);
+        self.list.hide();
         self.page.visible(true);
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_showing(app, true);
@@ -702,6 +705,7 @@ impl Screen {
             Some(Chosen::Delete(id)) => {
                 if (self.send)(ClientMessage::Delete { thread: id }) {
                     self.opening.push_back(Opening::Delete(id));
+                    self.list.deleting(id);
                 } else {
                     self.list.tell("Cannot delete it: the daemon cannot be reached".to_owned());
                 }
@@ -819,7 +823,10 @@ impl Screen {
             }
             Opening::Thread(_) => {}
             Opening::Again(id) => self.let_go(app, id, shown_reason(app, reason)),
-            Opening::Delete(_) => self.list.tell(format!("Cannot delete it: {}", shown_reason(app, reason))),
+            Opening::Delete(id) => {
+                self.list.answered(app, id, false);
+                self.list.tell(format!("Cannot delete it: {}", shown_reason(app, reason)));
+            }
         }
         self.list_changed(app);
     }
@@ -977,6 +984,7 @@ impl Screen {
                 self.hand_back(app, Some(thread), texts, NEVER_KNOWN.to_owned());
             }
         }
+        let mut deletes_dropped = false;
         for asked in std::mem::take(&mut self.opening) {
             match asked {
                 Opening::Start => {
@@ -984,15 +992,20 @@ impl Screen {
                 }
                 Opening::Thread(_) => self.refused(app, asked, DROPPED),
                 Opening::Again(_) => {}
-                Opening::Delete(id) => self.list.tell(
-                    match self.disconnected.as_ref().is_some_and(|disconnected| disconnected.retrying) {
-                        _ if deletes_unsent.contains(&id) => DELETE_NOT_SENT,
-                        true => DELETE_DROPPED,
-                        false => DELETE_NEVER_KNOWN,
-                    }
-                    .to_owned(),
-                ),
+                Opening::Delete(id) if deletes_unsent.contains(&id) => {
+                    self.list.answered(app, id, false);
+                    self.list.tell(DELETE_NOT_SENT.to_owned());
+                }
+                // It awaits its answer until the link is back, when the list shows it, or says it will not be.
+                Opening::Delete(_) => deletes_dropped = true,
             }
+        }
+        let retrying = self.disconnected.as_ref().is_some_and(|disconnected| disconnected.retrying);
+        if retrying && deletes_dropped {
+            self.list.tell(DELETE_DROPPED.to_owned());
+        } else if !retrying && self.list.awaits_answers() {
+            self.list.unanswered();
+            self.list.tell(DELETE_NEVER_KNOWN.to_owned());
         }
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_reachable(app, false);
@@ -1004,6 +1017,8 @@ impl Screen {
     /// every thread the screen follows, the one shown first, each to take the place of what the screen holds of it.
     fn reconnect(&mut self, app: &App) {
         self.disconnected = None;
+        // The connection that would have answered them has ended; the list this one brings shows how they ended.
+        self.list.unanswered();
         (self.send)(ClientMessage::List);
         let mut others: Vec<ThreadId> = self.followed.keys().copied().collect();
         others.sort_by_key(|id| id.0);
@@ -1016,7 +1031,7 @@ impl Screen {
 
     /// Redraws what shows the list: the list, if it is shown, and the thread's word of the others that ask.
     fn list_changed(&mut self, app: &App) {
-        if self.list.view.is_visible() {
+        if self.list.is_shown() {
             self.list.draw(app, self.disconnected.as_ref().map(down_word));
         }
         self.refresh(app);
@@ -2627,14 +2642,18 @@ mod tests {
         app.press("ctrl+y");
         link_takes(true);
         said.push(settled(&app));
+        // As the link says it: first that it is bringing the link back, and only after, if it cannot, that it will
+        // not.
         for disconnected in [
-            Disconnected { unsent: vec![delete()], ..dropped() },
-            dropped(),
-            Disconnected { retrying: false, ..dropped() },
+            vec![Disconnected { unsent: vec![delete()], ..dropped() }],
+            vec![dropped()],
+            vec![dropped(), dropped(), Disconnected { retrying: false, ..dropped() }],
         ] {
             let (app, _) = confirmed();
             app.press("ctrl+y");
-            app.proxy().send(disconnected).unwrap();
+            for disconnected in disconnected {
+                app.proxy().send(disconnected).unwrap();
+            }
             said.push(settled(&app));
         }
 
@@ -2643,6 +2662,7 @@ mod tests {
         for (frame, expected) in said.iter().zip(expected) {
             assert!(rows(frame).join(" ").contains(expected), "expected {expected:?}:\n{frame}");
         }
+        assert!(!rows(&said[3]).join(" ").contains("once the link is back"), "{}", said[3]);
     }
 
     /// After the link comes back, the list holds numbers from the connection that ended until the daemon lists its

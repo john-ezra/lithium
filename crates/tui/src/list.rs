@@ -4,7 +4,9 @@
 //! widgets, so a list of hundreds costs what a screenful does.
 //!
 //! A thread is deleted from the list only once the user confirms it, by a key that is never text, pressed once the
-//! confirmation has been on screen, unchanged and whole, for [`ARM_AFTER`], as a request's answer keys are.
+//! confirmation has been on screen, unchanged and whole, for [`ARM_AFTER`], as a request's answer keys are. All of a
+//! confirmation is one value, made as it is asked for and dropped as it ends, however it ends, so that nothing of one
+//! acts for another, or for none.
 
 use crate::conversation::ARM_AFTER;
 use crate::fit::{
@@ -17,7 +19,7 @@ use opentui::prelude::*;
 use opentui::style::Span;
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 /// What the user chose in the list.
 #[derive(Debug, PartialEq, Eq)]
@@ -39,11 +41,13 @@ pub struct List {
     title: Text,
     status: Text,
     rows: View,
-    /// Why the daemon would not open or delete a thread, until the next key.
-    refusal: Option<String>,
+    /// What the list says under its threads until the next key, such as why the daemon would not open or delete a
+    /// thread. It stays while the list is hidden, to show when it next shows.
+    said: Option<Said>,
     /// The deletion the user is asked to confirm, if one is.
-    confirming: Option<Confirming>,
-    arming: Arming,
+    confirming: Option<Confirmation>,
+    /// The threads whose deletion the daemon has yet to answer, each by its title as it was when it was confirmed.
+    deleting: HashMap<ThreadId, String>,
     notice: Text,
     keys: Text,
     threads: HashMap<ThreadId, ThreadSummary>,
@@ -58,33 +62,31 @@ pub struct List {
     theme: Theme,
 }
 
-/// A deletion of `thread` the user is asked to confirm.
-struct Confirming {
+/// What the list says under its threads, and how.
+struct Said {
+    text: String,
+    /// Whether it says why something was not done, rather than that it was.
+    refusing: bool,
+}
+
+/// A deletion of `thread` the user is asked to confirm, from the key that asks until a key ends it, or the list
+/// hides, is listed again, or can no longer carry it out.
+struct Confirmation {
     thread: ThreadId,
-    /// What the confirmation showed when last drawn, if it showed whole, as the confirming key's moment counts from.
-    shown: Option<Vec<String>>,
+    /// The confirmation as it shows whole, while it does.
+    showing: Option<Showing>,
 }
 
-/// Whether the key that confirms a deletion acts, shared with the timer that lets it, and the moment the timer counts
-/// for, which starts over whenever what the confirmation shows changes.
-#[derive(Clone, Default)]
-struct Arming {
+/// What a confirmation shows whole, and whether it has shown so, unchanged, for [`ARM_AFTER`], which the timer
+/// started as it came to show so says. Made afresh whenever what shows changes, so that the timer of what showed
+/// before, which holds only a weak hold on it, reaches nothing.
+struct Showing {
+    lines: Vec<String>,
     armed: Rc<Cell<bool>>,
-    moment: Rc<Cell<u64>>,
 }
-
-impl Arming {
-    /// Starts the moment over, with the key not acting until a timer for the new moment says it does.
-    fn restart(&self) -> u64 {
-        self.armed.set(false);
-        self.moment.set(self.moment.get() + 1);
-        self.moment.get()
-    }
-}
-
 /// What a confirmation says of a deletion under the line that names the thread.
-const DELETES: &str = "Null Code removes its record from disk, for good. The provider's own transcript of it, if it keeps one, is left \
-     alone.";
+const DELETES: &str = "Null Code removes its record from disk, for good. The provider's own transcript of it, if it \
+                       keeps one, is left alone.";
 
 /// The keys while a deletion asks to be confirmed, once the confirming key acts.
 const CONFIRM_KEYS: &[&str] = &["ctrl+y delete", "any other key keeps it"];
@@ -134,16 +136,16 @@ impl List {
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
         let view = View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&notice).child(&keys);
         view.visible(false);
-        let threads = HashMap::new();
-        let (refusal, confirming, arming, listed) = (None, None, Arming::default(), false);
+        let (threads, deleting) = (HashMap::new(), HashMap::new());
+        let (said, confirming, listed) = (None, None, false);
         Self {
             view,
             title,
             status,
             rows,
-            refusal,
+            said,
             confirming,
-            arming,
+            deleting,
             notice,
             keys,
             threads,
@@ -155,10 +157,14 @@ impl List {
         }
     }
 
-    /// Replaces every summary with `threads`, as the daemon lists them on the connection the link is on.
+    /// Replaces every summary with `threads`, as the daemon lists them on the connection the link is on. A
+    /// confirmation asked of the list as it stood before ends unconfirmed.
     pub fn replace(&mut self, threads: Vec<ThreadSummary>) {
         self.threads = threads.into_iter().map(|thread| (thread.id, thread)).collect();
         self.listed = true;
+        if self.confirming.take().is_some() {
+            self.tell("Not deleted, as the daemon listed its threads again as it was asked: d asks again.".to_owned());
+        }
     }
 
     /// Takes it that the connection the threads were listed on has ended, so that until the next lists them their
@@ -190,9 +196,57 @@ impl List {
         self.threads.values().filter(asks).count()
     }
 
+    /// Shows the list in place of whatever shows, choosing the first thread that asks, but `shown`, the thread the
+    /// screen shows; else `shown`; else the thread chosen before; and draws it as [`Self::draw`] does.
+    pub fn show(&mut self, app: &App, shown: Option<ThreadId>, down: Option<&str>) {
+        self.choose_for(shown);
+        self.view.visible(true);
+        self.draw(app, down);
+    }
+
+    /// Hides the list, which ends a confirmation it asks.
+    pub fn hide(&mut self) {
+        self.view.visible(false);
+        self.confirming = None;
+    }
+
+    /// Whether the list shows.
+    pub fn is_shown(&self) -> bool {
+        self.view.is_visible()
+    }
+
+    /// Takes it that the deletion of `thread` has been sent to the daemon, which has yet to answer it.
+    pub fn deleting(&mut self, thread: ThreadId) {
+        let title = self.threads.get(&thread).map(|thread| thread.title.clone()).unwrap_or_default();
+        self.deleting.insert(thread, title);
+    }
+
+    /// Takes it that the daemon has answered the deletion of `thread`, or will not, having carried it out if
+    /// `deleted`, which the list then says, taking the thread out if it has yet to.
+    pub fn answered(&mut self, app: &App, thread: ThreadId, deleted: bool) {
+        let Some(title) = self.deleting.remove(&thread) else { return };
+        if deleted {
+            self.remove(thread);
+            let title = one_line(app, &title);
+            let said =
+                if title.is_empty() { "Deleted the new thread.".to_owned() } else { format!("Deleted “{title}”.") };
+            self.said = Some(Said { text: said, refusing: false });
+        }
+    }
+
+    /// Whether a deletion the daemon has yet to answer awaits it.
+    pub fn awaits_answers(&self) -> bool {
+        !self.deleting.is_empty()
+    }
+
+    /// Stops waiting for an answer to any deletion, as on a connection that will never give one.
+    pub fn unanswered(&mut self) {
+        self.deleting.clear();
+    }
+
     /// Chooses the first thread that asks, but `shown`, the thread the screen shows; else `shown`; else the thread
     /// chosen before.
-    pub fn choose_for(&mut self, shown: Option<ThreadId>) {
+    fn choose_for(&mut self, shown: Option<ThreadId>) {
         let rows = rows(&self.threads);
         let threads = rows.iter().filter_map(|row| match row {
             Row::Thread(thread) => Some(*thread),
@@ -202,8 +256,6 @@ impl List {
         let chosen = asking.map(|thread| thread.id).or(shown.filter(|shown| self.threads.contains_key(shown)));
         let chosen = chosen.or(self.cursor.filter(|cursor| self.threads.contains_key(cursor)));
         self.cursor = chosen.or(threads.map(|thread| thread.id).next());
-        self.refusal = None;
-        self.confirming = None;
     }
 
     /// Says, until the next key, why the daemon would not open the thread chosen: `reason`, from outside, as
@@ -212,19 +264,19 @@ impl List {
         self.tell(format!("Cannot open it: {}", shown_reason(app, reason)));
     }
 
-    /// Says `said` where a refusal shows, until the next key.
+    /// Says `said`, why something was not done, under the threads, until the next key.
     pub fn tell(&mut self, said: String) {
-        self.refusal = Some(said);
+        self.said = Some(Said { text: said, refusing: true });
     }
 
     /// Acts on `key`, and says what the user chose by it, if anything. `here` is the folder and agent of the thread
     /// the screen shows, for a new thread when the list has none to take them from.
     pub fn key(&mut self, app: &App, key: &KeyEvent, here: (&str, Option<&str>)) -> Option<Chosen> {
         let room = self.room(app);
-        self.refusal = None;
-        if let Some(Confirming { thread, .. }) = self.confirming {
-            return self.confirm(app, key, thread);
+        if self.confirming.is_some() {
+            return self.confirm(key);
         }
+        self.said = None;
         let page = isize::try_from(room).unwrap_or(1).max(1);
         let moved = match () {
             () if key.matches("up") => Some(-1),
@@ -252,38 +304,44 @@ impl List {
         if key.matches("d")
             && let Some(thread) = chosen
         {
-            self.confirming = Some(Confirming { thread: thread.id, shown: None });
+            if self.deleting.contains_key(&thread.id) {
+                self.tell("It is being deleted already: the daemon has yet to answer.".to_owned());
+            } else {
+                self.confirming = Some(Confirmation { thread: thread.id, showing: None });
+            }
         }
         None
     }
 
-    /// Acts on `key` while the deletion of `thread` asks to be confirmed. Ctrl+Y, which is never text, confirms it,
-    /// only once it has been on screen, unchanged, for [`ARM_AFTER`]; pressed or held down before then, it starts that
-    /// moment over. Any other key keeps the thread, and does nothing else, and a key held down is pressed once.
-    fn confirm(&mut self, app: &App, key: &KeyEvent, thread: ThreadId) -> Option<Chosen> {
-        if key.matches("ctrl+y") && !self.arming.armed.get() {
-            self.arm(app);
-            return None;
-        }
+    /// Acts on `key` while a deletion asks to be confirmed. Ctrl+Y, which is never text, confirms it, once it has been
+    /// on screen whole, unchanged, for [`ARM_AFTER`]. Any other key keeps the thread, and does nothing else, as does
+    /// Ctrl+Y pressed before then, so that one held down from then finds nothing to confirm. A key held down, where
+    /// the terminal says so, is pressed once.
+    fn confirm(&mut self, key: &KeyEvent) -> Option<Chosen> {
         if key.kind == KeyEventKind::Repeat {
             return None;
         }
-        self.confirming = None;
-        self.arming.restart();
-        key.matches("ctrl+y").then_some(Chosen::Delete(thread))
+        let confirmation = self.confirming.take()?;
+        let armed = confirmation.showing.is_some_and(|showing| showing.armed.get());
+        match () {
+            () if !key.matches("ctrl+y") => None,
+            () if armed => Some(Chosen::Delete(confirmation.thread)),
+            () => {
+                let early = "Kept: ctrl+y deletes only once the question has shown for half a second, and names \
+                             itself then.";
+                self.said = Some(Said { text: early.to_owned(), refusing: false });
+                None
+            }
+        }
     }
 
-    /// Starts the confirming key's moment over: it acts once the confirmation has shown whole, unchanged, for
-    /// [`ARM_AFTER`], and the keys then say so.
-    fn arm(&self, app: &App) {
-        let moment = self.arming.restart();
-        if self.confirming.as_ref().is_none_or(|confirming| confirming.shown.is_none()) {
-            return;
-        }
-        let (arming, keys) = (self.arming.clone(), self.keys.clone());
+    /// Has the confirming key act once `showing` has shown for [`ARM_AFTER`], if it is still what shows, and the keys
+    /// then say so.
+    fn arm(&self, app: &App, showing: &Showing) {
+        let (armed, keys): (Weak<Cell<bool>>, Text) = (Rc::downgrade(&showing.armed), self.keys.clone());
         app.set_timeout(ARM_AFTER, move |cx| {
-            if arming.moment.get() == moment {
-                arming.armed.set(true);
+            if let Some(armed) = armed.upgrade() {
+                armed.set(true);
                 keys.set_text(fitted(cx.app(), CONFIRM_KEYS, usize::from(cx.app().size().0)));
             }
         });
@@ -322,9 +380,9 @@ impl List {
     /// keys'.
     fn notice_rows(&self, app: &App) -> usize {
         let (width, height) = app.size();
-        let lines = match (&self.confirming, &self.refusal) {
+        let lines = match (&self.confirming, &self.said) {
             (Some(confirming), _) => self.confirmation(app, confirming.thread).map_or(0, |lines| lines.len()),
-            (None, Some(refusal)) => wrapped(app, refusal, inside(width)).len(),
+            (None, Some(said)) => wrapped(app, &said.text, inside(width)).len(),
             (None, None) => 0,
         };
         lines.min(usize::from(height).saturating_sub(2))
@@ -395,7 +453,10 @@ impl List {
                     if chosen {
                         view.bg(theme.surface);
                     }
-                    let (word, color) = state_word(thread.state, theme);
+                    let (word, color) = match self.deleting.contains_key(&thread.id) {
+                        true => ("deleting", theme.muted),
+                        false => state_word(thread.state, theme),
+                    };
                     let mut room = inside.saturating_sub(2 + STATE_COLUMNS);
                     let (title, agent_name) = (one_line(app, &thread.title), one_line(app, &thread.agent));
                     let agent = 2 + columns(app, &agent_name);
@@ -422,10 +483,10 @@ impl List {
         }
     }
 
-    /// Draws the notice, a refusal or the confirmation of a deletion, and the keys under it, and starts the confirming
-    /// key's moment over if what the confirmation shows has changed, or it no longer shows whole. A confirmation the
-    /// thread is gone from, that cannot reach the daemon, or whose thread the daemon has yet to list on the connection
-    /// the link is on, ends saying why.
+    /// Draws the notice, what the list says or the confirmation of a deletion, and the keys under it. A confirmation
+    /// whose showing whole has changed, or begun, shows anew, its key acting after [`ARM_AFTER`] again. One the thread
+    /// is gone from, that cannot reach the daemon, or whose thread the daemon has yet to list on the connection the
+    /// link is on, ends saying why.
     fn draw_notice(&mut self, app: &App, down: bool) {
         let (width, height) = (app.size().0, usize::from(app.size().1));
         let ended = match &self.confirming {
@@ -436,14 +497,13 @@ impl List {
         };
         if let Some(ended) = ended {
             self.confirming = None;
-            self.arming.restart();
             self.tell(ended.to_owned());
         }
         let Some(thread) = self.confirming.as_ref().map(|confirming| confirming.thread) else {
-            let refusal = self.refusal.as_deref().unwrap_or_default();
-            let refusal = wrapped_within(app, refusal, inside(width), self.notice_rows(app));
-            self.notice.fg(self.theme.error).visible(!refusal.is_empty());
-            self.notice.set_text(refusal.join("\n"));
+            let (said, refusing) = self.said.as_ref().map_or(("", true), |said| (said.text.as_str(), said.refusing));
+            let said = wrapped_within(app, said, inside(width), self.notice_rows(app));
+            self.notice.fg(if refusing { self.theme.error } else { self.theme.muted }).visible(!said.is_empty());
+            self.notice.set_text(said.join("\n"));
             self.keys.set_text(fitted(app, KEYS, usize::from(width)));
             return;
         };
@@ -451,18 +511,21 @@ impl List {
         let keys = fitted(app, CONFIRM_KEYS, usize::from(width));
         // Whole means every line of it, between the bar and the keys, and the confirming key named under it.
         let whole = lines.clone().filter(|lines| lines.len() + 2 <= height && keys.contains(CONFIRM_KEYS[0]));
-        if self.confirming.as_ref().is_some_and(|confirming| confirming.shown != whole) {
-            if let Some(confirming) = &mut self.confirming {
-                confirming.shown = whole;
+        let confirming = self.confirming.as_mut().expect("a confirmation is asked");
+        if confirming.showing.as_ref().map(|showing| &showing.lines) != whole.as_ref() {
+            confirming.showing = whole.map(|lines| Showing { lines, armed: Rc::default() });
+            if let Some(showing) = &self.confirming.as_ref().expect("a confirmation is asked").showing {
+                self.arm(app, showing);
             }
-            self.arm(app);
         }
+        let armed = self.confirming.as_ref().and_then(|confirming| confirming.showing.as_ref());
+        let armed = armed.is_some_and(|showing| showing.armed.get());
         let shown = lines.unwrap_or_default();
         let rows = self.notice_rows(app);
         self.notice.fg(self.theme.warning).visible(rows > 0);
         self.notice.set_text(shown.into_iter().take(rows).collect::<Vec<_>>().join("\n"));
         // Until the key acts its row is kept, so that nothing moves as it comes.
-        self.keys.set_text(if self.arming.armed.get() { keys } else { " ".to_owned() });
+        self.keys.set_text(if armed { keys } else { " ".to_owned() });
     }
 }
 
@@ -701,16 +764,14 @@ mod tests {
 
     /// D asks to confirm the deletion of the thread chosen, naming it, and saying there what is removed and that the
     /// provider's own transcript is left alone. Only ctrl+y, which is never text, confirms it, and only once the
-    /// confirmation has been on screen for half a second; until then the keys are not named, and ctrl+y starts the
-    /// half second over.
+    /// confirmation has been on screen for half a second; until then the keys are not named.
     #[test]
     fn a_thread_is_deleted_only_by_ctrl_y_once_its_confirmation_has_shown_for_half_a_second() {
         let (app, sent) = confirming(80, 24);
         let asked = settled(&app);
-        app.press("ctrl+y");
         app.advance(ARM_AFTER - Duration::from_millis(1));
         let sent_early = deletes(&sent);
-        let restarted = settled(&app);
+        let early = settled(&app);
         app.advance(Duration::from_millis(1));
         let armed = settled(&app);
         app.press("ctrl+y");
@@ -725,7 +786,7 @@ mod tests {
         assert!(asked.contains("› asking   Write the notes"), "the thread is not shown chosen:\n{asked}");
         assert!(!asked.contains("ctrl+y"), "the key is named before it acts:\n{asked}");
         assert!(sent_early.is_empty(), "deleted before the confirmation had shown for half a second");
-        assert!(!restarted.contains("ctrl+y"), "ctrl+y pressed early did not start the moment over:\n{restarted}");
+        assert!(!early.contains("ctrl+y"), "the key is named before its moment:\n{early}");
         assert_eq!(rows(&armed).last().unwrap(), CONFIRM, "{armed}");
         assert_eq!(deletes(&sent), [4]);
         assert!(!after.contains("Delete “"), "the confirmation stays:\n{after}");
@@ -771,27 +832,27 @@ mod tests {
         app.proxy().send(listed(summary(4, PROJECT, retitled, ThreadState::Asking))).unwrap();
         let changed = settled(&app);
         app.advance(ARM_AFTER / 2);
-        app.press("ctrl+y");
-        let sent_after_change = deletes(&sent);
-        app.advance(ARM_AFTER);
+        let after_change = settled(&app);
+        app.advance(ARM_AFTER / 2);
+        let armed = settled(&app);
         app.resize(60, 24);
         let resized = settled(&app);
-        app.press("ctrl+y");
-        let sent_after_resize = deletes(&sent);
         app.advance(ARM_AFTER);
+        let armed_again = settled(&app);
         app.press("ctrl+y");
 
         let named = changed.lines().find(|row| row.contains("Delete “")).unwrap_or_default().trim_end();
         assert!(named.ends_with("…”?") && !named.contains('\u{1b}'), "{changed}");
         assert!(named.chars().count() <= 79, "{changed}");
-        assert!(sent_after_change.is_empty(), "deleted before the new title had shown for half a second");
-        assert!(!resized.contains("ctrl+y"), "{resized}");
-        assert!(sent_after_resize.is_empty(), "deleted before the resized confirmation had shown for half a second");
+        assert!(!after_change.contains("ctrl+y"), "the key acts before the new title had shown for half a second");
+        assert!(armed.contains("ctrl+y delete"), "{armed}");
+        assert!(!resized.contains("ctrl+y"), "the key acts before the resized confirmation had shown:\n{resized}");
+        assert!(armed_again.contains("ctrl+y delete"), "{armed_again}");
         assert_eq!(deletes(&sent), [4]);
     }
 
-    /// A confirmation that cannot show whole, on a page too short or too narrow for it, never confirms, and does
-    /// once the page is large enough for it again, after the half second.
+    /// A confirmation that cannot show whole, on a page too short or too narrow for it, never confirms: its key
+    /// keeps the thread. Asked again once the page is large enough, it confirms after the half second.
     #[test]
     fn a_confirmation_that_cannot_show_whole_never_confirms() {
         for (width, height) in [(80, 4), (12, 24), (60, 5)] {
@@ -799,10 +860,9 @@ mod tests {
             app.advance(ARM_AFTER * 2);
             let frame = settled(&app);
             app.press("ctrl+y");
-            app.advance(ARM_AFTER * 2);
-            app.press("ctrl+y");
             let sent_small = deletes(&sent);
             app.resize(80, 24);
+            app.press("d");
             app.advance(ARM_AFTER);
             app.press("ctrl+y");
 
@@ -856,5 +916,146 @@ mod tests {
         let said = "Cannot delete it: its file has been replaced by another, which is left as it is";
         assert!(rows(&refused).join(" ").contains(said), "{refused}");
         assert!(refused.contains("› asking   Write the notes"), "{refused}");
+    }
+
+    /// The thread `id` in [`PROJECT`], with nothing in it yet, as the daemon opens it.
+    fn opened(id: u64) -> DaemonMessage {
+        let thread = nullcode_protocol::Thread {
+            id: ThreadId(id),
+            agent: "test".to_owned(),
+            folder: PROJECT.to_owned(),
+            items: Vec::new(),
+            waiting: Vec::new(),
+            running_turn: None,
+        };
+        DaemonMessage::Opened { thread }
+    }
+
+    /// Nothing of a confirmation outlives it. One left as a thread chosen before it opens and hides the list, and
+    /// the list then shown again, leaves no key armed for the next, which on a page too small to show it whole
+    /// never confirms, and no timer to name the confirming key over the list's own keys.
+    #[test]
+    fn a_confirmation_ended_by_the_list_hiding_leaves_nothing_armed_and_no_timer_behind() {
+        let (app, sent) = listing(60, 24, threads());
+        app.press("ctrl+t");
+        app.press("down");
+        app.press("enter");
+        app.press("d");
+        app.advance(ARM_AFTER);
+        app.proxy().send(opened(2)).unwrap();
+        settled(&app);
+        app.press("ctrl+t");
+        app.resize(60, 5);
+        app.press("d");
+        app.advance(Duration::from_millis(50));
+        app.press("ctrl+y");
+        let sent_small = deletes(&sent);
+
+        let (app, _) = listing(80, 24, threads());
+        app.press("ctrl+t");
+        app.press("down");
+        app.press("enter");
+        app.press("d");
+        app.advance(ARM_AFTER / 5);
+        app.proxy().send(opened(2)).unwrap();
+        settled(&app);
+        app.press("ctrl+t");
+        app.advance(ARM_AFTER);
+        let back = settled(&app);
+
+        assert!(sent_small.is_empty(), "deleted with no confirmation on screen whole");
+        assert!(!back.contains("ctrl+y"), "a confirmation that ended named its key over the list's:\n{back}");
+        assert!(back.contains("d delete"), "{back}");
+    }
+
+    /// Ctrl+Y before the confirmation's key acts keeps the thread, as any other key does, so that a Ctrl+Y held down,
+    /// on a terminal that sends each repeat as a press, finds nothing to confirm once the key would act.
+    #[test]
+    fn ctrl_y_before_its_moment_keeps_the_thread_and_held_down_never_confirms() {
+        let (app, sent) = confirming(80, 24);
+        app.advance(ARM_AFTER / 5);
+        app.press("ctrl+y");
+        let kept = settled(&app);
+        app.advance(ARM_AFTER);
+        app.press("ctrl+y");
+        let after = settled(&app);
+
+        assert!(deletes(&sent).is_empty(), "a ctrl+y held from before its moment deleted");
+        for frame in [&kept, &after] {
+            assert!(!frame.contains("Delete “"), "the confirmation stays:\n{frame}");
+        }
+        assert!(kept.contains("› asking   Write the notes"), "{kept}");
+    }
+
+    /// A thread whose deletion awaits the daemon's answer says so in its row, and takes no second deletion, so that
+    /// a link that drops then cannot say a deletion that may have been carried out was not.
+    #[test]
+    fn a_thread_whose_deletion_awaits_its_answer_says_so_and_takes_no_second() {
+        let (app, sent) = confirming(80, 24);
+        app.advance(ARM_AFTER);
+        app.press("ctrl+y");
+        let awaiting = settled(&app);
+        app.press("d");
+        let again = settled(&app);
+        app.advance(ARM_AFTER);
+        app.press("ctrl+y");
+        let unsent: Vec<ClientMessage> = sent.borrow()[1..].to_vec();
+        app.proxy().send(crate::link::Disconnected { unsent, ..dropped() }).unwrap();
+        let dropped = rows(&settled(&app)).join(" ");
+
+        assert!(awaiting.contains("› deleting Write the notes"), "{awaiting}");
+        assert!(!again.contains("Delete “"), "a second deletion was asked:\n{again}");
+        assert_eq!(deletes(&sent), [4]);
+        assert!(!dropped.contains("Not deleted"), "{dropped}");
+        assert!(dropped.contains("which it may have carried out"), "{dropped}");
+    }
+
+    /// The daemon's answer to a deletion shows in the list, and the thread leaves it with that answer, if not before.
+    #[test]
+    fn a_deletion_the_daemon_carries_out_says_so_and_the_thread_leaves_the_list() {
+        let (app, _) = confirming(80, 24);
+        app.advance(ARM_AFTER);
+        app.press("ctrl+y");
+        app.proxy().send(DaemonMessage::Deleted { thread: ThreadId(4) }).unwrap();
+        let deleted = settled(&app);
+
+        assert!(deleted.contains("Deleted “Write the notes”."), "{deleted}");
+        assert!(!deleted.contains("deleting"), "{deleted}");
+        assert!(rows(&deleted).iter().all(|row| !row.ends_with("Write the notes test")), "{deleted}");
+    }
+
+    /// A refusal that comes once the user has left the list shows when the list next shows.
+    #[test]
+    fn a_refusal_that_comes_after_the_list_was_left_shows_when_it_next_shows() {
+        let (app, _) = confirming(80, 24);
+        app.advance(ARM_AFTER);
+        app.press("ctrl+y");
+        app.press("escape");
+        let reason = "its file has been replaced by another, which is left as it is".to_owned();
+        app.proxy().send(DaemonMessage::Refused { reason }).unwrap();
+        settled(&app);
+        app.press("ctrl+t");
+        let shown = rows(&settled(&app)).join(" ");
+
+        assert!(shown.contains("Cannot delete it: its file has been replaced by another"), "{shown}");
+    }
+
+    /// A thread with no title yet is named as the new thread it is, and deleted as any other.
+    #[test]
+    fn a_thread_with_no_title_is_asked_of_as_a_new_thread_and_deleted_once_confirmed() {
+        let mut threads = threads();
+        threads.push(summary(5, PROJECT, "", ThreadState::Idle));
+        let (app, sent) = listing(80, 24, threads);
+        app.press("ctrl+t");
+        for _ in 0..4 {
+            app.press("up");
+        }
+        app.press("d");
+        let asked = settled(&app);
+        app.advance(ARM_AFTER);
+        app.press("ctrl+y");
+
+        assert!(asked.contains("Delete this new thread?"), "{asked}");
+        assert_eq!(deletes(&sent), [5]);
     }
 }
