@@ -13,8 +13,9 @@
 //! A thread's file is its only copy. Loading a thread replays its changes, and every later change is appended,
 //! so nothing on disk is ever rewritten. Deleting a thread removes its file, and each content file no other thread
 //! refers to, and leaves no other trace of it. `last-thread` holds a number alone, so that the id of a thread deleted
-//! is never given again in this directory, though it was the highest. Nothing here is opened through a link, so that
-//! what the store reads and writes is only ever what is in the directory itself.
+//! is never given again in this directory, though it was the highest. Every entry here is the thing itself, never a
+//! link, as the store checks once it holds the lock, and every file is opened without following one, so that what the
+//! store reads and writes is only ever what is in the directory itself.
 
 mod content;
 mod journal;
@@ -207,13 +208,9 @@ impl Store {
     fn open_with(directory: &Path, files: OpenFiles) -> io::Result<Self> {
         DirBuilder::new().recursive(true).mode(0o700).create(directory)?;
         std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(directory.join("lock"))?;
+        let lock_path = own(directory, "lock", Kind::File)?;
+        let (lock, _) = regular(OpenOptions::new().create(true).truncate(false).write(true).mode(0o600), &lock_path)
+            .map_err(|error| io::Error::new(error.kind(), format!("lock in it cannot be opened: {error}")))?;
         lock.try_lock().map_err(|error| match error {
             TryLockError::WouldBlock => io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -221,18 +218,20 @@ impl Store {
             ),
             TryLockError::Error(error) => error,
         })?;
-        let threads = directory.join("threads");
-        DirBuilder::new().recursive(true).mode(0o700).create(&threads)?;
-        let last_thread = directory.join("last-thread");
+        // Checked once, under the lock, so that no other daemon changes them meanwhile.
+        let threads = own(directory, "threads", Kind::Directory)?;
+        let content = own(directory, "content", Kind::Directory)?;
+        let worktrees = own(directory, "worktrees", Kind::Directory)?;
+        let last_thread = own(directory, "last-thread", Kind::File)?;
         // What a daemon that died as it wrote `last-thread` left.
         let _ = std::fs::remove_file(incoming(&last_thread));
         let written = read_last_thread(&last_thread)?;
         let highest = thread_ids(&threads)?.into_iter().rev().find(|id| id.0 <= MAX_ID).map_or(0, |id| id.0);
         let next_thread = highest.max(written) + 1;
-        let content = Content::open(directory.join("content"), census(&threads))?;
+        let content = Content::open(content, census(&threads))?;
         Ok(Self(Arc::new(Inner {
             threads,
-            worktrees: directory.join("worktrees"),
+            worktrees,
             content,
             next_thread: AtomicU64::new(next_thread),
             last_thread: (last_thread, Mutex::new(written)),
@@ -275,7 +274,7 @@ impl Store {
         thread_ids(&self.0.threads)
     }
 
-    /// Where the daemon makes the worktrees it makes for threads, which may not exist yet.
+    /// Where the daemon makes the worktrees it makes for threads.
     pub(crate) fn worktrees(&self) -> &Path {
         &self.0.worktrees
     }
@@ -533,10 +532,47 @@ fn read_last_thread(path: &Path) -> io::Result<u64> {
     ))
 }
 
+/// What an entry the daemon keeps in its state directory is.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Directory,
+    File,
+}
+
+/// The entry `name` of the state `directory`, a directory made private to the user if it is missing, refused unless
+/// it is missing or is itself a `kind`, never a link to one. Every entry the daemon keeps below the state directory
+/// is taken from here once, as the store opens and holds the lock, so that nothing the store reaches through it is
+/// anywhere else; the error names the entry by the daemon's own name for it.
+fn own(directory: &Path, name: &str, kind: Kind) -> io::Result<PathBuf> {
+    let path = directory.join(name);
+    if kind == Kind::Directory {
+        match DirBuilder::new().mode(0o700).create(&path) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
+    }
+    let refused = |why| Err(io::Error::new(io::ErrorKind::InvalidData, format!("{name} in it is {why}")));
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound && kind == Kind::File => Ok(path),
+        Err(error) => Err(io::Error::new(error.kind(), format!("{name} in it cannot be read: {error}"))),
+        Ok(there) if there.file_type().is_symlink() => {
+            refused("a link, and the daemon reaches nothing in its state through a link")
+        }
+        Ok(there) if kind == Kind::Directory && !there.is_dir() => refused("not a directory"),
+        Ok(there) if kind == Kind::File && !there.is_file() => refused("not a regular file"),
+        Ok(_) => Ok(path),
+    }
+}
+
 /// The file at `path`, opened by `options` without following a link, waiting on nothing, as a pipe would have it
 /// wait, and only if it is a regular file, with what the system says of it.
 fn regular(options: &mut OpenOptions, path: &Path) -> io::Result<(File, std::fs::Metadata)> {
-    let file = options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+    let file = options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).map_err(|error| {
+        match error.raw_os_error() {
+            Some(libc::ELOOP) => io::Error::new(io::ErrorKind::InvalidInput, "it is a link"),
+            _ => error,
+        }
+    })?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "it is not a regular file"));
@@ -570,24 +606,60 @@ fn census(threads: &Path) -> References {
             return references;
         }
     };
+    let mut unread = Unread::default();
     for name in &names {
         let path = threads.join(name);
+        let id = thread_id(name);
         let referred = match read_regular(&path) {
             Ok(bytes) => content::mentions(&bytes),
             Err(error) => {
-                references.unknown.get_or_insert_with(|| format!("{}: {error}", path.display()));
+                unread.add(id.map(|_| &path), &error);
                 Default::default()
             }
         };
-        match thread_id(name) {
+        match id {
             Some(id) => references.threads.entry(id).or_default().extend(referred),
             None => references.held.extend(referred),
         }
     }
+    references.unknown = unread.reason();
     if listing().ok().as_ref() != Some(&names) {
         references.unknown.get_or_insert_with(|| format!("{} changed as it was read", threads.display()));
     }
     references
+}
+
+/// The entries among the thread files that could not be read, as the log may name them: the first whose name is
+/// the daemon's own, a thread's, by its path, and the rest, whose names are the user's, only by how many.
+#[derive(Default)]
+struct Unread {
+    named: Option<String>,
+    others: usize,
+}
+
+impl Unread {
+    /// Notes an entry that could not be read, for `error`, at `own` if its name is a thread's.
+    fn add(&mut self, own: Option<&PathBuf>, error: &io::Error) {
+        match own {
+            Some(path) if self.named.is_none() => self.named = Some(format!("{}: {error}", path.display())),
+            Some(_) => {}
+            None => self.others += 1,
+        }
+    }
+
+    fn reason(&self) -> Option<String> {
+        let others = match self.others {
+            0 => None,
+            1 => Some("an entry among the thread files that is named for no thread cannot be read".to_owned()),
+            count => {
+                Some(format!("{count} entries among the thread files that are named for no thread cannot be read"))
+            }
+        };
+        match (&self.named, others) {
+            (Some(named), Some(others)) => Some(format!("{named}; and {others}")),
+            (named, others) => named.clone().or(others),
+        }
+    }
 }
 
 /// The thread a file in the directory of threads is named for, if it is: only a name of an id as the id is written,
@@ -612,6 +684,7 @@ pub(crate) mod tests {
     use super::*;
     use nullcode_protocol::{Item, ItemId, ItemKind, ItemState};
     use std::sync::atomic::AtomicU32;
+    use std::time::Duration;
 
     /// A directory of its own for one test, removed when dropped.
     pub(crate) struct TestDirectory(pub PathBuf);
@@ -1349,6 +1422,133 @@ pub(crate) mod tests {
         }
 
         assert_eq!(wrong, Vec::<&str>::new());
+    }
+
+    /// Below the state directory, whose own path is the user's, every entry the daemon keeps is the thing itself,
+    /// never a link, and of the kind the daemon makes; a start that finds otherwise is refused, naming the entry, and
+    /// reaches nothing where it leads. Content is trusted to be there only as a file of its own.
+    #[tokio::test]
+    async fn below_the_state_directory_nothing_is_a_link_or_of_another_kind_and_a_start_says_which() {
+        let elsewhere = |directory: &TestDirectory| {
+            let elsewhere = directory.0.with_extension("elsewhere");
+            std::fs::create_dir_all(&elsewhere).unwrap();
+            for name in [".incoming-0", "1.jsonl", &"a".repeat(64)] {
+                std::fs::write(elsewhere.join(name), b"the user's own\n").unwrap();
+            }
+            elsewhere
+        };
+        let untouched = |elsewhere: &Path| {
+            let mut names: Vec<_> =
+                std::fs::read_dir(elsewhere).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+            names.sort();
+            names.len() == 3 && std::fs::read(elsewhere.join("1.jsonl")).unwrap() == b"the user's own\n"
+        };
+        let mut wrong = Vec::new();
+        for name in ["threads", "content", "worktrees", "lock", "last-thread"] {
+            let directory = TestDirectory::new();
+            std::fs::create_dir_all(&directory.0).unwrap();
+            let target = elsewhere(&directory);
+            let link = if name == "lock" || name == "last-thread" { target.join("1.jsonl") } else { target.clone() };
+            std::os::unix::fs::symlink(&link, directory.0.join(name)).unwrap();
+            match Store::open(&directory.0) {
+                Ok(_) => wrong.push(format!("{name}, a link, was taken")),
+                Err(error) if !error.to_string().starts_with(&format!("{name} in it is a link")) => {
+                    wrong.push(format!("{name}, a link, was refused without being named: {error}"))
+                }
+                Err(_) => {}
+            }
+            if !untouched(&target) {
+                wrong.push(format!("what {name} led to was changed"));
+            }
+            let _ = std::fs::remove_dir_all(&target);
+        }
+        for (name, kind) in [("threads", "a directory"), ("content", "a directory"), ("lock", "a regular file")] {
+            let directory = TestDirectory::new();
+            std::fs::create_dir_all(&directory.0).unwrap();
+            let path = directory.0.join(name);
+            match kind {
+                "a directory" => std::fs::write(&path, b"").unwrap(),
+                _ => assert_eq!(
+                    unsafe {
+                        libc::mkfifo(
+                            std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap().as_ptr(),
+                            0o600,
+                        )
+                    },
+                    0
+                ),
+            }
+            let (opened, opening) = std::sync::mpsc::channel();
+            let at = directory.0.clone();
+            std::thread::spawn(move || opened.send(Store::open(&at).map(|_| ()).map_err(|error| error.to_string())));
+            match opening.recv_timeout(Duration::from_secs(120)) {
+                Err(_) => wrong.push(format!("{name}, not {kind}, held the start")),
+                Ok(Ok(())) => wrong.push(format!("{name}, not {kind}, was taken")),
+                Ok(Err(error)) if error != format!("{name} in it is not {kind}") => {
+                    wrong.push(format!("{name}, not {kind}, was refused without being named: {error}"))
+                }
+                Ok(Err(_)) => {}
+            }
+        }
+
+        // The state directory itself may be reached however the user chose.
+        let directory = TestDirectory::new();
+        let real = directory.0.with_extension("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &directory.0).unwrap();
+        if let Err(error) = Store::open(&directory.0) {
+            wrong.push(format!("a state directory reached through a link was refused: {error}"));
+        }
+
+        // A link at a content file's name is never taken for the content, nor written through.
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let thread = store.create("test", "/", None).unwrap().thread.id;
+        let bytes = vec![7; 1000];
+        let Attachment::Stored { sha256, .. } = store.keep(thread, "image/png", bytes.clone()).unwrap() else {
+            panic!("the image was not stored")
+        };
+        let target = elsewhere(&directory);
+        let named = directory.0.join("content").join(sha256.to_string());
+        std::fs::remove_file(&named).unwrap();
+        std::os::unix::fs::symlink(target.join("1.jsonl"), &named).unwrap();
+        store.keep(thread, "image/png", bytes.clone()).unwrap();
+        if std::fs::symlink_metadata(&named).unwrap().is_symlink() || std::fs::read(&named).unwrap() != bytes {
+            wrong.push("a link at a content file's name was taken for the content".to_owned());
+        }
+        if !untouched(&target) {
+            wrong.push("a link at a content file's name was written through".to_owned());
+        }
+        for extension in ["elsewhere", "real"] {
+            let _ = std::fs::remove_dir_all(directory.0.with_extension(extension));
+        }
+        let _ = std::fs::remove_dir_all(&real);
+
+        assert_eq!(wrong, Vec::<String>::new());
+    }
+
+    /// What the store writes to its log names only entries whose names are the daemon's own: one among the thread
+    /// files that it cannot read is named if it is named for a thread, and else only counted, since its name is the
+    /// user's.
+    #[tokio::test]
+    async fn the_log_names_an_entry_among_the_thread_files_only_if_its_name_is_the_daemons_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let unknown = |names: &[&str]| {
+            let directory = TestDirectory::new();
+            std::fs::create_dir_all(directory.0.join("threads")).unwrap();
+            for name in names {
+                let path = directory.0.join("threads").join(name);
+                std::fs::write(&path, header(1, VERSION)).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            }
+            Store::open(&directory.0).unwrap().0.content.unknown().unwrap_or_default()
+        };
+
+        let foreign = unknown(&["MARKER-private", "MARKER-other"]);
+        let own = unknown(&["MARKER-private", "4.jsonl"]);
+
+        assert!(!foreign.contains("MARKER") && foreign.contains('2'), "{foreign}");
+        assert!(!own.contains("MARKER") && own.contains("4.jsonl"), "{own}");
     }
 
     /// A `last-thread` the daemon cannot read an id from is refused, since a guess could give a deleted thread's id

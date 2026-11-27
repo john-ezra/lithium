@@ -1,9 +1,9 @@
 use nullcode_protocol::{Attachment, ContentHash, ThreadId};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::fs::{DirBuilder, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -54,10 +54,9 @@ impl References {
 }
 
 impl Content {
-    /// Opens the content in `directory`, which the thread files make `references` to, removing what a daemon that
-    /// died left half written. Only the store's holder may call it, so no other daemon is writing there.
+    /// Opens the content in `directory`, the store's own, which the thread files make `references` to, removing what
+    /// a daemon that died left half written. Only the store's holder may call it, so no other daemon is writing there.
     pub(super) fn open(directory: PathBuf, references: References) -> io::Result<Self> {
-        DirBuilder::new().recursive(true).mode(0o700).create(&directory)?;
         for entry in std::fs::read_dir(&directory)? {
             let entry = entry?;
             if entry.file_name().to_str().is_some_and(|name| name.starts_with(INCOMING)) {
@@ -71,6 +70,12 @@ impl Content {
             );
         }
         Ok(Self { directory, state: Mutex::new(State { next: 0, references }) })
+    }
+
+    /// Why which content the thread files refer to is unknown, if it is.
+    #[cfg(test)]
+    pub(super) fn unknown(&self) -> Option<String> {
+        self.lock().references.unknown.clone()
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -101,7 +106,8 @@ impl Content {
             let Some(referred) = references.threads.get_mut(&thread) else {
                 return Err(io::Error::new(io::ErrorKind::NotFound, "the conversation has been deleted"));
             };
-            if !path.exists() {
+            // Kept already only as a file of its own: anything else at its name is renamed over.
+            if !std::fs::symlink_metadata(&path).is_ok_and(|there| there.is_file()) {
                 self.write(next, &path, &bytes)?;
             }
             referred.insert(sha256);
@@ -418,7 +424,11 @@ pub(super) mod tests {
         assert_eq!(found(&format!(r#"{{"sha256":"{hash}"}}"#)), [hash]);
         assert_eq!(found(&escaped_first), [hash]);
         assert_eq!(found(&escaped_last), [hash]);
-        assert_eq!(found(&escaped_capital), Vec::<String>::new(), "an escape of a capital letter was taken for a digit");
+        assert_eq!(
+            found(&escaped_capital),
+            Vec::<String>::new(),
+            "an escape of a capital letter was taken for a digit"
+        );
         assert_eq!(found(&after_backslash), [hash]);
         assert_eq!(found(&escape_written_out), Vec::<String>::new(), "a backslash written out began an escape");
         assert_eq!(found(&format!("{hash}0")), Vec::<String>::new(), "65 digits were taken for a hash");
