@@ -9,7 +9,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::mpsc;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
 /// How many messages of the threads and the list a client follows may wait for its socket. Beyond that a thread's
 /// events back up in its own feed, and the list's changes in the list's, so a client that cannot keep up falls behind
@@ -40,6 +40,11 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
     let (outbox, mut queue) = mpsc::channel(MESSAGES_IN_FLIGHT);
     // Dropped with the connection, which stops following its threads.
     let mut followed = JoinSet::new();
+    // The diff the client asked for last, while it is being read. It is answered once it is read, after whatever came
+    // between, which is why its answer names its request. A request ends the one before it, and the connection's end
+    // ends the last, each ending every `git` still reading it.
+    let mut reading = JoinSet::new();
+    let mut asked: Option<AbortHandle> = None;
     // Each thread the connection follows, by what hands its follower a start of it sent again.
     let mut following = HashMap::new();
     // Brings back each start that found its thread and went unanswered, as the thread was gone by then.
@@ -152,6 +157,26 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                         }
                         continue;
                     }
+                    ClientMessage::Diff { thread: id, request } => {
+                        if let Some(earlier) = asked.take() {
+                            earlier.abort();
+                        }
+                        // A client may name a thread another has just deleted.
+                        let Some(diff) = daemon.diff(id) else {
+                            let reason = NO_SUCH_THREAD.to_owned();
+                            writer.write_all(&encode(&DaemonMessage::NoDiff { thread: id, request, reason })).await?;
+                            continue;
+                        };
+                        let outbox = outbox.clone();
+                        asked = Some(reading.spawn(async move {
+                            let answer = match diff.await {
+                                Ok(diff) => DaemonMessage::Diff { thread: id, request, diff },
+                                Err(reason) => DaemonMessage::NoDiff { thread: id, request, reason },
+                            };
+                            let _ = outbox.send(answer).await;
+                        }));
+                        continue;
+                    }
                 };
                 if let Answer::Now(answer) = opened_answer(Asked::Open, opened, &mut following, &mut followed, &outbox) {
                     writer.write_all(&encode(&*answer)).await?;
@@ -172,6 +197,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                     hand_on(&mut deleting, &following, listing.as_ref(), &mut followed, &outbox);
                 }
             }
+            Some(_) = reading.join_next(), if !reading.is_empty() => {}
         }
     }
 }
@@ -408,6 +434,9 @@ impl<R: AsyncRead + Unpin> Lines<R> {
         String::from_utf8(line).map(Some).map_err(|_| unreadable())
     }
 }
+
+/// Why a diff cannot be told of a thread the daemon does not have.
+const NO_SUCH_THREAD: &str = "the daemon has no such thread";
 
 /// The failure of the client's line `number`, counting its hello as the first, which says where and how it failed
 /// but not what it held, since the failure goes to the daemon's log.

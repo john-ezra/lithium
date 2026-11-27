@@ -270,11 +270,6 @@ impl List {
         self.confirming = None;
     }
 
-    /// Whether the list shows.
-    pub fn is_shown(&self) -> bool {
-        self.view.is_visible()
-    }
-
     /// Takes it that the deletion of `thread` has been sent to the daemon, which has yet to answer it.
     pub fn deleting(&mut self, thread: ThreadId) {
         let title = self.threads.get(&thread).map(|thread| thread.title.clone()).unwrap_or_default();

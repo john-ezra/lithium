@@ -702,7 +702,7 @@ mod tests {
     use super::*;
     use crate::agent::TurnFuture;
     use crate::store::tests::TestDirectory;
-    use crate::store::{Store, Worktree};
+    use crate::store::{Origin, Store, Worktree};
     use nullcode_protocol::{Limit, Setting, ThreadState, Used, Window};
 
     /// A listing no one follows.
@@ -754,7 +754,7 @@ mod tests {
     async fn a_turn_whose_agent_stops_late_but_in_time_ends_as_the_agent_ends_it() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let stored = store.create("test", "/", None, SendId::new().unwrap()).unwrap();
+        let stored = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
         let thread = Thread::start(stored, store.clone(), Box::new(Slow), unlisted(), Account::new(false));
         let (_, mut events) = thread.subscribe().unwrap();
         thread.send("First".to_owned(), SendId::new().unwrap()).unwrap();
@@ -786,7 +786,7 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let agent = Box::new(Stuck { turns: 0 });
         let thread = Thread::start(
-            store.create("test", "/", None, SendId::new().unwrap()).unwrap(),
+            store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(),
             store.clone(),
             agent,
             unlisted(),
@@ -832,7 +832,7 @@ mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let send_id = SendId::new().unwrap();
-        let record = Record::open(store.create("test", "/", None, send_id).unwrap(), unlisted());
+        let record = Record::open(store.create("test", "/", &Origin::default(), send_id).unwrap(), unlisted());
         let (_, mut events) = record.subscribe().unwrap();
 
         store.close();
@@ -879,7 +879,7 @@ mod tests {
         let agent = Gated { gate: gate.clone(), prompts: prompts.clone() };
         (
             Thread::start(
-                store.create("test", "/", None, SendId::new().unwrap()).unwrap(),
+                store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(),
                 store.clone(),
                 Box::new(agent),
                 unlisted(),
@@ -982,7 +982,7 @@ mod tests {
         let agent = Ringing { gate: Arc::clone(&gate), bell: Arc::clone(&bell), opened: Arc::clone(&opened) };
         (
             Thread::start(
-                store.create("test", "/", None, SendId::new().unwrap()).unwrap(),
+                store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(),
                 store.clone(),
                 Box::new(agent),
                 unlisted(),
@@ -1189,7 +1189,7 @@ mod tests {
         let asked = Arc::<std::sync::atomic::AtomicUsize>::default();
         let agent = Panicking { asked: Arc::clone(&asked) };
         let thread = Thread::start(
-            store.create("test", "/", None, SendId::new().unwrap()).unwrap(),
+            store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(),
             store.clone(),
             Box::new(agent),
             unlisted(),
@@ -1249,7 +1249,7 @@ mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let thread = Thread::start(
-            store.create("test", "/", None, SendId::new().unwrap()).unwrap(),
+            store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(),
             store.clone(),
             Box::new(Flooding),
             unlisted(),
@@ -1310,7 +1310,7 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let heard = Arc::new(Mutex::new(Vec::new()));
         let agent = Listening { heard: heard.clone(), fails_when_interrupted };
-        let stored = store.create("test", "/", None, SendId::new().unwrap()).unwrap();
+        let stored = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
         let thread = Arc::new(Thread::start(stored, store.clone(), Box::new(agent), unlisted(), Account::new(false)));
         let (_, mut events) = thread.subscribe().unwrap();
 
@@ -1395,7 +1395,7 @@ mod tests {
         let heard = Arc::new(Mutex::new(Vec::new()));
         let agent = Box::new(Questioning { heard: heard.clone() });
         let thread = Thread::start(
-            store.create("test", "/", None, SendId::new().unwrap()).unwrap(),
+            store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(),
             store.clone(),
             agent,
             unlisted(),
@@ -1506,7 +1506,7 @@ mod tests {
         let (dropped, is_dropped) = oneshot::channel();
         let agent = Box::new(Running { dropped: Some(dropped) });
         let thread = Thread::start(
-            store.create("test", "/", None, SendId::new().unwrap()).unwrap(),
+            store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(),
             store.clone(),
             agent,
             unlisted(),
@@ -1540,7 +1540,7 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let (list, mut listed) = broadcast::channel(16);
         let thread = Thread::start(
-            store.create("test", "/", None, SendId::new().unwrap()).unwrap(),
+            store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(),
             store.clone(),
             Box::new(Flooding),
             list,
@@ -1596,17 +1596,17 @@ mod tests {
         }
     }
 
-    /// A thread on an [`Overtaken`] agent working in `folder`, in `worktree` if the daemon made one, its gate, and what opened each turn it took, with the
+    /// A thread on an [`Overtaken`] agent working in `folder`, which began as `origin` says, its gate, and what opened each turn it took, with the
     /// first message sent and handed over, and the thread's events from before that message.
     async fn overtaken(
         store: &Store,
         folder: &str,
-        worktree: Option<&Worktree>,
+        origin: &Origin,
     ) -> (Thread, Arc<tokio::sync::Notify>, Opened, broadcast::Receiver<ThreadEvent>) {
         let (gate, opened) = (Arc::<tokio::sync::Notify>::default(), Opened::default());
         let agent = Overtaken { gate: Arc::clone(&gate), opened: Arc::clone(&opened), began: false };
         let thread = Thread::start(
-            store.create("test", folder, worktree, SendId::new().unwrap()).unwrap(),
+            store.create("test", folder, origin, SendId::new().unwrap()).unwrap(),
             store.clone(),
             Box::new(agent),
             unlisted(),
@@ -1627,7 +1627,7 @@ mod tests {
     async fn a_thread_deleted_between_a_hand_over_and_its_take_up_leaves_nothing_to_load() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let (thread, _gate, _, mut events) = overtaken(&store, "/", None).await;
+        let (thread, _gate, _, mut events) = overtaken(&store, "/", &Origin::default()).await;
         let file = std::fs::read_to_string(directory.thread_file(thread.id().0)).unwrap();
 
         thread.delete(store.clone()).await.unwrap();
@@ -1657,7 +1657,7 @@ mod tests {
     async fn a_turn_set_aside_as_the_agent_woke_first_leaves_no_trace_and_its_message_is_answered_after() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let (thread, gate, opened, mut events) = overtaken(&store, "/", None).await;
+        let (thread, gate, opened, mut events) = overtaken(&store, "/", &Origin::default()).await;
 
         let waiting = thread.subscribe().unwrap().0.waiting;
         gate.notify_one();
@@ -1686,7 +1686,7 @@ mod tests {
     async fn a_message_being_handed_over_can_be_interrupted_and_its_turn_is_then_not_set_aside() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let (thread, gate, opened, mut events) = overtaken(&store, "/", None).await;
+        let (thread, gate, opened, mut events) = overtaken(&store, "/", &Origin::default()).await;
 
         thread.interrupt(ItemId(0));
         gate.notify_one();
@@ -1748,7 +1748,8 @@ mod tests {
         let (directory, folder) = (TestDirectory::new(), TestDirectory::new());
         std::fs::create_dir_all(&folder.0).unwrap();
         let store = Store::open(&directory.0).unwrap();
-        let (thread, gate, opened, mut events) = overtaken(&store, folder.0.to_str().unwrap(), None).await;
+        let (thread, gate, opened, mut events) =
+            overtaken(&store, folder.0.to_str().unwrap(), &Origin::default()).await;
 
         std::fs::remove_dir(&folder.0).unwrap();
         gate.notify_one();
@@ -1770,16 +1771,18 @@ mod tests {
 
     /// A message handed to the agent by a daemon that then stopped, before the agent took it up, may or may not have
     /// reached the agent, so a daemon that comes back never gives it again, and its turn says so; the next message is
-    /// answered as usual. So it is for a thread in a worktree the daemon made, whose file records both, and which a
-    /// tool reading the file sees as the daemon does.
+    /// answered as usual. So it is for a thread in a worktree the daemon made, from the commit it started at, whose file
+    /// records each, and which a tool reading the file sees as the daemon does.
     // Closing the store waits for its writes, which need a thread of their own.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_message_handed_over_as_the_daemon_stopped_is_never_given_again_and_says_so() {
         let made = Worktree { path: "/".to_owned(), branch: "nullcode-1".to_owned(), repository: "/.git".to_owned() };
-        for worktree in [None, Some(&made)] {
+        let started_at = Some("0123456789abcdef0123456789abcdef01234567".to_owned());
+        for origin in [Origin::default(), Origin { worktree: Some(made), started_at }] {
+            let worktree = origin.worktree.as_ref();
             let directory = TestDirectory::new();
             let store = Store::open(&directory.0).unwrap();
-            let (thread, gate, _, _) = overtaken(&store, "/", worktree).await;
+            let (thread, gate, _, _) = overtaken(&store, "/", &origin).await;
             let id = thread.id();
             thread.send("Second".to_owned(), SendId::new().unwrap()).unwrap();
             store.close();
@@ -1800,6 +1803,7 @@ mod tests {
             let read = crate::store::read_thread(id, &std::fs::read(directory.thread_file(id.0)).unwrap()).unwrap();
             assert_eq!((read.worktree, &read), (worktree.is_some(), &loaded.thread), "in a worktree: {worktree:?}");
             assert!(loaded.handed.is_some(), "the hand-over was not read back, in a worktree: {worktree:?}");
+            assert_eq!(loaded.started_at, origin.started_at, "in a worktree: {worktree:?}");
             let stored = store.resume(loaded);
             let (gate, opened) = (Arc::<tokio::sync::Notify>::default(), Opened::default());
             let agent = Ringing { gate: Arc::clone(&gate), bell: Arc::default(), opened: Arc::clone(&opened) };
@@ -1843,7 +1847,7 @@ mod tests {
     fn saying(store: &Store, account: &Account, said: Vec<(Settings, Vec<Limit>)>) -> Thread {
         let agent = Saying { said: said.into() };
         Thread::start(
-            store.create("test", "/", None, SendId::new().unwrap()).unwrap(),
+            store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(),
             store.clone(),
             Box::new(agent),
             unlisted(),
@@ -2009,7 +2013,7 @@ mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let (list, mut listed) = broadcast::channel(16);
-        let record = Record::open(store.create("test", "/", None, SendId::new().unwrap()).unwrap(), list);
+        let record = Record::open(store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(), list);
         while listed.try_recv().is_ok() {}
 
         let told = listed_as_the_thread_is_heard(&record, listed, || {
@@ -2026,7 +2030,7 @@ mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let (list, mut listed) = broadcast::channel(16);
-        let record = Record::open(store.create("test", "/", None, SendId::new().unwrap()).unwrap(), list);
+        let record = Record::open(store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(), list);
         while listed.try_recv().is_ok() {}
 
         let told = listed_as_the_thread_is_heard(&record, listed, || record.delete(&store).unwrap());

@@ -2,9 +2,9 @@ use crate::account::Account;
 use crate::agent::{Agent, Constructor};
 use crate::git::Git;
 use crate::head::Heads;
-use crate::store::{Store, StoredThread};
+use crate::store::{Origin, Store, StoredThread};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
-use nullcode_protocol::{NewWorktree, SendId, ThreadId, ThreadSummary};
+use nullcode_protocol::{Diff, NewWorktree, SendId, ThreadId, ThreadSummary};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
@@ -111,26 +111,28 @@ fn forget(starting: &mut HashMap<SendId, Arc<Starting>>, send_id: SendId, under_
     }
 }
 
-/// A thread the daemon serves, and what reads where its folder stands in Git.
+/// A thread the daemon serves, what reads where its folder stands in Git, and the commit the folder was at when the
+/// thread started, if Git could say, which what has changed in it is told from.
 struct Served {
     thread: Arc<Thread>,
     head: Heads,
+    started_at: Option<String>,
 }
 
 impl Served {
     /// The thread `stored` in `store`, answered by `agent`, as the daemon serves it, whether it has just made it or
     /// found it on starting, telling `list` of its changes, run under the account of its agent's among `accounts`.
     fn taken_up(
-        stored: StoredThread,
+        mut stored: StoredThread,
         agent: Box<dyn Agent>,
         store: &Store,
         list: &Listing,
         accounts: &Accounts,
         git: &Git,
     ) -> Self {
-        let account = accounts.of(&stored.thread.agent, agent.as_ref());
+        let (account, started_at) = (accounts.of(&stored.thread.agent, agent.as_ref()), stored.started_at.take());
         let thread = Arc::new(Thread::start(stored, store.clone(), agent, list.clone(), account));
-        Self { head: Heads::follow(&thread, git.clone()), thread }
+        Self { head: Heads::follow(&thread, git.clone()), thread, started_at }
     }
 }
 
@@ -173,9 +175,10 @@ impl Daemon {
     }
 
     /// Starts a thread on the agent registered as `agent`, or on the first registered if `agent` is `None`, working
-    /// in `folder`, or with `worktree` in a new worktree of the repository `folder` is in, unless the start its
-    /// client named `send_id` started one the daemon still has, the one of lowest id should several carry its name, or
-    /// is under way, when it is a start sent again, answered as the first is. The error says, for the user, why there is none, and then there is no new worktree or
+    /// in `folder`, or with `worktree` in a new worktree of the repository `folder` is in, and keeps the commit the
+    /// folder is at as it starts, if Git can say, unless the start its client named `send_id` started one the daemon
+    /// still has, the one of lowest id should several carry its name, or is under way, when it is a start sent again,
+    /// answered as the first is. The error says, for the user, why there is none, and then there is no new worktree or
     /// branch either, and the start, sent again, is carried out afresh. Must be called inside a Tokio runtime.
     pub(crate) async fn start(
         &self,
@@ -249,14 +252,17 @@ impl Daemon {
             None => None,
         };
         let (store, name) = (self.store.clone(), agent.to_owned());
-        let (path, worktree) = match &made {
-            Some(made) => (made.folder.clone(), Some(made.worktree.clone())),
-            None => (folder.clone(), None),
+        let (path, origin) = match &made {
+            Some(made) => {
+                let started_at = Some(made.commit().to_owned());
+                (made.folder.clone(), Origin { worktree: Some(made.worktree.clone()), started_at })
+            }
+            None => (folder.clone(), Origin { worktree: None, started_at: self.git.commit(Path::new(&folder)).await }),
         };
         // Made before the thread's file is, so that a making that fails in the agent's own code leaves no thread.
         let agent = constructor(Path::new(&path), None);
         let kept = path.clone();
-        let created = tokio::task::spawn_blocking(move || store.create(&name, &kept, worktree.as_ref(), send_id)).await;
+        let created = tokio::task::spawn_blocking(move || store.create(&name, &kept, &origin, send_id)).await;
         let stored = match created.map_err(io::Error::other).flatten() {
             Ok(stored) => stored,
             Err(error) => {
@@ -288,6 +294,16 @@ impl Daemon {
         let served = threads.get(&id)?;
         served.head.read();
         Some(served.thread.clone())
+    }
+
+    /// What reads what has changed in the folder of the thread `id`, if there is one, since the commit the folder was
+    /// at when the thread started, or else since the commit it is at now. The error says, for the user, why that
+    /// cannot be told.
+    pub(crate) fn diff(&self, id: ThreadId) -> Option<impl Future<Output = Result<Diff, String>> + Send + 'static> {
+        let threads = self.lock();
+        let served = threads.get(&id)?;
+        let (git, folder, started_at) = (self.git.clone(), served.thread.folder(), served.started_at.clone());
+        Some(async move { git.diff(Path::new(&folder), started_at.as_deref()).await })
     }
 
     /// Asks where the folder of the thread `id` stands now, for a client that shows it again, if the daemon still
@@ -433,7 +449,7 @@ mod tests {
         {
             let store = Store::open(&directory.0).unwrap();
             for agent in ["gone", "test", "gone"] {
-                store.create(agent, "/", None, SendId::new().unwrap()).unwrap();
+                store.create(agent, "/", &Origin::default(), SendId::new().unwrap()).unwrap();
             }
             store.close();
         }
@@ -583,8 +599,8 @@ mod tests {
         let directory = TestDirectory::new();
         let (header, image) = {
             let store = Store::open(&directory.0).unwrap();
-            let first = store.create("test", "/", None, SendId::new().unwrap()).unwrap();
-            let second = store.create("test", "/", None, SendId::new().unwrap()).unwrap();
+            let first = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
+            let second = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
             let Attachment::Stored { sha256, .. } = store.keep(second.thread.id, "image/png", vec![7; 1000]).unwrap()
             else {
                 panic!("the image was not stored")
@@ -618,7 +634,7 @@ mod tests {
         let directory = TestDirectory::new();
         let image = {
             let store = Store::open(&directory.0).unwrap();
-            let thread = store.create("test", "/", None, SendId::new().unwrap()).unwrap();
+            let thread = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
             let Attachment::Stored { sha256, .. } = store.keep(thread.thread.id, "image/png", vec![7; 1000]).unwrap()
             else {
                 panic!("the image was not stored")
@@ -688,7 +704,7 @@ mod tests {
         let send_id = SendId::new().unwrap();
         let store = Store::open(&directory.0).unwrap();
         for _ in 0..6 {
-            store.create("test", "/", None, send_id).unwrap();
+            store.create("test", "/", &Origin::default(), send_id).unwrap();
         }
         store.close();
         drop(store);

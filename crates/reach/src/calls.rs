@@ -75,10 +75,15 @@ pub enum Held {
     /// Reading whether it runs with more rights than its user's: its user and group, real and effective, and its own
     /// capabilities.
     Rights,
+    /// Giving up, for itself and every program it starts, running a program with more rights than it has, which it
+    /// cannot take back.
+    GainsNoRights,
     /// Reading the name and version of the system it runs on.
     SystemName,
     /// Reading where its working directory is.
     WorkingDirectory,
+    /// Making a folder it holds open its working directory, which reaches no folder it has not opened already.
+    MovesIntoAHeldFolder,
     /// Reading its own threads' scheduling policy and priority.
     Scheduling,
     /// Giving up the processor to another thread, which reaches nothing.
@@ -113,8 +118,10 @@ impl std::fmt::Display for Held {
         let what = match self {
             Self::ProcessIds => "reading its own process's id, or its parent's",
             Self::Rights => "reading whether it runs with more rights than its user's",
+            Self::GainsNoRights => "giving up running a program with more rights than it has",
             Self::SystemName => "reading the system's name and version",
             Self::WorkingDirectory => "reading where its working directory is",
+            Self::MovesIntoAHeldFolder => "making a folder it holds open its working directory",
             Self::Scheduling => "reading its own threads' scheduling",
             Self::Yields => "giving up the processor to another thread",
             Self::SignalsItself => "raising a signal at the thread that makes the call",
@@ -236,6 +243,13 @@ const OPTIONS: &[u32] = &[
     libc::PR_SET_NAME as u32,
 ];
 
+/// The options of its own process held: giving up, for good, running a program with more rights than it has, which
+/// only narrows what it and every program it starts may do, and only set, as it is the one setting the kernel takes.
+const HELD_OPTIONS: &[(u32, Treatment)] = &[(
+    libc::PR_SET_NO_NEW_PRIVS as u32,
+    Treatment::Only(Held::GainsNoRights, &Treatment::Listed { argument: 1, what: "setting", listed: &[1], uses: &[] }),
+)];
+
 macro_rules! calls {
     ($($(#[$only:meta])* $($call:ident)|+ => $treatment:expr;)*) => {
         /// The name of the call numbered `nr` and how it is judged, or `None` for a call no rule lists.
@@ -284,7 +298,7 @@ calls! {
     SYS_sched_getaffinity | SYS_prlimit64 => OwnProcess { pid: 0 };
     SYS_ioctl => TerminalRequest;
     SYS_fcntl => Listed { argument: 1, what: "command", listed: COMMANDS, uses: HELD_COMMANDS };
-    SYS_prctl => Listed { argument: 0, what: "option", listed: OPTIONS, uses: &[] };
+    SYS_prctl => Listed { argument: 0, what: "option", listed: OPTIONS, uses: HELD_OPTIONS };
     SYS_clone => Start(Flags::Argument(0));
     SYS_clone3 => Start(Flags::Structure(0));
     #[cfg(target_arch = "x86_64")]
@@ -349,6 +363,7 @@ calls! {
     SYS_capget => Only(Rights, &OwnCapabilities { header: 0 });
     SYS_uname => Only(SystemName, &Contained);
     SYS_getcwd => Only(WorkingDirectory, &Contained);
+    SYS_fchdir => Only(MovesIntoAHeldFolder, &Contained);
     SYS_sched_getparam | SYS_sched_getscheduler => Only(Scheduling, &OwnProcess { pid: 0 });
     SYS_sched_yield => Only(Yields, &Contained);
     SYS_tgkill => Only(SignalsItself, &SignalsCallingThread { process: 0, thread: 1, signal: 2, signals: &[libc::SIGTERM] });

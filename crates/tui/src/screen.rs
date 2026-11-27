@@ -1,4 +1,5 @@
-//! The screen: a thread, or the list of the daemon's threads, which ctrl+t shows in its place.
+//! The screen: a thread, or a view that takes its place, as the list of the daemon's threads does, which ctrl+t
+//! shows, and what has changed in the thread's folder, which ctrl+o shows.
 //!
 //! A thread shows as a bar, a row under it of what its agent runs on and its limits, its conversation, and a message
 //! box. The screen decides which shows, and keeps what the connection follows: a thread opened once stays followed, so
@@ -6,6 +7,7 @@
 //! again for every thread followed.
 
 use crate::catch_up::same;
+use crate::changes::{Asked, Changes};
 use crate::conversation::{Conversation, Key};
 use crate::fit::{
     columns, cut_end, cut_start, fitted, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
@@ -93,7 +95,8 @@ pub fn build(
         .child(&choice.view)
         .child(&message_box);
     let list = List::new(app, home.clone());
-    app.root().add(&page).add(&list.view);
+    let changes = Changes::new(app);
+    app.root().add(&page).add(&list.view).add(&changes.view);
     let mut following = HashSet::new();
     let shown = match start {
         Start::Thread(thread) => {
@@ -107,6 +110,7 @@ pub fn build(
     }
     let screen = Rc::new(RefCell::new(Screen {
         shown,
+        over: None,
         followed: HashMap::new(),
         following,
         submitted: HashMap::new(),
@@ -117,6 +121,7 @@ pub fn build(
         kept: Vec::new(),
         first_agent: None,
         list,
+        changes,
         home,
         disconnected: None,
         theme,
@@ -194,6 +199,8 @@ pub fn build(
                     screen.list.update(thread.clone());
                     screen.list_changed(app);
                 }
+                DaemonMessage::Diff { request, diff, .. } => screen.answered(app, *request, Ok(diff)),
+                DaemonMessage::NoDiff { request, reason, .. } => screen.answered(app, *request, Err(reason)),
                 DaemonMessage::Unlisted { thread } => {
                     screen.list.remove(*thread);
                     screen.list_changed(app);
@@ -221,7 +228,7 @@ pub fn build(
     });
     app.on_resize({
         let screen = screen.clone();
-        move |cx, _, _| screen.borrow_mut().list_changed(cx.app())
+        move |cx, _, _| screen.borrow_mut().redraw(cx.app())
     });
     app.on_key_capture({
         let screen = screen.clone();
@@ -277,6 +284,26 @@ enum Shown {
     Thread(Rc<RefCell<Conversation>>),
     /// A thread yet to start.
     New(New),
+}
+
+/// A view that takes the place of the thread's page while it shows, which then has every key the app does not act on
+/// itself, and which gives the page back as the thread was, with what was typed for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Over {
+    /// The daemon's threads.
+    List,
+    /// What has changed in the folder of the thread shown.
+    Changes,
+}
+
+impl Over {
+    /// Whether it is about the thread shown, and so goes when the thread does.
+    fn is_about_the_thread(self) -> bool {
+        match self {
+            Self::List => false,
+            Self::Changes => true,
+        }
+    }
 }
 
 /// A thread yet to start, which its first message starts on `agent`, or on the daemon's first agent, in `folder`.
@@ -443,6 +470,8 @@ const START_NEVER_KNOWN: &str = "The link to the daemon dropped after the start 
 /// The thread shown, the others followed, the list, and the widgets that show them.
 struct Screen {
     shown: Shown,
+    /// What shows in the page's place, if anything does.
+    over: Option<Over>,
     /// Every other thread the screen follows, as the daemon last told it.
     followed: HashMap<ThreadId, Thread>,
     /// The threads the connection follows, the shown thread or those in `followed`, which the daemon has opened on it.
@@ -467,6 +496,7 @@ struct Screen {
     /// The agent a thread whose start names none starts on, once the daemon has said.
     first_agent: Option<String>,
     list: List,
+    changes: Changes,
     /// The home directory, which folders show from as `~`.
     home: Option<String>,
     /// Why the link to the daemon is down, while it is.
@@ -614,14 +644,20 @@ fn down_said(app: &App, Disconnected { reason, retrying, .. }: &Disconnected) ->
 }
 
 impl Screen {
-    /// Acts on `key` before the message box sees it, and says whether it did: in the list while it shows, and else
-    /// ctrl+t, which shows it, a new thread's worktree choice, and the conversation's keys.
+    /// Acts on `key` before the message box sees it, and says whether it did: in the view that shows in the page's
+    /// place, if one does, and else ctrl+t, which shows the list there, ctrl+o, which shows what changed in the
+    /// thread's folder there, a new thread's worktree choice, and the conversation's keys.
     fn key(&mut self, app: &App, key: &KeyEvent) -> bool {
         if key.kind == KeyEventKind::Release {
             return false;
         }
-        if self.list.is_shown() {
-            return self.list_key(app, key);
+        if let Some(over) = self.over {
+            let did = match over {
+                Over::List => self.list_key(app, key),
+                Over::Changes => self.changes_key(app, key),
+            };
+            // The app's own keys, such as ctrl+c, still reach it.
+            return did && !key.matches("ctrl+c");
         }
         if key.matches("ctrl+t") {
             if !self.starting() {
@@ -631,6 +667,13 @@ impl Screen {
         }
         if key.matches("ctrl+r") {
             self.take_kept(app);
+            return true;
+        }
+        if key.matches("ctrl+o") {
+            if let Some(thread) = self.shown_id().filter(|_| self.reachable()) {
+                self.read_changes(app, thread);
+                self.cover(app, Over::Changes);
+            }
             return true;
         }
         let conversation = match &self.shown {
@@ -708,6 +751,7 @@ impl Screen {
             (!self.kept.is_empty()).then_some("ctrl+r kept"),
             // Enter allows the request ctrl+y was pressed for.
             (reachable && !enter_allows && !naming).then_some("enter send"),
+            (reachable && self.shown_id().is_some()).then_some("ctrl+o changes"),
             naming.then_some("tab message"),
             (worktree && !naming).then_some("tab branch"),
             choosing.then_some(if worktree { "ctrl+g no worktree" } else { "ctrl+g worktree" }),
@@ -761,11 +805,12 @@ impl Screen {
         Some((left, right.map(|form| form.0.clone()).unwrap_or_default()))
     }
 
-    /// Has the session row say again what it says of the limits, as time has aged it, if the page has room for the
-    /// row and what it would say has changed: the rest of the page is left as it is, unless the row comes to say
-    /// something where it said nothing, or the other way round, which changes the rows the page shares out.
+    /// Has the session row say again what it says of the limits, as time has aged it, if nothing covers the page, the
+    /// page has room for the row, and what it would say has changed: the rest of the page is left as it is, unless the
+    /// row comes to say something where it said nothing, or the other way round, which changes the rows the page shares
+    /// out. A page uncovered is drawn again whole, the row with it.
     fn age(&self, app: &App) {
-        if self.list.view.is_visible() || !self.session_room.get() {
+        if self.over.is_some() || !self.session_room.get() {
             return;
         }
         let width = usize::from(app.size().0);
@@ -910,7 +955,7 @@ impl Screen {
                 None
             }
         };
-        match std::mem::replace(&mut self.shown, shown) {
+        match self.replace_shown(app, shown) {
             Shown::Thread(left) => {
                 let left = left.borrow().thread().clone();
                 if !typed.text.is_empty() || !typed.notes.is_empty() {
@@ -941,18 +986,66 @@ impl Screen {
     /// Shows the list in place of the thread, choosing the first thread that asks the user's permission, if another
     /// does, and else the thread shown.
     fn show_list(&mut self, app: &App) {
+        self.cover(app, Over::List);
+    }
+
+    /// Shows `over` in the page's place, or in the place of the view that shows there.
+    fn cover(&mut self, app: &App, over: Over) {
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_showing(app, false);
         }
+        if let Some(shown) = self.over.replace(over) {
+            self.hide(shown);
+        }
         self.page.visible(false);
         app.blur();
-        self.list.show(app, self.shown_id(), self.disconnected.as_ref().map(down_word));
+        let (shown, reachable) = (self.shown_id(), self.reachable());
+        let down = self.disconnected.as_ref().map(down_word);
+        match over {
+            Over::List => self.list.show(app, shown, down),
+            Over::Changes => {
+                self.changes.view.visible(true);
+                self.changes.draw(app, down, reachable);
+            }
+        }
     }
 
-    /// Shows the page, in the list's place if the list shows, with the conversation on it on screen.
+    /// Puts `shown` on the page in place of what was there, which it gives back. A view over the page that is about
+    /// the thread goes, since the thread it is about is no longer the one shown, and the page shows in its place.
+    fn replace_shown(&mut self, app: &App, shown: Shown) -> Shown {
+        let was = std::mem::replace(&mut self.shown, shown);
+        if self.over.is_some_and(Over::is_about_the_thread) {
+            self.reveal(app);
+        }
+        was
+    }
+
+    /// Hides `over`, which shows in the page's place.
+    fn hide(&mut self, over: Over) {
+        match over {
+            Over::List => self.list.hide(),
+            Over::Changes => {
+                self.changes.view.visible(false);
+            }
+        }
+    }
+
+    /// Draws the view that shows in the page's place, if one does, as it stands.
+    fn draw_over(&mut self, app: &App) {
+        let down = self.disconnected.as_ref().map(down_word);
+        match self.over {
+            Some(Over::List) => self.list.draw(app, down),
+            Some(Over::Changes) => self.changes.draw(app, down, self.reachable()),
+            None => {}
+        }
+    }
+
+    /// Shows the page, in the place of the view that shows there if one does, with the conversation on it on screen.
     fn reveal(&mut self, app: &App) {
         self.wanted = None;
-        self.list.hide();
+        if let Some(over) = self.over.take() {
+            self.hide(over);
+        }
         self.page.visible(true);
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_showing(app, true);
@@ -961,8 +1054,7 @@ impl Screen {
         self.refresh(app);
     }
 
-    /// Acts on `key` while the list is shown, and says whether it did. The list takes every key but those the app
-    /// acts on itself, such as ctrl+c.
+    /// Acts on `key` while the list is shown, and says whether it did, as it does every key.
     fn list_key(&mut self, app: &App, key: &KeyEvent) -> bool {
         let (folder, agent) = match &self.shown {
             Shown::Thread(conversation) => {
@@ -988,7 +1080,40 @@ impl Screen {
             None => {}
         }
         self.list_changed(app);
-        !key.matches("ctrl+c")
+        true
+    }
+
+    /// Acts on `key` while what changed in the thread's folder shows, and says whether it did, as it does every key.
+    fn changes_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        match self.changes.key(app, key) {
+            Some(Asked::Back) => self.reveal(app),
+            Some(Asked::Threads) => self.show_list(app),
+            Some(Asked::Read) => {
+                if let Some(thread) = self.shown_id().filter(|_| self.reachable()) {
+                    self.read_changes(app, thread);
+                }
+                self.draw_over(app);
+            }
+            None => self.draw_over(app),
+        }
+        true
+    }
+
+    /// Asks the daemon what has changed in the folder of `thread`, which the changes then show being read, or why
+    /// they cannot be.
+    fn read_changes(&mut self, app: &App, thread: ThreadId) {
+        let request = self.changes.reading(thread);
+        if !(self.send)(ClientMessage::Diff { thread, request }) {
+            self.changes.unanswered(app, DROPPED);
+        }
+    }
+
+    /// Takes what the daemon `said` of what changed in a thread's folder for the request numbered `request`, which
+    /// shows if it answers the latest.
+    fn answered(&mut self, app: &App, request: u64, said: Result<&nullcode_protocol::Diff, &String>) {
+        if self.changes.answered(app, request, said.map_err(String::as_str)) && self.over == Some(Over::Changes) {
+            self.draw_over(app);
+        }
     }
 
     /// Shows the thread `id`, at once if the screen follows it already, asking the daemon to look where its folder
@@ -1029,11 +1154,10 @@ impl Screen {
                 self.choice.reset();
                 let conversation = Conversation::new(app, thread, true);
                 self.body.add(&conversation.borrow().view);
-                let Starting { first, first_id, .. } =
-                    match std::mem::replace(&mut self.shown, Shown::Thread(conversation)) {
-                        Shown::New(New { stage: Stage::Starting(starting), .. }) => starting,
-                        _ => unreachable!("a thread starts only from the new thread shown, which shows until it has"),
-                    };
+                let Starting { first, first_id, .. } = match self.replace_shown(app, Shown::Thread(conversation)) {
+                    Shown::New(New { stage: Stage::Starting(starting), .. }) => starting,
+                    _ => unreachable!("a thread starts only from the new thread shown, which shows until it has"),
+                };
                 self.reveal(app);
                 let handed = (self.send)(ClientMessage::Send { thread: id, text: first.clone(), send_id: first_id });
                 self.submitted.entry(id).or_default().push(Submitted::sent(first_id, first, handed));
@@ -1073,7 +1197,7 @@ impl Screen {
                 } else {
                     self.give_back(app, id, MAY_ARRIVE);
                 }
-                self.refresh(app);
+                self.redraw(app);
             }
             _ if self.wanted == Some(id) => self.show_thread(app, thread),
             _ => drop(self.followed.insert(id, thread)),
@@ -1370,7 +1494,7 @@ impl Screen {
                 texts.push(self.message.text());
                 self.body.clear();
                 let (agent, folder) = (Some(thread.agent.clone()), thread.folder.clone());
-                self.shown = Shown::New(New { agent, folder, stage: Stage::Typing });
+                self.replace_shown(app, Shown::New(New { agent, folder, stage: Stage::Typing }));
                 self.empty_box();
                 self.notes =
                     vec![format!("The daemon no longer has this thread: {why}. Enter starts a new thread here.")];
@@ -1452,6 +1576,7 @@ impl Screen {
                 Opening::Delete(_) => deletes_dropped = true,
             }
         }
+        self.changes.unanswered(app, DROPPED);
         if retrying && deletes_dropped {
             self.list.tell(DELETE_DROPPED.to_owned());
         } else if !retrying && self.list.awaits_answers() {
@@ -1461,7 +1586,7 @@ impl Screen {
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_reachable(app, false);
         }
-        self.list_changed(app);
+        self.redraw(app);
     }
 
     /// Takes it that the link is back, on a new connection that follows nothing, and asks it for the list and for
@@ -1482,14 +1607,20 @@ impl Screen {
         {
             self.opening.push_back(Opening::Start);
         }
-        self.list_changed(app);
+        self.redraw(app);
     }
 
     /// Redraws what shows the list: the list, if it is shown, and the thread's word of the others that ask.
     fn list_changed(&mut self, app: &App) {
-        if self.list.is_shown() {
-            self.list.draw(app, self.disconnected.as_ref().map(down_word));
+        if self.over == Some(Over::List) {
+            self.draw_over(app);
         }
+        self.refresh(app);
+    }
+
+    /// Redraws the page and whatever shows in its place, as for a terminal of a new size.
+    fn redraw(&mut self, app: &App) {
+        self.draw_over(app);
         self.refresh(app);
     }
 }
@@ -1541,15 +1672,17 @@ mod tests {
     fn the_keys_drop_from_the_least_important_end_until_they_fit_the_terminal() {
         let (app, _) = asked();
         let mut shown = Vec::new();
-        for width in [86, 85, 63, 62, 49, 48, 36, 35, 19, 18] {
+        for width in [103, 102, 80, 79, 66, 65, 49, 48, 36, 35, 19, 18] {
             app.resize(width, 30);
             shown.push(keys(&settled(&app)).to_owned());
         }
 
         let expected = [
-            "esc interrupt · ctrl+t threads · enter send · ctrl+c quit · shift+enter new line",
-            "esc interrupt · ctrl+t threads · enter send · ctrl+c quit",
-            "esc interrupt · ctrl+t threads · enter send · ctrl+c quit",
+            "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit · shift+enter new line",
+            "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit",
+            "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit",
+            "esc interrupt · ctrl+t threads · enter send · ctrl+o changes",
+            "esc interrupt · ctrl+t threads · enter send · ctrl+o changes",
             "esc interrupt · ctrl+t threads · enter send",
             "esc interrupt · ctrl+t threads · enter send",
             "esc interrupt · ctrl+t threads",
@@ -2179,6 +2312,33 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow())[before..], [ClientMessage::List, open]);
     }
 
+    /// The changes are about the thread shown, so whatever takes the thread away takes them too: on reconnecting,
+    /// a daemon that no longer has the thread, or holds another conversation under its number, has the explanation
+    /// show at once, in their place.
+    #[test]
+    fn the_changes_go_when_their_thread_goes() {
+        let other = Thread::new(THREAD, "test", "/srv/other");
+        for (answer, why) in [
+            (
+                DaemonMessage::Refused { reason: "this daemon has no thread 1".to_owned() },
+                "this daemon has no thread 1",
+            ),
+            (DaemonMessage::Opened { thread: other }, "what it holds as thread 1 is another conversation"),
+        ] {
+            let (app, _) = screen();
+            app.press("ctrl+o");
+            let changes = settled(&app);
+            back(&app, Vec::new());
+            app.proxy().send(answer).unwrap();
+            let gone = settled(&app);
+
+            assert!(rows(&changes)[0].starts_with("Changes"), "{changes}");
+            assert!(!rows(&gone)[0].starts_with("Changes"), "the changes stayed:\n{gone}");
+            let said = format!("The daemon no longer has this thread: {why}");
+            assert!(under_bar(&gone).starts_with(&said), "{gone}");
+        }
+    }
+
     /// A thread the daemon starts with the number of one it no longer has is followed once, as it is the only one.
     #[test]
     fn a_thread_started_with_the_number_of_one_forgotten_is_asked_for_once_on_the_next_connection() {
@@ -2423,6 +2583,35 @@ mod tests {
             );
             assert_eq!(unnamed(&again[1..]), [message(thread, "New")], "{at}");
         }
+    }
+
+    /// A message that comes back while what changed in the thread's folder shows in the page's place is back in the
+    /// box the thread is given back with, as one that comes back while the page shows is: above what was typed, said
+    /// to be there, the cursor after it, and sent again by its own name.
+    #[test]
+    fn a_message_back_while_the_changes_show_is_in_the_box_the_thread_is_given_back_with() {
+        let (app, sent) = screen();
+        app.type_text("Not kept");
+        app.press("enter");
+        let first = sent.borrow()[0].clone();
+        let ClientMessage::Send { send_id, .. } = first else { panic!("{:?}", sent.borrow()) };
+        app.type_text("Half typed");
+        app.press("ctrl+o");
+        let reason = "File too large (os error 27)".to_owned();
+        app.proxy().send(DaemonMessage::NotKept { thread: THREAD, send_id, reason }).unwrap();
+        let covered = settled(&app);
+        app.press("ctrl+o");
+        let given_back = settled(&app);
+        let before = sent.borrow().len();
+        app.type_text("New: ");
+        app.press("enter");
+
+        assert!(rows(&covered)[0].starts_with("Changes"), "{covered}");
+        assert!(in_order(&given_back, &["│ Not kept", "│ Half typed"]), "{given_back}");
+        assert!(rows(&given_back).join(" ").contains("It is in the box"), "{given_back}");
+        let again = sent.borrow()[before..].to_vec();
+        assert!(again.first() == Some(&first), "the message back in the box was not sent again as itself: {again:?}");
+        assert_eq!(unnamed(&again[1..]), [message(THREAD, "New: Half typed")]);
     }
 
     /// The box gives back exactly the text it gave, of every kind it holds, so that a message put back in it, whose
