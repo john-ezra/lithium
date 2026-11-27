@@ -7,7 +7,7 @@ use nullcode_protocol::{
     Attachment, ClientMessage, DaemonMessage, ItemKind, Thread, ThreadEvent, ThreadId, ThreadSummary,
 };
 use nullcoded::{Agent, Agents, Start, TestAgent, Turn, TurnFuture};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// The image every [`Attaching`] turn hands over, the same bytes each time.
@@ -263,4 +263,95 @@ fn deleting_a_thread_the_daemon_does_not_have_is_refused_and_the_connection_kept
 
     assert!(matches!(&answer[..], [DaemonMessage::Refused { .. }]), "{answer:?}");
     assert_eq!(listed, Vec::<ThreadSummary>::new());
+}
+
+/// A name stored content could have, made of `digit` alone.
+fn content_name(digit: char) -> String {
+    std::iter::repeat_n(digit, 64).collect()
+}
+
+/// The state of `path` with a content file for each of `names`, and its `threads` directory, to put entries in.
+fn state_holding(path: &SocketPath, names: &[&str]) -> PathBuf {
+    let state = path.state();
+    for name in names {
+        std::fs::create_dir_all(state.join("content")).unwrap();
+        std::fs::write(state.join("content").join(name), b"kept").unwrap();
+    }
+    let threads = state.join("threads");
+    std::fs::create_dir_all(&threads).unwrap();
+    threads
+}
+
+/// What puts an entry in the threads directory it is given.
+type Making = dyn Fn(&Path);
+
+/// Content no thread refers to is removed as the daemon starts only if every entry among the threads has been read
+/// to see what it refers to. One that cannot be read, or is not a file, leaves what it refers to unknown, so nothing
+/// is removed; a file not named as a thread is read all the same, and what it refers to is kept.
+#[test]
+fn content_is_removed_at_the_start_only_once_every_entry_among_the_threads_has_been_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let (orphan, referred) = (content_name('a'), content_name('b'));
+    let unreadable: [(&str, &Making); 5] = [
+        ("a link to itself", &|threads| std::os::unix::fs::symlink("2.jsonl", threads.join("2.jsonl")).unwrap()),
+        ("a link to a file", &|threads| {
+            std::fs::write(threads.join("elsewhere"), b"").unwrap();
+            std::os::unix::fs::symlink("elsewhere", threads.join("2.jsonl")).unwrap();
+        }),
+        ("a directory", &|threads| std::fs::create_dir(threads.join("2.jsonl")).unwrap()),
+        ("a pipe", &|threads| {
+            let fifo = std::ffi::CString::new(threads.join("2.jsonl").into_os_string().into_encoded_bytes()).unwrap();
+            // SAFETY: mkfifo reads the path, a valid C string, and touches no other memory.
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        }),
+        ("a file that cannot be read", &|threads| {
+            std::fs::write(threads.join("2.jsonl"), b"").unwrap();
+            std::fs::set_permissions(threads.join("2.jsonl"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        }),
+    ];
+    let mut wrong = Vec::new();
+    for (what, make) in unreadable {
+        let path = SocketPath::new();
+        make(&state_holding(&path, &[&orphan]));
+        let run = Run::start(&path, agents());
+        run.block_on(Client::join(&path.0));
+        run.stop();
+        if content_files(&path) != [orphan.clone()] {
+            wrong.push(format!("content was removed beside {what}"));
+        }
+    }
+    let path = SocketPath::new();
+    let threads = state_holding(&path, &[&orphan, &referred]);
+    std::fs::write(threads.join("notes"), format!("{{\"sha256\":\"{referred}\"}}\n")).unwrap();
+    let run = Run::start(&path, agents());
+    run.block_on(Client::join(&path.0));
+    run.stop();
+
+    assert_eq!(wrong, Vec::<String>::new());
+    assert_eq!(content_files(&path), [referred], "beside a file not named as a thread");
+}
+
+/// What the daemon loads, the sweep at its start keeps: a thread whose line names its image with a JSON escape, as
+/// another writer of JSON may, still shows the image, and the image stays.
+#[test]
+fn an_image_a_thread_names_with_a_json_escape_is_kept_as_the_thread_still_shows_it() {
+    let path = SocketPath::new();
+    let first = Run::start(&path, agents());
+    let id = first.block_on(async {
+        let (mut client, mut thread) = Client::with_thread(&path.0, "attaching", &temp_folder()).await;
+        client.exchange(&mut thread, "Show me").await;
+        thread.id
+    });
+    first.stop();
+    let [image] = &content_files(&path)[..] else { panic!("not one image: {:?}", content_files(&path)) };
+    let file = std::fs::read_to_string(thread_file(&path, id)).unwrap();
+    let escaped = format!("\\u{:04x}{}", u32::from(image.as_bytes()[0]), &image[1..]);
+    std::fs::write(thread_file(&path, id), file.replace(image.as_str(), &escaped)).unwrap();
+
+    let second = Run::start(&path, agents());
+    let shown = second.block_on(async { stored_image(&Client::join(&path.0).await.open(id).await) });
+    second.stop();
+
+    assert_eq!(&shown, image, "the thread no longer shows the image");
+    assert_eq!(content_files(&path), std::slice::from_ref(image), "the image the thread shows was removed");
 }

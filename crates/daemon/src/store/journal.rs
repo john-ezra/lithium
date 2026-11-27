@@ -380,7 +380,7 @@ fn reopen(path: &Path) -> io::Result<File> {
 }
 
 /// Has writes to `file` wait as writes to any file the daemon opened do, undoing the opening's not waiting.
-fn set_blocking(file: &File) -> io::Result<()> {
+pub(super) fn set_blocking(file: &File) -> io::Result<()> {
     let descriptor = file.as_raw_fd();
     // SAFETY: both calls only read and change the flags of a descriptor the file holds open.
     let set = unsafe {
