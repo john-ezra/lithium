@@ -20,7 +20,7 @@
 //!   and no filter, since neither command it runs converts a file's contents; and it takes no lock it can do without,
 //!   so it never writes the index.
 
-use crate::claude::group::Groups;
+use crate::child::group::Groups;
 use crate::store::Worktree;
 use nullcode_protocol::Head;
 use std::collections::HashMap;
@@ -78,6 +78,9 @@ const SETTINGS: [&str; 4] = [
 /// list of hundreds of threads, each of which it asks of, starts a few `git` at a time rather than hundreds, and their
 /// descriptors are kept within what the daemon may open.
 const READS_AT_ONCE: usize = 4;
+
+/// Each `git` as the log names it, should its group outlive being ended.
+const NAMED: &str = "a git the daemon ran";
 
 /// What every `git` the daemon runs is given in its environment, besides the daemon's.
 const ENVIRONMENT: [(&str, &str); 2] = [
@@ -393,7 +396,7 @@ impl Git {
             io::ErrorKind::NotFound => "git is not installed, or not on the daemon's PATH".to_owned(),
             _ => format!("git cannot be run: {error}"),
         };
-        let mut child = groups.start_session(&mut self.command(folder, purpose, args)).map_err(cannot)?;
+        let mut child = groups.start_session(NAMED, &mut self.command(folder, purpose, args)).map_err(cannot)?;
         let (mut out, mut err) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let read = async { tokio::try_join!(out.read_to_end(&mut stdout), err.read_to_end(&mut stderr)) };

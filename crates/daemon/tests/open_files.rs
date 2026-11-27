@@ -160,7 +160,7 @@ fn reading_a_long_file() -> Claude {
                 }
                 while let Ok(Some(_)) = lines.next_line().await {}
             });
-            Ok(Adapter::from_pipes(daemon_input, daemon_output))
+            Ok(Adapter::from_pipes(daemon_input, daemon_output, "Claude's adapter"))
         },
         Some(PROGRAM.to_owned()),
     )
