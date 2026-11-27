@@ -27,6 +27,16 @@ pub struct Git {
 impl Allowed {
     /// These rules, and those of the daemon's `git`, run as `git` says.
     pub fn with_git(self, git: &Git) -> io::Result<Self> {
+        self.with_git_that(git, Starting::Itself)
+    }
+
+    /// These rules, and those of a `git` the daemon runs that starts nothing at all, as a `git` of a diff cannot.
+    pub fn with_git_starting_nothing(self, git: &Git) -> io::Result<Self> {
+        self.with_git_that(git, Starting::Nothing)
+    }
+
+    /// These rules, and those of the daemon's `git`, which may start `starting`.
+    fn with_git_that(self, git: &Git, starting: Starting) -> io::Result<Self> {
         let again = git.programs.join("git");
         let each =
             |files: Vec<PathBuf>, reason| Rule { covers: Covers::Each(files), verdict: Verdict::Allowed, reason };
@@ -122,13 +132,25 @@ impl Allowed {
             seen.push(program.clone());
             programs.push(Program {
                 rules: rules(&program)?,
-                starts: vec![Start::by(&again)?],
+                starts: match starting {
+                    Starting::Itself => vec![Start::by(&again)?],
+                    Starting::Nothing => Vec::new(),
+                },
                 makes: makes.clone(),
                 program,
             });
         }
         Ok(self.with(programs))
     }
+}
+
+/// What the daemon's `git` may start.
+#[derive(Clone, Copy)]
+enum Starting {
+    /// Itself again, by its name in Git's own directory of programs, for the part of a command it runs as a command of
+    /// its own.
+    Itself,
+    Nothing,
 }
 
 #[cfg(test)]
@@ -150,6 +172,8 @@ mod tests {
         git: PathBuf,
         daemon: PathBuf,
         allowed: Allowed,
+        /// The same rules, for a `git` that starts nothing.
+        reading: Allowed,
     }
 
     impl Laid {
@@ -177,7 +201,8 @@ mod tests {
                 settings: base.join("settings"),
             };
             let allowed = Allowed::new(&places).unwrap().with_git(&git_runs).unwrap();
-            Self { base, git, daemon, allowed }
+            let reading = Allowed::new(&places).unwrap().with_git_starting_nothing(&git_runs).unwrap();
+            Self { base, git, daemon, allowed, reading }
         }
 
         fn judged(&self, by: &Path, reach: &Reach) -> Option<String> {
@@ -206,6 +231,17 @@ mod tests {
         assert_eq!(laid.judged(&laid.git, &again), None, "`git` was refused starting itself again");
         assert!(laid.judged(&laid.git, &start(&laid.git)).is_some(), "`git` was allowed itself by another name");
         assert!(laid.allowed.judge(None, &first).is_some(), "a program the observer could not name was allowed `git`");
+    }
+
+    /// A `git` that starts nothing is refused even itself again, and the daemon still starts it.
+    #[test]
+    fn a_git_that_starts_nothing_is_refused_itself_again() {
+        let laid = Laid::new("starts-nothing");
+        let start = |path: &Path| Reach::Exec { path: named(path) };
+        let (first, again) = (start(&laid.base.join("bin/git")), start(&laid.base.join("git-core/git")));
+
+        assert_eq!(laid.reading.judge(Some(&laid.daemon), &first), None, "the daemon was refused `git`");
+        assert!(laid.reading.judge(Some(&laid.git), &again).is_some(), "`git` was allowed to start itself again");
     }
 
     /// `git` reads the settings the check gives it, and nothing of the user's: the check passes or fails the same,

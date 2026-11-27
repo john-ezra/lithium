@@ -101,10 +101,14 @@ pub fn check(daemon: &Path, interface: &Path, stand_in: &Path) -> ExitCode {
         Ok(allowed) => allowed,
         Err(error) => return failed(error),
     };
+    let reading = match Allowed::new(&places).and_then(|allowed| allowed.with_git_starting_nothing(&daemon_runs.git)) {
+        Ok(allowed) => allowed,
+        Err(error) => return failed(format!("cannot work out what the programs are allowed: {error}")),
+    };
     let log = scratch.0.join("daemon.log");
-    let runs = RefCell::new(Vec::new());
-    let mut conversation = converse_with_the_test_agent(&places, &daemon_runs, &log, &runs);
-    let mut conversations = vec![(&with_the_test_agent, runs.into_inner())];
+    let (runs, reads) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+    let mut conversation = converse_with_the_test_agent(&places, &daemon_runs, &log, &runs, &reads);
+    let mut conversations = vec![(&with_the_test_agent, runs.into_inner()), (&reading, reads.into_inner())];
     if let (Ok(others), Some(claude), Some(with_claude)) = (&conversation, &claude, &with_claude) {
         let runs = RefCell::new(Vec::new());
         conversation =
@@ -249,18 +253,21 @@ fn places(scratch: &Scratch, daemon: &Path, interface: &Path) -> Result<Places, 
     })
 }
 
-/// Holds the conversation with the daemon's built-in test agent, recording each program's run in `runs` as it ends,
-/// or, if the conversation fails, once it has been ended, so that what each reached is judged either way. It starts a
-/// thread in a new worktree of the folder's repository, on the branch the daemon names, sends a message, and waits for
-/// the turn that answers it to end; then changes a file of the worktree and adds two Git does not track, a file and a
-/// link, starts the daemon again, opens the thread, which the daemon reads back, shows what changed in its folder,
-/// which the daemon reads with `git` and by reading the files Git does not track, and deletes the thread from the
-/// list, which leaves the worktree as it was. Its result is the thread's id.
+/// Holds the conversation with the daemon's built-in test agent, recording each program's run in `runs` as it ends, or,
+/// if the conversation fails, once it has been ended, so that what each reached is judged either way, but for the
+/// daemon's second run and the interface it serves then, which go in `reads`, to be judged by rules under which `git`
+/// starts nothing: a `git` of a diff can start nothing, and those of the run that read where a folder stands need to
+/// start nothing. It starts a thread in a new worktree of the folder's repository, on the branch the daemon names,
+/// sends a message, and waits for the turn that answers it to end; then changes a file of the worktree and adds two Git
+/// does not track, a file and a link, starts the daemon again, opens the thread, which the daemon reads back, shows
+/// what changed in its folder, which the daemon reads with `git` and by reading the files Git does not track, and
+/// deletes the thread from the list, which leaves the worktree as it was. Its result is the thread's id.
 fn converse_with_the_test_agent(
     places: &Places,
     daemon_runs: &DaemonRuns,
     log: &Path,
     runs: &RefCell<Vec<Run>>,
+    reads: &RefCell<Vec<Run>>,
 ) -> Result<String, String> {
     let [daemon, interface] = places.programs.as_slice() else { unreachable!("the places name both programs") };
     let reply_ends = nullcoded::REPLY.split_whitespace().last().expect("the reply has words");
@@ -306,11 +313,11 @@ fn converse_with_the_test_agent(
     std::fs::write(worktree.join(NOTES), "Notes\n").map_err(changing)?;
     std::os::unix::fs::symlink(NOTES, worktree.join(LINK)).map_err(changing)?;
 
-    let second = Running::new("nullcoded, second run", start_daemon(places, daemon, daemon_runs, log)?, runs);
+    let second = Running::new("nullcoded, second run", start_daemon(places, daemon, daemon_runs, log)?, reads);
     second.until_it_answers(&places.socket)?;
     let (opening, mut terminal) = start_interface(places, interface, &["--thread".as_ref(), thread.as_ref()])?;
     let opening =
-        Running::new("nullcode, opening the thread again, showing what changed, and deleting it", opening, runs);
+        Running::new("nullcode, opening the thread again, showing what changed, and deleting it", opening, reads);
     // Each word of the reply, in order, as the interface draws it from the thread the daemon read back.
     for word in drawn_words(nullcoded::REPLY) {
         terminal.wait_for(&word, WAIT)?;
