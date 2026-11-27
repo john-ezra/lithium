@@ -35,12 +35,13 @@
 //!   started that left the session, or one that outlived being killed.
 //! - Making a worktree is a checkout, which runs the hooks and filters the user or the repository set up for one, as
 //!   the user's own `git worktree add` does; only that does.
-//! - A start that does not finish takes away what it made, and only that, as it knew it before Git ran: the folder
-//!   it made, known by its device and inode; Git's record of the worktree, found among the repository's records by
-//!   the folder it names; and the branch, which no branch had before, only while it points where the start put it.
-//!   A record Git began since the start ran it and never finished names no folder, so it is said to be left, and
-//!   left. Nothing in the worktree is followed to find any of them, and no hook runs as they are taken away. What Git
-//!   fetched into the repository on the way is the repository's, as under the user's own `git`, and stays.
+//! - A start that does not finish takes away what it made, within [`UNDO_LIMIT`], and only that, as it knew it before
+//!   Git ran: the folder it made, known by its device and inode; Git's record of the worktree, found among the
+//!   repository's records by the folder it names; and the branch, which no branch had before, only while it points
+//!   where the start put it. A record Git began since the start ran it and never finished names no folder, so it is
+//!   said to be left, and left. Nothing in the worktree is followed to find any of them, and no hook runs as they are
+//!   taken away. What Git fetched into the repository on the way is the repository's, as under the user's own `git`,
+//!   and stays.
 //! - Reading where a folder stands, which the daemon does by itself, runs nothing: no hook, no pager, no fsmonitor,
 //!   and no filter, since neither command it runs converts a file's contents; it takes no lock it can do without, so
 //!   it never writes the index; and a read that does not end in [`READ_LIMIT`] is ended.
@@ -141,6 +142,12 @@ const READ_LIMIT: Duration = Duration::from_secs(5);
 /// leaves the user waiting only that long.
 const MAKING_LIMIT: Duration = Duration::from_secs(10 * 60);
 
+/// The longest taking away what a start made may take, from when it began, before what Git is doing is ended and the
+/// start says what is left: far longer than deleting a branch takes, the second Git waits by default for another's
+/// lock on the repository's packed branches included, and short enough that a taking away cut off by the daemon's
+/// stopping ends well within the time the daemon has to stop.
+const UNDO_LIMIT: Duration = Duration::from_secs(3);
+
 /// Each `git` as the log names it, should its group outlive being ended.
 const NAMED: &str = "a git the daemon ran";
 
@@ -187,8 +194,9 @@ enum Purpose {
     /// To make the worktree the user asked for, and its branch, begun only before, and ended at, the start's deadline.
     Make(Instant),
     /// To take away what a start made, which runs nothing the user or the repository set up and goes on while the
-    /// daemon stops, until every start it cut off has.
-    Undo,
+    /// daemon stops, until every start it cut off has, and is begun only before, and ended at, the instant the taking
+    /// away's deadline is.
+    Undo(Instant),
 }
 
 impl Purpose {
@@ -331,7 +339,7 @@ impl Git {
 
     /// Runs no more `git` but to take away what a start made, ends every `git` running, waits for every start it cut
     /// off to take away what it made, and then ends the last of those too. It returns once every session has ended,
-    /// which each ending bounds, as does the undoing, which runs `git` only to delete a branch.
+    /// which each ending bounds, as [`UNDO_LIMIT`] bounds the taking away.
     pub async fn stop(&self) {
         self.groups.stop().await;
         let _ = self.starts.subscribe().wait_for(|starts| *starts == 0).await;
@@ -457,8 +465,10 @@ impl Git {
     /// of it can be: the worktree's folder, if it is still the one the start made; then Git's record of the worktree,
     /// or what Git began of one, which is only said, since nothing in it says whose it is; then the branch, if it
     /// still points where the start put it. Each goes only once all before it has, so that nothing left is Git's
-    /// record of, or the branch of, a worktree that is gone.
+    /// record of, or the branch of, a worktree that is gone. A `git` of it not done by [`UNDO_LIMIT`] from when it
+    /// began is ended then, and what it was to take away is said to be left.
     async fn take_away(&self, made: &Making, why: String) -> String {
+        let until = Instant::now() + UNDO_LIMIT;
         let directory = made.directory.display();
         let record = record_of(&made.repository, &made.directory, &made.records);
         let mut left = Vec::new();
@@ -495,7 +505,7 @@ impl Git {
                 }
             }
         }
-        if let Some(branch) = self.take_branch(made, left.is_empty()).await {
+        if let Some(branch) = self.take_branch(made, left.is_empty(), until).await {
             left.push(branch);
         }
         match &left[..] {
@@ -508,15 +518,16 @@ impl Git {
 
     /// Takes away the branch a start `made`, if `may` and it still points at the commit the start put it at, with no
     /// hook to say otherwise; and says what is left of it, if anything, for the user.
-    async fn take_branch(&self, made: &Making, may: bool) -> Option<String> {
+    async fn take_branch(&self, made: &Making, may: bool, until: Instant) -> Option<String> {
         let (reference, repository) = (format!("refs/heads/{}", made.branch), made.repository.as_path());
         if may {
-            let deleted = self.run(repository, Purpose::Undo, ["update-ref", "-d", &reference, &made.commit]).await;
+            let deleted =
+                self.run(repository, Purpose::Undo(until), ["update-ref", "-d", &reference, &made.commit]).await;
             if deleted.is_ok_and(|deleted| deleted.code == Some(0)) {
                 return None;
             }
         }
-        match self.run(repository, Purpose::Undo, ["rev-parse", "--verify", "--quiet", &reference]).await {
+        match self.run(repository, Purpose::Undo(until), ["rev-parse", "--verify", "--quiet", &reference]).await {
             // No such branch: Git never made it.
             Ok(at) if at.code == Some(1) => None,
             Ok(at) if at.code == Some(0) && at.value() != made.commit => {
@@ -593,7 +604,7 @@ impl Git {
         purpose: Purpose,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     ) -> Result<Ran, String> {
-        let groups = if purpose == Purpose::Undo { &self.undoing } else { &self.groups };
+        let groups = if matches!(purpose, Purpose::Undo(_)) { &self.undoing } else { &self.groups };
         let cannot = |error: io::Error| match error.kind() {
             io::ErrorKind::NotFound if !folder.is_dir() => format!("{} is not there", folder.display()),
             io::ErrorKind::NotFound => "git is not installed, or not on the daemon's PATH".to_owned(),
@@ -603,8 +614,11 @@ impl Git {
             Purpose::Read => {
                 format!("Git did not answer within {} seconds, so the daemon ended it", READ_LIMIT.as_secs())
             }
+            Purpose::Undo(_) => {
+                format!("Git had not taken away what the start made after {} seconds", UNDO_LIMIT.as_secs())
+            }
             // True whether a `git` was ended at the deadline or none was running.
-            _ => format!(
+            Purpose::Find(_) | Purpose::Make(_) => format!(
                 "Git had not made the worktree after {}, so the daemon stopped making it",
                 minutes(MAKING_LIMIT)
             ),
@@ -612,7 +626,7 @@ impl Git {
         let deadline = match purpose {
             Purpose::Read => Some(Instant::now() + READ_LIMIT),
             Purpose::Find(until) | Purpose::Make(until) => Some(until),
-            Purpose::Undo => None,
+            Purpose::Undo(until) => Some(until),
         };
         if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
             return Err(overran());
@@ -1030,7 +1044,7 @@ mod tests {
             (Purpose::Read, read.clone(), [&asks[..], &reaches, &locks].concat()),
             (Purpose::Find(until), read, [&asks[..], &locks, &users[1..2]].concat()),
             (Purpose::Make(until), make, [&asks[..], &users[1..2]].concat()),
-            (Purpose::Undo, undo, [&asks[..], &reaches].concat()),
+            (Purpose::Undo(until), undo, [&asks[..], &reaches].concat()),
         ];
         for (purpose, args, set) in purposes {
             let git_runs = Git { environment: Some(daemons.clone()), ..Git::default() };
@@ -1390,7 +1404,8 @@ mod tests {
             let git_runs = Git::with_settings("/dev/null").given(&given);
 
             let read = git_runs.run(&partial, Purpose::Read, ["cat-file", "-p", "HEAD:README.md"]).await.unwrap();
-            let taken = git_runs.run(&partial, Purpose::Undo, ["update-ref", "-d", "refs/heads/taken"]).await;
+            let undoing = Purpose::Undo(Instant::now() + UNDO_LIMIT);
+            let taken = git_runs.run(&partial, undoing, ["update-ref", "-d", "refs/heads/taken"]).await;
             git(&partial, &["branch", "taken"]);
 
             assert_ne!(read.code, Some(0), "the read had what the clone lacks");
@@ -1616,6 +1631,53 @@ mod tests {
             assert_eq!(refused, untraced);
         }
         assert!(untraced.is_some_and(|refused| refused.starts_with("Git cannot find the folder's repository: ")));
+    }
+
+    /// Taking away what a start made is held to a limit of its own: a `git` of it that waits, as on settings the user
+    /// keeps in a named pipe no one writes to, is ended at the limit, and the start says what is left of what it made.
+    #[tokio::test]
+    async fn taking_away_what_a_start_made_ends_at_its_limit_and_says_what_is_left() {
+        let directory = TestDirectory::new();
+        let repository = origin(&directory.0, "project");
+        let commit = git(&repository, &["rev-parse", "HEAD"]);
+        let (settings, waits) = (directory.0.join("settings"), directory.0.join("waits"));
+        let named = std::ffi::CString::new(waits.to_str().unwrap()).unwrap();
+        // SAFETY: the name is a nul-ended path that lives across the call.
+        assert_eq!(unsafe { libc::mkfifo(named.as_ptr(), 0o600) }, 0);
+        std::fs::write(&settings, format!("[include]\n\tpath = {}\n", waits.display())).unwrap();
+        let reserved = reserve(&directory.0.join("worktrees"), "project", "nullcode-1").unwrap();
+        let real = std::fs::canonicalize(repository.join(".git")).unwrap();
+        let made = Making {
+            records: record_names(&real),
+            repository: real,
+            directory: reserved.directory,
+            identity: reserved.identity,
+            branch: "nullcode-1".to_owned(),
+            commit: commit.clone(),
+            holders: reserved.holder.into_iter().collect(),
+        };
+        git(&repository, &["branch", "nullcode-1", &commit]);
+        let git_runs = Git::with_settings(&settings);
+        let (opened, done) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let writer = std::thread::spawn(move || {
+            // Opened once Git opens it to read, which it then waits on, as nothing is written.
+            let held = std::fs::OpenOptions::new().write(true).open(&waits).unwrap();
+            opened.0.send(()).unwrap();
+            let _ = done.1.recv();
+            drop(held);
+        });
+
+        let taking =
+            tokio::spawn(async move { git_runs.take_away(&made, "Git would not make the worktree".into()).await });
+        let reading = tokio::task::spawn_blocking(move || opened.1.recv_timeout(HUNG));
+        reading.await.unwrap().expect("no git of the taking away read the user's settings");
+        time_passes(UNDO_LIMIT).await;
+        let reason = tokio::time::timeout(HUNG, taking).await;
+
+        done.0.send(()).unwrap();
+        writer.join().unwrap();
+        let reason = reason.expect("the taking away was never ended").unwrap();
+        assert_eq!(reason, "Git would not make the worktree, and the branch nullcode-1 is left");
     }
 
     /// No `git` of a making is started once the making's deadline has passed, not even looked for, and the start is

@@ -176,6 +176,17 @@ impl Groups {
         }
     }
 
+    /// Returns once the group of `leader` has ended, or been given up on, by whoever ended it.
+    async fn ended_by_anyone(&self, leader: libc::pid_t) {
+        loop {
+            let ended = self.0.ended.notified();
+            if self.lock().groups.get(&leader).is_none_or(|group| group.stage == Stage::Ended) {
+                return;
+            }
+            ended.await;
+        }
+    }
+
     /// Takes the group of `leader` as ended, and wakes whoever waits for it.
     fn ended(&self, leader: libc::pid_t) {
         if let Some(group) = self.lock().groups.get_mut(&leader) {
@@ -201,8 +212,9 @@ impl Groups {
         self.ended(leader);
     }
 
-    /// Holds `child`, an adapter this started, until `asked` is ready or the adapter exits, then ends its group and
-    /// reaps it, returning how it exited. Dropped first, as when the runtime shuts down, it ends the group at once.
+    /// Holds `child`, an adapter this started, until `asked` is ready, the adapter exits, or anyone else has ended its
+    /// group, as the provider's stopping does, then ends its group and reaps it, returning how it exited. Dropped
+    /// first, as when the runtime shuts down, it ends the group at once.
     pub(crate) async fn end_when(self, child: Child, asked: impl Future) -> io::Result<ExitStatus> {
         let leader = child.id().expect("an adapter is reaped only here") as libc::pid_t;
         let mut reaping = Reaping { groups: self, leader, child: Some(child) };
@@ -218,6 +230,8 @@ impl Groups {
         tokio::select! {
             _ = asked => {}
             () = exits => {}
+            // Ended, maybe given up on with the adapter still running, which would then never exit.
+            () = reaping.groups.ended_by_anyone(leader) => {}
         }
         reaping.groups.end(leader).await;
         let mut child = reaping.child.take().expect("an adapter is reaped once");
@@ -615,6 +629,26 @@ mod tests {
         let (ended, read) = read.expect("the pipes were waited on to close");
         assert_eq!(ended.unwrap_err().to_string(), "it outlived being killed");
         assert_eq!(read.unwrap(), (b"out\n".to_vec(), b"err\n".to_vec()));
+    }
+
+    /// A program whose group someone else ends, as the daemon's stopping does, is let go once that ending returns,
+    /// though it gave up on the group with the program still running: whoever holds the program waits neither for it,
+    /// which may never exit, nor for what it was to be ended at. The ending here is a stand-in for one that gave up.
+    #[tokio::test]
+    async fn a_program_is_let_go_once_its_group_is_ended_by_anyone_though_the_ending_gave_up() {
+        let groups = Groups::default();
+        let mut command = Command::new("sleep");
+        let child = groups.start_session("a test's command", command.arg("60")).unwrap();
+        let leader = child.id().unwrap() as libc::pid_t;
+        let mut held = tokio::spawn(groups.clone().end_when(child, std::future::pending::<()>()));
+
+        groups.ended(leader);
+        let let_go = tokio::time::timeout(Duration::from_secs(50), &mut held).await;
+
+        // Dropped, the program is killed, as the test's own.
+        held.abort();
+        let status = let_go.expect("the program was held after its group was ended").unwrap();
+        assert_eq!(status.unwrap_err().to_string(), "it outlived being killed");
     }
 
     /// The report of a child that was stopped, as macOS gives it to a `waitid` that asked for exits only.
