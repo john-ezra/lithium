@@ -148,11 +148,14 @@ async fn talk(socket: &Path, folder: &str, prompt: &str, mut interrupt: Option<D
                         eprintln!("record_claude: allowing a request");
                         ClientMessage::Answer { thread: thread.id, item, answer: Answer::Allow }
                     }
-                    ThreadEvent::Questioned { item, questions } => {
-                        eprintln!("record_claude: replying to questions");
-                        let chosen = |several| if several { vec![0, 1] } else { vec![0] };
-                        let replies = questions.iter().map(|asked| Reply::Chose(chosen(asked.several))).collect();
-                        ClientMessage::Reply { thread: thread.id, item, replies }
+                    ThreadEvent::Questioned { item, .. } | ThreadEvent::Replied { item, .. } => {
+                        let asked = thread.items.iter().rev().find(|asked| asked.id == item);
+                        let Some((question, next)) = asked.and_then(|asked| asked.questions.as_ref()?.next()) else {
+                            continue;
+                        };
+                        eprintln!("record_claude: replying to a question");
+                        let reply = Reply::Chose(if next.several { vec![0, 1] } else { vec![0] });
+                        ClientMessage::Reply { thread: thread.id, item, question, reply }
                     }
                     ThreadEvent::TurnCompleted => return Ok(()),
                     _ => continue,

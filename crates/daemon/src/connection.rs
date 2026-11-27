@@ -79,8 +79,8 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                         daemon.thread(id).ok_or_else(|| unknown(id))?.answer(item, answer);
                         continue;
                     }
-                    ClientMessage::Reply { thread: id, item, replies } => {
-                        daemon.thread(id).ok_or_else(|| unknown(id))?.reply(item, replies);
+                    ClientMessage::Reply { thread: id, item, question, reply } => {
+                        daemon.thread(id).ok_or_else(|| unknown(id))?.reply(item, question, reply);
                         continue;
                     }
                 };

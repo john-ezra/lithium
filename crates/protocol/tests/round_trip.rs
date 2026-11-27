@@ -71,7 +71,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
                 answer: Some(Answer::Deny),
             }),
             questions: (kind == ItemKind::Question)
-                .then(|| Questions { asked: questions.clone(), replies: Some(replies.clone()) }),
+                .then(|| Questions { asked: questions.clone(), replies: replies.clone() }),
         })
         .collect(),
         waiting: vec![WaitingMessage { id: ItemId(5), text: text.clone() }],
@@ -86,7 +86,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::Interrupt { thread, turn: item });
     round_trip(&ClientMessage::Answer { thread, item, answer: Answer::Allow });
     round_trip(&ClientMessage::Answer { thread, item, answer: Answer::Deny });
-    round_trip(&ClientMessage::Reply { thread, item, replies: replies.clone() });
+    round_trip(&ClientMessage::Reply { thread, item, question: 1, reply: replies[0].clone() });
     round_trip(&DaemonMessage::Opened { thread: snapshot.clone() });
     round_trip(&DaemonMessage::Refused { reason: text.clone() });
     round_trip(&ClientMessage::List);
@@ -118,7 +118,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::Asked { item, text: text.clone(), call: None, deliberate: false, input: None },
         ThreadEvent::Answered { item, answer: Answer::Allow },
         ThreadEvent::Questioned { item, questions: questions.clone() },
-        ThreadEvent::Replied { item, replies: replies.clone() },
+        ThreadEvent::Replied { item, reply: replies[1].clone() },
         ThreadEvent::TurnCompleted,
     ] {
         round_trip(&DaemonMessage::Event { thread, event });

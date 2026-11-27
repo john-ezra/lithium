@@ -78,10 +78,10 @@ impl Thread {
         self.record.answer(item, answer);
     }
 
-    /// Replies to the questions `item` asks, if it is open now, its turn has not been interrupted, and `replies` fit
-    /// its questions, one each.
-    pub fn reply(&self, item: ItemId, replies: Vec<Reply>) {
-        self.record.reply(item, replies);
+    /// Replies to the question `question` that `item` asks, if the item is open now, its turn has not been
+    /// interrupted, and the question is the first without a reply, which `reply` fits.
+    pub fn reply(&self, item: ItemId, question: u32, reply: Reply) {
+        self.record.reply(item, question, reply);
     }
 }
 
@@ -343,14 +343,21 @@ impl Record {
         }
     }
 
-    /// Records the user's replies to the questions `item` asks, if it is open, its turn has not been interrupted, and
-    /// the replies fit its questions, and hands them to the turn's agent.
-    fn reply(&self, item: ItemId, replies: Vec<Reply>) {
+    /// Records the user's reply to the question `question` that `item` asks, if the item is open, its turn has not
+    /// been interrupted, and the question is the first without a reply, which the reply fits; and once each question
+    /// has its reply, hands them all to the turn's agent.
+    fn reply(&self, item: ItemId, question: u32, reply: Reply) {
         let mut state = self.lock();
-        let questions = Self::answerable(&state, item).and_then(|item| item.questions.as_ref());
-        if questions.is_some_and(|questions| questions.replied_by(&replies))
-            && Self::publish_locked(&mut state, ThreadEvent::Replied { item, replies: replies.clone() })
+        let Some(questions) = Self::answerable(&state, item).and_then(|item| item.questions.as_ref()) else { return };
+        let mut replies = questions.replies.clone();
+        let last = replies.len() + 1 == questions.asked.len();
+        if !questions.takes(question, &reply)
+            || !Self::publish_locked(&mut state, ThreadEvent::Replied { item, reply: reply.clone() })
         {
+            return;
+        }
+        if last {
+            replies.push(reply);
             Self::tell_agent(&state, FromUser::Reply { questions: item, replies });
         }
     }
@@ -949,9 +956,10 @@ mod tests {
         }
     }
 
-    /// A question is no request for permission, and the reverse: an answer to questions, replies to a request, and
-    /// replies that do not fit their questions change nothing, and the agent hears only replies that fit, which
-    /// complete the questions. Questions still open when the user interrupts end unreplied, as requests do.
+    /// A question is no request for permission, and the reverse: an answer to questions, a reply to a request, a
+    /// reply that does not fit its question, one to a question that does not come next, and a second one to a
+    /// question replied to already change nothing, and the agent hears only replies that fit, which complete the
+    /// questions. Questions still open when the user interrupts end unreplied, as requests do.
     #[tokio::test]
     async fn only_replies_that_fit_reach_questions_and_only_answers_reach_requests() {
         let directory = TestDirectory::new();
@@ -968,14 +976,15 @@ mod tests {
         asked(&mut events).await;
         let (request, questions) = (ItemId(1), ItemId(2));
         thread.answer(questions, Answer::Allow);
-        thread.reply(request, vec![Reply::Chose(vec![0])]);
-        for unfit in
-            [vec![], vec![Reply::Chose(vec![2])], vec![Reply::Chose(vec![0, 1])], vec![Reply::Wrote(" ".into())]]
-        {
-            thread.reply(questions, unfit);
+        thread.reply(request, 0, Reply::Chose(vec![0]));
+        let unfit = [(0, Reply::Chose(vec![2])), (0, Reply::Chose(vec![0, 1])), (0, Reply::Wrote(" ".into()))];
+        for (question, reply) in unfit.into_iter().chain([(1, Reply::Chose(vec![0]))]) {
+            thread.reply(questions, question, reply);
         }
         let open = thread.subscribe().0.items.iter().filter(|item| item.state == ItemState::Open).count();
-        thread.reply(questions, vec![Reply::Chose(vec![1])]);
+        thread.reply(questions, 0, Reply::Chose(vec![1]));
+        // A second reply that would fit, to a question replied to already.
+        thread.reply(questions, 0, Reply::Chose(vec![0]));
         thread.interrupt(ItemId(0));
         while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
         thread.send("Second".to_owned());

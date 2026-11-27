@@ -1369,7 +1369,7 @@ fn questions_and_their_replies_come_back_after_a_restart_and_those_asking_as_it_
         };
         client.follow_until(&mut thread, |thread| asking(thread).is_some()).await;
         let item = asking(&thread).unwrap();
-        client.send(ClientMessage::Reply { thread: thread.id, item, replies: vec![Reply::Chose(vec![1])] }).await;
+        client.send(ClientMessage::Reply { thread: thread.id, item, question: 0, reply: Reply::Chose(vec![1]) }).await;
         client.follow_until(&mut thread, |thread| asking(thread).is_some_and(|open| open != item)).await;
         thread.id
     });
@@ -1390,8 +1390,8 @@ fn questions_and_their_replies_come_back_after_a_restart_and_those_asking_as_it_
         shown,
         [
             (ItemKind::UserMessage, Complete, None),
-            (ItemKind::Question, Complete, Some((1, Some(vec![Reply::Chose(vec![1])])))),
-            (ItemKind::Question, Failed, Some((1, None))),
+            (ItemKind::Question, Complete, Some((1, vec![Reply::Chose(vec![1])]))),
+            (ItemKind::Question, Failed, Some((1, Vec::new()))),
             failure,
         ]
     );

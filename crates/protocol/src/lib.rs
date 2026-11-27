@@ -14,10 +14,10 @@
 //! [`ClientMessage::Interrupt`]. An agent's request for the user's permission is an item too, a
 //! [`ItemKind::PermissionRequest`] that any client may answer with a [`ClientMessage::Answer`], and so are the
 //! questions an agent asks the user, a [`ItemKind::Question`] that any client may reply to with a
-//! [`ClientMessage::Reply`]. A reply streams as
-//! [`ThreadEvent::TextAppended`] changes to its item, never as copies of the whole item. An image or a large output
-//! reaches an item as an [`Attachment`] that refers to content the daemon keeps once, by the content's hash. The
-//! daemon may send a fresh [`DaemonMessage::Snapshot`] of a thread at any time, which replaces the client's copy.
+//! [`ClientMessage::Reply`] for each question. The agent's reply streams as [`ThreadEvent::TextAppended`] changes to
+//! its item, never as copies of the whole item. An image or a large output reaches an item as an [`Attachment`] that
+//! refers to content the daemon keeps once, by the content's hash. The daemon may send a fresh
+//! [`DaemonMessage::Snapshot`] of a thread at any time, which replaces the client's copy.
 //!
 //! A [`ClientMessage::List`] asks for every thread the daemon has, each as a [`ThreadSummary`]: what it is about, where
 //! it works, on which agent, and where it stands. The daemon answers with the list as [`DaemonMessage::List`], which
@@ -93,11 +93,12 @@ pub enum ClientMessage {
     /// answer: the answer reaches the agent and every client, as [`ThreadEvent::Answered`]. An answer to a request
     /// that has ended, or whose turn the user has interrupted, changes nothing.
     Answer { thread: ThreadId, item: ItemId, answer: Answer },
-    /// Replies to the agent's [`ItemKind::Question`] `item`, one reply for each of its questions, in their order, if it
-    /// is still open when the daemon receives them and each reply [fits](Reply::fits) its question: the replies reach
-    /// the agent and every client, as [`ThreadEvent::Replied`]. Replies to questions that have ended, or whose turn
-    /// the user has interrupted, or that do not fit, change nothing.
-    Reply { thread: ThreadId, item: ItemId, replies: Vec<Reply> },
+    /// Replies to the question `question` of the agent's [`ItemKind::Question`] `item`, counting from 0, if the item
+    /// is still open when the daemon receives it, the question is the first without a reply, and the reply
+    /// [fits](Reply::fits) it: the reply reaches every client, as [`ThreadEvent::Replied`], and once each question
+    /// has one, the agent. A reply to questions that have ended, or whose turn the user has interrupted, or to a
+    /// question replied to already, or that does not fit, changes nothing.
+    Reply { thread: ThreadId, item: ItemId, question: u32, reply: Reply },
 }
 
 /// The user's answer to an agent's request for permission.
@@ -233,11 +234,11 @@ pub enum ThreadEvent {
         item: ItemId,
         questions: Vec<Question>,
     },
-    /// The user replied to the questions `item` asks, one reply each, in their order, and the item completes with
-    /// them. As with [`ThreadEvent::Answered`], it is what the user replied, not what came of it.
+    /// The user replied to the first of the questions `item` asks without a reply, and the item completes once each
+    /// has one. As with [`ThreadEvent::Answered`], it is what the user replied, not what came of it.
     Replied {
         item: ItemId,
-        replies: Vec<Reply>,
+        reply: Reply,
     },
     TurnCompleted,
 }
@@ -295,13 +296,13 @@ pub struct Item {
     pub questions: Option<Questions>,
 }
 
-/// The questions an agent asks the user at once, and the user's replies, once there are.
+/// The questions an agent asks the user at once, and the user's replies so far.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Questions {
     /// In the order the agent asked them.
     pub asked: Vec<Question>,
-    /// One for each question, in their order, once the user has replied.
-    pub replies: Option<Vec<Reply>>,
+    /// One for each of the first questions, in their order, as the user has replied to them.
+    pub replies: Vec<Reply>,
 }
 
 /// A question an agent asks the user, with the choices it offers as answers. The user may always answer in words
@@ -353,10 +354,15 @@ impl Reply {
 }
 
 impl Questions {
-    /// Whether `replies` reply to these questions: one each, each fitting its question.
-    pub fn replied_by(&self, replies: &[Reply]) -> bool {
-        replies.len() == self.asked.len()
-            && self.asked.iter().zip(replies).all(|(question, reply)| reply.fits(question))
+    /// The first question without a reply, and where it is among them, if one is left.
+    pub fn next(&self) -> Option<(u32, &Question)> {
+        let at = self.replies.len();
+        Some((u32::try_from(at).ok()?, self.asked.get(at)?))
+    }
+
+    /// Whether `reply` is one to take for the question `question`: the first without a reply, which it fits.
+    pub fn takes(&self, question: u32, reply: &Reply) -> bool {
+        self.next().is_some_and(|(next, asked)| next == question && reply.fits(asked))
     }
 }
 
@@ -529,14 +535,16 @@ impl Thread {
                     attachments: Vec::new(),
                     state: ItemState::Open,
                     request: None,
-                    questions: Some(Questions { asked: questions.clone(), replies: None }),
+                    questions: Some(Questions { asked: questions.clone(), replies: Vec::new() }),
                 });
             }
-            ThreadEvent::Replied { item, replies } => {
-                if let Some(item) = self.item_mut(*item) {
-                    item.state = ItemState::Complete;
-                    if let Some(questions) = &mut item.questions {
-                        questions.replies = Some(replies.clone());
+            ThreadEvent::Replied { item, reply } => {
+                if let Some(item) = self.item_mut(*item)
+                    && let Some(questions) = &mut item.questions
+                {
+                    questions.replies.push(reply.clone());
+                    if questions.next().is_none() {
+                        item.state = ItemState::Complete;
                     }
                 }
             }
@@ -661,20 +669,27 @@ mod tests {
         }
     }
 
-    /// A thread asks while a question is open, as while a request is, and stops once the user has replied.
+    /// A thread asks while questions are open, as while a request is, and stops once the user has replied to each,
+    /// one at a time.
     #[test]
-    fn a_thread_is_asking_while_a_question_is_open_and_its_replies_complete_it() {
-        let asked = ThreadEvent::Questioned { item: ItemId(1), questions: vec![question(2, false)] };
-        let replied = ThreadEvent::Replied { item: ItemId(1), replies: vec![Reply::Chose(vec![1])] };
+    fn a_thread_is_asking_while_questions_are_open_and_a_reply_to_each_completes_them() {
+        let asked = ThreadEvent::Questioned { item: ItemId(1), questions: vec![question(2, false), question(2, true)] };
+        let replied = |reply| ThreadEvent::Replied { item: ItemId(1), reply };
+        let first = replied(Reply::Chose(vec![1]));
+        let second = replied(Reply::Wrote("Both".to_owned()));
 
         let asking = thread(&[waits(0, "Hi"), turn(0), asked.clone()]);
-        let answered = thread(&[waits(0, "Hi"), turn(0), asked, replied]);
+        let halfway = thread(&[waits(0, "Hi"), turn(0), asked.clone(), first.clone()]);
+        let answered = thread(&[waits(0, "Hi"), turn(0), asked, first, second]);
 
         assert_eq!(asking.state(), ThreadState::Asking);
+        assert_eq!(halfway.state(), ThreadState::Asking);
+        assert_eq!(halfway.items[1].questions.as_ref().unwrap().next().map(|(at, _)| at), Some(1));
         assert_eq!(answered.state(), ThreadState::Working);
         let item = &answered.items[1];
         assert_eq!((item.kind, item.state), (ItemKind::Question, ItemState::Complete));
-        assert_eq!(item.questions.as_ref().unwrap().replies, Some(vec![Reply::Chose(vec![1])]));
+        let replies = [Reply::Chose(vec![1]), Reply::Wrote("Both".to_owned())];
+        assert_eq!(item.questions.as_ref().unwrap().replies, replies);
     }
 
     /// A reply fits its question only as the question allows: one choice of its own, or several where it allows
@@ -698,9 +713,14 @@ mod tests {
         for (reply, fits_one, fits_several) in table {
             assert_eq!((reply.fits(&one), reply.fits(&several)), (fits_one, fits_several), "{reply:?}");
         }
-        let questions = Questions { asked: vec![one, several], replies: None };
-        assert!(questions.replied_by(&[Reply::Chose(vec![0]), Reply::Chose(vec![0, 1])]));
-        assert!(!questions.replied_by(&[Reply::Chose(vec![0])]), "a question was left without a reply");
-        assert!(!questions.replied_by(&[Reply::Chose(vec![0, 1]), Reply::Chose(vec![0])]));
+        let mut questions = Questions { asked: vec![one, several], replies: Vec::new() };
+        assert!(questions.takes(0, &Reply::Chose(vec![0])));
+        assert!(!questions.takes(0, &Reply::Chose(vec![0, 1])), "a reply that does not fit its question was taken");
+        assert!(!questions.takes(1, &Reply::Chose(vec![0, 1])), "a reply skipped the question before it");
+        questions.replies.push(Reply::Chose(vec![0]));
+        assert!(!questions.takes(0, &Reply::Chose(vec![1])), "a question was replied to twice");
+        assert!(questions.takes(1, &Reply::Chose(vec![0, 1])));
+        questions.replies.push(Reply::Chose(vec![0, 1]));
+        assert!(!questions.takes(1, &Reply::Chose(vec![0])), "questions replied to took another reply");
     }
 }

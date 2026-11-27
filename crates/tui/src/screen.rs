@@ -8,7 +8,7 @@ use crate::fit::{columns, cut_end, cut_start, fitted, folder_as_shown, one_line,
 use crate::link::Disconnected;
 use crate::list::{Chosen, List, state_word};
 use crate::page;
-use nullcode_protocol::{ClientMessage, DaemonMessage, Thread, ThreadId};
+use nullcode_protocol::{ClientMessage, DaemonMessage, Reply, Thread, ThreadEvent, ThreadId};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -107,6 +107,13 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
                 }
                 DaemonMessage::Event { thread, event } if let Some(conversation) = screen.conversation_of(*thread) => {
                     conversation.borrow_mut().apply(app, event);
+                    // Words sent as a reply leave the box only once the thread has taken them, so a reply refused
+                    // loses nothing typed.
+                    if let ThreadEvent::Replied { reply: Reply::Wrote(words), .. } = event
+                        && screen.message.text() == *words
+                    {
+                        screen.message.set_text("");
+                    }
                     screen.refresh(app);
                 }
                 DaemonMessage::Event { thread, event } => {
@@ -312,20 +319,15 @@ impl Screen {
             return false;
         };
         let did = conversation.borrow_mut().key(app, key);
-        let (taken, sends) = match did {
-            Key::Passed => (false, None),
-            Key::Taken => (true, None),
-            Key::Sends(message) => (true, Some(message)),
-            Key::TakesWords(message) => {
-                self.message.set_text("");
-                (true, message)
-            }
-        };
-        if let Some(message) = sends {
-            (self.send)(message);
-        }
         self.refresh(app);
-        taken
+        match did {
+            Key::Passed => false,
+            Key::Taken => true,
+            Key::Sends(message) => {
+                (self.send)(message);
+                true
+            }
+        }
     }
 
     /// Shows where the thread stands in the bar, why it would not start if it would not, the notice of other threads

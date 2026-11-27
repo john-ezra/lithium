@@ -1901,7 +1901,10 @@ async fn questions_still_asking_as_their_turn_ends_fail_and_claude_is_told_to_as
             (AssistantText, "Two", false),
         ]
     );
-    assert_eq!(thread.items[2].questions.as_ref().map(|asked| (asked.asked.len(), &asked.replies)), Some((1, &None)));
+    assert_eq!(
+        thread.items[2].questions.as_ref().map(|asked| (asked.asked.len(), &asked.replies)),
+        Some((1, &Vec::new()))
+    );
     let refused = json!({"type": "permission_result", "id": 1, "result": {"behavior": "deny",
         "message": "The user cannot be asked while no turn is running. Ask them in your reply instead."}});
     let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
@@ -1962,7 +1965,9 @@ async fn a_recorded_session_in_which_claude_asks_questions_replays_with_the_repl
     client.follow_until(&mut thread, |thread| asking(thread).is_some()).await;
     let replies = vec![Reply::Chose(vec![0]), Reply::Chose(vec![0, 1])];
     let item = asking(&thread).unwrap();
-    client.send(ClientMessage::Reply { thread: thread.id, item, replies: replies.clone() }).await;
+    for (question, reply) in (0..).zip(replies.clone()) {
+        client.send(ClientMessage::Reply { thread: thread.id, item, question, reply }).await;
+    }
     client.settle(&mut thread).await;
 
     let launches = given.lock().unwrap().clone();
@@ -1978,7 +1983,7 @@ async fn a_recorded_session_in_which_claude_asks_questions_replays_with_the_repl
     let colours = "1. Which of these two colours do you prefer, red or blue?";
     let fruits = "2. Which of these three fruits do you like: apple, pear, or plum? You may choose several.";
     assert_eq!(asked, [(colours, 2, false), (fruits, 3, true)]);
-    assert_eq!(questions.replies, Some(replies));
+    assert_eq!(questions.replies, replies);
 }
 
 /// A request Claude withdraws is no longer open, so the turn's end denies nothing for it.
