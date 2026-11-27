@@ -199,16 +199,18 @@ impl Recording {
 }
 
 /// A Codex whose app-servers each play the next of `processes`, as [`play`] plays one, noting in `given` what each
-/// was sent.
+/// was sent. Only each play holds `given` besides the test, until it ends, which is how [`played`] knows they have.
 fn scripted(processes: Vec<Vec<Exchange>>, given: Arc<Mutex<Vec<Vec<Value>>>>) -> Codex {
     let processes = Mutex::new(VecDeque::from(processes));
+    let given = Arc::downgrade(&given);
     Codex::new(move || {
         let Some(exchanges) = processes.lock().unwrap().pop_front() else {
             return Err(io::Error::other("the script has no more app-server processes"));
         };
+        let given = given.upgrade().ok_or_else(|| io::Error::other("the test has let go of what was sent"))?;
         let (daemon_input, input) = tokio::io::duplex(1 << 16);
         let (output, daemon_output) = tokio::io::duplex(1 << 16);
-        tokio::spawn(play(exchanges, input, output, given.clone()));
+        tokio::spawn(play(exchanges, input, output, given));
         Ok(Adapter::from_pipes(daemon_input, daemon_output, "Codex's app-server"))
     })
 }
@@ -547,13 +549,13 @@ async fn answering(exchanges: Vec<Exchange>, prompts: &[&str], answer: Option<An
 
 /// What each app-server of a [`scripted`] Codex was sent, once the last has played all it was given to play, or has
 /// stopped.
-async fn played(given: &Mutex<Vec<Vec<Value>>>) -> Vec<Vec<Value>> {
-    for _ in 0..100 {
-        if !given.lock().unwrap().is_empty() {
-            break;
+async fn played(given: &Arc<Mutex<Vec<Vec<Value>>>>) -> Vec<Vec<Value>> {
+    let ended = async {
+        while Arc::strong_count(given) > 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    };
+    tokio::time::timeout(Duration::from_secs(10), ended).await.expect("an app-server never ended its play");
     given.lock().unwrap().clone()
 }
 
