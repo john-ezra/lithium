@@ -208,7 +208,7 @@ pub struct ClaudeAgent {
     folder: PathBuf,
     session: Option<String>,
     /// The adapter of the last turn, kept only when that turn ended as Claude said it did, or was set aside, or one
-    /// started to ask Claude what it offers.
+    /// started to ask Claude what it offers; kept only by [`Self::keep`].
     kept: Option<Kept>,
     /// The identifier of the message handed to Claude whose turn was set aside, as Claude began a turn of its own
     /// before taking it up. Its turn comes next, and the message is not written again: if the adapter it went to has
@@ -385,6 +385,13 @@ impl ClaudeAgent {
         options
     }
 
+    /// Keeps `kept` for what comes next, which is every way an adapter is kept: but one started with leave to skip
+    /// the checks that has since said it left the mode that needed it, which does not outlive the mode, and is let go
+    /// unless it holds a message handed to it, which no other adapter has, to answer first.
+    fn keep(&mut self, kept: Kept) {
+        self.kept = (!kept.left_skipping || self.handed.is_some()).then_some(kept);
+    }
+
     /// A new adapter for `thread`, sent the options it starts on, what `on` holds.
     async fn launch(&mut self, thread: ThreadId, on: &RunsOn) -> io::Result<Adapter> {
         let mut adapter = (self.claude.launch)(thread).await?;
@@ -436,7 +443,7 @@ impl ClaudeAgent {
             && kept.adapter.written().await.is_some_and(|mut lines| !lines.any(translate::reports_failure))
         {
             if let Err(failed) = turn.handing_over() {
-                self.kept = Some(kept);
+                self.keep(kept);
                 return Err(failed);
             }
             kept.adapter.send(message);
@@ -495,7 +502,8 @@ impl ClaudeAgent {
                                 _ => None,
                             }));
                             kept.held = set_aside.into_iter().chain(std::mem::take(&mut kept.held)).collect();
-                            (self.kept, self.handed) = (Some(kept), taking);
+                            self.handed = taking;
+                            self.keep(kept);
                             return Ok(());
                         }
                         Taking::Up | Taking::Another => {
@@ -514,7 +522,7 @@ impl ClaudeAgent {
                     (None, Some(handed)) if answering.is_none() && translate::takes_up(&line, handed) => {
                         kept.held.push_front(line);
                         deny_open(&mut kept.adapter, reading.asked);
-                        self.kept = Some(kept);
+                        self.keep(kept);
                         return Ok(());
                     }
                     (None, _) => (vec![line], false),
@@ -528,10 +536,7 @@ impl ClaudeAgent {
                     Read::On => {}
                     Read::Ended(outcome) => {
                         deny_open(&mut kept.adapter, reading.asked);
-                        // An adapter given leave to skip the checks does not outlive the mode that needed it.
-                        if !kept.left_skipping {
-                            self.kept = Some(kept);
-                        }
+                        self.keep(kept);
                         return outcome.map_err(|why| Unfinished::Failed(TurnFailed(why)));
                     }
                     Read::AdapterFailed(reason) => {
@@ -778,7 +783,7 @@ impl Agent for ClaudeAgent {
             if self.kept.is_none() {
                 let (program, on) = between.start_program(defaults());
                 match self.launch(between.thread(), &on).await {
-                    Ok(adapter) => self.kept = Some(Kept::new(adapter, program, &on)),
+                    Ok(adapter) => self.keep(Kept::new(adapter, program, &on)),
                     Err(error) => return Offer::Unavailable { reason: would_not_start(&error) },
                 }
             }

@@ -50,6 +50,10 @@ const STUCK: &str = "Say nothing.";
 /// [`Stand::gate`] is notified.
 const OVERTAKEN: &str = "Wait behind a turn of Claude's own.";
 
+/// A message the stand-in takes up into a turn of its own, begun as the message reaches it, in which it says it has
+/// left the mode it was in for the default one before it takes the message up.
+const FOLDED: &str = "Fold this into a turn of Claude's own.";
+
 /// What a mark the stand-in writes beside what the daemon asks for looks like, which must reach no one.
 const MARK: &str = "MARK-7Q";
 
@@ -70,6 +74,9 @@ struct Stand {
     /// Whether, asked to set a model, it first runs a turn of its own, in which it says it has left the mode it was
     /// in for the default one, as Claude does when it leaves a mode by itself, and only then answers.
     wakes_as_a_model_is_set: bool,
+    /// Whether, in the turn of its own it begins as [`OVERTAKEN`] reaches it, it says it has left the mode it was in for
+    /// the default one.
+    lowers_in_its_own_turn: bool,
     gate: Arc<Notify>,
     sent: Arc<Mutex<Vec<Vec<Value>>>>,
 }
@@ -193,16 +200,25 @@ impl Stand {
                     if text == STUCK {
                         return std::future::pending().await;
                     }
-                    if text == OVERTAKEN {
+                    let lowered = json!({"type": "system", "subtype": "status", "status": "requesting",
+                        "permissionMode": "default"});
+                    if text == OVERTAKEN || text == FOLDED {
                         let message = json!({"id": "Mine", "content": [{"type": "text", "text": "Mine"}]});
                         let reply = json!({"type": "assistant", "parent_tool_use_id": null, "message": message});
                         write(&mut output, &[init.clone(), reply]).await;
+                        if self.lowers_in_its_own_turn || text == FOLDED {
+                            mode = "default".to_owned();
+                            write(&mut output, std::slice::from_ref(&lowered)).await;
+                        }
+                    }
+                    if text == OVERTAKEN {
                         self.gate.notified().await;
                         let result = json!({"type": "result", "subtype": "success", "is_error": false,
                             "result": "Mine", "origin": {"kind": "task-notification"}});
                         write(&mut output, &[result]).await;
                     }
                     let mut taking = init;
+                    taking["permissionMode"] = json!(mode);
                     taking["user_message_uuids"] = json!([uuid]);
                     write(&mut output, &[taking]).await;
                     if text == UNSTOPPABLE {
@@ -213,9 +229,7 @@ impl Stand {
                     }
                     if text == LOWERED {
                         mode = "default".to_owned();
-                        let status = json!({"type": "system", "subtype": "status", "status": "requesting",
-                            "permissionMode": mode});
-                        write(&mut output, &[status]).await;
+                        write(&mut output, &[lowered]).await;
                     }
                     let said = format!("Answered on {model} in {mode}.");
                     let message = json!({"id": text, "content": [{"type": "text", "text": said}]});
@@ -825,6 +839,36 @@ async fn a_change_waits_behind_a_message_claude_holds_through_a_turn_of_its_own(
         (stands(&thread, Part::Model), stands(&thread, Part::Mode)),
         (Some(&Stands::Taken), Some(&Stands::Taken))
     );
+}
+
+/// A Claude started with leave to skip the checks, which leaves the mode in a turn of its own while it holds a message
+/// it has yet to take up, answers that message, as no other Claude has it, whether its turn ends before it takes the
+/// message up or takes it up as it goes on; and then it is let go, so that the next message starts another, without
+/// leave to skip the checks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claude_that_left_bypassing_permissions_in_a_turn_of_its_own_answers_the_message_it_holds_and_no_more() {
+    for text in [OVERTAKEN, FOLDED] {
+        let (path, stand) = (SocketPath::new(), Stand { lowers_in_its_own_turn: true, ..Stand::default() });
+        client::start_daemon(&path, stand.agents());
+        let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+        offered(&mut client, &mut thread).await;
+        choose(&mut client, &mut thread, Part::Mode, "bypassPermissions", |stands| *stands == Stands::Waiting).await;
+        client.send(ClientMessage::Send { thread: thread.id, text: text.to_owned() }).await;
+        let woke = |thread: &Thread| thread.items.iter().any(|item| item.text == "Mine");
+        until(&mut client, &mut thread, "Claude's own turn", woke).await;
+        stand.gate.notify_one();
+        let answered = |thread: &Thread| thread.running_turn.is_none() && thread.waiting.is_empty();
+        until(&mut client, &mut thread, "the message's turn ended", answered).await;
+        quiet(&mut client, &mut thread).await;
+        let reply = thread.items.last().unwrap().text.clone();
+        let started = stand.sent().len();
+        exchange(&mut client, &mut thread, "After").await;
+
+        assert_eq!(reply, "Answered on claude-opus-5 in default.", "when the message is {text:?}");
+        assert_eq!(started, 2, "the message was not answered by the Claude that held it, when it is {text:?}");
+        assert_eq!(started_in(&stand)[2], (json!("default"), Value::Null), "when the message is {text:?}");
+        assert_eq!(stand.sent()[2].len(), 2, "when the message is {text:?}");
+    }
 }
 
 /// Runs `before` on a thread on Claude, stops the daemon, and starts another, which sends a message on the thread and
