@@ -284,7 +284,11 @@ fn converse_with_the_test_agent(places: &Places, log: &Path, runs: &RefCell<Vec<
     // Drawn only once the key that confirms acts.
     terminal.wait_for("ctrl+y delete", WAIT)?;
     terminal.type_keys(CONTROL_Y).map_err(|error| format!("cannot type into the interface: {error}"))?;
-    wait_until_gone(&kept)?;
+    // Drawn only once the daemon has answered that the thread is deleted, which it does once its file is gone.
+    terminal.wait_for("Deleted “", WAIT)?;
+    if std::fs::symlink_metadata(&kept).is_ok() {
+        return Err(format!("{} was still there once the daemon said its thread was deleted", kept.display()));
+    }
     terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
     opening.finish(connects())?;
     second.signal(libc::SIGTERM)?;
@@ -362,18 +366,6 @@ fn converse_with_claude(
         Turn { message: WAIT_TO_BE_INTERRUPTED, items: vec![said(WAITING), said(STOPPED), interrupted()] },
         Turn { message: MESSAGE, items: vec![said(RESUMED)] },
     ])
-}
-
-/// Waits until nothing is at `file`'s path, as once the daemon has deleted its thread.
-fn wait_until_gone(file: &Path) -> Result<(), String> {
-    let deadline = Instant::now() + WAIT;
-    while std::fs::symlink_metadata(file).is_ok() {
-        if Instant::now() > deadline {
-            return Err(format!("{} was still there {WAIT:?} after its thread was deleted", file.display()));
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    Ok(())
 }
 
 /// What the interface quits on, shows the list by, and the keys that allow a request, deny it, and interrupt a turn.
