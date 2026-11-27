@@ -29,16 +29,26 @@ impl Agent for Noting {
     }
 }
 
-/// An agent that answers each message in many pieces at once, so that its thread's events are still on their way
-/// to a client as the client asks something more.
-struct Streaming;
+/// An agent that answers each message in many numbered pieces at once, so that its thread's events are still on
+/// their way to a client as the client asks something more, and holds the first reply between the pieces before and
+/// after [`HELD_AFTER`] until `go_on` lets it go on.
+struct Streaming {
+    go_on: Option<Arc<tokio::sync::Notify>>,
+}
+
+/// The piece of the first reply after which the agent holds it.
+const HELD_AFTER: u32 = 149;
 
 impl Agent for Streaming {
     fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        let go_on = self.go_on.take();
         Box::pin(async move {
             let reply = turn.start_item(ItemKind::AssistantText, "");
             for piece in 0..300 {
                 turn.append(&reply, &format!("{piece} "));
+                if let (HELD_AFTER, Some(go_on)) = (piece, &go_on) {
+                    go_on.notified().await;
+                }
             }
             turn.complete(reply);
             Ok(())
@@ -321,12 +331,15 @@ async fn a_start_sent_again_as_another_connection_deletes_its_thread_is_answered
 /// A start sent again on the connection that follows its thread already, as a client that cannot tell whether its
 /// answer came may send it, is answered as the first was, with the thread as it stands then, which takes the place of
 /// what came of the thread before it; and the thread's events go on after it, once each. A client that takes the
-/// answer as its copy, and applies what follows, ends with the thread as the daemon has it, though the thread's events
-/// were still on their way as the start came again.
+/// answer as its copy, and applies what follows, ends with the thread as the daemon has it, though the start came again
+/// between two pieces of the agent's reply.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_sent_again_on_the_connection_that_follows_its_thread_is_answered_as_the_first_was() {
     let path = SocketPath::new();
-    client::start_daemon(&path, Agents::new().register("streaming", |_, _| Box::new(Streaming)));
+    let go_on = Arc::new(tokio::sync::Notify::new());
+    let gate = go_on.clone();
+    let agents = Agents::new().register("streaming", move |_, _| Box::new(Streaming { go_on: Some(gate.clone()) }));
+    client::start_daemon(&path, agents);
     let mut client = Client::join(&path.0).await;
     let (started, last, folder) = (SendId::new().unwrap(), SendId::new().unwrap(), temp_folder());
     let start = ClientMessage::Start {
@@ -339,14 +352,24 @@ async fn a_start_sent_again_on_the_connection_that_follows_its_thread_is_answere
     client.send(start.clone()).await;
     let first = opened(&mut client).await.unwrap();
     client.send(send(first.id, "Stream", SendId::new().unwrap())).await;
-    client.send(start).await;
-    let mut copy = loop {
+    let held = format!("{HELD_AFTER} ");
+    let replied = |thread: &Thread| thread.items.last().map(|item| item.text.clone()).unwrap_or_default();
+    let mut sofar = first.clone();
+    while !replied(&sofar).ends_with(&held) {
         match client.message().await {
-            Some(DaemonMessage::Opened { thread }) => break thread,
-            Some(DaemonMessage::Event { .. } | DaemonMessage::Snapshot { .. }) => {}
-            other => panic!("the start sent again was not answered as the first was: {other:?}"),
+            Some(DaemonMessage::Event { event, .. }) => sofar.apply(&event),
+            Some(DaemonMessage::Snapshot { thread }) => sofar = thread,
+            other => panic!("the reply never came as far as the agent holds it: {other:?}"),
         }
+    }
+    client.send(start).await;
+    // The agent holds its reply, so nothing of the thread comes before the answer.
+    let mut copy = match client.message().await {
+        Some(DaemonMessage::Opened { thread }) => thread,
+        other => panic!("the start sent again was not answered as the first was: {other:?}"),
     };
+    go_on.notify_one();
+    let reply = replied(&copy);
     client.send(send(first.id, "Last", last)).await;
     let mut waited = 0;
     while !answered(last)(&copy) {
@@ -363,6 +386,7 @@ async fn a_start_sent_again_on_the_connection_that_follows_its_thread_is_answere
     let reopened = Client::join(&path.0).await.open(first.id).await;
 
     assert_eq!(copy.id, first.id, "the start sent again was answered with another thread");
+    assert!(reply.ends_with(&held), "the start sent again was not answered between two pieces of the reply: {reply:?}");
     assert_eq!(waited, 1, "the thread's events came more than once after the start was sent again");
     assert_eq!(copy, reopened, "the copy taken from the answer and what followed it is not the daemon's thread");
 }
