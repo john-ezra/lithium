@@ -523,11 +523,11 @@ impl Record {
 
     /// Applies `event` to the thread, held as `state`, and tells its clients, and the list if its summary changes.
     fn tell_locked(state: &mut State, event: ThreadEvent) {
+        // A thread deleted has told its clients and the list its last.
+        let Some(events) = &state.events else { return };
         state.thread.apply(&event);
-        // No subscribers is not a failure: the record still holds the change. A thread deleted records nothing.
-        if let Some(events) = &state.events {
-            let _ = events.send(event);
-        }
+        // No subscribers is not a failure: the record still holds the change.
+        let _ = events.send(event);
         // Most changes, such as appended text, leave the summary as it was, and are told apart from those that do
         // without building one.
         let summary = &state.summary;
@@ -1182,5 +1182,22 @@ mod tests {
         assert!(thread.subscribe().is_none(), "the deleted thread can be opened");
         assert!(thread.delete(store.clone()).await.is_err(), "the thread was deleted twice");
         assert!(store.close(), "the store does not say the disk has every change");
+    }
+
+    /// Git is asked where a thread's folder stands apart from the thread, so its answer can come once the thread is
+    /// deleted, and the list, told already that the thread left, must hear nothing more of it.
+    #[tokio::test]
+    async fn where_a_deleted_threads_folder_stands_reaches_no_one() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (list, mut listed) = broadcast::channel(16);
+        let thread = Thread::start(store.create("test", "/", None).unwrap(), store.clone(), Box::new(Flooding), list);
+        thread.delete(store.clone()).await.unwrap();
+        thread.stop().await;
+        while listed.try_recv().is_ok() {}
+
+        thread.set_head(Some(Head::Branch("main".to_owned())));
+
+        assert_eq!(listed.try_recv(), Err(broadcast::error::TryRecvError::Empty), "the list heard of a deleted thread");
     }
 }
