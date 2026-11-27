@@ -11,8 +11,8 @@ mod protocol;
 mod translate;
 
 use crate::agent::{Agent, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
-use crate::claude::Adapter;
-use crate::claude::group::Groups;
+use crate::child::Adapter;
+use crate::child::group::Groups;
 use ask::{Asked, Question};
 use nullcode_protocol::DecodeError;
 use nullcode_protocol::{Answer, ThreadId};

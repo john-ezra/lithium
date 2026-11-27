@@ -211,7 +211,7 @@ fn scripted(processes: Vec<Vec<Exchange>>, given: Arc<Mutex<Vec<Vec<Value>>>>) -
         let (daemon_input, input) = tokio::io::duplex(1 << 16);
         let (output, daemon_output) = tokio::io::duplex(1 << 16);
         tokio::spawn(play(exchanges, input, output, given));
-        Ok(Adapter::from_pipes(daemon_input, daemon_output))
+        Ok(Adapter::from_pipes(daemon_input, daemon_output, "Codex's app-server"))
     })
 }
 
@@ -267,10 +267,17 @@ async fn take(
     true
 }
 
+/// Stands, among the lines a scripted app-server writes, for a line that is not UTF-8, which a `String` cannot hold.
+const NOT_UTF8: &str = "(a line that is not UTF-8)";
+
 /// Writes `lines`, each answer to a request by the id the daemon sent that request with, or stops at the first that
 /// cannot be written, the daemon having let the process go.
 async fn write(output: &mut DuplexStream, lines: &[String], ids: &HashMap<Value, Value>) -> io::Result<()> {
     for line in lines {
+        if line == NOT_UTF8 {
+            output.write_all(b"not \xc3 UTF-8\n").await?;
+            continue;
+        }
         let Ok(mut written) = serde_json::from_str::<Value>(line) else {
             output.write_all(format!("{line}\n").as_bytes()).await?;
             continue;
@@ -718,6 +725,100 @@ async fn a_message_codex_will_not_take_fails_with_its_reason_and_the_next_goes_t
     );
     assert_eq!(given, [turn_start(3, "conversation", "One"), turn_start(4, "conversation", "Two")]);
 }
+
+/// A line from the app-server that is not UTF-8 is no message, and is passed over by itself wherever it comes: as
+/// the app-server starts, in a turn, and between turns. The turn goes on, and so does the app-server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_that_is_not_utf8_is_passed_over_wherever_it_comes() {
+    let mut process = greeted(false);
+    process[0].written.insert(0, NOT_UTF8.to_owned());
+    let [replied, completed] = reply("one", "One.");
+    let first = [turn_started(3, "one"), replied, completed].map(|line| line.to_string());
+    let [replied, completed] = reply("two", "Two.");
+    process.extend([
+        Exchange {
+            sent: json!({"id": 3, "method": "turn/start"}),
+            written: vec![
+                first[0].clone(),
+                NOT_UTF8.to_owned(),
+                first[1].clone(),
+                first[2].clone(),
+                NOT_UTF8.to_owned(),
+            ],
+        },
+        exchange(json!({"id": 4, "method": "turn/start"}), [turn_started(4, "two"), replied, completed]),
+    ]);
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![process], given.clone()));
+
+    let thread = tokio::time::timeout(Duration::from_secs(20), converse(&path.0, &["One", "Two"])).await.unwrap();
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "One", false),
+            (AssistantText, "One.", false),
+            (UserMessage, "Two", false),
+            (AssistantText, "Two.", false)
+        ]
+    );
+    assert_eq!(played(&given).await.len(), 1, "the app-server was not kept");
+}
+
+/// The conversation with one app-server whose answer to `turn/start` is lost, written as `lost` in its place, and
+/// what the app-server was sent after its handshake, once the user has interrupted the turn. The app-server goes on
+/// with the turn's reply and end, and then asks, of another conversation, what the daemon declines, so that the
+/// interrupt comes once the daemon has read all of it; and it keeps both its pipes open until the daemon lets it go.
+async fn interrupted_after_losing_the_answer(lost: &str) -> (Thread, Vec<Value>) {
+    let [replied, completed] = reply("turn", "One.");
+    let written = [replied, completed, of_conversation(asks_to_run(0, "turn"), "another")].map(|line| line.to_string());
+    let exchanges = [
+        Exchange {
+            sent: json!({"id": 3, "method": "turn/start"}),
+            written: [vec![lost.to_owned()], written.into()].concat(),
+        },
+        exchange(decided(0, "decline"), []),
+        exchange(json!({"method": "never sent"}), []),
+    ];
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![greeted(false).into_iter().chain(exchanges).collect()], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: "One".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
+    let declined = || given.lock().unwrap().iter().flatten().any(|line| *line == decided(0, "decline"));
+    until("the daemon never declined what the app-server asked", declined).await;
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+    (thread, played(&given).await[0][4..].to_vec())
+}
+
+/// A turn whose answer to `turn/start` is lost, in a line that is not UTF-8 or one that is not JSON, is never named,
+/// so what Codex writes of it is held, the message is never taken up, and the interrupt has no turn to name; the
+/// user's interrupt still ends it, once Codex has had its time to stop, and the conversation says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_whose_answer_is_lost_in_a_line_that_is_not_utf8_is_ended_by_the_users_interrupt() {
+    let (thread, given) = interrupted_after_losing_the_answer(NOT_UTF8).await;
+
+    assert_eq!(conversation(&thread), [(UserMessage, "One", false), (Interruption, STOPPED_LATE, false)]);
+    assert_eq!(given, [turn_start(3, "conversation", "One"), decided(0, "decline")]);
+}
+
+/// As [`a_turn_whose_answer_is_lost_in_a_line_that_is_not_utf8_is_ended_by_the_users_interrupt`], for a line that is
+/// UTF-8 but not JSON.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_whose_answer_is_lost_in_a_line_that_is_not_json_is_ended_by_the_users_interrupt() {
+    let (thread, given) = interrupted_after_losing_the_answer("not JSON").await;
+
+    assert_eq!(conversation(&thread), [(UserMessage, "One", false), (Interruption, STOPPED_LATE, false)]);
+    assert_eq!(given, [turn_start(3, "conversation", "One"), decided(0, "decline")]);
+}
+
+/// How the conversation tells of a turn the user interrupted whose app-server had not stopped in time.
+const STOPPED_LATE: &str = "You interrupted this turn. The agent had not stopped 5 seconds after being asked, so the \
+                            daemon ended the turn without it, and is stopping the agent.";
 
 /// `line`, a notification or request of Codex's, as Codex would write it of the conversation `conversation`.
 fn of_conversation(mut line: Value, conversation: &str) -> Value {
@@ -1834,11 +1935,9 @@ async fn an_app_server_that_does_not_stop_when_interrupted_is_ended_with_what_it
     let ended = emptied(started.group).await;
     client.exchange(&mut thread, "Second").await;
 
-    let why = "You interrupted this turn. The agent had not stopped 5 seconds after being asked, so the daemon ended \
-               the turn without it, and is stopping the agent.";
     assert_eq!(
         conversation(&thread)[2..],
-        [(Interruption, why, false), (UserMessage, "Second", false), (AssistantText, "Partial reply", false)]
+        [(Interruption, STOPPED_LATE, false), (UserMessage, "Second", false), (AssistantText, "Partial reply", false)]
     );
     assert!(ended, "the app-server's group was left with a process in it");
     assert_eq!(

@@ -2,15 +2,13 @@
 //! JSON. Everything Null Code decides about Claude is decided here: the options the adapter hands the SDK, and
 //! what each SDK message means for the conversation.
 
-mod adapter;
-pub(crate) mod group;
 mod translate;
 
-pub use adapter::Adapter;
-use group::Groups;
 pub use translate::takes_up;
 
 use crate::agent::{Agent, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
+use crate::child::Adapter;
+use crate::child::group::Groups;
 use nullcode_protocol::{Answer, ItemId, ThreadId};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};

@@ -9,6 +9,7 @@
 
 mod agent;
 mod antigravity;
+mod child;
 mod claude;
 mod codex;
 mod connection;
@@ -20,7 +21,8 @@ mod thread;
 
 pub use agent::{Agent, Constructor, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
 pub use antigravity::{Antigravity, AntigravityAgent};
-pub use claude::{ADAPTER as CLAUDE_ADAPTER, Adapter, Claude, ClaudeAgent, takes_up as claude_takes_up};
+pub use child::Adapter;
+pub use claude::{ADAPTER as CLAUDE_ADAPTER, Claude, ClaudeAgent, takes_up as claude_takes_up};
 pub use codex::{Codex, CodexAgent};
 pub use daemon::Agents;
 pub use socket::LocalSocket;

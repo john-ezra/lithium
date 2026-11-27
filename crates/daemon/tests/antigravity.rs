@@ -73,7 +73,7 @@ fn scripted_through(holding: usize, processes: Vec<Vec<Step>>) -> (Antigravity, 
             let (daemon_input, input) = tokio::io::duplex(holding);
             let (output, daemon_output) = tokio::io::duplex(1 << 16);
             tokio::spawn(play(steps, input, output, given.clone(), launch));
-            Ok(Adapter::from_pipes(daemon_input, daemon_output))
+            Ok(Adapter::from_pipes(daemon_input, daemon_output, "Antigravity's agy"))
         }
     };
     (Antigravity::new(launch), given)
@@ -587,6 +587,29 @@ async fn an_agy_that_cannot_be_followed_fails_the_turn_at_once_without_being_sen
         );
         assert_eq!(methods(&given, 0), ["initialize"]);
     }
+}
+
+/// A line that is not UTF-8 is not the protocol either: one that comes before `agy` has answered the first call fails
+/// the turn at once as any other does, though after that it is passed over.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agy_whose_first_line_is_not_utf8_cannot_be_followed() {
+    let first = vec![Step::Take, Step::Bytes(b"\xff\n".to_vec())];
+    let (antigravity, given) = scripted(vec![first, [ready(false), turn(2, "Two")].concat()]);
+
+    let thread = conversed(&antigravity, &["First", "Second"]).await;
+
+    let unfollowable = "Antigravity did not answer as the Agent Client Protocol says, so Null Code cannot follow it, \
+                        and this message was not sent.";
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (Failure, unfollowable, false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Two", false)
+        ]
+    );
+    assert_eq!(methods(&given, 0), ["initialize"]);
 }
 
 /// Signing in is the user's, in `agy` itself: Null Code starts none of Antigravity's ways of signing in, and the turn

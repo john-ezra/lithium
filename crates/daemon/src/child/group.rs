@@ -7,7 +7,7 @@
 //! group's id, so a signal cannot reach a stranger's processes, however long the group has been empty.
 //!
 //! Every adapter is started here, so that a thread has one at a time, the next started only once the group of the
-//! last has ended, and none is started once Claude is stopping.
+//! last has ended, and none is started once its provider is stopping.
 
 use nullcode_protocol::ThreadId;
 use std::collections::HashMap;
@@ -27,7 +27,7 @@ pub(crate) const ASKED_TO_END: Duration = Duration::from_secs(2);
 /// outlives being killed, which only a process the system cannot stop does.
 const KILLED_WITHIN: Duration = Duration::from_secs(2);
 
-/// The process groups of one Claude's adapters.
+/// The process groups of one provider's adapters.
 #[derive(Clone, Default)]
 pub(crate) struct Groups(Arc<Shared>);
 
@@ -42,13 +42,15 @@ struct Shared {
 struct State {
     /// The groups whose leaders are unreaped, which alone may be signalled, by their leaders' ids.
     groups: HashMap<libc::pid_t, Group>,
-    /// Whether Claude is stopping, after which no adapter starts.
+    /// Whether the provider is stopping, after which no adapter starts.
     stopping: bool,
 }
 
 struct Group {
     /// The thread the adapter answers.
     thread: ThreadId,
+    /// The adapter as the log names it, such as "Claude's adapter".
+    named: &'static str,
     stage: Stage,
 }
 
@@ -66,9 +68,15 @@ impl Groups {
         self.0.state.lock().expect("the groups are only ever counted")
     }
 
-    /// Starts `command` as the adapter of `thread`, the leader of a process group of its own, once the group of
-    /// every adapter the thread has had has ended, ending any that has not. It fails once Claude is stopping.
-    pub(crate) async fn start(&self, thread: ThreadId, command: &mut Command) -> io::Result<Child> {
+    /// Starts `command` as the adapter of `thread`, named in the log as `named`, the leader of a process group of
+    /// its own, once the group of every adapter the thread has had has ended, ending any that has not. It fails once
+    /// the provider is stopping.
+    pub(crate) async fn start(
+        &self,
+        thread: ThreadId,
+        named: &'static str,
+        command: &mut Command,
+    ) -> io::Result<Child> {
         loop {
             let left: Vec<_> = {
                 let mut state = self.lock();
@@ -84,7 +92,7 @@ impl Groups {
                 if left.is_empty() {
                     let child = command.process_group(0).kill_on_drop(true).spawn()?;
                     let leader = child.id().expect("a process just started is unreaped") as libc::pid_t;
-                    state.groups.insert(leader, Group { thread, stage: Stage::Running });
+                    state.groups.insert(leader, Group { thread, named, stage: Stage::Running });
                     return Ok(child);
                 }
                 left
@@ -124,16 +132,16 @@ impl Groups {
                 match group.stage {
                     Stage::Running => {
                         group.stage = Stage::Ending;
-                        true
+                        Some(group.named)
                     }
-                    Stage::Ending => false,
+                    Stage::Ending => None,
                     Stage::Ended => return,
                 }
             };
             // Spawned with the lock released: a runtime shutting down can drop the task as it is spawned, and the
             // ending, dropped, takes the lock to end the group at once.
-            if first {
-                tokio::spawn(Ending { groups: self.clone(), leader }.run());
+            if let Some(named) = first {
+                tokio::spawn(Ending { groups: self.clone(), leader, named }.run());
             }
             ended.await;
         }
@@ -226,6 +234,7 @@ impl Groups {
 struct Ending {
     groups: Groups,
     leader: libc::pid_t,
+    named: &'static str,
 }
 
 impl Ending {
@@ -247,9 +256,10 @@ impl Ending {
                 break;
             }
             if Instant::now() >= killing {
+                let named = self.named;
                 match others {
-                    None => eprintln!("nullcoded: could not tell whether the group of Claude's adapter had ended"),
-                    Some(_) => eprintln!("nullcoded: a process in the group of Claude's adapter outlived being killed"),
+                    None => eprintln!("nullcoded: could not tell whether the group of {named} had ended"),
+                    Some(_) => eprintln!("nullcoded: a process in the group of {named} outlived being killed"),
                 }
                 break;
             }
@@ -398,7 +408,7 @@ mod tests {
         let trap = if stubborn { "trap '' TERM" } else { r#"trap 'sleep 1; : > "$0"; exit 0' TERM"# };
         let mut command = Command::new("sh");
         command.arg("-c").arg(format!(r#"{trap}; : > "$1"; while :; do sleep 0.1; done"#)).arg(done).arg(&ready);
-        let child = groups.start(ThreadId(1), &mut command).await.unwrap();
+        let child = groups.start(ThreadId(1), "a test's command", &mut command).await.unwrap();
         while !ready.exists() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
