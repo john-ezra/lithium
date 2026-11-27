@@ -368,13 +368,15 @@ fn converse_with_claude(
     // The stand-in's own model, the first it lists and the one under the cursor, which it refuses to be set to, and
     // then its other model, the second, chosen as the user chooses it, for the next turn.
     let (other, other_said) = (MODELS[1].0, MODELS[1].3);
+    // The interface draws only what changed since the last frame it drew, and may never draw a page it showed only
+    // between two frames, so the chooser shown again may draw nothing of its choices: it is waited for as it shows.
     terminal.type_keys(CONTROL_P).map_err(|error| format!("cannot type into the interface: {error}"))?;
-    terminal.wait_for(MODELS[1].2, WAIT)?;
+    terminal.wait_until_shown(&[MODELS[1].2], WAIT)?;
     terminal.type_keys(ENTER).map_err(|error| format!("cannot type into the interface: {error}"))?;
     file.wait_until("the model refused", |thread| refused(thread, MODELS[0].0))?;
     terminal.type_keys(CONTROL_P).map_err(|error| format!("cannot type into the interface: {error}"))?;
-    // Drawn again over what it was drawn over before, a row of several words may come only in pieces, so one word.
-    terminal.wait_for(MODELS[1].1, WAIT)?;
+    let refusal = format!("{} refused: Claude Code refused the change", MODELS[0].1);
+    terminal.wait_until_shown(&[&refusal, MODELS[1].2], WAIT)?;
     terminal.type_keys(DOWN_ENTER).map_err(|error| format!("cannot type into the interface: {error}"))?;
     file.wait_until("the model chosen", |thread| picked(thread, other, Stands::Waiting))?;
     send(&mut terminal, WAIT_TO_BE_INTERRUPTED)?;
