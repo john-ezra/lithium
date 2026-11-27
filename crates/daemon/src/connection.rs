@@ -42,7 +42,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
     let mut followed = JoinSet::new();
     // Each thread the connection follows, by what hands its follower a start of it sent again.
     let mut following = HashMap::new();
-    // Brings back each start sent again that a follower was handed and did not answer, as its thread was gone.
+    // Brings back each start that found its thread and went unanswered, as the thread was gone by then.
     let (back, mut returned) = mpsc::unbounded_channel();
     // Hands answers to the follower of the list, once the connection follows it, to be passed on after every change
     // to the list made before them.
@@ -54,9 +54,9 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
     // A deletion, which runs on its own as a start does, and holds the client's next lines as one does, until its
     // answer is written.
     let mut deleting: Option<Deleting> = None;
-    // A start sent again of a thread the connection follows, handed to its follower to answer in its place among the
-    // thread's events, which holds the client's next lines as a start under way does, until its answer is written or
-    // it comes back unanswered.
+    // A start whose answer is to come later, from the follower of its thread among the thread's events, or from the
+    // start carried out afresh, which holds the client's next lines as a start under way does, until its answer is
+    // written or it comes back unanswered.
     let mut answering: Option<ThreadId> = None;
     loop {
         tokio::select! {
@@ -215,7 +215,7 @@ impl Deleting {
 /// connection follows it, which passes it on after the thread's leaving the list, or else to the outbox.
 fn hand_on(
     deleting: &mut Option<Deleting>,
-    following: &HashMap<ThreadId, mpsc::UnboundedSender<Repeat>>,
+    following: &HashMap<ThreadId, mpsc::UnboundedSender<Unanswered>>,
     listing: Option<&mpsc::UnboundedSender<DaemonMessage>>,
     followed: &mut JoinSet<Option<ThreadId>>,
     outbox: &mpsc::Sender<DaemonMessage>,
@@ -264,23 +264,24 @@ impl Starting {
     }
 }
 
-/// A start sent again of a thread the connection follows, handed to the thread's follower to answer in its place
-/// among the thread's events. One that is dropped unanswered, however that comes, its follower having found the
-/// thread gone, ended before reading it, or never been reached, goes back to the connection, which carries it out
-/// afresh, as it would a start sent once the thread was deleted.
-struct Repeat {
+/// A start that found its thread, until it is answered with the thread as it stands then: by the connection, or, on
+/// a connection that follows the thread already, by the thread's follower, among the thread's events. One dropped
+/// unanswered, however that comes, the thread gone before it could be answered, its follower ended before reading
+/// it, or never reached, is a start not yet made: it goes back to the connection, which carries it out afresh, as it
+/// would a start sent once the thread was deleted.
+struct Unanswered {
     start: Option<Start>,
     back: mpsc::UnboundedSender<Start>,
 }
 
-impl Repeat {
-    /// Takes it that the follower has answered the start.
+impl Unanswered {
+    /// Takes it that the start has been answered.
     fn answered(mut self) {
         self.start = None;
     }
 }
 
-impl Drop for Repeat {
+impl Drop for Unanswered {
     fn drop(&mut self) {
         if let Some(start) = self.start.take() {
             // Fails only once the connection has ended, when no one waits for the answer.
@@ -289,8 +290,8 @@ impl Drop for Repeat {
     }
 }
 
-/// What a client asked for that answers with a thread: a start, with where one handed to a follower that does not
-/// answer it goes back to, or an open.
+/// What a client asked for that answers with a thread: a start, with where one that goes unanswered goes back to, or
+/// an open.
 enum Asked<'a> {
     Start(Start, &'a mpsc::UnboundedSender<Start>),
     Open,
@@ -300,7 +301,8 @@ enum Asked<'a> {
 enum Answer {
     /// To be written now.
     Now(Box<DaemonMessage>),
-    /// Handed to the follower of the thread, a start's sent again, to be written in its place among the thread's events.
+    /// A start's, to come later: from the follower of the thread, which writes it in its place among the thread's
+    /// events, or, the start having gone unanswered, from the start carried out afresh.
     Handed(ThreadId),
 }
 
@@ -311,14 +313,14 @@ impl Answer {
 }
 
 /// The answer to what the client `asked` that came to `opened`: the thread, which the connection then follows, handing
-/// its changes to `outbox`, unless the thread has been deleted since, or why not. The connection follows a thread once:
-/// an open of one it follows already is refused, and a start sent again of one is handed to the thread's follower to
-/// answer, as the client's copy then begins again. A follower that no longer reads has ended, and its thread is
-/// followed no more.
+/// its changes to `outbox`, or why not. An open of a thread deleted since is refused; a start of one goes unanswered,
+/// to be carried out afresh. The connection follows a thread once: an open of one it follows already is refused, and a
+/// start sent again of one is handed to the thread's follower to answer, as the client's copy then begins again. A
+/// follower that no longer reads has ended, and its thread is followed no more.
 fn opened_answer(
     asked: Asked,
     opened: Result<Arc<Thread>, String>,
-    following: &mut HashMap<ThreadId, mpsc::UnboundedSender<Repeat>>,
+    following: &mut HashMap<ThreadId, mpsc::UnboundedSender<Unanswered>>,
     followed: &mut JoinSet<Option<ThreadId>>,
     outbox: &mpsc::Sender<DaemonMessage>,
 ) -> Answer {
@@ -328,26 +330,39 @@ fn opened_answer(
     };
     let id = thread.id();
     let refused = |why: &str| Answer::now(DaemonMessage::Refused { reason: format!("{why} {}", id.0) });
-    if let Some(again) = following.get(&id) {
-        return match asked {
-            Asked::Open => refused("this connection already follows thread"),
-            Asked::Start(start, back) => {
-                if again.send(Repeat { start: Some(start), back: back.clone() }).is_err() {
+    match asked {
+        Asked::Open if following.contains_key(&id) => refused("this connection already follows thread"),
+        Asked::Open => match follow_thread(thread, following, followed, outbox) {
+            Some(snapshot) => Answer::now(DaemonMessage::Opened { thread: snapshot }),
+            None => refused("this daemon has no thread"),
+        },
+        Asked::Start(start, back) => {
+            let unanswered = Unanswered { start: Some(start), back: back.clone() };
+            if let Some(again) = following.get(&id) {
+                if again.send(unanswered).is_err() {
                     following.remove(&id);
                 }
-                Answer::Handed(id)
+            } else if let Some(snapshot) = follow_thread(thread, following, followed, outbox) {
+                unanswered.answered();
+                return Answer::now(DaemonMessage::Opened { thread: snapshot });
             }
-        };
-    }
-    match thread.subscribe() {
-        Some((snapshot, events)) => {
-            let (again, asked_again) = mpsc::unbounded_channel();
-            following.insert(id, again);
-            followed.spawn(follow(thread, events, asked_again, outbox.clone()));
-            Answer::now(DaemonMessage::Opened { thread: snapshot })
+            Answer::Handed(id)
         }
-        None => refused("this daemon has no thread"),
     }
+}
+
+/// Follows `thread`, handing its changes to `outbox`, and returns it as it stands, unless it has been deleted.
+fn follow_thread(
+    thread: Arc<Thread>,
+    following: &mut HashMap<ThreadId, mpsc::UnboundedSender<Unanswered>>,
+    followed: &mut JoinSet<Option<ThreadId>>,
+    outbox: &mpsc::Sender<DaemonMessage>,
+) -> Option<nullcode_protocol::Thread> {
+    let (snapshot, events) = thread.subscribe()?;
+    let (again, asked_again) = mpsc::unbounded_channel();
+    following.insert(thread.id(), again);
+    followed.spawn(follow(thread, events, asked_again, outbox.clone()));
+    Some(snapshot)
 }
 
 /// Whether `message`, just written, answers a start of `thread` sent again, which its follower writes.
@@ -408,16 +423,16 @@ fn unreadable(number: u64, error: DecodeError) -> io::Error {
 async fn follow(
     thread: Arc<Thread>,
     mut events: broadcast::Receiver<ThreadEvent>,
-    mut asked_again: mpsc::UnboundedReceiver<Repeat>,
+    mut asked_again: mpsc::UnboundedReceiver<Unanswered>,
     outbox: mpsc::Sender<DaemonMessage>,
 ) -> Option<ThreadId> {
     let id = thread.id();
     loop {
         let message = tokio::select! {
-            Some(repeat) = asked_again.recv() => match thread.subscribe() {
+            Some(unanswered) = asked_again.recv() => match thread.subscribe() {
                 Some((snapshot, resubscribed)) => {
                     events = resubscribed;
-                    repeat.answered();
+                    unanswered.answered();
                     DaemonMessage::Opened { thread: snapshot }
                 }
                 None => continue,
@@ -483,6 +498,7 @@ mod tests {
     use crate::store::Store;
     use crate::store::tests::TestDirectory;
     use crate::test_agent::TestAgent;
+    use std::time::Duration;
 
     /// A start sent again that its thread's follower is handed while it waits to say the thread is gone, and so
     /// never reads, comes back to the connection unanswered once the follower ends, to be carried out afresh.
@@ -502,7 +518,7 @@ mod tests {
         tokio::task::yield_now().await;
         let send_id = SendId::new().unwrap();
         let start = Start { agent: None, folder: "/".to_owned(), worktree: None, send_id };
-        again.send(Repeat { start: Some(start), back }).unwrap();
+        again.send(Unanswered { start: Some(start), back }).unwrap();
         queue.recv().await.unwrap();
         following.await.unwrap();
         let mut handed = Vec::new();
@@ -513,6 +529,104 @@ mod tests {
         assert_eq!(handed, [DaemonMessage::Gone { thread: thread.id() }]);
         let came_back = returned.try_recv().map(|start| start.send_id);
         assert_eq!(came_back, Ok(send_id), "the start sent again was neither answered nor given back");
+    }
+
+    /// A start that found its thread, which is deleted before the start is answered, is a start not yet made, and is
+    /// carried out afresh, whether the connection follows the thread already, its follower holding the start, or
+    /// follows nothing: the client is answered with a new thread of that start, then with what it asks after it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_start_whose_thread_is_deleted_once_found_is_carried_out_afresh_on_any_connection() {
+        for follows in [false, true] {
+            let directory = TestDirectory::new();
+            let store = Store::open(&directory.0).unwrap();
+            let git = crate::git::Git::with_settings("/dev/null");
+            let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::default()));
+            let daemon = Arc::new(Daemon::open(store.clone(), agents, git).unwrap());
+            let folder = directory.0.to_str().unwrap().to_owned();
+            let send_id = SendId::new().unwrap();
+            let start = ClientMessage::Start { agent: None, folder: folder.clone(), worktree: None, send_id };
+            let (client, served) = tokio::io::duplex(1 << 20);
+            let (reader, mut writer) = tokio::io::split(client);
+            let mut lines = BufReader::new(reader).lines();
+            // Polled only here, so that nothing of the connection runs but where the test says.
+            let mut serving = std::pin::pin!(serve(served, &daemon));
+            writer.write_all(&encode(&Hello::current())).await.unwrap();
+            assert!(next(serving.as_mut(), &mut lines).await.is_err(), "the daemon's hello is not a message");
+            let found = match follows {
+                true => {
+                    writer.write_all(&encode(&start)).await.unwrap();
+                    let Ok(DaemonMessage::Opened { thread }) = next(serving.as_mut(), &mut lines).await else {
+                        panic!("not started")
+                    };
+                    thread.id
+                }
+                // As another client starts it.
+                false => daemon.start(send_id, None, &folder, None).await.unwrap().id(),
+            };
+
+            writer.write_all(&encode(&start)).await.unwrap();
+            step(serving.as_mut()).await;
+            // The start, carried out on its own, finds the thread.
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            if follows {
+                // The connection hands the start to the thread's follower, which has yet to run.
+                step(serving.as_mut()).await;
+            }
+            delete_now(&daemon, &store, found);
+            writer.write_all(&encode(&ClientMessage::List)).await.unwrap();
+            let mut answers = Vec::new();
+            while !matches!(answers.last(), Some(DaemonMessage::List { .. })) {
+                answers.push(next(serving.as_mut(), &mut lines).await.unwrap());
+            }
+
+            let at = format!("follows: {follows}: {answers:?}");
+            let fresh = answers.iter().find_map(|answer| match answer {
+                DaemonMessage::Opened { thread } => Some((thread.id != found, thread.started_by == Some(send_id))),
+                _ => None,
+            });
+            assert_eq!(fresh, Some((true, true)), "{at}");
+            assert!(!answers.iter().any(|answer| matches!(answer, DaemonMessage::Refused { .. })), "{at}");
+            let gone =
+                answers.iter().any(|answer| matches!(answer, DaemonMessage::Gone { thread } if *thread == found));
+            assert_eq!(gone, follows, "{at}");
+        }
+    }
+
+    /// The next message the daemon writes to `lines`, while `serving` serves the connection, or why it is none.
+    async fn next(
+        serving: std::pin::Pin<&mut impl Future<Output = io::Result<()>>>,
+        lines: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
+    ) -> Result<DaemonMessage, DecodeError> {
+        tokio::select! {
+            _ = serving => panic!("the connection ended"),
+            line = tokio::time::timeout(Duration::from_secs(10), lines.next_line()) => {
+                decode(&line.expect("the connection answered nothing").unwrap().expect("the connection ended"))
+            }
+        }
+    }
+
+    /// Polls `future` once, as far as it goes without waiting.
+    async fn step(mut future: std::pin::Pin<&mut impl Future>) {
+        std::future::poll_fn(|context| {
+            let _ = future.as_mut().poll(context);
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+
+    /// Deletes the thread `id` of `daemon`'s, whose store is `store`, at once: on a runtime of its own, so that
+    /// nothing on the test's runs meanwhile.
+    fn delete_now(daemon: &Daemon, store: &Store, id: ThreadId) {
+        let thread = daemon.thread(id).unwrap();
+        std::thread::scope(|scope| {
+            let deleting = scope.spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                runtime.block_on(thread.delete(store.clone()))
+            });
+            deleting.join().unwrap().unwrap();
+        });
     }
 
     /// A request is a line ended with its newline. A client that goes away part way through writing one, its newline
