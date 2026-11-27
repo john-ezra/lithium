@@ -252,6 +252,16 @@ enum Over {
     Changes,
 }
 
+impl Over {
+    /// Whether it is about the thread shown, and so goes when the thread does.
+    fn is_about_the_thread(self) -> bool {
+        match self {
+            Self::List => false,
+            Self::Changes => true,
+        }
+    }
+}
+
 /// A thread yet to start, which its first message starts on `agent`, or on the daemon's first agent, in `folder`.
 struct New {
     agent: Option<String>,
@@ -695,7 +705,7 @@ impl Screen {
                 None
             }
         };
-        match std::mem::replace(&mut self.shown, shown) {
+        match self.replace_shown(app, shown) {
             Shown::Thread(left) => {
                 let left = left.borrow().thread().clone();
                 if !typed.text.is_empty() || !typed.notes.is_empty() {
@@ -741,6 +751,16 @@ impl Screen {
         self.view_of(over).visible(true);
         app.blur();
         self.draw_over(app);
+    }
+
+    /// Puts `shown` on the page in place of what was there, which it gives back. A view over the page that is about
+    /// the thread goes, since the thread it is about is no longer the one shown, and the page shows in its place.
+    fn replace_shown(&mut self, app: &App, shown: Shown) -> Shown {
+        let was = std::mem::replace(&mut self.shown, shown);
+        if self.over.is_some_and(Over::is_about_the_thread) {
+            self.reveal(app);
+        }
+        was
     }
 
     /// The widget that shows `over`.
@@ -866,7 +886,7 @@ impl Screen {
                 self.choice.reset();
                 let conversation = Conversation::new(app, thread, true);
                 self.body.add(&conversation.borrow().view);
-                let first = match std::mem::replace(&mut self.shown, Shown::Thread(conversation)) {
+                let first = match self.replace_shown(app, Shown::Thread(conversation)) {
                     Shown::New(New { stage: Stage::Starting(first), .. }) => first,
                     _ => unreachable!("a thread starts only from the new thread shown, which shows until it has"),
                 };
@@ -1025,7 +1045,7 @@ impl Screen {
                 texts.push(self.message.text());
                 self.body.clear();
                 let (agent, folder) = (Some(thread.agent.clone()), thread.folder.clone());
-                self.shown = Shown::New(New { agent, folder, stage: Stage::Typing });
+                self.replace_shown(app, Shown::New(New { agent, folder, stage: Stage::Typing }));
                 self.message.set_text("");
                 self.notes =
                     vec![format!("The daemon no longer has this thread: {why}. Enter starts a new thread here.")];
@@ -1784,6 +1804,33 @@ mod tests {
         let open = ClientMessage::Open { thread: THREAD };
         assert_eq!(sent.borrow()[..before], [ClientMessage::List, open.clone(), open.clone()]);
         assert_eq!(sent.borrow()[before..], [ClientMessage::List, open]);
+    }
+
+    /// The changes are about the thread shown, so whatever takes the thread away takes them too: on reconnecting,
+    /// a daemon that no longer has the thread, or holds another conversation under its number, has the explanation
+    /// show at once, in their place.
+    #[test]
+    fn the_changes_go_when_their_thread_goes() {
+        let other = Thread::new(THREAD, "test", "/srv/other");
+        for (answer, why) in [
+            (
+                DaemonMessage::Refused { reason: "this daemon has no thread 1".to_owned() },
+                "this daemon has no thread 1",
+            ),
+            (DaemonMessage::Opened { thread: other }, "what it holds as thread 1 is another conversation"),
+        ] {
+            let (app, _) = screen();
+            app.press("ctrl+o");
+            let changes = settled(&app);
+            back(&app, Vec::new());
+            app.proxy().send(answer).unwrap();
+            let gone = settled(&app);
+
+            assert!(rows(&changes)[0].starts_with("Changes"), "{changes}");
+            assert!(!rows(&gone)[0].starts_with("Changes"), "the changes stayed:\n{gone}");
+            let said = format!("The daemon no longer has this thread: {why}");
+            assert!(under_bar(&gone).starts_with(&said), "{gone}");
+        }
     }
 
     /// A thread the daemon starts with the number of one it no longer has is followed once, as it is the only one.
