@@ -105,7 +105,7 @@ impl Claude {
             move |thread| -> Pin<Box<dyn Future<Output = _> + Send>> {
                 let (mut command, groups) = (command(), groups.clone());
                 command.env_clear().envs(adapters.iter().cloned());
-                Box::pin(async move { Adapter::spawn(&mut command, thread, &groups).await })
+                Box::pin(async move { Adapter::spawn(&mut command, "Claude's adapter", thread, &groups).await })
             }
         };
         // As Node reads an environment that is not UTF-8.
