@@ -1402,12 +1402,16 @@ pub(super) mod tests {
             let paths = ["a", "b", "c"].map(|name| name.as_bytes().to_vec()).to_vec();
             let (files, _) = read_untracked(&top, paths, LONGEST, &|| {
                 asked.set(asked.get() + 1);
-                match asked.get() {
-                    1 => begun.send(()).unwrap(),
-                    2 => giving_up.recv().unwrap(),
-                    _ => {}
+                // Before the second file, once the test has given up; and asked before the test is told the first
+                // has begun, so that it is still awaited then.
+                if asked.get() == 2 {
+                    giving_up.recv().unwrap();
                 }
-                wanted()
+                let awaited = wanted();
+                if asked.get() == 1 {
+                    begun.send(()).unwrap();
+                }
+                awaited
             });
             read.send(files.len()).unwrap();
         });
