@@ -11,8 +11,8 @@ mod protocol;
 mod translate;
 
 use crate::agent::{Agent, EndedFuture, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
-use crate::child::Adapter;
 use crate::child::group::Groups;
+use crate::child::{ANSWER_WITHIN, Adapter, Awaited, Owed, Ungiven};
 use ask::{Asked, Question};
 use nullcode_protocol::DecodeError;
 use nullcode_protocol::{Answer, Settings, ThreadId};
@@ -132,17 +132,28 @@ struct Server {
 }
 
 impl Server {
-    /// Sends `request`, returning the id it is sent as.
-    fn send(&mut self, request: ClientRequest) -> RequestId {
-        let id = self.next;
+    /// The id the next request is sent as.
+    fn next_id(&mut self) -> i64 {
         self.next += 1;
-        self.adapter.send(&protocol::request(id, request));
-        RequestId::Number(id)
+        self.next - 1
+    }
+
+    /// Hands `text`, the message `turn` answers, to Codex to start a turn with, returning the request's id and the
+    /// answer Codex owes it.
+    async fn start(&mut self, turn: &mut Turn, text: &str) -> Result<(RequestId, Owed), TurnFailed> {
+        turn.handing_over()?;
+        let input = vec![UserInput::Text { text: text.to_owned() }];
+        let params = TurnStartParams { thread_id: self.conversation.clone(), input };
+        let id = self.next_id();
+        let owed = self.adapter.ask(&protocol::request(id, ClientRequest::TurnStart(params))).await;
+        Ok((RequestId::Number(id), owed))
     }
 
     fn interrupt(&mut self, turn: &str) -> RequestId {
         let params = TurnInterruptParams { thread_id: self.conversation.clone(), turn_id: turn.to_owned() };
-        self.send(ClientRequest::TurnInterrupt(params))
+        let id = self.next_id();
+        self.adapter.send(&protocol::request(id, ClientRequest::TurnInterrupt(params)));
+        RequestId::Number(id)
     }
 }
 
@@ -177,18 +188,37 @@ enum Unanswered {
     Refused(RpcError),
     /// Codex answered with what Null Code cannot read.
     Unreadable,
-    /// The app-server stopped first, as these words, which end with what it wrote to its stderr, say.
+    /// The app-server stopped first, or was stopped, having written in place of the answer what Null Code cannot read
+    /// or given none in time, as these words say, which end with what it wrote to its stderr if it stopped by itself.
     Stopped(String),
 }
 
-/// Sends `request` to `adapter` as the request `id`, and reads Codex's answer, passing over what Codex tells
-/// meanwhile and turning away what it asks.
+/// Why a message is not sent to a Codex that wrote, while it owed an answer as it started, a line Null Code cannot
+/// read, which may have been the answer.
+const UNREAD_AS_IT_STARTED: &str =
+    "Codex wrote something Null Code cannot read as it started, so Null Code stopped it.";
+
+/// Sends `request` to `adapter` as the request `id`, and reads Codex's answer, which Codex owes at once, passing over
+/// what Codex tells meanwhile and turning away what it asks.
 async fn call<T: DeserializeOwned>(adapter: &mut Adapter, id: i64, request: ClientRequest) -> Result<T, Unanswered> {
-    adapter.send(&protocol::request(id, request));
+    let mut owed = adapter.ask(&protocol::request(id, request)).await;
     loop {
-        let line = match adapter.line().await {
-            Ok(Some(line)) => line,
-            Ok(None) | Err(_) => {
+        let (line, may_answer) = match adapter.awaiting(Some(&mut owed)).await {
+            Awaited::Line { line, may_answer } => (line, may_answer),
+            Awaited::Unreadable => return Err(Unanswered::Stopped(UNREAD_AS_IT_STARTED.to_owned())),
+            Awaited::Late => {
+                let secs = ANSWER_WITHIN.as_secs();
+                return Err(Unanswered::Stopped(format!(
+                    "Codex did not answer for {secs} seconds as it started, so Null Code stopped it."
+                )));
+            }
+            Awaited::Untaken => {
+                let secs = ANSWER_WITHIN.as_secs();
+                return Err(Unanswered::Stopped(format!(
+                    "Codex did not read what it was sent for {secs} seconds as it started, so Null Code stopped it."
+                )));
+            }
+            Awaited::Ended => {
                 let why = adapter.stopped(Some("Codex stopped as it started.".to_owned())).await;
                 return Err(Unanswered::Stopped(why));
             }
@@ -203,6 +233,10 @@ async fn call<T: DeserializeOwned>(adapter: &mut Adapter, id: i64, request: Clie
             Ok(Incoming::Request { id, kind, .. }) => turn_away(adapter, &id, Some(kind)),
             Ok(Incoming::Unanswered { id }) => turn_away(adapter, &id, None),
             Ok(_) => {}
+            Err(_) if may_answer => {
+                eprintln!("nullcoded: stopped a Codex that wrote a line that is no message as it started");
+                return Err(Unanswered::Stopped(UNREAD_AS_IT_STARTED.to_owned()));
+            }
             Err(error) => eprintln!("nullcoded: skipped a line from Codex, which is {error}"),
         }
     }
@@ -215,6 +249,13 @@ const NOBODY_SIGNED_IN: &str =
 /// How a turn fails whose message did not reach Codex, as `why` says.
 fn unsent(why: impl std::fmt::Display) -> TurnFailed {
     TurnFailed(format!("This message did not reach Codex. {why}"))
+}
+
+/// How a turn fails whose message Codex had not read all of when the answer to it was due, which it then cannot have
+/// taken.
+fn unread() -> TurnFailed {
+    let secs = ANSWER_WITHIN.as_secs();
+    unsent(format!("Codex had not read all of it {secs} seconds after it was sent, so Null Code stopped Codex."))
 }
 
 /// How a turn fails when the app-server stopped after it was sent the message and before Codex said it took it.
@@ -324,31 +365,41 @@ impl Codex {
     }
 }
 
+/// A message handed to an app-server to start a turn with.
+struct Delivered {
+    server: Server,
+    /// The id of the request that started the turn.
+    started: RequestId,
+    /// The answer Codex owes that request.
+    owed: Owed,
+    /// Whether the app-server was kept from the last turn.
+    kept: bool,
+}
+
 impl CodexAgent {
-    /// An app-server that has been sent `text`, the message `turn` answers, to start a turn with, the id of the
-    /// request that sent it, and whether the app-server was kept from the last turn: that one, unless it is known to
-    /// have ended, or else a new one; or `None` if the user interrupts the turn while a new one is being started,
-    /// which ends the wait there, sending nothing more and letting go of the app-server. The message is written whole
-    /// once, whichever it is.
-    async fn deliver(&mut self, turn: &mut Turn, text: &str) -> Result<Option<(Server, RequestId, bool)>, TurnFailed> {
-        let start = |server: &mut Server, turn: &mut Turn| {
-            turn.handing_over()?;
-            let input = vec![UserInput::Text { text: text.to_owned() }];
-            let params = TurnStartParams { thread_id: server.conversation.clone(), input };
-            Ok::<_, TurnFailed>(server.send(ClientRequest::TurnStart(params)))
-        };
+    /// An app-server that has been written `text`, the message `turn` answers, whole, to start a turn with: the one
+    /// kept from the last turn, unless it is known or found to have ended, or else a new one; or `None` if the user
+    /// interrupts the turn before then, which ends the wait there, sending nothing more and letting go of the
+    /// app-server, which has not read all of the message. The message is written whole once, whichever it is, and
+    /// writing it is part of the time Codex has to answer it.
+    async fn deliver(&mut self, turn: &mut Turn, text: &str) -> Result<Option<Delivered>, TurnFailed> {
         if let Some(mut server) = self.server.take()
             && server.adapter.written().await.is_some()
         {
-            let id = match start(&mut server, turn) {
-                Ok(id) => id,
+            let (started, owed) = match server.start(turn, text).await {
+                Ok(started) => started,
                 Err(failed) => {
                     self.server = Some(server);
                     return Err(failed);
                 }
             };
-            if server.adapter.write_out().await.is_ok() {
-                return Ok(Some((server, id, true)));
+            let Some(given) = until_interrupted(turn, server.adapter.give(owed.handed())).await else {
+                return Ok(None);
+            };
+            match given {
+                Ok(()) => return Ok(Some(Delivered { server, started, owed, kept: true })),
+                Err(Ungiven::Late) => return Err(unread()),
+                Err(Ungiven::Ended) => {}
             }
         }
         let connecting = self.codex.connect(turn.thread(), &self.folder, self.conversation.as_deref());
@@ -357,10 +408,16 @@ impl CodexAgent {
         };
         let (mut server, settings) = connected?;
         turn.settings(settings);
-        let id = start(&mut server, turn)?;
-        match server.adapter.write_out().await {
-            Ok(()) => Ok(Some((server, id, false))),
-            Err(_) => Err(unsent(server.adapter.stopped(Some("Codex stopped as it started.".to_owned())).await)),
+        let (started, owed) = server.start(turn, text).await?;
+        let Some(given) = until_interrupted(turn, server.adapter.give(owed.handed())).await else {
+            return Ok(None);
+        };
+        match given {
+            Ok(()) => Ok(Some(Delivered { server, started, owed, kept: false })),
+            Err(Ungiven::Late) => Err(unread()),
+            Err(Ungiven::Ended) => {
+                Err(unsent(server.adapter.stopped(Some("Codex stopped as it started.".to_owned())).await))
+            }
         }
     }
 }
@@ -373,6 +430,10 @@ const HELD_AT_MOST: usize = 4 << 20;
 const HELD_TOO_MUCH: &str =
     "Codex wrote more of this turn before saying it took the message than Null Code holds, so this turn was stopped.";
 
+/// Why a turn ends whose app-server wrote, while it owed the answer to `turn/start`, a line Null Code cannot read,
+/// which may have been the answer.
+const UNREAD_ANSWER: &str = "Codex wrote something Null Code cannot read before saying whether it took this message";
+
 /// A turn being followed: its app-server, which is the turn's alone until Codex ends the turn, so that dropping the
 /// turn ends it, and what Codex has said of the turn so far.
 ///
@@ -383,11 +444,18 @@ const HELD_TOO_MUCH: &str =
 /// may be of this turn or of another, so it is held, in order, up to [`HELD_AT_MOST`], and judged once the turn is
 /// named. Only kinds of message that are of a turn are held: any other is dealt with as it comes, and a request of
 /// a kind Null Code does not answer is refused at once.
+///
+/// Codex owes the answer to `turn/start` at once, and the turn cannot go on without it, so until it comes, a line
+/// Null Code cannot read, which may have been it, ends the turn, unless Codex had begun it before the request had been
+/// written to it whole, as does no answer by the time it is due, and an interrupt, which has no turn to name to Codex,
+/// ends the turn at once. The app-server, which may have begun the turn, is dropped with it.
 struct Following<'t> {
     server: Server,
     turn: &'t mut Turn,
     /// The id of the request that started the turn.
     started: RequestId,
+    /// The answer Codex owes to `turn/start`, until it comes.
+    owed: Option<Owed>,
     /// What Codex wrote of the conversation before it named the turn, in order, not yet judged.
     held: VecDeque<Incoming>,
     /// How much of Codex's lines is held, in bytes.
@@ -441,19 +509,23 @@ impl Following<'_> {
     }
 
     /// The next message Codex writes, having passed on meanwhile what the user did; `None` if what came was the
-    /// user's, or a line passed over; or how the turn ends, if the app-server stopped or wrote what Null Code cannot
-    /// follow.
+    /// user's, or a line passed over; or how the turn ends, if the user's interrupt ends it, or the app-server stopped,
+    /// wrote what Null Code cannot follow, or did not answer `turn/start` as it owes.
     async fn next(&mut self) -> Result<Option<Incoming>, Ending> {
-        let line = tokio::select! {
-            line = self.server.adapter.line() => line,
-            action = self.turn.from_user() => {
-                self.act(action);
-                return Ok(None);
-            }
+        let awaited = tokio::select! {
+            awaited = self.server.adapter.awaiting(self.owed.as_mut()) => awaited,
+            action = self.turn.from_user() => return self.act(action).map_or(Ok(None), Err),
         };
-        let line = match line {
-            Ok(Some(line)) => line,
-            Ok(None) | Err(_) => {
+        let (line, may_answer) = match awaited {
+            Awaited::Line { line, may_answer } => (line, may_answer),
+            Awaited::Unreadable => return Err(Self::unanswered(UNREAD_ANSWER)),
+            Awaited::Late => {
+                let secs = ANSWER_WITHIN.as_secs();
+                let why = format!("Codex had not said whether it took this message {secs} seconds after it was sent");
+                return Err(Self::unanswered(&why));
+            }
+            Awaited::Untaken => return Err(Ending { well: false, outcome: Err(Unfinished::Failed(unread())) }),
+            Awaited::Ended => {
                 let taken = self.translator.is_some();
                 let words = match taken {
                     true => "Codex stopped before the turn finished.",
@@ -465,11 +537,25 @@ impl Following<'_> {
         };
         match Incoming::read(&line) {
             Ok(incoming) => Ok(Some(incoming)),
+            Err(_) if may_answer => {
+                eprintln!("nullcoded: stopped a Codex that wrote a line that is no message before naming its turn");
+                Err(Self::unanswered(UNREAD_ANSWER))
+            }
             Err(error) => {
                 eprintln!("nullcoded: skipped a line from Codex, which is {error}");
                 Ok(None)
             }
         }
+    }
+
+    /// The turn ends as one whose answer to `turn/start` did not come as Codex owes it, for the reason `why` gives,
+    /// and its app-server, which may have begun the turn, is dropped, which ends it.
+    fn unanswered(why: &str) -> Ending {
+        let why = format!(
+            "{why}, so Null Code stopped it. This message may or may not have reached Codex; if you still want it \
+             answered, send it again."
+        );
+        Ending { well: false, outcome: Err(Unfinished::Failed(TurnFailed(why))) }
     }
 
     /// The turn ends as one Null Code cannot follow, and its app-server is dropped, which ends it.
@@ -608,7 +694,7 @@ impl Following<'_> {
     }
 
     /// The turn is the one Codex named `turn`, so Codex has taken the message up: the turn opens, the conversation is
-    /// kept, an interrupt the user already asked for is sent, and what was held is judged next.
+    /// kept, and what was held is judged next.
     fn name(&mut self, turn: String, conversation: &mut Option<String>) {
         self.turn.taken_up();
         // Not before: Codex cannot resume a conversation that has no turn yet.
@@ -616,9 +702,7 @@ impl Following<'_> {
             self.turn.keep(&self.server.conversation);
             *conversation = Some(self.server.conversation.clone());
         }
-        if self.interrupted {
-            self.interrupt = Some(self.server.interrupt(&turn));
-        }
+        self.owed = None;
         self.translator = Some(Translator::new(turn));
     }
 
@@ -634,15 +718,17 @@ impl Following<'_> {
         }
     }
 
-    /// Passes on what the user did. Once the user has interrupted, the requests still open can no longer be answered,
-    /// and are denied.
-    fn act(&mut self, action: FromUser) {
+    /// Passes on what the user did, returning how the turn ends if it ends now: an interrupt before Codex has named the
+    /// turn has no turn to name to Codex, and ends it at once. Once the user has interrupted, the requests still open
+    /// can no longer be answered, and are denied.
+    fn act(&mut self, action: FromUser) -> Option<Ending> {
         match action {
             FromUser::Interrupt => {
+                let Some(turn) = self.translator.as_ref().map(|translator| translator.turn().to_owned()) else {
+                    return Some(Ending { well: false, outcome: Ok(()) });
+                };
                 self.interrupted = true;
-                if let Some(turn) = self.translator.as_ref().map(|translator| translator.turn().to_owned()) {
-                    self.interrupt = Some(self.server.interrupt(&turn));
-                }
+                self.interrupt = Some(self.server.interrupt(&turn));
                 for (id, (_, asked)) in self.asked.drain() {
                     self.server.adapter.send(&protocol::answer(&id, &asked.result(Answer::Deny)));
                 }
@@ -656,6 +742,7 @@ impl Following<'_> {
             // Codex asks the user no questions, so none is replied to.
             FromUser::Reply { .. } => {}
         }
+        None
     }
 
     /// Takes one step of the turn, returning how the turn ended if it did.
@@ -777,13 +864,14 @@ impl Agent for CodexAgent {
             let Start::Message(text) = start else {
                 return Ok(());
             };
-            let Some((server, started, kept)) = self.deliver(turn, text).await? else {
+            let Some(Delivered { server, started, owed, kept }) = self.deliver(turn, text).await? else {
                 return Ok(());
             };
             let following = Following {
                 server,
                 turn,
                 started,
+                owed: Some(owed),
                 held: VecDeque::new(),
                 held_size: 0,
                 translator: None,
@@ -836,6 +924,350 @@ impl Agent for CodexAgent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::tests::{Started, answered_within, conversed, ended, items, started};
+    use crate::child::tests::{LONGER_THAN_THE_PIPE, Script, deaf_after, playing};
+    use nullcode_protocol::ItemKind::{Failure, Interruption, UserMessage};
+    use nullcode_protocol::ThreadEvent;
+    use serde_json::{Value, json};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    /// The lines with which Codex 0.999.0, with someone signed in, answers the first `n` requests of a conversation it
+    /// starts as "conversation", the fourth naming the turn "turn", each as a write of its own.
+    fn answers(n: usize) -> Vec<Vec<u8>> {
+        let written = [
+            r#"{"id":0,"result":{"userAgent":"nullcode/0.999.0 (stand-in)"}}"#,
+            r#"{"id":1,"result":{"account":{"type":"apiKey"},"requiresOpenaiAuth":true}}"#,
+            r#"{"id":2,"result":{"thread":{"id":"conversation"}}}"#,
+            r#"{"id":3,"result":{"turn":{"id":"turn","items":[],"status":"inProgress","error":null}}}"#,
+        ];
+        written[..n].iter().map(|answer| format!("{answer}\n").into_bytes()).collect()
+    }
+
+    /// Codex's answer to the request `id` that starts the turn `turn`.
+    fn naming(id: i64, turn: &str) -> Vec<u8> {
+        line(&json!({"id": id, "result": {"turn": {"id": turn, "items": [], "status": "inProgress", "error": null}}}))
+    }
+
+    /// Codex's word that the turn `turn` of "conversation" has ended well.
+    fn completed(turn: &str) -> Vec<u8> {
+        let turn = json!({"id": turn, "items": [], "status": "completed", "error": null});
+        line(&json!({"method": "turn/completed", "params": {"threadId": "conversation", "turn": turn}}))
+    }
+
+    fn line(message: &Value) -> Vec<u8> {
+        format!("{message}\n").into_bytes()
+    }
+
+    /// A Codex whose app-servers play `scripts`, as [`playing`] says, noting in `sent` and `let_go` what it does.
+    fn codex(scripts: Vec<Script>, sent: &Arc<Mutex<Vec<Vec<String>>>>, let_go: &Arc<AtomicUsize>) -> CodexAgent {
+        let launch = playing("Codex's app-server", scripts, Arc::clone(sent), Arc::clone(let_go));
+        Codex::new(launch).agent(Path::new("/"), None)
+    }
+
+    /// Returns once `let_go` counts `count`, or fails the test if it has not within a second.
+    async fn let_go_of(let_go: &AtomicUsize, count: usize) {
+        let counted = async {
+            while let_go.load(Ordering::SeqCst) < count {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(1), counted).await.expect("the app-server was not let go");
+    }
+
+    /// Codex owes at once the answer to each request of its handshake and to `turn/start`, so one that has not come
+    /// once it is due will not come: the turn ends then, without waiting on the user, saying what did not come and
+    /// whether the message was sent, and the app-server is let go. Before the message is sent, it is said to have not
+    /// reached Codex; after, that it may have.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_codex_owes_that_has_not_come_when_due_ends_the_turn_and_codex_is_stopped() {
+        let unstarted = "This message did not reach Codex. Codex did not answer for 60 seconds as it started, so Null \
+                         Code stopped it.";
+        let unacknowledged = "Codex had not said whether it took this message 60 seconds after it was sent, so Null \
+                              Code stopped it. This message may or may not have reached Codex; if you still want it \
+                              answered, send it again.";
+        for (answered, why) in [(1, unstarted), (3, unacknowledged)] {
+            let (sent, let_go) = (Arc::default(), Arc::default());
+            let agent = codex(vec![Script { writes: answers(answered), closing: false }], &sent, &let_go);
+
+            let conversation = answered_within(Box::new(agent), ANSWER_WITHIN * 2).await;
+
+            let (items, took) = conversation.expect("the turn never ended");
+            let expected = [(UserMessage, "First".to_owned()), (Failure, why.to_owned())];
+            assert_eq!((items, took), (expected.to_vec(), ANSWER_WITHIN));
+            let_go_of(&let_go, 1).await;
+        }
+    }
+
+    /// Once Codex has named the turn, what it owed has come, and the model may work for as long as it takes: a turn
+    /// that Codex says nothing more of long after the answer is due goes on.
+    #[tokio::test(start_paused = true)]
+    async fn silence_once_codex_has_named_the_turn_does_not_end_it() {
+        let (sent, let_go) = (Arc::default(), Arc::default());
+        let agent = codex(vec![Script { writes: answers(4), closing: false }], &sent, &let_go);
+
+        let conversation = answered_within(Box::new(agent), ANSWER_WITHIN * 10).await;
+
+        assert_eq!(conversation, None, "the turn ended though Codex had named it");
+        assert_eq!(let_go.load(Ordering::SeqCst), 0, "the app-server was let go while its turn ran");
+    }
+
+    /// A message that waits behind a turn whose answer from Codex did not come in time is sent once, to a new
+    /// app-server, which resumes the same conversation, the turn before having been named.
+    #[tokio::test(start_paused = true)]
+    async fn a_message_behind_a_turn_whose_answer_did_not_come_goes_once_to_a_new_app_server_in_the_conversation() {
+        let first = [answers(3), vec![[naming(3, "turn"), completed("turn")].concat()]].concat();
+        let resumed = [answers(3), vec![[naming(3, "third"), completed("third")].concat()]].concat();
+        let scripts = vec![Script { writes: first, closing: false }, Script { writes: resumed, closing: false }];
+        let (sent, let_go) = (Arc::default(), Arc::default());
+        let agent = codex(scripts, &sent, &let_go);
+
+        let conversation = conversed(Box::new(agent), &[&["First"], &["Second", "Third"]], ANSWER_WITHIN * 2).await;
+
+        let late = "Codex had not said whether it took this message 60 seconds after it was sent, so Null Code \
+                    stopped it. This message may or may not have reached Codex; if you still want it answered, send it \
+                    again.";
+        let (items, _) = conversation.expect("a turn never ended");
+        let expected = [(UserMessage, "First"), (UserMessage, "Second"), (Failure, late), (UserMessage, "Third")];
+        assert_eq!(items, expected.map(|(kind, text)| (kind, text.to_owned())));
+        let sent = sent.lock().unwrap().clone();
+        let lines = |process: usize| sent[process].iter().map(|line| serde_json::from_str(line).unwrap());
+        let requests = |process| lines(process).filter_map(|line: Value| line["method"].as_str().map(str::to_owned));
+        let first: Vec<_> = requests(0).collect();
+        let second: Vec<_> = requests(1).collect();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(first[4..], ["turn/start", "turn/start"].map(str::to_owned));
+        assert_eq!(second[3..], ["thread/resume", "turn/start"].map(str::to_owned));
+        let resume: Value = lines(1).nth(3).unwrap();
+        let third: Value = lines(1).nth(4).unwrap();
+        assert_eq!(
+            (&resume["params"]["threadId"], &third["params"]["input"][0]["text"]),
+            (&json!("conversation"), &json!("Third"))
+        );
+    }
+
+    /// What Codex had begun to write before it was sent `turn/start` cannot be the answer, however it ends: a line of
+    /// its own that it began while no turn ran and finished after the request, though Null Code cannot read it, is
+    /// passed over, as it would be between turns, and the turn goes on to Codex's answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_line_codex_began_before_it_was_sent_turn_start_is_not_its_answer() {
+        for begun in [b"warning: begun between turns".as_slice(), b"not \xc3"] {
+            let mut writes = answers(3);
+            writes.push([naming(3, "turn"), completed("turn"), begun.to_vec()].concat());
+            writes.push([b" and finished as the turn began\n".to_vec(), naming(4, "two"), completed("two")].concat());
+            let (sent, let_go) = (Arc::default(), Arc::default());
+            let agent = codex(vec![Script { writes, closing: false }], &sent, &let_go);
+
+            let conversation = conversed(Box::new(agent), &[&["First"], &["Second"]], ANSWER_WITHIN * 2).await;
+
+            let (items, took) = conversation.expect("a turn never ended");
+            let expected = [(UserMessage, "First"), (UserMessage, "Second")];
+            assert_eq!(items, expected.map(|(kind, text)| (kind, text.to_owned())));
+            assert!(took < ANSWER_WITHIN, "{took:?}");
+        }
+    }
+
+    /// While Codex owes the answer to `turn/start`, a line is a message only as JSON-RPC frames one: a line with an id
+    /// and neither a result nor an error is none, so it may have been the answer, and the turn fails as it comes. An
+    /// error is Codex's refusal, however it is shaped.
+    #[tokio::test(start_paused = true)]
+    async fn a_line_framed_as_no_message_while_codex_owes_an_answer_fails_the_turn_and_any_error_is_a_refusal() {
+        let unread = "Codex wrote something Null Code cannot read before saying whether it took this message, so Null \
+                      Code stopped it. This message may or may not have reached Codex; if you still want it answered, \
+                      send it again.";
+        let refused = "Codex did not take this message: an error Null Code cannot read";
+        let named = r#"{"turn":{"id":"turn","items":[],"status":"inProgress","error":null}}"#;
+        let method_null = format!(r#"{{"id":3,"method":null,"result":{named}}}"#);
+        let positional = format!(r#"[3,null,null,{named},null]"#);
+        let cases = [
+            (r#"{"id":99}"#, unread),
+            (r#"{"id":null,"method":"item/started","params":{}}"#, unread),
+            (method_null.as_str(), unread),
+            (positional.as_str(), unread),
+            (r#"{"id":3,"error":"no"}"#, refused),
+        ];
+        for (written, why) in cases {
+            let writes = [answers(3), vec![format!("{written}\n").into_bytes()]].concat();
+            let (sent, let_go) = (Arc::default(), Arc::default());
+            let agent = codex(vec![Script { writes, closing: false }], &sent, &let_go);
+
+            let conversation = answered_within(Box::new(agent), ANSWER_WITHIN * 2).await;
+
+            let (items, took) = conversation.expect("the turn never ended");
+            let expected = [(UserMessage, "First".to_owned()), (Failure, why.to_owned())];
+            assert_eq!(items, expected, "{written}");
+            assert!(took < ANSWER_WITHIN, "{written}: {took:?}");
+        }
+    }
+
+    /// An app-server whose output ends in the middle of a line has stopped as it wrote it: the turn says Codex stopped,
+    /// as it does for any app-server that stops, and not that Codex wrote what Null Code cannot read.
+    #[tokio::test(start_paused = true)]
+    async fn an_app_server_whose_output_ends_partway_through_a_line_is_said_to_have_stopped() {
+        let as_it_started = "This message did not reach Codex. Codex stopped as it started.";
+        let before_answering = "Codex stopped before answering. This message may or may not have reached Codex; if no \
+                                answer appears, send it again.\n\nCodex stopped before it said it took this message.";
+        let cut_answer = br#"{"id":3,"result":{"tu"#.to_vec();
+        for (writes, why) in [
+            ([answers(1), vec![b"\xff".to_vec()]].concat(), as_it_started),
+            ([answers(1), vec![br#"{"id":1,"res"#.to_vec()]].concat(), as_it_started),
+            ([answers(3), vec![cut_answer]].concat(), before_answering),
+        ] {
+            let (sent, let_go) = (Arc::default(), Arc::default());
+            let agent = codex(vec![Script { writes, closing: true }], &sent, &let_go);
+
+            let conversation = answered_within(Box::new(agent), ANSWER_WITHIN * 2).await;
+
+            let (items, took) = conversation.expect("the turn never ended");
+            let expected = [(UserMessage, "First".to_owned()), (Failure, why.to_owned())];
+            assert_eq!(items, expected);
+            assert!(took < ANSWER_WITHIN, "{took:?}");
+        }
+    }
+
+    /// Codex's output as a test drives it: the answers to the handshake first, and then a notification at every other
+    /// read, the reads between it not yet ready, until it is made `endless`, from when every read is ready with
+    /// another, as from a program that writes faster than it is read, until it has given `FLOOD` of them in all.
+    struct Flood {
+        held: Vec<u8>,
+        endless: Arc<AtomicBool>,
+        given: Arc<AtomicUsize>,
+        ready: bool,
+    }
+
+    const FLOOD: usize = 200_000;
+
+    impl tokio::io::AsyncRead for Flood {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            context: &mut std::task::Context<'_>,
+            read: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            if !self.held.is_empty() {
+                let held = std::mem::take(&mut self.held);
+                read.put_slice(&held);
+                return std::task::Poll::Ready(Ok(()));
+            }
+            let endless = self.endless.load(Ordering::SeqCst);
+            if self.given.load(Ordering::SeqCst) >= FLOOD || !(endless || self.ready) {
+                self.ready = true;
+                if !endless {
+                    context.waker().wake_by_ref();
+                }
+                return std::task::Poll::Pending;
+            }
+            self.ready = false;
+            self.given.fetch_add(1, Ordering::SeqCst);
+            read.put_slice(b"{\"method\":\"thread/tokenUsage/updated\",\"params\":{}}\n");
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A thread deleted while Codex owes its turn an answer takes the wait with it: the app-server is let go as the
+    /// thread is, and when the answer would have been due, nothing more of the thread is heard.
+    #[tokio::test(start_paused = true)]
+    async fn a_thread_deleted_while_codex_owes_an_answer_hears_nothing_when_it_falls_due() {
+        let (sent, let_go): (Arc<Mutex<Vec<Vec<String>>>>, _) = (Arc::default(), Arc::default());
+        let agent = codex(vec![Script { writes: answers(3), closing: false }], &sent, &let_go);
+        let Started { _directory, store, thread, mut events } = started(Box::new(agent));
+        let asked = || sent.lock().unwrap().iter().flatten().any(|line| line.contains("turn/start"));
+
+        thread.send("First".to_owned());
+        while !asked() {
+            tokio::task::yield_now().await;
+        }
+        thread.delete(store.clone()).await.unwrap();
+        let ended_all = thread.stop().await;
+        let_go_of(&let_go, 1).await;
+        tokio::time::advance(ANSWER_WITHIN * 2).await;
+
+        assert!(ended_all, "the deletion could not say that everything the agent started had ended");
+        let mut heard = Vec::new();
+        while let Ok(event) = events.recv().await {
+            heard.push(event);
+        }
+        assert!(!heard.iter().any(|event| matches!(event, ThreadEvent::TurnCompleted)), "{heard:?}");
+        assert!(thread.subscribe().is_none(), "the thread came back");
+        assert!(store.load(thread.id()).is_err(), "the thread's file came back");
+    }
+
+    /// A Codex whose app-servers answer the first requests with `writes` and then read nothing more, as
+    /// [`deaf_after`] says, counting in `let_go` each the daemon lets go.
+    fn deaf(writes: Vec<Vec<u8>>, let_go: &Arc<AtomicUsize>) -> CodexAgent {
+        let launch = deaf_after("Codex's app-server", writes, Arc::clone(let_go));
+        Codex::new(launch).agent(Path::new("/"), None)
+    }
+
+    /// The answer to a request is due a minute after it was sent, whether the time goes on writing it or on waiting
+    /// for the answer, so a Codex that stops reading what it is sent ends the turn then: as it starts, or partway
+    /// through a message longer than its input holds. Either way the message did not reach it, since Codex cannot
+    /// have read all of it, and the turn says so, and the app-server is let go.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_codex_does_not_read_whole_ends_the_turn_when_its_answer_is_due() {
+        let unstarted = "This message did not reach Codex. Codex did not read what it was sent for 60 seconds as it \
+                         started, so Null Code stopped it.";
+        let unread = "This message did not reach Codex. Codex had not read all of it 60 seconds after it was sent, so \
+                      Null Code stopped Codex.";
+        for (answered, why) in [(3, unread), (0, unstarted)] {
+            let let_go = Arc::default();
+            let agent = deaf(answers(answered), &let_go);
+
+            let conversation = conversed(Box::new(agent), &[&[LONGER_THAN_THE_PIPE]], ANSWER_WITHIN * 2).await;
+
+            let (items, took) = conversation.expect("the turn never ended");
+            let expected = [(UserMessage, LONGER_THAN_THE_PIPE.to_owned()), (Failure, why.to_owned())];
+            assert_eq!((items, took), (expected.to_vec(), ANSWER_WITHIN), "{answered}");
+            let_go_of(&let_go, 1).await;
+        }
+    }
+
+    /// The user can interrupt a turn while its message is still being written to Codex, and the turn ends at once:
+    /// Codex has not read all of the message, so it has no turn to stop, and the app-server is let go.
+    #[tokio::test(start_paused = true)]
+    async fn an_interrupt_while_the_message_is_written_ends_the_turn_at_once() {
+        let let_go = Arc::default();
+        let Started { _directory, thread, mut events, .. } = started(Box::new(deaf(answers(3), &let_go)));
+
+        thread.send(LONGER_THAN_THE_PIPE.to_owned());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        thread.interrupt(nullcode_protocol::ItemId(0));
+        let in_time = tokio::time::timeout(Duration::from_secs(1), ended(&mut events)).await;
+
+        assert!(in_time.is_ok(), "the interrupt did not end the turn");
+        let_go_of(&let_go, 1).await;
+        let expected = [(UserMessage, LONGER_THAN_THE_PIPE), (Interruption, "You interrupted this turn.")];
+        assert_eq!(items(&thread), expected.map(|(kind, text)| (kind, text.to_owned())));
+    }
+
+    /// The answer Codex owes is due when it is due however much else Codex writes meanwhile: an app-server that writes
+    /// faster than it is read, none of it the answer, is given no longer than one that writes nothing, and the turn
+    /// ends while it still writes.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_codex_owes_is_due_when_it_is_however_much_else_codex_writes() {
+        let (endless, given) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+        let (daemon_input, input) = tokio::io::duplex(1 << 16);
+        let held = answers(3).concat();
+        let output = Flood { held, endless: Arc::clone(&endless), given: Arc::clone(&given), ready: false };
+        let adapter = Mutex::new(Some(Adapter::from_pipes(daemon_input, output, "Codex's app-server")));
+        let launch = move || adapter.lock().unwrap().take().ok_or_else(|| io::Error::other("one app-server only"));
+        let Started { _directory, thread, mut events, .. } =
+            started(Box::new(Codex::new(launch).agent(Path::new("/"), None)));
+        let mut sent = BufReader::new(input).lines();
+
+        thread.send("First".to_owned());
+        while !sent.next_line().await.unwrap().unwrap().contains("turn/start") {}
+        endless.store(true, Ordering::SeqCst);
+        tokio::time::advance(ANSWER_WITHIN).await;
+        ended(&mut events).await;
+
+        let late = "Codex had not said whether it took this message 60 seconds after it was sent, so Null Code \
+                    stopped it. This message may or may not have reached Codex; if you still want it answered, send it \
+                    again.";
+        assert_eq!(items(&thread), [(UserMessage, "First".to_owned()), (Failure, late.to_owned())]);
+        assert!(given.load(Ordering::SeqCst) < FLOOD, "the turn ended only once Codex had stopped writing");
+    }
 
     /// Codex is the user's own program, run as the user runs it, so it is given the daemon's whole environment and
     /// nothing else.
