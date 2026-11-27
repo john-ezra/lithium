@@ -502,39 +502,133 @@ fn hook(path: &SocketPath, repository: &Path, name: &str, then: &str) {
     std::fs::copy(script, hooks.join("hooks").join(name)).unwrap();
 }
 
-/// A clone, beside the daemon's socket, of a repository with one commit, made without the contents of any file, as
-/// a partial clone is, and with no files checked out, so that a checkout would have Git fetch them from the clone's
-/// remote. Asking the remote for anything marks that it was asked, as `remote`.
-fn partial_clone(path: &SocketPath) -> PathBuf {
-    let origin = repository(path, "origin");
+/// A repository beside the daemon's socket named `name`, as [`repository`] makes one, that serves partial clones.
+fn origin(path: &SocketPath, name: &str) -> PathBuf {
+    let origin = repository(path, name);
     git(&origin, &["config", "uploadpack.allowFilter", "true"]);
-    let beside = path.0.parent().unwrap();
-    let url = format!("file://{}", origin.display());
-    git(beside, &["clone", "--quiet", "--filter=blob:none", "--no-checkout", &url, "partial"]);
-    let partial = std::fs::canonicalize(beside.join("partial")).unwrap();
-    let remote = script(path, "remote", r#"exec git-upload-pack "$@""#);
-    git(&partial, &["config", "remote.origin.uploadpack", text(&remote)]);
-    partial
+    origin
 }
 
-/// Git never contacts a remote for Null Code: a worktree of a partial clone that needs contents the clone has not
-/// fetched is refused, saying so, rather than have Git fetch them, and the remote is never asked.
+/// A clone named `name`, beside the daemon's socket, of `origin`, made with `filter`, as a partial clone is, and with
+/// no files checked out, so that a checkout has Git fetch what the filter left out from the clone's remote. The remote
+/// answers by running `answers`, which marks first that it was asked, as `asked`.
+fn partial_clone_of(path: &SocketPath, origin: &Path, name: &str, filter: &str, asked: &str, answers: &str) -> PathBuf {
+    let beside = path.0.parent().unwrap();
+    let url = format!("file://{}", origin.display());
+    git(beside, &["clone", "--quiet", &format!("--filter={filter}"), "--no-checkout", &url, name]);
+    let clone = std::fs::canonicalize(beside.join(name)).unwrap();
+    let remote = script(path, asked, answers);
+    git(&clone, &["config", "remote.origin.uploadpack", text(&remote)]);
+    clone
+}
+
+/// A clone, beside the daemon's socket, of a repository with one commit, made without the contents of any file, as
+/// a partial clone is, and with no files checked out, so that a checkout has Git fetch them from the clone's remote.
+/// Asking the remote for anything marks that it was asked, as `remote`.
+fn partial_clone(path: &SocketPath) -> PathBuf {
+    let origin = origin(path, "origin");
+    partial_clone_of(path, &origin, "partial", "blob:none", "remote", r#"exec git-upload-pack "$@""#)
+}
+
+/// A worktree the user asks for is made as the user's own `git worktree add` would make it, remote and all: of a
+/// partial clone, with the contents it lacks fetched from the clone's remote, from the repository's top, or from a
+/// folder below it in a clone that lacks even the folder. Reading where the worktree stands afterwards asks the
+/// remote for nothing.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_worktree_of_a_partial_clone_that_needs_what_it_lacks_is_refused_and_its_remote_never_asked() {
+async fn a_worktree_of_a_partial_clone_is_made_with_what_it_lacks_fetched_from_its_remote() {
     let path = SocketPath::new();
     start_daemon(&path, agents());
     let partial = partial_clone(&path);
+    let origin = origin(&path, "treeless-origin");
+    let treeless = partial_clone_of(&path, &origin, "treeless", "tree:0", "remote", r#"exec git-upload-pack "$@""#);
+    std::fs::create_dir_all(treeless.join("crates/daemon")).unwrap();
+    let (mut client, mut other) = (Client::join(&path.0).await, Client::join(&path.0).await);
+
+    let mut top = start_in_worktree(&mut client, &partial, Some("feat/login")).await;
+    let mut below = start_in_worktree(&mut other, &treeless.join("crates/daemon"), None).await;
+    let asked = ran(&path).len();
+    client.exchange(&mut top, "Hi").await;
+    until_on(&mut client, &mut top, branch("feat/login")).await;
+    other.send(ClientMessage::Look { thread: below.id }).await;
+    until_on(&mut other, &mut below, branch("nullcode-1")).await;
+
+    let worktree = worktrees(&path, "partial").join("feat-login");
+    assert_eq!(top.folder, text(&worktree));
+    assert_eq!(std::fs::read_to_string(worktree.join("README.md")).unwrap(), "A project\n");
+    assert_eq!(below.folder, text(&worktrees(&path, "treeless").join("nullcode-1/crates/daemon")));
+    assert_eq!(std::fs::read_to_string(Path::new(&below.folder).join("lib.rs")).unwrap(), "fn main() {}\n");
+    assert!(asked >= 2 && ran(&path).iter().all(|asked| asked == "remote"), "{:?}", ran(&path));
+    assert_eq!(ran(&path).len(), asked, "reading where a worktree stands asked its remote");
+}
+
+/// A worktree whose making needs what Git cannot get is refused in Git's own words, and nothing the start made is
+/// left: where the clone's remote is not there, where it breaks off part way through sending, where a folder below
+/// the top cannot be read for want of its remote, and where the repository borrows its objects from a partial clone
+/// and has no remote of its own to fetch what they lack from.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worktree_git_cannot_get_what_it_needs_for_is_refused_in_gits_words_and_leaves_nothing() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let gone = path.0.parent().unwrap().join("gone");
+    let unreachable = partial_clone(&path);
+    let no_remote = |clone: &Path| {
+        git(clone, &["config", "remote.origin.url", text(&gone)]);
+        git(clone, &["config", "--unset", "remote.origin.uploadpack"]);
+    };
+    no_remote(&unreachable);
+    let big = origin(&path, "big-origin");
+    // Contents that do not compress, so that what the remote sends of them is far longer than what it breaks off at.
+    let mut state = 1_u64;
+    let noise: Vec<u8> = (0..256 * 1024)
+        .map(|_| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 56) as u8
+        })
+        .collect();
+    std::fs::write(big.join("noise"), noise).unwrap();
+    git(&big, &["add", "noise"]);
+    git(&big, &["commit", "--quiet", "--message", "Noise"]);
+    // Passed on a byte at a time, as `head` may hold what it reads, and then cut off part way through the contents.
+    let breaks = r#"git-upload-pack "$@" | dd bs=1 count=65536 status=none"#;
+    let broken = partial_clone_of(&path, &big, "broken", "blob:none", "broken", breaks);
+    let origin = origin(&path, "treeless-origin");
+    let treeless = partial_clone_of(&path, &origin, "treeless", "tree:0", "remote", r#"exec git-upload-pack "$@""#);
+    std::fs::create_dir_all(treeless.join("crates/daemon")).unwrap();
+    no_remote(&treeless);
+    let beside = path.0.parent().unwrap();
+    let url = format!("file://{}", origin.display());
+    let blobless = partial_clone_of(&path, &origin, "blobless", "blob:none", "remote", r#"exec git-upload-pack "$@""#);
+    git(beside, &["clone", "--quiet", "--no-checkout", "--reference", text(&blobless), &url, "borrower"]);
+    let borrower = std::fs::canonicalize(beside.join("borrower")).unwrap();
+    let repositories = [&unreachable, &broken, &treeless, &borrower];
+    let branches = || repositories.map(|repository| git(repository, &["for-each-ref", "--format=%(refname)"]));
+    let before = branches();
     let mut client = Client::join(&path.0).await;
 
-    let reason = refused(&mut client, &partial, Some("feat/login")).await;
+    let reasons = [
+        refused(&mut client, &unreachable, None).await,
+        refused(&mut client, &broken, None).await,
+        refused(&mut client, &treeless.join("crates/daemon"), None).await,
+        refused(&mut client, &borrower, None).await,
+    ];
 
-    assert!(reason.starts_with("Git would not make the worktree: "), "{reason}");
-    let ends = "; the repository is a partial clone, or borrows objects from one, so fetch what the worktree needs \
-                with Git first";
-    assert!(reason.ends_with(ends), "{reason}");
-    assert_eq!(ran(&path), Vec::<String>::new(), "the remote was asked");
-    assert_eq!(kept(&path), (Vec::new(), Vec::new()));
-    assert_eq!(git(&partial, &["for-each-ref", "--format=%(refname)", "refs/heads/"]), "refs/heads/main");
+    let made = "Git would not make the worktree: ";
+    let not_there = format!("'{}' does not appear to be a git repository", text(&gone));
+    assert!(reasons[0].starts_with(made) && reasons[0].contains(&not_there), "{}", reasons[0]);
+    assert!(reasons[1].starts_with(made) && reasons[1].contains("from promisor remote"), "{}", reasons[1]);
+    let below = "crates/daemon cannot be read in the commit the worktree would start from: ";
+    assert!(reasons[2].starts_with(below) && reasons[2].contains(&not_there), "{}", reasons[2]);
+    assert!(reasons[3].starts_with(made) && reasons[3].contains("unable to read"), "{}", reasons[3]);
+    for reason in &reasons {
+        assert!(!reason.contains("partial clone") && !reason.contains(", and "), "{reason}");
+    }
+    let asked = ran(&path);
+    assert!(!asked.is_empty() && asked.iter().all(|asked| asked == "broken"), "the remotes asked: {asked:?}");
+    assert_eq!(kept(&path), (Vec::new(), Vec::new()), "a start that failed left what it made");
+    assert_eq!(branches(), before, "a start that failed left a branch");
+    for repository in repositories {
+        assert_eq!(git(repository, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
+    }
 }
 
 /// Making a worktree is a checkout, which runs what the repository sets up for one, as the user's own `git worktree
@@ -960,60 +1054,80 @@ fn git_has_no_terminal_to_ask_on_even_when_the_daemon_runs_in_one() {
     assert_eq!(std::fs::read_to_string(&asked).unwrap(), "none\n", "the hook could open the daemon's terminal");
 }
 
-/// A clone, beside the daemon's socket, of a repository with one commit, whole and checked out, whose remote marks
-/// being asked for anything, as `remote`.
-fn clone_of_a_remote(path: &SocketPath, name: &str) -> PathBuf {
-    let origin = folder_beside(path, &format!("{name}-origin"));
-    git(&origin, &["init", "--quiet", "--initial-branch=main"]);
-    git(
-        &origin,
-        &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "--allow-empty", "-m", "First"],
-    );
-    let beside = path.0.parent().unwrap();
-    git(beside, &["clone", "--quiet", "--no-local", &format!("file://{}", origin.display()), name]);
-    let clone = std::fs::canonicalize(beside.join(name)).unwrap();
-    let remote = script(path, "remote", r#"exec git-upload-pack "$@""#);
-    git(&clone, &["config", "remote.origin.uploadpack", text(&remote)]);
-    clone
-}
-
-/// Git never contacts a remote for Null Code, whatever the repository's settings or a hook's own allow: a remote the
-/// repository allows Git by name, and one a checkout hook's own `git` is told it may reach, are never asked, though
-/// the hook asks Git to fetch from it.
+/// What Git may reach is the user's to say for the making of a worktree the user asked for, and the daemon's for every
+/// other `git`. A daemon started where the user allows Git only `ssh` has a making honour that, so a partial clone
+/// whose remote is reached by `file` gets no worktree, in Git's words, and its remote is never asked; while taking away
+/// what that start made, and reading where a folder stands, are still told to reach no remote at all, as a trace Git
+/// keeps of itself shows of each `git` the daemon ran.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_remote_the_repository_or_a_hook_allows_by_name_is_never_reached() {
+async fn the_transports_the_user_allows_git_are_honoured_for_a_making_and_overridden_for_every_other_git() {
     let path = SocketPath::new();
-    start_daemon(&path, agents());
-    let allowed = clone_of_a_remote(&path, "allowed");
-    git(&allowed, &["config", "protocol.file.allow", "always"]);
-    hook(&path, &allowed, "post-checkout", "git fetch -q origin 2>/dev/null; exit 0");
-    let hooked = clone_of_a_remote(&path, "hooked");
-    hook(&path, &hooked, "post-checkout", "git -c protocol.file.allow=always fetch -q origin 2>/dev/null; exit 0");
+    let partial = partial_clone(&path);
+    let trace = path.0.parent().unwrap().join("trace");
+    let variables = Path::new("GIT_ALLOW_PROTOCOL,GIT_NO_LAZY_FETCH");
+    let environment =
+        [("GIT_ALLOW_PROTOCOL", Path::new("ssh")), ("GIT_TRACE2_EVENT", &trace), ("GIT_TRACE2_ENV_VARS", variables)];
+    let _daemon = Daemon::start(&path, &environment);
     let mut client = Client::join(&path.0).await;
-
-    start_in_worktree(&mut client, &allowed, None).await;
-    start_in_worktree(&mut client, &hooked, None).await;
-
-    assert_eq!(ran(&path), ["post-checkout", "post-checkout"], "a remote was asked");
-}
-
-/// A daemon started where Git is told it may reach a remote, as from a shell that allows Git every transport, still
-/// has Git reach none: what the daemon's environment says of it is replaced.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_daemon_started_where_git_may_reach_a_remote_still_has_git_reach_none() {
-    let path = SocketPath::new();
-    let clone = clone_of_a_remote(&path, "clone");
-    hook(&path, &clone, "post-checkout", "git fetch -q origin 2>/dev/null; exit 0");
-    let _daemon = Daemon::start(&path, &[("GIT_ALLOW_PROTOCOL", Path::new("file"))]);
-    let mut client = Client::join(&path.0).await;
+    let answer = |message: Option<DaemonMessage>| match message.expect("the daemon answers") {
+        DaemonMessage::Event { .. } => None,
+        answer => Some(answer),
+    };
 
     let worktree = Some(NewWorktree { branch: None });
-    let folder = text(&clone).to_owned();
-    client.send(ClientMessage::Start { agent: Some("test".to_owned()), folder, worktree }).await;
-    let answer = client.message().await;
+    let folder = text(&partial).to_owned();
+    client.send(ClientMessage::Start { agent: Some("test".to_owned()), folder: folder.clone(), worktree }).await;
+    let reason = loop {
+        match answer(client.message().await) {
+            Some(DaemonMessage::Refused { reason }) => break reason,
+            Some(other) => panic!("the daemon started the thread: {other:?}"),
+            None => {}
+        }
+    };
+    client.send(ClientMessage::Start { agent: Some("test".to_owned()), folder, worktree: None }).await;
+    let mut thread = loop {
+        match answer(client.message().await) {
+            Some(DaemonMessage::Opened { thread }) => break thread,
+            Some(other) => panic!("the daemon did not start the thread: {other:?}"),
+            None => {}
+        }
+    };
+    until_on(&mut client, &mut thread, branch("main")).await;
 
-    assert!(matches!(answer, Some(DaemonMessage::Opened { .. })), "the daemon did not start the thread: {answer:?}");
-    assert_eq!(ran(&path), ["post-checkout"], "the remote was asked");
+    assert!(reason.starts_with("Git would not make the worktree: "), "{reason}");
+    assert!(reason.contains("transport 'file' not allowed"), "{reason}");
+    assert_eq!(ran(&path), Vec::<String>::new(), "the remote was asked");
+    assert_eq!(kept(&path).1, Vec::<String>::new());
+    // Each `git` the daemon ran, by Git's id for it, with the command it ran and the variables it was given of those
+    // the trace is told to name: a `git` that `git` starts has an id beneath its starter's.
+    let mut ran: std::collections::BTreeMap<String, (String, Vec<String>)> = Default::default();
+    for line in std::fs::read_to_string(&trace).unwrap().lines() {
+        let event: serde_json::Value = serde_json::from_str(line).unwrap();
+        let (Some(id), Some(kind)) = (event["sid"].as_str(), event["event"].as_str()) else { continue };
+        if id.contains('/') {
+            continue;
+        }
+        let (name, given) = ran.entry(id.to_owned()).or_default();
+        let field = |field: &str| event[field].as_str().unwrap().to_owned();
+        match kind {
+            "cmd_name" => *name = field("name"),
+            "def_param" => given.push(format!("{}={}", field("param"), field("value"))),
+            _ => {}
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for (name, given) in ran.values() {
+        // Git names no variable it was given empty, as each `git` that reaches no remote is `GIT_ALLOW_PROTOCOL`.
+        let expected = match name.as_str() {
+            "rev-parse" | "for-each-ref" | "branch" | "worktree" => "GIT_ALLOW_PROTOCOL=ssh",
+            "update-ref" | "symbolic-ref" => "GIT_NO_LAZY_FETCH=1",
+            other => panic!("the daemon ran git {other}"),
+        };
+        assert_eq!(given, &[expected], "git {name}");
+        seen.insert(name.as_str());
+    }
+    let all = ["branch", "for-each-ref", "rev-parse", "symbolic-ref", "update-ref", "worktree"];
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), all);
 }
 
 /// The branch a start made is taken away with the rest when the start does not finish, however Git ended, even
@@ -1168,38 +1282,6 @@ async fn reads_that_never_end_hold_up_no_other_threads_branch_and_their_git_is_e
         }
         assert_eq!(in_stuck(), 0, "a git given up on is still running");
     }
-}
-
-/// A worktree that needs what Git does not have, because the repository is a partial clone or borrows its objects
-/// from one, is refused saying so, from a folder below the top as from the top.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_worktree_that_needs_what_a_partial_clone_lacks_says_so_from_below_the_top_or_through_borrowed_objects() {
-    let path = SocketPath::new();
-    start_daemon(&path, agents());
-    let origin = repository(&path, "origin");
-    git(&origin, &["config", "uploadpack.allowFilter", "true"]);
-    let beside = path.0.parent().unwrap();
-    let url = format!("file://{}", origin.display());
-    git(beside, &["clone", "--quiet", "--filter=tree:0", "--no-checkout", &url, "treeless"]);
-    let treeless = std::fs::canonicalize(beside.join("treeless")).unwrap();
-    std::fs::create_dir_all(treeless.join("crates/daemon")).unwrap();
-    git(beside, &["clone", "--quiet", "--no-checkout", "--reference", text(&treeless), &url, "borrower"]);
-    let borrower = std::fs::canonicalize(beside.join("borrower")).unwrap();
-    let remote = script(&path, "remote", r#"exec git-upload-pack "$@""#);
-    for clone in [&treeless, &borrower] {
-        git(clone, &["config", "remote.origin.uploadpack", text(&remote)]);
-    }
-    let mut client = Client::join(&path.0).await;
-
-    let below = refused(&mut client, &treeless.join("crates/daemon"), None).await;
-    let borrowing = refused(&mut client, &borrower, None).await;
-
-    let ends = "; the repository is a partial clone, or borrows objects from one, so fetch what the worktree needs \
-                with Git first";
-    assert_eq!(below, format!("crates/daemon cannot be read in the commit the worktree would start from{ends}"));
-    assert!(borrowing.starts_with("Git would not make the worktree: ") && borrowing.ends_with(ends), "{borrowing}");
-    assert_eq!(ran(&path), Vec::<String>::new(), "a remote was asked");
-    assert_eq!(kept(&path), (Vec::new(), Vec::new()));
 }
 
 /// A start that does not finish takes away the folders it made to hold its worktree and Git's record of it, the
