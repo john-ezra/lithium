@@ -399,7 +399,8 @@ impl Git {
         let added = ["worktree", "add", "--quiet", worktree.path.as_str(), worktree.branch.as_str()];
         let added = self.run(folder, Purpose::Make, added).await?;
         if added.code != Some(0) {
-            return Err(added.refused("Git would not make the worktree") + &self.partial(folder).await);
+            let partial = if self.is_partial(folder).await { FETCH_FIRST } else { "" };
+            return Err(added.refused("Git would not make the worktree") + partial);
         }
         let within =
             std::fs::canonicalize(working).is_ok_and(|real| real.starts_with(&made.directory) && real.is_dir());
@@ -503,43 +504,23 @@ impl Git {
         if !prefix.is_empty() {
             let kind = self.run(folder, Purpose::Read, ["cat-file", "-t", &format!("{commit}:{prefix}")]).await?;
             if kind.code != Some(0) || kind.value() != "tree" {
-                let partial = if kind.code == Some(0) { String::new() } else { self.partial(folder).await };
-                return Err(match partial.is_empty() {
-                    true => format!(
+                return Err(match kind.code != Some(0) && self.is_partial(folder).await {
+                    false => format!(
                         "{prefix} is not a folder in the commit the worktree would start from, so it would not have it"
                     ),
-                    false => format!("{prefix} cannot be read in the commit the worktree would start from{partial}"),
+                    true => format!("{prefix} cannot be read in the commit the worktree would start from{FETCH_FIRST}"),
                 });
             }
         }
         Ok(Found { repository, prefix, commit })
     }
 
-    /// What to say of a worktree of the repository `folder` is in that Git would not make, or of a folder it could not
-    /// read for one, if what Git lacks may be what a partial clone has yet to fetch: if the repository, or one it
-    /// borrows objects from, holds objects a remote promised the rest of, as Git marks a partial clone's. A store of
-    /// objects whose name Git quotes, for a quote, a backslash, or a control character in it, is passed over.
-    async fn partial(&self, folder: &Path) -> String {
-        let own = ["rev-parse", "--path-format=absolute", "--git-path", "objects"];
-        let own = self.run(folder, Purpose::Read, own).await.ok().filter(|own| own.code == Some(0));
-        let borrowed = self.run(folder, Purpose::Read, ["-c", "core.quotePath=false", "count-objects", "-v"]).await;
-        let borrowed = borrowed.ok().filter(|borrowed| borrowed.code == Some(0));
-        let mut stores: Vec<&str> = own.as_ref().map(Ran::value).into_iter().collect();
-        if let Some(borrowed) = &borrowed {
-            let alternates = borrowed.stdout.lines().filter_map(|line| line.strip_prefix("alternate: "));
-            stores.extend(alternates.filter(|store| !store.starts_with('"')));
-        }
-        let promised = |store: &&str| {
-            std::fs::read_dir(Path::new(store).join("pack")).is_ok_and(|packs| {
-                packs.flatten().any(|pack| pack.file_name().as_encoded_bytes().ends_with(b".promisor"))
-            })
-        };
-        match stores.iter().any(promised) {
-            true => "; the repository is a partial clone, or borrows objects from one, so fetch what the worktree \
-                     needs with Git first"
-                .to_owned(),
-            false => String::new(),
-        }
+    /// Whether the repository `folder` is in may lack what a partial clone has yet to fetch, as [`promised`] tells.
+    async fn is_partial(&self, folder: &Path) -> bool {
+        let own = self.run(folder, Purpose::Read, OWN_OBJECTS).await.ok().filter(|own| own.code == Some(0));
+        let counted =
+            self.run(folder, Purpose::Read, COUNTED_OBJECTS).await.ok().filter(|counted| counted.code == Some(0));
+        promised(own.as_ref().map(Ran::value), counted.as_ref().map(|counted| counted.stdout.as_str()))
     }
 
     /// `branch`, if Git takes it as the name of a new branch, which no branch among `branches` has.
@@ -686,6 +667,30 @@ impl Ran {
     fn refused(&self, context: &str) -> String {
         refused(&self.stderr, context)
     }
+}
+
+/// What `git` is given to print where the repository keeps its objects.
+const OWN_OBJECTS: [&str; 4] = ["rev-parse", "--path-format=absolute", "--git-path", "objects"];
+
+/// What `git` is given to print, among other counts, where the stores of objects a repository borrows from are.
+const COUNTED_OBJECTS: [&str; 4] = ["-c", "core.quotePath=false", "count-objects", "-v"];
+
+/// What is said of a worktree Git would not make, or of a folder it could not read for one, in a repository that may
+/// lack what a partial clone has yet to fetch.
+const FETCH_FIRST: &str =
+    "; the repository is a partial clone, or borrows objects from one, so fetch what the worktree needs with Git first";
+
+/// Whether a repository may lack what a partial clone has yet to fetch: whether its own store of objects, at `own`,
+/// as [`OWN_OBJECTS`] prints it, or a store it borrows from, as [`COUNTED_OBJECTS`] prints them in `counted`, holds
+/// objects a remote promised the rest of, as Git marks a partial clone's. A store whose name Git quotes, for a quote,
+/// a backslash, or a control character in it, is passed over.
+fn promised(own: Option<&str>, counted: Option<&str>) -> bool {
+    let borrowed = counted.into_iter().flat_map(str::lines).filter_map(|line| line.strip_prefix("alternate: "));
+    let mut stores = own.into_iter().chain(borrowed.filter(|store| !store.starts_with('"')));
+    stores.any(|store| {
+        std::fs::read_dir(Path::new(store).join("pack"))
+            .is_ok_and(|packs| packs.flatten().any(|pack| pack.file_name().as_encoded_bytes().ends_with(b".promisor")))
+    })
 }
 
 /// Why a command failed, for the user: `context`, then what Git said of it, `stderr`, without the words that mark how

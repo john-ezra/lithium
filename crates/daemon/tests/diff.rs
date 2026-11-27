@@ -301,6 +301,30 @@ async fn the_change_of_a_file_too_long_to_show_is_listed_and_not_shown() {
     assert_eq!(diff.cut, []);
 }
 
+/// A partial clone that lacks what the comparison needs, here one with no file checked out, so that each shows as
+/// deleted, is told so in words of the daemon's own, and fetches nothing.
+#[tokio::test]
+async fn a_partial_clone_that_lacks_what_the_comparison_needs_says_so_and_fetches_nothing() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let origin = repository(&path, "origin");
+    git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+    let url = format!("file://{}", origin.display());
+    let beside = path.0.parent().unwrap();
+    git(beside, &["clone", "--quiet", "--filter=blob:none", "--no-checkout", &url, "partial"]);
+    let partial = std::fs::canonicalize(beside.join("partial")).unwrap();
+    let held = git(&partial, &["count-objects", "-v"]);
+    let mut client = Client::join(&path.0).await;
+    let thread = start(&mut client, &partial, None).await;
+
+    let reason = diff(&mut client, thread.id).await.unwrap_err();
+
+    let said = "the repository is a partial clone, or borrows objects from one, and lacks content the comparison \
+                needs; Null Code fetches nothing for a diff";
+    assert_eq!(reason, said);
+    assert_eq!(git(&partial, &["count-objects", "-v"]), held, "the clone fetched");
+}
+
 /// The change of a file that would be longer than the daemon sends of one, 256 KiB, as sent, is not shown, though the
 /// file is shorter than that: each line added gains a `+`, and each byte that is not UTF-8 is sent as three.
 #[tokio::test]

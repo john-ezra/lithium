@@ -34,7 +34,7 @@
 //! daemon reads it, as any file may while it is read; what is read is then what is at that path below the top, never
 //! anything outside it, and it may be a file Git ignores.
 
-use super::{Bounds, Deadline, Git, Printed, Purpose, refused};
+use super::{Bounds, COUNTED_OBJECTS, Deadline, Git, OWN_OBJECTS, Printed, Purpose, promised, refused};
 use nullcode_protocol::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
@@ -328,7 +328,12 @@ impl<'a> Reader<'a> {
         command.envs(numbered(0, &unset_filters(&filters)));
         let tracked = self.run(command, LONGEST).await?;
         if tracked.code != Some(0) && !tracked.cut {
-            return Err(refused(&tracked.stderr, "Git cannot tell what changed"));
+            return Err(match self.is_partial().await {
+                true => "the repository is a partial clone, or borrows objects from one, and lacks content the \
+                         comparison needs; Null Code fetches nothing for a diff"
+                    .to_owned(),
+                false => refused(&tracked.stderr, "Git cannot tell what changed"),
+            });
         }
         if !self.filters().await?.is_subset(&filters) {
             return Err("the Git settings named a new filter while the daemon read what changed, which Git may have \
@@ -336,6 +341,17 @@ impl<'a> Reader<'a> {
                 .to_owned());
         }
         Ok(tracked)
+    }
+
+    /// Whether the repository may lack what a partial clone has yet to fetch, as [`promised`] tells.
+    async fn is_partial(&self) -> bool {
+        let said = |printed: Printed| {
+            let said = String::from_utf8_lossy(&printed.stdout);
+            (printed.code == Some(0) && !printed.cut).then(|| said.strip_suffix('\n').unwrap_or(&said).to_owned())
+        };
+        let own = self.read(&OWN_OBJECTS, SAID).await.ok().and_then(said);
+        let counted = self.read(&COUNTED_OBJECTS, SAID).await.ok().and_then(said);
+        promised(own.as_deref(), counted.as_deref())
     }
 
     /// The names of the filters the settings name.
