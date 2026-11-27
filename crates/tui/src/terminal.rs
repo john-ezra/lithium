@@ -18,6 +18,8 @@ use nullcode_protocol::{Bytes, ClientMessage, TerminalEvent, TerminalId, Termina
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::widget::{EmbeddedTerminalOptions, TerminalData};
+use std::cell::Cell;
+use std::rc::Rc;
 
 /// What the terminal shown hands its programs, for the screen to send the daemon: what is typed, or a `reply` to
 /// what they asked of the terminal.
@@ -28,7 +30,9 @@ pub struct Typed {
 }
 
 /// The most keys kept while the terminal opens, to hand it once it has: more than anyone types in the moment it takes,
-/// and few enough that holding them costs nothing. Keys beyond them are dropped.
+/// and few enough that holding them costs nothing. A paste counts as a key for each of its characters, as typing it
+/// would. What does not fit is dropped, and everything after it, so that a key meant to follow it, such as enter, never
+/// acts on what came before it alone.
 const KEYS_WHILE_OPENING: usize = 256;
 
 /// What a terminal's emulator is written first, to take the daemon's screen of it as a fresh terminal would: a full
@@ -72,8 +76,8 @@ struct Shown {
 }
 
 enum Stage {
-    /// Asked of the daemon, which has yet to send it, with the keys pressed meanwhile, in order, to hand it once it has.
-    Opening(Vec<KeyEvent>),
+    /// Asked of the daemon, which has yet to send it, with what was typed meanwhile, to hand it once it has.
+    Opening(Held),
     Running,
     /// Followed again on a new connection, which has yet to send it; it shows as it was last drawn until then.
     Following,
@@ -85,6 +89,32 @@ enum Stage {
     },
     /// No terminal could be opened, for this reason, in words for the user.
     Failed(String),
+}
+
+/// What was typed while the terminal opens, in order, as far as [`KEYS_WHILE_OPENING`] allows.
+#[derive(Default)]
+struct Held {
+    typed: Vec<Typing>,
+    /// How many keys what is held counts as; at the most, once something did not fit.
+    count: usize,
+}
+
+enum Typing {
+    Key(KeyEvent),
+    Paste(String),
+}
+
+impl Held {
+    /// Keeps `typing`, which counts as `count` keys, if it fits, and else nothing from now on.
+    fn keep(&mut self, typing: Typing, count: usize) {
+        match self.count.checked_add(count).filter(|&count| count <= KEYS_WHILE_OPENING) {
+            Some(count) => {
+                self.typed.push(typing);
+                self.count = count;
+            }
+            None => self.count = KEYS_WHILE_OPENING + 1,
+        }
+    }
 }
 
 /// The room this interface has for a terminal: every row of the app but the bar's.
@@ -115,7 +145,7 @@ impl TerminalPage {
     /// if none runs.
     pub fn open(&mut self, app: &App, thread: ThreadId) -> ClientMessage {
         let (room, following) = (room(app), self.following());
-        let stage = Stage::Opening(Vec::new());
+        let stage = Stage::Opening(Held::default());
         self.shown = Some(Shown { thread, following, terminal: None, emulator: None, stage, room });
         self.area.clear();
         self.area.add(&self.said);
@@ -153,13 +183,19 @@ impl TerminalPage {
         }
     }
 
-    /// Keeps `key`, pressed while the terminal opens, to hand it once it has, and says whether it did.
+    /// Keeps `key`, pressed while the terminal opens, to hand it once it has, and says whether it was opening.
     pub fn key(&mut self, key: &KeyEvent) -> bool {
-        let Some(Shown { stage: Stage::Opening(keys), .. }) = &mut self.shown else { return false };
-        if keys.len() < KEYS_WHILE_OPENING {
-            keys.push(*key);
-        }
+        let Some(Shown { stage: Stage::Opening(held), .. }) = &mut self.shown else { return false };
+        held.keep(Typing::Key(*key), 1);
         true
+    }
+
+    /// Keeps `text`, pasted while the terminal opens, to hand it once it has. A paste once it runs goes to the
+    /// emulator, which hands it on.
+    pub fn paste(&mut self, text: &str) {
+        if let Some(Shown { stage: Stage::Opening(held), .. }) = &mut self.shown {
+            held.keep(Typing::Paste(text.to_owned()), text.chars().count());
+        }
     }
 
     /// Whether `typed` is for the terminal shown while it runs, which is the only time anything typed reaches it.
@@ -203,9 +239,13 @@ impl TerminalPage {
                 emulator.write(&screen.0);
                 // Focusing what has focus already changes nothing, and tells the programs nothing.
                 emulator.focus();
-                if let Stage::Opening(keys) = std::mem::replace(&mut shown.stage, Stage::Running) {
-                    for key in keys {
-                        let typed = Typed { thread: shown.thread, bytes: emulator.encode_key(&key), reply: false };
+                if let Stage::Opening(held) = std::mem::replace(&mut shown.stage, Stage::Running) {
+                    for typing in held.typed {
+                        let bytes = match typing {
+                            Typing::Key(key) => emulator.encode_key(&key),
+                            Typing::Paste(text) => emulator.encode_paste(&text),
+                        };
+                        let typed = Typed { thread: shown.thread, bytes, reply: false };
                         // Fails only once the app has ended, when nothing typed has anywhere to go.
                         let _ = self.proxy.send(typed);
                     }
@@ -287,19 +327,22 @@ fn emulator(app: &App, proxy: &AppProxy, thread: ThreadId, size: TerminalSize) -
     let options = EmbeddedTerminalOptions { cols: size.cols, rows: size.rows, ..EmbeddedTerminalOptions::default() };
     let emulator = TerminalView::with_options(app, options).shrink(0.0);
     fit(&emulator, size);
-    let proxy = proxy.clone();
+    // Whether the emulator was last told it has focus. It hands on its report of a change of focus, as programs ask a
+    // terminal for, as input, as it does a key or a paste, once the change is made and before it tells of it, so what
+    // it hands on while its focus is not what it was last told is that report, and all else it hands on as input is
+    // typing.
+    let told = Rc::new(Cell::new(false));
+    emulator.on_focus({
+        let told = told.clone();
+        move |_, focused| told.set(focused)
+    });
+    let (proxy, seen) = (proxy.clone(), emulator.downgrade());
     emulator.on_data(move |_, bytes, source| {
-        let reply = source == TerminalData::Response || is_focus_report(bytes);
+        let reporting_focus = seen.upgrade().is_some_and(|emulator| emulator.is_focused() != told.get());
+        let reply = source == TerminalData::Response || reporting_focus;
         // Fails only once the app has ended, when nothing typed has anywhere to go.
         let _ = proxy.send(Typed { thread, bytes: bytes.to_vec(), reply });
     })
-}
-
-/// Whether `bytes` are the emulator's report that it gained or lost focus, as programs ask a terminal for: xterm's
-/// `CSI I` and `CSI O`, which it hands on as input, as it does what is typed. No key is encoded so, and only a paste of
-/// those very bytes, with bracketed paste off, could be taken for one.
-fn is_focus_report(bytes: &[u8]) -> bool {
-    matches!(bytes, b"\x1b[I" | b"\x1b[O")
 }
 
 /// Has `emulator` draw at `size` from now on, from the output that follows, and take up that much of the page.
@@ -798,6 +841,57 @@ mod tests {
         settled(&app);
 
         assert_eq!(typed(&sent), [(b"one two".to_vec(), false), (b"\x1b[200~three\x1b[201~".to_vec(), false)]);
+    }
+
+    /// A paste is typing, whatever it holds: one of what the emulator reports a change of focus with goes to the
+    /// terminal as typed, as the emulator gives a paste with bracketed paste off, not as a reply.
+    #[test]
+    fn a_paste_of_what_a_focus_report_is_made_of_is_typing() {
+        let (app, sent) = opened(100, 30);
+
+        app.paste("\x1b[I");
+        settled(&app);
+
+        let typed = typed(&sent);
+        assert!(matches!(&typed[..], [(_, false)]), "{typed:?}");
+    }
+
+    /// Pastes made while the terminal opens are kept with the keys, in the order they came, and reach it once it
+    /// has, as its programs asked by then, here between the marks of a bracketed paste.
+    #[test]
+    fn pastes_made_while_the_terminal_opens_reach_it_with_the_keys_in_order() {
+        let (app, sent) = showing(100, 30, earlier());
+
+        app.press("ctrl+]");
+        app.type_text("a");
+        app.paste("one two");
+        app.press("enter");
+        settled(&app);
+        terminal(&app, 1, screen(TerminalSize { cols: 100, rows: 29 }, b"\x1b[?2004h$ "));
+        settled(&app);
+        settled(&app);
+
+        let pasted = b"\x1b[200~one two\x1b[201~".to_vec();
+        assert_eq!(typed(&sent), [(b"a".to_vec(), false), (pasted, false), (b"\r".to_vec(), false)]);
+    }
+
+    /// What is kept while the terminal opens is bounded, a paste counting as its characters would typed one by one;
+    /// what does not fit is dropped, and so is everything after it, so that a key meant to follow it, such as enter,
+    /// never acts on what was kept before it.
+    #[test]
+    fn what_does_not_fit_while_the_terminal_opens_is_dropped_with_everything_after_it() {
+        let (app, sent) = showing(100, 30, earlier());
+
+        app.press("ctrl+]");
+        app.paste(&"x".repeat(super::KEYS_WHILE_OPENING - 1));
+        app.paste("yz");
+        app.press("enter");
+        settled(&app);
+        terminal(&app, 1, screen(TerminalSize { cols: 100, rows: 29 }, b"$ "));
+        settled(&app);
+        settled(&app);
+
+        assert_eq!(typed(&sent), [("x".repeat(super::KEYS_WHILE_OPENING - 1).into_bytes(), false)]);
     }
 
     /// A new thread has no folder on the daemon yet, and so no terminal.

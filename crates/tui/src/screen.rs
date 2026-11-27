@@ -239,6 +239,16 @@ pub fn build(
         let screen = screen.clone();
         move |cx, _, _| screen.borrow_mut().redraw(cx.app())
     });
+    // Reached by every paste, after the widget with focus, if one has it; while the terminal opens, none has.
+    app.on_paste({
+        let screen = screen.clone();
+        move |_, text| {
+            let mut screen = screen.borrow_mut();
+            if matches!(screen.over, Some(Over::Terminal)) {
+                screen.terminal.paste(text);
+            }
+        }
+    });
     app.on_key_capture({
         let screen = screen.clone();
         move |cx, key| {
