@@ -728,11 +728,12 @@ impl Screen {
         Some((left, right.map(|form| form.0.clone()).unwrap_or_default()))
     }
 
-    /// Has the session row say again what it says of the limits, as time has aged it, if the page has room for the
-    /// row and what it would say has changed: the rest of the page is left as it is, unless the row comes to say
-    /// something where it said nothing, or the other way round, which changes the rows the page shares out.
+    /// Has the session row say again what it says of the limits, as time has aged it, if nothing covers the page, the
+    /// page has room for the row, and what it would say has changed: the rest of the page is left as it is, unless the
+    /// row comes to say something where it said nothing, or the other way round, which changes the rows the page shares
+    /// out. A page uncovered is drawn again whole, the row with it.
     fn age(&self, app: &App) {
-        if self.list.view.is_visible() || !self.session_room.get() {
+        if self.over.is_some() || !self.session_room.get() {
             return;
         }
         let width = usize::from(app.size().0);
@@ -3214,6 +3215,36 @@ mod tests {
         let row = settled(&app).lines().nth(1).unwrap().to_owned();
         // The row's margin.
         assert!(row.ends_with("limits: not yet known") && row.chars().count() == 59, "not at the row's end: {row:?}");
+    }
+
+    /// The clock leaves a page the changes cover as it is, though what the session row under them says has aged; the
+    /// row says it once it shows again.
+    #[test]
+    fn the_session_row_ages_under_the_changes_unseen_and_shows_its_age_once_uncovered() {
+        let limits = Limits::Heard { windows: vec![heard(300, 12, 2 * 3600 + 900)] };
+        let (app, sent) = showing(100, 10, in_session(claude_settings(), limits));
+        app.press("ctrl+o");
+        settled(&app);
+        let request = sent.borrow().iter().rev().find_map(|message| match message {
+            ClientMessage::Diff { request, .. } => Some(*request),
+            _ => None,
+        });
+        let diff = nullcode_protocol::Diff {
+            since: nullcode_protocol::Since::Started("abc1234".to_owned()),
+            files: Vec::new(),
+            cut: Vec::new(),
+        };
+        app.proxy().send(DaemonMessage::Diff { thread: THREAD, request: request.unwrap(), diff }).unwrap();
+        let covered = settled(&app);
+        set_now(EPOCH + 2 * 3600 + 900);
+        app.advance(AGES_EVERY);
+        let aged = settled(&app);
+        app.press("escape");
+        let uncovered = settled(&app);
+        set_now(EPOCH);
+
+        assert_eq!(aged, covered);
+        assert_eq!(rows(&uncovered)[1], "claude-fable-5-2 · accept edits 5h has reset (2h ago)", "{uncovered}");
     }
 
     /// A limit says how old it is once that matters, and when its window resets, as time passes; once a window has

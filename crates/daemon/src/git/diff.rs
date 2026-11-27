@@ -120,8 +120,9 @@ pub(super) struct Comparing {
 
 impl Comparing {
     /// Done in the child of the daemon that is to run the `git`, before it does: starts it in the top, if it is held,
-    /// and then as [`start_nothing`] says. Every step is a system call, which takes no lock and allocates nothing, as a
-    /// child of a program with threads may do alone before it starts another.
+    /// and then as [`start_nothing`] says. Nothing it does allocates, and every step but the try on macOS is a system
+    /// call alone, which takes no lock, as a child of a program with threads may do before it starts another; that try
+    /// is safe as [`try_a_start`] says.
     pub(super) fn set_up(self) -> io::Result<()> {
         // SAFETY: fchdir changes only the process's folder; the top is held open as long as the reader that runs the
         // `git`.
@@ -523,9 +524,16 @@ fn start_nothing(tries: Try) -> io::Result<()> {
 fn try_a_start() -> io::Result<Tried> {
     // By the system call alone on Linux, so that no handler the C library runs at a fork takes a lock.
     #[cfg(target_os = "linux")]
-    // SAFETY: the new process has a copy of this one's memory and only exits; no argument is a pointer.
-    let started = unsafe { libc::syscall(libc::SYS_clone, libc::c_long::from(libc::SIGCHLD), 0, 0, 0, 0) };
-    // In a child with one thread, whose handlers take only locks no other thread can hold.
+    let started = {
+        // The flags, then no new stack, no places for the thread ids, and no thread storage, each as wide as the call
+        // takes it.
+        let (flags, none) = (libc::c_long::from(libc::SIGCHLD), std::ptr::null_mut::<libc::c_void>());
+        // SAFETY: the new process has a copy of this one's memory and only exits.
+        unsafe { libc::syscall(libc::SYS_clone, flags, none, none, none, none) }
+    };
+    // By the C library's fork elsewhere, which runs the handlers the system's libraries set for a fork, and they take
+    // locks. That is safe in this child: it has one thread, and was itself made by the C library's fork, whose handlers
+    // left each of those locks free in it, so no lock a handler takes is held by a thread that is not there.
     #[cfg(not(target_os = "linux"))]
     // SAFETY: the new process only exits.
     let started = libc::c_long::from(unsafe { libc::fork() });
