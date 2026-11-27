@@ -293,9 +293,10 @@ struct Making {
     /// The branch, which no branch had before, and the commit the start puts it at.
     branch: String,
     commit: String,
-    /// The folders that hold the worktree's and Git's record of it that were not there before the start, innermost
-    /// first, each to take away once it is empty again: the repository's for its records, which Git makes, and the
-    /// daemon's for the repository's worktrees, which [`reserve`] makes.
+    /// The folders that hold the worktree's and Git's record of it, innermost first, each to take away once it is
+    /// empty: the repository's for its records, which Git makes, if it was not there before the start; and the
+    /// daemon's for the repository's worktrees, whoever made it, since it is the daemon's own and nothing but those
+    /// worktrees is ever in it.
     holders: Vec<PathBuf>,
     /// The names of the records Git kept of the repository's worktrees before the start ran it.
     records: Vec<OsString>,
@@ -433,7 +434,7 @@ impl Git {
             &folder_name(&repository_name(&repository), "repository"),
             &folder_name(&branch, "worktree"),
         )?;
-        let holders = records.into_iter().chain(holder).collect();
+        let holders = records.into_iter().chain([holder]).collect();
         let records = record_names(&real);
         let made = Making { repository: real, directory, identity, branch, commit, holders, records };
         let Some(path) = made.directory.to_str().map(str::to_owned) else {
@@ -484,10 +485,10 @@ impl Git {
 
     /// `why` a start failed, once what it `made` is taken away, with what is left of it, each named whole, if not all
     /// of it can be: the worktree's folder, if it is still the one the start made; then Git's record of the worktree,
-    /// or what Git began of one, which is only said, since nothing in it says whose it is; then the folders made to
-    /// hold those, once they are empty; then the branch, if it still points where the start put it. The record and the
-    /// branch each go only once all before them has, so that nothing left is Git's record of, or the branch of, a
-    /// worktree that is gone. A `git` of it not done by [`UNDO_LIMIT`] from when it began is ended then, and what it
+    /// or what Git began of one, which is only said, since nothing in it says whose it is; then the folders that
+    /// hold those, once they are empty, as [`Making`] says which; then the branch, if it still points where the start
+    /// put it. The record and the branch each go only once all before them has, so that nothing left is Git's record
+    /// of, or the branch of, a worktree that is gone. A `git` of it not done by [`UNDO_LIMIT`] from when it began is ended then, and what it
     /// was to take away is said to be left.
     async fn take_away(&self, made: &Making, why: String) -> String {
         let until = Instant::now() + UNDO_LIMIT;
@@ -516,7 +517,7 @@ impl Git {
             }
             Err(()) => left.push(format!("whatever Git keeps of the worktree in {}", records.display())),
         }
-        // Each goes only once nothing is in it, which is all that is left of what the start made in it.
+        // Each goes only once nothing is in it, so that what another worktree of the repository needs stays.
         for holder in &made.holders {
             match std::fs::remove_dir(holder) {
                 Err(error) if !matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty) => {
@@ -922,27 +923,28 @@ fn lexically(path: &Path) -> PathBuf {
     read
 }
 
-/// A folder made for a worktree, with its device and inode, and the folder that holds it if that was made for it.
+/// A folder made for a worktree, with its device and inode, and the folder that holds it.
 struct Reserved {
     directory: PathBuf,
     identity: (u64, u64),
-    holder: Option<PathBuf>,
+    holder: PathBuf,
 }
 
 /// A new, empty folder for a worktree in the folder `repository` of `worktrees`, named `name`, or `name` and the lowest
 /// number from 2 that no folder there has; named with every link resolved, with its device and inode, and with the
-/// folder `repository` if this made it. Each folder in `worktrees` is made here and reached through no link, so the
-/// worktree's folder is in `worktrees` whatever has been put there.
+/// folder `repository`. Each folder in `worktrees` is made here and reached through no link, so the worktree's folder
+/// is in `worktrees` whatever has been put there. A folder `repository` that is empty when this fails, made here or
+/// not, is taken away, as a start that makes nothing leaves nothing.
 fn reserve(worktrees: &Path, repository: &str, name: &str) -> Result<Reserved, String> {
     let cannot = |error: io::Error| format!("the daemon cannot make a folder for the worktree: {error}");
     std::fs::create_dir_all(worktrees).map_err(cannot)?;
     let parent = std::fs::canonicalize(worktrees).map_err(cannot)?.join(repository);
     loop {
-        let made = match std::fs::create_dir(&parent) {
-            Ok(()) => Some(parent.clone()),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => None,
-            Err(error) => return Err(cannot(error)),
-        };
+        if let Err(error) = std::fs::create_dir(&parent)
+            && error.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(cannot(error));
+        }
         if std::fs::symlink_metadata(&parent).map_err(cannot)?.file_type().is_symlink() {
             return Err(format!(
                 "{} is a link, and the daemon makes a worktree only in a folder of its own",
@@ -952,10 +954,11 @@ fn reserve(worktrees: &Path, repository: &str, name: &str) -> Result<Reserved, S
         match reserve_in(&parent, name) {
             // Taken away, empty, by a start in another repository of the same name as this looked: made again.
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            reserved => {
-                let (directory, identity) = reserved.map_err(cannot)?;
-                return Ok(Reserved { directory, identity, holder: made });
+            Err(error) => {
+                let _ = std::fs::remove_dir(&parent);
+                return Err(cannot(error));
             }
+            Ok((directory, identity)) => return Ok(Reserved { directory, identity, holder: parent }),
         }
     }
 }
@@ -1594,7 +1597,7 @@ mod tests {
             identity: reserved.identity,
             branch: "nullcode-1".to_owned(),
             commit: commit.clone(),
-            holders: reserved.holder.into_iter().collect(),
+            holders: vec![reserved.holder],
         };
         git(repository, &["branch", "nullcode-1", &commit]);
         (made, real.join("worktrees"))

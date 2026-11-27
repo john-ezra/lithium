@@ -161,7 +161,8 @@ async fn until_on(client: &mut Client, thread: &mut Thread, head: Option<Head>) 
     client.follow_until(thread, |thread| thread.head == head).await;
 }
 
-/// What each part of the daemon's state holds: its threads' files, and the folders made for worktrees.
+/// What each part of the daemon's state holds: its threads' files, and the folders made for worktrees, with a
+/// repository's folder that holds none as its name and `/`.
 fn kept(path: &SocketPath) -> (Vec<String>, Vec<String>) {
     let names = |folder: PathBuf| -> Vec<String> {
         let mut names: Vec<String> = match std::fs::read_dir(folder) {
@@ -172,8 +173,9 @@ fn kept(path: &SocketPath) -> (Vec<String>, Vec<String>) {
         names
     };
     let worktrees = path.state().join("worktrees");
-    let made = names(worktrees.clone()).into_iter().flat_map(|repository| {
-        names(worktrees.join(&repository)).into_iter().map(move |name| format!("{repository}/{name}"))
+    let made = names(worktrees.clone()).into_iter().flat_map(|repository| match names(worktrees.join(&repository)) {
+        held if held.is_empty() => vec![format!("{repository}/")],
+        held => held.into_iter().map(|name| format!("{repository}/{name}")).collect(),
     });
     (names(path.state().join("threads")), made.collect())
 }
@@ -830,6 +832,25 @@ async fn a_start_whose_checkout_hook_fails_is_refused_and_takes_away_all_it_made
     assert_eq!(git(&project, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
     let records = std::fs::read_dir(project.join(".git/worktrees")).map_or(0, Iterator::count);
     assert_eq!(records, 0, "Git's record of the worktree is left");
+}
+
+/// A refused start leaves the folder that holds a repository's worktrees in the state directory only while a worktree
+/// is in it, even one an earlier start made, whose worktree the user has since removed with Git.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_start_leaves_no_empty_folder_for_the_repositorys_worktrees_whoever_made_it() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    let mut client = Client::join(&path.0).await;
+    let earlier = start_in_worktree(&mut client, &project, None).await;
+    git(&project, &["worktree", "remove", &earlier.folder]);
+    assert_eq!(kept(&path).1, ["project/"]);
+    hook(&path, &project, "post-checkout", "exit 1");
+
+    let reason = refused(&mut client, &project, None).await;
+
+    assert!(reason.starts_with("Git would not make the worktree"), "{reason}");
+    assert_eq!(kept(&path).1, Vec::<String>::new(), "the repository's empty folder is left");
 }
 
 /// A start that cannot take away all it made says what is left, and where, in the reason it was refused.
