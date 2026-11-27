@@ -365,10 +365,16 @@ fn converse_with_claude(
         file.answer(&mut terminal, answer, |thread| answered(thread) == turn)?;
         file.wait_until("the end of its turn", |thread| turns_ended(thread) == turn)?;
     }
-    // The stand-in's other model, the second it lists, chosen as the user chooses it, for the next turn.
+    // The stand-in's own model, the first it lists and the one under the cursor, which it refuses to be set to, and
+    // then its other model, the second, chosen as the user chooses it, for the next turn.
     let (other, other_said) = (MODELS[1].0, MODELS[1].3);
     terminal.type_keys(CONTROL_P).map_err(|error| format!("cannot type into the interface: {error}"))?;
     terminal.wait_for(MODELS[1].2, WAIT)?;
+    terminal.type_keys(ENTER).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    file.wait_until("the model refused", |thread| refused(thread, MODELS[0].0))?;
+    terminal.type_keys(CONTROL_P).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    // Drawn again over what it was drawn over before, a row of several words may come only in pieces, so one word.
+    terminal.wait_for(MODELS[1].1, WAIT)?;
     terminal.type_keys(DOWN_ENTER).map_err(|error| format!("cannot type into the interface: {error}"))?;
     file.wait_until("the model chosen", |thread| picked(thread, other, Stands::Waiting))?;
     send(&mut terminal, WAIT_TO_BE_INTERRUPTED)?;
@@ -410,8 +416,8 @@ fn converse_with_claude(
     if !file.read().is_ok_and(|thread| on_other(&thread)) {
         return Err(format!("the daemon started again does not run the thread on the model chosen, {other_said}"));
     }
-    // What the stand-in says of its account, in its answer to `initialize` and beside the model chosen, reaches
-    // neither the thread's file, nor the daemon's output, nor what either interface drew.
+    // What the stand-in says of its account, in its answer to `initialize`, beside the model chosen, and in refusing
+    // its own, reaches neither the thread's file, nor the daemon's output, nor what either interface drew.
     let held = std::fs::read(&kept).map_err(|error| format!("cannot read {}: {error}", kept.display()))?;
     let logged = std::fs::read(log).map_err(|error| format!("cannot read the daemon's log: {error}"))?;
     let marked = |bytes: &[u8]| bytes.windows(MARK.len()).any(|window| window == MARK.as_bytes());
@@ -432,10 +438,11 @@ fn converse_with_claude(
 
 /// What the interface quits on and shows the list by, and the keys that allow a request, deny it, and interrupt a
 /// turn, that choose, on a new thread's page, to start it in a new worktree, and that show what a thread may run on,
-/// and there choose the second model listed.
+/// and there choose the model under the cursor or the second model listed.
 const CONTROL_C: &[u8] = b"\x03";
 const CONTROL_P: &[u8] = b"\x10";
 const DOWN_ENTER: &[u8] = b"\x1b[B\r";
+const ENTER: &[u8] = b"\r";
 const CONTROL_G: &[u8] = b"\x07";
 const CONTROL_T: &[u8] = b"\x14";
 const CONTROL_Y: &[u8] = b"\x19";
@@ -465,6 +472,15 @@ fn asks(thread: &Thread) -> bool {
 /// `stands`.
 fn picked(thread: &Thread, model: &str, stands: Stands) -> bool {
     thread.chosen.model.as_ref().is_some_and(|pick| pick.choice.id == model && pick.stands == stands)
+}
+
+/// Whether the user's last choice of a model for `thread` is `model`, which was refused.
+fn refused(thread: &Thread, model: &str) -> bool {
+    thread
+        .chosen
+        .model
+        .as_ref()
+        .is_some_and(|pick| pick.choice.id == model && matches!(pick.stands, Stands::Refused { .. }))
 }
 
 /// Whether the agent's program says `thread` runs on `model`.

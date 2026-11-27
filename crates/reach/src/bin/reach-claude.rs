@@ -7,8 +7,8 @@
 //! `init` that begins a turn and names the message it takes up, and ends with the result that names the message it
 //! answers, and the `init` says the model and the permission mode the turn runs on. It answers the SDK's `initialize`
 //! with the models it lists, and with an account it is signed in to, marked with [`MARK`], beside one of them too; it
-//! takes a model or a mode it is started on, or set to between turns, as Claude Code does; and it ends when its input
-//! does. Anything else the SDK sends, or anything it sends in another shape than Claude Code takes, ends it failing,
+//! takes a model or a mode it is started on, or set to between turns, as Claude Code does, but for its own model, the
+//! first it lists, which it refuses to be set to in words that name the account; and it ends when its input does. Anything else the SDK sends, or anything it sends in another shape than Claude Code takes, ends it failing,
 //! so that the turn, and the check, fail.
 
 use std::process::ExitCode;
@@ -144,10 +144,16 @@ impl StandIn {
     }
 
     /// Answers a request the SDK makes between turns: its `initialize`, or the user's change of the model or the
-    /// permission mode, which the stand-in takes for the turns after it.
+    /// permission mode, which the stand-in takes for the turns after it, or refuses, for its own model, as an error of
+    /// Claude Code's may, in words that name the account.
     fn between(&mut self, request: &Value) -> Result<(), String> {
         let asked = &request["request"];
         match (subtype_of(request), asked["model"].as_str(), asked["mode"].as_str()) {
+            (Some("set_model"), Some(model), _) if model == MODELS[0].0 => self.write(json!({
+                "type": "control_response",
+                "response": {"subtype": "error", "request_id": request["request_id"],
+                    "error": format!("{model} is not available to {MARK} ({MARK}@example.com)")},
+            })),
             (Some("set_model"), Some(model), _) if MODELS.iter().any(|(value, ..)| *value == model) => {
                 self.model = model.to_owned();
                 self.done(request)
