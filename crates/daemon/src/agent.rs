@@ -336,3 +336,32 @@ impl Turn {
         self.record.end_turn();
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::store::tests::TestDirectory;
+    use crate::thread::Thread;
+    use tokio::sync::broadcast;
+    use tokio::time::{Duration, Instant};
+
+    /// The conversation of a new thread whose agent is `agent`, working in `/`, once it has answered the message
+    /// "First", as the kind and text of each item, and how long the turn took; or `None` if it took longer than
+    /// `within`.
+    pub(crate) async fn answered_within(
+        agent: Box<dyn Agent>,
+        within: Duration,
+    ) -> Option<(Vec<(ItemKind, String)>, Duration)> {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let thread =
+            Thread::start(store.create("test", "/", None).unwrap(), store.clone(), agent, broadcast::channel(1).0);
+        let (_, mut events) = thread.subscribe();
+        let sent = Instant::now();
+        thread.send("First".to_owned());
+        let answered = async { while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {} };
+        tokio::time::timeout(within, answered).await.ok()?;
+        let items = thread.subscribe().0.items.into_iter().map(|item| (item.kind, item.text)).collect();
+        Some((items, sent.elapsed()))
+    }
+}

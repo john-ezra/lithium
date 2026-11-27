@@ -29,6 +29,23 @@ const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// The most of the end of an adapter's stderr the daemon keeps, to say why the adapter failed.
 const STDERR_KEPT: usize = 2048;
 
+/// How long a program has to give an answer it owes the daemon at once, such as to a request that begins a session
+/// with it or hands it a message, before the daemon gives up on the answer and stops the program. Such an answer comes
+/// before any of the model's work: Codex gives each within tens of milliseconds in its recordings, and starts the
+/// user's MCP servers only after answering.
+pub(crate) const ANSWER_WITHIN: Duration = Duration::from_secs(60);
+
+/// What an adapter wrote next, as [`Adapter::awaiting`] reads it.
+pub(crate) enum Awaited {
+    Line(String),
+    /// A line that is not UTF-8, which may have held the answer awaited.
+    Unreadable,
+    /// The output has ended, or can no longer be read.
+    Ended,
+    /// The answer awaited was due, and nothing came by then.
+    Late,
+}
+
 /// What an adapter writes, read a line at a time.
 struct Output {
     reader: BufReader<Box<dyn AsyncRead + Send + Unpin>>,
@@ -353,6 +370,25 @@ impl Adapter {
         }
     }
 
+    /// The next line the adapter writes. While the daemon awaits an answer the adapter owes it at once, due by
+    /// `answer_due`, a line that is not UTF-8 may have held the answer, and so is [`Awaited::Unreadable`], and nothing
+    /// by then is [`Awaited::Late`]; while none is awaited, such a line is passed over, as [`line`](Self::line) passes
+    /// it. Dropped before it returns, it has read nothing.
+    pub(crate) async fn awaiting(&mut self, answer_due: Option<Instant>) -> Awaited {
+        let Some(due) = answer_due else {
+            return match self.line().await {
+                Ok(Some(line)) => Awaited::Line(line),
+                Ok(None) | Err(_) => Awaited::Ended,
+            };
+        };
+        match tokio::time::timeout_at(due, self.line_or_skipped()).await {
+            Err(_) => Awaited::Late,
+            Ok(Ok(Some(line))) => Awaited::Line(line),
+            Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => Awaited::Unreadable,
+            Ok(Ok(None) | Err(_)) => Awaited::Ended,
+        }
+    }
+
     /// The next line the adapter wrote, which [`line`](Self::line) still returns, or `None` as `line` would return it.
     pub(crate) async fn peek(&mut self) -> io::Result<Option<&str>> {
         if self.unread.is_empty() {
@@ -642,6 +678,35 @@ mod tests {
 
         assert!(written_out.is_ok(), "{written_out:?}");
         assert_eq!(next.as_deref(), Some("three"));
+    }
+
+    /// While an answer is awaited, a line that is not UTF-8 may have been it, and nothing by the time it is due is no
+    /// answer; while none is, such a line is passed over, and the adapter is read for as long as it writes nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_line_that_is_not_utf8_or_none_at_all_is_no_answer_only_while_one_is_awaited() {
+        let (daemon_input, _input) = tokio::io::duplex(64);
+        let (mut output, daemon_output) = tokio::io::duplex(64);
+        let mut adapter = Adapter::from_pipes(daemon_input, daemon_output, "a test's adapter");
+        let due = || Some(Instant::now() + ANSWER_WITHIN);
+
+        output.write_all(b"\xff\none\n").await.unwrap();
+        let unreadable = adapter.awaiting(due()).await;
+        let answered = adapter.awaiting(due()).await;
+        let asked = Instant::now();
+        let late = adapter.awaiting(due()).await;
+        let waited = asked.elapsed();
+        output.write_all(b"\xfe\ntwo\n").await.unwrap();
+        let passed_over = adapter.awaiting(None).await;
+        let unawaited = tokio::time::timeout(ANSWER_WITHIN * 10, adapter.awaiting(None)).await;
+        drop(output);
+        let ended = adapter.awaiting(due()).await;
+
+        assert!(matches!(unreadable, Awaited::Unreadable));
+        assert!(matches!(answered, Awaited::Line(line) if line == "one"));
+        assert!(matches!(late, Awaited::Late) && waited == ANSWER_WITHIN, "{waited:?}");
+        assert!(matches!(passed_over, Awaited::Line(line) if line == "two"));
+        assert!(unawaited.is_err(), "reading ended though no answer was awaited");
+        assert!(matches!(ended, Awaited::Ended));
     }
 
     /// Writing out fails once the adapter has stopped reading, so that a message is known not to have been written whole.

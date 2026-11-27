@@ -8,8 +8,8 @@ mod rpc;
 mod translate;
 
 use crate::agent::{Agent, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
-use crate::child::Adapter;
 use crate::child::group::Groups;
+use crate::child::{ANSWER_WITHIN, Adapter, Awaited};
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
     CancelNotification, ContentBlock, ErrorCode, InitializeRequest, LoadSessionRequest, NewSessionRequest,
@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::process::Command;
+use tokio::time::Instant;
 use translate::{Key, Step, Translator};
 
 /// Starts an `agy acp`, or a stand-in for one, for a thread whose folder is given.
@@ -190,14 +191,17 @@ enum Unanswered {
     Stopped,
     /// The user interrupted the turn first.
     Interrupted,
-    /// `agy` wrote something that is not the protocol before it answered how it speaks the protocol.
+    /// `agy` wrote something that is not the protocol in place of the answer, which it may have been, or answered how
+    /// it speaks the protocol as the protocol does not say.
     Unfollowable,
+    /// No answer came within [`ANSWER_WITHIN`] of the call.
+    Late,
 }
 
 impl Connection {
-    /// Sends a call of `method`, and reads what `agy` writes until it answers, answering whatever it asks meanwhile,
-    /// since no turn is yet asking the user anything, and dropping what it tells, as the history a loaded session
-    /// replays, which the thread already shows.
+    /// Sends a call of `method`, and reads what `agy` writes until it answers, which it owes at once, answering
+    /// whatever it asks meanwhile, since no turn is yet asking the user anything, and dropping what it tells, as the
+    /// history a loaded session replays, which the thread already shows.
     async fn call(
         &mut self,
         method: &'static str,
@@ -206,25 +210,29 @@ impl Connection {
     ) -> Result<Box<RawValue>, Unanswered> {
         let (id, line) = self.calls.call(method, params);
         self.adapter.send(&line);
+        let due = Instant::now() + ANSWER_WITHIN;
         loop {
-            let line = tokio::select! {
-                line = read(&mut self.adapter) => line,
+            let awaited = tokio::select! {
+                awaited = self.adapter.awaiting(Some(due)) => awaited,
                 action = turn.from_user() => match action {
                     FromUser::Interrupt => return Err(Unanswered::Interrupted),
                     FromUser::Answer { .. } | FromUser::Reply { .. } => continue,
                 },
             };
-            let line = match line {
-                Read::Line(line) => line,
-                Read::NotUtf8 if method == "initialize" => return Err(Unanswered::Unfollowable),
-                Read::NotUtf8 => continue,
-                Read::Ended => return Err(Unanswered::Stopped),
+            let line = match awaited {
+                Awaited::Line(line) => line,
+                Awaited::Unreadable => return Err(Unanswered::Unfollowable),
+                Awaited::Ended => return Err(Unanswered::Stopped),
+                Awaited::Late => return Err(Unanswered::Late),
             };
             match self.calls.read(&line) {
                 Ok(Incoming::Answer { id: answered, outcome, .. }) if answered == id => {
                     return outcome.map_err(Unanswered::Refused);
                 }
-                Err(Unreadable) if method == "initialize" => return Err(Unanswered::Unfollowable),
+                Err(Unreadable) => {
+                    eprintln!("nullcoded: stopped an Antigravity that wrote a line that is not a JSON-RPC message");
+                    return Err(Unanswered::Unfollowable);
+                }
                 incoming => self.unasked(incoming),
             }
         }
@@ -407,6 +415,11 @@ impl AntigravityAgent {
             Unanswered::Stopped => connection.adapter.stopped(Some(NOT_SENT.to_owned())).await,
             Unanswered::Interrupted => INTERRUPTED.to_owned(),
             Unanswered::Unfollowable => UNFOLLOWABLE.to_owned(),
+            Unanswered::Late => format!(
+                "Antigravity did not answer for {} seconds as it started, so Null Code stopped it, and this message \
+                 was not sent.",
+                ANSWER_WITHIN.as_secs()
+            ),
         })
     }
 
@@ -622,5 +635,40 @@ impl Agent for AntigravityAgent {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::tests::answered_within;
+    use nullcode_protocol::ItemKind;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    /// `agy` owes at once the answer to each call made before the prompt, so one that has not come once it is due will
+    /// not come: the turn ends then, without waiting on the user, saying the message was not sent.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_agy_owes_that_has_not_come_when_due_ends_the_turn_before_the_message_is_sent() {
+        let antigravity = Antigravity::new(|_| {
+            let (daemon_input, input) = tokio::io::duplex(1 << 16);
+            let (mut output, daemon_output) = tokio::io::duplex(1 << 16);
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(input).lines();
+                let _initialize = lines.next_line().await;
+                let initialized = r#"{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}}"#;
+                output.write_all(format!("{initialized}\n").as_bytes()).await.unwrap();
+                while let Ok(Some(_)) = lines.next_line().await {}
+            });
+            Ok(Adapter::from_pipes(daemon_input, daemon_output, "Antigravity's agy"))
+        });
+        let agent = antigravity.agent(Path::new("/"), None);
+
+        let conversation = answered_within(Box::new(agent), ANSWER_WITHIN * 2).await;
+
+        let (items, took) = conversation.expect("the turn never ended");
+        let why = "Antigravity did not answer for 60 seconds as it started, so Null Code stopped it, and this message \
+                   was not sent.";
+        let expected = [(ItemKind::UserMessage, "First".to_owned()), (ItemKind::Failure, why.to_owned())];
+        assert_eq!((items, took), (expected.to_vec(), ANSWER_WITHIN));
     }
 }
