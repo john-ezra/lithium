@@ -26,7 +26,7 @@ pub enum Start {
 
 /// Fills `app` with the screen, showing `start`, and folders in `home`, the home directory, from a `~`. The screen then
 /// follows the [`DaemonMessage`]s and the [`Disconnected`] the app receives, and hands to `send` each message the user
-/// submits, each interrupt, each answer to a request, each thread the user opens, and each thread the user starts. It
+/// submits, each interrupt, each answer to a request, each thread the user opens, starts, or deletes. It
 /// follows the threads that come to it by [`DaemonMessage::Opened`], and the list that comes by
 /// [`DaemonMessage::List`], and asks for neither.
 pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(ClientMessage) + 'static) {
@@ -125,6 +125,12 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
                     screen.list.update(thread.clone());
                     screen.list_changed(app);
                 }
+                DaemonMessage::Unlisted { thread } => {
+                    screen.list.remove(*thread);
+                    screen.list_changed(app);
+                }
+                DaemonMessage::Deleted { .. } => drop(screen.opening.pop_front()),
+                DaemonMessage::Gone { thread } => screen.gone(app, *thread),
             }
         }
     });
@@ -211,6 +217,8 @@ enum Stage {
     Starting(String),
     /// The daemon would not start it, for this reason.
     Refused(String),
+    /// It shows in the place of a thread that was deleted, which it says until its first message is sent.
+    Deleted,
 }
 
 /// What the screen has asked the daemon to open, which it answers in the order asked.
@@ -219,6 +227,8 @@ enum Opening {
     Thread(ThreadId),
     /// The new thread shown, which the daemon is starting.
     Start,
+    /// A thread the user deleted, which the daemon answers by [`DaemonMessage::Deleted`].
+    Delete,
 }
 
 /// The thread shown, the others followed, the list, and the widgets that show them.
@@ -260,6 +270,9 @@ struct Screen {
 
 /// The most lines of the message box's text that show at once.
 const MESSAGE_LINES: u16 = 8;
+
+/// What a page says that shows in the place of a thread that was deleted.
+const DELETED: &str = "This conversation has been deleted. Enter starts a new thread here.";
 
 /// What the message box says to type while it is empty.
 const PLACEHOLDER: &str = "Message the agent";
@@ -361,6 +374,7 @@ impl Screen {
         self.status.set_text(status);
         let refusal = match &self.shown {
             Shown::New(New { stage: Stage::Refused(reason), .. }) => Some(format!("Cannot start the thread: {reason}")),
+            Shown::New(New { stage: Stage::Deleted, .. }) => Some(DELETED.to_owned()),
             _ => None,
         };
         let reachable = self.disconnected.is_none();
@@ -528,6 +542,10 @@ impl Screen {
                 self.show_page(app, Shown::New(New { agent, folder, stage: Stage::Typing }));
             }
             Some(Chosen::Back) => self.reveal(app),
+            Some(Chosen::Delete(id)) => {
+                self.opening.push_back(Opening::Delete);
+                (self.send)(ClientMessage::Delete { thread: id });
+            }
             None => {}
         }
         self.list_changed(app);
@@ -592,6 +610,26 @@ impl Screen {
                 self.list.refuse(reason);
             }
             Some(Opening::Thread(_)) | None => {}
+            Some(Opening::Delete) if self.disconnected.is_some() => {
+                self.list.tell("Cannot tell whether it was deleted: the daemon cannot be reached".to_owned());
+            }
+            Some(Opening::Delete) => self.list.tell(format!("Cannot delete it: {reason}")),
+        }
+        self.list_changed(app);
+    }
+
+    /// Lets go of the thread `id`, which has been deleted, so that the screen holds nothing of it. If it shows, its
+    /// page becomes a new thread where it worked, saying why, with whatever had been typed for it in the box.
+    fn gone(&mut self, app: &App, id: ThreadId) {
+        self.followed.remove(&id);
+        self.drafts.remove(&id);
+        if let Some(conversation) = self.conversation_of(id) {
+            let (agent, folder) = {
+                let conversation = conversation.borrow();
+                (conversation.thread().agent.clone(), conversation.thread().folder.clone())
+            };
+            self.body.clear();
+            self.shown = Shown::New(New { agent: Some(agent), folder, stage: Stage::Deleted });
         }
         self.list_changed(app);
     }
@@ -1330,5 +1368,76 @@ mod tests {
         assert_eq!(sent_at_once, [], "a key acted the moment it came on screen");
         let deny = ClientMessage::Answer { thread: THREAD, item: ItemId(4), answer: Answer::Deny };
         assert_eq!(sent.borrow()[..], [deny]);
+    }
+
+    /// A thread deleted while it shows, from this client or another, leaves nothing of its conversation on screen:
+    /// the page says it was deleted and becomes a new thread where it worked, keeping what was typed in its box,
+    /// which a message sent there starts.
+    #[test]
+    fn a_thread_deleted_while_it_shows_says_so_and_its_page_becomes_a_new_thread_where_it_worked() {
+        let (app, sent) = listing(80, 24, threads());
+        app.type_text("Typed for it");
+        app.proxy().send(DaemonMessage::Gone { thread: THREAD }).unwrap();
+        app.proxy().send(DaemonMessage::Unlisted { thread: THREAD }).unwrap();
+        let gone = settled(&app);
+        app.press("enter");
+        let sent_on_enter = sent.borrow().clone();
+        app.proxy().send(DaemonMessage::Opened { thread: Thread::new(ThreadId(5), "test", PROJECT) }).unwrap();
+        settled(&app);
+
+        assert_eq!(rows(&gone)[0], "new thread · ~/project · test idle", "{gone}");
+        assert_eq!(rows(&gone)[1], DELETED, "{gone}");
+        assert!(!gone.contains("Earlier"), "the deleted conversation still shows:\n{gone}");
+        assert!(gone.contains("│ Typed for it"), "what was typed for it left the box:\n{gone}");
+        assert_eq!(sent_on_enter, [start(Some("test"), PROJECT)]);
+        let send = ClientMessage::Send { thread: ThreadId(5), text: "Typed for it".to_owned() };
+        assert_eq!(*sent.borrow(), [start(Some("test"), PROJECT), send]);
+    }
+
+    /// A thread followed and not shown that is deleted is let go: going back to it asks the daemon for it, which no
+    /// longer has it, rather than show the conversation the screen held.
+    #[test]
+    fn a_thread_followed_and_not_shown_that_is_deleted_is_let_go() {
+        let (app, sent) = listing(80, 24, threads());
+        app.press("ctrl+t");
+        app.press("enter");
+        app.proxy().send(DaemonMessage::Opened { thread: notes(4) }).unwrap();
+        settled(&app);
+        app.proxy().send(DaemonMessage::Gone { thread: THREAD }).unwrap();
+        app.press("ctrl+t");
+        for _ in 0..2 {
+            app.press("down");
+        }
+        app.press("enter");
+        app.proxy().send(DaemonMessage::Refused { reason: "this daemon has no thread 1".to_owned() }).unwrap();
+        let refused = settled(&app);
+
+        let open = |id| ClientMessage::Open { thread: ThreadId(id) };
+        assert_eq!(*sent.borrow(), [open(4), open(1)]);
+        assert!(refused.contains("Cannot open it: this daemon has no thread 1"), "{refused}");
+    }
+
+    /// A deletion confirmed in the list is sent to the daemon, whose answer comes in the order asked, so an open asked
+    /// after it is answered as the open it is.
+    #[test]
+    fn a_deletion_confirmed_is_sent_and_answered_in_the_order_asked() {
+        let (app, sent) = listing(80, 24, threads());
+        app.press("ctrl+t");
+        app.press("d");
+        app.advance(ARM_AFTER);
+        app.press("ctrl+y");
+        app.press("down");
+        app.press("enter");
+        app.proxy().send(DaemonMessage::Unlisted { thread: ThreadId(4) }).unwrap();
+        app.proxy().send(DaemonMessage::Deleted { thread: ThreadId(4) }).unwrap();
+        app.proxy().send(DaemonMessage::Refused { reason: "this daemon has no thread 1".to_owned() }).unwrap();
+        let refused = settled(&app);
+
+        assert_eq!(
+            *sent.borrow(),
+            [ClientMessage::Delete { thread: ThreadId(4) }, ClientMessage::Open { thread: ThreadId(2) }]
+        );
+        assert!(refused.contains("Cannot open it: this daemon has no thread 1"), "{refused}");
+        assert!(!refused.contains("Write the notes"), "{refused}");
     }
 }
