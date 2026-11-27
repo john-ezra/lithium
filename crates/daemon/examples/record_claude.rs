@@ -8,15 +8,16 @@
 //!
 //! It serves a daemon of its own, in a directory of its own that it removes after, whose one agent is Claude, reached
 //! through the adapter in this repository, which drives the `claude` on `PATH`. It starts a thread in `<folder>`,
-//! sends it `<prompt>`, allows every permission request the turn makes, and, given `<seconds>`, interrupts the turn
-//! that long after the first request is answered. It ends once the turn has.
+//! sends it `<prompt>`, allows every permission request the turn makes, replies to every question with its first
+//! choice, or its first two where it takes several, and, given `<seconds>`, interrupts the turn that long after the
+//! first request or questions are answered. It ends once the turn has.
 //!
 //! The recording is lines of JSON, in the order they passed between the daemon and its adapter: `{"sent": <line>}`
 //! for each line the daemon wrote to the adapter after the options, which hold the whole environment and so are left
 //! out, and `{"written": <line>}` for each line the adapter wrote, exactly as written. Before checking a recording
 //! in, read every line of it and replace whatever identifies the user, the machine, or the account.
 
-use nullcode_protocol::{Answer, ClientMessage, DaemonMessage, Hello, ThreadEvent, decode, encode};
+use nullcode_protocol::{Answer, ClientMessage, DaemonMessage, Hello, Reply, ThreadEvent, decode, encode};
 use nullcoded::{Agents, Claude, Git, LocalSocket, Store, serve};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -110,7 +111,7 @@ async fn talk(socket: &Path, folder: &str, prompt: &str, mut interrupt: Option<D
     let start = ClientMessage::Start { agent: Some("claude".to_owned()), folder: folder.to_owned(), worktree: None };
     writer.write_all(&encode(&start)).await.map_err(failed)?;
     let mut thread = None;
-    // When to interrupt, once the first request is answered.
+    // When to interrupt, once the first request or questions are answered.
     let mut at = None;
     loop {
         let wait = async {
@@ -142,17 +143,26 @@ async fn talk(socket: &Path, folder: &str, prompt: &str, mut interrupt: Option<D
             DaemonMessage::Event { event, .. } => {
                 let Some(thread) = thread.as_mut() else { continue };
                 thread.apply(&event);
-                match event {
+                let answer = match event {
                     ThreadEvent::Asked { item, .. } => {
                         eprintln!("record_claude: allowing a request");
-                        let answer = ClientMessage::Answer { thread: thread.id, item, answer: Answer::Allow };
-                        writer.write_all(&encode(&answer)).await.map_err(failed)?;
-                        if let (Some(after), None) = (interrupt.take(), at) {
-                            at = Some(tokio::time::Instant::now() + after);
-                        }
+                        ClientMessage::Answer { thread: thread.id, item, answer: Answer::Allow }
+                    }
+                    ThreadEvent::Questioned { item, .. } | ThreadEvent::Replied { item, .. } => {
+                        let asked = thread.items.iter().rev().find(|asked| asked.id == item);
+                        let Some((question, next)) = asked.and_then(|asked| asked.questions.as_ref()?.next()) else {
+                            continue;
+                        };
+                        eprintln!("record_claude: replying to a question");
+                        let reply = Reply::Chose(if next.several { vec![0, 1] } else { vec![0] });
+                        ClientMessage::Reply { thread: thread.id, item, question, reply }
                     }
                     ThreadEvent::TurnCompleted => return Ok(()),
-                    _ => {}
+                    _ => continue,
+                };
+                writer.write_all(&encode(&answer)).await.map_err(failed)?;
+                if let (Some(after), None) = (interrupt.take(), at) {
+                    at = Some(tokio::time::Instant::now() + after);
                 }
             }
             _ => {}

@@ -5,8 +5,8 @@ mod client;
 use ItemState::{Complete, Failed};
 use client::{Client, Run, SocketPath, start_daemon, temp_folder};
 use nullcode_protocol::{
-    Answer, Attachment, ClientMessage, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Request, Thread,
-    ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode, encode,
+    Answer, Attachment, Choice, ClientMessage, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Question,
+    Reply, Request, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode, encode,
 };
 use nullcoded::{
     Agent, Agents, FromUser, LocalSocket, REPLY, Start, TestAgent, Turn, TurnFailed, TurnFuture, WakeFuture,
@@ -91,7 +91,7 @@ impl Agent for Asking {
             let answer = loop {
                 match turn.from_user().await {
                     FromUser::Answer { request: answered, answer } if answered == request.id() => break answer,
-                    FromUser::Answer { .. } => {}
+                    FromUser::Answer { .. } | FromUser::Reply { .. } => {}
                     FromUser::Interrupt => return Ok(()),
                 }
             };
@@ -118,6 +118,7 @@ impl Agent for HoldingOn {
                         return Ok(());
                     }
                     FromUser::Interrupt => asked.push(turn.ask("Write more.txt", None, false, None).await),
+                    FromUser::Reply { .. } => {}
                 }
             }
         })
@@ -292,7 +293,7 @@ fn a_request_pending_when_the_daemon_stops_comes_back_unanswered() {
 }
 
 fn item(id: u64, kind: ItemKind, text: &str, state: ItemState) -> Item {
-    Item { id: ItemId(id), kind, text: text.to_owned(), attachments: Vec::new(), state, request: None }
+    Item { id: ItemId(id), kind, text: text.to_owned(), attachments: Vec::new(), state, request: None, questions: None }
 }
 
 /// The thread after one exchange: the user's message, and the test agent's reply in full.
@@ -1027,7 +1028,7 @@ impl Agent for Waking {
                         turn.complete(reply);
                         return Ok(());
                     }
-                    FromUser::Answer { .. } => {}
+                    FromUser::Answer { .. } | FromUser::Reply { .. } => {}
                     FromUser::Interrupt => return Ok(()),
                 }
             }
@@ -1329,6 +1330,82 @@ fn a_turn_the_agent_starts_with_no_client_watching_is_kept_and_one_the_daemon_st
             (ItemKind::Failure, "The daemon stopped during this turn, so it ended here.", Complete, None),
         ]
     );
+    assert_eq!(thread.running_turn, None);
+}
+
+/// An agent that asks the user which of two libraries, and once replied to asks again, and waits for that reply
+/// until its turn is interrupted.
+struct Questioning;
+
+impl Agent for Questioning {
+    fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        Box::pin(async move {
+            let choice = |label: &str| Choice { label: label.to_owned(), description: String::new() };
+            let question = Question {
+                header: "Library".to_owned(),
+                text: "Which library?".to_owned(),
+                choices: vec![choice("date-fns"), choice("Luxon")],
+                several: false,
+            };
+            let first = turn.ask_questions(vec![question.clone()]);
+            loop {
+                match turn.from_user().await {
+                    FromUser::Reply { questions, .. } if questions == first.id() => break,
+                    FromUser::Interrupt => return Ok(()),
+                    _ => {}
+                }
+            }
+            let _asking = turn.ask_questions(vec![question]);
+            while turn.from_user().await != FromUser::Interrupt {}
+            Ok(())
+        })
+    }
+}
+
+/// Questions and their replies are kept as any item is, so a client that opens the thread after the daemon stops
+/// finds them as they stood; questions still asking as the daemon stopped come back unanswered, the turn cut off
+/// there.
+#[test]
+fn questions_and_their_replies_come_back_after_a_restart_and_those_asking_as_it_stopped_end_unanswered() {
+    let path = SocketPath::new();
+    let questioning = || Agents::new().register("questions", |_, _| Box::new(Questioning));
+    let first = Run::start(&path, questioning());
+    let id = first.block_on(async {
+        let (mut client, mut thread) = Client::with_thread(&path.0, "questions", &temp_folder()).await;
+        client.send(ClientMessage::Send { thread: thread.id, text: "Pick one".to_owned() }).await;
+        let asking = |thread: &Thread| {
+            let open = |item: &&Item| item.kind == ItemKind::Question && item.state == ItemState::Open;
+            thread.items.iter().find(open).map(|item| item.id)
+        };
+        client.follow_until(&mut thread, |thread| asking(thread).is_some()).await;
+        let item = asking(&thread).unwrap();
+        client.send(ClientMessage::Reply { thread: thread.id, item, question: 0, reply: Reply::Chose(vec![1]) }).await;
+        client.follow_until(&mut thread, |thread| asking(thread).is_some_and(|open| open != item)).await;
+        thread.id
+    });
+    first.stop();
+
+    let second = Run::start(&path, questioning());
+    let thread = second.block_on(async { Client::join(&path.0).await.open(id).await });
+
+    let shown: Vec<_> = thread
+        .items
+        .iter()
+        .map(|item| {
+            (item.kind, item.state, item.questions.as_ref().map(|asked| (asked.asked.len(), asked.replies.clone())))
+        })
+        .collect();
+    let failure = (ItemKind::Failure, Complete, None);
+    assert_eq!(
+        shown,
+        [
+            (ItemKind::UserMessage, Complete, None),
+            (ItemKind::Question, Complete, Some((1, vec![Reply::Chose(vec![1])]))),
+            (ItemKind::Question, Failed, Some((1, Vec::new()))),
+            failure,
+        ]
+    );
+    assert_eq!(thread.items[3].text, "The daemon stopped during this turn, so it ended here.");
     assert_eq!(thread.running_turn, None);
 }
 

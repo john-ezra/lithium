@@ -26,9 +26,34 @@ const DENIED: &str = "The user denied permission to use this tool.";
 /// of Claude's makes in the background, or that is still open when Claude ends its turn.
 const UNASKABLE: &str = "The user cannot be asked while no turn is running.";
 
+/// What Claude is told of questions it asks when no turn is running to ask them in, or that are still open when it
+/// ends its turn, so that the user may still read them, in what Claude says next.
+const UNASKABLE_QUESTIONS: &str = "The user cannot be asked while no turn is running. Ask them in your reply instead.";
+
 /// The answer to the adapter's permission request `id` that denies it, telling Claude `why`.
 fn denial(id: u64, why: &str) -> Value {
     json!({"type": "permission_result", "id": id, "result": {"behavior": "deny", "message": why}})
+}
+
+/// The answer to the adapter's permission request `id` that allows the tool, to run with `input`.
+fn allowing(id: u64, input: Value) -> Value {
+    json!({"type": "permission_result", "id": id, "result": {"behavior": "allow", "updatedInput": input}})
+}
+
+/// What Claude has asked the user and the user has yet to answer: the adapter's request, and the input Claude asked
+/// the tool to run with.
+struct Asked {
+    request: u64,
+    input: Value,
+    /// Whether it is questions, asked with Claude's question tool, rather than a request for permission.
+    questions: bool,
+}
+
+impl Asked {
+    /// The answer that denies it, since no turn is running in which the user could be asked.
+    fn unaskable(&self) -> Value {
+        denial(self.request, if self.questions { UNASKABLE_QUESTIONS } else { UNASKABLE })
+    }
 }
 
 /// The adapter in this repository.
@@ -199,10 +224,9 @@ impl ClaudeAgent {
             // As `claude` itself behaves in the folder: its own prompt, and the user's, project's and local settings.
             "systemPrompt": {"type": "preset", "preset": "claude_code"},
             "settingSources": ["user", "project", "local"],
-            // Claude Code asks, through the adapter's permission callback, before whatever its settings do not allow.
+            // Claude Code asks, through the adapter's permission callback, before whatever its settings do not allow,
+            // and puts its questions to the user there too.
             "permissionMode": "default",
-            // Null Code cannot yet put Claude's questions to the user, so Claude asks them in its reply instead.
-            "disallowedTools": ["AskUserQuestion"],
         });
         let program = match &self.claude.program {
             Program::Given(program) => program.clone(),
@@ -255,23 +279,29 @@ impl ClaudeAgent {
     ) -> Result<(), Unfinished> {
         let mut translator = Translator::answering(answering);
         let mut items: HashMap<_, OpenItem> = HashMap::new();
-        // The requests the user has yet to answer: the adapter's id for each, and the input Claude asked to use.
-        let mut asked = HashMap::new();
+        // What the user has yet to answer, by the item that asks it.
+        let mut asked: HashMap<_, Asked> = HashMap::new();
         loop {
             let line = tokio::select! {
                 line = adapter.line() => line,
                 action = turn.from_user() => {
+                    // The thread hands on an answer only for a request, and replies only for questions.
                     let line = match action {
                         FromUser::Interrupt => json!({"type": "interrupt"}),
                         FromUser::Answer { request, answer } => {
-                            let Some((id, input)) = asked.remove(&request) else {
+                            let Some(Asked { request: id, input, .. }) = asked.remove(&request) else {
                                 continue;
                             };
                             match answer {
-                                Answer::Allow => json!({"type": "permission_result", "id": id,
-                                    "result": {"behavior": "allow", "updatedInput": input}}),
+                                Answer::Allow => allowing(id, input),
                                 Answer::Deny => denial(id, DENIED),
                             }
+                        }
+                        FromUser::Reply { questions, replies } => {
+                            let Some(Asked { request: id, input, .. }) = asked.remove(&questions) else {
+                                continue;
+                            };
+                            allowing(id, translate::replied(input, &replies))
                         }
                     };
                     adapter.send(&line);
@@ -316,9 +346,20 @@ impl ClaudeAgent {
                     Step::Ask { key, request, text, detail, input, call, deliberate } => {
                         let call = call.and_then(|call| items.get(&call));
                         let item = turn.ask(&text, call, deliberate, detail.as_deref()).await;
-                        asked.insert(item.id(), (request, input));
+                        asked.insert(item.id(), Asked { request, input, questions: false });
                         // Failed if Claude withdraws it, which changes nothing once it is answered.
                         items.insert(key, item);
+                    }
+                    Step::Questions { key, request, questions, input } => {
+                        let item = turn.ask_questions(questions);
+                        asked.insert(item.id(), Asked { request, input, questions: true });
+                        items.insert(key, item);
+                    }
+                    Step::Refuse { request, why } => {
+                        eprintln!(
+                            "nullcoded: refused a request from Claude's adapter that it could not put to the user"
+                        );
+                        adapter.send(&denial(request, why));
                     }
                     Step::Session(session) => {
                         if self.session.as_ref() != Some(&session) {
@@ -329,9 +370,13 @@ impl ClaudeAgent {
                     Step::TurnEnded(outcome) => {
                         // A request still open, as one a subagent of Claude's makes in the background, can no longer
                         // be asked, and what made it would wait for an answer for ever.
-                        for (id, _) in asked.into_values() {
-                            eprintln!("nullcoded: denied a permission request still open when Claude's turn ended");
-                            adapter.send(&denial(id, UNASKABLE));
+                        for asked in asked.into_values() {
+                            if asked.questions {
+                                eprintln!("nullcoded: denied questions still open when Claude's turn ended");
+                            } else {
+                                eprintln!("nullcoded: denied a permission request still open when Claude's turn ended");
+                            }
+                            adapter.send(&asked.unaskable());
                         }
                         self.adapter = Some(adapter);
                         return outcome.map_err(|why| Unfinished::Failed(TurnFailed(why)));
@@ -461,6 +506,12 @@ impl Agent for ClaudeAgent {
                         adapter.send(&denial(id, UNASKABLE));
                         continue;
                     }
+                    Between::Questioned(id) => {
+                        adapter.skip();
+                        eprintln!("nullcoded: denied questions Claude's adapter asked while no turn ran");
+                        adapter.send(&denial(id, UNASKABLE_QUESTIONS));
+                        continue;
+                    }
                     Between::Nothing => {}
                     Between::Skipped(what) => {
                         eprintln!("nullcoded: skipped {what} from Claude's adapter between turns")
@@ -513,13 +564,12 @@ mod tests {
     const DEBUGGING: &[&str] =
         &["debug", "debugFile", "extraArgs", "executableArgs", "stderr", "spawnClaudeCodeProcess"];
 
-    /// Allowed, a question to the user would come back to Claude unanswered, since Null Code cannot yet ask it, so
-    /// Claude is not given the tool, and asks in its reply instead.
+    /// Null Code puts Claude's questions to the user, so Claude is given the tool it asks them with.
     #[test]
-    fn claude_is_not_given_the_tool_that_asks_the_user_questions() {
+    fn claude_is_given_the_tool_that_asks_the_user_questions() {
         let options = printing_its_environment().agent(Path::new("/"), None).options();
 
-        assert_eq!(options["disallowedTools"], json!(["AskUserQuestion"]));
+        assert_eq!(options.get("disallowedTools"), None);
     }
 
     #[test]

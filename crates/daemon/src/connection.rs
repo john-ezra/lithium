@@ -102,6 +102,10 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                         daemon.look(id).ok_or_else(|| unknown(id))?;
                         continue;
                     }
+                    ClientMessage::Reply { thread: id, item, question, reply } => {
+                        daemon.thread(id).ok_or_else(|| unknown(id))?.reply(item, question, reply);
+                        continue;
+                    }
                 };
                 let answer = opened_answer(opened, &mut following, &mut followed, &outbox);
                 writer.write_all(&encode(&answer)).await?;

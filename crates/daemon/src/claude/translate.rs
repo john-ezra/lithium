@@ -1,11 +1,12 @@
 //! Turns the lines Claude's adapter writes, the Agent SDK's messages and the adapter's own failure, into the
 //! changes to a turn they stand for. It depends on nothing but the lines, so a recorded session replays exactly.
 
-use nullcode_protocol::{DecodeError, ItemKind, decode};
+use nullcode_protocol::{Choice, DecodeError, ItemKind, Question, Reply, decode};
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::ops::RangeInclusive;
 
 /// Names an item of the turn being translated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -42,6 +43,19 @@ pub enum Step {
         input: serde_json::Value,
         call: Option<Key>,
         deliberate: bool,
+    },
+    /// Claude asks the user `questions` with its question tool, as the adapter's request `request`: the questions are
+    /// the item `key`, and `input` is the tool's input as Claude gave it, to which the replies are added.
+    Questions {
+        key: Key,
+        request: u64,
+        questions: Vec<Question>,
+        input: serde_json::Value,
+    },
+    /// The adapter's request `request`, which cannot be put to the user, to be refused, telling Claude `why`.
+    Refuse {
+        request: u64,
+        why: &'static str,
     },
     /// Content for the item, such as what a tool returned.
     Attach {
@@ -108,6 +122,8 @@ pub enum Between {
     Failed,
     /// The adapter asks the user's permission, as its request with this id, which no turn is running to ask in.
     Asked(u64),
+    /// The adapter asks the user Claude's questions, as its request with this id, which no turn is running to ask in.
+    Questioned(u64),
     /// Nothing for the conversation.
     Nothing,
     /// A line passed over, as the daemon describes it, never by anything it held, not even its kind.
@@ -172,7 +188,8 @@ const NOTHING_OF_THE_SYSTEM: &[&str] = &[
 /// What `line`, which the adapter wrote between turns, means. Claude Code begins each turn with the system's
 /// `init`, so that alone begins one; any other line of a turn's can only be of one that has ended.
 pub fn between(line: &str) -> Between {
-    let Ok(Kind { kind, subtype, summary, skip_transcript, parent_tool_use_id, id }) = serde_json::from_str(line)
+    let Ok(Kind { kind, subtype, summary, skip_transcript, parent_tool_use_id, id, tool_name }) =
+        serde_json::from_str(line)
     else {
         return Between::Skipped("a line that is not a message");
     };
@@ -189,6 +206,7 @@ pub fn between(line: &str) -> Between {
         ("system", _) => Between::Skipped("a system message of a subtype the daemon does not know"),
         ("adapter_error", _) => Between::Failed,
         ("permission_request", _) => match id {
+            Some(id) if tool_name.as_deref() == Some(QUESTION_TOOL) => Between::Questioned(id),
             Some(id) => Between::Asked(id),
             None => Between::Skipped("a permission request of no id"),
         },
@@ -214,7 +232,14 @@ struct Kind {
     /// A permission request's id.
     #[serde(default, deserialize_with = "lenient")]
     id: Option<u64>,
+    /// The tool a permission request is for.
+    #[serde(default, deserialize_with = "lenient")]
+    tool_name: Option<String>,
 }
+
+/// The tool Claude asks the user questions with, which Claude Code routes through the permission callback, and which
+/// takes the user's replies in its input.
+const QUESTION_TOOL: &str = "AskUserQuestion";
 
 /// The translation of one turn: feed it each line the adapter writes, in order.
 #[derive(Default)]
@@ -231,6 +256,10 @@ pub struct Translator {
     streaming: Option<Streaming>,
     /// The turn's tool calls, by the id their results name.
     tools: HashMap<String, Key>,
+    /// The turn's calls of the question tool, which are shown as the questions they ask, by the id their results
+    /// name, and what each would show as a call: one that fails shows as a call, since then no question shows what
+    /// came of it.
+    unshown: HashMap<String, String>,
     /// The turn's permission requests, by the adapter's id for each, and the id of the call each is about, if the
     /// turn holds that call.
     requests: HashMap<u64, (Key, Option<String>)>,
@@ -347,7 +376,10 @@ impl Translator {
     /// goes on without it.
     pub fn read(&mut self, line: &str) -> Result<Vec<Step>, DecodeError> {
         let mut steps = Vec::new();
-        let message = decode(line)?;
+        let message = match decode(line) {
+            Ok(message) => message,
+            Err(error) => return unreadable_request(line).map(|step| vec![step]).ok_or(error),
+        };
         let named = decode::<Names>(line).map(Names::all).unwrap_or_default();
         if let (Message::System { subtype, .. }, None) = (&message, &self.answers)
             && subtype == "init"
@@ -409,6 +441,17 @@ impl Translator {
             }
             Message::Result { subtype, is_error, result, errors, .. } => {
                 steps.push(Step::TurnEnded(outcome(&subtype, is_error, result, errors)));
+            }
+            Message::PermissionRequest { id, tool_name, input, .. } if tool_name == QUESTION_TOOL => {
+                let input = input.into_value();
+                match asked_questions(&input) {
+                    Ok(questions) => {
+                        let key = self.keys.next();
+                        self.requests.insert(id, (key, None));
+                        steps.push(Step::Questions { key, request: id, questions, input });
+                    }
+                    Err(why) => steps.push(Step::Refuse { request: id, why }),
+                }
             }
             Message::PermissionRequest { id, tool_name, input, options } => {
                 let key = self.keys.next();
@@ -487,6 +530,10 @@ impl Translator {
             let (kind, text) = match block {
                 ContentBlock::Text { text } => (ItemKind::AssistantText, text),
                 ContentBlock::Thinking { thinking } => (ItemKind::Thinking, thinking),
+                ContentBlock::ToolUse { id, name, input } if name == QUESTION_TOOL => {
+                    self.unshown.insert(id, input.summary(name));
+                    continue;
+                }
                 ContentBlock::ToolUse { id, name, input } => {
                     let key = self.keys.next();
                     self.tools.insert(id, key);
@@ -510,8 +557,14 @@ impl Translator {
     /// text is why it failed, which Claude Code wraps in markup of its own; a stopped call's is Claude Code's word to
     /// Claude about the user stopping it, and nothing of it is attached.
     fn tool_result(&mut self, id: &str, ended: Ended, content: ToolResultContent, steps: &mut Vec<Step>) {
-        let Some(key) = self.tools.remove(id) else {
-            return;
+        let key = match (self.tools.remove(id), self.unshown.remove(id)) {
+            (Some(key), _) => key,
+            (None, Some(summary)) if ended == Ended::Failed => {
+                let key = self.keys.next();
+                steps.push(Step::Start { key, kind: ItemKind::ToolCall, text: summary });
+                key
+            }
+            (None, _) => return,
         };
         if ended == Ended::Stopped {
             steps.push(Step::Fail { key });
@@ -667,6 +720,141 @@ impl Names {
         let Names { user_message_uuid, user_message_uuids, command_uuid } = self;
         user_message_uuids.into_iter().flatten().chain(user_message_uuid).chain(command_uuid).collect()
     }
+}
+
+/// How many questions the question tool asks at once, and how many choices each offers, as the SDK's types declare
+/// them at the version the adapter locks.
+const QUESTIONS_AT_ONCE: RangeInclusive<usize> = 1..=4;
+const CHOICES_OF_EACH: RangeInclusive<usize> = 2..=4;
+
+/// What Claude is told of questions it asks in an input Null Code cannot read, which it can still ask in its reply.
+const UNREADABLE_QUESTIONS: &str =
+    "Null Code could not read these questions, so they were not put to the user. Ask them in your reply instead.";
+
+/// What Claude is told of questions outside [`QUESTIONS_AT_ONCE`] or [`CHOICES_OF_EACH`].
+const QUESTIONS_OUT_OF_BOUNDS: &str = "The question tool asks 1 to 4 questions at once, each with 2 to 4 choices, so \
+                                       these questions were not put to the user. Ask again within those bounds.";
+
+/// What Claude is told of questions two of which have the same text, by which the tool's `answers` name them, so
+/// that the answer to one would be lost.
+const SAME_TEXT: &str = "Two of these questions have the same text, so their answers could not be told apart, and \
+                         they were not put to the user. Ask again with a different text for each question.";
+
+/// What Claude is told of a question two of whose choices have the same label, by which the tool's `answers` name
+/// the choices chosen.
+const SAME_LABEL: &str = "Two choices of one of these questions have the same label, so a choice of either could not \
+                          be told apart, and the questions were not put to the user. Ask again with a different label \
+                          for each choice.";
+
+/// What Claude is told of a request for permission Null Code cannot read.
+const UNREADABLE_REQUEST: &str = "Null Code could not read this request, so it was not put to the user.";
+
+/// The questions the question tool's input asks, as the SDK declares them, or what Claude is told if they cannot be
+/// put to the user: if the input is not of that shape, or a question's text or a choice's label is blank, if it holds
+/// too few or too many of them or of a question's choices, or if it names two questions, or two choices of one, by
+/// the same words, which the user could then not tell apart.
+fn asked_questions(input: &serde_json::Value) -> Result<Vec<Question>, &'static str> {
+    let QuestionsInput { questions } = QuestionsInput::deserialize(input).map_err(|_| UNREADABLE_QUESTIONS)?;
+    let labels = |asked: &AskedQuestion| asked.options.iter().map(|option| words(&option.label)).collect::<Vec<_>>();
+    let texts: Vec<_> = questions.iter().map(|asked| words(&asked.question)).collect();
+    let blank = |words: &String| words.is_empty();
+    if texts.iter().any(blank) || questions.iter().any(|asked| labels(asked).iter().any(blank)) {
+        return Err(UNREADABLE_QUESTIONS);
+    }
+    let within = QUESTIONS_AT_ONCE.contains(&questions.len())
+        && questions.iter().all(|asked| CHOICES_OF_EACH.contains(&asked.options.len()));
+    if !within {
+        return Err(QUESTIONS_OUT_OF_BOUNDS);
+    }
+    if !distinct(&texts) {
+        return Err(SAME_TEXT);
+    }
+    if !questions.iter().all(|asked| distinct(&labels(asked))) {
+        return Err(SAME_LABEL);
+    }
+    let question = |asked: AskedQuestion| Question {
+        header: asked.header,
+        text: asked.question,
+        choices: asked
+            .options
+            .into_iter()
+            .map(|option| Choice { label: option.label, description: option.description })
+            .collect(),
+        several: asked.multi_select,
+    };
+    Ok(questions.into_iter().map(question).collect())
+}
+
+/// The words `text` shows, with the white space around it gone and each run of it within one space, by which two
+/// texts show alike and a blank one shows nothing.
+fn words(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether no two of `names` are the same.
+fn distinct(names: &[String]) -> bool {
+    let mut seen = HashSet::new();
+    names.iter().all(|name| seen.insert(name))
+}
+
+/// The refusal of `line`, if it is a permission request that names its id but cannot otherwise be read, so that
+/// what made it is answered rather than left waiting for ever.
+fn unreadable_request(line: &str) -> Option<Step> {
+    let Kind { kind, id, tool_name, .. } = serde_json::from_str(line).ok()?;
+    let why = if tool_name.as_deref() == Some(QUESTION_TOOL) { UNREADABLE_QUESTIONS } else { UNREADABLE_REQUEST };
+    (kind == "permission_request").then_some(Step::Refuse { request: id?, why })
+}
+
+/// `input`, which the question tool was asked to run with, with the user's `replies` to its questions, one each, added
+/// as the tool reads them: in `answers`, by each question's text, the labels of the choices chosen, joined by a comma
+/// and a space as the tool joins several, or the user's own words.
+pub fn replied(mut input: serde_json::Value, replies: &[Reply]) -> serde_json::Value {
+    let Ok(QuestionsInput { questions }) = QuestionsInput::deserialize(&input) else {
+        return input;
+    };
+    let answers: serde_json::Map<_, _> = questions
+        .into_iter()
+        .zip(replies)
+        .map(|(question, reply)| {
+            let answer = match reply {
+                Reply::Chose(chosen) => {
+                    let label =
+                        |&choice: &u32| question.options.get(choice as usize).map(|option| option.label.as_str());
+                    chosen.iter().filter_map(label).collect::<Vec<_>>().join(", ")
+                }
+                Reply::Wrote(words) => words.clone(),
+            };
+            (question.question, serde_json::Value::String(answer))
+        })
+        .collect();
+    if let Some(fields) = input.as_object_mut() {
+        fields.insert("answers".to_owned(), serde_json::Value::Object(answers));
+    }
+    input
+}
+
+/// The question tool's input, as far as Null Code reads it.
+#[derive(Deserialize)]
+struct QuestionsInput {
+    questions: Vec<AskedQuestion>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AskedQuestion {
+    question: String,
+    #[serde(default)]
+    header: String,
+    options: Vec<AskedOption>,
+    #[serde(default)]
+    multi_select: bool,
+}
+
+#[derive(Deserialize)]
+struct AskedOption {
+    label: String,
+    #[serde(default)]
+    description: String,
 }
 
 /// What the SDK tells the permission callback about a request, as far as Null Code uses it. Each is read as absent
@@ -1318,6 +1506,206 @@ mod tests {
         }
     }
 
+    /// The question tool's input, as Claude writes it: one question to answer with one choice, whose header and
+    /// descriptions it may leave out, and one to answer with several.
+    fn questions_input() -> serde_json::Value {
+        json!({"questions": [
+            {"question": "Which library?", "header": "Library", "multiSelect": false, "options": [
+                {"label": "date-fns", "description": "Small"}, {"label": "Luxon"}
+            ]},
+            {"question": "Which features?", "multiSelect": true, "options": [
+                {"label": "Zones", "description": "Time zones"}, {"label": "Formats", "description": "Locales"},
+                {"label": "Parsing", "description": "From text"}
+            ]}
+        ]})
+    }
+
+    fn asks_questions(id: u64, input: &serde_json::Value) -> serde_json::Value {
+        json!({"type": "permission_request", "id": id, "tool_name": "AskUserQuestion", "input": input,
+            "options": {"toolUseID": "toolu_q"}})
+    }
+
+    /// A question Claude asks is no request for permission, which allowing would answer with nothing: it is asked as
+    /// questions, each with its choices, in Null Code's own terms.
+    #[test]
+    fn a_question_claude_asks_is_asked_as_questions_with_their_choices_not_as_a_permission_request() {
+        let steps = read_all(&[asks_questions(7, &questions_input())]);
+
+        let [Step::Questions { key, request: 7, questions, input }] = &steps[..] else {
+            panic!("not asked as questions: {steps:?}");
+        };
+        let choice =
+            |label: &str, description: &str| Choice { label: label.to_owned(), description: description.to_owned() };
+        assert_eq!(
+            *questions,
+            [
+                Question {
+                    header: "Library".to_owned(),
+                    text: "Which library?".to_owned(),
+                    choices: vec![choice("date-fns", "Small"), choice("Luxon", "")],
+                    several: false,
+                },
+                Question {
+                    header: String::new(),
+                    text: "Which features?".to_owned(),
+                    choices: vec![
+                        choice("Zones", "Time zones"),
+                        choice("Formats", "Locales"),
+                        choice("Parsing", "From text")
+                    ],
+                    several: true,
+                },
+            ]
+        );
+        assert_eq!(*input, questions_input());
+        let mut translator = Translator::default();
+        translator.read(&asks_questions(7, &questions_input()).to_string()).unwrap();
+        let withdrawn = translator.read(r#"{"type":"permission_withdrawn","id":7}"#).unwrap();
+        assert_eq!(withdrawn, [Step::Fail { key: *key }], "a question withdrawn stays open");
+    }
+
+    /// Questions Null Code cannot read cannot be put to the user, and allowing them would tell Claude nothing, so they
+    /// are to be refused.
+    #[test]
+    fn questions_in_an_input_null_code_cannot_read_are_to_be_refused() {
+        for input in [json!({}), json!({"questions": [{"question": "Which?"}]}), json!({"questions": "Which?"})] {
+            let steps = read_all(&[asks_questions(3, &input)]);
+
+            assert_eq!(steps, [Step::Refuse { request: 3, why: UNREADABLE_QUESTIONS }], "{input}");
+        }
+    }
+
+    /// Questions the tool's own types do not allow, too few or too many, or a question offering too few or too many
+    /// choices, are not put to the user, and Claude is told the bounds.
+    #[test]
+    fn questions_outside_the_tools_bounds_are_to_be_refused_saying_what_the_bounds_are() {
+        let asked = |text: String, choices: usize| {
+            let options: Vec<_> = (0..choices).map(|n| json!({"label": format!("Choice {n}")})).collect();
+            json!({"question": text, "options": options})
+        };
+        let questions = |count: usize, choices: usize| json!({"questions": (0..count).map(|n| asked(format!("Which {n}?"), choices)).collect::<Vec<_>>()});
+
+        for (count, choices) in [(0, 2), (5, 2), (1, 1), (1, 5), (4, 0)] {
+            let steps = read_all(&[asks_questions(3, &questions(count, choices))]);
+
+            let refused = [Step::Refuse { request: 3, why: QUESTIONS_OUT_OF_BOUNDS }];
+            assert_eq!(steps, refused, "{count} questions of {choices} choices");
+        }
+        for (count, choices) in [(1, 2), (4, 4)] {
+            let steps = read_all(&[asks_questions(3, &questions(count, choices))]);
+
+            assert!(matches!(steps[..], [Step::Questions { .. }]), "{count} of {choices}: {steps:?}");
+        }
+    }
+
+    /// The tool's `answers` name each question by its text and each choice by its label, so questions with the same
+    /// text, or a question with two choices of the same label, would lose or confuse an answer: they are not put to
+    /// the user, and Claude is told to ask again with each different.
+    #[test]
+    fn questions_alike_or_choices_alike_are_to_be_refused_saying_to_tell_them_apart() {
+        let asked = |text: &str, labels: [&str; 2]| json!({"question": text, "options": labels.map(|label| json!({"label": label, "description": ""}))});
+        let cases = [
+            (json!({"questions": [asked("Which?", ["A", "B"]), asked("Which?", ["C", "D"])]}), SAME_TEXT),
+            (json!({"questions": [asked("Which?", ["A", "B"]), asked("And?", ["C", "C"])]}), SAME_LABEL),
+        ];
+
+        for (input, why) in cases {
+            let steps = read_all(&[asks_questions(3, &input)]);
+
+            assert_eq!(steps, [Step::Refuse { request: 3, why }], "{input}");
+        }
+        let alike_elsewhere = json!({"questions": [asked("Which?", ["A", "B"]), asked("And?", ["A", "B"])]});
+        let steps = read_all(&[asks_questions(3, &alike_elsewhere)]);
+        assert!(matches!(steps[..], [Step::Questions { .. }]), "labels alike across questions: {steps:?}");
+    }
+
+    /// Texts and labels are judged by the words they show: two that differ only in white space are alike, as they
+    /// show the same, and a blank one shows nothing to tell its question or choice by, so it cannot be read.
+    #[test]
+    fn texts_and_labels_are_alike_by_their_words_and_blank_ones_cannot_be_read() {
+        let asked = |text: &str, labels: [&str; 2]| json!({"question": text, "options": labels.map(|label| json!({"label": label, "description": "Said"}))});
+        let cases = [
+            (vec![asked("Which?", ["Alpha", "Alpha "])], SAME_LABEL),
+            (vec![asked("Which?", ["New  York", "New\tYork"])], SAME_LABEL),
+            (vec![asked("Which?", ["A", "B"]), asked(" Which?\n", ["A", "B"])], SAME_TEXT),
+            (vec![asked("Which?", ["A", ""])], UNREADABLE_QUESTIONS),
+            (vec![asked("Which?", ["A", " \t "])], UNREADABLE_QUESTIONS),
+            (vec![asked("  ", ["A", "B"])], UNREADABLE_QUESTIONS),
+        ];
+
+        for (questions, why) in cases {
+            let input = json!({ "questions": questions });
+            let steps = read_all(&[asks_questions(3, &input)]);
+
+            assert_eq!(steps, [Step::Refuse { request: 3, why }], "{input}");
+        }
+    }
+
+    /// A permission request the daemon can name by its id but cannot otherwise read is refused, saying so, so that
+    /// what made it is answered rather than left waiting for ever; one it cannot name is no request it can answer.
+    #[test]
+    fn a_permission_request_named_by_its_id_but_otherwise_unreadable_is_to_be_refused() {
+        let cases = [
+            (json!({"type": "permission_request", "id": 3, "tool_name": "Bash", "input": null}), UNREADABLE_REQUEST),
+            (json!({"type": "permission_request", "id": 3, "tool_name": 7, "input": {}}), UNREADABLE_REQUEST),
+            (json!({"type": "permission_request", "id": 3, "tool_name": QUESTION_TOOL}), UNREADABLE_QUESTIONS),
+        ];
+
+        for (line, why) in cases {
+            let steps = Translator::default().read(&line.to_string());
+
+            assert_eq!(steps, Ok(vec![Step::Refuse { request: 3, why }]), "{line}");
+        }
+        let unnamed = json!({"type": "permission_request", "id": "3", "tool_name": "Bash", "input": null});
+        assert!(Translator::default().read(&unnamed.to_string()).is_err());
+    }
+
+    /// The questions show what Claude asks with its question tool, so the tool's call does not show besides them,
+    /// unless it fails, when no question shows what came of it.
+    #[test]
+    fn the_question_tools_call_shows_only_if_it_fails() {
+        let asking = |id: &str| {
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": id, "content": [
+                {"type": "tool_use", "id": id, "name": "AskUserQuestion", "input": questions_input()}
+            ]}})
+        };
+        let answered = "User has answered your questions: \"Which library?\"=\"Luxon\".";
+
+        let steps = read_all(&[
+            asking("a"),
+            tool_result("a", false, json!(answered)),
+            asking("b"),
+            tool_result("b", true, json!("<tool_use_error>The user cannot be asked</tool_use_error>")),
+        ]);
+
+        assert_eq!(
+            steps,
+            [
+                Step::Start { key: Key(1), kind: ItemKind::ToolCall, text: "AskUserQuestion".to_owned() },
+                attach(1, "text/plain", b"The user cannot be asked"),
+                Step::Fail { key: Key(1) },
+            ]
+        );
+    }
+
+    /// The user's replies reach Claude as its question tool reads them: by each question's text, the label of the
+    /// choice chosen, the labels of those chosen joined by commas, or the user's own words.
+    #[test]
+    fn replies_are_added_to_the_question_tools_input_as_it_reads_them() {
+        let replied_one = replied(questions_input(), &[Reply::Chose(vec![1]), Reply::Chose(vec![0, 2])]);
+        let wrote = replied(
+            questions_input(),
+            &[Reply::Wrote("Neither, use the standard library".to_owned()), Reply::Chose(vec![1])],
+        );
+
+        let mut expected = questions_input();
+        expected["answers"] = json!({"Which library?": "Luxon", "Which features?": "Zones, Parsing"});
+        assert_eq!(replied_one, expected);
+        expected["answers"] =
+            json!({"Which library?": "Neither, use the standard library", "Which features?": "Formats"});
+        assert_eq!(wrote, expected);
+    }
+
     #[test]
     fn a_request_for_a_tool_with_no_input_has_no_detail() {
         let asked = Translator::default().read(&request(1, "{}", "{}")).unwrap();
@@ -1427,6 +1815,8 @@ mod tests {
         }
         let asked = json!({"type": "permission_request", "id": 7, "tool_name": "Bash", "input": {}});
         assert_eq!(between(&asked.to_string()), Between::Asked(7));
+        let questioned = json!({"type": "permission_request", "id": 8, "tool_name": "AskUserQuestion", "input": {}});
+        assert_eq!(between(&questioned.to_string()), Between::Questioned(8));
         let unnumbered = json!({"type": "permission_request", "id": "MARKER-7Q", "tool_name": "Bash", "input": {}});
         assert_eq!(between(&unnumbered.to_string()), Between::Skipped("a permission request of no id"));
         // A subagent works inside a tool call, so its messages are part of a task, which may run between turns.

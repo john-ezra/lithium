@@ -351,6 +351,7 @@ impl Store {
                 Change::Thread(
                     ThreadEvent::ItemStarted { item, .. }
                     | ThreadEvent::Asked { item, .. }
+                    | ThreadEvent::Questioned { item, .. }
                     | ThreadEvent::Woke { item, .. }
                     | ThreadEvent::MessageWaiting { item, .. },
                 ) if item.0 > MAX_ID => {
@@ -501,6 +502,7 @@ pub(crate) mod tests {
                     attachments: Vec::new(),
                     state: ItemState::Complete,
                     request: None,
+                    questions: None,
                 },
                 Item {
                     id: ItemId(1),
@@ -509,6 +511,7 @@ pub(crate) mod tests {
                     attachments: Vec::new(),
                     state: ItemState::Complete,
                     request: None,
+                    questions: None,
                 },
             ],
             waiting: Vec::new(),

@@ -211,7 +211,7 @@ impl Connection {
                 line = read(&mut self.adapter) => line,
                 action = turn.from_user() => match action {
                     FromUser::Interrupt => return Err(Unanswered::Interrupted),
-                    FromUser::Answer { .. } => continue,
+                    FromUser::Answer { .. } | FromUser::Reply { .. } => continue,
                 },
             };
             let line = match line {
@@ -262,7 +262,7 @@ impl Connection {
                     FromUser::Interrupt => return Err(TurnFailed(INTERRUPTED.to_owned())),
                     // The turn has asked nothing yet, and only its own open requests are answered, so none comes;
                     // were one to, the same line is waited for again.
-                    FromUser::Answer { .. } => continue,
+                    FromUser::Answer { .. } | FromUser::Reply { .. } => continue,
                 },
             };
             begun -= 1;
@@ -453,6 +453,8 @@ impl AntigravityAgent {
                                 connection.adapter.send(&rpc::reply(open.request, chosen(option)));
                             }
                         }
+                        // Antigravity asks the user no questions, so none is replied to.
+                        FromUser::Reply { .. } => {}
                     }
                     continue;
                 }

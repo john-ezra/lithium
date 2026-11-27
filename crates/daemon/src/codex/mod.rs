@@ -616,6 +616,8 @@ impl Following<'_> {
                     self.server.adapter.send(&protocol::answer(&id, &asked.result(answer)));
                 }
             }
+            // Codex asks the user no questions, so none is replied to.
+            FromUser::Reply { .. } => {}
         }
     }
 
