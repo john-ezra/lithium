@@ -8,8 +8,8 @@ mod rpc;
 mod translate;
 
 use crate::agent::{Agent, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
-use crate::claude::Adapter;
-use crate::claude::group::Groups;
+use crate::child::Adapter;
+use crate::child::group::Groups;
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
     CancelNotification, ContentBlock, ErrorCode, InitializeRequest, LoadSessionRequest, NewSessionRequest,
@@ -176,23 +176,10 @@ enum Read {
 /// Reads `adapter`'s next line, writing meanwhile what has been sent to it. Dropped before it returns, it has read
 /// nothing.
 async fn read(adapter: &mut Adapter) -> Read {
-    match adapter.line().await {
+    match adapter.line_or_skipped().await {
         Ok(Some(line)) => Read::Line(line),
         Err(error) if error.kind() == io::ErrorKind::InvalidData => Read::NotUtf8,
         Ok(None) | Err(_) => Read::Ended,
-    }
-}
-
-const NOT_UTF8: &str = "nullcoded: skipped a line from Antigravity that is not UTF-8";
-
-/// Writes out everything sent to `adapter`, as [`Adapter::write_out`] does, passing over a line it reads meanwhile
-/// that is not UTF-8.
-async fn write_out(adapter: &mut Adapter) -> io::Result<()> {
-    loop {
-        match adapter.write_out().await {
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => eprintln!("{NOT_UTF8}"),
-            written => return written,
-        }
     }
 }
 
@@ -230,10 +217,7 @@ impl Connection {
             let line = match line {
                 Read::Line(line) => line,
                 Read::NotUtf8 if method == "initialize" => return Err(Unanswered::Unfollowable),
-                Read::NotUtf8 => {
-                    eprintln!("{NOT_UTF8}");
-                    continue;
-                }
+                Read::NotUtf8 => continue,
                 Read::Ended => return Err(Unanswered::Stopped),
             };
             match self.calls.read(&line) {
@@ -287,7 +271,7 @@ impl Connection {
                     let incoming = self.calls.read(&line);
                     self.unasked(incoming);
                 }
-                Read::NotUtf8 => eprintln!("{NOT_UTF8}"),
+                Read::NotUtf8 => {}
                 Read::Ended => return Ok(false),
             }
         }
@@ -337,13 +321,13 @@ impl AntigravityAgent {
             && connection.finish_between(turn).await?
         {
             let prompt = connection.prompt(text);
-            if write_out(&mut connection.adapter).await.is_ok() {
+            if connection.adapter.write_out().await.is_ok() {
                 return Ok((connection, prompt, true));
             }
         }
         let mut connection = self.connect(turn).await?;
         let prompt = connection.prompt(text);
-        match write_out(&mut connection.adapter).await {
+        match connection.adapter.write_out().await {
             Ok(()) => Ok((connection, prompt, false)),
             Err(_) => Err(TurnFailed(connection.adapter.stopped(Some(NOT_SENT.to_owned())).await)),
         }
@@ -477,10 +461,7 @@ impl AntigravityAgent {
             };
             let line = match line {
                 Read::Line(line) => line,
-                Read::NotUtf8 => {
-                    eprintln!("{NOT_UTF8}");
-                    continue;
-                }
+                Read::NotUtf8 => continue,
                 Read::Ended => {
                     let reported = if taken { STOPPED } else { UNANSWERED };
                     let why = connection.adapter.stopped(Some(reported.to_owned())).await;
@@ -626,7 +607,7 @@ impl Agent for AntigravityAgent {
                         let incoming = connection.calls.read(&line);
                         connection.unasked(incoming);
                     }
-                    Read::NotUtf8 => eprintln!("{NOT_UTF8}"),
+                    Read::NotUtf8 => {}
                     Read::Ended => self.connection = None,
                 }
             }

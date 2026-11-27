@@ -1,4 +1,10 @@
-use super::group::{self, Groups};
+//! A provider's own program, or Null Code's adapter for one, run as a child of the daemon in a process group of its
+//! own: lines of JSON go to it through one pipe and come back through another, and the end of its stderr is kept.
+//! Every provider that runs a program runs it through this, naming the program as it should be logged.
+
+pub(crate) mod group;
+
+use group::Groups;
 use nullcode_protocol::ThreadId;
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -36,9 +42,9 @@ impl Output {
     }
 
     /// The next line, without its line ending, or `None` once the output has ended. A line that is not UTF-8 is
-    /// passed over, and is an error of the kind [`io::ErrorKind::InvalidData`]. Dropped before it returns, it has lost
-    /// nothing.
-    async fn next_line(&mut self) -> io::Result<Option<String>> {
+    /// passed over, and is an error of the kind [`io::ErrorKind::InvalidData`], the log saying only that `named`
+    /// wrote one. Dropped before it returns, it has lost nothing.
+    async fn next_line(&mut self, named: &str) -> io::Result<Option<String>> {
         self.reader.read_until(b'\n', &mut self.partial).await?;
         if self.partial.is_empty() {
             return Ok(None);
@@ -50,9 +56,10 @@ impl Output {
                 line.pop();
             }
         }
-        String::from_utf8(line)
-            .map(Some)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a line that is not UTF-8"))
+        String::from_utf8(line).map(Some).map_err(|_| {
+            eprintln!("nullcoded: {named} wrote a line that is not UTF-8");
+            io::Error::new(io::ErrorKind::InvalidData, "a line that is not UTF-8")
+        })
     }
 
     /// How many lines have begun to arrive that [`next_line`](Self::next_line) has yet to return.
@@ -70,6 +77,8 @@ impl Output {
 /// A running adapter, such as Claude's or Codex's app-server, or a stand-in for one: lines of JSON go in, and lines
 /// of JSON come out.
 pub struct Adapter {
+    /// The adapter as the log and the user are told of it, such as "Claude's adapter".
+    named: &'static str,
     input: Input,
     output: Output,
     /// Lines [`written`](Self::written) read ahead, oldest first.
@@ -127,7 +136,7 @@ async fn ending(process: &mut Option<Process>) {
 
 /// An adapter's process, the leader of a process group of its own, and the end of what it has written to its
 /// stderr. A task holds the process from the start, and ends its group and reaps it once asked, so that nothing
-/// the adapter started, such as `claude` or a tool it runs, outlives it, as [`group`](super::group) says. It is
+/// the adapter started, such as `claude` or a tool it runs, outlives it, as [`group`] says. It is
 /// asked once the adapter exits, stops, or is dropped.
 struct Process {
     leader: libc::pid_t,
@@ -229,10 +238,10 @@ async fn discard(output: &mut Output) {
 }
 
 impl Adapter {
-    /// Starts `command` as the adapter of `thread`, with its input and output piped to the daemon, in a process
-    /// group of its own, which `groups` holds, once any adapter `thread` had before has ended. Its stderr may quote
-    /// the conversation, so it never reaches the daemon's: the daemon keeps the end of it, to say why the adapter
-    /// failed, and logs only that the adapter wrote there, naming it as `named`, such as "Claude's adapter".
+    /// Starts `command` as the adapter of `thread`, named as `named`, such as "Claude's adapter", with its input and
+    /// output piped to the daemon, in a process group of its own, which `groups` holds, once any adapter `thread` had
+    /// before has ended. Its stderr may quote the conversation, so it never reaches the daemon's: the daemon keeps
+    /// the end of it, to say why the adapter failed, and logs only that the adapter wrote there.
     pub(crate) async fn spawn(
         command: &mut Command,
         named: &'static str,
@@ -242,7 +251,7 @@ impl Adapter {
         // Made first, so that no exit goes unnoticed.
         let exits = signal(SignalKind::child())?;
         let command = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = groups.start(thread, command).await?;
+        let mut child = groups.start(thread, named, command).await?;
         let leader = child.id().expect("a process just started is unreaped") as libc::pid_t;
         let (Some(input), Some(output), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -253,6 +262,7 @@ impl Adapter {
         let tail = Arc::default();
         let reading = Reading(tokio::spawn(keep_the_end(stderr, named, thread, Arc::clone(&tail))));
         Ok(Self {
+            named,
             input: Input::new(input),
             output: Output::new(output),
             unread: VecDeque::new(),
@@ -269,12 +279,14 @@ impl Adapter {
         })
     }
 
-    /// An adapter that reads what is written to `input` and writes to `output`, with no process of its own.
+    /// An adapter named as `named` that reads what is written to `input` and writes to `output`, with no process of
+    /// its own.
     pub fn from_pipes(
         input: impl AsyncWrite + Send + Unpin + 'static,
         output: impl AsyncRead + Send + Unpin + 'static,
+        named: &'static str,
     ) -> Self {
-        Self { input: Input::new(input), output: Output::new(output), unread: VecDeque::new(), process: None }
+        Self { named, input: Input::new(input), output: Output::new(output), unread: VecDeque::new(), process: None }
     }
 
     /// Sends `message` as one line, which is written, after the lines sent before it, while the adapter is read, or
@@ -285,8 +297,8 @@ impl Adapter {
     }
 
     /// Returns once everything sent has been written whole, reading meanwhile what the adapter writes, which
-    /// [`line`](Self::line) still returns. It fails if the adapter stops reading, closes its output, or exits first.
-    /// Whatever is still to be flushed is flushed as the adapter is read.
+    /// [`line`](Self::line) still returns, and passing over a line that is not UTF-8. It fails if the adapter stops
+    /// reading, closes its output, or exits first. Whatever is still to be flushed is flushed as the adapter is read.
     pub(crate) async fn write_out(&mut self) -> io::Result<()> {
         loop {
             // Written whole, it may have been taken, whatever becomes of the adapter now.
@@ -297,9 +309,11 @@ impl Adapter {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
             tokio::select! {
-                line = self.output.next_line() => match line? {
-                    Some(line) => self.unread.push_back(line),
-                    None => return Err(io::ErrorKind::UnexpectedEof.into()),
+                line = self.output.next_line(self.named) => match line {
+                    Ok(Some(line)) => self.unread.push_back(line),
+                    Ok(None) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                    Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
+                    Err(error) => return Err(error),
                 },
                 () = self.input.write_some() => {}
                 () = ending(&mut self.process) => {}
@@ -308,18 +322,31 @@ impl Adapter {
     }
 
     /// The next line the adapter wrote, or `None` once its output has ended, or once it has exited and what it wrote
-    /// before has been read.
+    /// before has been read. A line that is not UTF-8 is passed over, and only the log says so.
     pub(crate) async fn line(&mut self) -> io::Result<Option<String>> {
+        loop {
+            match self.line_or_skipped().await {
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
+                line => return line,
+            }
+        }
+    }
+
+    /// The next line the adapter wrote, as [`line`](Self::line) returns it, or else a line that is not UTF-8, which
+    /// `line` passes over, as an error of the kind [`io::ErrorKind::InvalidData`]: for a reader that counts the lines
+    /// it reads, or to which such a line says more than that it was passed over.
+    pub(crate) async fn line_or_skipped(&mut self) -> io::Result<Option<String>> {
         loop {
             if let Some(line) = self.unread.pop_front() {
                 return Ok(Some(line));
             }
             if let Some(ended) = self.process.as_ref().and_then(|process| process.ended.as_ref()) {
-                return tokio::time::timeout_at(ended.reading_until, self.output.next_line()).await.unwrap_or(Ok(None));
+                let reading = self.output.next_line(self.named);
+                return tokio::time::timeout_at(ended.reading_until, reading).await.unwrap_or(Ok(None));
             }
             // What it writes is still read while it ends, and what it is sent is written while it is read.
             tokio::select! {
-                line = self.output.next_line() => return line,
+                line = self.output.next_line(self.named) => return line,
                 () = self.input.write_some() => {}
                 () = ending(&mut self.process) => {}
             }
@@ -342,18 +369,20 @@ impl Adapter {
         self.unread.pop_front();
     }
 
-    /// How many lines the adapter has begun to write that [`line`](Self::line) has yet to return: those read ahead,
-    /// each whole one the daemon has received, and the one it has received only part of, if any.
+    /// How many lines the adapter has begun to write that [`line_or_skipped`](Self::line_or_skipped) has yet to
+    /// return: those read ahead, each whole one the daemon has received, and the one it has received only part of, if
+    /// any.
     pub(crate) fn begun(&self) -> usize {
         self.unread.len() + self.output.begun()
     }
 
     /// The lines the adapter has written that [`line`](Self::line) has not yet returned, read without waiting for
-    /// more, or `None` if its output has ended after them. `line` still returns each.
+    /// more, or `None` if its output has ended after them. `line` still returns each. A line that is not UTF-8 is
+    /// passed over.
     pub(crate) async fn written(&mut self) -> Option<impl Iterator<Item = &str>> {
         loop {
             let ready = std::future::poll_fn(|context| {
-                Poll::Ready(match pin!(self.output.next_line()).poll(context) {
+                Poll::Ready(match pin!(self.output.next_line(self.named)).poll(context) {
                     Poll::Ready(line) => Some(line),
                     Poll::Pending => None,
                 })
@@ -361,6 +390,7 @@ impl Adapter {
             match ready.await {
                 None => return Some(self.unread.iter().map(String::as_str)),
                 Some(Ok(Some(line))) => self.unread.push_back(line),
+                Some(Err(error)) if error.kind() == io::ErrorKind::InvalidData => {}
                 Some(Ok(None) | Err(_)) => return None,
             }
         }
@@ -370,8 +400,9 @@ impl Adapter {
     /// then the end of what it wrote to its stderr, if it wrote anything. An adapter that has not exited within a
     /// moment of being asked is ended.
     pub(crate) async fn stopped(&mut self, reported: Option<String>) -> String {
+        let named = self.named;
         let Some(process) = &mut self.process else {
-            return reported.unwrap_or_else(|| "Claude's adapter stopped before the turn finished.".to_owned());
+            return reported.unwrap_or_else(|| format!("{named} stopped before the turn finished."));
         };
         let deadline = Instant::now() + EXIT_GRACE;
         if process.ended.is_none() {
@@ -382,11 +413,9 @@ impl Adapter {
         }
         let ended = process.ended.as_ref().expect("the adapter was just ended");
         let why = reported.unwrap_or_else(|| match (ended.by_itself, &ended.status) {
-            (true, Ok(status)) => format!("Claude's adapter stopped ({status}) before the turn finished."),
-            (true, Err(error)) => {
-                format!("Claude's adapter stopped before the turn finished, and cannot be asked why: {error}")
-            }
-            (false, _) => "Claude's adapter closed its output before the turn finished.".to_owned(),
+            (true, Ok(status)) => format!("{named} stopped ({status}) before the turn finished."),
+            (true, Err(error)) => format!("{named} stopped before the turn finished, and cannot be asked why: {error}"),
+            (false, _) => format!("{named} closed its output before the turn finished."),
         });
         let _ =
             tokio::time::timeout_at(deadline.max(Instant::now() + Duration::from_millis(100)), &mut process.reading.0)
@@ -460,7 +489,7 @@ mod tests {
     async fn lines_sent_go_out_whole_and_in_order_as_the_adapter_is_read_and_never_hold_up_reading() {
         let (daemon_input, mut input) = tokio::io::duplex(8);
         let (mut output, daemon_output) = tokio::io::duplex(64);
-        let mut adapter = Adapter::from_pipes(daemon_input, daemon_output);
+        let mut adapter = Adapter::from_pipes(daemon_input, daemon_output, "a test's adapter");
         let sent = [json!({"type": "permission_result", "id": 1}), json!({"type": "interrupt"}), json!({"id": 2})];
 
         adapter.send(&sent[0]);
@@ -489,7 +518,7 @@ mod tests {
     async fn lines_are_read_whole_and_the_adapter_counts_those_it_has_begun_to_receive() {
         let (daemon_input, _input) = tokio::io::duplex(64);
         let (mut output, daemon_output) = tokio::io::duplex(64);
-        let mut adapter = Adapter::from_pipes(daemon_input, daemon_output);
+        let mut adapter = Adapter::from_pipes(daemon_input, daemon_output, "a test's adapter");
         let line = async |adapter: &mut Adapter| {
             tokio::time::timeout(Duration::from_secs(5), adapter.line()).await.expect("a line was written")
         };
@@ -497,7 +526,7 @@ mod tests {
         output.write_all(b"one\r\n\xff\ntwo\nthr").await.unwrap();
         let first = line(&mut adapter).await.unwrap();
         let begun = adapter.begun();
-        let not_utf8 = line(&mut adapter).await.unwrap_err().kind();
+        let not_utf8 = adapter.line_or_skipped().await.unwrap_err().kind();
         let second = line(&mut adapter).await.unwrap();
         let cut = tokio::time::timeout(Duration::from_millis(20), adapter.line()).await;
         let begun_after = adapter.begun();
@@ -514,12 +543,113 @@ mod tests {
         assert_eq!((third.as_deref(), last.as_deref(), ended), (Some("three"), Some("last"), None));
     }
 
+    /// A line that is not UTF-8 is passed over by itself however the adapter is read: in reading the next line, in
+    /// reading what it has written, and in peeking at the next line; and so is a last line that is not UTF-8 and has
+    /// no ending, after which the output has ended.
+    #[tokio::test]
+    async fn a_line_that_is_not_utf8_is_passed_over_by_every_way_of_reading() {
+        let (daemon_input, _input) = tokio::io::duplex(64);
+        let (mut output, daemon_output) = tokio::io::duplex(64);
+        let mut adapter = Adapter::from_pipes(daemon_input, daemon_output, "a test's adapter");
+        let in_time = Duration::from_secs(5);
+
+        output.write_all(b"\xff\none\n").await.unwrap();
+        let first = tokio::time::timeout(in_time, adapter.line()).await.expect("no line was read").unwrap();
+        output.write_all(b"\xfe\ntwo\n").await.unwrap();
+        let written: Option<Vec<_>> = adapter.written().await.map(|lines| lines.map(str::to_owned).collect());
+        let second = adapter.line().await.unwrap();
+        output.write_all(b"\xfd\nthree\n").await.unwrap();
+        let peeked = tokio::time::timeout(in_time, adapter.peek()).await.expect("no line was read").unwrap();
+        let peeked = peeked.map(str::to_owned);
+        adapter.skip();
+        output.write_all(b"four\nunfinished \xc3").await.unwrap();
+        drop(output);
+        let fourth = adapter.line().await.unwrap();
+        let ended = adapter.line().await.unwrap();
+
+        assert_eq!(first.as_deref(), Some("one"));
+        assert_eq!((written, second.as_deref()), (Some(vec!["two".to_owned()]), Some("two")));
+        assert_eq!(peeked.as_deref(), Some("three"));
+        assert_eq!((fourth.as_deref(), ended), (Some("four"), None));
+    }
+
+    /// Opened once the output of [`Opening`] has been read to its end.
+    #[derive(Default)]
+    struct Gate {
+        open: std::sync::atomic::AtomicBool,
+        waiting: Mutex<Option<std::task::Waker>>,
+    }
+
+    /// An input that takes nothing until its gate is open, and then everything.
+    struct Gated(Arc<Gate>);
+
+    impl AsyncWrite for Gated {
+        fn poll_write(self: Pin<&mut Self>, context: &mut Context<'_>, written: &[u8]) -> Poll<io::Result<usize>> {
+            *self.0.waiting.lock().unwrap() = Some(context.waker().clone());
+            if self.0.open.load(std::sync::atomic::Ordering::SeqCst) {
+                Poll::Ready(Ok(written.len()))
+            } else {
+                Poll::Pending
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// An output that holds `held`, and that opens its gate when asked for more once all of it has been read, and so
+    /// only once every line in it has been taken, and then holds nothing more.
+    struct Opening {
+        held: Option<Vec<u8>>,
+        gate: Arc<Gate>,
+    }
+
+    impl AsyncRead for Opening {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            read: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if let Some(held) = self.held.take() {
+                read.put_slice(&held);
+                return Poll::Ready(Ok(()));
+            }
+            self.gate.open.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(waiting) = self.gate.waiting.lock().unwrap().take() {
+                waiting.wake();
+            }
+            Poll::Pending
+        }
+    }
+
+    /// Writing out passes over a line that is not UTF-8 that it reads while it waits, and goes on to write whole what
+    /// was sent, the line after it still to be read: the input takes nothing until both have been read.
+    #[tokio::test]
+    async fn writing_out_passes_over_a_line_that_is_not_utf8_and_goes_on() {
+        let gate = Arc::new(Gate::default());
+        let output = Opening { held: Some(b"\xfd\nthree\n".to_vec()), gate: Arc::clone(&gate) };
+        let mut adapter = Adapter::from_pipes(Gated(gate), output, "a test's adapter");
+        let in_time = Duration::from_secs(5);
+
+        adapter.send(&json!({"type": "user"}));
+        let written_out = tokio::time::timeout(in_time, adapter.write_out()).await.expect("writing out never ended");
+        let next = adapter.line().await.unwrap();
+
+        assert!(written_out.is_ok(), "{written_out:?}");
+        assert_eq!(next.as_deref(), Some("three"));
+    }
+
     /// Writing out fails once the adapter has stopped reading, so that a message is known not to have been written whole.
     #[tokio::test]
     async fn writing_out_fails_once_the_adapter_stops_reading() {
         let (daemon_input, input) = tokio::io::duplex(8);
         let (_output, daemon_output) = tokio::io::duplex(64);
-        let mut adapter = Adapter::from_pipes(daemon_input, daemon_output);
+        let mut adapter = Adapter::from_pipes(daemon_input, daemon_output, "a test's adapter");
 
         adapter.send(&json!({"type": "user", "message": "a line longer than the pipe holds"}));
         drop(input);
@@ -549,12 +679,26 @@ mod tests {
     #[tokio::test]
     async fn a_line_written_whole_is_sent_though_nothing_has_flushed_it() {
         let (_output, daemon_output) = tokio::io::duplex(64);
-        let mut adapter = Adapter::from_pipes(Unflushed, daemon_output);
+        let mut adapter = Adapter::from_pipes(Unflushed, daemon_output, "a test's adapter");
 
         adapter.send(&json!({"type": "user"}));
 
         let written = tokio::time::timeout(Duration::from_secs(5), adapter.write_out()).await;
         assert!(written.expect("a line written whole was not taken as sent").is_ok());
+    }
+
+    /// An adapter that stops is spoken of by the name its provider gave it, whoever's it is.
+    #[tokio::test]
+    async fn an_adapter_that_stops_is_spoken_of_by_the_name_it_was_given() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 3"]);
+        let mut adapter = Adapter::spawn(&mut command, "Some program", ThreadId(1), &Groups::default()).await.unwrap();
+
+        let ended = tokio::time::timeout(Duration::from_secs(5), adapter.line()).await;
+        let why = adapter.stopped(None).await;
+
+        assert!(ended.expect("the output never ended").unwrap().is_none());
+        assert_eq!(why, "Some program stopped (exit status: 3) before the turn finished.");
     }
 
     fn kept(written: &[u8]) -> Option<String> {
