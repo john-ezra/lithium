@@ -305,7 +305,7 @@ struct Starting {
     worktree: Option<NewWorktree>,
     first: String,
     first_id: SendId,
-    /// Whether a connection that ended may have written the start, so that the daemon may have carried it out.
+    /// Whether a connection that ended may have written the start whole, so that the daemon may have carried it out.
     reached: bool,
 }
 
@@ -331,7 +331,7 @@ struct Submitted {
     text: String,
     /// Whether the connection now up was handed it, to write.
     handed: bool,
-    /// Whether a connection that ended may have written it, so that the daemon may have taken it.
+    /// Whether a connection that ended may have written it whole, so that the daemon may have taken it.
     reached: bool,
 }
 
@@ -397,8 +397,8 @@ const MAY_ARRIVE: &str = "The link to the daemon dropped before the daemon showe
                           the thread does not hold it. It may still arrive, so look before sending it again.";
 
 /// What the page of a new thread says, once the link will not come back, of a start a connection that dropped wrote
-/// before the daemon answered it, which the daemon may have carried out: it makes a thread as it starts it, before
-/// its first message is sent, and the list of the next interface to reach it would show that thread.
+/// whole before the daemon answered it, which the daemon may have carried out: it makes a thread as it starts it,
+/// before its first message is sent, and the list of the next interface to reach it would show that thread.
 const START_NEVER_KNOWN: &str = "The link to the daemon dropped after the start was sent and before the daemon \
                                  answered it, and nullcode will not reconnect to see whether the daemon made the \
                                  thread. If it did, the list shows it, with nothing in it, the next time nullcode is \
@@ -1134,7 +1134,7 @@ impl Screen {
     }
 
     /// Puts `untaken`, handed to the daemon for the thread `id` and never shown taken, back in its box, saying
-    /// `reached` if a connection may have written any of it to the daemon, and else that none of it was sent.
+    /// `reached` if a connection may have written any of it whole to the daemon, and else that none of it was sent.
     fn give_back(&mut self, app: &App, id: ThreadId, untaken: Vec<Submitted>, reached: &str) {
         if untaken.is_empty() {
             return;
@@ -2042,7 +2042,7 @@ mod tests {
     }
 
     /// A message the user submits that the connection, already ended, does not take, and one the link tells back it
-    /// wrote none of, wait for the link to come back, and are sent then, each once, by the name it was first sent
+    /// never wrote whole, wait for the link to come back, and are sent then, each once, by the name it was first sent
     /// with; nothing is back in the box, and the page says nothing of them.
     #[test]
     fn a_message_the_link_did_not_send_is_sent_again_by_its_name_once_the_link_is_back() {
@@ -2248,8 +2248,8 @@ mod tests {
         assert!(rows(&frame).join(" ").contains(said), "{frame}");
     }
 
-    /// Messages the link wrote none of are sent again in the order they were first sent, and, once the link will not
-    /// come back, are back in the box in that order.
+    /// Messages the link never wrote whole are sent again in the order they were first sent, and, once the link will
+    /// not come back, are back in the box in that order.
     #[test]
     fn messages_the_link_did_not_send_are_sent_again_or_come_back_in_the_order_they_were_sent() {
         let sent_twice = |gone_for_good: bool| {
@@ -2522,8 +2522,8 @@ mod tests {
     }
 
     /// Once the link will not come back, a start the daemon never answered is back to being typed, its first message
-    /// in the box: saying it was not sent if no connection ever wrote it, however many dropped, and that the daemon
-    /// may have made the thread if one did.
+    /// in the box: saying it was not sent if no connection ever wrote it whole, however many dropped, and that the
+    /// daemon may have made the thread if one did.
     #[test]
     fn a_start_never_answered_as_the_link_drops_for_good_says_whether_it_was_ever_written() {
         let ended = |written: bool| {

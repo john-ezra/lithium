@@ -33,7 +33,8 @@ pub struct Link {
 
 /// The link to the daemon is down, for `reason`, in words for the user: its connection ended, or the latest try to
 /// bring it back failed. It is tried again if `retrying`, and else it stays down. `unsent` is what the app handed the
-/// connection that ended and the link wrote none of, in the order handed, which only the first word of a drop holds.
+/// connection that ended and the link never wrote whole, which the daemon never read, in the order handed, which only
+/// the first word of a drop holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Disconnected {
     pub reason: String,
@@ -48,7 +49,7 @@ pub struct Reconnected;
 
 /// Where the app hands the daemon its messages: always to the connection it was last told of, by the link's start or a
 /// [`Reconnected`]. A message is never carried over to the next connection, since the app could not yet know it was
-/// for a connection that follows nothing: one the connection that ended had taken and not begun to write comes back
+/// for a connection that follows nothing: one the connection that ended had taken and not written whole comes back
 /// in [`Disconnected::unsent`], and one handed after it ended is not taken.
 #[derive(Clone)]
 pub struct Outbox(Arc<Mutex<mpsc::UnboundedSender<ClientMessage>>>);
@@ -190,22 +191,20 @@ impl Link {
         outbox
     }
 
-    /// Carries messages over the connection until it ends, and says why it ended and what of `queue` it wrote none of,
-    /// in order, or nothing if the app has ended. Once it has ended, `queue` takes nothing more.
+    /// Carries messages over the connection until it ends, and says why it ended and what of `queue` it never wrote
+    /// whole, in order, or nothing if the app has ended. Once it has ended, `queue` takes nothing more.
     async fn serve(
         self,
         mut queue: mpsc::UnboundedReceiver<ClientMessage>,
         proxy: &AppProxy,
     ) -> Option<(String, Vec<ClientMessage>)> {
         let Self { mut lines, received, mut writer } = self;
-        // Outside what the select below drops, so that the message being written when the connection ends is known,
-        // and so is whether any of it was written.
-        let mut writing: Option<(ClientMessage, usize)> = None;
+        // Outside what the select below drops, so that the message being written when the connection ends is known.
+        let mut writing: Option<ClientMessage> = None;
         let transmit = async {
             while let Some(message) = queue.recv().await {
-                let line = encode(&message);
-                let (_, written) = writing.insert((message, 0));
-                if let Err(error) = write_line(&mut writer, &line, written).await {
+                let line = encode(writing.insert(message));
+                if let Err(error) = writer.write_all(&line).await {
                     return format!("the connection to the daemon failed: {error}");
                 }
                 writing = None;
@@ -217,9 +216,8 @@ impl Link {
             reason = receive(&mut lines, received, proxy) => reason?,
             reason = transmit => reason,
         };
-        // A line partly written may have reached the daemon, which reads a last line without its newline.
-        let mut unsent: Vec<ClientMessage> =
-            writing.and_then(|(message, written)| (written == 0).then_some(message)).into_iter().collect();
+        // The daemon reads a line only once its newline, the last of it written, has come.
+        let mut unsent: Vec<ClientMessage> = writing.into_iter().collect();
         queue.close();
         while let Ok(message) = queue.try_recv() {
             unsent.push(message);
@@ -312,20 +310,6 @@ async fn deliver(mut push: impl FnMut() -> Result<(), ProxyError>) -> bool {
             Err(ProxyError::Full) => tokio::time::sleep(Duration::from_millis(10)).await,
         }
     }
-}
-
-/// Writes `line` whole, counting in `written` how many of its bytes have been written, so that it says so however
-/// the write ends.
-async fn write_line(writer: &mut OwnedWriteHalf, line: &[u8], written: &mut usize) -> io::Result<()> {
-    while *written < line.len() {
-        match writer.write(&line[*written..]).await {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(count) => *written += count,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
 }
 
 async fn next_line(lines: &mut Lines<BufReader<OwnedReadHalf>>) -> io::Result<String> {
@@ -532,36 +516,44 @@ mod tests {
         assert_eq!(after.map_err(|error| error.kind()), Err(io::ErrorKind::WouldBlock), "the link tried again");
     }
 
-    /// When the connection ends, what the link was handed and knows it wrote none of is told back, so the app can
-    /// say it was not sent; what it may have written is not, since only the daemon's thread can tell.
+    /// When the connection ends, what the link was handed and never wrote whole is told back, so the app can say it
+    /// was not sent and send it again: what it wrote none of, and what it wrote only part of, which the daemon never
+    /// reads, as a line is a request only once its newline comes. What it wrote whole is not, since only the daemon
+    /// can tell whether it was read.
     #[test]
-    fn a_connection_that_ends_tells_back_what_it_was_handed_and_wrote_none_of() {
+    fn a_connection_that_ends_tells_back_what_it_was_handed_and_never_wrote_whole() {
         let (_directory, path) = socket_place("unsent");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let daemon = std::thread::spawn(move || {
-            use std::io::{BufRead, Write};
+            use std::io::{BufRead, Read, Write};
             let (mut connection, _) = listener.accept().unwrap();
             connection.write_all(&encode(&Hello::current())).unwrap();
-            std::io::BufReader::new(&connection).read_line(&mut String::new()).unwrap();
+            let mut reading = std::io::BufReader::new(connection);
+            reading.read_line(&mut String::new()).unwrap();
+            reading.read_line(&mut String::new()).unwrap();
+            // Of the line after the whole one, a part, and then the daemon goes away.
+            reading.read_exact(&mut [0; 1024]).unwrap();
         });
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let link = runtime.block_on(Link::connect_as(&path, LocalUser::current(), HELLO_WITHIN)).ok().unwrap();
-        daemon.join().unwrap();
         let (connection, queue) = mpsc::unbounded_channel();
-        let handed = ["One", "Two"].map(|text| ClientMessage::Send {
-            thread: ThreadId(1),
-            text: text.to_owned(),
-            send_id: SendId::new().unwrap(),
-        });
+        // The second far longer than a socket holds, so that the daemon going away cuts it part way.
+        let handed = ["Whole".to_owned(), "Cut ".repeat(4 << 20), "Never begun".to_owned()]
+            .map(|text| ClientMessage::Send { thread: ThreadId(1), text, send_id: SendId::new().unwrap() });
         for message in &handed {
             connection.send(message.clone()).unwrap();
         }
         let app = opentui::testing::TestApp::new(20, 5);
 
         let ended = runtime.block_on(link.serve(queue, &app.proxy()));
+        daemon.join().unwrap();
 
         let (_, unsent) = ended.expect("the app is there");
-        assert_eq!(unsent, handed);
+        let begun = |messages: &[ClientMessage]| -> Vec<String> {
+            messages.iter().map(|message| encode(message).into_iter().take(48).map(char::from).collect()).collect()
+        };
+        assert_eq!(begun(&unsent), begun(&handed[1..]), "told back otherwise than the lines not written whole");
+        assert!(unsent == handed[1..], "what was told back is not what was handed");
         assert!(connection.send(ClientMessage::List).is_err(), "the connection that ended still takes messages");
     }
 }
