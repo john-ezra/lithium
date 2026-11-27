@@ -331,7 +331,8 @@ pub(crate) fn opened(result: &RawValue) -> Option<String> {
 
 /// What the result of `session/new`, `session/resume`, or `session/load` says the session runs on, in the thread's
 /// words: the model, as the value of the option of the model's category, and the mode, by the name Antigravity gives
-/// it, or else its id. Each is there only if Antigravity says it in a way Null Code can read.
+/// it, or else, if it gives none or an empty one, its id. Each is there only if Antigravity says it in a way Null Code
+/// can read.
 pub(crate) fn settings(result: &RawValue) -> Settings {
     let Ok(answer) = serde_json::from_str::<SessionAnswer>(result.get()) else { return Settings::default() };
     let model = answer.config_options.into_iter().flat_map(|options| options.0).find_map(|option| match option {
@@ -344,7 +345,9 @@ pub(crate) fn settings(result: &RawValue) -> Settings {
     });
     let mode = answer.modes.map(|ModeState { current_mode_id, available_modes }| {
         let named = available_modes.into_iter().flat_map(|modes| modes.0).find_map(|mode| match mode {
-            Maybe::Expected(ModeInfo { id, name: Some(name) }) if id == current_mode_id => Some(name),
+            Maybe::Expected(ModeInfo { id, name: Some(name) }) if id == current_mode_id && !name.trim().is_empty() => {
+                Some(name)
+            }
             _ => None,
         });
         named.map_or(current_mode_id, |name| name.to_lowercase())
@@ -651,13 +654,15 @@ mod tests {
     fn a_sessions_answer_says_its_model_by_the_models_option_and_its_mode_by_name() {
         let mode = |id: &str| {
             json!({"currentModeId": id, "availableModes": [
-                {"id": "default", "name": "Default"}, {"id": "accept-edits", "name": "Accept edits"}, {"id": "plan"}, 7
+                {"id": "default", "name": "Default"}, {"id": "accept-edits", "name": "Accept edits"}, {"id": "plan"}, 7,
+                {"id": "blank", "name": " "}
             ]})
         };
         let model = |value: Value| json!([{"category": "mode", "currentValue": "plan"}, {"id": "chosen", "category": "model", "currentValue": value}]);
         let answers = [
             json!({"modes": mode("accept-edits"), "configOptions": model(json!("model one"))}),
             json!({"modes": mode("plan"), "configOptions": model(json!(3))}),
+            json!({"modes": mode("blank")}),
             json!({"modes": mode("unlisted")}),
             json!({"modes": {"availableModes": []}, "configOptions": model(json!("model two"))}),
             json!({"sessionId": "only"}),
@@ -675,6 +680,7 @@ mod tests {
             [
                 said(Some("model one"), Some("accept edits")),
                 said(None, Some("plan")),
+                said(None, Some("blank")),
                 said(None, Some("unlisted")),
                 said(Some("model two"), None),
                 said(None, None),
