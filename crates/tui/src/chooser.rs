@@ -35,8 +35,9 @@ pub struct Chooser {
     top: usize,
     /// What the chooser says under its choices until the next key, such as why a choice was not made.
     said: Option<String>,
-    /// The choice that skips the checks the user is asked to confirm, if one is.
-    confirming: Option<Confirmation<(Part, String)>>,
+    /// The choice that skips the checks the user is asked to confirm, if one is, and what the agent offered as the
+    /// question was asked, which the question is about.
+    confirming: Option<Confirmation<(Part, String, Offer)>>,
     theme: Theme,
 }
 
@@ -74,7 +75,7 @@ const KEYS: &[&str] = &["enter choose", "esc back", "↑↓ move", "ctrl+c quit"
 /// The keys while a choice that skips the checks asks to be confirmed, once the confirming key acts.
 const CONFIRM_KEYS: &[&str] = &["ctrl+y skip checks", "any other key keeps the mode"];
 
-/// The fewest columns a choice's name is cut to before its description gives way to it, and the fewest the
+/// The fewest columns the names of a part's choices are cut to, to leave their descriptions room, and the fewest a
 /// description shows in, rather than none of it.
 const NAME_LEAST: usize = 12;
 const DESCRIPTION_LEAST: usize = 12;
@@ -163,13 +164,14 @@ impl Chooser {
         if !key.matches("enter") {
             return None;
         }
-        let (part, id) = self.cursor.clone()?;
+        // As in the list, a choice is chosen only where it is drawn.
+        let (part, id) = self.cursor.clone().filter(|_| self.room(app, thread) > 0)?;
         let choice = thread.offer.find(part, &id)?;
         if !choice.skips_checks {
             return Some(Chose::Choose { part, choice: id, confirmed: false });
         }
         match self.whole(app, thread, part, &id) {
-            Some(_) => self.confirming = Some(Confirmation::new((part, id))),
+            Some(_) => self.confirming = Some(Confirmation::new((part, id, thread.offer.clone()))),
             None => self.said = Some(TOO_SMALL.to_owned()),
         }
         None
@@ -180,7 +182,7 @@ impl Chooser {
     /// then.
     fn confirm(&mut self, key: &KeyEvent) -> Option<Chose> {
         let answer = self.confirming.as_ref()?.answer(key, "ctrl+y")?;
-        let (part, choice) = self.confirming.take()?.of;
+        let (part, choice, _) = self.confirming.take()?.of;
         match answer {
             Answer::Confirmed => Some(Chose::Choose { part, choice, confirmed: true }),
             Answer::Early => {
@@ -256,7 +258,7 @@ impl Chooser {
         let (width, height) = app.size();
         let rows = usize::from(height).saturating_sub(2);
         if let Some(confirming) = &self.confirming {
-            let (part, id) = &confirming.of;
+            let (part, id, _) = &confirming.of;
             return self.question(app, thread, *part, id).unwrap_or_default();
         }
         let said = match (&self.said, thread.running_turn) {
@@ -290,15 +292,15 @@ impl Chooser {
     }
 
     /// Draws the chooser for `thread` as it stands, from the line that keeps the cursor in view, with the word for
-    /// the link to the daemon while it is `down`. A question that cannot reach the daemon, whose choice the agent no
-    /// longer offers, or that no longer shows whole, ends saying why.
+    /// the link to the daemon while it is `down`. A question that cannot reach the daemon, whose offer changed under
+    /// it, or that no longer shows whole, ends saying why.
     pub fn draw(&mut self, app: &App, thread: &Thread, down: Option<&str>) {
         let ended = match &self.confirming {
             Some(_) if down.is_some() => Some("Not changed, as the daemon could not be reached."),
-            Some(Confirmation { of: (part, id), .. }) if thread.offer.find(*part, id).is_none() => {
-                Some("Not changed, as the agent no longer offers that mode.")
+            Some(Confirmation { of: (.., offer), .. }) if thread.offer != *offer => {
+                Some("Not changed, as what the agent offers changed while it asked.")
             }
-            Some(Confirmation { of: (part, id), .. }) if self.whole(app, thread, *part, id).is_none() => {
+            Some(Confirmation { of: (part, id, _), .. }) if self.whole(app, thread, *part, id).is_none() => {
                 Some(TOO_SMALL)
             }
             _ => None,
@@ -371,10 +373,12 @@ impl Chooser {
                     let name = one_line(app, &choice.name);
                     let description = one_line(app, &choice.description);
                     let width = widths[usize::from(*part == Part::Mode)].min(room);
-                    // The description shows beside the least of the name, or not at all.
-                    let beside = room.saturating_sub(width.max(NAME_LEAST.min(width)) + 2);
+                    // The names give way to the descriptions down to their least, and a description shows in at least
+                    // its least, or not at all.
+                    let named = width.min(room.saturating_sub(DESCRIPTION_LEAST + 2).max(NAME_LEAST));
+                    let beside = room.saturating_sub(named + 2);
                     let shows = !description.is_empty() && beside >= DESCRIPTION_LEAST;
-                    let named = if shows { width } else { room };
+                    let named = if shows { named } else { room };
                     let marks = format!("{}{}", if chosen { "› " } else { "  " }, if *runs_on { "● " } else { "  " });
                     // The marks keep their columns, however narrow the row, so that a choice chosen is seen to be.
                     view.add(&Text::new(app, marks).shrink(0.0).wrap(WrapMode::None));
@@ -580,7 +584,7 @@ mod tests {
 
     /// The question of a mode that skips the checks is never asked where it cannot show whole, so that nothing is
     /// confirmed unread, and one asked ends unconfirmed once it no longer shows whole, or the agent no longer offers
-    /// the mode.
+    /// what it offered as it was asked.
     #[test]
     fn the_question_of_a_mode_that_skips_the_checks_ends_unconfirmed_where_it_cannot_show_whole() {
         let (app, sent) = choosing(80, 6);
@@ -603,7 +607,7 @@ mod tests {
 
         assert!(small.contains(TOO_SMALL), "{small}");
         assert!(shrunk.contains(TOO_SMALL), "{shrunk}");
-        assert!(withdrawn.contains("Not changed, as the agent no longer offers that mode."), "{withdrawn}");
+        assert!(withdrawn.contains("Not changed, as what the agent offers changed while it asked."), "{withdrawn}");
         assert!(withdrawn.contains("The agent stopped offering."), "{withdrawn}");
         assert!(chosen(&sent).is_empty());
     }
@@ -638,8 +642,8 @@ mod tests {
     }
 
     /// What became of the last choice of each part, as the daemon tells it, whoever made it: the session row says a
-    /// choice that waits for the next turn, one refused, and one that has ended, and the chooser says why a refusal
-    /// came, in the agent's words; a choice taken says nothing, the row saying what the thread runs on.
+    /// choice that waits for the next turn, one refused, and one that has ended, and the chooser says what the daemon
+    /// says of a refusal; a choice taken says nothing, the row saying what the thread runs on.
     #[test]
     fn the_session_row_and_the_chooser_say_what_became_of_the_last_choice_of_each() {
         let (app, _) = showing(100, 20, earlier());
@@ -649,7 +653,7 @@ mod tests {
         let skipping = choosable("bypassPermissions", "bypass permissions", "", true, None);
         app.proxy().send(picked(Part::Model, sonnet.clone(), Stands::Waiting)).unwrap();
         let waits = settled(&app);
-        let refused = Stands::Refused { reason: "Claude Code refuses\nsonnet.".to_owned() };
+        let refused = Stands::Refused { reason: "Claude Code refused\nthe change.".to_owned() };
         app.proxy().send(picked(Part::Model, sonnet.clone(), refused)).unwrap();
         app.proxy().send(picked(Part::Mode, skipping, Stands::Lapsed)).unwrap();
         let ended = settled(&app);
@@ -664,12 +668,111 @@ mod tests {
         assert_eq!(row(&waits), "claude-opus-5 · default · next turn: Sonnet limits: not yet known", "{waits}");
         let expected = "claude-opus-5 · default · Sonnet refused · bypass permissions ended limits: not yet known";
         assert_eq!(row(&ended), expected, "{ended}");
-        assert!(chooser.contains("Model · Sonnet refused: Claude Code refuses sonnet."), "{chooser}");
+        assert!(chooser.contains("Model · Sonnet refused: Claude Code refused the change."), "{chooser}");
         assert!(chooser.contains("Permission mode · bypass permissions ended"), "{chooser}");
         assert_eq!(
             row(&taken),
             "claude-sonnet-5 · default · bypass permissions ended limits: not yet known",
             "{taken}"
         );
+    }
+
+    /// What a Claude thread offers, as [`offered`], with the second model's name `name`.
+    fn renamed(name: &str) -> Offer {
+        let DaemonMessage::Event { event: ThreadEvent::Offered { mut offer }, .. } = offered() else { unreachable!() };
+        if let Offer::Choices { models, .. } = &mut offer {
+            models[1].name = name.to_owned();
+        }
+        offer
+    }
+
+    /// How many times the screen has asked the daemon what the thread's agent offers.
+    fn asked(sent: &RefCell<Vec<ClientMessage>>) -> usize {
+        sent.borrow().iter().filter(|message| **message == ClientMessage::Choices { thread: THREAD }).count()
+    }
+
+    /// The chooser shows what the thread holds whenever the daemon sends the thread whole: after the link comes back
+    /// to a daemon that has started again, which holds no offer, it asks again and says so, and enter chooses
+    /// nothing until the agent has answered; and a thread sent whole whose offer has changed shows the change.
+    #[test]
+    fn the_chooser_shows_what_the_thread_holds_once_it_is_sent_whole_and_asks_again_where_it_holds_nothing() {
+        let (app, sent) = choosing(80, 20);
+        let mut thread = earlier();
+        thread.apply(&ThreadEvent::SettingsChanged {
+            settings: Settings {
+                model: Setting::new("claude-opus-5".to_owned()),
+                mode: Setting::new("default".to_owned()),
+            },
+        });
+        app.proxy().send(dropped()).unwrap();
+        settled(&app);
+        app.proxy().send(crate::link::Reconnected).unwrap();
+        app.proxy().send(DaemonMessage::List { agents: vec!["test".to_owned()], threads: Vec::new() }).unwrap();
+        app.proxy().send(DaemonMessage::Opened { thread: thread.clone() }).unwrap();
+        let again = settled(&app);
+        app.press("enter");
+        let unchosen = chosen(&sent);
+        thread.offer = renamed("Sonnet, renamed");
+        app.proxy().send(DaemonMessage::Snapshot { thread }).unwrap();
+        let renamed = settled(&app);
+
+        assert!(again.contains(ASKING) && !again.contains("Sonnet"), "{again}");
+        assert_eq!(asked(&sent), 2, "the chooser did not ask again");
+        assert!(unchosen.is_empty(), "enter chose what was not drawn: {unchosen:?}");
+        assert!(renamed.contains("Sonnet, renamed"), "{renamed}");
+    }
+
+    /// A question of a mode that skips the checks is about what the agent offered as it was asked, so it ends
+    /// unconfirmed, saying so, once that changes, however little.
+    #[test]
+    fn a_question_ends_unconfirmed_once_what_the_agent_offers_changes() {
+        let (app, sent) = choosing(80, 24);
+        for _ in 0..4 {
+            app.press("down");
+        }
+        app.press("enter");
+        app.proxy().send(event(ThreadEvent::Offered { offer: renamed("Sonnet, renamed") })).unwrap();
+        let changed = settled(&app);
+        app.advance(ARM_AFTER);
+        app.press("ctrl+y");
+
+        assert!(changed.contains("Not changed, as what the agent offers changed while it asked."), "{changed}");
+        assert!(!changed.contains("Skip the permission checks"), "{changed}");
+        assert!(chosen(&sent).is_empty());
+    }
+
+    /// At a size with no row for a choice, enter chooses nothing, as in the list: the choice under the cursor is
+    /// never drawn there.
+    #[test]
+    fn enter_chooses_nothing_where_no_choice_is_drawn() {
+        let (short, short_sent) = choosing(80, 2);
+        short.press("enter");
+        let (running, running_sent) = choosing(40, 4);
+        running.proxy().send(waiting(2, "Go on")).unwrap();
+        running.proxy().send(event(ThreadEvent::TurnStarted { message: ItemId(2) })).unwrap();
+        let frame = settled(&running);
+        running.press("enter");
+
+        assert!(chosen(&short_sent).is_empty(), "enter chose at 80 by 2");
+        assert!(!frame.contains("Default (recommended)"), "a choice was drawn:\n{frame}");
+        assert!(chosen(&running_sent).is_empty(), "enter chose at 40 by 4 while a turn ran");
+    }
+
+    /// A name too long for a row beside its description is cut, down to the least of a name, so that the
+    /// descriptions of every choice of its part still show.
+    #[test]
+    fn a_long_name_gives_way_to_the_descriptions_of_its_part() {
+        let (app, _) = choosing(80, 20);
+        let long = "Sonnet, with a name far too long to leave its description or any other room in the row";
+        app.proxy().send(event(ThreadEvent::Offered { offer: renamed(long) })).unwrap();
+
+        let frame = settled(&app);
+
+        let rows = rows(&frame);
+        assert!(
+            rows.iter().any(|row| row.starts_with("› ● Default (recommended)") && row.ends_with("Opus 5")),
+            "{frame}"
+        );
+        assert!(rows.iter().any(|row| row.starts_with("Sonnet, with a name") && row.ends_with("Fast")), "{frame}");
     }
 }

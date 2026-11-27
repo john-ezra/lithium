@@ -17,7 +17,7 @@ use crate::link::{Disconnected, Reconnected};
 use crate::list::{Chosen, List, branch_shown, state_word};
 use crate::page;
 use crate::worktree::Choice;
-use nullcode_protocol::{ClientMessage, DaemonMessage, Part, Reply, Setting, Thread, ThreadEvent, ThreadId};
+use nullcode_protocol::{ClientMessage, DaemonMessage, Offer, Part, Reply, Setting, Thread, ThreadEvent, ThreadId};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -709,11 +709,11 @@ impl Screen {
         Some((left, right.map(|form| form.0.clone()).unwrap_or_default()))
     }
 
-    /// Has the session row say again what it says of the limits, as time has aged it, if the page has room for the
-    /// row and what it would say has changed: the rest of the page is left as it is, unless the row comes to say
+    /// Has the session row say again what it says of the limits, as time has aged it, if the page shows, uncovered by
+    /// the list or the chooser, has room for the row, and what the row would say has changed: the rest of the page is left as it is, unless the row comes to say
     /// something where it said nothing, or the other way round, which changes the rows the page shares out.
     fn age(&self, app: &App) {
-        if self.list.view.is_visible() || !self.session_room.get() {
+        if !self.page.is_visible() || !self.session_room.get() {
             return;
         }
         let width = usize::from(app.size().0);
@@ -1055,7 +1055,9 @@ impl Screen {
     }
 
     /// Puts `thread`, as the daemon sends it whole, in place of the screen's copy of it, shown or followed, which is
-    /// the one way a copy is replaced: what it gained settles what was handed to the daemon for it.
+    /// the one way a copy is replaced: what it gained settles what was handed to the daemon for it. The chooser, if it
+    /// shows the thread, shows what the thread holds now, and asks the daemon again what the agent offers if the
+    /// thread holds no offer, as one the daemon has loaded again does not.
     fn install(&mut self, app: &App, thread: Thread) {
         let id = thread.id;
         let Some(held) = self.held(id) else { return };
@@ -1064,7 +1066,12 @@ impl Screen {
         }
         match self.conversation_of(id) {
             Some(conversation) => {
+                let unasked = thread.offer == Offer::NotAsked;
                 conversation.borrow_mut().show(app, thread);
+                if self.chooser.is_shown() && self.shown_id() == Some(id) && unasked && self.reachable() {
+                    (self.send)(ClientMessage::Choices { thread: id });
+                }
+                self.draw_chooser(app);
                 self.refresh(app);
             }
             None => drop(self.followed.insert(id, thread)),
@@ -3257,8 +3264,8 @@ mod tests {
     }
 
     /// The clock that ages what the session row says of the limits paints nothing while nothing it shows can change:
-    /// on a page with no thread, under the list, and on a row whose words do not age, or have not aged; once they
-    /// have, it says them again.
+    /// on a page with no thread, under the list or the chooser, and on a row whose words do not age, or have not aged;
+    /// once they have, it says them again.
     #[test]
     fn the_clock_repaints_only_a_session_row_whose_words_have_aged() {
         let idle = |app: &TestApp, later: u64| {
@@ -3271,15 +3278,18 @@ mod tests {
         let new = starting(100, 10, Start::New { agent: None, folder: "/home/someone".to_owned() }).0;
         let (listed, _) = showing(100, 10, in_session(claude_settings(), two_windows()));
         listed.press("ctrl+t");
+        let (choosing, _) = showing(100, 10, in_session(claude_settings(), two_windows()));
+        choosing.press("ctrl+p");
         let unaging = showing(100, 10, in_session(claude_settings(), Limits::NoSource)).0;
         let unaged = showing(100, 10, in_session(claude_settings(), two_windows())).0;
         let aging = showing(100, 10, in_session(claude_settings(), two_windows())).0;
 
-        let painted = [idle(&new, 3600), idle(&listed, 3600), idle(&unaging, 3600), idle(&unaged, 0)];
+        let painted =
+            [idle(&new, 3600), idle(&listed, 3600), idle(&choosing, 3600), idle(&unaging, 3600), idle(&unaged, 0)];
         assert_eq!(
             painted,
-            [0, 0, 0, 0],
-            "the page with no thread, the list, a row that cannot age, and one not yet aged"
+            [0, 0, 0, 0, 0],
+            "the page with no thread, the list, the chooser, a row that cannot age, and one not yet aged"
         );
         assert!(idle(&aging, 3600) > 0, "a row whose words aged was not painted");
         set_now(EPOCH + 3600);
