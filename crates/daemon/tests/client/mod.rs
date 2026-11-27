@@ -52,7 +52,8 @@ pub fn start_daemon(path: &SocketPath, agents: Agents) {
     tokio::spawn(serve(socket, store, agents, isolated_git()));
 }
 
-/// The `git` a test's daemon runs, which reads no one's settings, so that no test reads or depends on the user's.
+/// The `git` a test's daemon runs, which reads no one's settings and is given nothing of the test's environment but
+/// its `PATH`, so that no test reads or depends on the user's settings, nor on what the shell that runs it sets.
 pub fn isolated_git() -> Git {
     Git::with_settings("/dev/null")
 }

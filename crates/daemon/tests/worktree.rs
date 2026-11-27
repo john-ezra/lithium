@@ -1,6 +1,8 @@
 //! Threads in Git repositories, served over a real Unix socket: started in a new worktree the daemon makes with the
 //! user's own `git`, and showing the branch their folder is on. Each repository is made for its test, with settings of
-//! its own, and the daemon's `git` reads no one's, so no test reads or depends on the user's Git settings.
+//! its own, and the daemon's `git` reads no one's; and every program a test starts, the daemon and its `git` among
+//! them, starts from an environment of the test's own, so no test reads or depends on the user's Git settings, nor on
+//! what the shell that runs it sets.
 
 mod client;
 
@@ -28,19 +30,19 @@ fn agents() -> Agents {
     Agents::new().register("where", |folder, _| Box::new(Where(folder.to_owned())))
 }
 
-/// `git`, to run in `folder`, reading no one's settings, and acting on the repository `folder` is in whatever the
-/// environment that runs the tests names, as the daemon's own does.
+/// `program`, to run in the environment every program a test starts has, whatever the shell that runs the tests
+/// sets: its `PATH`, and no one's settings for Git.
+fn known(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    command.env_clear().envs(std::env::var_os("PATH").map(|path| ("PATH", path)));
+    command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null");
+    command
+}
+
+/// `git`, to run in `folder`, as [`known`] runs it.
 fn git_in(folder: &Path) -> Command {
-    static LOCAL: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let local = LOCAL.get_or_init(|| {
-        let listed = Command::new("git").args(["rev-parse", "--local-env-vars"]).output().expect("git runs");
-        String::from_utf8(listed.stdout).unwrap().lines().map(str::to_owned).collect()
-    });
-    let mut command = Command::new("git");
-    command.arg("-C").arg(folder).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null");
-    for variable in local {
-        command.env_remove(variable);
-    }
+    let mut command = known("git");
+    command.arg("-C").arg(folder);
     command
 }
 
@@ -419,15 +421,19 @@ async fn a_thread_whose_worktree_was_deleted_by_hand_says_so_and_sends_the_agent
     assert!(thread.worktree, "the thread forgot the daemon made its worktree");
 }
 
-/// The daemon itself, `nullcoded`, serving at `path` with its state beside the socket, in this test's environment and
-/// `environment` besides, reading no one's Git settings; ended when dropped.
+/// The daemon itself, `nullcoded`, to serve at `path` with its state beside the socket, as [`known`] runs it.
+fn nullcoded(path: &SocketPath) -> Command {
+    let mut command = known(env!("CARGO_BIN_EXE_nullcoded"));
+    command.env("NULLCODE_STATE_DIR", path.state()).env("NULLCODE_SOCKET", &path.0);
+    command
+}
+
+/// The daemon itself, serving at `path`, as [`nullcoded`] runs it with `environment` besides; ended when dropped.
 struct Daemon(std::process::Child);
 
 impl Daemon {
     fn start(path: &SocketPath, environment: &[(&str, &Path)]) -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_nullcoded"));
-        command.env("NULLCODE_STATE_DIR", path.state()).env("NULLCODE_SOCKET", &path.0);
-        command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null");
+        let mut command = nullcoded(path);
         command.envs(environment.iter().copied());
         let daemon = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         let listening = std::time::Instant::now();
@@ -1009,12 +1015,8 @@ fn git_has_no_terminal_to_ask_on_even_when_the_daemon_runs_in_one() {
     assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
     // SAFETY: openpty made both, and nothing else owns them.
     let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
-    let mut daemon = Command::new(env!("CARGO_BIN_EXE_nullcoded"));
+    let mut daemon = nullcoded(&path);
     daemon
-        .env("NULLCODE_STATE_DIR", path.state())
-        .env("NULLCODE_SOCKET", &path.0)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .stdin(Stdio::from(theirs.try_clone().unwrap()))
         .stdout(Stdio::from(theirs.try_clone().unwrap()))
         .stderr(Stdio::from(theirs));

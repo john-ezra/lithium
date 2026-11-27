@@ -39,7 +39,7 @@ use crate::child::group::Groups;
 use crate::store::Worktree;
 use nullcode_protocol::Head;
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
@@ -152,8 +152,8 @@ impl Purpose {
 /// How the daemon runs `git`.
 #[derive(Clone)]
 pub struct Git {
-    /// The one file `git` takes its settings from, in place of the user's and the system's, if not the usual ones.
-    settings: Option<PathBuf>,
+    /// The environment every `git` starts from, in place of the daemon's, if not the daemon's.
+    environment: Option<Vec<(OsString, OsString)>>,
     /// For each repository, by its Git directory, what is held while a worktree of it is made, so that no two starts
     /// pick the same branch. Starts in different repositories wait on nothing of each other's.
     making: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
@@ -172,7 +172,7 @@ pub struct Git {
 impl Default for Git {
     fn default() -> Self {
         Self {
-            settings: None,
+            environment: None,
             making: Arc::default(),
             groups: Groups::default(),
             undoing: Groups::default(),
@@ -251,10 +251,14 @@ impl Git {
         Self::default()
     }
 
-    /// The `git` on the daemon's `PATH`, taking its settings from `file` alone, for a test that must neither read nor
-    /// depend on the user's or the system's.
+    /// The `git` on the daemon's `PATH`, taking its settings from `file` alone, and given nothing of the daemon's
+    /// environment but that `PATH`, for a test, whose result then depends neither on the user's settings for Git nor
+    /// on what the shell that runs it sets.
     pub fn with_settings(file: impl Into<PathBuf>) -> Self {
-        Self { settings: Some(file.into()), ..Self::default() }
+        let file = file.into().into_os_string();
+        let mut environment = vec![("GIT_CONFIG_GLOBAL".into(), file.clone()), ("GIT_CONFIG_SYSTEM".into(), file)];
+        environment.extend(std::env::var_os("PATH").map(|path| ("PATH".into(), path)));
+        Self { environment: Some(environment), ..Self::default() }
     }
 
     /// Runs no more `git` but to take away what a start made, ends every `git` running, waits for every start it cut
@@ -548,6 +552,9 @@ impl Git {
     fn command(&self, folder: &Path, purpose: Purpose, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Command {
         let reads = matches!(purpose, Purpose::Read | Purpose::Find(_));
         let mut command = Command::new("git");
+        if let Some(environment) = &self.environment {
+            command.env_clear().envs(environment.iter().map(|(name, value)| (name, value)));
+        }
         // Started in the folder, rather than told of it, as Git also looks at the folder it was started in.
         command.current_dir(folder);
         if reads {
@@ -571,9 +578,6 @@ impl Git {
         command.envs(ENVIRONMENT);
         if !purpose.asked() {
             command.envs(REACHES_NOTHING);
-        }
-        if let Some(settings) = &self.settings {
-            command.env("GIT_CONFIG_GLOBAL", settings).env("GIT_CONFIG_SYSTEM", settings);
         }
         command
     }
@@ -884,14 +888,13 @@ mod tests {
         assert_eq!(Git::with_settings("/dev/null").head(&directory.0).await, None);
     }
 
-    /// Runs `git` in `folder` with `args`, reading no one's settings, which must succeed.
+    /// Runs `git` in `folder` with `args`, reading no one's settings and given nothing of the test's environment but
+    /// its `PATH`, which must succeed.
     fn git(folder: &Path, args: &[&str]) -> String {
         let mut command = std::process::Command::new("git");
-        command.current_dir(folder).args(args);
+        command.current_dir(folder).args(args).env_clear();
         command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null");
-        for variable in LOCAL_VARIABLES {
-            command.env_remove(variable);
-        }
+        command.envs(std::env::var_os("PATH").map(|path| ("PATH", path)));
         let output = command.output().expect("git runs");
         assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
         String::from_utf8(output.stdout).unwrap().trim_end().to_owned()
