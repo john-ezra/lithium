@@ -21,6 +21,10 @@
 //! refers to content the daemon keeps once, by the content's hash. The daemon may send a fresh
 //! [`DaemonMessage::Snapshot`] of a thread at any time, which replaces the client's copy.
 //!
+//! A thread also says what its agent runs on, its [`Settings`], as the agent's provider says, which the thread keeps,
+//! and the user's [`Limits`] on the provider's account, as the provider last said during a turn, which the daemon
+//! keeps only while it runs, for every thread of that agent at once.
+//!
 //! A [`ClientMessage::List`] asks for every thread the daemon has, each as a [`ThreadSummary`]: what it is about, where
 //! it works, on which agent and which branch, and where it stands. The daemon answers with the list as
 //! [`DaemonMessage::List`], which also names the agents a thread can start on, then a [`DaemonMessage::Listed`] for
@@ -65,9 +69,11 @@ pub use terminal::{Bytes, TerminalEvent, TerminalSize};
 
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::num::NonZeroU32;
+use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -358,6 +364,15 @@ pub enum ThreadEvent {
     Terminal {
         running: bool,
     },
+    /// The agent's provider says the thread's agent now runs as `settings` says.
+    SettingsChanged {
+        settings: Settings,
+    },
+    /// The daemon now holds `limits` of the agent's provider's account, which every thread of the same agent is told
+    /// of at once.
+    LimitsChanged {
+        limits: Limits,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -393,6 +408,179 @@ pub struct Thread {
     /// Whether a terminal runs for the thread, on the daemon's machine. It runs as long as its shell does, which no
     /// daemon that stops leaves running, so a thread the daemon has just come back with has none.
     pub terminal: bool,
+    /// What the thread's agent runs on, as its provider last said, which the thread keeps: after the daemon restarts,
+    /// what it last ran on until the provider says otherwise.
+    pub settings: Settings,
+    /// The user's limits on the agent's provider's account, which the daemon does not keep: after it restarts, they
+    /// are not yet known until a turn on the same agent hears of them.
+    pub limits: Limits,
+}
+
+/// What a thread's agent runs on, as its provider's own program last said, which is never what Null Code asked it to
+/// run on: each part is there only once the program has said it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SettingsSaid")]
+pub struct Settings {
+    /// The model, as the provider names it, such as `gpt-6.2-sol`.
+    pub model: Option<Setting>,
+    /// The permission mode, which says what the agent may do without asking, in words for the user, such as
+    /// `default` or `accept edits`.
+    pub mode: Option<Setting>,
+}
+
+/// [`Settings`] as a line gives them, before each is known to say anything.
+#[derive(Deserialize)]
+struct SettingsSaid {
+    model: Option<String>,
+    mode: Option<String>,
+}
+
+impl From<SettingsSaid> for Settings {
+    fn from(SettingsSaid { model, mode }: SettingsSaid) -> Self {
+        Self { model: model.and_then(Setting::new), mode: mode.and_then(Setting::new) }
+    }
+}
+
+/// One of a thread's [`Settings`], which is never blank: a setting of nothing but white space says nothing, so it is
+/// not a setting, and does not take the place of one that is known.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct Setting(String);
+
+impl Setting {
+    /// `said`, unless it is blank.
+    pub fn new(said: impl Into<String>) -> Option<Self> {
+        let said = said.into();
+        (!said.trim().is_empty()).then_some(Self(said))
+    }
+}
+
+impl Deref for Setting {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// What a provider said of the user's usage limits on its account. They are the account's, so every thread of the
+/// same agent holds the same.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Limits {
+    /// The agent's provider offers no way to hear of them.
+    NoSource,
+    /// The provider has said nothing of them since the daemon started, which asks for none: a provider says them only
+    /// in the turns the user starts.
+    NotYetKnown,
+    /// Each window of them the provider has spoken of, in the order first heard, each as last heard. A window the
+    /// provider has not spoken of is not among them.
+    Heard { windows: Vec<Heard> },
+}
+
+/// One window of a usage limit: how much of the plan's use may be spent in a stretch of time, and how much of it is.
+/// It says at least one of how much is used and when it resets, since a window said with neither tells nothing, and
+/// so it is made only by [`Limit::new`] and read only when it says one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "LimitSaid")]
+pub struct Limit {
+    window: Window,
+    used: Option<Used>,
+    resets: Option<u64>,
+}
+
+impl Limit {
+    /// The `window`, with how much of it is `used` and when it `resets`, in seconds since the Unix epoch, each if the
+    /// provider said; `None` if it said neither.
+    pub fn new(window: Window, used: Option<Used>, resets: Option<u64>) -> Option<Self> {
+        (used.is_some() || resets.is_some()).then_some(Self { window, used, resets })
+    }
+
+    pub fn window(&self) -> Window {
+        self.window
+    }
+
+    pub fn used(&self) -> Option<Used> {
+        self.used
+    }
+
+    pub fn resets(&self) -> Option<u64> {
+        self.resets
+    }
+}
+
+/// A [`Limit`] as a line gives it, before it is known to say anything.
+#[derive(Deserialize)]
+struct LimitSaid {
+    window: Window,
+    #[serde(default)]
+    used: Option<Used>,
+    #[serde(default)]
+    resets: Option<u64>,
+}
+
+impl TryFrom<LimitSaid> for Limit {
+    type Error = &'static str;
+
+    fn try_from(LimitSaid { window, used, resets }: LimitSaid) -> Result<Self, Self::Error> {
+        Self::new(window, used, resets).ok_or("a limit says neither how much is used nor when it resets")
+    }
+}
+
+/// Which window of a limit a [`Limit`] is, in values of Null Code's own, so that nothing a provider's program wrote
+/// can name it: what a provider calls a limit may name the account, its workspace, or its plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Window {
+    /// The stretch of time it spans.
+    pub minutes: NonZeroU32,
+    /// The family of models it counts the use of alone, if it is not of every model's use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<Models>,
+}
+
+/// A family of models a window can count the use of alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Models {
+    Opus,
+    Sonnet,
+}
+
+/// How much of a window is used, as a whole percentage from 0 to 100, which is 100 only once all of it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u8")]
+pub struct Used(u8);
+
+impl Used {
+    /// `percent` of a window used, rounded, but to 100 only once it is all used: a use past all of it is all of it,
+    /// and a number below none, or one that is not a number, is no use of the window, and is not said.
+    pub fn of_percent(percent: f64) -> Option<Self> {
+        if percent.is_nan() || percent < 0.0 {
+            return None;
+        }
+        Some(Self(if percent >= 100.0 { 100 } else { percent.round().min(99.0) as u8 }))
+    }
+
+    pub fn percent(self) -> u8 {
+        self.0
+    }
+}
+
+impl TryFrom<u8> for Used {
+    type Error = &'static str;
+
+    fn try_from(percent: u8) -> Result<Self, Self::Error> {
+        if percent <= 100 { Ok(Self(percent)) } else { Err("a use is a percentage from 0 to 100") }
+    }
+}
+
+/// A [`Limit`] as the daemon heard it, and when.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Heard {
+    #[serde(flatten)]
+    pub limit: Limit,
+    /// When the daemon heard it, in seconds since the Unix epoch, by the daemon's clock.
+    pub heard: u64,
 }
 
 /// A message the user sent that waits for its turn. It keeps its id when it joins the conversation.
@@ -568,6 +756,8 @@ impl Thread {
             head: None,
             worktree: false,
             terminal: false,
+            settings: Settings::default(),
+            limits: Limits::NotYetKnown,
         }
     }
 
@@ -608,6 +798,8 @@ impl Thread {
             ThreadEvent::TurnCompleted => self.running_turn = None,
             ThreadEvent::HeadChanged { head } => self.head = head.clone(),
             ThreadEvent::Terminal { running } => self.terminal = *running,
+            ThreadEvent::SettingsChanged { settings } => self.settings = settings.clone(),
+            ThreadEvent::LimitsChanged { limits } => self.limits = limits.clone(),
             ThreadEvent::ItemStarted { item, kind, text } => {
                 self.items.push(Item {
                     id: *item,

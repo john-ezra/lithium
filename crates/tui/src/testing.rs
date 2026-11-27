@@ -55,6 +55,8 @@ pub(crate) fn earlier() -> Thread {
         head: None,
         worktree: false,
         terminal: false,
+        settings: Default::default(),
+        limits: nullcode_protocol::Limits::NotYetKnown,
     }
 }
 
@@ -69,7 +71,7 @@ pub(crate) fn showing(width: u16, height: u16, thread: Thread) -> (TestApp, Rc<R
 pub(crate) fn starting(width: u16, height: u16, start: Start) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     let app = TestApp::new(width, height);
     let sent = Rc::new(RefCell::new(Vec::new()));
-    build(&app, start, Some("/home/someone".to_owned()), {
+    build(&app, start, Some("/home/someone".to_owned()), || NOW.get(), {
         let sent = sent.clone();
         move |message| {
             let taken = LINK_TAKES.get();
@@ -86,6 +88,16 @@ thread_local! {
     /// Whether the screens of this test's thread are handed a connection that takes what they send, as one that has
     /// not ended does.
     static LINK_TAKES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// The time the screens of this test's thread take it to be, in seconds since the Unix epoch.
+    static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(EPOCH) };
+}
+
+/// The time each test's screens take it to be at first: 2026-01-01 00:00:00 UTC.
+pub(crate) const EPOCH: u64 = 1_767_225_600;
+
+/// Has the screens of this test's thread take the time to be `now`, in seconds since the Unix epoch.
+pub(crate) fn set_now(now: u64) {
+    NOW.set(now);
 }
 
 /// Has the screens of this test's thread hand what they send to a connection that takes it if `takes`, and else to

@@ -5,8 +5,8 @@ mod client;
 use ItemState::{Complete, Failed};
 use client::{Client, Run, SocketPath, start_daemon, temp_folder};
 use nullcode_protocol::{
-    Answer, Attachment, Choice, ClientMessage, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Question,
-    Reply, Request, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode, encode,
+    Answer, Attachment, Choice, ClientMessage, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Limits,
+    Question, Reply, Request, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode, encode,
 };
 use nullcoded::{
     Agent, Agents, FromUser, LocalSocket, REPLY, Start, TestAgent, Turn, TurnFailed, TurnFuture, WakeFuture,
@@ -296,6 +296,11 @@ fn item(id: u64, kind: ItemKind, text: &str, state: ItemState) -> Item {
     Item { id: ItemId(id), kind, text: text.to_owned(), attachments: Vec::new(), state, request: None, questions: None }
 }
 
+/// A thread just started on `agent`, none of whose agents here has a source for the account's limits.
+fn fresh(id: ThreadId, agent: &str, folder: impl Into<String>) -> Thread {
+    Thread { limits: Limits::NoSource, ..Thread::new(id, agent, folder) }
+}
+
 /// The thread after one exchange: the user's message, and the test agent's reply in full.
 fn after_one_exchange(thread: &Thread, message: &str) -> Thread {
     Thread {
@@ -313,7 +318,7 @@ async fn a_message_gets_a_turn_whose_reply_streams_as_appended_pieces() {
     let path = SocketPath::new();
     start_daemon(&path, agents(Duration::ZERO));
     let (mut client, thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
-    assert_eq!(thread, Thread::new(thread.id, "test", temp_folder()));
+    assert_eq!(thread, fresh(thread.id, "test", temp_folder()));
 
     client.send(ClientMessage::Send { thread: thread.id, text: "Hi there".to_owned() }).await;
     let events = client.events_until_turn_completes(thread.id).await;
@@ -520,8 +525,8 @@ async fn a_thread_starts_on_the_agent_named_in_the_folder_given_with_its_links_r
     std::fs::remove_dir_all(&folder).unwrap();
 
     let real = real.to_str().unwrap();
-    assert_eq!(first, Thread::new(first.id, "fails", real));
-    assert_eq!(second, Thread::new(second.id, "test", temp_folder()));
+    assert_eq!(first, fresh(first.id, "fails", real));
+    assert_eq!(second, fresh(second.id, "test", temp_folder()));
     assert_ne!(first.id, second.id);
     assert_eq!(seen.items.last().unwrap().text, format!("Working in {real}"), "the agent works elsewhere");
 }
@@ -539,7 +544,7 @@ async fn a_start_that_names_no_agent_starts_the_thread_on_the_first_one_register
     client.send(ClientMessage::Start { agent: None, folder: temp_folder(), worktree: None }).await;
 
     match client.message().await {
-        Some(DaemonMessage::Opened { thread }) => assert_eq!(thread, Thread::new(thread.id, "panics", temp_folder())),
+        Some(DaemonMessage::Opened { thread }) => assert_eq!(thread, fresh(thread.id, "panics", temp_folder())),
         other => panic!("the thread was not started: {other:?}"),
     }
 }
@@ -606,7 +611,7 @@ async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connecti
     for (reason, expected) in reasons.iter().zip(expected) {
         assert!(reason.contains(expected), "{reason:?} does not say {expected:?}");
     }
-    assert_eq!(started, Thread::new(started.id, "test", temp_folder()));
+    assert_eq!(started, fresh(started.id, "test", temp_folder()));
 }
 
 /// A turn that ends in failure must not leave the thread working forever, or swallow the messages after it.
@@ -704,7 +709,7 @@ async fn a_second_daemon_cannot_take_the_socket_of_a_running_one() {
 
     assert_eq!(second.err().map(|error| error.kind()), Some(io::ErrorKind::AddrInUse));
     let (_client, thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
-    assert_eq!(thread, Thread::new(thread.id, "test", temp_folder()));
+    assert_eq!(thread, fresh(thread.id, "test", temp_folder()));
 }
 
 /// Who may connect is the kernel's report of the peer, so a directory others can enter is no reason to refuse.
@@ -719,7 +724,7 @@ async fn the_daemon_listens_at_a_socket_in_a_directory_others_can_enter() {
     start_daemon(&path, agents(Duration::ZERO));
 
     let (_client, thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
-    assert_eq!(thread, Thread::new(thread.id, "test", temp_folder()));
+    assert_eq!(thread, fresh(thread.id, "test", temp_folder()));
 }
 
 #[test]
@@ -898,7 +903,7 @@ fn a_thread_file_the_daemon_cannot_read_is_left_as_it_is_and_new_threads_take_la
     });
 
     assert!(matches!(refused, Some(DaemonMessage::Refused { .. })), "the unread thread was opened: {refused:?}");
-    assert_eq!(started, Thread::new(ThreadId(2), "test", temp_folder()));
+    assert_eq!(started, fresh(ThreadId(2), "test", temp_folder()));
     assert_eq!(std::fs::read_to_string(threads.join("1.jsonl")).unwrap(), contents);
 }
 

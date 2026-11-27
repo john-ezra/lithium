@@ -1,0 +1,97 @@
+//! The user's account with an agent's provider, as far as the daemon hears of it: its usage limits, which the
+//! provider's own program tells of during the turns the user starts. They are the account's and not a thread's, so the
+//! daemon holds one copy for each agent, which every thread of that agent shows. It holds them in memory alone, and
+//! asks the provider for none: after the daemon restarts they are not yet known until a turn hears of them again.
+
+use crate::thread::Record;
+use nullcode_protocol::{Heard, Limit, Limits};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The limits of the account an agent's threads run under, and the threads that show them. Clones share them.
+#[derive(Clone)]
+pub(crate) struct Account(Arc<Mutex<Held>>);
+
+struct Held {
+    limits: Limits,
+    /// Every thread that shows them, each by the key its [`Following`] holds.
+    threads: Vec<(u64, Arc<Record>)>,
+    next: u64,
+}
+
+/// A thread's place among those that show an account's limits, which it keeps until this is dropped.
+pub(crate) struct Following {
+    account: Account,
+    key: u64,
+}
+
+impl Drop for Following {
+    fn drop(&mut self) {
+        self.account.lock().threads.retain(|(key, _)| *key != self.key);
+    }
+}
+
+impl Account {
+    /// The account of an agent whose provider tells of its limits during turns if `told`, which are not yet known,
+    /// or else of one with no source for them.
+    pub(crate) fn new(told: bool) -> Self {
+        let limits = if told { Limits::NotYetKnown } else { Limits::NoSource };
+        Self(Arc::new(Mutex::new(Held { limits, threads: Vec::new(), next: 0 })))
+    }
+
+    /// Has the thread `record` show the account's limits, as they stand now and as they change, until what this
+    /// returns is dropped.
+    pub(crate) fn follow(&self, record: &Arc<Record>) -> Following {
+        let mut held = self.lock();
+        record.show_limits(&held.limits);
+        let key = held.next;
+        held.next += 1;
+        held.threads.push((key, record.clone()));
+        Following { account: self.clone(), key }
+    }
+
+    /// Takes what the provider says now of `windows`, each in place of what was heard of the same window before, and
+    /// tells every thread that shows the account's limits. A provider's report of a window is of the window as it
+    /// stands now, so what it leaves out is not known now either, and nothing of an earlier report of it is kept. Of
+    /// two windows of one name in one report, the more used is kept, since it is the one that stops the user first.
+    pub(crate) fn hear(&self, windows: Vec<Limit>) {
+        if windows.is_empty() {
+            return;
+        }
+        let heard = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+        let mut report: Vec<Limit> = Vec::new();
+        for limit in windows {
+            match report.iter_mut().find(|said| said.window() == limit.window()) {
+                Some(said) if limit.used() > said.used() => *said = limit,
+                Some(_) => {}
+                None => report.push(limit),
+            }
+        }
+        let mut held = self.lock();
+        let mut known = match std::mem::replace(&mut held.limits, Limits::NotYetKnown) {
+            Limits::Heard { windows } => windows,
+            Limits::NoSource | Limits::NotYetKnown => Vec::new(),
+        };
+        for limit in report {
+            match known.iter_mut().find(|known| known.limit.window() == limit.window()) {
+                Some(known) => *known = Heard { limit, heard },
+                None => known.push(Heard { limit, heard }),
+            }
+        }
+        held.limits = Limits::Heard { windows: known };
+        for (_, record) in &held.threads {
+            record.show_limits(&held.limits);
+        }
+    }
+
+    /// How many threads show the account's limits.
+    #[cfg(test)]
+    pub(crate) fn followers(&self) -> usize {
+        self.lock().threads.len()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Held> {
+        // Nothing panics while the lock is held, so it is never poisoned.
+        self.0.lock().expect("the account's limits are consistent")
+    }
+}
