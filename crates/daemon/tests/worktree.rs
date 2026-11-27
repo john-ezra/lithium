@@ -7,7 +7,7 @@
 mod client;
 mod repository;
 
-use client::{Client, HUNG, Run, SocketPath, start_daemon};
+use client::{Client, HUNG, Run, SocketPath, limited_git, start_daemon, start_daemon_with};
 use nullcode_protocol::{ClientMessage, DaemonMessage, Head, ItemKind, NewWorktree, SendId, Thread, ThreadSummary};
 use nullcoded::{Agent, Agents, Start, Turn, TurnFuture};
 use repository::{empty_repository, folder_beside, git, git_in, known, repository, text};
@@ -108,6 +108,21 @@ fn branch(name: &str) -> Option<Head> {
 /// Reads `thread`'s events, applying each, until Git's word on its folder is `head`.
 async fn until_on(client: &mut Client, thread: &mut Thread, head: Option<Head>) {
     client.follow_until(thread, |thread| thread.head == head).await;
+}
+
+/// Reads `thread`'s events as [`until_on`] does, for a daemon that holds a read of where a folder stands to its own
+/// limit, which a slow machine can pass: the read is then given up on, the folder stands nowhere, and there is
+/// nothing more to tell, so the client looks at the thread again whenever a second passes with no event.
+async fn until_on_asking(client: &mut Client, thread: &mut Thread, head: Option<Head>) {
+    let hung = std::time::Instant::now() + HUNG;
+    while thread.head != head {
+        assert!(std::time::Instant::now() < hung, "the folder of thread {:?} never stood at {head:?}", thread.id);
+        match tokio::time::timeout(Duration::from_secs(1), client.message()).await {
+            Ok(Some(DaemonMessage::Event { thread: id, event })) if id == thread.id => thread.apply(&event),
+            Ok(other) => panic!("expected an event of thread {:?}, got {other:?}", thread.id),
+            Err(_) => client.send(ClientMessage::Look { thread: thread.id }).await,
+        }
+    }
 }
 
 /// What each part of the daemon's state holds: its threads' files, and the folders made for worktrees, with a
@@ -503,7 +518,7 @@ async fn a_daemon_whose_environment_names_another_repository_still_makes_the_wor
     let branches = |repository: &Path| git(repository, &["branch", "--format=%(refname:short)"]);
     assert_eq!(branches(&project), "feat/here\nmain");
     assert_eq!(branches(&other), "main", "the other repository was given the branch");
-    until_on(&mut client, &mut thread, branch("feat/here")).await;
+    until_on_asking(&mut client, &mut thread, branch("feat/here")).await;
 }
 
 /// The file the scripts of a test write a line to each time one runs, beside the daemon's socket.
@@ -1202,7 +1217,7 @@ async fn the_transports_the_user_allows_git_are_honoured_for_a_making_and_overri
             None => {}
         }
     };
-    until_on(&mut client, &mut thread, branch("main")).await;
+    until_on_asking(&mut client, &mut thread, branch("main")).await;
 
     assert!(reason.starts_with("Git would not make the worktree: "), "{reason}");
     assert!(reason.contains("transport 'file' not allowed"), "{reason}");
@@ -1358,7 +1373,7 @@ async fn a_link_in_the_daemons_folder_for_worktrees_is_refused_and_nothing_is_ma
 #[tokio::test(flavor = "multi_thread")]
 async fn reads_that_never_end_hold_up_no_other_threads_branch_and_their_git_is_ended() {
     let path = SocketPath::new();
-    start_daemon(&path, agents());
+    start_daemon_with(&path, agents(), limited_git());
     let stuck = repository(&path, "stuck");
     let head = std::ffi::CString::new(text(&stuck.join(".git/HEAD"))).unwrap();
     std::fs::remove_file(stuck.join(".git/HEAD")).unwrap();
@@ -1372,7 +1387,7 @@ async fn reads_that_never_end_hold_up_no_other_threads_branch_and_their_git_is_e
     let mut thread = client.start("where", text(&project)).await;
 
     // Were the reads that never end to hold this one up, it would wait for ever.
-    until_on(&mut client, &mut thread, branch("main")).await;
+    until_on_asking(&mut client, &mut thread, branch("main")).await;
 
     #[cfg(target_os = "linux")]
     {
