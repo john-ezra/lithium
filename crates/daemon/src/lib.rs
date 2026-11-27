@@ -18,6 +18,7 @@ mod connection;
 mod daemon;
 mod git;
 mod head;
+mod jsonrpc;
 mod socket;
 mod store;
 mod test_agent;

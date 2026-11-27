@@ -31,18 +31,30 @@ const STDERR_KEPT: usize = 2048;
 
 /// How long a program has to give an answer it owes the daemon at once, such as to a request that begins a session
 /// with it or hands it a message, before the daemon gives up on the answer and stops the program. Such an answer comes
-/// before any of the model's work: Codex gives each within tens of milliseconds in its recordings, and starts the
-/// user's MCP servers only after answering.
+/// before any of the model's work: Codex gives each within tens of milliseconds in its recordings, and does not wait
+/// for the user's MCP servers to give it, reporting one as starting before it answers `thread/start` or
+/// `thread/resume` and as ready only after it has answered `turn/start`.
 pub(crate) const ANSWER_WITHIN: Duration = Duration::from_secs(60);
+
+/// An answer a program owes the daemon at once, to a request [`Adapter::ask`] sent it.
+pub(crate) struct Owed {
+    /// When the answer is due, after which it will not come.
+    due: Instant,
+    /// How many of the lines still to be read the program had begun to write before it was sent the request, which so
+    /// cannot be its answer.
+    earlier: usize,
+}
 
 /// What an adapter wrote next, as [`Adapter::awaiting`] reads it.
 pub(crate) enum Awaited {
-    Line(String),
-    /// A line that is not UTF-8, which may have held the answer awaited.
+    /// A line, and whether it may hold an answer owed: not when none is, nor when the program had begun the line
+    /// before it was asked.
+    Line { line: String, may_answer: bool },
+    /// A line that is not UTF-8, which may have held the answer owed.
     Unreadable,
     /// The output has ended, or can no longer be read.
     Ended,
-    /// The answer awaited was due, and nothing came by then.
+    /// The answer owed was due, and did not come by then.
     Late,
 }
 
@@ -58,20 +70,23 @@ impl Output {
         Self { reader: BufReader::new(Box::new(output)), partial: Vec::new() }
     }
 
-    /// The next line, without its line ending, or `None` once the output has ended. A line that is not UTF-8 is
-    /// passed over, and is an error of the kind [`io::ErrorKind::InvalidData`], the log saying only that `named`
-    /// wrote one. Dropped before it returns, it has lost nothing.
+    /// The next line, without its line ending, or `None` once the output has ended. A line the output ends in the
+    /// middle of was cut short, as by the program stopping as it wrote it, so it is not read, and the output has ended
+    /// there. A line that is not UTF-8 is passed over, and is an error of the kind [`io::ErrorKind::InvalidData`], the
+    /// log saying only that `named` wrote one. Dropped before it returns, it has lost nothing.
     async fn next_line(&mut self, named: &str) -> io::Result<Option<String>> {
         self.reader.read_until(b'\n', &mut self.partial).await?;
-        if self.partial.is_empty() {
+        if self.partial.last() != Some(&b'\n') {
+            if !self.partial.is_empty() {
+                eprintln!("nullcoded: the output of {named} ended partway through a line");
+                self.partial.clear();
+            }
             return Ok(None);
         }
         let mut line = std::mem::take(&mut self.partial);
-        if line.last() == Some(&b'\n') {
+        line.pop();
+        if line.last() == Some(&b'\r') {
             line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
         }
         String::from_utf8(line).map(Some).map_err(|_| {
             eprintln!("nullcoded: {named} wrote a line that is not UTF-8");
@@ -338,8 +353,9 @@ impl Adapter {
         }
     }
 
-    /// The next line the adapter wrote, or `None` once its output has ended, or once it has exited and what it wrote
-    /// before has been read. A line that is not UTF-8 is passed over, and only the log says so.
+    /// The next line the adapter wrote, or `None` once its output has ended, in the middle of a line or not, or once it
+    /// has exited and what it wrote before has been read. A line that is not UTF-8 is passed over, and only the log
+    /// says so.
     pub(crate) async fn line(&mut self) -> io::Result<Option<String>> {
         loop {
             match self.line_or_skipped().await {
@@ -370,22 +386,48 @@ impl Adapter {
         }
     }
 
-    /// The next line the adapter writes. While the daemon awaits an answer the adapter owes it at once, due by
-    /// `answer_due`, a line that is not UTF-8 may have held the answer, and so is [`Awaited::Unreadable`], and nothing
-    /// by then is [`Awaited::Late`]; while none is awaited, such a line is passed over, as [`line`](Self::line) passes
-    /// it. Dropped before it returns, it has read nothing.
-    pub(crate) async fn awaiting(&mut self, answer_due: Option<Instant>) -> Awaited {
-        let Some(due) = answer_due else {
+    /// Sends `request`, to which the program owes an answer at once, and returns the answer owed: due within
+    /// [`ANSWER_WITHIN`], and in none of the lines the program had begun to write by then, as far as the daemon has
+    /// received them. A line still in the pipe, unreceived, cannot be told from one written after the request.
+    pub(crate) async fn ask(&mut self, request: &Value) -> Owed {
+        // Whatever has arrived is taken in first, so that it is known to have come before the request.
+        let _ = self.written().await;
+        let earlier = self.begun();
+        self.send(request);
+        Owed { due: Instant::now() + ANSWER_WITHIN, earlier }
+    }
+
+    /// The next line the adapter writes. While it owes the daemon an answer, `owed`, a line that is not UTF-8 may
+    /// have held the answer, and so is [`Awaited::Unreadable`], unless the adapter had begun it before it was asked,
+    /// and nothing by the time the answer is due is [`Awaited::Late`]; otherwise such a line is passed over, as
+    /// [`line`](Self::line) passes it. Dropped before it returns, it has lost nothing.
+    pub(crate) async fn awaiting(&mut self, owed: Option<&mut Owed>) -> Awaited {
+        let Some(owed) = owed else {
             return match self.line().await {
-                Ok(Some(line)) => Awaited::Line(line),
+                Ok(Some(line)) => Awaited::Line { line, may_answer: false },
                 Ok(None) | Err(_) => Awaited::Ended,
             };
         };
-        match tokio::time::timeout_at(due, self.line_or_skipped()).await {
-            Err(_) => Awaited::Late,
-            Ok(Ok(Some(line))) => Awaited::Line(line),
-            Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => Awaited::Unreadable,
-            Ok(Ok(None) | Err(_)) => Awaited::Ended,
+        loop {
+            // A read is ready at once for as long as the adapter writes faster than it is read, so the time is not
+            // left to the read to check.
+            if Instant::now() >= owed.due {
+                return Awaited::Late;
+            }
+            let Ok(read) = tokio::time::timeout_at(owed.due, self.line_or_skipped()).await else {
+                return Awaited::Late;
+            };
+            let may_answer = owed.earlier == 0;
+            owed.earlier = owed.earlier.saturating_sub(1);
+            match read {
+                Ok(Some(line)) => return Awaited::Line { line, may_answer },
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    if may_answer {
+                        return Awaited::Unreadable;
+                    }
+                }
+                Ok(None) | Err(_) => return Awaited::Ended,
+            }
         }
     }
 
@@ -511,11 +553,80 @@ impl Tail {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Context;
+
+    /// What a stand-in program writes: `writes[n]`, byte for byte, once it has been sent its `n`th request, a line
+    /// with an id, and then nothing more, closing its output once it has written them all if `closing`.
+    pub(crate) struct Script {
+        pub(crate) writes: Vec<Vec<u8>>,
+        pub(crate) closing: bool,
+    }
+
+    /// Starts stand-in programs named as `named`, each playing the next of `scripts`, noting in `sent` the lines each
+    /// is sent, and counting in `let_go` each that the daemon has let go, by closing its input.
+    pub(crate) fn playing(
+        named: &'static str,
+        scripts: Vec<Script>,
+        sent: Arc<Mutex<Vec<Vec<String>>>>,
+        let_go: Arc<AtomicUsize>,
+    ) -> impl Fn() -> io::Result<Adapter> + Send + Sync + 'static {
+        let scripts = Mutex::new(VecDeque::from(scripts));
+        move || {
+            let Some(Script { writes, closing }) = scripts.lock().unwrap().pop_front() else {
+                return Err(io::Error::other("the test has no more programs to start"));
+            };
+            let (daemon_input, input) = tokio::io::duplex(1 << 16);
+            let (output, daemon_output) = tokio::io::duplex(1 << 16);
+            let (sent, let_go) = (Arc::clone(&sent), Arc::clone(&let_go));
+            tokio::spawn(async move {
+                let process = {
+                    let mut sent = sent.lock().unwrap();
+                    sent.push(Vec::new());
+                    sent.len() - 1
+                };
+                let (mut output, mut writes) = (Some(output), writes.into_iter());
+                let mut lines = BufReader::new(input).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let request = line.contains(r#""id":"#);
+                    sent.lock().unwrap()[process].push(line);
+                    if !request {
+                        continue;
+                    }
+                    if let (Some(written), Some(pipe)) = (writes.next(), &mut output) {
+                        let _ = pipe.write_all(&written).await;
+                        if closing && writes.len() == 0 {
+                            output = None;
+                        }
+                    }
+                }
+                let_go.fetch_add(1, Ordering::SeqCst);
+            });
+            Ok(Adapter::from_pipes(daemon_input, daemon_output, named))
+        }
+    }
+
+    /// A line the output ends in the middle of was cut short, as by the program stopping as it wrote it, and is no
+    /// line: the output has ended, whatever the part written holds.
+    #[tokio::test]
+    async fn a_line_the_output_ends_in_the_middle_of_is_the_end_of_the_output() {
+        for cut in [b"{\"id\":0,\"res".as_slice(), b"\xff", b"{\"id\":0,\"result\":{}}"] {
+            let (daemon_input, _input) = tokio::io::duplex(64);
+            let (mut output, daemon_output) = tokio::io::duplex(64);
+            let mut adapter = Adapter::from_pipes(daemon_input, daemon_output, "a test's adapter");
+
+            output.write_all(&[b"whole\n".as_slice(), cut].concat()).await.unwrap();
+            drop(output);
+            let whole = adapter.line_or_skipped().await.unwrap();
+            let after = adapter.line_or_skipped().await.unwrap();
+
+            assert_eq!((whole.as_deref(), after), (Some("whole"), None), "{cut:?}");
+        }
+    }
 
     /// Sending never waits on the adapter, and never holds up reading it, though it is not reading what it is sent:
     /// each line goes out while the adapter is read, or as writing out waits, whole and in the order sent, however often
@@ -549,7 +660,8 @@ mod tests {
 
     /// Lines are read whole however they arrive and however often a read is dropped partway, without their line
     /// endings; a line that is not UTF-8 is passed over by itself; the adapter counts the lines it has begun to
-    /// receive and not returned, the one it has only part of among them; and a last line with no ending is a line.
+    /// receive and not returned, the one it has only part of among them; and a last line with no ending was cut short,
+    /// and is the end of the output.
     #[tokio::test]
     async fn lines_are_read_whole_and_the_adapter_counts_those_it_has_begun_to_receive() {
         let (daemon_input, _input) = tokio::io::duplex(64);
@@ -569,19 +681,18 @@ mod tests {
         output.write_all(b"ee\nlast").await.unwrap();
         drop(output);
         let third = line(&mut adapter).await.unwrap();
-        let last = line(&mut adapter).await.unwrap();
+        let cut_short = line(&mut adapter).await.unwrap();
         let ended = line(&mut adapter).await.unwrap();
 
         assert_eq!((first.as_deref(), begun, not_utf8), (Some("one"), 3, io::ErrorKind::InvalidData));
         assert_eq!(second.as_deref(), Some("two"));
         assert!(cut.is_err(), "a line was read before it was whole");
         assert_eq!(begun_after, 1);
-        assert_eq!((third.as_deref(), last.as_deref(), ended), (Some("three"), Some("last"), None));
+        assert_eq!((third.as_deref(), cut_short, ended), (Some("three"), None, None));
     }
 
     /// A line that is not UTF-8 is passed over by itself however the adapter is read: in reading the next line, in
-    /// reading what it has written, and in peeking at the next line; and so is a last line that is not UTF-8 and has
-    /// no ending, after which the output has ended.
+    /// reading what it has written, and in peeking at the next line.
     #[tokio::test]
     async fn a_line_that_is_not_utf8_is_passed_over_by_every_way_of_reading() {
         let (daemon_input, _input) = tokio::io::duplex(64);
@@ -680,32 +791,43 @@ mod tests {
         assert_eq!(next.as_deref(), Some("three"));
     }
 
-    /// While an answer is awaited, a line that is not UTF-8 may have been it, and nothing by the time it is due is no
-    /// answer; while none is, such a line is passed over, and the adapter is read for as long as it writes nothing.
+    /// While an answer is owed, a line that is not UTF-8 may have been it, unless the adapter had begun it before it was
+    /// asked, and nothing by the time it is due is no answer, though a line is ready after then; while none is owed,
+    /// such a line is passed over, and the adapter is read for as long as it writes nothing.
     #[tokio::test(start_paused = true)]
-    async fn a_line_that_is_not_utf8_or_none_at_all_is_no_answer_only_while_one_is_awaited() {
-        let (daemon_input, _input) = tokio::io::duplex(64);
-        let (mut output, daemon_output) = tokio::io::duplex(64);
+    async fn a_line_that_is_not_utf8_or_none_at_all_is_no_answer_only_while_one_is_owed() {
+        let (daemon_input, _input) = tokio::io::duplex(1 << 16);
+        let (mut output, daemon_output) = tokio::io::duplex(1 << 16);
         let mut adapter = Adapter::from_pipes(daemon_input, daemon_output, "a test's adapter");
-        let due = || Some(Instant::now() + ANSWER_WITHIN);
+        let request = json!({"id": 0, "method": "ask"});
 
-        output.write_all(b"\xff\none\n").await.unwrap();
-        let unreadable = adapter.awaiting(due()).await;
-        let answered = adapter.awaiting(due()).await;
+        output.write_all(b"earlier\n\xfd\nbegun \xc3").await.unwrap();
+        let mut owed = adapter.ask(&request).await;
+        output.write_all(b" and ended\n\xff\none\n").await.unwrap();
+        let earlier = adapter.awaiting(Some(&mut owed)).await;
+        let unreadable = adapter.awaiting(Some(&mut owed)).await;
+        let answered = adapter.awaiting(Some(&mut owed)).await;
+        let mut owed = adapter.ask(&request).await;
         let asked = Instant::now();
-        let late = adapter.awaiting(due()).await;
+        let late = adapter.awaiting(Some(&mut owed)).await;
         let waited = asked.elapsed();
-        output.write_all(b"\xfe\ntwo\n").await.unwrap();
+        output.write_all(b"ready\n\xfe\ntwo\n").await.unwrap();
+        let still_late = adapter.awaiting(Some(&mut owed)).await;
+        let ready = adapter.awaiting(None).await;
         let passed_over = adapter.awaiting(None).await;
         let unawaited = tokio::time::timeout(ANSWER_WITHIN * 10, adapter.awaiting(None)).await;
         drop(output);
-        let ended = adapter.awaiting(due()).await;
+        let mut owed = adapter.ask(&request).await;
+        let ended = adapter.awaiting(Some(&mut owed)).await;
 
+        assert!(matches!(earlier, Awaited::Line { line, may_answer: false } if line == "earlier"));
         assert!(matches!(unreadable, Awaited::Unreadable));
-        assert!(matches!(answered, Awaited::Line(line) if line == "one"));
+        assert!(matches!(answered, Awaited::Line { line, may_answer: true } if line == "one"));
         assert!(matches!(late, Awaited::Late) && waited == ANSWER_WITHIN, "{waited:?}");
-        assert!(matches!(passed_over, Awaited::Line(line) if line == "two"));
-        assert!(unawaited.is_err(), "reading ended though no answer was awaited");
+        assert!(matches!(still_late, Awaited::Late), "a line ready after the answer was due was taken for it");
+        assert!(matches!(ready, Awaited::Line { line, may_answer: false } if line == "ready"));
+        assert!(matches!(passed_over, Awaited::Line { line, may_answer: false } if line == "two"));
+        assert!(unawaited.is_err(), "reading ended though no answer was owed");
         assert!(matches!(ended, Awaited::Ended));
     }
 
