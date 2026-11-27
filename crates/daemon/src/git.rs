@@ -1197,7 +1197,7 @@ mod tests {
             let (files, helpers) = settings_read(command, &repository).await;
 
             let outside: Vec<&PathBuf> = files.iter().filter(|file| !file.starts_with(&directory.0)).collect();
-            assert_eq!(outside, [&PathBuf::new(); 0], "a settings file outside the test's was read");
+            assert_eq!(outside, Vec::<&PathBuf>::new(), "a settings file outside the test's was read");
             assert_eq!(helpers, [""; 0]);
         }
     }
