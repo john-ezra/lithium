@@ -206,10 +206,7 @@ impl Changes {
             self.top = 0;
             return None;
         }
-        let files = match &self.state {
-            State::Read(diff) => diff.files.len(),
-            _ => 0,
-        };
+        let files = self.files_read();
         let step = |chosen: usize, by: isize| chosen.saturating_add_signed(by).min(files.saturating_sub(1));
         if key.matches("tab") {
             (self.chosen, self.top) = (step(self.chosen, 1), 0);
@@ -238,14 +235,19 @@ impl Changes {
     fn room(&self, app: &App) -> (usize, usize) {
         let (width, height) = app.size();
         let notes = self.notes(app, width).len();
-        let files = match &self.state {
-            State::Read(diff) if !diff.files.is_empty() => diff.files.len(),
-            _ => 0,
-        };
+        let files = self.files_read();
         let rest = usize::from(height).saturating_sub(2 + notes + usize::from(files > 0));
         // A third of the rest at most, but always the file chosen.
         let listed = files.min((rest / 3).max(1)).min(rest);
         (listed, rest - listed)
+    }
+
+    /// How many files the changes hold, none until they are read.
+    fn files_read(&self) -> usize {
+        match &self.state {
+            State::Read(diff) => diff.files.len(),
+            _ => 0,
+        }
     }
 
     /// Whether the change of a file shows side by side: if asked, and the terminal is wide enough.
@@ -317,11 +319,12 @@ impl Changes {
             .set_text(notes.join("\n"))
             .height(u16::try_from(notes.len()).unwrap_or(0))
             .visible(!notes.is_empty());
+        let files = self.files_read();
         let keys = [
             Some("esc back"),
-            Some("tab file"),
-            Some(if self.side_by_side { "s one column" } else { "s side by side" }),
-            Some("↑↓ scroll"),
+            (files > 1).then_some("tab file"),
+            (files > 0).then_some(if self.side_by_side { "s one column" } else { "s side by side" }),
+            (files > 0).then_some("↑↓ scroll"),
             reachable.then_some("r read again"),
             Some("ctrl+t threads"),
             Some("ctrl+c quit"),
@@ -911,6 +914,25 @@ mod tests {
         ] {
             assert!(noted.contains(said), "{said:?} is not said:\n{noted}");
         }
+    }
+
+    /// The view offers only the keys that do something: Tab while there is another file to choose, and s and the
+    /// arrows while a change shows.
+    #[test]
+    fn the_view_offers_only_the_keys_that_do_something() {
+        let keys = |said: Result<Diff, &str>| {
+            let (app, _) = shown(100, 24, said);
+            rows(&settled(&app)).last().unwrap().clone()
+        };
+        let mut one = changed();
+        one.files.truncate(1);
+        let nothing = Diff { since: Since::Started("abc1234".to_owned()), files: vec![], cut: vec![] };
+
+        let all = "esc back · tab file · s side by side · ↑↓ scroll · r read again · ctrl+t threads · ctrl+c quit";
+        assert_eq!(keys(Ok(changed())), all);
+        assert_eq!(keys(Ok(one)), "esc back · s side by side · ↑↓ scroll · r read again · ctrl+t threads · ctrl+c quit");
+        assert_eq!(keys(Ok(nothing)), "esc back · r read again · ctrl+t threads · ctrl+c quit");
+        assert_eq!(keys(Err("Git cannot tell what changed")), "esc back · r read again · ctrl+t threads · ctrl+c quit");
     }
 
     /// An answer that comes for another thread, or once the daemon has answered, is not taken; one that will not
