@@ -1,7 +1,7 @@
 use nullcode_protocol::{
-    Answer, Attachment, Choice, ClientMessage, ContentHash, DaemonMessage, Head, Hello, Item, ItemId, ItemKind,
-    ItemState, NewWorktree, Question, Questions, Reply, Request, Thread, ThreadEvent, ThreadId, ThreadState,
-    ThreadSummary, WaitingMessage, decode, encode,
+    Answer, Attachment, Change, Choice, ClientMessage, ContentHash, Contents, Cut, DaemonMessage, Diff, FileDiff, Head,
+    Hello, Item, ItemId, ItemKind, ItemState, Lines, NewWorktree, Question, Questions, Reply, Request, Since, Thread,
+    ThreadEvent, ThreadId, ThreadState, ThreadSummary, WaitingMessage, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -98,6 +98,43 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::Answer { thread, item, answer: Answer::Deny });
     round_trip(&ClientMessage::Reply { thread, item, question: 1, reply: replies[0].clone() });
     round_trip(&ClientMessage::Look { thread });
+    round_trip(&ClientMessage::Diff { thread });
+    let changes = [
+        Change::Added,
+        Change::Deleted,
+        Change::Modified,
+        Change::Renamed,
+        Change::Copied,
+        Change::TypeChanged,
+        Change::Unmerged,
+        Change::Untracked,
+    ];
+    let contents = [
+        Contents::Hunks(format!("@@ -1 +1 @@\n-{text}\n+{text}\n")),
+        Contents::Binary,
+        Contents::TooLarge,
+        Contents::Repository,
+        Contents::Unread,
+    ];
+    let files = changes
+        .into_iter()
+        .zip(contents.into_iter().cycle())
+        .zip(0..)
+        .map(|((change, contents), n)| FileDiff {
+            path: format!("{text}{n}"),
+            from: (change == Change::Renamed).then(|| text.clone()),
+            change,
+            lines: (n % 2 == 0).then_some(Lines { added: n, removed: 1 }),
+            contents,
+        })
+        .collect();
+    for since in [Since::Started("a1b2c3d".to_owned()), Since::Now("e4f5a6b".to_owned())] {
+        let cut = vec![Cut::Long { bytes: 4 << 20, every_file: false }, Cut::Untracked { listed: 1000 }];
+        round_trip(&DaemonMessage::Diff { thread, diff: Diff { since, files: Vec::new(), cut } });
+    }
+    let diff = Diff { since: Since::Started("a1b2c3d".to_owned()), files, cut: Vec::new() };
+    round_trip(&DaemonMessage::Diff { thread, diff });
+    round_trip(&DaemonMessage::NoDiff { thread, reason: text.clone() });
     round_trip(&DaemonMessage::Opened { thread: snapshot.clone() });
     round_trip(&DaemonMessage::Refused { reason: text.clone() });
     round_trip(&ClientMessage::List);

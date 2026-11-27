@@ -1,0 +1,641 @@
+//! What has changed in a thread's folder: what differs in its repository now from the commit the folder was at when
+//! the thread started, as the user's own `git` says, read when the user asks and never kept.
+//!
+//! It is read as where a folder stands is, running nothing the user or the repository set up, writing nothing, and
+//! reaching no remote, and besides:
+//!
+//! - No filter: each filter the settings name is given no command and is not required, so Git compares a file as it
+//!   is on the disk. No program turns a file into text, no program of the user's shows the diff, and no file orders it.
+//! - Every path is from the top of the repository, with the prefixes Git gives by default, and in the bytes Git has
+//!   for it, whatever the user's settings for diffs.
+//! - A submodule is told by the commit it is at, so that nothing is run in it; what changed in its own files is not.
+//! - Of the files Git does not track, Git only lists those it does not ignore. The daemon reads each itself, reached
+//!   from the top of the repository through no link, and only if it is a file: a link is shown by where it points, as
+//!   Git shows one, and a repository within, which Git names as a folder, is not read.
+//! - It is bounded: Git is ended once it has printed [`LONGEST`] or [`DIFF_LIMIT`] has passed, and the daemon reads no
+//!   more of what Git does not track than is left of [`LONGEST`], nor more than [`MOST_UNTRACKED`] of those files.
+
+use super::{Bounds, Deadline, Git, Printed, Purpose, refused};
+use nullcode_protocol::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
+use std::ffi::{CString, OsStr};
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// The most of a diff the daemon reads, of what Git prints of the files it tracks and of the files it does not track
+/// together, and so the most a diff holds: far more than anyone reads through, and little enough to send and to show
+/// at once.
+const LONGEST: usize = 4 * 1024 * 1024;
+
+/// The longest change of one file the daemon shows, about five thousand lines of code: past that a change is not
+/// read in a terminal, and it would leave little of [`LONGEST`] to the rest.
+const LONGEST_FILE: usize = 256 * 1024;
+
+/// The most files Git does not track that a diff lists, as many as anyone looks through, where a folder of what a
+/// build makes, not yet ignored, could hold a hundred thousand.
+const MOST_UNTRACKED: usize = 1000;
+
+/// The most the daemon reads of Git's list of the files it does not track, which [`MOST_UNTRACKED`] paths of a usual
+/// length are well within.
+const UNTRACKED_LISTED: usize = 256 * 1024;
+
+/// The most the daemon reads of what Git prints of one commit or of the names of the filters, far more than it does.
+const SAID: usize = 1024 * 1024;
+
+/// The longest reading a diff may take: twice what any one read of where a folder stands may, for a read that runs
+/// `git` four times and reads files besides.
+const DIFF_LIMIT: Duration = Duration::from_secs(10);
+
+/// How much of a file Git looks at, as the daemon does for one Git does not track, to tell whether it is binary: by
+/// whether it holds a zero byte.
+const SNIFFED: usize = 8000;
+
+impl Git {
+    /// What differs in the repository `folder` is in from the commit `started_at`, if the thread has one, or else
+    /// from the commit the folder is at now: what is committed since, what is changed and not committed, and the
+    /// files Git does not track and does not ignore. The error says, for the user, why that cannot be told, in Git's
+    /// own words where Git refused.
+    pub(crate) async fn diff(&self, folder: &Path, started_at: Option<&str>) -> Result<Diff, String> {
+        let _reading = self.reading.acquire().await.expect("the reads are never closed");
+        let reader = Reader { git: self, folder, deadline: Deadline::after(DIFF_LIMIT) };
+        let top = reader.top().await?;
+        let (commit, since) = reader.since(started_at).await?;
+        let tracked = reader.tracked(&commit).await?;
+        let (mut files, every_file) = tracked_files(&tracked.stdout, tracked.cut);
+        let (paths, more) = reader.untracked(&top).await?;
+        let listed = paths.len() as u64;
+        let left = if tracked.cut { 0 } else { LONGEST - tracked.stdout.len() };
+        let reading = tokio::task::spawn_blocking(move || read_untracked(&top, paths, left));
+        let (untracked, long) = match tokio::time::timeout_at(reader.deadline.at, reading).await {
+            Ok(Ok(read)) => read,
+            Ok(Err(_)) => return Err("the daemon failed in reading the files Git does not track".to_owned()),
+            Err(_) => {
+                let limit = DIFF_LIMIT.as_secs();
+                return Err(format!("the daemon could not read the files Git does not track within {limit} seconds"));
+            }
+        };
+        files.extend(untracked);
+        let mut cut = Vec::new();
+        if tracked.cut || long {
+            cut.push(Cut::Long { bytes: LONGEST as u64, every_file });
+        }
+        if more {
+            cut.push(Cut::Untracked { listed });
+        }
+        Ok(Diff { since, files, cut })
+    }
+}
+
+/// What reads one diff, of the repository `folder` is in, with every `git` it runs ended at `deadline`.
+struct Reader<'a> {
+    git: &'a Git,
+    folder: &'a Path,
+    deadline: Deadline,
+}
+
+impl Reader<'_> {
+    /// The top of the folder's repository.
+    async fn top(&self) -> Result<PathBuf, String> {
+        let top = self.read(self.folder, &["rev-parse", "--show-toplevel"], SAID).await?;
+        if top.code != Some(0) || top.cut {
+            return Err(refused(&top.stderr, "Git finds no repository for the thread's folder"));
+        }
+        Ok(PathBuf::from(OsStr::from_bytes(top.stdout.strip_suffix(b"\n").unwrap_or(&top.stdout))))
+    }
+
+    /// The commit to tell what changed from, by its full id, and as the diff says it: `started_at`, if the thread
+    /// has one, or else the one the folder is at now.
+    async fn since(&self, started_at: Option<&str>) -> Result<(String, Since), String> {
+        const GONE: &str = "the commit the thread started at is no longer in the repository, so there is nothing to tell what changed from";
+        let asked = match started_at {
+            // A commit kept in a thread's file is read only as one, never as an option or another name.
+            Some(commit) if commit.is_empty() || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
+                return Err(GONE.to_owned());
+            }
+            Some(commit) => format!("{commit}^{{commit}}"),
+            None => "HEAD^{commit}".to_owned(),
+        };
+        let at = self.read(self.folder, &["rev-parse", "--verify", "--quiet", &asked], SAID).await?;
+        let commit = match at.code {
+            Some(0) if !at.cut => String::from_utf8_lossy(&at.stdout).trim_end().to_owned(),
+            Some(1) if started_at.is_some() => return Err(GONE.to_owned()),
+            Some(1) => {
+                return Err("the repository has no commit yet, so there is nothing to tell what changed from".into());
+            }
+            _ => return Err(refused(&at.stderr, "Git cannot tell which commit to tell what changed from")),
+        };
+        let short = self.read(self.folder, &["rev-parse", "--short", &commit], SAID).await?;
+        if short.code != Some(0) || short.cut {
+            return Err(refused(&short.stderr, "Git cannot tell which commit to tell what changed from"));
+        }
+        let short = String::from_utf8_lossy(&short.stdout).trim_end().to_owned();
+        Ok((commit, if started_at.is_some() { Since::Started(short) } else { Since::Now(short) }))
+    }
+
+    /// What Git prints of what differs from `commit` in the files it tracks, as [`diff_args`] has it, with no filter.
+    async fn tracked(&self, commit: &str) -> Result<Printed, String> {
+        let filters = ["config", "-z", "--name-only", "--get-regexp", r"^filter\."];
+        let filters = self.read(self.folder, &filters, SAID).await?;
+        // Git says 1 where no setting is named so.
+        if !matches!(filters.code, Some(0 | 1)) || filters.cut {
+            return Err(refused(&filters.stderr, "Git cannot read the repository's settings"));
+        }
+        let mut command = self.git.command(self.folder, Purpose::Read, diff_args(commit));
+        let unset = unset_filters(&filters.stdout);
+        command.env("GIT_CONFIG_COUNT", unset.len().to_string());
+        for (number, (key, value)) in unset.iter().enumerate() {
+            command
+                .env(format!("GIT_CONFIG_KEY_{number}"), OsStr::from_bytes(key))
+                .env(format!("GIT_CONFIG_VALUE_{number}"), value);
+        }
+        let bounds = Bounds { deadline: Some(self.deadline), printed: LONGEST };
+        let tracked = self.git.run_within(self.folder, Purpose::Read, command, bounds).await?;
+        if tracked.code != Some(0) && !tracked.cut {
+            return Err(refused(&tracked.stderr, "Git cannot tell what changed"));
+        }
+        Ok(tracked)
+    }
+
+    /// The paths, from `top`, of the first [`MOST_UNTRACKED`] files Git does not track and does not ignore, and
+    /// whether there are more.
+    async fn untracked(&self, top: &Path) -> Result<(Vec<Vec<u8>>, bool), String> {
+        // Asked from the top, rather than of a path, which the user's settings may have Git read otherwise.
+        let listing = ["ls-files", "-z", "--others", "--exclude-standard", "--full-name"];
+        let listed = self.read(top, &listing, UNTRACKED_LISTED).await?;
+        if listed.code != Some(0) && !listed.cut {
+            return Err(refused(&listed.stderr, "Git cannot list the files it does not track"));
+        }
+        let mut paths: Vec<Vec<u8>> = listed.stdout.split(|byte| *byte == 0).map(<[u8]>::to_vec).collect();
+        // What follows the last NUL is the start of a path Git was ended in the middle of, or nothing.
+        paths.pop();
+        let more = listed.cut || paths.len() > MOST_UNTRACKED;
+        paths.truncate(MOST_UNTRACKED);
+        Ok((paths, more))
+    }
+
+    /// Runs `git` in `at` with `args`, to read, keeping no more than `printed` of what it prints.
+    async fn read(&self, at: &Path, args: &[&str], printed: usize) -> Result<Printed, String> {
+        let command = self.git.command(at, Purpose::Read, args);
+        self.git
+            .run_within(self.folder, Purpose::Read, command, Bounds { deadline: Some(self.deadline), printed })
+            .await
+    }
+}
+
+/// What `git` is given to tell what differs from `commit`, in the order [`tracked_files`] reads: each file's kind
+/// of change and paths, then its count of lines, then a NUL, then its patch.
+fn diff_args(commit: &str) -> Vec<&str> {
+    vec![
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "--raw",
+        "--numstat",
+        "-z",
+        "--patch",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "-O/dev/null",
+        "--no-relative",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--find-renames",
+        "--submodule=short",
+        "--ignore-submodules=dirty",
+        commit,
+        "--",
+    ]
+}
+
+/// The settings that take away the command of every filter named in `names`, as `git config -z --name-only` lists
+/// the settings of filters, and make none required, which Git would otherwise stop at for want of a command. A name
+/// may hold any character, so each goes to Git in its environment rather than as `-c` would read it.
+fn unset_filters(names: &[u8]) -> Vec<(Vec<u8>, &'static str)> {
+    let mut filters: Vec<&[u8]> = names
+        .split(|byte| *byte == 0)
+        .filter_map(|name| name.strip_prefix(b"filter."))
+        .filter_map(|rest| rest.iter().rposition(|byte| *byte == b'.').map(|dot| &rest[..dot]))
+        .collect();
+    filters.sort_unstable();
+    filters.dedup();
+    let mut unset = Vec::new();
+    for filter in filters {
+        for (key, value) in [("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")] {
+            unset.push(([b"filter.", filter, b".", key.as_bytes()].concat(), value));
+        }
+    }
+    unset
+}
+
+/// One file in what Git printed, as it is read.
+struct Tracked<'a> {
+    change: Change,
+    path: &'a [u8],
+    from: Option<&'a [u8]>,
+    lines: Option<Lines>,
+    /// The line that heads its patch, as Git writes it.
+    header: Vec<u8>,
+    /// Its patch, which Git writes in two for a file that became another kind.
+    sections: Vec<&'a [u8]>,
+}
+
+/// The files Git tracks that `printed` says differ, as [`diff_args`] has it print them, and whether every one is
+/// listed, which it is once Git has printed the NUL that comes before the patches. If `cut`, Git was ended before it
+/// printed all, so a file whose patch it had not finished is shown as [`Contents::Unread`], as is each after it.
+fn tracked_files(printed: &[u8], cut: bool) -> (Vec<FileDiff>, bool) {
+    let mut fields = Fields { printed, at: 0 };
+    let mut files: Vec<Tracked> = Vec::new();
+    while printed.get(fields.at) == Some(&b':') {
+        let (Some(status), Some(first)) = (fields.next(), fields.next()) else { break };
+        let letter = status.rsplit(|byte| *byte == b' ').next().and_then(|letter| letter.first()).copied();
+        let change = match letter {
+            Some(b'A') => Change::Added,
+            Some(b'D') => Change::Deleted,
+            Some(b'R') => Change::Renamed,
+            Some(b'C') => Change::Copied,
+            Some(b'T') => Change::TypeChanged,
+            Some(b'U') => Change::Unmerged,
+            _ => Change::Modified,
+        };
+        let (path, from) = match change {
+            Change::Renamed | Change::Copied => match fields.next() {
+                Some(second) => (second, Some(first)),
+                None => break,
+            },
+            _ => (first, None),
+        };
+        let header = [b"diff --git ", &quoted(b"a/", from.unwrap_or(path))[..], b" ", &quoted(b"b/", path)].concat();
+        files.push(Tracked { change, path, from, lines: None, header, sections: Vec::new() });
+    }
+    for file in files.iter_mut() {
+        let Some(counted) = fields.next() else { break };
+        let mut counts = counted.splitn(3, |byte| *byte == b'\t');
+        let mut count = || std::str::from_utf8(counts.next()?).ok()?.parse().ok();
+        file.lines = count().zip(count()).map(|(added, removed)| Lines { added, removed });
+        // A file Git takes as renamed or copied has its paths in fields of their own.
+        if counted.ends_with(b"\t") && file.from.is_some() {
+            fields.next();
+            fields.next();
+        }
+    }
+    let (patch, every_file) = match fields.next() {
+        Some([]) => (&printed[fields.at..], true),
+        _ => (&[][..], !cut),
+    };
+
+    let sections = sections(patch);
+    let last = sections.len().checked_sub(1);
+    let mut unfinished = None;
+    let mut at = 0;
+    for (number, section) in sections.into_iter().enumerate() {
+        let header = section.split(|byte| *byte == b'\n').next().unwrap_or_default();
+        let Some(found) = files[at..].iter().position(|file| file.header == header) else { continue };
+        at += found;
+        files[at].sections.push(section);
+        if cut && Some(number) == last {
+            unfinished = Some(at);
+        }
+    }
+    let reached = match (cut, unfinished) {
+        (false, _) => files.len(),
+        (true, Some(unfinished)) => unfinished,
+        // Ended before any patch, or within the first's header.
+        (true, None) => files.iter().rposition(|file| !file.sections.is_empty()).map_or(0, |last| last + 1),
+    };
+    let files = files.into_iter().enumerate().map(|(number, file)| {
+        let length: usize = file.sections.iter().map(|section| section.len()).sum();
+        let contents = if length > LONGEST_FILE {
+            Contents::TooLarge
+        } else if number >= reached {
+            Contents::Unread
+        } else if file.lines.is_none() {
+            Contents::Binary
+        } else {
+            Contents::Hunks(file.sections.iter().map(|section| hunks(section)).collect())
+        };
+        let text = |path: &[u8]| String::from_utf8_lossy(path).into_owned();
+        FileDiff { path: text(file.path), from: file.from.map(text), change: file.change, lines: file.lines, contents }
+    });
+    (files.collect(), every_file)
+}
+
+/// The NUL-ended fields of what Git printed, from `at`.
+struct Fields<'a> {
+    printed: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Fields<'a> {
+    /// The next field, or `None` if what Git printed ends before its NUL.
+    fn next(&mut self) -> Option<&'a [u8]> {
+        let rest = &self.printed[self.at..];
+        let end = rest.iter().position(|byte| *byte == 0)?;
+        self.at += end + 1;
+        Some(&rest[..end])
+    }
+}
+
+/// `patch` cut into the patches of each file, each from the line that heads it.
+fn sections(patch: &[u8]) -> Vec<&[u8]> {
+    const HEADER: &[u8] = b"diff --git ";
+    let mut starts: Vec<usize> = patch
+        .windows(HEADER.len() + 1)
+        .enumerate()
+        .filter(|(_, window)| window[0] == b'\n' && &window[1..] == HEADER)
+        .map(|(at, _)| at + 1)
+        .collect();
+    if patch.starts_with(HEADER) {
+        starts.insert(0, 0);
+    }
+    let ends = starts.iter().skip(1).copied().chain([patch.len()]);
+    starts.iter().zip(ends).map(|(start, end)| &patch[*start..end]).collect()
+}
+
+/// The hunks of one file's patch `section`, from its first `@@` line to the last line a hunk can hold.
+fn hunks(section: &[u8]) -> String {
+    let mut kept = Vec::new();
+    let mut within = false;
+    for line in section.split_inclusive(|byte| *byte == b'\n') {
+        within |= line.starts_with(b"@@");
+        if !within {
+            continue;
+        }
+        // An empty context line, as Git writes one where the user's settings ask it to, is still one.
+        if !matches!(line.first(), Some(b' ' | b'+' | b'-' | b'\\' | b'@' | b'\n')) {
+            break;
+        }
+        kept.extend_from_slice(line);
+    }
+    String::from_utf8_lossy(&kept).into_owned()
+}
+
+/// `prefix` and `path` as Git writes them in the line that heads a file's patch with `core.quotePath` off: as they
+/// are, unless the path holds a control character, a quote, or a backslash, and then quoted, with each of those
+/// escaped as C escapes it.
+fn quoted(prefix: &[u8], path: &[u8]) -> Vec<u8> {
+    let plain = |byte: &u8| *byte >= 0x20 && *byte != b'"' && *byte != b'\\' && *byte != 0x7f;
+    if path.iter().all(plain) {
+        return [prefix, path].concat();
+    }
+    let mut quoted = vec![b'"'];
+    quoted.extend_from_slice(prefix);
+    for byte in path {
+        match byte {
+            0x07 => quoted.extend_from_slice(b"\\a"),
+            0x08 => quoted.extend_from_slice(b"\\b"),
+            b'\t' => quoted.extend_from_slice(b"\\t"),
+            b'\n' => quoted.extend_from_slice(b"\\n"),
+            0x0b => quoted.extend_from_slice(b"\\v"),
+            0x0c => quoted.extend_from_slice(b"\\f"),
+            b'\r' => quoted.extend_from_slice(b"\\r"),
+            b'"' => quoted.extend_from_slice(b"\\\""),
+            b'\\' => quoted.extend_from_slice(b"\\\\"),
+            byte if plain(byte) => quoted.push(*byte),
+            byte => quoted.extend_from_slice(format!("\\{byte:03o}").as_bytes()),
+        }
+    }
+    quoted.push(b'"');
+    quoted
+}
+
+/// Each file Git does not track at `paths`, from the top of the repository `top`, as a file added, reading no more
+/// of them than `left`, and whether that cut what was read. A file that is gone, or is no longer a file or a link, is
+/// left out.
+fn read_untracked(top: &Path, paths: Vec<Vec<u8>>, mut left: usize) -> (Vec<FileDiff>, bool) {
+    let top = File::open(top).map(OwnedFd::from);
+    let mut long = false;
+    let mut files = Vec::new();
+    for path in paths {
+        let shown = String::from_utf8_lossy(&path).into_owned();
+        let untracked =
+            |lines, contents| FileDiff { path: shown, from: None, change: Change::Untracked, lines, contents };
+        if path.ends_with(b"/") {
+            files.push(untracked(None, Contents::Repository));
+            continue;
+        }
+        if long {
+            files.push(untracked(None, Contents::Unread));
+            continue;
+        }
+        let Ok(top) = &top else {
+            files.push(untracked(None, Contents::Unreadable));
+            continue;
+        };
+        let read = match find(top, &path) {
+            Ok(Found::File(file)) => read_file(file, left),
+            Ok(Found::Link(to)) => Ok(Held::Text(to)),
+            Ok(Found::Other) => continue,
+            Err(error) if gone(&error) => continue,
+            Err(error) => Err(error),
+        };
+        let file = match read {
+            Ok(Held::Text(text)) => match added_hunks(&text) {
+                (hunks, _) if hunks.len() > left => {
+                    long = true;
+                    untracked(None, Contents::Unread)
+                }
+                (hunks, added) => {
+                    left -= hunks.len();
+                    untracked(Some(Lines { added, removed: 0 }), Contents::Hunks(hunks))
+                }
+            },
+            Ok(Held::Binary) => untracked(None, Contents::Binary),
+            Ok(Held::TooLarge) => untracked(None, Contents::TooLarge),
+            Ok(Held::Over) => {
+                long = true;
+                untracked(None, Contents::Unread)
+            }
+            Err(_) => untracked(None, Contents::Unreadable),
+        };
+        files.push(file);
+    }
+    (files, long)
+}
+
+/// What a file Git does not track holds, as read.
+enum Held {
+    /// Its text; or a link's, where it points.
+    Text(Vec<u8>),
+    Binary,
+    /// Longer than [`LONGEST_FILE`].
+    TooLarge,
+    /// Longer than is `left` of a diff.
+    Over,
+}
+
+/// What `file` holds, reading no more of it than [`LONGEST_FILE`] nor than is `left`.
+fn read_file(file: File, left: usize) -> io::Result<Held> {
+    if file.metadata()?.len() > LONGEST_FILE as u64 {
+        return Ok(Held::TooLarge);
+    }
+    let most = LONGEST_FILE.min(left);
+    let mut text = Vec::new();
+    file.take(most as u64 + 1).read_to_end(&mut text)?;
+    Ok(if text[..text.len().min(SNIFFED)].contains(&0) {
+        Held::Binary
+    } else if text.len() > LONGEST_FILE {
+        Held::TooLarge
+    } else if text.len() > most {
+        Held::Over
+    } else {
+        Held::Text(text)
+    })
+}
+
+/// The hunk of a file added that holds `text`, as Git writes it, and how many lines it adds.
+fn added_hunks(text: &[u8]) -> (String, u64) {
+    if text.is_empty() {
+        return (String::new(), 0);
+    }
+    let lines: Vec<&[u8]> = text.strip_suffix(b"\n").unwrap_or(text).split(|byte| *byte == b'\n').collect();
+    let added = lines.len() as u64;
+    let mut hunk = match added {
+        1 => b"@@ -0,0 +1 @@\n".to_vec(),
+        added => format!("@@ -0,0 +1,{added} @@\n").into_bytes(),
+    };
+    for line in lines {
+        hunk.push(b'+');
+        hunk.extend_from_slice(line);
+        hunk.push(b'\n');
+    }
+    if !text.ends_with(b"\n") {
+        hunk.extend_from_slice(b"\\ No newline at end of file\n");
+    }
+    (String::from_utf8_lossy(&hunk).into_owned(), added)
+}
+
+/// What is at a path below the top of a repository.
+enum Found {
+    File(File),
+    /// A link, by where it points.
+    Link(Vec<u8>),
+    /// Anything else, as a folder or a device.
+    Other,
+}
+
+/// Whether `error` says a path is gone, or has a link or other than a folder in the place of a folder in it.
+fn gone(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP))
+}
+
+/// What is at `path` below the folder `top`, reached through folders alone, never through a link, so that nothing
+/// outside `top` is found, whatever is put in its place as it is looked for.
+fn find(top: &OwnedFd, path: &[u8]) -> io::Result<Found> {
+    let mut names: Vec<&[u8]> = path.split(|byte| *byte == b'/').collect();
+    let last = names.pop().expect("a split has a part");
+    let mut folder: Option<OwnedFd> = None;
+    for name in names {
+        let within = folder.as_ref().unwrap_or(top);
+        folder = Some(open_at(within, name, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW)?);
+    }
+    let within = folder.as_ref().unwrap_or(top);
+    let name = CString::new(last).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: an all-zero `stat` is a valid one, which fstatat fills.
+    let mut found: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: the folder is open, the name is a C string, and `found` is a `stat` fstatat may write.
+    if unsafe { libc::fstatat(within.as_raw_fd(), name.as_ptr(), &mut found, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    match found.st_mode & libc::S_IFMT {
+        libc::S_IFLNK => {
+            let mut to = vec![0u8; libc::PATH_MAX as usize + 1];
+            // SAFETY: the folder is open, the name is a C string, and `to` has the room readlinkat is told of.
+            let length =
+                unsafe { libc::readlinkat(within.as_raw_fd(), name.as_ptr(), to.as_mut_ptr().cast(), to.len()) };
+            let length = usize::try_from(length).map_err(|_| io::Error::last_os_error())?;
+            to.truncate(length);
+            Ok(Found::Link(to))
+        }
+        // Opened without waiting, should it be a pipe by the time it is opened, and checked again once open.
+        libc::S_IFREG => {
+            let file = File::from(open_at(within, last, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK)?);
+            Ok(if file.metadata()?.is_file() { Found::File(file) } else { Found::Other })
+        }
+        _ => Ok(Found::Other),
+    }
+}
+
+/// `name` in the open folder `within`, opened with `flags`.
+fn open_at(within: &OwnedFd, name: &[u8], flags: libc::c_int) -> io::Result<OwnedFd> {
+    let name = CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: the folder is open and the name is a C string.
+    let opened = unsafe { libc::openat(within.as_raw_fd(), name.as_ptr(), flags | libc::O_CLOEXEC) };
+    if opened < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a descriptor no one else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(opened) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What Git printed for a file that became a link, whose patch it writes in two, and another file changed.
+    const PRINTED: &[u8] = b":100644 100644 df967b9 0000000 M\0m.txt\0:100644 120000 587be6b 0000000 T\0t.txt\0\
+        1\t1\tm.txt\0\
+        1\t1\tt.txt\0\0\
+        diff --git a/m.txt b/m.txt\nindex df967b9..870f6c7 100644\n--- a/m.txt\n+++ b/m.txt\n@@ -1 +1 @@\n-base\n+mine\n\
+        diff --git a/t.txt b/t.txt\ndeleted file mode 100644\nindex 587be6b..0000000\n--- a/t.txt\n+++ /dev/null\n\
+        @@ -1 +0,0 @@\n-x\n\
+        diff --git a/t.txt b/t.txt\nnew file mode 120000\nindex 0000000..1de5659\n--- /dev/null\n+++ b/t.txt\n\
+        @@ -0,0 +1 @@\n+target\n\\ No newline at end of file\n";
+
+    #[test]
+    fn a_file_that_became_another_kind_shows_both_halves_of_its_patch() {
+        let (files, every_file) = tracked_files(PRINTED, false);
+
+        assert!(every_file);
+        assert_eq!(files[0].contents, Contents::Hunks("@@ -1 +1 @@\n-base\n+mine\n".to_owned()));
+        let both = "@@ -1 +0,0 @@\n-x\n@@ -0,0 +1 @@\n+target\n\\ No newline at end of file\n";
+        assert_eq!((files[1].change, &files[1].contents), (Change::TypeChanged, &Contents::Hunks(both.to_owned())));
+    }
+
+    /// Git ended within its patches has every file listed, those it finished shown, and the rest unread; ended
+    /// within its list, it has only the files it named whole, none shown, and says not every file is listed.
+    #[test]
+    fn a_diff_git_was_ended_in_shows_only_what_git_finished() {
+        let within_patch = PRINTED.len() - 10;
+        let (files, every_file) = tracked_files(&PRINTED[..within_patch], true);
+        assert!(every_file);
+        let contents: Vec<_> = files.iter().map(|file| matches!(file.contents, Contents::Hunks(_))).collect();
+        assert_eq!(contents, [true, false]);
+        assert_eq!(files[1].contents, Contents::Unread);
+
+        let within_list = PRINTED.iter().position(|byte| *byte == b'T').unwrap();
+        let (files, every_file) = tracked_files(&PRINTED[..within_list], true);
+        assert!(!every_file);
+        let listed: Vec<_> = files.iter().map(|file| (file.path.as_str(), &file.contents, file.lines)).collect();
+        assert_eq!(listed, [("m.txt", &Contents::Unread, None)]);
+    }
+
+    /// A name is written as Git writes it at the head of a patch with `core.quotePath` off, so that it is found there.
+    #[test]
+    fn a_name_is_quoted_as_git_quotes_it() {
+        assert_eq!(quoted(b"a/", b"plain name.txt"), b"a/plain name.txt");
+        assert_eq!(quoted(b"a/", "caf\u{e9}".as_bytes()), "a/caf\u{e9}".as_bytes());
+        assert_eq!(quoted(b"b/", b"we\"ird\tna\\me\x01\x7f"), b"\"b/we\\\"ird\\tna\\\\me\\001\\177\"");
+    }
+
+    /// Each filter the settings name loses its commands and is required no more, whatever its name holds.
+    #[test]
+    fn every_filter_named_is_given_no_command() {
+        let names = b"filter.lfs.clean\0filter.lfs.smudge\0filter.a.b=c.process\0filter.lfs.required\0";
+
+        let unset: Vec<(String, &str)> =
+            unset_filters(names).into_iter().map(|(key, value)| (String::from_utf8(key).unwrap(), value)).collect();
+
+        let expected: Vec<(String, &str)> = ["a.b=c", "lfs"]
+            .into_iter()
+            .flat_map(|name| {
+                [("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")]
+                    .map(|(key, value)| (format!("filter.{name}.{key}"), value))
+            })
+            .collect();
+        assert_eq!(unset, expected);
+    }
+}

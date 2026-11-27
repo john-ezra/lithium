@@ -106,6 +106,8 @@ pub(crate) struct LoadedThread {
     pub next_item: u64,
     /// What the thread's agent last kept, if it has kept anything.
     pub kept: Option<String>,
+    /// As [`Origin::started_at`] gives it.
+    pub started_at: Option<String>,
     file: ThreadFile,
 }
 
@@ -116,7 +118,19 @@ pub(crate) struct StoredThread {
     pub next_item: u64,
     /// What the thread's agent last kept, if it has kept anything.
     pub kept: Option<String>,
+    /// As [`Origin::started_at`] gives it.
+    pub started_at: Option<String>,
     pub journal: Journal,
+}
+
+/// What a thread's file records, besides its agent and its folder, of how the thread began.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Origin {
+    /// The worktree the daemon made for the thread, if it made one.
+    pub worktree: Option<Worktree>,
+    /// The commit the thread's folder was at when the thread started, if Git could say, which what has changed in
+    /// the folder is told from.
+    pub started_at: Option<String>,
 }
 
 /// A worktree the daemon made for a thread when it started, as the thread's file records it, so that the daemon knows
@@ -157,6 +171,9 @@ struct Header {
     /// The worktree `folder` is in, if the daemon made it for the thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worktree: Option<Worktree>,
+    /// As [`Origin::started_at`] gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    started_at: Option<String>,
 }
 
 /// The part of a header every version shares, read first so that a file of another version is named as one.
@@ -264,9 +281,9 @@ impl Store {
         &self.0.worktrees
     }
 
-    /// Starts a new, empty thread answered by the agent registered as `agent`, working in `folder`, which is in
-    /// `worktree` if the daemon made one for it, with an id no thread has had.
-    pub(crate) fn create(&self, agent: &str, folder: &str, worktree: Option<&Worktree>) -> io::Result<StoredThread> {
+    /// Starts a new, empty thread answered by the agent registered as `agent`, working in `folder`, which began as
+    /// `origin` says, with an id no thread has had.
+    pub(crate) fn create(&self, agent: &str, folder: &str, origin: &Origin) -> io::Result<StoredThread> {
         let open = self.writing()?;
         loop {
             let id = ThreadId(self.0.next_thread.fetch_add(1, Ordering::Relaxed));
@@ -284,7 +301,8 @@ impl Store {
                 id,
                 agent: agent.to_owned(),
                 folder: folder.to_owned(),
-                worktree: worktree.cloned(),
+                worktree: origin.worktree.clone(),
+                started_at: origin.started_at.clone(),
             };
             // The thread is used only once its file is on disk, so it is never recorded into a file that is lost.
             let written = (&file).write_all(&encode(&header)).and_then(|()| file.sync_all());
@@ -300,9 +318,10 @@ impl Store {
             let (file_id, whole) = (FileId::of(&metadata), encode(&header).len() as u64);
             let file = ThreadFile { path, file: Arc::new(file), file_id, length: whole, whole };
             return Ok(StoredThread {
-                thread: Thread { worktree: worktree.is_some(), ..Thread::new(id, agent, folder) },
+                thread: Thread { worktree: origin.worktree.is_some(), ..Thread::new(id, agent, folder) },
                 next_item: 0,
                 kept: None,
+                started_at: origin.started_at.clone(),
                 journal: self.journal(&open, file),
             });
         }
@@ -368,19 +387,19 @@ impl Store {
         let next_item = ids.map(|id| id.0 + 1).max().unwrap_or(0);
         let (length, whole) = (contents.len() as u64, whole as u64);
         let file = ThreadFile { path, file: Arc::new(file), file_id, length, whole };
-        Ok(LoadedThread { thread, next_item, kept, file })
+        Ok(LoadedThread { thread, next_item, kept, started_at: header.started_at, file })
     }
 
     /// Goes on recording the thread `loaded` in the file it was read from. Only a thread that will be served is
     /// resumed, so that the store holds no file open that nothing can write to. Once the store has closed, the
     /// thread records nothing, as any thread then does.
     pub(crate) fn resume(&self, loaded: LoadedThread) -> StoredThread {
-        let LoadedThread { thread, next_item, kept, file } = loaded;
+        let LoadedThread { thread, next_item, kept, started_at, file } = loaded;
         let open = self.0.open.read().expect("the store's state is consistent");
         if file.length > file.whole && *open {
             eprintln!("nullcoded: {} ends in a line cut short, which is dropped", file.path.display());
         }
-        StoredThread { thread, next_item, kept, journal: self.journal(&open, file) }
+        StoredThread { thread, next_item, kept, started_at, journal: self.journal(&open, file) }
     }
 
     /// Keeps `bytes`, whose media type is `media_type`, for an item to refer to. Text of up to
@@ -553,7 +572,7 @@ pub(crate) mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let (changes, thread) = one_exchange();
-        let journal = store.create("test", "/", None).unwrap().journal;
+        let journal = store.create("test", "/", &Origin::default()).unwrap().journal;
         for line in changes.lines() {
             journal.record(&serde_json::from_str(line).unwrap());
             if line.contains("turn_started") {
@@ -576,7 +595,7 @@ pub(crate) mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
 
-        let created = store.create("test", "/", None).unwrap();
+        let created = store.create("test", "/", &Origin::default()).unwrap();
         store.close();
         drop(store);
 
@@ -640,6 +659,29 @@ pub(crate) mod tests {
         store.close();
 
         assert_eq!(std::fs::read_to_string(directory.thread_file(1)).unwrap(), replacement);
+    }
+
+    /// The commit a thread's folder was at when it started is kept in its header, and reads back with it; a thread
+    /// that has none, as one started where Git could say nothing, reads back with none.
+    #[tokio::test]
+    async fn the_commit_a_thread_started_at_is_kept_in_its_header_and_reads_back() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let commit = "8f2c3e1a4b5d6c7e8f9a0b1c2d3e4f5a6b7c8d9e".to_owned();
+        let started = Origin { worktree: None, started_at: Some(commit.clone()) };
+
+        let created = store.create("test", "/", &started).unwrap();
+        let without = store.create("test", "/", &Origin::default()).unwrap();
+        store.close();
+        drop(store);
+
+        assert_eq!((created.started_at.as_deref(), without.started_at), (Some(commit.as_str()), None));
+        let first = std::fs::read_to_string(directory.thread_file(1)).unwrap();
+        assert!(first.lines().next().unwrap().contains(&format!("\"started_at\":\"{commit}\"")), "{first}");
+        assert_eq!(std::fs::read_to_string(directory.thread_file(2)).unwrap(), header(2, VERSION));
+        let store = Store::open(&directory.0).unwrap();
+        assert_eq!(store.load(ThreadId(1)).unwrap().started_at, Some(commit));
+        assert_eq!(store.load(ThreadId(2)).unwrap().started_at, None);
     }
 
     /// A thread's file as daemons before worktrees wrote it, whose header has no worktree, still loads: as the thread
@@ -737,15 +779,15 @@ pub(crate) mod tests {
         let directory = TestDirectory::new();
         {
             let store = Store::open(&directory.0).unwrap();
-            assert_eq!(store.create("test", "/", None).unwrap().thread.id, ThreadId(1));
+            assert_eq!(store.create("test", "/", &Origin::default()).unwrap().thread.id, ThreadId(1));
             store.close();
         }
         std::fs::write(directory.thread_file(7), "not a thread").unwrap();
 
         let store = Store::open(&directory.0).unwrap();
 
-        assert_eq!(store.create("test", "/", None).unwrap().thread.id, ThreadId(8));
-        assert_eq!(store.create("test", "/", None).unwrap().thread.id, ThreadId(9));
+        assert_eq!(store.create("test", "/", &Origin::default()).unwrap().thread.id, ThreadId(8));
+        assert_eq!(store.create("test", "/", &Origin::default()).unwrap().thread.id, ThreadId(9));
     }
 
     /// An id read from disk is never trusted to have room after it: one bad file must not stop the daemon, and
@@ -775,7 +817,7 @@ pub(crate) mod tests {
             assert!(error.contains("largest"), "the refusal does not say why: {error}");
             assert_eq!(&std::fs::read_to_string(directory.thread_file(*id)).unwrap(), contents);
         }
-        assert_eq!(store.create("test", "/", None).unwrap().thread.id, ThreadId(4));
+        assert_eq!(store.create("test", "/", &Origin::default()).unwrap().thread.id, ThreadId(4));
     }
 
     /// A thread's file is found by its id's own name, so another spelling of the same number would be a second file

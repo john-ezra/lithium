@@ -26,6 +26,11 @@
 //! - Reading where a folder stands, which the daemon does by itself, runs nothing: no hook, no pager, no fsmonitor,
 //!   and no filter, since neither command it runs converts a file's contents; it takes no lock it can do without, so
 //!   it never writes the index; and a read that does not end in [`READ_LIMIT`] is ended.
+//! - Reading what changed in a folder, which the daemon does when the user asks, is a read as that is, which also
+//!   runs no filter, no program of the user's for diffs, and nothing in a submodule, and is bounded in time and in
+//!   what it reads, as [`diff`] says.
+
+mod diff;
 
 use crate::child::group::Groups;
 use crate::store::Worktree;
@@ -154,6 +159,13 @@ impl Default for Git {
 /// A start under way, from the moment it begins to make a worktree until it is done with it: kept or taken away.
 pub(crate) struct Starting(Arc<watch::Sender<usize>>);
 
+impl Made {
+    /// The commit the worktree was made at, by its full id.
+    pub(crate) fn commit(&self) -> &str {
+        &self.made.commit
+    }
+}
+
 impl Starting {
     fn new(starts: &Arc<watch::Sender<usize>>) -> Self {
         starts.send_modify(|starts| *starts += 1);
@@ -213,6 +225,59 @@ struct Ran {
     stderr: String,
 }
 
+/// What a `git` command run within [`Bounds`] ended with.
+struct Printed {
+    code: Option<i32>,
+    /// What it printed, as it printed it, up to the bounds.
+    stdout: Vec<u8>,
+    /// The first [`ERRORS_KEPT`] bytes of what it said of its failures.
+    stderr: String,
+    /// Whether it printed more than the bounds hold, and so was ended.
+    cut: bool,
+}
+
+/// How much of what a `git` prints the daemon keeps of what it says of its failures, far more than any it fails
+/// with, so that a `git` that says much more holds only that much of the daemon's memory.
+const ERRORS_KEPT: usize = 64 * 1024;
+
+/// How long a `git` may run and how much it may print before it is ended.
+#[derive(Clone, Copy)]
+struct Bounds {
+    deadline: Option<Deadline>,
+    printed: usize,
+}
+
+/// When a `git` is ended, as a limit that began earlier, and that limit, which is what the user is told of.
+#[derive(Clone, Copy)]
+struct Deadline {
+    at: tokio::time::Instant,
+    limit: Duration,
+}
+
+impl Deadline {
+    fn after(limit: Duration) -> Self {
+        Self { at: tokio::time::Instant::now() + limit, limit }
+    }
+}
+
+/// What `from` gives, to its end or to the first `most` bytes, and whether it had more than that, which is left
+/// unread.
+async fn read_up_to(from: &mut (impl tokio::io::AsyncRead + Unpin), most: usize) -> io::Result<(Vec<u8>, bool)> {
+    let mut kept = Vec::new();
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        let read = from.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok((kept, false));
+        }
+        let room = most - kept.len();
+        kept.extend_from_slice(&chunk[..read.min(room)]);
+        if read > room {
+            return Ok((kept, true));
+        }
+    }
+}
+
 impl Git {
     /// The `git` on the daemon's `PATH`, with the user's own settings.
     pub fn installed() -> Self {
@@ -254,6 +319,14 @@ impl Git {
             }
             _ => None,
         }
+    }
+
+    /// The commit `folder` is at, by its full id, or `None` for a folder in no repository or one with no commit yet,
+    /// or when `git` cannot say.
+    pub(crate) async fn commit(&self, folder: &Path) -> Option<String> {
+        let _reading = self.reading.acquire().await.expect("the reads are never closed");
+        let at = self.run(folder, Purpose::Read, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).await.ok()?;
+        (at.code == Some(0)).then(|| at.value().to_owned())
     }
 
     /// Makes a worktree of the repository `folder` is in, in a folder of its own under `worktrees`, on a new branch
@@ -490,38 +563,77 @@ impl Git {
     }
 
     /// Runs `git` in `folder` for `purpose` with `args`, in a session of its own, to its end and the end of its
-    /// session. The error says, for the user, why it could not run.
+    /// session, within [`READ_LIMIT`] for a read. The error says, for the user, why it could not run.
     async fn run(
         &self,
         folder: &Path,
         purpose: Purpose,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     ) -> Result<Ran, String> {
+        let deadline = (purpose == Purpose::Read).then(|| Deadline::after(READ_LIMIT));
+        let command = self.command(folder, purpose, args);
+        let printed = self.run_within(folder, purpose, command, Bounds { deadline, printed: usize::MAX }).await?;
+        let Printed { code, stdout, stderr, .. } = printed;
+        Ok(Ran { code, stdout: String::from_utf8_lossy(&stdout).into_owned(), stderr })
+    }
+
+    /// Runs `command`, a `git` to run in `folder` for `purpose`, as [`Self::run`] does, but within `bounds`: it is
+    /// ended once it has printed more than they hold, and what it printed is kept only up to them. The error says, for
+    /// the user, why it could not run, or why it was ended before its deadline.
+    async fn run_within(
+        &self,
+        folder: &Path,
+        purpose: Purpose,
+        mut command: Command,
+        bounds: Bounds,
+    ) -> Result<Printed, String> {
         let groups = if purpose == Purpose::Undo { &self.undoing } else { &self.groups };
         let cannot = |error: io::Error| match error.kind() {
             io::ErrorKind::NotFound if !folder.is_dir() => format!("{} is not there", folder.display()),
             io::ErrorKind::NotFound => "git is not installed, or not on the daemon's PATH".to_owned(),
             _ => format!("git cannot be run: {error}"),
         };
-        let mut child = groups.start_session(NAMED, &mut self.command(folder, purpose, args)).map_err(cannot)?;
+        let mut child = groups.start_session(NAMED, &mut command).map_err(cannot)?;
         let (mut out, mut err) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
-        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        let read = async { tokio::try_join!(out.read_to_end(&mut stdout), err.read_to_end(&mut stderr)) };
+        let full = tokio::sync::Notify::new();
+        let stdout = async {
+            let read = read_up_to(&mut out, bounds.printed).await;
+            if read.as_ref().is_ok_and(|(_, cut)| *cut) {
+                full.notify_one();
+            }
+            read
+        };
+        // Read to its end, so that the `git` is never held up saying more than is kept.
+        let stderr = async {
+            let (kept, more) = read_up_to(&mut err, ERRORS_KEPT).await?;
+            if more {
+                tokio::io::copy(&mut err, &mut tokio::io::sink()).await?;
+            }
+            Ok(kept)
+        };
+        let read = async { tokio::try_join!(stdout, stderr) };
         let overran = AtomicBool::new(false);
         let limit = async {
-            match purpose {
-                Purpose::Read => tokio::time::sleep(READ_LIMIT).await,
-                Purpose::Make | Purpose::Undo => std::future::pending().await,
+            let deadline = async {
+                match bounds.deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline.at).await,
+                    None => std::future::pending().await,
+                }
+                overran.store(true, Ordering::Relaxed);
+            };
+            tokio::select! {
+                () = deadline => {}
+                () = full.notified() => {}
             }
-            overran.store(true, Ordering::Relaxed);
         };
         let (read, status) = tokio::join!(read, groups.clone().end_when(child, limit));
         if overran.load(Ordering::Relaxed) {
-            return Err(format!("Git did not answer within {} seconds, so the daemon ended it", READ_LIMIT.as_secs()));
+            let limit = bounds.deadline.expect("only a deadline is overrun").limit;
+            return Err(format!("Git did not answer within {} seconds, so the daemon ended it", limit.as_secs()));
         }
-        let status = read.and(status).map_err(cannot)?;
-        let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
-        Ok(Ran { code: status.code(), stdout: text(stdout), stderr: text(stderr) })
+        let ((stdout, cut), stderr) = read.map_err(cannot)?;
+        let status = status.map_err(cannot)?;
+        Ok(Printed { code: status.code(), stdout, stderr: String::from_utf8_lossy(&stderr).into_owned(), cut })
     }
 
     /// `git`, to run in `folder` for `purpose` with `args`, in the daemon's environment but for the variables local
@@ -567,31 +679,33 @@ impl Ran {
         if self.code == Some(0) { Ok(self) } else { Err(self.refused(context)) }
     }
 
-    /// Why the command failed, for the user: `context`, then what Git said, without the words that mark how
-    /// serious it is and without the hints, which name commands the user is not running. Each line Git wrote is a
-    /// statement of its own, set off from the next by a semicolon, but for one Git ended itself, as a line that
-    /// introduces a list does with a colon.
+    /// Why the command failed, for the user, as [`refused`] says.
     fn refused(&self, context: &str) -> String {
-        let said: Vec<&str> = self
-            .stderr
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with("hint:"))
-            .map(|line| {
-                ["fatal: ", "error: ", "warning: "].iter().find_map(|mark| line.strip_prefix(mark)).unwrap_or(line)
-            })
-            .collect();
-        let mut joined = String::new();
-        for line in said {
-            if !joined.is_empty() {
-                joined += if joined.ends_with(['.', ':', ';', '!', '?']) { " " } else { "; " };
-            }
-            joined += line;
+        refused(&self.stderr, context)
+    }
+}
+
+/// Why a command failed, for the user: `context`, then what Git said of it, `stderr`, without the words that mark how
+/// serious it is and without the hints, which name commands the user is not running. Each line Git wrote is a
+/// statement of its own, set off from the next by a semicolon, but for one Git ended itself, as a line that introduces
+/// a list does with a colon.
+fn refused(stderr: &str, context: &str) -> String {
+    let said: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("hint:"))
+        .map(|line| ["fatal: ", "error: ", "warning: "].iter().find_map(|mark| line.strip_prefix(mark)).unwrap_or(line))
+        .collect();
+    let mut joined = String::new();
+    for line in said {
+        if !joined.is_empty() {
+            joined += if joined.ends_with(['.', ':', ';', '!', '?']) { " " } else { "; " };
         }
-        match joined.is_empty() {
-            true => context.to_owned(),
-            false => format!("{context}: {joined}"),
-        }
+        joined += line;
+    }
+    match joined.is_empty() {
+        true => context.to_owned(),
+        false => format!("{context}: {joined}"),
     }
 }
 

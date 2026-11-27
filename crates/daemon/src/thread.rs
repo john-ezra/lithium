@@ -495,8 +495,8 @@ impl Record {
 mod tests {
     use super::*;
     use crate::agent::TurnFuture;
-    use crate::store::Store;
     use crate::store::tests::TestDirectory;
+    use crate::store::{Origin, Store};
 
     /// A listing no one follows.
     fn unlisted() -> Listing {
@@ -532,7 +532,8 @@ mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let agent = Box::new(Stuck { turns: 0 });
-        let thread = Thread::start(store.create("test", "/", None).unwrap(), store.clone(), agent, unlisted());
+        let thread =
+            Thread::start(store.create("test", "/", &Origin::default()).unwrap(), store.clone(), agent, unlisted());
         let (_, mut events) = thread.subscribe();
         thread.send("First".to_owned());
         thread.send("Second".to_owned());
@@ -572,7 +573,7 @@ mod tests {
     async fn a_change_made_after_the_store_closes_is_neither_applied_nor_sent() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let record = Record::open(store.create("test", "/", None).unwrap(), unlisted());
+        let record = Record::open(store.create("test", "/", &Origin::default()).unwrap(), unlisted());
         let (_, mut events) = record.subscribe();
 
         store.close();
@@ -616,7 +617,12 @@ mod tests {
         let (gate, prompts) = (Arc::new(tokio::sync::Notify::new()), Arc::new(Mutex::new(Vec::new())));
         let agent = Gated { gate: gate.clone(), prompts: prompts.clone() };
         (
-            Thread::start(store.create("test", "/", None).unwrap(), store.clone(), Box::new(agent), unlisted()),
+            Thread::start(
+                store.create("test", "/", &Origin::default()).unwrap(),
+                store.clone(),
+                Box::new(agent),
+                unlisted(),
+            ),
             gate,
             prompts,
         )
@@ -712,7 +718,12 @@ mod tests {
         let (gate, bell, opened) = (Arc::default(), Arc::default(), Arc::default());
         let agent = Ringing { gate: Arc::clone(&gate), bell: Arc::clone(&bell), opened: Arc::clone(&opened) };
         (
-            Thread::start(store.create("test", "/", None).unwrap(), store.clone(), Box::new(agent), unlisted()),
+            Thread::start(
+                store.create("test", "/", &Origin::default()).unwrap(),
+                store.clone(),
+                Box::new(agent),
+                unlisted(),
+            ),
             [gate, bell],
             opened,
         )
@@ -813,8 +824,12 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let asked = Arc::<std::sync::atomic::AtomicUsize>::default();
         let agent = Panicking { asked: Arc::clone(&asked) };
-        let thread =
-            Thread::start(store.create("test", "/", None).unwrap(), store.clone(), Box::new(agent), unlisted());
+        let thread = Thread::start(
+            store.create("test", "/", &Origin::default()).unwrap(),
+            store.clone(),
+            Box::new(agent),
+            unlisted(),
+        );
         let (_, mut events) = thread.subscribe();
         let asked_at_least = |times| {
             let asked = Arc::clone(&asked);
@@ -868,8 +883,12 @@ mod tests {
     async fn a_message_is_answered_however_much_the_agent_reads_between_turns() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let thread =
-            Thread::start(store.create("test", "/", None).unwrap(), store.clone(), Box::new(Flooding), unlisted());
+        let thread = Thread::start(
+            store.create("test", "/", &Origin::default()).unwrap(),
+            store.clone(),
+            Box::new(Flooding),
+            unlisted(),
+        );
         let (_, mut events) = thread.subscribe();
         // Long enough for the thread to be waiting for a message as the agent reads.
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -925,7 +944,7 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let heard = Arc::new(Mutex::new(Vec::new()));
         let agent = Listening { heard: heard.clone(), fails_when_interrupted };
-        let stored = store.create("test", "/", None).unwrap();
+        let stored = store.create("test", "/", &Origin::default()).unwrap();
         let thread = Arc::new(Thread::start(stored, store.clone(), Box::new(agent), unlisted()));
         let (_, mut events) = thread.subscribe();
 
@@ -1009,7 +1028,8 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let heard = Arc::new(Mutex::new(Vec::new()));
         let agent = Box::new(Questioning { heard: heard.clone() });
-        let thread = Thread::start(store.create("test", "/", None).unwrap(), store.clone(), agent, unlisted());
+        let thread =
+            Thread::start(store.create("test", "/", &Origin::default()).unwrap(), store.clone(), agent, unlisted());
         let (_, mut events) = thread.subscribe();
         let asked = async |events: &mut broadcast::Receiver<ThreadEvent>| {
             while !matches!(events.recv().await.unwrap(), ThreadEvent::Questioned { .. }) {}

@@ -40,6 +40,10 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
     let (outbox, mut queue) = mpsc::channel(MESSAGES_IN_FLIGHT);
     // Dropped with the connection, which stops following its threads.
     let mut followed = JoinSet::new();
+    // Each diff the client asked for that is still being read. One is answered once it is read, after whatever came
+    // between, which is why its answer names its thread. Dropped with the connection, which ends each `git` still
+    // reading one.
+    let mut reading = JoinSet::new();
     let mut following = HashSet::new();
     let mut listing = false;
     let mut number = 1;
@@ -106,11 +110,24 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                         daemon.thread(id).ok_or_else(|| unknown(id))?.reply(item, question, reply);
                         continue;
                     }
+                    ClientMessage::Diff { thread: id } => {
+                        let diff = daemon.diff(id).ok_or_else(|| unknown(id))?;
+                        let outbox = outbox.clone();
+                        reading.spawn(async move {
+                            let answer = match diff.await {
+                                Ok(diff) => DaemonMessage::Diff { thread: id, diff },
+                                Err(reason) => DaemonMessage::NoDiff { thread: id, reason },
+                            };
+                            let _ = outbox.send(answer).await;
+                        });
+                        continue;
+                    }
                 };
                 let answer = opened_answer(opened, &mut following, &mut followed, &outbox);
                 writer.write_all(&encode(&answer)).await?;
             }
             Some(message) = queue.recv() => writer.write_all(&encode(&message)).await?,
+            Some(_) = reading.join_next(), if !reading.is_empty() => {}
         }
     }
 }

@@ -20,6 +20,10 @@
 //! refers to content the daemon keeps once, by the content's hash. The daemon may send a fresh
 //! [`DaemonMessage::Snapshot`] of a thread at any time, which replaces the client's copy.
 //!
+//! A [`ClientMessage::Diff`] asks what differs in the repository of a thread's folder from the commit the folder was
+//! at when the thread started, which the daemon reads from Git each time it is asked and keeps nowhere, and answers
+//! with a [`DaemonMessage::Diff`], or a [`DaemonMessage::NoDiff`] that says why there is none.
+//!
 //! A [`ClientMessage::List`] asks for every thread the daemon has, each as a [`ThreadSummary`]: what it is about, where
 //! it works, on which agent and which branch, and where it stands. The daemon answers with the list as
 //! [`DaemonMessage::List`], which also names the agents a thread can start on, then a [`DaemonMessage::Listed`] for
@@ -32,11 +36,13 @@
 //! never by what it held, and [`log_panics_by_place_only`] has a program log its panics by where they happened.
 
 mod attachment;
+mod diff;
 mod frame;
 mod local;
 mod log;
 
 pub use attachment::{Attachment, ContentHash};
+pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 pub use frame::{DecodeError, decode, encode};
 pub use local::{LocalUser, local_socket_path};
 pub use log::log_panics_by_place_only;
@@ -45,7 +51,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +117,11 @@ pub enum ClientMessage {
     /// shows a thread it follows again. The daemon answers only with a [`ThreadEvent::HeadChanged`], once Git has
     /// said, if Git says otherwise than before.
     Look { thread: ThreadId },
+    /// Asks what differs in the repository of the folder of `thread` from the commit the folder was at when the
+    /// thread started, or, for a thread with no record of that, from the commit it is at now. The daemon reads it
+    /// from Git now, and answers once Git has said, with a [`DaemonMessage::Diff`] or a [`DaemonMessage::NoDiff`],
+    /// which may come after the answers to what was sent after it.
+    Diff { thread: ThreadId },
 }
 
 /// A new Git worktree for a thread to start in, on a new branch from the commit the folder's repository is at.
@@ -168,6 +179,17 @@ pub enum DaemonMessage {
     /// A thread that started, or whose summary changed, which replaces any summary of it the client's list holds.
     Listed {
         thread: ThreadSummary,
+    },
+    /// What differs in the repository of the folder of `thread`, as a [`ClientMessage::Diff`] asked.
+    Diff {
+        thread: ThreadId,
+        diff: Diff,
+    },
+    /// Why there is no diff of `thread` for a [`ClientMessage::Diff`], in words for the user: its folder is in no
+    /// repository, say, or Git refused.
+    NoDiff {
+        thread: ThreadId,
+        reason: String,
     },
 }
 

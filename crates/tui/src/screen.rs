@@ -160,6 +160,8 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
                     screen.list.update(thread.clone());
                     screen.list_changed(app);
                 }
+                // The interface asks for no diff yet.
+                DaemonMessage::Diff { .. } | DaemonMessage::NoDiff { .. } => {}
             }
         }
     });

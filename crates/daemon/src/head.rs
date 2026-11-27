@@ -76,8 +76,8 @@ async fn read<F: Future<Output = Option<Head>>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::Store;
     use crate::store::tests::TestDirectory;
+    use crate::store::{Origin, Store};
     use crate::test_agent::TestAgent;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -91,7 +91,8 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let (list, _) = broadcast::channel(16);
         let agent = Box::new(TestAgent::new(Duration::ZERO));
-        let thread = Arc::new(Thread::start(store.create("test", "/", None).unwrap(), store.clone(), agent, list));
+        let thread =
+            Arc::new(Thread::start(store.create("test", "/", &Origin::default()).unwrap(), store.clone(), agent, list));
         let (reads, gate) = (Arc::new(AtomicUsize::new(0)), Arc::new(Semaphore::new(0)));
         let counted = (reads.clone(), gate.clone());
         let heads = Heads::follow_with(&thread, move |_| {
