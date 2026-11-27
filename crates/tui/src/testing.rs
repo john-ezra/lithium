@@ -47,10 +47,16 @@ pub(crate) fn screen_of_height(height: u16) -> (TestApp, Rc<RefCell<Vec<ClientMe
     showing(80, height, earlier())
 }
 
+/// The identifier of the start that made the thread [`earlier`] gives, the same each time.
+pub(crate) fn started_by() -> SendId {
+    decode("\"5e7e5e7e5e7e5e7e5e7e5e7e5e7e5e7e\"").unwrap()
+}
+
 /// A thread that holds one exchange.
 pub(crate) fn earlier() -> Thread {
     Thread {
         id: THREAD,
+        started_by: Some(started_by()),
         agent: "test".to_owned(),
         folder: "/home/someone/project".to_owned(),
         items: vec![

@@ -496,6 +496,42 @@ mod tests {
         assert!(error.to_string().contains("not this account's to use"), "{error}");
     }
 
+    /// A daemon met on bringing the link back that this interface may not use ends the trying: once the link has
+    /// said so, it has stopped, and tries that daemon, or any other at the socket, no more.
+    #[test]
+    fn a_daemon_refused_on_bringing_the_link_back_ends_the_trying() {
+        let (_directory, path) = socket_place("refused");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let daemon = std::thread::spawn(move || {
+            use std::io::{BufRead, Write};
+            let met = |hello: Hello| {
+                let (mut connection, _) = listener.accept().unwrap();
+                std::io::BufReader::new(&connection).read_line(&mut String::new()).unwrap();
+                connection.write_all(&encode(&hello)).unwrap();
+                connection
+            };
+            drop(met(Hello::current()));
+            let mut refused = met(Hello { protocol: PROTOCOL_VERSION + 1 });
+            // Open until the interface closes it, as a daemon holds a connection whose hello it refuses.
+            refused.read_to_end(&mut Vec::new()).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            listener.accept().map(|_| ())
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let link = runtime.block_on(Link::connect_as(&path, LocalUser::current(), HELLO_WITHIN)).ok().unwrap();
+        let (connection, queue) = mpsc::unbounded_channel();
+        let outbox = Outbox(Arc::new(Mutex::new(connection)));
+        let app = opentui::testing::TestApp::new(20, 5);
+
+        let kept = runtime.block_on(async {
+            tokio::time::timeout(LONGEST_WAIT * 2, keep(link, queue, path.clone(), outbox, app.proxy())).await
+        });
+
+        assert!(kept.is_ok(), "the link went on trying after the daemon was refused");
+        let after = daemon.join().unwrap();
+        assert_eq!(after.map_err(|error| error.kind()), Err(io::ErrorKind::WouldBlock), "the link tried again");
+    }
+
     /// When the connection ends, what the link was handed and knows it wrote none of is told back, so the app can
     /// say it was not sent; what it may have written is not, since only the daemon's thread can tell.
     #[test]

@@ -3,9 +3,9 @@
 //! and threads the interface follows change, that cut it at each point of a message's way to the daemon and back, and
 //! that put a daemon of another protocol where the interface reconnects.
 
-use crate::link::{LONGEST_WAIT, Link};
+use crate::link::Link;
 use crate::screen::Start;
-use crate::testing::{TestDirectory, rows, settled};
+use crate::testing::{TestDirectory, in_order, rows, settled};
 use nullcode_protocol::{
     ClientMessage, DaemonMessage, Hello, ItemKind, PROTOCOL_VERSION, SendId, Thread, ThreadEvent, ThreadId, decode,
     encode,
@@ -14,7 +14,7 @@ use nullcoded::{Agent, Agents, FromUser, Git, LocalSocket, Store, TestAgent, Tur
 use opentui::testing::TestApp;
 use std::convert::Infallible;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -117,10 +117,23 @@ impl Daemon {
         Self::of(places, move || Box::new(Noting { agent: TestAgent::new(PIECE), given: given.clone() }))
     }
 
+    /// A daemon whose test agent notes in `given` what it is given, on a store of its own rather than the places'
+    /// state, as a daemon that comes back on other state is.
+    fn noting_elsewhere(places: &Places, given: &Given) -> Self {
+        let given = given.clone();
+        let agent = move || Box::new(Noting { agent: TestAgent::new(PIECE), given: given.clone() }) as Box<dyn Agent>;
+        Self::on(places, &places.directory.0.join("other state"), agent)
+    }
+
     /// A daemon whose test agent is the one `agent` makes.
     fn of(places: &Places, agent: impl Fn() -> Box<dyn Agent> + Send + Sync + 'static) -> Self {
+        Self::on(places, &places.state(), agent)
+    }
+
+    /// A daemon on the store at `state` whose test agent is the one `agent` makes.
+    fn on(places: &Places, state: &Path, agent: impl Fn() -> Box<dyn Agent> + Send + Sync + 'static) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        let store = Store::open(&places.state()).unwrap();
+        let store = Store::open(state).unwrap();
         let socket = runtime.block_on(async { LocalSocket::bind(&places.socket()) }).unwrap();
         let agents = Agents::new().register("test", move |_, _| agent());
         // Git with no settings of the user's, as the daemon's tests run it.
@@ -156,16 +169,18 @@ struct Interface {
 impl Interface {
     /// The interface showing a new thread on the test agent in the places' folder.
     fn new_thread(places: &Places) -> Self {
-        Self::showing(places.socket(), |_, _| Start::New { agent: Some("test".to_owned()), folder: places.folder() })
+        Self::new_thread_at(places, places.socket())
+    }
+
+    /// The interface showing a new thread on the test agent in the places' folder, over its link to `socket`.
+    fn new_thread_at(places: &Places, socket: PathBuf) -> Self {
+        Self::showing(socket, |_, _| Start::New { agent: Some("test".to_owned()), folder: places.folder() })
     }
 
     /// The interface showing a new thread on the test agent in the places' folder, over `relay`, which has been sent
     /// its first message, "First question", and answered it.
     fn after_one_exchange(places: &Places, relay: &Relay) -> Self {
-        let interface = Self::showing(relay.path.clone(), |_, _| Start::New {
-            agent: Some("test".to_owned()),
-            folder: places.folder(),
-        });
+        let interface = Self::new_thread_at(places, relay.path.clone());
         interface.send("First question");
         interface.stands("idle", 1);
         interface
@@ -307,7 +322,12 @@ struct Relay {
     next: Arc<Mutex<Next>>,
     told: mpsc::UnboundedReceiver<Told>,
     telling: mpsc::UnboundedSender<Told>,
+    /// The text of every message the interface sent through the relay, in order, whatever the relay did with it.
+    sent: Sent,
 }
+
+/// The text of every message an interface sent through a relay.
+type Sent = Arc<Mutex<Vec<String>>>;
 
 /// What the relay does with the next message the interface sends through it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,7 +372,8 @@ impl Relay {
         let path = places.directory.0.join("relay.sock");
         let (telling, told) = mpsc::unbounded_channel();
         let next = Arc::new(Mutex::new(Next::Carry));
-        let mut relay = Self { runtime, path, daemon: places.socket(), carrying: None, next, told, telling };
+        let sent = Sent::default();
+        let mut relay = Self { runtime, path, daemon: places.socket(), carrying: None, next, told, telling, sent };
         relay.mend();
         relay
     }
@@ -360,12 +381,13 @@ impl Relay {
     /// Listens again, and carries each connection to the daemon.
     fn mend(&mut self) {
         let listener = self.runtime.block_on(async { UnixListener::bind(&self.path) }).unwrap();
-        let (daemon, next, telling) = (self.daemon.clone(), self.next.clone(), self.telling.clone());
+        let (daemon, next, telling, sent) =
+            (self.daemon.clone(), self.next.clone(), self.telling.clone(), self.sent.clone());
         self.carrying = Some(self.runtime.spawn(async move {
             // Dropped with the task, which ends every connection carried.
             let mut connections = JoinSet::new();
             while let Ok((near, _)) = listener.accept().await {
-                connections.spawn(carry(near, daemon.clone(), next.clone(), telling.clone()));
+                connections.spawn(carry(near, daemon.clone(), next.clone(), telling.clone(), sent.clone()));
             }
         }));
     }
@@ -398,6 +420,25 @@ impl Relay {
         }
     }
 
+    /// How many times the interface sent a message of `text` through the relay, whatever the relay did with each.
+    fn sent(&self, text: &str) -> usize {
+        self.sent.lock().unwrap().iter().filter(|sent| *sent == text).count()
+    }
+
+    /// The message the relay was asked to hold, once `interface`, which goes on running meanwhile, sends it, as a
+    /// new thread's first message is sent only once the interface has heard the thread started.
+    fn held_from(&mut self, interface: &Interface) -> Held {
+        let mut told = None;
+        interface.app.wait_until(WAIT, || {
+            told = self.told.try_recv().ok();
+            told.is_some()
+        });
+        match told.expect("the interface sent no message through the relay") {
+            Told::Held(held) => held,
+            Told::Kept => panic!("the relay carried a message it was to hold"),
+        }
+    }
+
     /// Returns once the daemon has kept the message the relay was asked to muffle.
     fn kept(&mut self) {
         assert!(matches!(self.told(), Told::Kept), "the relay held a message it was to muffle");
@@ -411,8 +452,14 @@ enum Carried {
 }
 
 /// Carries the connection `near` to the daemon at `daemon`, line by line, doing with the next message sent what
-/// `next` says, and telling the test of it by `telling`.
-async fn carry(near: UnixStream, daemon: PathBuf, next: Arc<Mutex<Next>>, telling: mpsc::UnboundedSender<Told>) {
+/// `next` says, telling the test of it by `telling`, and noting in `sent` the text of each message sent.
+async fn carry(
+    near: UnixStream,
+    daemon: PathBuf,
+    next: Arc<Mutex<Next>>,
+    telling: mpsc::UnboundedSender<Told>,
+    sent: Sent,
+) {
     let Ok(far) = UnixStream::connect(&daemon).await else { return };
     let ((near_reader, mut near_writer), (far_reader, mut far_writer)) = (near.into_split(), far.into_split());
     let (mut near_lines, mut far_lines) = (BufReader::new(near_reader).lines(), BufReader::new(far_reader).lines());
@@ -421,7 +468,13 @@ async fn carry(near: UnixStream, daemon: PathBuf, next: Arc<Mutex<Next>>, tellin
         let carried = tokio::select! {
             line = near_lines.next_line() => {
                 let Ok(Some(line)) = line else { return };
-                let sends = matches!(decode::<ClientMessage>(&line), Ok(ClientMessage::Send { .. }));
+                let sends = match decode::<ClientMessage>(&line) {
+                    Ok(ClientMessage::Send { text, .. }) => {
+                        sent.lock().unwrap().push(text);
+                        true
+                    }
+                    _ => false,
+                };
                 let next = if sends { std::mem::replace(&mut *next.lock().unwrap(), Next::Carry) } else { Next::Carry };
                 muffled |= next == Next::Muffle;
                 if next == Next::Hold { Carried::Hold(line) } else { Carried::Line(line) }
@@ -646,7 +699,71 @@ fn a_message_the_daemon_kept_whose_word_the_link_lost_shows_once_and_is_not_sent
     daemon.stop();
 
     assert_eq!(*given.lock().unwrap(), ["First question", "Kept, never heard", "After it"]);
+    assert_eq!(relay.sent("Kept, never heard"), 1, "the message the daemon kept was sent again");
     assert_eq!(count(&back, "Kept, never heard"), 1, "{back}");
+}
+
+/// A daemon back on the socket with another store, whose thread of the same number is as empty as the one the
+/// interface started, on the same agent and in the same folder, has another thread under that number: the interface
+/// knows its own by the start that made it, so it sends that one nothing it has yet to see taken, and keeps what was
+/// typed, saying whose it was.
+#[test]
+fn another_stores_empty_thread_of_the_same_number_is_sent_nothing_meant_for_the_one_started() {
+    let (places, given) = (Places::new(), Given::default());
+    let daemon = Daemon::noting(&places, &given);
+    let mut relay = Relay::new(&places);
+    let interface = Interface::new_thread_at(&places, relay.path.clone());
+    relay.then(Next::Hold);
+    interface.send("Meant for the first");
+    drop(relay.held_from(&interface));
+    relay.cut();
+    interface.stands("reconnecting", 0);
+    daemon.stop();
+    let daemon = Daemon::noting_elsewhere(&places, &given);
+    let elsewhere = daemon.runtime.block_on(async { Client::join(&places).await.start(&places).await });
+    relay.mend();
+    let came_back = interface.once("the thread caught up or let go", |frame| {
+        frame.contains("Kept: what you had typed") || !given.lock().unwrap().is_empty()
+    });
+    drop(interface);
+    daemon.stop();
+
+    assert_eq!(elsewhere.id, FIRST, "the other store's thread has another number");
+    assert!(given.lock().unwrap().is_empty(), "the other store's thread was given {:?}", given.lock().unwrap());
+    assert_eq!(relay.sent("Meant for the first"), 1, "the message was sent again to the other store's thread");
+    assert!(rows(&came_back).join(" ").contains("is another conversation"), "{came_back}");
+}
+
+/// A thread that was empty when the link was cut, to which another client sent its first message meanwhile, is still
+/// the thread the interface started, known by the start that made it whatever it now holds: the message the interface
+/// has yet to see taken is sent again to it and taken once, after the other's, and nothing is back in the box.
+#[test]
+fn a_thread_empty_as_the_link_was_cut_that_another_client_spoke_in_first_is_still_the_one_started() {
+    let (places, given) = (Places::new(), Given::default());
+    let daemon = Daemon::noting(&places, &given);
+    let mut relay = Relay::new(&places);
+    let interface = Interface::new_thread_at(&places, relay.path.clone());
+    relay.then(Next::Hold);
+    interface.send("Mine, held");
+    drop(relay.held_from(&interface));
+    relay.cut();
+    interface.stands("reconnecting", 0);
+    daemon.runtime.block_on(async {
+        let mut client = Client::join(&places).await;
+        client.send(ClientMessage::Open { thread: FIRST }).await;
+        assert!(matches!(client.message().await, DaemonMessage::Opened { .. }));
+        client.exchange(FIRST, "From elsewhere").await;
+    });
+    relay.mend();
+    let came_back = interface.once("the thread caught up or let go", |frame| {
+        frame.contains("Kept: what you had typed") || (says(frame, "idle") && count(frame, REPLY_ENDS) == 2)
+    });
+    drop(interface);
+    daemon.stop();
+
+    assert_eq!(*given.lock().unwrap(), ["From elsewhere", "Mine, held"]);
+    assert!(in_order(&came_back, &["From elsewhere", "Mine, held"]), "{came_back}");
+    assert!(!came_back.contains("│ Mine") && !came_back.contains("Kept:"), "{came_back}");
 }
 
 /// A message whose first sending reaches the daemon only after the interface, caught up on another connection, sent
@@ -773,9 +890,10 @@ fn a_thread_deleted_while_a_message_for_it_waits_to_be_sent_again_keeps_the_mess
     assert!(taken.contains("│ For a thread deleted"), "{taken}");
 }
 
-/// A daemon of another protocol, met on reconnecting, is said to be so, and the interface does not try again.
+/// A daemon of another protocol, met on reconnecting, is said to be so, once, and what is typed then stays in the
+/// box. That the link then tries no more is the link's own test.
 #[test]
-fn a_daemon_of_another_protocol_met_on_reconnecting_is_reported_and_not_tried_again() {
+fn a_daemon_of_another_protocol_met_on_reconnecting_is_reported_and_what_is_typed_stays_in_the_box() {
     let places = Places::new();
     let daemon = Daemon::start(&places);
     let interface = Interface::new_thread(&places);
@@ -801,8 +919,6 @@ fn a_daemon_of_another_protocol_met_on_reconnecting_is_reported_and_not_tried_ag
     });
     let lost = interface.stands("disconnected", 0);
     let at_once = accepted.load(Ordering::Relaxed);
-    // Past the longest wait between tries, so that any try again would have come.
-    std::thread::sleep(LONGEST_WAIT + Duration::from_secs(1));
     interface.send("Anyone there?");
     let later = settled(&interface.app);
 
@@ -811,6 +927,6 @@ fn a_daemon_of_another_protocol_met_on_reconnecting_is_reported_and_not_tried_ag
         format!("the daemon speaks protocol {}, and this nullcode speaks {PROTOCOL_VERSION}", PROTOCOL_VERSION + 1);
     assert!(said.starts_with("No link to the daemon, and nullcode will not reconnect: "), "{lost}");
     assert!(said.contains(&speaks), "{lost}");
-    assert_eq!((at_once, accepted.load(Ordering::Relaxed)), (1, 1), "the interface tried again");
+    assert_eq!(at_once, 1, "the interface tried more than once");
     assert!(later.contains("│ Anyone there?"), "{later}");
 }

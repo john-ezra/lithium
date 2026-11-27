@@ -5,7 +5,7 @@
 //! going back to it shows it at once, as it stands, and each new connection the link brings after one drops is asked
 //! again for every thread followed.
 
-use crate::catch_up::continues;
+use crate::catch_up::same;
 use crate::conversation::{Conversation, Key};
 use crate::fit::{
     columns, cut_end, cut_start, fitted, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
@@ -208,6 +208,7 @@ pub fn build(
                     screen.list_changed(app);
                 }
                 DaemonMessage::Gone { thread } => screen.gone(app, *thread),
+                DaemonMessage::NotKept { thread, send_id, reason } => screen.not_kept(app, *thread, *send_id, reason),
             }
         }
     });
@@ -389,11 +390,19 @@ const DELETE_DROPPED: &str = "The link to the daemon dropped before it answered 
 const DELETE_NEVER_KNOWN: &str = "The link to the daemon dropped before it answered the deletion, and nullcode will not \
                                   reconnect to see whether it was carried out.";
 
-/// What the page of a new thread says when the link dropped before the daemon answered its start, which it may have
-/// carried out: the daemon makes a thread as it starts it, before its first message is sent.
-const START_DROPPED: &str = "Cannot start the thread: the link to the daemon dropped before it answered. The daemon \
-                             may have made it all the same: if so, the list (ctrl+t) shows it, as a new thread with \
-                             nothing in it, and sending again starts another.";
+/// What the page says of a message back in its box that a connection that dropped may have written before the daemon
+/// showed it took it, to a thread caught up that does not hold it and that carries no name of its start to be known by
+/// for certain, as one kept before starts were named: nothing is sent to such a thread again by itself.
+const MAY_ARRIVE: &str = "The link to the daemon dropped before the daemon showed it took what is back in the box, and \
+                          the thread does not hold it. It may still arrive, so look before sending it again.";
+
+/// What the page of a new thread says, once the link will not come back, of a start a connection that dropped wrote
+/// before the daemon answered it, which the daemon may have carried out: it makes a thread as it starts it, before
+/// its first message is sent, and the list of the next interface to reach it would show that thread.
+const START_NEVER_KNOWN: &str = "The link to the daemon dropped after the start was sent and before the daemon \
+                                 answered it, and nullcode will not reconnect to see whether the daemon made the \
+                                 thread. If it did, the list shows it, with nothing in it, the next time nullcode is \
+                                 started. Its first message is in the box.";
 
 /// The thread shown, the others followed, the list, and the widgets that show them.
 struct Screen {
@@ -962,9 +971,10 @@ impl Screen {
 
     /// Follows `thread`, which the daemon opened as the screen asked, and shows it if the user waits for it in the
     /// list. A thread started is the new thread shown, which becomes it, with whatever has been typed since, and is
-    /// sent its first message. A thread opened again that continues what the screen held of it takes its place, and
-    /// is sent again, in order and by the same names, what the daemon has yet to show it took; one that does not is
-    /// another thread, so the one held is let go and the daemon's is followed as one never opened.
+    /// sent its first message. A thread opened again that is the one the screen held, as [`same`] tells, takes its
+    /// place; one that is not is another thread, so the one held is let go and the daemon's is followed as one never
+    /// opened. What the daemon has yet to show it took is sent again, in order and by the same names, to a thread
+    /// known by the start that made it, and else is back in its box, as nothing says for certain whose that thread is.
     fn opened(&mut self, app: &App, thread: Thread) {
         let id = thread.id;
         self.following.insert(id);
@@ -987,7 +997,7 @@ impl Screen {
             Some(Opening::Again(_)) if let Some(held) = self.held(id) => {
                 let submitted: Vec<SendId> =
                     self.submitted.get(&id).into_iter().flatten().map(|sent| sent.send_id).collect();
-                if !continues(&held, &thread, &submitted) {
+                if !same(&held, &thread, &submitted) {
                     let folder = one_line(app, &folder_as_shown(&thread.folder, self.home.as_deref()));
                     self.let_go(
                         app,
@@ -997,16 +1007,23 @@ impl Screen {
                     self.followed.insert(id, thread);
                     return self.refresh(app);
                 }
+                let named = thread.started_by.is_some();
                 self.install(app, thread);
                 if let Some(conversation) = self.conversation_of(id) {
                     conversation.borrow_mut().set_reachable(app, true);
                 }
-                // Caught up, so what the thread does not hold it has yet to take, if ever: sent again, it is taken
-                // now, or, if the daemon is still to read it from a connection that ended, once, whichever comes first.
-                for untaken in self.submitted.get_mut(&id).into_iter().flatten() {
-                    let again =
-                        ClientMessage::Send { thread: id, text: untaken.text.clone(), send_id: untaken.send_id };
-                    untaken.handed = (self.send)(again);
+                if named {
+                    // Caught up, so what the thread does not hold it has yet to take, if ever: sent again, it is
+                    // taken now, or, if the daemon is still to read it from a connection that ended, once, whichever
+                    // comes first.
+                    for untaken in self.submitted.get_mut(&id).into_iter().flatten() {
+                        let again =
+                            ClientMessage::Send { thread: id, text: untaken.text.clone(), send_id: untaken.send_id };
+                        untaken.handed = (self.send)(again);
+                    }
+                } else {
+                    let untaken = self.submitted.remove(&id).unwrap_or_default();
+                    self.give_back(app, id, untaken, MAY_ARRIVE);
                 }
                 self.refresh(app);
             }
@@ -1064,6 +1081,17 @@ impl Screen {
         self.list_changed(app);
     }
 
+    /// Gives back the message named `send_id` handed to the daemon for the thread `id`, which the daemon could not
+    /// keep, for `reason`, and so did not take: it is back in its box, saying so, and waited on no more.
+    fn not_kept(&mut self, app: &App, id: ThreadId, send_id: SendId, reason: &str) {
+        let Some(submitted) = self.submitted.get_mut(&id) else { return };
+        let Some(at) = submitted.iter().position(|submitted| submitted.send_id == send_id) else { return };
+        let text = submitted.remove(at).text;
+        let note =
+            format!("Not taken, as the daemon could not keep it: {}. It is in the box.", shown_reason(app, reason));
+        self.hand_back(app, Some(id), vec![text], note);
+    }
+
     /// Lets go of the thread `id`, which has been deleted, as of any thread the daemon no longer has, once the
     /// connection no longer follows it.
     fn gone(&mut self, app: &App, id: ThreadId) {
@@ -1103,6 +1131,17 @@ impl Screen {
             }
         }
         self.refresh(app);
+    }
+
+    /// Puts `untaken`, handed to the daemon for the thread `id` and never shown taken, back in its box, saying
+    /// `reached` if a connection may have written any of it to the daemon, and else that none of it was sent.
+    fn give_back(&mut self, app: &App, id: ThreadId, untaken: Vec<Submitted>, reached: &str) {
+        if untaken.is_empty() {
+            return;
+        }
+        let note = if untaken.iter().any(|untaken| untaken.reached) { reached } else { NOT_SENT };
+        let texts = untaken.into_iter().map(|untaken| untaken.text).collect();
+        self.hand_back(app, Some(id), texts, note.to_owned());
     }
 
     /// Puts `texts` in the message box shown, above what is typed there, and shows them, however much it holds.
@@ -1211,13 +1250,11 @@ impl Screen {
         if !retrying {
             let mut unsettled: Vec<(ThreadId, Vec<Submitted>)> = self.submitted.drain().collect();
             unsettled.sort_by_key(|(thread, _)| thread.0);
-            for (thread, submitted) in unsettled.into_iter().filter(|(_, submitted)| !submitted.is_empty()) {
-                let note = if submitted.iter().any(|submitted| submitted.reached) { NEVER_KNOWN } else { NOT_SENT };
-                let texts = submitted.into_iter().map(|submitted| submitted.text).collect();
-                self.hand_back(app, Some(thread), texts, note.to_owned());
+            for (thread, submitted) in unsettled {
+                self.give_back(app, thread, submitted, NEVER_KNOWN);
             }
             if let Shown::New(New { stage: Stage::Starting(Starting { reached, .. }), .. }) = &self.shown {
-                let note = if *reached { START_DROPPED } else { NOT_SENT };
+                let note = if *reached { START_NEVER_KNOWN } else { NOT_SENT };
                 self.start_refused(app, note.to_owned());
             }
         }
@@ -2081,6 +2118,61 @@ mod tests {
         }
     }
 
+    /// A message the daemon could not keep, which it says it did not take, is back in the box at once, saying so, and
+    /// waits on nothing more: it is not sent again once the link is back, nor given back a second time.
+    #[test]
+    fn a_message_the_daemon_could_not_keep_is_back_in_the_box_saying_so_and_is_not_sent_again() {
+        let (app, sent) = screen();
+        app.type_text("Not kept");
+        app.press("enter");
+        let ClientMessage::Send { send_id, .. } = sent.borrow()[0] else { panic!("{:?}", sent.borrow()) };
+        let reason = "File too large (os error 27)".to_owned();
+        app.proxy().send(DaemonMessage::NotKept { thread: THREAD, send_id, reason }).unwrap();
+        let told = settled(&app);
+        app.proxy().send(dropped()).unwrap();
+        app.proxy().send(Reconnected).unwrap();
+        app.proxy().send(DaemonMessage::Opened { thread: earlier() }).unwrap();
+        let caught_up = settled(&app);
+        app.proxy().send(Disconnected { retrying: false, ..dropped() }).unwrap();
+        let ended = settled(&app);
+
+        assert!(told.contains("│ Not kept"), "{told}");
+        let said = "Not taken, as the daemon could not keep it: File too large (os error 27). It is in the box.";
+        assert!(rows(&told).join(" ").contains(said), "{told}");
+        assert_eq!(unnamed(&sent.borrow()[1..]), [ClientMessage::List, ClientMessage::Open { thread: THREAD }]);
+        for frame in [&caught_up, &ended] {
+            assert_eq!(frame.matches("Not kept").count(), 1, "{frame}");
+            assert!(!frame.contains("may have arrived") && !frame.contains("It may"), "{frame}");
+        }
+    }
+
+    /// A thread kept before starts were named carries no name of its start to be known by, so what the screen has
+    /// yet to see it take is not sent to it again: once the link is back and the thread opened again, it is back in
+    /// the box, in the order sent, saying it may have arrived where any of it may have.
+    #[test]
+    fn a_thread_kept_before_starts_were_named_is_sent_nothing_again_and_what_it_has_yet_to_take_is_back_in_the_box() {
+        let kept_before = || Thread { started_by: None, ..earlier() };
+        let (app, sent) = showing(80, 20, kept_before());
+        app.type_text("Written as it dropped");
+        app.press("enter");
+        link_takes(false);
+        app.type_text("Never written");
+        app.press("enter");
+        link_takes(true);
+        app.proxy().send(dropped()).unwrap();
+        app.proxy().send(Reconnected).unwrap();
+        app.proxy().send(DaemonMessage::Opened { thread: kept_before() }).unwrap();
+        let frame = settled(&app);
+
+        let open = ClientMessage::Open { thread: THREAD };
+        assert_eq!(unnamed(&sent.borrow()[1..]), [ClientMessage::List, open], "something was sent again");
+        assert_eq!(rows(&frame)[0], "Earlier question · ~/project · test idle", "{frame}");
+        assert!(in_order(&frame, &["│ Written as it dropped", "│ Never written"]), "{frame}");
+        let said = "The link to the daemon dropped before the daemon showed it took what is back in the box, and the \
+                    thread does not hold it. It may still arrive, so look before sending it again.";
+        assert!(rows(&frame).join(" ").contains(said), "{frame}");
+    }
+
     /// A new thread's first message, sent once the daemon had started it, that the daemon had not shown it took as
     /// the link dropped, is sent again by its name once the thread, caught up, shows it has yet to take it.
     #[test]
@@ -2088,11 +2180,13 @@ mod tests {
         let (app, sent) = new_thread(Some("test"), PROJECT);
         app.type_text("Hello");
         app.press("enter");
-        app.proxy().send(DaemonMessage::Opened { thread: Thread::new(ThreadId(7), "test", PROJECT) }).unwrap();
+        let ClientMessage::Start { send_id, .. } = sent.borrow()[0] else { panic!("{:?}", sent.borrow()) };
+        let started = || Thread { started_by: Some(send_id), ..Thread::new(ThreadId(7), "test", PROJECT) };
+        app.proxy().send(DaemonMessage::Opened { thread: started() }).unwrap();
         settled(&app);
         app.proxy().send(dropped()).unwrap();
         app.proxy().send(Reconnected).unwrap();
-        app.proxy().send(DaemonMessage::Opened { thread: Thread::new(ThreadId(7), "test", PROJECT) }).unwrap();
+        app.proxy().send(DaemonMessage::Opened { thread: started() }).unwrap();
         let frame = settled(&app);
 
         let sent = sent.borrow();
@@ -2102,19 +2196,21 @@ mod tests {
     }
 
     /// The daemon's whole thread, as a client that fell behind is sent it, settles what was handed to the daemon as
-    /// every other copy of a thread does: a message it holds was taken, and is not given back on the next catch-up.
+    /// every other copy of a thread does: a message it holds by its name was taken, and is no longer waited on, so a
+    /// link that then drops for good gives nothing back.
     #[test]
     fn a_snapshot_settles_what_was_handed_to_the_daemon_as_a_catch_up_does() {
-        let (app, _) = screen();
+        let (app, sent) = screen();
         app.type_text("Asked before falling behind");
         app.press("enter");
+        let ClientMessage::Send { send_id, .. } = sent.borrow()[0] else { panic!("{:?}", sent.borrow()) };
         let answered = changed(
             earlier(),
             &[
                 ThreadEvent::MessageWaiting {
                     item: ItemId(2),
                     text: "Asked before falling behind".to_owned(),
-                    send_id: None,
+                    send_id: Some(send_id),
                 },
                 ThreadEvent::TurnStarted { message: ItemId(2) },
                 ThreadEvent::ItemStarted { item: ItemId(3), kind: ItemKind::AssistantText, text: "Its answer".into() },
@@ -2122,13 +2218,15 @@ mod tests {
                 ThreadEvent::TurnCompleted,
             ],
         );
-        app.proxy().send(DaemonMessage::Snapshot { thread: answered.clone() }).unwrap();
-        back(&app, threads());
-        app.proxy().send(DaemonMessage::Opened { thread: answered }).unwrap();
-        let frame = settled(&app);
+        app.proxy().send(DaemonMessage::Snapshot { thread: answered }).unwrap();
+        let caught_up = settled(&app);
+        app.proxy().send(Disconnected { retrying: false, ..dropped() }).unwrap();
+        let ended = settled(&app);
 
-        assert!(!frame.contains("│ Asked before"), "{frame}");
-        assert_eq!(frame.matches("Asked before falling behind").count(), 1, "{frame}");
+        assert_eq!(caught_up.matches("Asked before falling behind").count(), 1, "{caught_up}");
+        assert!(caught_up.contains("Its answer"), "{caught_up}");
+        assert!(!ended.contains("│ Asked before"), "a message the snapshot settled was given back:\n{ended}");
+        assert!(!rows(&ended).join(" ").contains("It may have arrived"), "{ended}");
     }
 
     /// A link that will not come back can never show whether the daemon took what it was last handed, so that goes
@@ -2439,9 +2537,17 @@ mod tests {
         };
         let (unwritten, written) = (ended(false), ended(true));
 
-        assert!(unwritten.contains("Not sent, as the link to the daemon dropped: it is in the box."), "{unwritten}");
-        assert!(!unwritten.contains("may have made it"), "{unwritten}");
-        assert!(written.contains("The daemon may have made it all the same"), "{written}");
+        let (unwritten_said, written_said) = (rows(&unwritten).join(" "), rows(&written).join(" "));
+        assert!(
+            unwritten_said.contains("Not sent, as the link to the daemon dropped: it is in the box."),
+            "{unwritten}"
+        );
+        assert!(!unwritten_said.contains("made the thread"), "{unwritten}");
+        let said = "The link to the daemon dropped after the start was sent and before the daemon answered it, and \
+                    nullcode will not reconnect to see whether the daemon made the thread. If it did, the list shows \
+                    it, with nothing in it, the next time nullcode is started. Its first message is in the box.";
+        assert!(written_said.contains(said), "{written}");
+        assert!(!written_said.contains("(ctrl+t)") && !written_said.contains("Not sent"), "{written}");
         for frame in [&unwritten, &written] {
             assert_eq!(frame.matches("│ Hello").count(), 1, "{frame}");
             assert_eq!(rows(frame)[0], "new thread · ~/project · test disconnected", "{frame}");
@@ -2736,7 +2842,7 @@ mod tests {
         app.press("escape");
         let back = settled(&app);
         assert!(gone.starts_with(" Threads"), "the list does not show once the start cannot be answered:\n{gone}");
-        assert!(back.contains("Cannot start the thread: the link to the daemon dropped before it answered"), "{back}");
+        assert!(rows(&back).join(" ").contains("whether the daemon made the thread"), "{back}");
         assert!(back.contains("│ Hello"), "the first message is lost:\n{back}");
     }
 
