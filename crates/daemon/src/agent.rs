@@ -1,8 +1,11 @@
 //! The interface every agent sits behind, the built-in test agent and each provider alike.
 
+use crate::account::Account;
 use crate::store::Store;
 use crate::thread::Record;
-use nullcode_protocol::{Answer, Attachment, ItemId, ItemKind, Question, Reply, ThreadEvent, ThreadId, WaitingMessage};
+use nullcode_protocol::{
+    Answer, Attachment, ItemId, ItemKind, Limit, Question, Reply, Settings, ThreadEvent, ThreadId, WaitingMessage,
+};
 use std::any::Any;
 use std::future::Future;
 use std::io;
@@ -40,6 +43,12 @@ pub trait Agent: Send + 'static {
     /// taken a turn. By default an agent never starts a turn by itself.
     fn wake(&mut self) -> WakeFuture<'_> {
         Box::pin(std::future::pending())
+    }
+
+    /// Whether the agent's provider tells of the user's usage limits on its account during turns, which the agent
+    /// passes on with [`Turn::limits`]. By default it does not, and its threads say there is no source for them.
+    fn hears_limits(&self) -> bool {
+        false
     }
 }
 
@@ -117,6 +126,8 @@ fn panicked(panic: Box<dyn Any + Send>) -> TurnFailed {
 pub struct Turn {
     record: Arc<Record>,
     store: Store,
+    /// The account the agent runs under, whose limits every thread of the agent shows.
+    account: Account,
     from_user: mpsc::UnboundedReceiver<FromUser>,
     /// The item that opened the turn.
     opening: ItemId,
@@ -176,15 +187,20 @@ impl Turn {
     /// Starts the turn `opening` opens, with what fires as the user interrupts it; or `None` if the thread's file can
     /// no longer be written, as once the store has closed: a turn the file never heard of would give the agent a
     /// message that is still waiting once the daemon comes back, and could not be told of then.
-    pub(crate) fn begin(record: Arc<Record>, store: Store, opening: &Opening) -> Option<(Self, oneshot::Receiver<()>)> {
+    pub(crate) fn begin(
+        record: Arc<Record>,
+        store: Store,
+        account: Account,
+        opening: &Opening,
+    ) -> Option<(Self, oneshot::Receiver<()>)> {
         let (opening, from_user, interrupted) = record.begin_turn(opening)?;
-        Some((Self { record, store, from_user, opening, set_aside: false }, interrupted))
+        Some((Self { record, store, account, from_user, opening, set_aside: false }, interrupted))
     }
 
     /// The turn a daemon that stopped left running in the thread, if there is one.
-    pub(crate) fn left_running(record: Arc<Record>, store: Store) -> Option<Self> {
+    pub(crate) fn left_running(record: Arc<Record>, store: Store, account: Account) -> Option<Self> {
         let opening = record.running_turn()?;
-        Some(Self { record, store, from_user: mpsc::unbounded_channel().1, opening, set_aside: false })
+        Some(Self { record, store, account, from_user: mpsc::unbounded_channel().1, opening, set_aside: false })
     }
 
     /// Records that the agent is about to give the message the turn answers to a program of its own, which it may do
@@ -304,6 +320,20 @@ impl Turn {
     /// hands the last value kept to the agent's constructor.
     pub fn keep(&mut self, kept: &str) {
         self.record.keep(kept);
+    }
+
+    /// The agent's program says what the agent runs on now, in the thread's words: the thread keeps each setting it
+    /// says in place of what it was said before, and the others as they were. It is what the program says is in force,
+    /// never what the agent asked for.
+    pub fn settings(&mut self, settings: Settings) {
+        self.record.settle(settings);
+    }
+
+    /// The agent's program says, unasked, how the user's usage limits on its account stand now, a window at a time in
+    /// the thread's words: each window in place of what was heard of it before, and every thread of the agent shows
+    /// them. The daemon keeps them only while it runs.
+    pub fn limits(&mut self, limits: Vec<Limit>) {
+        self.account.hear(limits);
     }
 
     pub fn complete(&mut self, OpenItem(item): OpenItem) {

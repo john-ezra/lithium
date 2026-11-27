@@ -1,3 +1,4 @@
+use crate::account::Account;
 use crate::agent::{Agent, Constructor};
 use crate::git::Git;
 use crate::head::Heads;
@@ -56,6 +57,21 @@ pub(crate) struct Daemon {
     /// of every thread, as it stands or as it joins.
     threads: Mutex<HashMap<ThreadId, Served>>,
     list: Listing,
+    /// The account each agent's threads run under, by the agent's name, once a thread of it has started.
+    accounts: Accounts,
+}
+
+/// The account each agent's threads run under, by the agent's name.
+#[derive(Default)]
+struct Accounts(Mutex<HashMap<String, Account>>);
+
+impl Accounts {
+    /// The account of the agent registered as `name`, of which `agent` is one, made as `agent` says its provider
+    /// tells of limits if no thread of it has started before.
+    fn of(&self, name: &str, agent: &dyn Agent) -> Account {
+        let mut accounts = self.0.lock().expect("the accounts are consistent");
+        accounts.entry(name.to_owned()).or_insert_with(|| Account::new(agent.hears_limits())).clone()
+    }
 }
 
 /// A thread the daemon serves, and what reads where its folder stands in Git.
@@ -78,6 +94,7 @@ impl Daemon {
     pub(crate) fn open(store: Store, agents: Agents, git: Git) -> io::Result<Self> {
         let mut threads = HashMap::new();
         let (list, _) = broadcast::channel(LIST_BACKLOG);
+        let accounts = Accounts::default();
         for id in store.thread_ids()? {
             let loaded = match store.load(id) {
                 Ok(loaded) => loaded,
@@ -95,9 +112,10 @@ impl Daemon {
             };
             let mut stored = store.resume(loaded);
             let agent = constructor(Path::new(&stored.thread.folder), stored.kept.take());
-            threads.insert(id, Served::new(Thread::start(stored, store.clone(), agent, list.clone()), &git));
+            let account = accounts.of(&stored.thread.agent, agent.as_ref());
+            threads.insert(id, Served::new(Thread::start(stored, store.clone(), agent, list.clone(), account), &git));
         }
-        Ok(Self { agents, store, git, threads: Mutex::new(threads), list })
+        Ok(Self { agents, store, git, threads: Mutex::new(threads), list, accounts })
     }
 
     /// Starts a thread on the agent registered as `agent`, or on the first registered if `agent` is `None`, working
@@ -142,8 +160,10 @@ impl Daemon {
             }
         };
         let (id, agent) = (stored.thread.id, constructor(Path::new(&path), None));
+        let account = self.accounts.of(&stored.thread.agent, agent.as_ref());
         let mut threads = self.lock();
-        let served = Served::new(Thread::start(stored, self.store.clone(), agent, self.list.clone()), &self.git);
+        let thread = Thread::start(stored, self.store.clone(), agent, self.list.clone(), account);
+        let served = Served::new(thread, &self.git);
         served.head.read();
         let thread = served.thread.clone();
         threads.insert(id, served);

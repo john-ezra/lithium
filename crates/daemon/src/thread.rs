@@ -1,8 +1,9 @@
+use crate::account::Account;
 use crate::agent::{self, Agent, Ending, FromUser, Opening, Start, Turn, TurnFailed};
 use crate::store::{Journal, Store, StoredThread};
 use nullcode_protocol::{
-    Answer, Attachment, Head, Item, ItemId, ItemKind, ItemState, Question, Reply, Thread as Snapshot, ThreadEvent,
-    ThreadId, ThreadSummary, WaitingMessage,
+    Answer, Attachment, Head, Item, ItemId, ItemKind, ItemState, Limits, Question, Reply, Settings, Thread as Snapshot,
+    ThreadEvent, ThreadId, ThreadSummary, WaitingMessage,
 };
 use std::path::Path;
 use std::pin::pin;
@@ -35,24 +36,32 @@ pub struct Thread {
 impl Thread {
     /// Starts answering the stored thread's messages with `agent`, first failing any turn the daemon was stopped in
     /// the middle of, and the turn of a message it had handed to the agent, which is never given again, and then
-    /// answering the messages that wait. The thread's summary goes to `list` now and again whenever it changes. Must
-    /// be called inside a Tokio runtime; the agent runs until the thread is dropped.
-    pub fn start(stored: StoredThread, store: Store, agent: Box<dyn Agent>, list: Listing) -> Self {
+    /// answering the messages that wait. The thread's summary goes to `list` now and again whenever it changes, and it
+    /// shows the limits of `account`, the account its agent runs under, which its agent's turns tell of. Must be called
+    /// inside a Tokio runtime; the agent runs until the thread is dropped.
+    pub(crate) fn start(
+        stored: StoredThread,
+        store: Store,
+        agent: Box<dyn Agent>,
+        list: Listing,
+        account: Account,
+    ) -> Self {
         let (id, handed) = (stored.thread.id, stored.handed);
         let record = Arc::new(Record::open(stored, list));
-        if let Some(turn) = Turn::left_running(record.clone(), store.clone()) {
+        account.follow(&record);
+        if let Some(turn) = Turn::left_running(record.clone(), store.clone(), account.clone()) {
             turn.finish(Ending::Failed(TurnFailed(
                 "The daemon stopped during this turn, so it ended here.".to_owned(),
             )));
         }
         let handed = record.first_waiting().filter(|message| Some(message.id) == handed);
-        if let Some((turn, _)) =
-            handed.and_then(|message| Turn::begin(record.clone(), store.clone(), &Opening::Message(message)))
+        if let Some((turn, _)) = handed
+            .and_then(|message| Turn::begin(record.clone(), store.clone(), account.clone(), &Opening::Message(message)))
         {
             turn.finish(Ending::Failed(TurnFailed(HANDED_BEFORE_STOPPING.to_owned())));
         }
         let (waiting, waits) = mpsc::unbounded_channel();
-        tokio::spawn(answer(record.clone(), store, agent, waits));
+        tokio::spawn(answer(record.clone(), store, account, agent, waits));
         Self { id, record, waiting }
     }
 
@@ -120,7 +129,13 @@ impl Thread {
 
 /// Answers each message that waits in `record`, oldest first, one turn at a time, and between them runs each turn
 /// the agent starts by itself.
-async fn answer(record: Arc<Record>, store: Store, mut agent: Box<dyn Agent>, mut waits: mpsc::UnboundedReceiver<()>) {
+async fn answer(
+    record: Arc<Record>,
+    store: Store,
+    account: Account,
+    mut agent: Box<dyn Agent>,
+    mut waits: mpsc::UnboundedReceiver<()>,
+) {
     let folder = record.lock().thread.folder.clone();
     // An agent that panicked as it waited to wake is not asked again until it has taken a turn.
     let mut listening = true;
@@ -141,7 +156,8 @@ async fn answer(record: Arc<Record>, store: Store, mut agent: Box<dyn Agent>, mu
                 None => return,
             },
         };
-        let Some((mut turn, interrupted)) = Turn::begin(record.clone(), store.clone(), &opening) else {
+        let Some((mut turn, interrupted)) = Turn::begin(record.clone(), store.clone(), account.clone(), &opening)
+        else {
             return;
         };
         // A turn the agent started is its own already, and runs whether or not the file can be written or its folder
@@ -514,6 +530,29 @@ impl Record {
         self.lock().journal.keep(kept);
     }
 
+    /// Records that the agent runs as `said` says, each setting it says in place of what the thread held, if that
+    /// changes any, so that each change is written once however often the provider says the same.
+    pub(crate) fn settle(&self, said: Settings) {
+        let mut state = self.lock();
+        let held = &state.thread.settings;
+        let settings = Settings {
+            model: said.model.or_else(|| held.model.clone()),
+            mode: said.mode.or_else(|| held.mode.clone()),
+        };
+        if settings != *held {
+            Self::publish_locked(&mut state, ThreadEvent::SettingsChanged { settings });
+        }
+    }
+
+    /// Tells the thread's clients that its agent's account has `limits` now, if it had others before. They are the
+    /// account's, which the daemon does not keep, so they are not recorded in the thread's file.
+    pub(crate) fn show_limits(&self, limits: &Limits) {
+        let mut state = self.lock();
+        if state.thread.limits != *limits {
+            Self::tell_locked(&mut state, ThreadEvent::LimitsChanged { limits: limits.clone() });
+        }
+    }
+
     /// Publishes the event `starting` makes of the id it gives a new item.
     pub(crate) fn start(&self, starting: impl FnOnce(ItemId) -> ThreadEvent) -> ItemId {
         let mut state = self.lock();
@@ -573,6 +612,7 @@ mod tests {
     use crate::agent::TurnFuture;
     use crate::store::tests::TestDirectory;
     use crate::store::{Store, Worktree};
+    use nullcode_protocol::Limit;
 
     /// A listing no one follows.
     fn unlisted() -> Listing {
@@ -608,7 +648,13 @@ mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let agent = Box::new(Stuck { turns: 0 });
-        let thread = Thread::start(store.create("test", "/", None).unwrap(), store.clone(), agent, unlisted());
+        let thread = Thread::start(
+            store.create("test", "/", None).unwrap(),
+            store.clone(),
+            agent,
+            unlisted(),
+            Account::new(false),
+        );
         let (_, mut events) = thread.subscribe();
         thread.send("First".to_owned());
         thread.send("Second".to_owned());
@@ -693,7 +739,13 @@ mod tests {
         let (gate, prompts) = (Arc::new(tokio::sync::Notify::new()), Arc::new(Mutex::new(Vec::new())));
         let agent = Gated { gate: gate.clone(), prompts: prompts.clone() };
         (
-            Thread::start(store.create("test", "/", None).unwrap(), store.clone(), Box::new(agent), unlisted()),
+            Thread::start(
+                store.create("test", "/", None).unwrap(),
+                store.clone(),
+                Box::new(agent),
+                unlisted(),
+                Account::new(false),
+            ),
             gate,
             prompts,
         )
@@ -790,7 +842,13 @@ mod tests {
         let (gate, bell, opened) = (Arc::default(), Arc::default(), Arc::default());
         let agent = Ringing { gate: Arc::clone(&gate), bell: Arc::clone(&bell), opened: Arc::clone(&opened) };
         (
-            Thread::start(store.create("test", "/", None).unwrap(), store.clone(), Box::new(agent), unlisted()),
+            Thread::start(
+                store.create("test", "/", None).unwrap(),
+                store.clone(),
+                Box::new(agent),
+                unlisted(),
+                Account::new(false),
+            ),
             [gate, bell],
             opened,
         )
@@ -811,6 +869,7 @@ mod tests {
             store.clone(),
             Box::new(agent),
             unlisted(),
+            Account::new(false),
         );
         let (_, mut events) = thread.subscribe();
         thread.send("First".to_owned());
@@ -831,7 +890,9 @@ mod tests {
         let conversation = [user("First"), answered("Answered"), user("Second"), answered("Answered")];
         assert_eq!(shown(&thread), conversation);
         assert_eq!(*prompts.lock().unwrap(), [r#"Message("First")"#, r#"Message("Second")"#]);
-        assert_eq!(store.load(thread.id()).unwrap().thread, thread.subscribe().0, "the file lacks part of the thread");
+        // The file keeps no limits, which are the account's.
+        let held = Snapshot { limits: Limits::NotYetKnown, ..thread.subscribe().0 };
+        assert_eq!(store.load(thread.id()).unwrap().thread, held, "the file lacks part of the thread");
     }
 
     /// The agent woke while a message waited, both behind the same turn. What the agent has started already comes
@@ -929,8 +990,13 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let asked = Arc::<std::sync::atomic::AtomicUsize>::default();
         let agent = Panicking { asked: Arc::clone(&asked) };
-        let thread =
-            Thread::start(store.create("test", "/", None).unwrap(), store.clone(), Box::new(agent), unlisted());
+        let thread = Thread::start(
+            store.create("test", "/", None).unwrap(),
+            store.clone(),
+            Box::new(agent),
+            unlisted(),
+            Account::new(false),
+        );
         let (_, mut events) = thread.subscribe();
         let asked_at_least = |times| {
             let asked = Arc::clone(&asked);
@@ -984,8 +1050,13 @@ mod tests {
     async fn a_message_is_answered_however_much_the_agent_reads_between_turns() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let thread =
-            Thread::start(store.create("test", "/", None).unwrap(), store.clone(), Box::new(Flooding), unlisted());
+        let thread = Thread::start(
+            store.create("test", "/", None).unwrap(),
+            store.clone(),
+            Box::new(Flooding),
+            unlisted(),
+            Account::new(false),
+        );
         let (_, mut events) = thread.subscribe();
         // Long enough for the thread to be waiting for a message as the agent reads.
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1042,7 +1113,7 @@ mod tests {
         let heard = Arc::new(Mutex::new(Vec::new()));
         let agent = Listening { heard: heard.clone(), fails_when_interrupted };
         let stored = store.create("test", "/", None).unwrap();
-        let thread = Arc::new(Thread::start(stored, store.clone(), Box::new(agent), unlisted()));
+        let thread = Arc::new(Thread::start(stored, store.clone(), Box::new(agent), unlisted(), Account::new(false)));
         let (_, mut events) = thread.subscribe();
 
         // The two meet in a window of a few instructions, which enough rounds are all but certain to hit.
@@ -1125,7 +1196,13 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let heard = Arc::new(Mutex::new(Vec::new()));
         let agent = Box::new(Questioning { heard: heard.clone() });
-        let thread = Thread::start(store.create("test", "/", None).unwrap(), store.clone(), agent, unlisted());
+        let thread = Thread::start(
+            store.create("test", "/", None).unwrap(),
+            store.clone(),
+            agent,
+            unlisted(),
+            Account::new(false),
+        );
         let (_, mut events) = thread.subscribe();
         let asked = async |events: &mut broadcast::Receiver<ThreadEvent>| {
             while !matches!(events.recv().await.unwrap(), ThreadEvent::Questioned { .. }) {}
@@ -1250,8 +1327,13 @@ mod tests {
     ) -> (Thread, Arc<tokio::sync::Notify>, Opened, broadcast::Receiver<ThreadEvent>) {
         let (gate, opened) = (Arc::<tokio::sync::Notify>::default(), Opened::default());
         let agent = Overtaken { gate: Arc::clone(&gate), opened: Arc::clone(&opened), began: false };
-        let thread =
-            Thread::start(store.create("test", folder, worktree).unwrap(), store.clone(), Box::new(agent), unlisted());
+        let thread = Thread::start(
+            store.create("test", folder, worktree).unwrap(),
+            store.clone(),
+            Box::new(agent),
+            unlisted(),
+            Account::new(false),
+        );
         let (_, events) = thread.subscribe();
         thread.send("First".to_owned());
         while opened.lock().unwrap().is_empty() {
@@ -1330,7 +1412,7 @@ mod tests {
         let (gate, opened) = (Arc::<tokio::sync::Notify>::default(), Opened::default());
         let agent = Overtaken { gate: Arc::clone(&gate), opened: Arc::clone(&opened), began: false };
         let stored = failing_thread(&directory, &store, 1, faults.clone());
-        let thread = Thread::start(stored, store.clone(), Box::new(agent), unlisted());
+        let thread = Thread::start(stored, store.clone(), Box::new(agent), unlisted(), Account::new(false));
         let (_, mut events) = thread.subscribe();
         thread.send("First".to_owned());
         while opened.lock().unwrap().is_empty() {
@@ -1418,7 +1500,7 @@ mod tests {
             let stored = store.resume(loaded);
             let (gate, opened) = (Arc::<tokio::sync::Notify>::default(), Opened::default());
             let agent = Ringing { gate: Arc::clone(&gate), bell: Arc::default(), opened: Arc::clone(&opened) };
-            let reopened = Thread::start(stored, store.clone(), Box::new(agent), unlisted());
+            let reopened = Thread::start(stored, store.clone(), Box::new(agent), unlisted(), Account::new(false));
             let (_, mut events) = reopened.subscribe();
             gate.notify_one();
             while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
@@ -1434,5 +1516,111 @@ mod tests {
                 ]
             );
         }
+    }
+
+    /// An agent whose every turn says what the next of `said` says the session runs on and the account's limits
+    /// stand at, and then replies.
+    struct Saying {
+        said: std::collections::VecDeque<(Settings, Vec<Limit>)>,
+    }
+
+    impl Agent for Saying {
+        fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+            let (settings, limits) = self.said.pop_front().unwrap_or_default();
+            Box::pin(async move {
+                turn.settings(settings);
+                turn.limits(limits);
+                let reply = turn.start_item(ItemKind::AssistantText, "Answered");
+                turn.complete(reply);
+                Ok(())
+            })
+        }
+    }
+
+    fn saying(store: &Store, account: &Account, said: Vec<(Settings, Vec<Limit>)>) -> Thread {
+        let agent = Saying { said: said.into() };
+        Thread::start(
+            store.create("test", "/", None).unwrap(),
+            store.clone(),
+            Box::new(agent),
+            unlisted(),
+            account.clone(),
+        )
+    }
+
+    /// Sends `text` and waits for its turn to end.
+    async fn exchange(thread: &Thread, text: &str) {
+        let mut events = thread.events();
+        thread.send(text.to_owned());
+        while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+    }
+
+    fn settings(model: &str, mode: &str) -> Settings {
+        Settings { model: Some(model.to_owned()), mode: Some(mode.to_owned()) }
+    }
+
+    fn limit(window: &str, used: u8) -> Limit {
+        Limit { window: window.to_owned(), used: Some(used), resets: Some(1_800_000_000) }
+    }
+
+    /// A provider says what the session runs on at every turn, so the file would grow by a line a turn if each were
+    /// written; it may say one setting alone, which leaves the other as it was; and a thread opened after a restart
+    /// says what it last ran on, before any turn says it again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_thread_runs_on_is_recorded_once_for_each_change_and_is_there_when_it_is_opened_again() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let said = vec![
+            (settings("model one", "default"), Vec::new()),
+            (settings("model one", "default"), Vec::new()),
+            (Settings { model: None, mode: Some("plan".to_owned()) }, Vec::new()),
+            (Settings::default(), Vec::new()),
+        ];
+        let thread = saying(&store, &Account::new(false), said);
+        assert_eq!(thread.subscribe().0.settings, Settings::default(), "the thread knew settings no one said");
+        for text in ["First", "Second", "Third", "Fourth"] {
+            exchange(&thread, text).await;
+        }
+
+        assert_eq!(
+            thread.subscribe().0.settings,
+            settings("model one", "plan"),
+            "settings that say nothing replaced some"
+        );
+        let file = String::from_utf8(std::fs::read(directory.thread_file(thread.id().0)).unwrap()).unwrap();
+        assert_eq!(file.matches("settings_changed").count(), 2, "not once a change:\n{file}");
+        assert_eq!(store.load(thread.id()).unwrap().thread.settings, settings("model one", "plan"));
+    }
+
+    /// Limits are the account's, so what one thread's turn hears is shown in every thread of that account, each
+    /// window in place of what was heard of it before and the others kept; and the daemon keeps them in memory alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn limits_heard_in_a_turn_are_shown_in_every_thread_of_the_account_and_are_never_recorded() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let account = Account::new(true);
+        let said = vec![
+            (Settings::default(), vec![limit("5h", 12), limit("7d", 40)]),
+            (Settings::default(), vec![limit("7d", 41)]),
+            (Settings::default(), Vec::new()),
+        ];
+        let heard = saying(&store, &account, said);
+        let other = saying(&store, &account, Vec::new());
+        assert_eq!(other.subscribe().0.limits, Limits::NotYetKnown);
+        let before = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        for text in ["First", "Second", "Third"] {
+            exchange(&heard, text).await;
+        }
+
+        let Limits::Heard { windows } = other.subscribe().0.limits else { panic!("the other thread heard nothing") };
+        let shown: Vec<_> = windows.iter().map(|window| window.limit.clone()).collect();
+        assert_eq!(shown, [limit("5h", 12), limit("7d", 41)], "not merged by window in the order first heard");
+        assert!(windows.iter().all(|window| window.heard >= before), "not stamped when heard: {windows:?}");
+        assert_eq!(heard.subscribe().0.limits, other.subscribe().0.limits);
+        let later = saying(&store, &account, Vec::new());
+        assert_eq!(later.subscribe().0.limits, other.subscribe().0.limits, "a thread started later shows none");
+        let file = String::from_utf8(std::fs::read(directory.thread_file(heard.id().0)).unwrap()).unwrap();
+        assert!(!file.contains("limits"), "the limits were recorded:\n{file}");
+        assert_eq!(store.load(heard.id()).unwrap().thread.limits, Limits::NotYetKnown);
     }
 }

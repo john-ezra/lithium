@@ -1,7 +1,7 @@
 use nullcode_protocol::{
-    Answer, Attachment, Choice, ClientMessage, ContentHash, DaemonMessage, Head, Hello, Item, ItemId, ItemKind,
-    ItemState, NewWorktree, Question, Questions, Reply, Request, Thread, ThreadEvent, ThreadId, ThreadState,
-    ThreadSummary, WaitingMessage, decode, encode,
+    Answer, Attachment, Choice, ClientMessage, ContentHash, DaemonMessage, Head, Heard, Hello, Item, ItemId, ItemKind,
+    ItemState, Limit, Limits, NewWorktree, Question, Questions, Reply, Request, Settings, Thread, ThreadEvent,
+    ThreadId, ThreadState, ThreadSummary, WaitingMessage, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -41,6 +41,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         Question { header: String::new(), text: text.clone(), choices: vec![choice.clone(), choice], several: true },
     ];
     let replies = vec![Reply::Wrote(text.clone()), Reply::Chose(vec![0, 1])];
+    let settings = Settings { model: Some(text.clone()), mode: Some(text.clone()) };
+    let heard = |used, resets| Heard { limit: Limit { window: text.clone(), used, resets }, heard: 1_767_225_600 };
+    let limits = Limits::Heard { windows: vec![heard(Some(77), Some(1_767_744_000)), heard(None, None)] };
 
     let snapshot = Thread {
         id: thread,
@@ -78,6 +81,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         running_turn: Some(ItemId(0)),
         head: Some(Head::Branch("feat/two-words".to_owned())),
         worktree: true,
+        settings: settings.clone(),
+        limits: limits.clone(),
     };
 
     round_trip(&Hello::current());
@@ -134,6 +139,11 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::HeadChanged { head: Some(Head::Branch(text.clone())) },
         ThreadEvent::HeadChanged { head: Some(Head::Detached("a1b2c3d".to_owned())) },
         ThreadEvent::HeadChanged { head: None },
+        ThreadEvent::SettingsChanged { settings },
+        ThreadEvent::SettingsChanged { settings: Settings::default() },
+        ThreadEvent::LimitsChanged { limits },
+        ThreadEvent::LimitsChanged { limits: Limits::NotYetKnown },
+        ThreadEvent::LimitsChanged { limits: Limits::NoSource },
     ] {
         round_trip(&DaemonMessage::Event { thread, event });
     }

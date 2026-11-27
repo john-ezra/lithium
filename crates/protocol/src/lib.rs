@@ -21,6 +21,10 @@
 //! refers to content the daemon keeps once, by the content's hash. The daemon may send a fresh
 //! [`DaemonMessage::Snapshot`] of a thread at any time, which replaces the client's copy.
 //!
+//! A thread also says what its agent runs on, its [`Settings`], as the agent's provider says, which the thread keeps,
+//! and the user's [`Limits`] on the provider's account, as the provider last said during a turn, which the daemon
+//! keeps only while it runs, for every thread of that agent at once.
+//!
 //! A [`ClientMessage::List`] asks for every thread the daemon has, each as a [`ThreadSummary`]: what it is about, where
 //! it works, on which agent and which branch, and where it stands. The daemon answers with the list as
 //! [`DaemonMessage::List`], which also names the agents a thread can start on, then a [`DaemonMessage::Listed`] for
@@ -46,7 +50,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,6 +286,15 @@ pub enum ThreadEvent {
     HeadChanged {
         head: Option<Head>,
     },
+    /// The agent's provider says the thread's agent now runs as `settings` says.
+    SettingsChanged {
+        settings: Settings,
+    },
+    /// The daemon now holds `limits` of the agent's provider's account, which every thread of the same agent is told
+    /// of at once.
+    LimitsChanged {
+        limits: Limits,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -314,6 +327,59 @@ pub struct Thread {
     pub head: Option<Head>,
     /// Whether the folder is in a worktree the daemon made for the thread when it started.
     pub worktree: bool,
+    /// What the thread's agent runs on, as its provider last said, which the thread keeps: after the daemon restarts,
+    /// what it last ran on until the provider says otherwise.
+    pub settings: Settings,
+    /// The user's limits on the agent's provider's account, which the daemon does not keep: after it restarts, they
+    /// are not yet known until a turn on the same agent hears of them.
+    pub limits: Limits,
+}
+
+/// What a thread's agent runs on, as its provider's own program last said, which is never what Null Code asked it to
+/// run on: each part is there only once the program has said it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    /// The model, as the provider names it, such as `gpt-6.2-sol`.
+    pub model: Option<String>,
+    /// The permission mode, which says what the agent may do without asking, in words for the user, such as
+    /// `default` or `accept edits`.
+    pub mode: Option<String>,
+}
+
+/// What a provider said of the user's usage limits on its account. They are the account's, so every thread of the
+/// same agent holds the same.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Limits {
+    /// The agent's provider offers no way to hear of them.
+    NoSource,
+    /// The provider has said nothing of them since the daemon started, which asks for none: a provider says them only
+    /// in the turns the user starts.
+    NotYetKnown,
+    /// Each window of them the provider has spoken of, in the order first heard, each as last heard. A window the
+    /// provider has not spoken of is not among them.
+    Heard { windows: Vec<Heard> },
+}
+
+/// One window of a usage limit: how much of the plan's use may be spent in a stretch of time, and how much of it is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limit {
+    /// The stretch of time, in the words the user would know it by, such as `5h` or `7d`, which names the window.
+    pub window: String,
+    /// How much of it is used, as a whole percentage from 0 to 100, which is 100 only once all of it is, if the
+    /// provider said.
+    pub used: Option<u8>,
+    /// When it next starts over, in seconds since the Unix epoch, if the provider said.
+    pub resets: Option<u64>,
+}
+
+/// A [`Limit`] as the daemon heard it, and when.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Heard {
+    #[serde(flatten)]
+    pub limit: Limit,
+    /// When the daemon heard it, in seconds since the Unix epoch, by the daemon's clock.
+    pub heard: u64,
 }
 
 /// A message the user sent that waits for its turn. It keeps its id when it joins the conversation.
@@ -488,6 +554,8 @@ impl Thread {
             running_turn: None,
             head: None,
             worktree: false,
+            settings: Settings::default(),
+            limits: Limits::NotYetKnown,
         }
     }
 
@@ -527,6 +595,8 @@ impl Thread {
             }
             ThreadEvent::TurnCompleted => self.running_turn = None,
             ThreadEvent::HeadChanged { head } => self.head = head.clone(),
+            ThreadEvent::SettingsChanged { settings } => self.settings = settings.clone(),
+            ThreadEvent::LimitsChanged { limits } => self.limits = limits.clone(),
             ThreadEvent::ItemStarted { item, kind, text } => {
                 self.items.push(Item {
                     id: *item,

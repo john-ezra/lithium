@@ -54,6 +54,8 @@ pub(crate) fn earlier() -> Thread {
         running_turn: None,
         head: None,
         worktree: false,
+        settings: Default::default(),
+        limits: nullcode_protocol::Limits::NotYetKnown,
     }
 }
 
