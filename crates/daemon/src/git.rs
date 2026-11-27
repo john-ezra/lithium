@@ -636,9 +636,15 @@ impl Git {
     /// `git`, to run in `folder` for `purpose` with `args`, in the daemon's environment but for the variables local
     /// to a repository, and as this module says Git may run for Null Code.
     fn command(&self, folder: &Path, purpose: Purpose, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Command {
-        let mut command = Command::new("git");
+        let mut command = self.command_unplaced(purpose, args);
         // Started in the folder, rather than told of it, as Git also looks at the folder it was started in.
         command.current_dir(folder);
+        command
+    }
+
+    /// `git`, as [`Self::command`] has it, but for a caller that says itself where it starts.
+    fn command_unplaced(&self, purpose: Purpose, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Command {
+        let mut command = Command::new("git");
         if purpose == Purpose::Read {
             command.arg("--no-pager");
         }

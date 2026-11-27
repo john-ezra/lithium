@@ -59,6 +59,9 @@ impl Allowed {
                 // `git`, in that moment, which makes itself the leader of a session of its own, and so of a process
                 // group of its own, with no terminal.
                 Held::LeadsANewSession,
+                // `git` run to read what changed, in that moment, which moves into the top of the repository as the
+                // daemon holds it open, so that Git reads the very folder the daemon reads from.
+                Held::MovesIntoAHeldFolder,
                 // `git`, which the daemon's runtime holds a descriptor for, to learn when it ends.
                 Held::WatchesChildren,
                 // `git`, which the daemon asks whether it has ended, leaving it unreaped, and then reaps.
@@ -221,13 +224,14 @@ mod tests {
     }
 
     #[test]
-    fn the_daemon_alone_leads_git_into_a_session_of_its_own_and_ends_it() {
+    fn the_daemon_alone_leads_git_into_a_session_of_its_own_and_a_folder_it_holds_and_ends_it() {
         let laid = Laid::new("held");
         let held = |call, held| Reach::Held { call, held };
         let (session, signals) = (held("setsid", Held::LeadsANewSession), held("kill", Held::SignalsChildren));
         let working = held("getcwd", Held::WorkingDirectory);
+        let moves = held("fchdir", Held::MovesIntoAHeldFolder);
 
-        for reach in [&session, &signals] {
+        for reach in [&session, &signals, &moves] {
             assert_eq!(laid.judged(&laid.daemon, reach), None, "the daemon was refused {reach}");
             assert!(laid.judged(&laid.git, reach).is_some(), "`git` was allowed {reach}");
         }

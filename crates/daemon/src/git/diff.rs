@@ -9,9 +9,19 @@
 //! - Every path is from the top of the repository, with the prefixes Git gives by default, and in the bytes Git has
 //!   for it, whatever the user's settings for diffs.
 //! - A submodule is told by the commit it is at, so that nothing is run in it; what changed in its own files is not.
+//! - All but finding the top of the repository is read in the top as the daemon holds it open, opened once Git has
+//!   named it: as a folder, through no link at its last part, and without waiting, should a pipe be there by then.
+//!   Every other `git` starts in that open folder, and the daemon reads the files Git does not track from it, so they
+//!   are read from the very folder Git listed them in, whatever its path names by then.
 //! - Of the files Git does not track, Git only lists those it does not ignore. The daemon reads each itself, reached
-//!   from the top of the repository through no link, and only if it is a file: a link is shown by where it points, as
-//!   Git shows one, and a repository within, which Git names as a folder, is not read.
+//!   from the top it holds through folders alone, never a link, and only if it is a file: a link is shown by where it
+//!   points, as Git shows one, and a repository within, which Git names as a folder, is not read.
+//!
+//! What the holding leaves possible: the path Git names as the top may name another folder by the moment the daemon
+//! opens it, as one moved into its place; the diff is then of that folder, all of it read in it, or refused if it is
+//! not the top of a repository. And a file Git listed may change, or another be moved to its path, before the daemon
+//! reads it, as any file may while it is read; what is read is then what is at that path below the top, never anything
+//! outside it, and it may be a file Git ignores.
 //! - It is bounded: Git is ended once it has printed [`LONGEST`] or [`DIFF_LIMIT`] has passed, and the daemon reads no
 //!   more of what Git does not track than is left of [`LONGEST`], nor more than [`MOST_UNTRACKED`] of those files.
 
@@ -25,6 +35,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::process::Command;
 
 /// The most of a diff the daemon reads, of what Git prints of the files it tracks and of the files it does not track
 /// together, and so the most a diff holds: far more than anyone reads through, and little enough to send and to show
@@ -61,12 +72,12 @@ impl Git {
     /// own words where Git refused.
     pub(crate) async fn diff(&self, folder: &Path, started_at: Option<&str>) -> Result<Diff, String> {
         let _reading = self.reading.acquire().await.expect("the reads are never closed");
-        let reader = Reader { git: self, folder, deadline: Deadline::after(DIFF_LIMIT) };
-        let top = reader.top().await?;
+        let reader = Reader::new(self, folder, Deadline::after(DIFF_LIMIT)).await?;
         let (commit, since) = reader.since(started_at).await?;
         let tracked = reader.tracked(&commit).await?;
         let (mut files, every_file) = tracked_files(&tracked.stdout, tracked.cut);
-        let (paths, more) = reader.untracked(&top).await?;
+        let (paths, more) = reader.untracked().await?;
+        let Reader { deadline, top: Top { held: top, .. }, .. } = reader;
         let listed = paths.len() as u64;
         let left = if tracked.cut { 0 } else { LONGEST - tracked.stdout.len() };
         let late = || {
@@ -74,11 +85,11 @@ impl Git {
             format!("the daemon could not read the files Git does not track within {limit} seconds")
         };
         let place = Arc::clone(&self.reading_files).acquire_owned();
-        let Ok(place) = tokio::time::timeout_at(reader.deadline.at, place).await else { return Err(late()) };
+        let Ok(place) = tokio::time::timeout_at(deadline.at, place).await else { return Err(late()) };
         let place = place.expect("the places are never closed");
         let reading = detached(place, move || read_untracked(&top, paths, left))
             .map_err(|error| format!("the daemon cannot read the files Git does not track: {error}"))?;
-        let (untracked, long) = match tokio::time::timeout_at(reader.deadline.at, reading).await {
+        let (untracked, long) = match tokio::time::timeout_at(deadline.at, reading).await {
             Ok(Ok(read)) => read,
             Ok(Err(_)) => return Err("the daemon failed in reading the files Git does not track".to_owned()),
             Err(_) => return Err(late()),
@@ -112,21 +123,31 @@ fn detached<T: Send + 'static>(
     Ok(answered)
 }
 
-/// What reads one diff, of the repository `folder` is in, with every `git` it runs ended at `deadline`.
+/// What reads one diff, in the top of a repository, with every `git` it runs ended at `deadline`.
 struct Reader<'a> {
     git: &'a Git,
-    folder: &'a Path,
+    top: Top,
     deadline: Deadline,
 }
 
-impl Reader<'_> {
-    /// The top of the folder's repository.
-    async fn top(&self) -> Result<PathBuf, String> {
-        let top = self.read(self.folder, &["rev-parse", "--show-toplevel"], SAID).await?;
+/// The top of a repository, held open, and its path as Git named it, which may name another folder by now.
+struct Top {
+    path: PathBuf,
+    held: OwnedFd,
+}
+
+impl<'a> Reader<'a> {
+    /// What reads a diff of the repository `folder` is in, in its top, which it finds and holds.
+    async fn new(git: &'a Git, folder: &Path, deadline: Deadline) -> Result<Self, String> {
+        let command = git.command(folder, Purpose::Read, ["rev-parse", "--show-toplevel"]);
+        let bounds = Bounds { deadline: Some(deadline), printed: SAID };
+        let top = git.run_within(folder, Purpose::Read, command, bounds).await?;
         if top.code != Some(0) || top.cut {
             return Err(refused(&top.stderr, "Git finds no repository for the thread's folder"));
         }
-        Ok(PathBuf::from(OsStr::from_bytes(top.stdout.strip_suffix(b"\n").unwrap_or(&top.stdout))))
+        let path = PathBuf::from(OsStr::from_bytes(top.stdout.strip_suffix(b"\n").unwrap_or(&top.stdout)));
+        let held = hold(&path).map_err(|error| format!("the daemon cannot open the top of the repository: {error}"))?;
+        Ok(Self { git, top: Top { path, held }, deadline })
     }
 
     /// The commit to tell what changed from, by its full id, and as the diff says it: `started_at`, if the thread
@@ -141,7 +162,7 @@ impl Reader<'_> {
             Some(commit) => format!("{commit}^{{commit}}"),
             None => "HEAD^{commit}".to_owned(),
         };
-        let at = self.read(self.folder, &["rev-parse", "--verify", "--quiet", &asked], SAID).await?;
+        let at = self.read(&["rev-parse", "--verify", "--quiet", &asked], SAID).await?;
         let commit = match at.code {
             Some(0) if !at.cut => String::from_utf8_lossy(&at.stdout).trim_end().to_owned(),
             Some(1) if started_at.is_some() => return Err(GONE.to_owned()),
@@ -150,7 +171,7 @@ impl Reader<'_> {
             }
             _ => return Err(refused(&at.stderr, "Git cannot tell which commit to tell what changed from")),
         };
-        let short = self.read(self.folder, &["rev-parse", "--short", &commit], SAID).await?;
+        let short = self.read(&["rev-parse", "--short", &commit], SAID).await?;
         if short.code != Some(0) || short.cut {
             return Err(refused(&short.stderr, "Git cannot tell which commit to tell what changed from"));
         }
@@ -161,12 +182,12 @@ impl Reader<'_> {
     /// What Git prints of what differs from `commit` in the files it tracks, as [`diff_args`] has it, with no filter.
     async fn tracked(&self, commit: &str) -> Result<Printed, String> {
         let filters = ["config", "-z", "--name-only", "--get-regexp", r"^filter\."];
-        let filters = self.read(self.folder, &filters, SAID).await?;
+        let filters = self.read(&filters, SAID).await?;
         // Git says 1 where no setting is named so.
         if !matches!(filters.code, Some(0 | 1)) || filters.cut {
             return Err(refused(&filters.stderr, "Git cannot read the repository's settings"));
         }
-        let mut command = self.git.command(self.folder, Purpose::Read, diff_args(commit));
+        let mut command = self.command(diff_args(commit));
         let unset = unset_filters(&filters.stdout);
         command.env("GIT_CONFIG_COUNT", unset.len().to_string());
         for (number, (key, value)) in unset.iter().enumerate() {
@@ -174,20 +195,18 @@ impl Reader<'_> {
                 .env(format!("GIT_CONFIG_KEY_{number}"), OsStr::from_bytes(key))
                 .env(format!("GIT_CONFIG_VALUE_{number}"), value);
         }
-        let bounds = Bounds { deadline: Some(self.deadline), printed: LONGEST };
-        let tracked = self.git.run_within(self.folder, Purpose::Read, command, bounds).await?;
+        let tracked = self.run(command, LONGEST).await?;
         if tracked.code != Some(0) && !tracked.cut {
             return Err(refused(&tracked.stderr, "Git cannot tell what changed"));
         }
         Ok(tracked)
     }
 
-    /// The paths, from `top`, of the first [`MOST_UNTRACKED`] files Git does not track and does not ignore, and
+    /// The paths, from the top, of the first [`MOST_UNTRACKED`] files Git does not track and does not ignore, and
     /// whether there are more.
-    async fn untracked(&self, top: &Path) -> Result<(Vec<Vec<u8>>, bool), String> {
-        // Asked from the top, rather than of a path, which the user's settings may have Git read otherwise.
+    async fn untracked(&self) -> Result<(Vec<Vec<u8>>, bool), String> {
         let listing = ["ls-files", "-z", "--others", "--exclude-standard", "--full-name"];
-        let listed = self.read(top, &listing, UNTRACKED_LISTED).await?;
+        let listed = self.read(&listing, UNTRACKED_LISTED).await?;
         if listed.code != Some(0) && !listed.cut {
             return Err(refused(&listed.stderr, "Git cannot list the files it does not track"));
         }
@@ -199,13 +218,42 @@ impl Reader<'_> {
         Ok((paths, more))
     }
 
-    /// Runs `git` in `at` with `args`, to read, keeping no more than `printed` of what it prints.
-    async fn read(&self, at: &Path, args: &[&str], printed: usize) -> Result<Printed, String> {
-        let command = self.git.command(at, Purpose::Read, args);
-        self.git
-            .run_within(self.folder, Purpose::Read, command, Bounds { deadline: Some(self.deadline), printed })
-            .await
+    /// Runs `git` with `args` in the top, to read, keeping no more than `printed` of what it prints.
+    async fn read(&self, args: &[&str], printed: usize) -> Result<Printed, String> {
+        self.run(self.command(args), printed).await
     }
+
+    /// Runs `command`, one of [`Self::command`]'s, keeping no more than `printed` of what it prints.
+    async fn run(&self, command: Command, printed: usize) -> Result<Printed, String> {
+        let bounds = Bounds { deadline: Some(self.deadline), printed };
+        self.git.run_within(&self.top.path, Purpose::Read, command, bounds).await
+    }
+
+    /// `git`, to read, with `args`, started in the top as it is held. Started there, rather than told of it, as Git
+    /// also looks at the folder it was started in; and at the top Git looks no further, so never goes by its path.
+    fn command(&self, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Command {
+        let mut command = self.git.command_unplaced(Purpose::Read, args);
+        let top = self.top.held.as_raw_fd();
+        // SAFETY: the closure runs in the forked child, where fchdir is safe to call, and the top is held open as long
+        // as the reader, which runs every command it makes.
+        unsafe {
+            command.pre_exec(move || if libc::fchdir(top) == 0 { Ok(()) } else { Err(io::Error::last_os_error()) });
+        }
+        command
+    }
+}
+
+/// The folder at `path`, opened as a folder, through no link at its last part, and without waiting, as for a pipe.
+fn hold(path: &Path) -> io::Result<OwnedFd> {
+    let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // SAFETY: the path is a C string.
+    let opened = unsafe { libc::open(path.as_ptr(), flags) };
+    if opened < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: open returned a descriptor no one else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(opened) })
 }
 
 /// What `git` is given to tell what differs from `commit`, in the order [`tracked_files`] reads: each file's kind
@@ -428,11 +476,10 @@ fn quoted(prefix: &[u8], path: &[u8]) -> Vec<u8> {
     quoted
 }
 
-/// Each file Git does not track at `paths`, from the top of the repository `top`, as a file added, reading no more
-/// of them than `left`, and whether that cut what was read. A file that is gone, or is no longer a file or a link, is
-/// left out.
-fn read_untracked(top: &Path, paths: Vec<Vec<u8>>, mut left: usize) -> (Vec<FileDiff>, bool) {
-    let top = File::open(top).map(OwnedFd::from);
+/// Each file Git does not track at `paths`, from the top of the repository, held as `top`, as a file added, reading
+/// no more of them than `left`, and whether that cut what was read. A file that is gone, or is no longer a file or a
+/// link, is left out.
+fn read_untracked(top: &OwnedFd, paths: Vec<Vec<u8>>, mut left: usize) -> (Vec<FileDiff>, bool) {
     let mut long = false;
     let mut files = Vec::new();
     for path in paths {
@@ -447,10 +494,6 @@ fn read_untracked(top: &Path, paths: Vec<Vec<u8>>, mut left: usize) -> (Vec<File
             files.push(untracked(None, Contents::Unread));
             continue;
         }
-        let Ok(top) = &top else {
-            files.push(untracked(None, Contents::Unreadable));
-            continue;
-        };
         let read = match find(top, &path) {
             Ok(Found::File(file)) => read_file(file, left),
             Ok(Found::Link(to)) => Ok(Held::Text(to)),
@@ -600,6 +643,72 @@ fn open_at(within: &OwnedFd, name: &[u8], flags: libc::c_int) -> io::Result<Owne
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::tests::TestDirectory;
+
+    /// Runs `git` in `folder` with `args`, reading no one's settings, as a test sets up a repository. It must succeed.
+    fn run_git(folder: &Path, args: &[&str]) {
+        let mut command = std::process::Command::new("git");
+        command.arg("-C").arg(folder).args(args);
+        command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null");
+        for variable in super::super::LOCAL_VARIABLES {
+            command.env_remove(variable);
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    /// A repository at `top`, whose one commit holds `README.md`.
+    fn repository(top: &Path) {
+        std::fs::create_dir_all(top).unwrap();
+        run_git(top, &["init", "--quiet", "--initial-branch=main"]);
+        std::fs::write(top.join("README.md"), "A project\n").unwrap();
+        run_git(top, &["add", "."]);
+        run_git(
+            top,
+            &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--quiet", "-m", "First"],
+        );
+    }
+
+    /// The folder Git lists the files it does not track in is the one the daemon reads them from, though another is
+    /// put in its place as the daemon reads.
+    #[tokio::test]
+    async fn the_files_git_does_not_track_are_read_from_the_folder_git_listed_them_in() {
+        let directory = TestDirectory::new();
+        std::fs::create_dir_all(&directory.0).unwrap();
+        let top = std::fs::canonicalize(&directory.0).unwrap().join("project");
+        repository(&top);
+        std::fs::write(top.join("new.txt"), "listed\n").unwrap();
+        let git = Git::with_settings("/dev/null");
+
+        let reader = Reader::new(&git, &top, Deadline::after(DIFF_LIMIT)).await.unwrap();
+        std::fs::rename(&top, directory.0.join("aside")).unwrap();
+        std::fs::create_dir(&top).unwrap();
+        std::fs::write(top.join("another.txt"), "put in its place\n").unwrap();
+        run_git(&top, &["init", "--quiet"]);
+        let (paths, _) = reader.untracked().await.unwrap();
+        let (files, _) = read_untracked(&reader.top.held, paths, LONGEST);
+
+        let read: Vec<_> = files.iter().map(|file| (file.path.as_str(), &file.contents)).collect();
+        assert_eq!(read, [("new.txt", &Contents::Hunks("@@ -0,0 +1 @@\n+listed\n".to_owned()))]);
+    }
+
+    /// A top is held only as a folder: a link put at its path is not followed, and a pipe is not waited on.
+    #[test]
+    fn a_top_is_held_only_as_a_folder_and_never_through_a_link_or_waited_on() {
+        let directory = TestDirectory::new();
+        std::fs::create_dir_all(directory.0.join("folder")).unwrap();
+        std::os::unix::fs::symlink(directory.0.join("folder"), directory.0.join("link")).unwrap();
+        let pipe = CString::new(directory.0.join("pipe").as_os_str().as_bytes()).unwrap();
+        // SAFETY: the path is a C string.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+
+        let held = |name: &str| hold(&directory.0.join(name)).map(drop).map_err(|error| error.raw_os_error());
+
+        assert_eq!(held("folder"), Ok(()));
+        // Linux says a link is not a folder, as the system checks that first; macOS that it is a link.
+        assert!(matches!(held("link"), Err(Some(libc::ENOTDIR | libc::ELOOP))), "{:?}", held("link"));
+        assert_eq!(held("pipe"), Err(Some(libc::ENOTDIR)));
+    }
 
     /// What Git printed for a file that became a link, whose patch it writes in two, and another file changed.
     const PRINTED: &[u8] = b":100644 100644 df967b9 0000000 M\0m.txt\0:100644 120000 587be6b 0000000 T\0t.txt\0\
