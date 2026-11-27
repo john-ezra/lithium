@@ -394,6 +394,8 @@ impl Conversation {
             }
             *attached = item.attachments.len();
         }
+        // The conversation's gap parts only the items that show, so one with nothing to show must take no place.
+        column.visible(body.shows(item));
     }
 
     /// Follows what asks as it changes: draws what stopped asking and what started, and the panel, and whenever what
@@ -913,6 +915,23 @@ enum Body {
     Tool(Lines),
     Request { line: View, lines: Lines },
     Question { line: View, rows: Text },
+}
+
+impl Body {
+    /// Whether `item`, shown this way, shows anything: agent text or thinking shows nothing until some of its text
+    /// that is not white space, which Markdown draws as nothing, or an attachment comes, which it may never, as when
+    /// its turn fails first; every other way of showing an item draws at least a row of its own.
+    fn shows(&self, item: &Item) -> bool {
+        match self {
+            Body::Markdown(..) => !item.text.trim().is_empty() || !item.attachments.is_empty(),
+            Body::Plain(_)
+            | Body::Note(_)
+            | Body::Failure(_)
+            | Body::Tool(_)
+            | Body::Request { .. }
+            | Body::Question { .. } => true,
+        }
+    }
 }
 
 /// How many lines of each thing a tool returned show under its call, each on one row.
@@ -2292,6 +2311,44 @@ mod tests {
         assert!(frame.contains("Turn failed: The agent's program stopped before the turn finished."), "{frame}");
         assert!(frame.lines().next().unwrap().ends_with("failed"), "the thread looks busy:\n{frame}");
         assert_eq!(*sent.borrow(), [ClientMessage::Send { thread: THREAD, text: "Ping again".to_owned() }]);
+    }
+
+    /// An item with nothing to show, as a reply that failed before any of its text was written, or wrote only white
+    /// space, takes no rows, so that what comes before it and what comes after it are parted by the one blank row
+    /// that parts any two items, at every width, whether the screen watched it fail or opened the thread after.
+    #[test]
+    fn a_reply_that_failed_before_any_text_takes_no_rows_and_leaves_one_gap() {
+        for (text, width) in ["", "\n \n"].into_iter().flat_map(|text| [100, 60, 30].map(|width| (text, width))) {
+            let events = [
+                ThreadEvent::MessageWaiting { item: ItemId(2), text: "Ping".to_owned() },
+                ThreadEvent::TurnStarted { message: ItemId(2) },
+                ThreadEvent::ItemStarted { item: ItemId(3), kind: ItemKind::AssistantText, text: text.to_owned() },
+                ThreadEvent::ItemFailed { item: ItemId(3) },
+                ThreadEvent::ItemStarted {
+                    item: ItemId(4),
+                    kind: ItemKind::Failure,
+                    text: "The agent's program stopped before the turn finished.".to_owned(),
+                },
+                ThreadEvent::ItemCompleted { item: ItemId(4) },
+                ThreadEvent::TurnCompleted,
+            ];
+            let mut thread = earlier();
+            for event in &events {
+                thread.apply(event);
+            }
+            let (watched, _) = showing(width, 30, earlier());
+            for event in &events {
+                watched.proxy().send(self::event(event.clone())).unwrap();
+            }
+            let (late, _) = showing(width, 30, thread);
+
+            for frame in [settled(&watched), settled(&late)] {
+                let lines: Vec<&str> = frame.lines().collect();
+                let at = |text: &str| lines.iter().position(|line| line.contains(text)).expect(&frame);
+                assert_eq!(at("Ping") - at("Earlier answer"), 2, "{text:?} at {width} columns:\n{frame}");
+                assert_eq!(at("Turn failed") - at("Ping"), 2, "{text:?} at {width} columns:\n{frame}");
+            }
+        }
     }
 
     /// What a tool returned is a glance under the call, not the whole of it, and never the terminal's own codes.
