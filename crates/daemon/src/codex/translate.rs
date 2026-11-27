@@ -2,11 +2,13 @@
 //! items. Nothing here reads or writes the pipes, so a session's notifications can be checked in order, alone.
 
 use super::protocol::{
-    CommandAction, FileChange, ItemNotification, McpResult, Notification, RequestId, ThreadItem, ToolStatus, Turn,
+    Approval, ApprovalName, CommandAction, FileChange, ItemNotification, LimitId, McpResult, Notification,
+    RateLimitSnapshot, RateLimitWindow, RequestId, SandboxKind, ThreadItem, ThreadResponse, ToolStatus, Turn,
     TurnStatus,
 };
-use nullcode_protocol::ItemKind;
+use nullcode_protocol::{ItemKind, Limit, Setting, Settings, Used, Window};
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 
 /// What the agent does to the turn.
 #[derive(Debug, PartialEq, Eq)]
@@ -35,6 +37,45 @@ pub enum Step {
     Resolved(RequestId),
     /// Codex ended the turn: completed, or not, for the reason given in words for the user.
     Ended(Result<(), String>),
+}
+
+/// What Codex, as it loaded the conversation, said it runs on, in the thread's words: the model, and as its mode the
+/// approval policy and the sandbox, each as far as Codex said it in a way Null Code knows.
+pub fn settings(loaded: &ThreadResponse) -> Settings {
+    let policy = loaded.approval_policy.as_ref().and_then(|policy| match policy {
+        Approval::Named(ApprovalName::Untrusted) => Some("untrusted"),
+        Approval::Named(ApprovalName::OnRequest) => Some("on request"),
+        Approval::Named(ApprovalName::Never) => Some("never"),
+        Approval::Named(ApprovalName::Other) => None,
+        Approval::Granular { .. } => Some("granular"),
+    });
+    let sandbox = loaded.sandbox.as_ref().and_then(|sandbox| match sandbox.kind {
+        SandboxKind::ReadOnly => Some("read-only"),
+        SandboxKind::WorkspaceWrite => Some("workspace write"),
+        SandboxKind::DangerFullAccess => Some("full access"),
+        SandboxKind::ExternalSandbox => Some("external sandbox"),
+        SandboxKind::Other => None,
+    });
+    let mode: Vec<&str> = policy.into_iter().chain(sandbox).collect();
+    Settings { model: loaded.model.clone().and_then(Setting::new), mode: Setting::new(mode.join(", ")) }
+}
+
+/// The windows `snapshot` tells of, each by its length, if they are of Codex's own limit. Those of the other limits a
+/// plan may have are not shown, since nothing but the name Codex gives such a limit, which Null Code does not take,
+/// would tell their windows from its own. A window whose length Codex does not say could not be told from the
+/// others either, and is left out, as is one that says nothing that can be shown.
+pub fn limits(snapshot: RateLimitSnapshot) -> Vec<Limit> {
+    let RateLimitSnapshot { limit_id, primary, secondary } = snapshot;
+    if limit_id.is_some_and(|id| id != LimitId::Codex) {
+        return Vec::new();
+    }
+    let said = |window: RateLimitWindow| {
+        let minutes = NonZeroU32::try_from(u32::try_from(window.window_duration_mins?).ok()?).ok()?;
+        let used = window.used_percent.and_then(|used| Used::of_percent(used as f64));
+        let resets = window.resets_at.and_then(|resets| u64::try_from(resets).ok());
+        Limit::new(Window { minutes, models: None }, used, resets)
+    };
+    primary.into_iter().chain(secondary).filter_map(said).collect()
 }
 
 /// The translation of one turn's notifications, once Codex has named the turn, each known to be the turn's.
@@ -292,6 +333,122 @@ mod tests {
     use super::*;
     use crate::codex::protocol::{Incoming, Notification};
     use serde_json::{Value, json};
+
+    /// The mode joins the approval policy and the sandbox in words for the user, leaving out either Codex said in a
+    /// way Null Code does not know; a conversation loaded saying neither has no mode.
+    #[test]
+    fn the_mode_codex_loads_a_conversation_in_is_its_approval_policy_and_its_sandbox() {
+        let mode = |answer: Value| {
+            let mut answer = answer;
+            answer["thread"] = json!({"id": "conversation"});
+            settings(&serde_json::from_value::<ThreadResponse>(answer).unwrap())
+        };
+        let said = |model: Option<&str>, mode: Option<&str>| Settings {
+            model: model.and_then(Setting::new),
+            mode: mode.and_then(Setting::new),
+        };
+
+        let modes = [
+            mode(json!({"model": "model one", "approvalPolicy": "untrusted", "sandbox": {"type": "readOnly"}})),
+            mode(json!({"approvalPolicy": "on-request", "sandbox": {"type": "workspaceWrite", "networkAccess": true}})),
+            mode(json!({"approvalPolicy": "never", "sandbox": {"type": "dangerFullAccess"}})),
+            mode(json!({"approvalPolicy": {"granular": {}}, "sandbox": {"type": "externalSandbox"}})),
+            mode(json!({"approvalPolicy": "sometimes", "sandbox": {"type": "readOnly"}})),
+            mode(json!({"approvalPolicy": "never", "sandbox": {"type": "somewhere"}})),
+            mode(json!({"model": "model two", "approvalPolicy": 7, "sandbox": "open"})),
+            mode(json!({"model": " ", "approvalPolicy": "never"})),
+        ];
+
+        assert_eq!(
+            modes,
+            [
+                said(Some("model one"), Some("untrusted, read-only")),
+                said(None, Some("on request, workspace write")),
+                said(None, Some("never, full access")),
+                said(None, Some("granular, external sandbox")),
+                said(None, Some("read-only")),
+                said(None, Some("never")),
+                said(Some("model two"), None),
+                said(None, Some("never")),
+            ]
+        );
+    }
+
+    /// A window of Codex's own limit is known by its length, and one Codex gives no length is left out; a use below
+    /// none and a reset before the epoch are not said, and a window left with nothing to say is not shown; and a
+    /// window of another limit is never shown, whatever Codex calls it.
+    #[test]
+    fn only_a_window_of_codexs_own_limit_is_shown_by_its_length_and_what_it_says() {
+        let window = |used: i64, minutes: Option<i64>, resets: i64| RateLimitWindow {
+            used_percent: Some(used),
+            window_duration_mins: minutes,
+            resets_at: Some(resets),
+        };
+        let snapshot = |limit_id, primary| RateLimitSnapshot { limit_id, primary: Some(primary), secondary: None };
+        let own = |primary| snapshot(Some(LimitId::Codex), primary);
+        type Said = (u32, Option<u8>, Option<u64>);
+        let shown: Vec<Vec<Said>> = [
+            own(window(40, Some(10_080), 1_800_000_000)),
+            snapshot(None, window(40, Some(300), -1)),
+            own(window(-3, Some(90), 1_800_000_000)),
+            own(window(-3, Some(90), -1)),
+            own(window(40, Some(0), 1_800_000_000)),
+            own(window(40, None, 1_800_000_000)),
+            snapshot(Some(LimitId::Other), window(40, Some(300), 1_800_000_000)),
+        ]
+        .into_iter()
+        .map(|snapshot| {
+            let said = |limit: Limit| (limit.window().minutes.get(), limit.used().map(Used::percent), limit.resets());
+            limits(snapshot).into_iter().map(said).collect()
+        })
+        .collect();
+
+        assert_eq!(
+            shown,
+            [
+                vec![(10_080, Some(40), Some(1_800_000_000))],
+                vec![(300, Some(40), None)],
+                vec![(90, None, Some(1_800_000_000))],
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+            ]
+        );
+    }
+
+    /// Codex's report of its limits is read as it comes, a window and a member at a time: an id that is there and
+    /// cannot be read is not Codex's own, as one that is not there is; and a member that holds what no member can be
+    /// costs only itself, as one of the wrong type does.
+    #[test]
+    fn a_limit_id_codex_cannot_have_meant_is_not_its_own_and_a_number_out_of_reach_costs_only_itself() {
+        let read = |snapshot: &str| {
+            let line = format!(r#"{{"method": "account/rateLimits/updated", "params": {{"rateLimits": {snapshot}}}}}"#);
+            let Ok(Incoming::Notification { kind, message }) = Incoming::read(&line) else { panic!("{line}") };
+            let Notification::RateLimitsUpdated(notification) = kind.read(&message).unwrap() else { panic!("{line}") };
+            let said = |limit: Limit| (limit.window().minutes.get(), limit.used().map(Used::percent), limit.resets());
+            limits(notification.rate_limits).into_iter().map(said).collect::<Vec<_>>()
+        };
+        let window = |used: &str, minutes: u32| {
+            format!(r#"{{"usedPercent": {used}, "windowDurationMins": {minutes}, "resetsAt": 1800000000}}"#)
+        };
+        let (five, week) = (window("40", 300), window("12", 10_080));
+
+        let shown = [
+            read(&format!(r#"{{"limitId": 7, "primary": {five}}}"#)),
+            read(&format!(r#"{{"limitId": 1e400, "primary": {five}}}"#)),
+            read(&format!(r#"{{"limitId": null, "primary": {five}}}"#)),
+            read(&format!(r#"{{"limitId": "codex", "primary": {five}}}"#)),
+            read(&format!(r#"{{"primary": {}, "secondary": {week}}}"#, window("1e400", 300))),
+            read(&format!(r#"{{"primary": {five}, "secondary": {{"usedPercent": 12, "windowDurationMins": 1e400}}}}"#)),
+        ];
+
+        let (five, week) = ((300, Some(40), Some(1_800_000_000)), (10_080, Some(12), Some(1_800_000_000)));
+        assert_eq!(
+            shown,
+            [vec![], vec![], vec![five], vec![five], vec![(300, None, Some(1_800_000_000)), week], vec![five]]
+        );
+    }
 
     fn notification(method: &str, params: Value) -> Notification {
         let line = json!({"method": method, "params": params}).to_string();

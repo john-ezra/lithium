@@ -9,6 +9,7 @@
 //! every thread. Agents report their turns through a [`Turn`], so the daemon handles every agent the same way and
 //! never asks which one it holds.
 
+mod account;
 mod agent;
 mod antigravity;
 mod child;

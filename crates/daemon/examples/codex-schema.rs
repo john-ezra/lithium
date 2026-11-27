@@ -35,6 +35,7 @@ const UNIONS: &[(&str, &[&str])] = &[
             "item/reasoning/summaryPartAdded",
             "error",
             "serverRequest/resolved",
+            "account/rateLimits/updated",
         ],
     ),
 ];

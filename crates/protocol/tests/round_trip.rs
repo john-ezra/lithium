@@ -1,11 +1,12 @@
 use nullcode_protocol::{
-    Answer, Attachment, Choice, ClientMessage, ContentHash, DaemonMessage, Head, Hello, Item, ItemId, ItemKind,
-    ItemState, NewWorktree, Question, Questions, Reply, Request, Thread, ThreadEvent, ThreadId, ThreadState,
-    ThreadSummary, WaitingMessage, decode, encode,
+    Answer, Attachment, Choice, ClientMessage, ContentHash, DaemonMessage, Head, Heard, Hello, Item, ItemId, ItemKind,
+    ItemState, Limit, Limits, Models, NewWorktree, Question, Questions, Reply, Request, Setting, Settings, Thread,
+    ThreadEvent, ThreadId, ThreadState, ThreadSummary, Used, WaitingMessage, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::fmt::Debug;
+use std::num::NonZeroU32;
 
 /// Encodes `message`, checks it is exactly one line, and decodes it back.
 fn round_trip<T: Serialize + DeserializeOwned + PartialEq + Debug>(message: &T) {
@@ -41,6 +42,19 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         Question { header: String::new(), text: text.clone(), choices: vec![choice.clone(), choice], several: true },
     ];
     let replies = vec![Reply::Wrote(text.clone()), Reply::Chose(vec![0, 1])];
+    let settings = Settings { model: Setting::new(text.clone()), mode: Setting::new(text.clone()) };
+    let window = |minutes, models| Window { minutes: NonZeroU32::new(minutes).unwrap(), models };
+    let heard = |window, used: Option<u8>, resets| Heard {
+        limit: Limit::new(window, used.map(|used| Used::try_from(used).unwrap()), resets).unwrap(),
+        heard: 1_767_225_600,
+    };
+    let limits = Limits::Heard {
+        windows: vec![
+            heard(window(300, None), Some(77), Some(1_767_744_000)),
+            heard(window(10_080, Some(Models::Opus)), None, Some(1_767_744_000)),
+            heard(window(10_080, Some(Models::Sonnet)), Some(100), None),
+        ],
+    };
 
     let snapshot = Thread {
         id: thread,
@@ -78,6 +92,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         running_turn: Some(ItemId(0)),
         head: Some(Head::Branch("feat/two-words".to_owned())),
         worktree: true,
+        settings: settings.clone(),
+        limits: limits.clone(),
     };
 
     round_trip(&Hello::current());
@@ -138,9 +154,56 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::HeadChanged { head: Some(Head::Branch(text.clone())) },
         ThreadEvent::HeadChanged { head: Some(Head::Detached("a1b2c3d".to_owned())) },
         ThreadEvent::HeadChanged { head: None },
+        ThreadEvent::SettingsChanged { settings },
+        ThreadEvent::SettingsChanged { settings: Settings::default() },
+        ThreadEvent::LimitsChanged { limits },
+        ThreadEvent::LimitsChanged { limits: Limits::NotYetKnown },
+        ThreadEvent::LimitsChanged { limits: Limits::NoSource },
     ] {
         round_trip(&DaemonMessage::Event { thread, event });
     }
+}
+
+/// A window of a limit tells something or it is not read: one that says neither how much is used nor when it resets,
+/// or a use past the whole of the window, refuses the line, as does a window named in any words at all.
+#[test]
+fn a_limit_is_read_only_when_it_says_a_use_or_a_reset_and_only_by_a_window_of_null_codes_own() {
+    let read = |limit: serde_json::Value| serde_json::from_value::<Limit>(limit).map(|limit| limit.used());
+    let window = serde_json::json!({"minutes": 300});
+
+    let said = [
+        read(serde_json::json!({"window": window, "used": 40, "resets": null})).ok(),
+        read(serde_json::json!({"window": window, "resets": 1_767_744_000})).ok(),
+        read(serde_json::json!({"window": window, "used": null, "resets": null})).ok(),
+        read(serde_json::json!({"window": window})).ok(),
+        read(serde_json::json!({"window": window, "used": 101})).ok(),
+        read(serde_json::json!({"window": {"minutes": 0}, "used": 40})).ok(),
+        read(serde_json::json!({"window": "Acme workspace 5h", "used": 40})).ok(),
+    ];
+
+    assert_eq!(said, [Some(Some(Used::try_from(40).unwrap())), Some(None), None, None, None, None, None]);
+}
+
+/// A use is said in whole percent, which is 100 only once all of the window is used, and a number that is no use of
+/// a window is not said, from whichever provider it comes.
+/// A setting that is only white space says nothing, so it is read as one not said, as a thread's file written before
+/// that was held may hold it.
+#[test]
+fn a_blank_setting_is_read_as_one_not_said() {
+    let read = |line: &str| decode::<Settings>(line).unwrap();
+
+    assert_eq!(read(r#"{"model":" \n\t","mode":"plan"}"#), Settings { model: None, mode: Setting::new("plan") });
+    assert_eq!(read(r#"{"model":"model one","mode":""}"#), Settings { model: Setting::new("model one"), mode: None });
+}
+
+#[test]
+fn a_use_is_a_whole_percentage_that_is_all_of_the_window_only_once_it_is() {
+    let said: Vec<Option<u8>> = [0.0, 0.4, 76.5, 99.4, 99.6, 100.0, 140.0, -1.0, f64::NAN, f64::INFINITY]
+        .into_iter()
+        .map(|percent| Used::of_percent(percent).map(Used::percent))
+        .collect();
+
+    assert_eq!(said, [Some(0), Some(0), Some(77), Some(99), Some(99), Some(100), Some(100), None, None, Some(100)]);
 }
 
 #[test]
