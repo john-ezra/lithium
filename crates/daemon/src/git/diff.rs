@@ -51,7 +51,7 @@ use crate::child::group::Written;
 use nullcode_protocol::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::ffi::{CString, OsStr};
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -207,7 +207,7 @@ impl Git {
             return (each(&named, Contents::Unread), Reached::Late);
         };
         let place = place.expect("the places are never closed");
-        read_out(&named, detached(place, move || read_untracked(&top, paths, left)), deadline).await
+        read_out(&named, detached(place, move |wanted| read_untracked(&top, paths, left, wanted)), deadline).await
     }
 }
 
@@ -320,19 +320,20 @@ fn untracked_file(path: &[u8], lines: Option<Lines>, contents: Contents) -> Name
     Named { path: path.to_vec(), file }
 }
 
-/// Runs `work` on a thread of its own, holding `place` until it ends, and gives what it returns. The thread is not
-/// the runtime's, so work that does not end, as a read of a filesystem that does not answer, neither keeps a stopping
-/// daemon from exiting, as the runtime waits for its own threads, nor takes one of them; `place` bounds how many such
-/// threads there are.
+/// Runs `work` on a thread of its own, holding `place` until it ends, and gives what it returns, telling `work`
+/// whether that is still awaited. The thread is not the runtime's, so work that does not end, as a read of a
+/// filesystem that does not answer, neither keeps a stopping daemon from exiting, as the runtime waits for its own
+/// threads, nor takes one of them; `place` bounds how many such threads there are.
 fn detached<T: Send + 'static>(
     place: tokio::sync::OwnedSemaphorePermit,
-    work: impl FnOnce() -> T + Send + 'static,
+    work: impl FnOnce(&dyn Fn() -> bool) -> T + Send + 'static,
 ) -> io::Result<tokio::sync::oneshot::Receiver<T>> {
     let (answer, answered) = tokio::sync::oneshot::channel();
     // Unnamed, as naming a thread writes to its file in `/proc`.
     std::thread::Builder::new().spawn(move || {
         let _place = place;
-        let _ = answer.send(work());
+        let done = work(&|| !answer.is_closed());
+        let _ = answer.send(done);
     })?;
     Ok(answered)
 }
@@ -845,12 +846,16 @@ fn quoted(prefix: &[u8], path: &[u8]) -> Vec<u8> {
 
 /// Each file Git does not track at `paths`, from the top of the repository, held as `top`, as a file added, reading
 /// no more of them than `left`, and whether that cut what was read. A file that is gone, or is no longer a file or a
-/// link, is left out.
-fn read_untracked(top: &OwnedFd, paths: Vec<Vec<u8>>, left: usize) -> (Vec<Named>, bool) {
+/// link, is left out. It stops at the next file once `wanted` says the reading is no longer, as for a diff answered
+/// or given up on, what it read by then being for no one.
+fn read_untracked(top: &OwnedFd, paths: Vec<Vec<u8>>, left: usize, wanted: &dyn Fn() -> bool) -> (Vec<Named>, bool) {
     let mut allowance = Allowance(left);
     let mut long = false;
     let mut files = Vec::new();
     for path in paths {
+        if !wanted() {
+            break;
+        }
         let untracked = |lines, contents| untracked_file(&path, lines, contents);
         if path.ends_with(b"/") {
             files.push(untracked(None, Contents::Repository));
@@ -860,10 +865,9 @@ fn read_untracked(top: &OwnedFd, paths: Vec<Vec<u8>>, left: usize) -> (Vec<Named
             files.push(untracked(None, Contents::Unread));
             continue;
         }
-        let read = match find(top, &path) {
-            Ok(Found::File(file)) => read_file(file, &mut allowance),
-            Ok(Found::Link(to)) => Ok(if allowance.spend(to.len()) { Held::Text(to) } else { Held::Over }),
-            Ok(Found::Other) => continue,
+        let read = match read_at(top, &path, &mut allowance) {
+            Ok(Some(held)) => Ok(held),
+            Ok(None) => continue,
             Err(error) if gone(&error) => continue,
             Err(error) => Err(error),
         };
@@ -920,10 +924,10 @@ fn read_file(file: File, allowance: &mut Allowance) -> io::Result<Held> {
     }
     let length = length as usize;
     let sniffed = length.min(SNIFFED);
-    let mut text = Vec::with_capacity(length);
     if !allowance.spend(sniffed) {
         return Ok(Held::Over);
     }
+    let mut text = Vec::with_capacity(sniffed);
     (&file).take(sniffed as u64).read_to_end(&mut text)?;
     if text.contains(&0) {
         return Ok(Held::Binary);
@@ -931,6 +935,7 @@ fn read_file(file: File, allowance: &mut Allowance) -> io::Result<Held> {
     if !allowance.spend(length - sniffed) {
         return Ok(Held::Over);
     }
+    text.reserve_exact(length - sniffed);
     (&file).take((length - sniffed) as u64).read_to_end(&mut text)?;
     Ok(Held::Text(text))
 }
@@ -957,29 +962,24 @@ fn added_hunks(text: &[u8]) -> (String, u64) {
     (String::from_utf8_lossy(&hunk).into_owned(), added)
 }
 
-/// What is at a path below the top of a repository.
-enum Found {
-    File(File),
-    /// A link, by where it points.
-    Link(Vec<u8>),
-    /// Anything else, as a folder or a device.
-    Other,
-}
-
 /// Whether `error` says a path is gone, or has a link or other than a folder in the place of a folder in it.
 fn gone(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP))
 }
 
 /// What is at `path` below the folder `top`, reached through folders alone, never through a link, so that nothing
-/// outside `top` is found, whatever is put in its place as it is looked for.
-fn find(top: &OwnedFd, path: &[u8]) -> io::Result<Found> {
+/// outside `top` is found, whatever is put in its place as it is looked for: a file as [`read_file`] reads it, or a
+/// link as [`read_link`] does, each read only within `allowance`; or nothing for anything else, as a folder or a
+/// device. Nothing on the way is waited on, should a pipe be put in a folder's place or the file's: Linux and macOS
+/// each refuse a pipe opened as a folder before opening it, and the no-wait flag holds that whatever a system does.
+fn read_at(top: &OwnedFd, path: &[u8], allowance: &mut Allowance) -> io::Result<Option<Held>> {
     let mut names: Vec<&[u8]> = path.split(|byte| *byte == b'/').collect();
     let last = names.pop().expect("a split has a part");
     let mut folder: Option<OwnedFd> = None;
     for name in names {
         let within = folder.as_ref().unwrap_or(top);
-        folder = Some(open_at(within, name, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW)?);
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        folder = Some(open_at(within, name, flags)?);
     }
     let within = folder.as_ref().unwrap_or(top);
     let name = CString::new(last).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -991,21 +991,34 @@ fn find(top: &OwnedFd, path: &[u8]) -> io::Result<Found> {
     }
     match found.st_mode & libc::S_IFMT {
         libc::S_IFLNK => {
-            let mut to = vec![0u8; libc::PATH_MAX as usize + 1];
-            // SAFETY: the folder is open, the name is a C string, and `to` has the room readlinkat is told of.
-            let length =
-                unsafe { libc::readlinkat(within.as_raw_fd(), name.as_ptr(), to.as_mut_ptr().cast(), to.len()) };
-            let length = usize::try_from(length).map_err(|_| io::Error::last_os_error())?;
-            to.truncate(length);
-            Ok(Found::Link(to))
+            let length = usize::try_from(found.st_size).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+            read_link(within, &name, length, allowance).map(Some)
         }
-        // Opened without waiting, should it be a pipe by the time it is opened, and checked again once open.
+        // Checked again once open, as another may be put at its path meanwhile.
         libc::S_IFREG => {
             let file = File::from(open_at(within, last, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK)?);
-            Ok(if file.metadata()?.is_file() { Found::File(file) } else { Found::Other })
+            if file.metadata()?.is_file() { read_file(file, allowance).map(Some) } else { Ok(None) }
         }
-        _ => Ok(Found::Other),
+        _ => Ok(None),
     }
+}
+
+/// Where the link `name` in the open folder `within` points, `length` bytes as it was found, read only if `allowance`
+/// holds them. A link put in its place that points further is not read, as what it says was not counted.
+fn read_link(within: &OwnedFd, name: &CStr, length: usize, allowance: &mut Allowance) -> io::Result<Held> {
+    if !allowance.spend(length) {
+        return Ok(Held::Over);
+    }
+    // One more than it is told of, so that a longer one shows by filling it.
+    let mut to = vec![0u8; length + 1];
+    // SAFETY: the folder is open, the name is a C string, and `to` has the room readlinkat is told of.
+    let read = unsafe { libc::readlinkat(within.as_raw_fd(), name.as_ptr(), to.as_mut_ptr().cast(), to.len()) };
+    let read = usize::try_from(read).map_err(|_| io::Error::last_os_error())?;
+    if read > length {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
+    to.truncate(read);
+    Ok(Held::Text(to))
 }
 
 /// `name` in the open folder `within`, opened with `flags`.
@@ -1088,7 +1101,7 @@ pub(super) mod tests {
         std::fs::write(top.join("another.txt"), "put in its place\n").unwrap();
         run_git(&top, &["init", "--quiet"]);
         let listed = reader.untracked().await.unwrap();
-        let (files, _) = shown(read_untracked(&listed.top, listed.paths, LONGEST));
+        let (files, _) = shown(read_untracked(&listed.top, listed.paths, LONGEST, &|| true));
 
         let read: Vec<_> = files.iter().map(|file| (file.path.as_str(), &file.contents)).collect();
         assert_eq!(read, [("new.txt", &Contents::Hunks("@@ -0,0 +1 @@\n+listed\n".to_owned()))]);
@@ -1221,7 +1234,7 @@ pub(super) mod tests {
         let deadline = Deadline::after(Duration::from_secs(10));
         let place = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.unwrap();
         // Unwound without the panic hook, which would print it among the tests' output.
-        let panicked = detached(place, || std::panic::resume_unwind(Box::new(())));
+        let panicked = detached(place, |_| std::panic::resume_unwind(Box::new(())));
         let not_started = Err(io::Error::from(io::ErrorKind::WouldBlock));
 
         for reading in [panicked, not_started] {
@@ -1369,6 +1382,80 @@ pub(super) mod tests {
         assert_eq!(held("pipe"), Err(Some(libc::ENOTDIR)));
     }
 
+    /// A reading of the files Git does not track that is no longer awaited, as one whose diff a newer request ended,
+    /// stops at the next file: given up on once it has begun the first, it reads none after that.
+    #[tokio::test]
+    async fn a_reading_no_longer_awaited_stops_at_the_next_file() {
+        let directory = TestDirectory::new();
+        std::fs::create_dir_all(&directory.0).unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(directory.0.join(name), "text\n").unwrap();
+        }
+        let top = hold(&directory.0).unwrap();
+        let place = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.unwrap();
+        let (begun, beginning) = std::sync::mpsc::channel();
+        let (given_up, giving_up) = std::sync::mpsc::channel::<()>();
+        let (read, reading) = std::sync::mpsc::channel();
+
+        let answer = detached(place, move |wanted| {
+            let asked = std::cell::Cell::new(0);
+            let paths = ["a", "b", "c"].map(|name| name.as_bytes().to_vec()).to_vec();
+            let (files, _) = read_untracked(&top, paths, LONGEST, &|| {
+                asked.set(asked.get() + 1);
+                match asked.get() {
+                    1 => begun.send(()).unwrap(),
+                    2 => giving_up.recv().unwrap(),
+                    _ => {}
+                }
+                wanted()
+            });
+            read.send(files.len()).unwrap();
+        });
+        beginning.recv().unwrap();
+        drop(answer);
+        given_up.send(()).unwrap();
+
+        assert_eq!(reading.recv_timeout(Duration::from_secs(5)), Ok(1));
+    }
+
+    /// A file below a pipe put in a folder's place is left out at once, never waited on.
+    #[test]
+    fn a_file_below_a_pipe_in_a_folders_place_is_left_out_unwaited() {
+        let directory = TestDirectory::new();
+        std::fs::create_dir_all(&directory.0).unwrap();
+        let pipe = CString::new(directory.0.join("folder").as_os_str().as_bytes()).unwrap();
+        // SAFETY: the path is a C string.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        let top = hold(&directory.0).unwrap();
+        let (read, reading) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            read.send(read_untracked(&top, vec![b"folder/file".to_vec()], LONGEST, &|| true).0.len())
+        });
+
+        assert_eq!(reading.recv_timeout(Duration::from_secs(5)), Ok(0));
+    }
+
+    /// A link is counted, by how far it points, before where it points is read: with less left than that, it is not
+    /// read and the reading stops there; with as much, it shows as Git shows a link added.
+    #[test]
+    fn a_link_is_read_only_within_what_is_left() {
+        let directory = TestDirectory::new();
+        std::fs::create_dir_all(&directory.0).unwrap();
+        let target = "somewhere/else.txt";
+        std::os::unix::fs::symlink(target, directory.0.join("link")).unwrap();
+        let top = hold(&directory.0).unwrap();
+        let read = |left| shown(read_untracked(&top, vec![b"link".to_vec()], left, &|| true));
+
+        let (short, long) = read(target.len() - 1);
+        assert!(long);
+        assert_eq!(short[0].contents, Contents::Unread);
+        let (whole, long) = read(target.len());
+        assert!(!long);
+        let shown = format!("@@ -0,0 +1 @@\n+{target}\n\\ No newline at end of file\n");
+        assert_eq!(whole[0].contents, Contents::Hunks(shown));
+    }
+
     /// What Git printed for a file that became a link, whose patch it writes in two, and another file changed.
     const PRINTED: &[u8] = b":100644 100644 df967b9 0000000 M\0m.txt\0:100644 120000 587be6b 0000000 T\0t.txt\0\
         1\t1\tm.txt\0\
@@ -1388,7 +1475,7 @@ pub(super) mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         let held = runtime.block_on(async {
             let place = Arc::clone(&places).acquire_owned().await.unwrap();
-            let _answer = detached(place, move || released.recv()).unwrap();
+            let _answer = detached(place, move |_| released.recv()).unwrap();
             let another = Arc::clone(&places).acquire_owned();
             tokio::time::timeout(Duration::from_millis(100), another).await.is_err()
         });
