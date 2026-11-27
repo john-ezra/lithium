@@ -603,7 +603,11 @@ impl Git {
             Purpose::Read => {
                 format!("Git did not answer within {} seconds, so the daemon ended it", READ_LIMIT.as_secs())
             }
-            _ => format!("Git had not made the worktree after {}, so the daemon ended it", minutes(MAKING_LIMIT)),
+            // True whether a `git` was ended at the deadline or none was running.
+            _ => format!(
+                "Git had not made the worktree after {}, so the daemon stopped making it",
+                minutes(MAKING_LIMIT)
+            ),
         };
         let deadline = match purpose {
             Purpose::Read => Some(Instant::now() + READ_LIMIT),
@@ -1218,7 +1222,7 @@ mod tests {
         let reason = tokio::time::timeout(HUNG, making).await.expect("the making was never ended").unwrap();
 
         let reason = reason.expect("the worktree was made");
-        assert_eq!(reason, "Git had not made the worktree after 10 minutes, so the daemon ended it");
+        assert_eq!(reason, "Git had not made the worktree after 10 minutes, so the daemon stopped making it");
         let pid: libc::pid_t = std::fs::read_to_string(&answering).unwrap().trim().parse().unwrap();
         // SAFETY: a signal of 0 is never sent; kill only checks that the process is there to take one.
         until("the end of the remote's side of the fetch", || unsafe { libc::kill(pid, 0) } != 0).await;
@@ -1614,7 +1618,8 @@ mod tests {
         assert!(untraced.is_some_and(|refused| refused.starts_with("Git cannot find the folder's repository: ")));
     }
 
-    /// No `git` of a making is started once the making's deadline has passed: not even looked for.
+    /// No `git` of a making is started once the making's deadline has passed, not even looked for, and the start is
+    /// refused in words as true of that as of a `git` ended at the deadline.
     #[tokio::test]
     async fn no_git_of_a_making_starts_once_its_deadline_has_passed() {
         let directory = TestDirectory::new();
@@ -1624,7 +1629,7 @@ mod tests {
         for purpose in [Purpose::Find(passed), Purpose::Make(passed)] {
             let ran = git_runs.run(&directory.0.join("not there"), purpose, ["status"]).await;
 
-            let said = "Git had not made the worktree after 10 minutes, so the daemon ended it";
+            let said = "Git had not made the worktree after 10 minutes, so the daemon stopped making it";
             assert_eq!(ran.err().as_deref(), Some(said), "{purpose:?}");
         }
     }
