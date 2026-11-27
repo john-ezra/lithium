@@ -47,8 +47,8 @@ pub struct List {
     said: Option<Said>,
     /// The deletion the user is asked to confirm, if one is.
     confirming: Option<Confirmation>,
-    /// The threads whose deletion the daemon has yet to answer, each by its title as it was when it was confirmed.
-    deleting: HashMap<ThreadId, String>,
+    /// The threads whose deletion the daemon has yet to answer.
+    deleting: HashMap<ThreadId, Deletion>,
     notice: Text,
     keys: Text,
     threads: HashMap<ThreadId, ThreadSummary>,
@@ -61,6 +61,15 @@ pub struct List {
     top: usize,
     home: Option<String>,
     theme: Theme,
+}
+
+/// A deletion sent to the daemon that has yet to be answered.
+struct Deletion {
+    /// The thread's title as it was when the deletion was confirmed.
+    title: String,
+    /// Whether the connection it was sent on has ended, so that only a list on a later one can show whether it was
+    /// carried out.
+    dropped: bool,
 }
 
 /// What the list says under its threads, and how.
@@ -174,19 +183,47 @@ impl List {
     }
 
     /// Replaces every summary with `threads`, as the daemon lists them on the connection the link is on. A
-    /// confirmation asked of the list as it stood before ends unconfirmed.
-    pub fn replace(&mut self, threads: Vec<ThreadSummary>) {
+    /// confirmation asked of the list as it stood before ends unconfirmed. Each deletion sent on a connection that
+    /// has ended is answered as far as it can be: the list shows whether the daemon still has the thread, and says
+    /// so.
+    pub fn replace(&mut self, app: &App, threads: Vec<ThreadSummary>) {
         self.threads = threads.into_iter().map(|thread| (thread.id, thread)).collect();
         self.listed = true;
         if self.confirming.take().is_some() {
             self.tell("Not deleted, as the daemon listed its threads again as it was asked: d asks again.".to_owned());
         }
+        let dropped: Vec<ThreadId> =
+            self.deleting.iter().filter(|(_, deletion)| deletion.dropped).map(|(thread, _)| *thread).collect();
+        let settled: Vec<(ThreadId, Deletion)> =
+            dropped.into_iter().filter_map(|thread| Some((thread, self.deleting.remove(&thread)?))).collect();
+        let said = match settled.as_slice() {
+            [] => return,
+            [(thread, Deletion { title, .. })] => {
+                let named = match one_line(app, title).as_str() {
+                    "" => "the new thread".to_owned(),
+                    title => format!("“{title}”"),
+                };
+                let lists = if self.threads.contains_key(thread) { "still lists" } else { "no longer lists" };
+                format!(
+                    "The link to the daemon dropped before it answered the deletion of {named}, which the daemon {lists}."
+                )
+            }
+            several => format!(
+                "The link to the daemon dropped before it answered {} deletions: the list shows which of those threads \
+                 the daemon still has.",
+                several.len()
+            ),
+        };
+        self.said = Some(Said { text: said, refusing: false });
     }
 
     /// Takes it that the connection the threads were listed on has ended, so that until the next lists them their
-    /// numbers may name other conversations.
+    /// numbers may name other conversations, and no deletion sent on it will be answered.
     pub fn unlist(&mut self) {
         self.listed = false;
+        for deletion in self.deleting.values_mut() {
+            deletion.dropped = true;
+        }
     }
 
     /// Takes `thread`'s summary in place of any the list holds.
@@ -234,13 +271,13 @@ impl List {
     /// Takes it that the deletion of `thread` has been sent to the daemon, which has yet to answer it.
     pub fn deleting(&mut self, thread: ThreadId) {
         let title = self.threads.get(&thread).map(|thread| thread.title.clone()).unwrap_or_default();
-        self.deleting.insert(thread, title);
+        self.deleting.insert(thread, Deletion { title, dropped: false });
     }
 
     /// Takes it that the daemon has answered the deletion of `thread`, or will not, having carried it out if
     /// `deleted`, which the list then says, taking the thread out if it has yet to.
     pub fn answered(&mut self, app: &App, thread: ThreadId, deleted: bool) {
-        let Some(title) = self.deleting.remove(&thread) else { return };
+        let Some(Deletion { title, .. }) = self.deleting.remove(&thread) else { return };
         if deleted {
             self.remove(thread);
             let title = one_line(app, &title);
@@ -255,7 +292,7 @@ impl List {
         !self.deleting.is_empty()
     }
 
-    /// Stops waiting for an answer to any deletion, as on a connection that will never give one.
+    /// Stops waiting for an answer to any deletion, as once the link says no connection will come to give one.
     pub fn unanswered(&mut self) {
         self.deleting.clear();
     }
@@ -517,8 +554,8 @@ impl List {
     fn draw_notice(&mut self, app: &App, down: bool) {
         let (width, height) = (app.size().0, usize::from(app.size().1));
         let ended = match &self.confirming {
-            Some(_) if down => Some("Cannot delete it: the daemon cannot be reached"),
-            Some(_) if !self.listed => Some("Cannot delete it yet: the daemon has yet to list its threads again."),
+            Some(_) if down => Some("Not deleted, as the daemon could not be reached."),
+            Some(_) if !self.listed => Some("Not deleted, as the daemon had yet to list its threads again."),
             Some(confirming) if !self.threads.contains_key(&confirming.thread) => Some("That thread has been deleted."),
             _ => None,
         };
@@ -924,7 +961,7 @@ mod tests {
         assert!(before.contains("That thread has been deleted."), "{before}");
         assert!(before.contains("› failed   Deploy the site"), "the cursor did not take the thread after:\n{before}");
         for frame in [&disconnected, &pressed_disconnected] {
-            assert!(frame.contains("Cannot delete it: the daemon cannot be reached"), "{frame}");
+            assert!(frame.contains("Not deleted, as the daemon could not be reached."), "{frame}");
             assert!(!frame.contains("Delete “"), "{frame}");
         }
         assert!(sent.borrow().is_empty(), "sent {:?}", sent.borrow());

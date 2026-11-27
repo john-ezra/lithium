@@ -151,7 +151,7 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
                 }
                 DaemonMessage::List { agents, threads } => {
                     screen.first_agent = agents.first().cloned();
-                    screen.list.replace(threads.clone());
+                    screen.list.replace(app, threads.clone());
                     screen.list_changed(app);
                 }
                 DaemonMessage::Listed { thread } => {
@@ -310,8 +310,7 @@ const NEVER_KNOWN: &str = "The link to the daemon dropped before the daemon show
 const DELETED: &str = "this conversation was deleted";
 
 /// What the list says of a deletion the link never wrote to the daemon.
-const DELETE_NOT_SENT: &str = "Not deleted, as the link to the daemon dropped before it was sent: delete it again once \
-                               the link is back.";
+const DELETE_NOT_SENT: &str = "Not deleted, as the link to the daemon dropped before it was sent.";
 
 /// What the list says of a deletion written to a connection that dropped before the daemon answered it, which the
 /// daemon may have carried out. The list the next connection brings shows whether it did.
@@ -762,7 +761,7 @@ impl Screen {
                     self.opening.push_back(Opening::Delete(id));
                     self.list.deleting(id);
                 } else {
-                    self.list.tell("Cannot delete it: the daemon cannot be reached".to_owned());
+                    self.list.tell("Not deleted, as the daemon could not be reached.".to_owned());
                 }
             }
             None => {}
@@ -1079,8 +1078,7 @@ impl Screen {
     /// every thread the screen follows, the one shown first, each to take the place of what the screen holds of it.
     fn reconnect(&mut self, app: &App) {
         self.disconnected = None;
-        // The connection that would have answered them has ended; the list this one brings shows how they ended.
-        self.list.unanswered();
+        // A deletion the connection that ended never answered waits for the list this one brings to show how it ended.
         (self.send)(ClientMessage::List);
         let mut others: Vec<ThreadId> = self.followed.keys().copied().collect();
         others.sort_by_key(|id| id.0);
@@ -2937,11 +2935,76 @@ mod tests {
         }
 
         let expected =
-            ["Cannot delete it: the daemon cannot be reached", DELETE_NOT_SENT, DELETE_DROPPED, DELETE_NEVER_KNOWN];
+            ["Not deleted, as the daemon could not be reached.", DELETE_NOT_SENT, DELETE_DROPPED, DELETE_NEVER_KNOWN];
         for (frame, expected) in said.iter().zip(expected) {
             assert!(rows(frame).join(" ").contains(expected), "expected {expected:?}:\n{frame}");
         }
         assert!(!rows(&said[3]).join(" ").contains("once the link is back"), "{}", said[3]);
+    }
+
+    /// What the list says of a deletion the daemon never answered is true at each moment, whatever order the link's
+    /// news comes in. The row waits as deleting, and the notice says the deletion may have been carried out, through
+    /// every connection that closes before the daemon lists its threads, until a list answers it, by showing whether
+    /// the thread is still there, or the link's final word says nothing will. No notice promises the link's return
+    /// once it will not come.
+    #[test]
+    fn a_deletion_never_answered_waits_until_a_list_shows_it_or_the_link_gives_up() {
+        let asked = || {
+            let (app, _) = listing(80, 24, threads());
+            app.press("ctrl+t");
+            app.press("d");
+            app.advance(ARM_AFTER);
+            app.press("ctrl+y");
+            app
+        };
+        let row = |frame: &str| rows(frame).into_iter().find(|row| row.contains("Write the notes")).unwrap_or_default();
+        let said = |frame: &str| rows(frame).join(" ");
+        let list = |without: Option<u64>| DaemonMessage::List {
+            agents: vec!["test".to_owned()],
+            threads: threads().into_iter().filter(|thread| Some(thread.id.0) != without).collect(),
+        };
+        let given_up = || Disconnected { retrying: false, ..dropped() };
+
+        // Connection 1 closes before it answers, connection 2 before it lists, and connection 3 is refused for good.
+        let app = asked();
+        let mut frames = Vec::new();
+        app.proxy().send(dropped()).unwrap();
+        frames.push(settled(&app));
+        app.proxy().send(Reconnected).unwrap();
+        frames.push(settled(&app));
+        app.proxy().send(dropped()).unwrap();
+        frames.push(settled(&app));
+        app.proxy().send(given_up()).unwrap();
+        let ended = settled(&app);
+        let mut answered = Vec::new();
+        for without in [Some(4), None] {
+            let app = asked();
+            app.proxy().send(dropped()).unwrap();
+            app.proxy().send(Reconnected).unwrap();
+            app.proxy().send(list(without)).unwrap();
+            answered.push(settled(&app));
+        }
+        let app = asked();
+        let unsent = Disconnected { unsent: vec![ClientMessage::Delete { thread: ThreadId(4) }], ..dropped() };
+        app.proxy().send(unsent).unwrap();
+        app.proxy().send(given_up()).unwrap();
+        let unsent_ended = settled(&app);
+
+        for (at, frame) in frames.iter().enumerate() {
+            assert!(row(frame).contains("deleting"), "at {at}, the deletion stopped waiting:\n{frame}");
+            assert!(said(frame).contains(DELETE_DROPPED), "at {at}:\n{frame}");
+        }
+        assert!(said(&ended).contains(DELETE_NEVER_KNOWN), "{ended}");
+        assert!(!row(&ended).contains("deleting"), "{ended}");
+        let gone = "dropped before it answered the deletion of “Write the notes”, which the daemon no longer lists.";
+        assert!(said(&answered[0]).contains(gone) && row(&answered[0]).is_empty(), "{}", answered[0]);
+        let there = "dropped before it answered the deletion of “Write the notes”, which the daemon still lists.";
+        assert!(said(&answered[1]).contains(there), "{}", answered[1]);
+        assert!(!row(&answered[1]).contains("deleting"), "{}", answered[1]);
+        assert!(said(&unsent_ended).contains(DELETE_NOT_SENT), "{unsent_ended}");
+        for frame in [&ended, &unsent_ended] {
+            assert!(!said(frame).contains("once the link is back"), "a promise outlived the link:\n{frame}");
+        }
     }
 
     /// After the link comes back, the list holds numbers from the connection that ended until the daemon lists its
@@ -2968,7 +3031,7 @@ mod tests {
         app.advance(ARM_AFTER);
         app.press("ctrl+y");
 
-        assert!(waiting.contains("Cannot delete it yet: the daemon has yet to list its threads again."), "{waiting}");
+        assert!(waiting.contains("Not deleted, as the daemon had yet to list its threads again."), "{waiting}");
         assert!(!sent_before.contains(&ClientMessage::Delete { thread: ThreadId(4) }), "{sent_before:?}");
         assert!(asked.contains("Delete “Another store's thread”?"), "{asked}");
         assert_eq!(sent.borrow().last(), Some(&ClientMessage::Delete { thread: ThreadId(4) }));
