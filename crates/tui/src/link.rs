@@ -198,20 +198,28 @@ impl Link {
         proxy: &AppProxy,
     ) -> Option<(String, Vec<ClientMessage>)> {
         let Self { mut lines, received, mut writer } = self;
+        // Outside what the select below drops, so that the message being written when the connection ends is known,
+        // and so is whether any of it was written.
+        let mut writing: Option<(ClientMessage, usize)> = None;
         let transmit = async {
             while let Some(message) = queue.recv().await {
-                if let Err((written, error)) = write_line(&mut writer, &encode(&message)).await {
-                    let reason = format!("the connection to the daemon failed: {error}");
-                    return (reason, (written == 0).then_some(message));
+                let line = encode(&message);
+                let (_, written) = writing.insert((message, 0));
+                if let Err(error) = write_line(&mut writer, &line, written).await {
+                    return format!("the connection to the daemon failed: {error}");
                 }
+                writing = None;
             }
             // Only the app's end closes the queue, which the receiving side then finds.
             std::future::pending().await
         };
-        let (reason, mut unsent) = tokio::select! {
-            reason = receive(&mut lines, received, proxy) => (reason?, Vec::new()),
-            (reason, unwritten) = transmit => (reason, Vec::from_iter(unwritten)),
+        let reason = tokio::select! {
+            reason = receive(&mut lines, received, proxy) => reason?,
+            reason = transmit => reason,
         };
+        // A line partly written may have reached the daemon, which reads a last line without its newline.
+        let mut unsent: Vec<ClientMessage> =
+            writing.and_then(|(message, written)| (written == 0).then_some(message)).into_iter().collect();
         queue.close();
         while let Ok(message) = queue.try_recv() {
             unsent.push(message);
@@ -306,15 +314,15 @@ async fn deliver(mut push: impl FnMut() -> Result<(), ProxyError>) -> bool {
     }
 }
 
-/// Writes `line` whole, or says how many of its bytes were written before the write failed, and why.
-async fn write_line(writer: &mut OwnedWriteHalf, line: &[u8]) -> Result<(), (usize, io::Error)> {
-    let mut written = 0;
-    while written < line.len() {
-        match writer.write(&line[written..]).await {
-            Ok(0) => return Err((written, io::ErrorKind::WriteZero.into())),
-            Ok(count) => written += count,
+/// Writes `line` whole, counting in `written` how many of its bytes have been written, so that it says so however
+/// the write ends.
+async fn write_line(writer: &mut OwnedWriteHalf, line: &[u8], written: &mut usize) -> io::Result<()> {
+    while *written < line.len() {
+        match writer.write(&line[*written..]).await {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(count) => *written += count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err((written, error)),
+            Err(error) => return Err(error),
         }
     }
     Ok(())
@@ -362,7 +370,6 @@ mod tests {
     use super::*;
     use crate::testing::TestDirectory;
     use std::io::Read;
-    use std::os::unix::fs::DirBuilderExt;
 
     /// A dropped link is tried again at once, then after waits that double to a few seconds and stay there; one that
     /// drops again soon after it came back goes on from the wait it reached, and one that stayed up starts over.
@@ -384,10 +391,8 @@ mod tests {
     /// Whoever serves the socket reads every message, so only a daemon of this user's own account may.
     #[test]
     fn the_interface_refuses_a_daemon_of_another_account_without_sending_a_byte() {
-        let directory = TestDirectory(std::env::temp_dir().join(format!("nullcode-link-test-{}", std::process::id())));
         // Private, so that only who serves the socket can be the reason to refuse.
-        std::fs::DirBuilder::new().mode(0o700).create(&directory.0).unwrap();
-        let path = directory.0.join("nullcoded.sock");
+        let (_directory, path) = socket_place("stranger");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         listener.set_nonblocking(true).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -415,9 +420,7 @@ mod tests {
     /// and waiting on it would leave the interface hanging with nothing on the screen.
     #[test]
     fn the_interface_gives_up_on_a_listener_that_accepts_and_never_says_hello_and_says_so() {
-        let directory = TestDirectory(std::env::temp_dir().join(format!("nullcode-hello-test-{}", std::process::id())));
-        std::fs::DirBuilder::new().mode(0o700).create(&directory.0).unwrap();
-        let path = directory.0.join("nullcoded.sock");
+        let (_directory, path) = socket_place("silent");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let within = Duration::from_millis(200);
@@ -436,8 +439,7 @@ mod tests {
 
     /// A private directory for one test, with the path of a socket in it.
     fn socket_place(name: &str) -> (TestDirectory, PathBuf) {
-        let directory = TestDirectory(std::env::temp_dir().join(format!("nullcode-{name}-{}", std::process::id())));
-        std::fs::DirBuilder::new().mode(0o700).create(&directory.0).unwrap();
+        let directory = TestDirectory::new(name);
         let path = directory.0.join("nullcoded.sock");
         (directory, path)
     }
@@ -463,7 +465,7 @@ mod tests {
     /// is tried again; a whole first line that cannot be a hello is from no daemon of this kind, and is not.
     #[test]
     fn a_hello_cut_off_is_tried_again_and_a_whole_first_line_that_is_no_hello_is_not() {
-        let (_directory, path) = socket_place("framing-test");
+        let (_directory, path) = socket_place("framing");
         let cut_off = met_saying(&path, br#"{"protocol":"#);
         std::fs::remove_file(&path).unwrap();
         let not_text = met_saying(&path, b"\xff\xfe\n");
@@ -481,7 +483,7 @@ mod tests {
     #[test]
     fn a_socket_the_kernel_will_not_let_this_account_reach_is_not_tried_again() {
         use std::os::unix::fs::PermissionsExt;
-        let (_directory, path) = socket_place("denied-test");
+        let (_directory, path) = socket_place("denied");
         let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -497,7 +499,7 @@ mod tests {
     /// say it was not sent; what it may have written is not, since only the daemon's thread can tell.
     #[test]
     fn a_connection_that_ends_tells_back_what_it_was_handed_and_wrote_none_of() {
-        let (_directory, path) = socket_place("unsent-test");
+        let (_directory, path) = socket_place("unsent");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let daemon = std::thread::spawn(move || {
             use std::io::{BufRead, Write};

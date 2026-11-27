@@ -36,17 +36,23 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(error) => {
-            eprintln!("nullcode: {error}\n\n{USAGE}");
+            eprintln!("{}\n\n{USAGE}", failure(&error));
             return ExitCode::FAILURE;
         }
     };
     match run(request) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("nullcode: {error}");
+            eprintln!("{}", failure(&error));
             ExitCode::FAILURE
         }
     }
+}
+
+/// What the program says of `error` when it stops for it, in a line of its own: an error may hold a path or an
+/// argument from outside, which is written to the terminal as text on the screen is.
+fn failure(error: &dyn std::fmt::Display) -> String {
+    format!("nullcode: {}", fit::printable_line(&error.to_string()))
 }
 
 /// The thread the command line asks for.
@@ -156,8 +162,7 @@ mod tests {
     /// thread shows the folder it has once it starts.
     #[test]
     fn the_folder_is_named_with_every_link_in_its_path_resolved() {
-        let directory =
-            TestDirectory(std::env::temp_dir().join(format!("nullcode-folder-test-{}", std::process::id())));
+        let directory = TestDirectory::new("folder");
         let real = directory.0.join("real");
         std::fs::create_dir_all(real.join("project")).unwrap();
         std::os::unix::fs::symlink(&real, directory.0.join("link")).unwrap();
@@ -172,8 +177,7 @@ mod tests {
     /// shows.
     #[test]
     fn a_path_that_is_missing_or_not_a_folder_is_refused_on_the_command_line() {
-        let directory = TestDirectory(std::env::temp_dir().join(format!("nullcode-file-test-{}", std::process::id())));
-        std::fs::create_dir_all(&directory.0).unwrap();
+        let directory = TestDirectory::new("file");
         let file = directory.0.join("notes.txt");
         std::fs::write(&file, "notes").unwrap();
         let (file, missing) = (file.to_str().unwrap(), directory.0.join("missing"));
@@ -182,6 +186,23 @@ mod tests {
 
         assert!(refused.contains("not a folder"), "{refused}");
         assert!(request(&[missing.to_str().unwrap()]).unwrap_err().contains("cannot find the folder"));
+    }
+
+    /// An error may hold what came from outside, as a path or an argument does, which the terminal is shown as one
+    /// line, of what it would show of it.
+    #[test]
+    fn what_the_program_says_when_it_stops_is_one_printable_line() {
+        let directory = TestDirectory::new("failure");
+        let path = directory.0.join("x\rbad\u{1b}]0;title\u{7}/so\u{301}ck\n界");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let error = runtime.block_on(Link::connect(&path)).err().expect("no daemon listens there");
+
+        let said = failure(&error);
+
+        // The carriage return goes back to the start of the error, as on the terminal, where what follows writes
+        // over it; the escape sequence shows nothing, and the line break parts two words.
+        let shown = format!("bad/so\u{301}ck is listening at {}/x 界; start one with nullcoded", directory.0.display());
+        assert_eq!(said, format!("nullcode: {shown}"));
     }
 
     #[test]

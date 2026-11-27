@@ -14,7 +14,7 @@ use std::convert::Infallible;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -40,9 +40,7 @@ struct Places {
 
 impl Places {
     fn new() -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let name = format!("nullcode-reconnect-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-        let directory = TestDirectory(std::env::temp_dir().join(name));
+        let directory = TestDirectory::new("reconnect");
         std::fs::create_dir_all(directory.0.join("folder")).unwrap();
         Self { directory }
     }
@@ -339,7 +337,8 @@ impl Client {
 }
 
 /// While the link is cut and the daemon runs on, both threads the interface follows change, the one shown and one
-/// opened before; once the link is back each shows what happened meanwhile, once, the one not shown at once.
+/// opened before; the other, chosen while the link is still cut, shows at once from the copy held of it, and once the
+/// link is back each shows what happened meanwhile, once.
 #[test]
 fn threads_followed_that_change_while_the_link_is_cut_show_what_happened_once_it_is_back() {
     let places = Places::new();
@@ -369,26 +368,35 @@ fn threads_followed_that_change_while_the_link_is_cut_show_what_happened_once_it
         client.exchange(shown, "Shown meanwhile").await;
         client.exchange(other, "Other meanwhile").await;
     });
-    relay.mend();
-    let shown_back = interface.once("the thread shown caught up", |frame| {
-        count(frame, "Shown meanwhile") == 1 && count(frame, REPLY_ENDS) == 2 && says(frame, "idle")
-    });
+    // Chosen while the link is cut, the other thread can show only from the copy held of it.
     interface.list(&["Shown question", "Other question"]);
     interface.app.press("up");
     interface.app.press("enter");
-    let at_once = settled(&interface.app);
+    let at_once = interface.once("the other thread from the copy held", |frame| {
+        rows(frame).first().is_some_and(|bar| bar.starts_with("Other question"))
+    });
+    relay.mend();
     let other_back = interface.once("the other thread caught up", |frame| {
         count(frame, "Other meanwhile") == 1 && count(frame, REPLY_ENDS) == 2 && says(frame, "idle")
+    });
+    interface.list(&["Shown question", "Other question"]);
+    interface.app.press("down");
+    interface.app.press("enter");
+    let shown_back = interface.once("the thread shown caught up", |frame| {
+        count(frame, "Shown meanwhile") == 1 && count(frame, REPLY_ENDS) == 2 && says(frame, "idle")
     });
     drop(interface);
     daemon.stop();
 
-    assert_eq!(count(&shown_back, REPLY_STARTS), 2, "{shown_back}");
-    assert!(rows(&shown_back)[0].starts_with("Shown question"), "{shown_back}");
-    assert!(!shown_back.contains("Other meanwhile"), "{shown_back}");
-    assert!(rows(&at_once)[0].starts_with("Other question"), "the other thread did not show at once:\n{at_once}");
+    assert!(says(&at_once, "reconnecting"), "{at_once}");
+    assert_eq!(count(&at_once, "Other question"), 2, "the bar and the message:\n{at_once}");
+    assert_eq!(count(&at_once, REPLY_ENDS), 1, "{at_once}");
+    assert!(!at_once.contains("meanwhile"), "{at_once}");
     assert!(rows(&other_back)[0].starts_with("Other question"), "{other_back}");
     assert_eq!(count(&other_back, REPLY_STARTS), 2, "{other_back}");
+    assert!(rows(&shown_back)[0].starts_with("Shown question"), "{shown_back}");
+    assert_eq!(count(&shown_back, REPLY_STARTS), 2, "{shown_back}");
+    assert!(!shown_back.contains("Other meanwhile"), "{shown_back}");
 }
 
 /// A daemon of another protocol, met on reconnecting, is said to be so, and the interface does not try again.

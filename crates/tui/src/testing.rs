@@ -11,6 +11,7 @@ use nullcode_protocol::{
 use opentui::testing::TestApp;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 pub(crate) const THREAD: ThreadId = ThreadId(1);
 
@@ -216,8 +217,28 @@ pub(crate) fn rows(frame: &str) -> Vec<String> {
     rows.filter(|row| !row.is_empty()).collect()
 }
 
-/// A directory of its own for one test, removed when dropped.
+/// The longest a test's directory's path may be, so that a socket of a name up to 20 bytes long fits in it: macOS
+/// allows a socket's path 104 bytes with the zero that ends it, and Linux 108.
+const LONGEST_DIRECTORY: usize = 104 - 1 - "/".len() - 20;
+
+/// A private directory of its own for one test, removed when dropped.
 pub(crate) struct TestDirectory(pub(crate) std::path::PathBuf);
+
+impl TestDirectory {
+    /// Makes one named for `name`, in the temporary directory or, where a socket's path in it could be too long for
+    /// the kernel, in `/tmp`.
+    pub(crate) fn new(name: &str) -> Self {
+        use std::os::unix::fs::DirBuilderExt;
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let own = format!("nullcode-{name}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let mut path = std::env::temp_dir().join(&own);
+        if path.as_os_str().len() > LONGEST_DIRECTORY {
+            path = std::path::Path::new("/tmp").join(own);
+        }
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&path).unwrap();
+        Self(path)
+    }
+}
 
 impl Drop for TestDirectory {
     fn drop(&mut self) {
