@@ -801,13 +801,33 @@ pub(crate) mod tests {
         }
     }
 
-    /// How many thread files in `directory` this process holds open, where the system says: Linux names the file of
-    /// each descriptor, and macOS names none without a call for each.
-    pub(crate) fn held_open(directory: &TestDirectory) -> Option<usize> {
-        let threads = directory.0.join("threads");
-        let descriptors = std::fs::read_dir("/proc/self/fd").ok()?.flatten();
-        let held = descriptors.filter_map(|descriptor| std::fs::read_link(descriptor.path()).ok());
-        Some(held.filter(|file| file.starts_with(&threads)).count())
+    /// How many thread files in `directory` this process holds open, by the file the system says each of its
+    /// descriptors is open on.
+    pub(crate) fn held_open(directory: &TestDirectory) -> usize {
+        // The system names each file by its path with every link resolved, as a temporary directory on macOS has one.
+        let threads = std::fs::canonicalize(directory.0.join("threads")).unwrap();
+        let descriptors = std::fs::read_dir("/dev/fd").unwrap().flatten();
+        let numbers = descriptors.filter_map(|descriptor| descriptor.file_name().to_str()?.parse::<i32>().ok());
+        numbers.filter_map(open_on).filter(|file| file.starts_with(&threads)).count()
+    }
+
+    /// The file the descriptor `fd` of this process is open on, if it is open.
+    #[cfg(target_os = "linux")]
+    fn open_on(fd: i32) -> Option<PathBuf> {
+        std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()
+    }
+
+    /// The file the descriptor `fd` of this process is open on, if it is open.
+    #[cfg(target_os = "macos")]
+    fn open_on(fd: i32) -> Option<PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+        let mut path = [0u8; libc::PATH_MAX as usize];
+        // SAFETY: F_GETPATH writes at most PATH_MAX bytes, a path ended by a zero byte, into the buffer.
+        if unsafe { libc::fcntl(fd, libc::F_GETPATH, path.as_mut_ptr()) } == -1 {
+            return None;
+        }
+        let path = std::ffi::CStr::from_bytes_until_nul(&path).ok()?;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes())))
     }
 
     impl Drop for TestDirectory {

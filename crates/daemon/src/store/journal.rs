@@ -767,7 +767,7 @@ pub(super) mod tests {
         let directory = TestDirectory::new();
         let store = Store::open_holding(&directory.0, 2).unwrap();
         let journals: Vec<Journal> = (0..5).map(|_| store.create("test", "/", None).unwrap().journal).collect();
-        let (mut most_held, mut most_open) = (0, None);
+        let (mut most_held, mut most_open) = (0, 0);
         for round in 0..2 {
             for (n, journal) in journals.iter().enumerate() {
                 journal.record(&waiting(round, &n.to_string()));
@@ -778,7 +778,7 @@ pub(super) mod tests {
         store.close();
 
         assert_eq!(most_held, 2, "the store held open more thread files than it may, or fewer than it could");
-        assert!(most_open.is_none_or(|open| open <= 2), "{most_open:?} thread files were open at once");
+        assert!(most_open <= 2, "{most_open} thread files were open at once");
         for n in 0..5 {
             let changes = [waiting_line(0, &n.to_string()), waiting_line(1, &n.to_string())];
             assert_eq!(directory.changes(n + 1), changes, "thread {}", n + 1);
@@ -1263,9 +1263,9 @@ pub(super) mod tests {
         let recorded_after = [&closed, &open].map(|created| created.journal.record(&waiting(1, "After")));
         let saved = store.close();
 
-        assert_eq!(was_held, (1, Some(1)), "the store did not hold the second file open, with the first closed");
+        assert_eq!(was_held, (1, 1), "the store did not hold the second file open, with the first closed");
         assert_eq!(deleted, [true, true]);
-        assert_eq!((store.0.files.count(), held_open(&directory)), (0, Some(0)), "a deleted thread's file is held");
+        assert_eq!((store.0.files.count(), held_open(&directory)), (0, 0), "a deleted thread's file is held");
         assert_eq!(recorded_after, [false, false], "a change was taken after its thread was deleted");
         for id in 1..=2 {
             let file = directory.thread_file(id);
