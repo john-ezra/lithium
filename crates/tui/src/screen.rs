@@ -158,9 +158,8 @@ pub fn build(
             // was handed to the daemon.
             if let DaemonMessage::Event { thread, event: ThreadEvent::MessageWaiting { send_id: Some(taken), .. } } =
                 message
-                && let Some(submitted) = screen.submitted.get_mut(thread)
             {
-                submitted.retain(|submitted| submitted.send_id != *taken);
+                screen.settle(app, *thread, |send_id| send_id == *taken);
             }
             match message {
                 DaemonMessage::Snapshot { thread } => screen.install(app, thread.clone()),
@@ -255,12 +254,10 @@ pub fn build(
                     }
                     *stage = Stage::Starting(starting);
                 }),
-                Shown::Thread(conversation) => SendId::new().map(|send_id| {
+                Shown::Thread(conversation) => {
                     let thread = conversation.borrow().thread().id;
-                    let handed = (screen.send)(ClientMessage::Send { thread, text: text.to_owned(), send_id });
-                    let submitted = Submitted { send_id, text: text.to_owned(), handed, reached: false };
-                    screen.submitted.entry(thread).or_default().push(submitted);
-                }),
+                    screen.submit(thread)
+                }
             };
             match sent {
                 Ok(()) => {
@@ -324,15 +321,44 @@ impl Starting {
     }
 }
 
-/// A message handed to the link for a thread, named as it was sent, which the daemon has yet to show it took. It is
-/// sent again, by the same name, to each connection that catches up with the thread without it.
+/// A message handed to the link for a thread, named as it was sent, which the daemon has yet to show it took. Any
+/// sending of it may still reach the daemon, so it keeps its name until then, wherever its text is.
 struct Submitted {
     send_id: SendId,
     text: String,
-    /// Whether the connection now up was handed it, to write.
-    handed: bool,
+    way: Way,
     /// Whether a connection that ended may have written it whole, so that the daemon may have taken it.
     reached: bool,
+}
+
+impl Submitted {
+    /// The message named `send_id`, just handed to the link, `handed` if the connection now up took it.
+    fn sent(send_id: SendId, text: String, handed: bool) -> Self {
+        Self { send_id, text, way: Way::handed(handed), reached: false }
+    }
+}
+
+/// Where a message the daemon has yet to show it took stands.
+#[derive(Clone, PartialEq, Eq)]
+enum Way {
+    /// Handed to the connection now up, to write.
+    Handed,
+    /// To be sent again, by the same name, to the next connection that catches up with the thread without it.
+    Unsent,
+    /// Back in its thread's box, for the reason the page gives, and sent again, by the same name, only when the user
+    /// sends it as it came back. It is that message for as long as the box holds it as it came back, at the top,
+    /// among those back in the box in the order they were first sent.
+    Back(String),
+    /// Back in the box once, and since changed, or sent with something else, as what the user typed, which is
+    /// theirs: should the daemon show it took it after all, the page says so.
+    Changed,
+}
+
+impl Way {
+    /// Handed to the connection now up, if it took it, or else to be sent again.
+    fn handed(taken: bool) -> Self {
+        if taken { Self::Handed } else { Self::Unsent }
+    }
 }
 
 /// What was typed for a page that no longer holds it and was not sent, which the screen keeps until the user puts it
@@ -396,6 +422,16 @@ const DELETE_NEVER_KNOWN: &str = "The link to the daemon dropped before it answe
 const MAY_ARRIVE: &str = "The link to the daemon dropped before the daemon showed it took what is back in the box, and \
                           the thread does not hold it. It may still arrive, so look before sending it again.";
 
+/// What the page says of a message that was back in its box, as it was, when the daemon showed it holds it after all,
+/// from a sending before the one that came back: the box gives it up.
+pub(crate) const DELIVERED_AFTER_ALL: &str =
+    "Delivered after all, from an earlier sending, so it is no longer in the box.";
+
+/// What the page says of a message that was back in its box, and has been changed or sent as something else since,
+/// when the daemon showed it holds it after all: what the box holds is the user's.
+pub(crate) const DELIVERED_AS_FIRST_SENT: &str = "A message back in the box was delivered after all, as first sent, \
+                                                   from an earlier sending. What you typed is yours.";
+
 /// What the page of a new thread says, once the link will not come back, of a start a connection that dropped wrote
 /// whole before the daemon answered it, which the daemon may have carried out: it makes a thread as it starts it,
 /// before its first message is sent, and the list of the next interface to reach it would show that thread.
@@ -422,8 +458,8 @@ struct Screen {
     wanted: Option<ThreadId>,
     /// What was typed in the message box of each thread followed and not shown, and not sent.
     drafts: HashMap<ThreadId, Draft>,
-    /// What the page shown says, under the bar, of what is in its box: a message not sent, or given back, and why.
-    /// They stay until a message is sent from it.
+    /// What the page shown says, under the bar, of what is in its box, besides why each message back in it is: what
+    /// was put in it, or why nothing was sent. They stay until a message is sent from it.
     notes: Vec<String>,
     /// What was typed for pages that no longer hold it, oldest first, which no page can drop: a thread's the daemon
     /// no longer has, or a new thread's left before it started. Every page says so until ctrl+r puts it in its box.
@@ -761,7 +797,15 @@ impl Screen {
             };
             format!("Kept: what you had typed for {whose}. ctrl+r puts it in the box.{more}")
         });
-        let about: Vec<String> = link.into_iter().chain(self.notes.iter().cloned()).chain(kept).collect();
+        let mut back = Vec::new();
+        for submitted in self.shown_id().and_then(|id| self.submitted.get(&id)).into_iter().flatten() {
+            if let Way::Back(why) = &submitted.way
+                && !back.contains(why)
+            {
+                back.push(why.clone());
+            }
+        }
+        let about: Vec<String> = link.into_iter().chain(self.notes.iter().cloned()).chain(back).chain(kept).collect();
         (!about.is_empty()).then(|| about.join("\n"))
     }
 
@@ -884,7 +928,8 @@ impl Screen {
             Shown::New(_) => {}
         }
         let Draft { text, notes } = draft.unwrap_or_default();
-        let explained = !notes.is_empty();
+        let back = self.shown_id().and_then(|id| self.submitted.get(&id)).into_iter().flatten();
+        let explained = !notes.is_empty() || back.into_iter().any(|submitted| matches!(submitted.way, Way::Back(_)));
         self.message.set_text(text);
         if explained {
             self.message.perform(EditorAction::BufferHome);
@@ -991,8 +1036,7 @@ impl Screen {
                     };
                 self.reveal(app);
                 let handed = (self.send)(ClientMessage::Send { thread: id, text: first.clone(), send_id: first_id });
-                let first = Submitted { send_id: first_id, text: first, handed, reached: false };
-                self.submitted.entry(id).or_default().push(first);
+                self.submitted.entry(id).or_default().push(Submitted::sent(first_id, first, handed));
             }
             Some(Opening::Again(_)) if let Some(held) = self.held(id) => {
                 let submitted: Vec<SendId> =
@@ -1017,13 +1061,17 @@ impl Screen {
                     // taken now, or, if the daemon is still to read it from a connection that ended, once, whichever
                     // comes first.
                     for untaken in self.submitted.get_mut(&id).into_iter().flatten() {
-                        let again =
-                            ClientMessage::Send { thread: id, text: untaken.text.clone(), send_id: untaken.send_id };
-                        untaken.handed = (self.send)(again);
+                        if untaken.way == Way::Unsent {
+                            let again = ClientMessage::Send {
+                                thread: id,
+                                text: untaken.text.clone(),
+                                send_id: untaken.send_id,
+                            };
+                            untaken.way = Way::handed((self.send)(again));
+                        }
                     }
                 } else {
-                    let untaken = self.submitted.remove(&id).unwrap_or_default();
-                    self.give_back(app, id, untaken, MAY_ARRIVE);
+                    self.give_back(app, id, MAY_ARRIVE);
                 }
                 self.refresh(app);
             }
@@ -1039,9 +1087,7 @@ impl Screen {
         if self.held(id).is_none() {
             return;
         }
-        if let Some(submitted) = self.submitted.get_mut(&id) {
-            submitted.retain(|submitted| !thread.holds(submitted.send_id));
-        }
+        self.settle(app, id, |send_id| thread.holds(send_id));
         match self.conversation_of(id) {
             Some(conversation) => {
                 conversation.borrow_mut().show(app, thread);
@@ -1082,14 +1128,12 @@ impl Screen {
     }
 
     /// Gives back the message named `send_id` handed to the daemon for the thread `id`, which the daemon could not
-    /// keep, for `reason`, and so did not take: it is back in its box, saying so, and waited on no more.
+    /// keep, for `reason`, and so did not take from that sending: it is back in its box, saying so, and still the
+    /// message it was, as an earlier sending of it may yet reach the daemon.
     fn not_kept(&mut self, app: &App, id: ThreadId, send_id: SendId, reason: &str) {
-        let Some(submitted) = self.submitted.get_mut(&id) else { return };
-        let Some(at) = submitted.iter().position(|submitted| submitted.send_id == send_id) else { return };
-        let text = submitted.remove(at).text;
-        let note =
+        let why =
             format!("Not taken, as the daemon could not keep it: {}. It is in the box.", shown_reason(app, reason));
-        self.hand_back(app, Some(id), vec![text], note);
+        self.put_back(app, id, |submitted| (submitted.send_id == send_id).then(|| why.clone()));
     }
 
     /// Lets go of the thread `id`, which has been deleted, as of any thread the daemon no longer has, once the
@@ -1109,45 +1153,152 @@ impl Screen {
         let Stage::Starting(Starting { first, .. }) = std::mem::replace(stage, Stage::Typing) else {
             unreachable!("a thread is started only once it has a first message")
         };
-        self.hand_back(app, None, vec![first], note);
+        self.put_in_box(vec![first]);
+        self.note(note);
+        self.refresh(app);
     }
 
-    /// Puts `texts`, which were for the thread `id`, or for the page shown if none, back in its message box, above
-    /// what has been typed there since, with `note` saying why: in the box shown, if the thread shows, and else in
-    /// what waits typed for it; or in the box shown, if the screen no longer follows it, in which case `note` must
-    /// say whose they were.
-    fn hand_back(&mut self, app: &App, id: Option<ThreadId>, texts: Vec<String>, note: String) {
-        match id {
-            Some(id) if self.shown_id() != Some(id) && self.followed.contains_key(&id) => {
-                let draft = self.drafts.entry(id).or_default();
-                draft.text = above(texts, &draft.text);
-                if !draft.notes.contains(&note) {
-                    draft.notes.push(note);
-                }
+    /// Puts what the daemon has yet to show it took for the thread `id`, and is to be sent again, back in its box, as
+    /// the messages it is: saying `reached` of one a connection may have written whole to the daemon, and else that it
+    /// was not sent.
+    fn give_back(&mut self, app: &App, id: ThreadId, reached: &str) {
+        self.put_back(app, id, |submitted| {
+            let why = if submitted.reached { reached } else { NOT_SENT };
+            (submitted.way == Way::Unsent).then(|| why.to_owned())
+        });
+    }
+
+    /// Puts each message handed to the daemon for the thread `id` for which `why` gives a reason back in its box,
+    /// among those back in it in the order first sent, above whatever else it holds, and refreshes the page.
+    fn put_back(&mut self, app: &App, id: ThreadId, why: impl Fn(&Submitted) -> Option<String>) {
+        let rest = self.split_box(Some(id));
+        let mut changed = false;
+        for submitted in self.submitted.get_mut(&id).into_iter().flatten() {
+            if let Some(why) = why(submitted) {
+                submitted.way = Way::Back(why);
+                changed = true;
             }
-            _ => {
-                self.put_in_box(texts);
-                self.note(note);
-            }
+        }
+        if changed {
+            self.fill_box(Some(id), Vec::new(), &rest);
         }
         self.refresh(app);
     }
 
-    /// Puts `untaken`, handed to the daemon for the thread `id` and never shown taken, back in its box, saying
-    /// `reached` if a connection may have written any of it whole to the daemon, and else that none of it was sent.
-    fn give_back(&mut self, app: &App, id: ThreadId, untaken: Vec<Submitted>, reached: &str) {
-        if untaken.is_empty() {
+    /// Settles what was handed to the daemon for the thread `id` that the thread now shows it `holds`, which the daemon
+    /// took from some sending of it: a message back in the box as it came back leaves it, and the page says it was
+    /// delivered after all; one changed since leaves what the user typed as it is, and the page says so.
+    fn settle(&mut self, app: &App, id: ThreadId, holds: impl Fn(SendId) -> bool) {
+        if !self.submitted.get(&id).is_some_and(|submitted| submitted.iter().any(|sent| holds(sent.send_id))) {
             return;
         }
-        let note = if untaken.iter().any(|untaken| untaken.reached) { reached } else { NOT_SENT };
-        let texts = untaken.into_iter().map(|untaken| untaken.text).collect();
-        self.hand_back(app, Some(id), texts, note.to_owned());
+        let rest = self.split_box(Some(id));
+        let (mut out_of_box, mut changed) = (false, false);
+        let submitted = self.submitted.entry(id).or_default();
+        submitted.retain(|submitted| {
+            let taken = holds(submitted.send_id);
+            if taken {
+                out_of_box |= matches!(submitted.way, Way::Back(_));
+                changed |= submitted.way == Way::Changed;
+            }
+            !taken
+        });
+        if out_of_box {
+            self.fill_box(Some(id), Vec::new(), &rest);
+            self.tell(id, DELIVERED_AFTER_ALL);
+        }
+        if changed {
+            self.tell(id, DELIVERED_AS_FIRST_SENT);
+        }
+        if out_of_box || changed {
+            self.refresh(app);
+        }
     }
 
-    /// Puts `texts` in the message box shown, above what is typed there, and shows them, however much it holds.
-    fn put_in_box(&self, texts: Vec<String>) {
-        self.message.set_text(above(texts, &self.message.text()));
-        self.message.perform(EditorAction::BufferHome);
+    /// Sends what the box of the thread `id` holds: each message back in it as it came back, by its own name, as the
+    /// message it is, in the order first sent, and what else it holds as a new message, after them. Or why the system
+    /// gave nothing to name a new message by, when nothing is sent.
+    fn submit(&mut self, id: ThreadId) -> io::Result<()> {
+        let rest = self.split_box(Some(id));
+        let rest = rest.trim_start_matches('\n');
+        let new = match rest.trim().is_empty() {
+            true => None,
+            false => Some((SendId::new()?, rest.to_owned())),
+        };
+        let send = &mut self.send;
+        let submitted = self.submitted.entry(id).or_default();
+        for back in submitted.iter_mut().filter(|submitted| matches!(submitted.way, Way::Back(_))) {
+            let again = ClientMessage::Send { thread: id, text: back.text.clone(), send_id: back.send_id };
+            back.way = Way::handed(send(again));
+        }
+        if let Some((send_id, text)) = new {
+            let handed = send(ClientMessage::Send { thread: id, text: text.clone(), send_id });
+            submitted.push(Submitted::sent(send_id, text, handed));
+        }
+        Ok(())
+    }
+
+    /// What the box of the thread `id`, or of the page shown if none, holds below the messages back in it as they came
+    /// back; each message back in it that it no longer holds so is from then on what the user typed.
+    fn split_box(&mut self, id: Option<ThreadId>) -> String {
+        let text = self.box_text(id);
+        let mut at = 0;
+        for submitted in id.and_then(|id| self.submitted.get_mut(&id)).into_iter().flatten() {
+            if !matches!(submitted.way, Way::Back(_)) {
+                continue;
+            }
+            match whole_lines_at(&text[at..], &submitted.text) {
+                Some(length) => at += length,
+                None => submitted.way = Way::Changed,
+            }
+        }
+        text[at..].to_owned()
+    }
+
+    /// Fills the box of the thread `id`, or of the page shown if none, with the messages back in it, in the order first
+    /// sent, then `texts`, then `rest`, each on lines of its own, and shows its start.
+    fn fill_box(&mut self, id: Option<ThreadId>, texts: Vec<String>, rest: &str) {
+        let back = id.and_then(|id| self.submitted.get(&id)).into_iter().flatten();
+        let back = back.filter(|submitted| matches!(submitted.way, Way::Back(_))).map(|back| back.text.clone());
+        let text = above(back.chain(texts).collect(), rest);
+        match id {
+            Some(id) if self.shown_id() != Some(id) => self.drafts.entry(id).or_default().text = text,
+            _ => {
+                self.message.set_text(text);
+                self.message.perform(EditorAction::BufferHome);
+            }
+        }
+    }
+
+    /// What the box of the thread `id`, or of the page shown if none, holds.
+    fn box_text(&self, id: Option<ThreadId>) -> String {
+        match id {
+            Some(id) if self.shown_id() != Some(id) => self.drafts.get(&id).map(|draft| draft.text.clone()),
+            _ => Some(self.message.text()),
+        }
+        .unwrap_or_default()
+    }
+
+    /// Has the page of the thread `id` say `note`, once: the page shown, if it is, and else the thread's when it
+    /// shows.
+    fn tell(&mut self, id: ThreadId, note: &str) {
+        match self.shown_id() == Some(id) {
+            true => self.note(note.to_owned()),
+            false => {
+                let notes = &mut self.drafts.entry(id).or_default().notes;
+                if !notes.iter().any(|said| said == note) {
+                    notes.push(note.to_owned());
+                }
+            }
+        }
+    }
+
+    /// Puts `texts` in the message box shown, below the messages back in it and above what else it holds, and shows
+    /// them, however much it holds.
+    fn put_in_box(&mut self, texts: Vec<String>) {
+        let id = self.shown_id();
+        let rest = self.split_box(id);
+        self.fill_box(id, texts, &rest);
     }
 
     /// Puts the first of what the screen keeps in the box shown, which then says whose it was.
@@ -1182,8 +1333,10 @@ impl Screen {
     /// took is kept by the screen, saying whose it was, until the user puts it in a box. If it shows, its page becomes
     /// a new thread where it worked.
     fn let_go(&mut self, app: &App, id: ThreadId, why: String) {
+        // What is back in the box, or was, is in what the box holds.
+        let sent = self.submitted.remove(&id).into_iter().flatten();
         let mut texts: Vec<String> =
-            self.submitted.remove(&id).into_iter().flatten().map(|submitted| submitted.text).collect();
+            sent.filter(|sent| matches!(sent.way, Way::Handed | Way::Unsent)).map(|sent| sent.text).collect();
         let thread = match self.conversation_of(id) {
             Some(conversation) => {
                 let thread = conversation.borrow().thread().clone();
@@ -1239,19 +1392,19 @@ impl Screen {
                 _ => {}
             }
         }
-        for submitted in self.submitted.values_mut().flatten().filter(|submitted| submitted.handed) {
+        for submitted in self.submitted.values_mut().flatten().filter(|submitted| submitted.way == Way::Handed) {
             submitted.reached |= !sends_unsent.contains(&submitted.send_id);
-            submitted.handed = false;
+            submitted.way = Way::Unsent;
         }
         let start_handed = self.opening.iter().any(|asked| matches!(asked, Opening::Start));
         if let Shown::New(New { stage: Stage::Starting(starting), .. }) = &mut self.shown {
             starting.reached |= start_handed && !start_unsent;
         }
         if !retrying {
-            let mut unsettled: Vec<(ThreadId, Vec<Submitted>)> = self.submitted.drain().collect();
-            unsettled.sort_by_key(|(thread, _)| thread.0);
-            for (thread, submitted) in unsettled {
-                self.give_back(app, thread, submitted, NEVER_KNOWN);
+            let mut unsettled: Vec<ThreadId> = self.submitted.keys().copied().collect();
+            unsettled.sort_by_key(|thread| thread.0);
+            for thread in unsettled {
+                self.give_back(app, thread, NEVER_KNOWN);
             }
             if let Shown::New(New { stage: Stage::Starting(Starting { reached, .. }), .. }) = &self.shown {
                 let note = if *reached { START_NEVER_KNOWN } else { NOT_SENT };
@@ -1317,6 +1470,16 @@ impl Screen {
 /// `texts`, each on lines of its own, above `typed`.
 fn above(texts: Vec<String>, typed: &str) -> String {
     texts.into_iter().chain([typed.to_owned()]).filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n")
+}
+
+/// How much of `text`, from its start, `lines` takes, with the line ending after it, if `text` begins with `lines` as
+/// lines of their own.
+fn whole_lines_at(text: &str, lines: &str) -> Option<usize> {
+    let after = text.strip_prefix(lines)?;
+    match after.strip_prefix('\n') {
+        Some(_) => Some(lines.len() + 1),
+        None => after.is_empty().then_some(lines.len()),
+    }
 }
 
 #[cfg(test)]
@@ -2144,6 +2307,38 @@ mod tests {
             assert_eq!(frame.matches("Not kept").count(), 1, "{frame}");
             assert!(!frame.contains("may have arrived") && !frame.contains("It may"), "{frame}");
         }
+    }
+
+    /// Messages back in the box one after the other are there in the order they were first sent, above what was typed
+    /// meanwhile, and each is still the message it was: Enter sends each again by its own name, in that order, and what
+    /// was typed below them as a message of its own.
+    #[test]
+    fn messages_back_in_the_box_keep_their_order_and_their_names_and_enter_sends_each_as_itself() {
+        let (app, sent) = screen();
+        for text in ["First back", "Second back"] {
+            app.type_text(text);
+            app.press("enter");
+        }
+        app.type_text("Typed meanwhile");
+        let first_sent = sent.borrow().clone();
+        for message in &first_sent {
+            let ClientMessage::Send { send_id, .. } = message else { panic!("{first_sent:?}") };
+            let reason = "File too large (os error 27)".to_owned();
+            app.proxy().send(DaemonMessage::NotKept { thread: THREAD, send_id: *send_id, reason }).unwrap();
+        }
+        let back = settled(&app);
+        app.press("enter");
+        let sent_again = settled(&app);
+
+        assert!(in_order(&back, &["│ First back", "│ Second back", "│ Typed meanwhile"]), "{back}");
+        let again = sent.borrow()[first_sent.len()..].to_vec();
+        assert!(again[..2] == first_sent, "the messages back in the box were not sent again as themselves");
+        assert_eq!(unnamed(&again[2..]), [message(THREAD, "Typed meanwhile")]);
+        let ClientMessage::Send { send_id: typed, .. } = again[2] else { panic!("{again:?}") };
+        assert!(
+            first_sent.iter().all(|first| !matches!(first, ClientMessage::Send { send_id, .. } if *send_id == typed))
+        );
+        assert!(!sent_again.contains("│ First") && !sent_again.contains("could not keep it"), "{sent_again}");
     }
 
     /// A thread kept before starts were named carries no name of its start to be known by, so what the screen has
