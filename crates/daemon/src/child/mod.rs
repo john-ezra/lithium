@@ -1,4 +1,10 @@
-use super::group::{self, Groups};
+//! A provider's own program, or Null Code's adapter for one, run as a child of the daemon in a process group of its
+//! own: lines of JSON go to it through one pipe and come back through another, and the end of its stderr is kept.
+//! Every provider that runs a program runs it through this, naming the program as it should be logged.
+
+pub(crate) mod group;
+
+use group::Groups;
 use nullcode_protocol::ThreadId;
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -127,7 +133,7 @@ async fn ending(process: &mut Option<Process>) {
 
 /// An adapter's process, the leader of a process group of its own, and the end of what it has written to its
 /// stderr. A task holds the process from the start, and ends its group and reaps it once asked, so that nothing
-/// the adapter started, such as `claude` or a tool it runs, outlives it, as [`group`](super::group) says. It is
+/// the adapter started, such as `claude` or a tool it runs, outlives it, as [`group`] says. It is
 /// asked once the adapter exits, stops, or is dropped.
 struct Process {
     leader: libc::pid_t,

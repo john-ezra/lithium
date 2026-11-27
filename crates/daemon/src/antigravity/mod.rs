@@ -8,8 +8,8 @@ mod rpc;
 mod translate;
 
 use crate::agent::{Agent, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
-use crate::claude::Adapter;
-use crate::claude::group::Groups;
+use crate::child::Adapter;
+use crate::child::group::Groups;
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
     CancelNotification, ContentBlock, ErrorCode, InitializeRequest, LoadSessionRequest, NewSessionRequest,

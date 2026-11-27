@@ -7,7 +7,7 @@
 //! group's id, so a signal cannot reach a stranger's processes, however long the group has been empty.
 //!
 //! Every adapter is started here, so that a thread has one at a time, the next started only once the group of the
-//! last has ended, and none is started once Claude is stopping.
+//! last has ended, and none is started once its provider is stopping.
 
 use nullcode_protocol::ThreadId;
 use std::collections::HashMap;
@@ -27,7 +27,7 @@ pub(crate) const ASKED_TO_END: Duration = Duration::from_secs(2);
 /// outlives being killed, which only a process the system cannot stop does.
 const KILLED_WITHIN: Duration = Duration::from_secs(2);
 
-/// The process groups of one Claude's adapters.
+/// The process groups of one provider's adapters.
 #[derive(Clone, Default)]
 pub(crate) struct Groups(Arc<Shared>);
 
@@ -42,7 +42,7 @@ struct Shared {
 struct State {
     /// The groups whose leaders are unreaped, which alone may be signalled, by their leaders' ids.
     groups: HashMap<libc::pid_t, Group>,
-    /// Whether Claude is stopping, after which no adapter starts.
+    /// Whether the provider is stopping, after which no adapter starts.
     stopping: bool,
 }
 
@@ -67,7 +67,7 @@ impl Groups {
     }
 
     /// Starts `command` as the adapter of `thread`, the leader of a process group of its own, once the group of
-    /// every adapter the thread has had has ended, ending any that has not. It fails once Claude is stopping.
+    /// every adapter the thread has had has ended, ending any that has not. It fails once the provider is stopping.
     pub(crate) async fn start(&self, thread: ThreadId, command: &mut Command) -> io::Result<Child> {
         loop {
             let left: Vec<_> = {
