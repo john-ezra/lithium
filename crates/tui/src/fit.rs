@@ -182,6 +182,34 @@ pub fn wrapped_within(app: &App, text: &str, room: usize, rows: usize) -> Vec<St
     lines
 }
 
+/// `line`, of no line break and as [`printable`] leaves it, in pieces of at most `room` columns, each as full as it
+/// can be, broken wherever a character starts, as code reads, whose spaces all count: at least one piece, empty for an
+/// empty line, and a character wider than `room` alone in one, where the row clips it.
+pub fn broken(app: &App, line: &str, room: usize) -> Vec<String> {
+    let room = room.max(1);
+    if line.is_ascii() {
+        let pieces = line.as_bytes().chunks(room).map(|piece| String::from_utf8_lossy(piece).into_owned());
+        let pieces: Vec<String> = pieces.collect();
+        return if pieces.is_empty() { vec![String::new()] } else { pieces };
+    }
+    let (mut pieces, mut piece, mut taken) = (Vec::new(), String::new(), 0);
+    let starts = cuts(app, line).chain([line.len()]);
+    let mut from = 0;
+    for to in starts {
+        let character = &line[from..to];
+        from = to;
+        let wide = columns(app, character);
+        if taken + wide > room && !piece.is_empty() {
+            pieces.push(std::mem::take(&mut piece));
+            taken = 0;
+        }
+        piece.push_str(character);
+        taken += wide;
+    }
+    pieces.push(piece);
+    pieces
+}
+
 /// `hints`, the most important first, joined in a title that takes at most `room` of `app`'s columns: as many as
 /// fit, dropped from the least important end.
 pub fn fitted(app: &App, hints: &[&str], room: usize) -> String {
@@ -315,6 +343,27 @@ mod tests {
         assert!(wrapped_within(&app, reason, 28, 0).is_empty());
         for room in 1..30 {
             assert!(wrapped(&app, reason, room).iter().all(|line| columns(&app, line) <= room), "{room}");
+        }
+    }
+
+    /// A line of code is broken where it reaches the end of its room, wherever that is, with every space kept, and a
+    /// character is never parted from what belongs to it.
+    #[test]
+    fn a_line_of_code_is_broken_into_full_pieces_keeping_every_space() {
+        let app = TestApp::new(80, 24);
+
+        assert_eq!(broken(&app, "    let x = 1;", 6), ["    le", "t x = ", "1;"]);
+        assert_eq!(broken(&app, "", 6), [""]);
+        assert_eq!(broken(&app, "修复套接字", 4), ["修复", "套接", "字"]);
+        assert_eq!(broken(&app, "a修", 2), ["a", "修"]);
+        assert_eq!(broken(&app, "e\u{0301}e\u{0301}e\u{0301}", 2), ["e\u{0301}e\u{0301}", "e\u{0301}"]);
+        assert_eq!(broken(&app, "修", 1), ["修"]);
+        for room in 1..12 {
+            for line in ["  fn main() { 修复 🚀 }", "x\u{FE0F}y  z"] {
+                let pieces = broken(&app, line, room);
+                assert_eq!(pieces.concat(), line);
+                assert!(pieces.iter().all(|piece| columns(&app, piece) <= room.max(2)), "{line:?} {room}");
+            }
         }
     }
 

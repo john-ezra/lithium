@@ -1,11 +1,12 @@
 //! The screen: a thread, or a view that takes its place, as the list of the daemon's threads does, which ctrl+t
-//! shows.
+//! shows, and what has changed in the thread's folder, which ctrl+o shows.
 //!
 //! A thread shows as a bar, its conversation, and a message box. The screen decides which shows, and keeps what the
 //! connection follows: a thread opened once stays followed, so going back to it shows it at once, as it stands, and
 //! each new connection the link brings after one drops is asked again for every thread followed.
 
 use crate::catch_up::{continues, gained, settle};
+use crate::changes::{Asked, Changes};
 use crate::conversation::{Conversation, Key};
 use crate::fit::{
     columns, cut_end, cut_start, fitted, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
@@ -73,7 +74,8 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
         .child(&choice.view)
         .child(&message_box);
     let list = List::new(app, home.clone());
-    app.root().add(&page).add(&list.view);
+    let changes = Changes::new(app);
+    app.root().add(&page).add(&list.view).add(&changes.view);
     let mut following = HashSet::new();
     let shown = match start {
         Start::Thread(thread) => {
@@ -98,6 +100,7 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
         kept: Vec::new(),
         first_agent: None,
         list,
+        changes,
         home,
         disconnected: None,
         theme,
@@ -160,8 +163,8 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
                     screen.list.update(thread.clone());
                     screen.list_changed(app);
                 }
-                // The interface asks for no diff yet.
-                DaemonMessage::Diff { .. } | DaemonMessage::NoDiff { .. } => {}
+                DaemonMessage::Diff { thread, diff } => screen.answered(app, *thread, Ok(diff)),
+                DaemonMessage::NoDiff { thread, reason } => screen.answered(app, *thread, Err(reason)),
             }
         }
     });
@@ -245,6 +248,8 @@ enum Shown {
 enum Over {
     /// The daemon's threads.
     List,
+    /// What has changed in the folder of the thread shown.
+    Changes,
 }
 
 /// A thread yet to start, which its first message starts on `agent`, or on the daemon's first agent, in `folder`.
@@ -340,6 +345,7 @@ struct Screen {
     /// The agent a thread whose start names none starts on, once the daemon has said.
     first_agent: Option<String>,
     list: List,
+    changes: Changes,
     /// The home directory, which folders show from as `~`.
     home: Option<String>,
     /// Why the link to the daemon is down, while it is.
@@ -439,8 +445,8 @@ fn down_said(app: &App, Disconnected { reason, retrying, .. }: &Disconnected) ->
 
 impl Screen {
     /// Acts on `key` before the message box sees it, and says whether it did: in the view that shows in the page's
-    /// place, if one does, and else ctrl+t, which shows the list there, a new thread's worktree choice, and the
-    /// conversation's keys.
+    /// place, if one does, and else ctrl+t, which shows the list there, ctrl+o, which shows what changed in the
+    /// thread's folder there, a new thread's worktree choice, and the conversation's keys.
     fn key(&mut self, app: &App, key: &KeyEvent) -> bool {
         if key.kind == KeyEventKind::Release {
             return false;
@@ -448,6 +454,7 @@ impl Screen {
         if let Some(over) = self.over {
             let did = match over {
                 Over::List => self.list_key(app, key),
+                Over::Changes => self.changes_key(app, key),
             };
             // The app's own keys, such as ctrl+c, still reach it.
             return did && !key.matches("ctrl+c");
@@ -460,6 +467,13 @@ impl Screen {
         }
         if key.matches("ctrl+r") {
             self.take_kept(app);
+            return true;
+        }
+        if key.matches("ctrl+o") {
+            if let Some(thread) = self.shown_id().filter(|_| self.reachable()) {
+                self.read_changes(thread);
+                self.cover(app, Over::Changes);
+            }
             return true;
         }
         let conversation = match &self.shown {
@@ -536,6 +550,7 @@ impl Screen {
             (!self.kept.is_empty()).then_some("ctrl+r kept"),
             // Enter allows the request ctrl+y was pressed for.
             (reachable && !enter_allows && !naming).then_some("enter send"),
+            (reachable && self.shown_id().is_some()).then_some("ctrl+o changes"),
             naming.then_some("tab message"),
             (worktree && !naming).then_some("tab branch"),
             choosing.then_some(if worktree { "ctrl+g no worktree" } else { "ctrl+g worktree" }),
@@ -732,6 +747,7 @@ impl Screen {
     fn view_of(&self, over: Over) -> &View {
         match over {
             Over::List => &self.list.view,
+            Over::Changes => &self.changes.view,
         }
     }
 
@@ -740,6 +756,7 @@ impl Screen {
         let down = self.disconnected.as_ref().map(down_word);
         match self.over {
             Some(Over::List) => self.list.draw(app, down),
+            Some(Over::Changes) => self.changes.draw(app, down, self.reachable()),
             None => {}
         }
     }
@@ -777,6 +794,39 @@ impl Screen {
         }
         self.list_changed(app);
         true
+    }
+
+    /// Acts on `key` while what changed in the thread's folder shows, and says whether it did, as it does every key.
+    fn changes_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        match self.changes.key(app, key) {
+            Some(Asked::Back) => self.reveal(app),
+            Some(Asked::Threads) => self.show_list(app),
+            Some(Asked::Read) => {
+                if let Some(thread) = self.shown_id().filter(|_| self.reachable()) {
+                    self.read_changes(thread);
+                }
+                self.draw_over(app);
+            }
+            None => self.draw_over(app),
+        }
+        true
+    }
+
+    /// Asks the daemon what has changed in the folder of `thread`, which the changes then show being read, or why
+    /// they cannot be.
+    fn read_changes(&mut self, thread: ThreadId) {
+        self.changes.reading(thread);
+        if !(self.send)(ClientMessage::Diff { thread }) {
+            self.changes.unanswered(DROPPED);
+        }
+    }
+
+    /// Takes what the daemon `said` of what changed in the folder of `thread`, which shows if it is what the changes
+    /// shown wait for.
+    fn answered(&mut self, app: &App, thread: ThreadId, said: Result<&nullcode_protocol::Diff, &String>) {
+        if self.changes.answered(thread, said.map_err(String::as_str)) && self.over == Some(Over::Changes) {
+            self.draw_over(app);
+        }
     }
 
     /// Shows the thread `id`, at once if the screen follows it already, asking the daemon to look where its folder
@@ -847,7 +897,7 @@ impl Screen {
                 if !untaken.is_empty() {
                     self.hand_back(app, Some(id), untaken, MAY_ARRIVE.to_owned());
                 }
-                self.refresh(app);
+                self.redraw(app);
             }
             _ if self.wanted == Some(id) => self.show_thread(app, thread),
             _ => drop(self.followed.insert(id, thread)),
@@ -1049,10 +1099,11 @@ impl Screen {
                 Opening::Again(_) => {}
             }
         }
+        self.changes.unanswered(DROPPED);
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_reachable(app, false);
         }
-        self.list_changed(app);
+        self.redraw(app);
     }
 
     /// Takes it that the link is back, on a new connection that follows nothing, and asks it for the list and for
@@ -1066,7 +1117,7 @@ impl Screen {
             self.opening.push_back(Opening::Again(id));
             (self.send)(ClientMessage::Open { thread: id });
         }
-        self.list_changed(app);
+        self.redraw(app);
     }
 
     /// Redraws what shows the list: the list, if it is shown, and the thread's word of the others that ask.
@@ -1116,15 +1167,17 @@ mod tests {
     fn the_keys_drop_from_the_least_important_end_until_they_fit_the_terminal() {
         let (app, _) = asked();
         let mut shown = Vec::new();
-        for width in [86, 85, 63, 62, 49, 48, 36, 35, 19, 18] {
+        for width in [103, 102, 80, 79, 66, 65, 49, 48, 36, 35, 19, 18] {
             app.resize(width, 30);
             shown.push(keys(&settled(&app)).to_owned());
         }
 
         let expected = [
-            "esc interrupt · ctrl+t threads · enter send · ctrl+c quit · shift+enter new line",
-            "esc interrupt · ctrl+t threads · enter send · ctrl+c quit",
-            "esc interrupt · ctrl+t threads · enter send · ctrl+c quit",
+            "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit · shift+enter new line",
+            "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit",
+            "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit",
+            "esc interrupt · ctrl+t threads · enter send · ctrl+o changes",
+            "esc interrupt · ctrl+t threads · enter send · ctrl+o changes",
             "esc interrupt · ctrl+t threads · enter send",
             "esc interrupt · ctrl+t threads · enter send",
             "esc interrupt · ctrl+t threads",

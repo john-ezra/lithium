@@ -395,3 +395,44 @@ async fn a_link_shows_where_it_points_and_a_repository_within_is_not_read() {
     ];
     assert_eq!(diff.files, expected);
 }
+
+/// Measures, rather than checks, how long the daemon takes to read what changed, from the client's asking to its
+/// answer, for 5,000 lines changed across 50 files and in one, each line removed beside one added in its place.
+/// `bin/measure` runs it, in release.
+#[tokio::test]
+#[ignore = "a measurement, which bin/measure runs"]
+async fn measure_the_time_to_read_what_changed() {
+    for files in [50, 1] {
+        let path = SocketPath::new();
+        start_daemon(&path, agents());
+        let project = repository(&path, "project");
+        let each = 5000 / files / 2;
+        let written = |what: &str| -> String {
+            (0..each).map(|line| format!("    let value_{line} = {what}(argument_{line}, \"text\");\n")).collect()
+        };
+        for number in 0..files {
+            std::fs::write(project.join(format!("file-{number:02}.rs")), written("old_function")).unwrap();
+        }
+        git(&project, &["add", "."]);
+        git(&project, &["commit", "--quiet", "--message", "Files"]);
+        let mut client = Client::join(&path.0).await;
+        let thread = start(&mut client, &project, None).await;
+        for number in 0..files {
+            std::fs::write(project.join(format!("file-{number:02}.rs")), written("new_function")).unwrap();
+        }
+        let mut times = Vec::new();
+        for _ in 0..20 {
+            let asked = std::time::Instant::now();
+            let diff = diff(&mut client, thread.id).await.unwrap();
+            times.push(asked.elapsed());
+            assert_eq!(diff.files.len(), files);
+        }
+        times.sort();
+        let across = if files == 1 { "in one file".to_owned() } else { format!("across {files} files") };
+        println!("The daemon, for 5,000 lines changed {across}:");
+        println!(
+            "  asked to answered                          20 times, median {:>10.2?}, worst {:>10.2?}",
+            times[10], times[19]
+        );
+    }
+}

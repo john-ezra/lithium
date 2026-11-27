@@ -1,0 +1,1059 @@
+//! What has changed in a thread's folder, which ctrl+o shows in the thread's place: since when, the files that changed
+//! with how many lines each gained and lost, and the change of the file chosen, in one column or side by side.
+//!
+//! The daemon reads what changed when asked, and the view shows that until it is asked again. Each line of a change
+//! is from the folder, so it shows as [`printable`] leaves it, broken to fit, its every space kept; and only the rows
+//! that fit are given widgets, so a change of thousands of lines costs what a screenful does.
+
+use crate::fit::{broken, columns, cut_end, cut_start, fitted, one_line, printable, shown_reason, wrapped};
+use nullcode_protocol::{Change, Contents, Cut, Diff, FileDiff, Since, ThreadId};
+use opentui::input::KeyEvent;
+use opentui::native::WrapMode;
+use opentui::prelude::*;
+use opentui::style::Span;
+use opentui::widget::DiffColors;
+
+/// The fewest columns a terminal needs for a change to show side by side: two halves of an 80-column terminal's
+/// gutters and code each, of at least 36 columns of code.
+pub const SIDE_BY_SIDE_LEAST: u16 = 80;
+
+/// What the screen is to do for a key in the view.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Asked {
+    /// Go back to the thread.
+    Back,
+    /// Show the list of threads.
+    Threads,
+    /// Ask the daemon what changed in the thread's folder again.
+    Read,
+}
+
+/// What the view knows of the changes of the thread it shows them for.
+enum State {
+    Reading,
+    Read(Diff),
+    /// Why there are none to show, in the interface's words, the daemon's after them.
+    Refused(String),
+}
+
+pub struct Changes {
+    pub view: View,
+    title: Text,
+    status: Text,
+    notes: Text,
+    files: View,
+    rule: Text,
+    rows: View,
+    keys: Text,
+    /// The thread whose changes show, and what is known of them.
+    thread: Option<ThreadId>,
+    state: State,
+    /// The file chosen, and the first of its rows shown.
+    chosen: usize,
+    top: usize,
+    /// The first of the files shown in their list.
+    files_top: usize,
+    side_by_side: bool,
+    /// The rows of the file chosen, as last laid out, for the width and the way they were laid out for.
+    laid: Option<Laid>,
+    theme: Theme,
+    colors: DiffColors,
+}
+
+/// The rows of one file's change, laid out for a width, in one column or side by side.
+struct Laid {
+    file: usize,
+    width: u16,
+    side_by_side: bool,
+    digits: usize,
+    rows: Vec<Row>,
+}
+
+/// A row of a file's change as it shows.
+enum Row {
+    /// A hunk's opening line, or what is said of a change that does not show.
+    Whole(String, Tone),
+    /// One piece of a line in one column, with the lines it is in the file before and after, on its first piece.
+    Line { old: Option<u32>, new: Option<u32>, kind: Kind, text: String },
+    /// Side by side: what was on the left, and what is on the right.
+    Pair(Option<Half>, Option<Half>),
+}
+
+struct Half {
+    number: Option<u32>,
+    kind: Kind,
+    text: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Context,
+    Added,
+    Removed,
+    /// A line Git adds of the one before it, that it has no line break at its end.
+    Note,
+}
+
+#[derive(Clone, Copy)]
+enum Tone {
+    Hunk,
+    Said,
+}
+
+/// A line of a file's hunks, as Git writes it.
+enum Hunked<'a> {
+    Header { old: u32, new: u32, text: &'a str },
+    Line(Kind, &'a str),
+}
+
+impl Changes {
+    /// A view of no changes, hidden.
+    pub fn new(app: &App) -> Self {
+        let theme = app.theme();
+        let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
+        let status = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
+        let bar = View::new(app)
+            .row()
+            .justify(Justify::SpaceBetween)
+            .padding_x(1)
+            .bg(theme.highlight_bg)
+            .child(&title)
+            .child(&status);
+        let notes = Text::new(app, "").fg(theme.warning).padding_x(1).wrap(WrapMode::None).visible(false);
+        let files = View::new(app).column().overflow(Overflow::Hidden);
+        let rule = Text::new(app, "").fg(theme.border).wrap(WrapMode::None);
+        let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
+        let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+        let view = View::new(app)
+            .column()
+            .grow(1.0)
+            .child(&bar)
+            .child(&notes)
+            .child(&files)
+            .child(&rule)
+            .child(&rows)
+            .child(&keys);
+        view.visible(false);
+        let colors = DiffColors::from_theme(&theme);
+        Self {
+            view,
+            title,
+            status,
+            notes,
+            files,
+            rule,
+            rows,
+            keys,
+            thread: None,
+            state: State::Reading,
+            chosen: 0,
+            top: 0,
+            files_top: 0,
+            side_by_side: false,
+            laid: None,
+            theme,
+            colors,
+        }
+    }
+
+    /// Shows the changes of `thread` as being read, from the first file once they are, unless they are its again.
+    pub fn reading(&mut self, thread: ThreadId) {
+        if self.thread != Some(thread) {
+            (self.chosen, self.top, self.files_top) = (0, 0, 0);
+        }
+        self.thread = Some(thread);
+        self.state = State::Reading;
+        self.laid = None;
+    }
+
+    /// Takes what the daemon said of the changes of `thread`, if they are the ones being read, and says whether they
+    /// are. The file chosen stays chosen, if it is still among them, and else the one now in its place.
+    pub fn answered(&mut self, thread: ThreadId, said: Result<&Diff, &str>) -> bool {
+        if self.thread != Some(thread) || !matches!(self.state, State::Reading) {
+            return false;
+        }
+        self.state = match said {
+            Ok(diff) => {
+                self.chosen = self.chosen.min(diff.files.len().saturating_sub(1));
+                State::Read(diff.clone())
+            }
+            Err(reason) => State::Refused(format!("Cannot show the changes: {reason}")),
+        };
+        self.laid = None;
+        true
+    }
+
+    /// Takes it that the daemon will not answer what is being read, for `why`.
+    pub fn unanswered(&mut self, why: &str) {
+        if matches!(self.state, State::Reading) {
+            self.state = State::Refused(format!("Cannot show the changes: {why}"));
+        }
+    }
+
+    /// Acts on `key`, and says what the screen is to do for it, if anything.
+    pub fn key(&mut self, app: &App, key: &KeyEvent) -> Option<Asked> {
+        if key.matches("escape") || key.matches("ctrl+o") {
+            return Some(Asked::Back);
+        }
+        if key.matches("ctrl+t") {
+            return Some(Asked::Threads);
+        }
+        if key.matches("r") {
+            return Some(Asked::Read);
+        }
+        if key.matches("s") {
+            self.side_by_side = !self.side_by_side;
+            self.top = 0;
+            return None;
+        }
+        let files = match &self.state {
+            State::Read(diff) => diff.files.len(),
+            _ => 0,
+        };
+        let step = |chosen: usize, by: isize| chosen.saturating_add_signed(by).min(files.saturating_sub(1));
+        if key.matches("tab") {
+            (self.chosen, self.top) = (step(self.chosen, 1), 0);
+            return None;
+        }
+        if key.matches("shift+tab") {
+            (self.chosen, self.top) = (step(self.chosen, -1), 0);
+            return None;
+        }
+        let page = isize::try_from(self.room(app).1).unwrap_or(1).max(1);
+        let by = match () {
+            () if key.matches("up") => -1,
+            () if key.matches("down") => 1,
+            () if key.matches("pageup") => -page,
+            () if key.matches("pagedown") => page,
+            () if key.matches("home") => isize::MIN,
+            () if key.matches("end") => isize::MAX,
+            () => return None,
+        };
+        self.top = self.top.saturating_add_signed(by);
+        None
+    }
+
+    /// How many rows the list of files and the change of the file chosen each get, of the page's, but the bar's, the
+    /// notes', the rule's, and the keys'.
+    fn room(&self, app: &App) -> (usize, usize) {
+        let (width, height) = app.size();
+        let notes = self.notes(app, width).len();
+        let files = match &self.state {
+            State::Read(diff) if !diff.files.is_empty() => diff.files.len(),
+            _ => 0,
+        };
+        let rest = usize::from(height).saturating_sub(2 + notes + usize::from(files > 0));
+        // A third of the rest at most, but always the file chosen.
+        let listed = files.min((rest / 3).max(1)).min(rest);
+        (listed, rest - listed)
+    }
+
+    /// Whether the change of a file shows side by side: if asked, and the terminal is wide enough.
+    fn shows_side_by_side(&self, width: u16) -> bool {
+        self.side_by_side && width >= SIDE_BY_SIDE_LEAST
+    }
+
+    /// What the view says under its bar, in lines of the page's width: that the changes are from the commit the
+    /// folder is at now, each bound that cut them, and that a terminal too narrow shows one column.
+    fn notes(&self, app: &App, width: u16) -> Vec<String> {
+        let mut notes = Vec::new();
+        if let State::Read(diff) = &self.state {
+            if let Since::Now(_) = diff.since {
+                notes.push("This thread has no record of the commit it started at, so these are the changes since the commit its folder is at now.".to_owned());
+            }
+            for cut in &diff.cut {
+                notes.push(match cut {
+                    Cut::Long { bytes, every_file: true } => format!(
+                        "The changes are longer than the {} the daemon reads, so those it did not reach show no lines.",
+                        size(*bytes)
+                    ),
+                    Cut::Long { bytes, every_file: false } => format!(
+                        "The changes are longer than the {} the daemon reads, so some files are not listed and those it did not reach show no lines.",
+                        size(*bytes)
+                    ),
+                    Cut::Untracked { listed } => {
+                        format!("Only the first {listed} files Git does not track are listed.")
+                    }
+                });
+            }
+        }
+        if self.side_by_side && width < SIDE_BY_SIDE_LEAST {
+            notes.push(format!("Side by side needs {SIDE_BY_SIDE_LEAST} columns, so this shows one column."));
+        }
+        let room = usize::from(width).saturating_sub(2);
+        let lines: Vec<String> = notes.iter().flat_map(|note| wrapped(app, note, room)).collect();
+        // No more than leaves the change some rows.
+        let most = usize::from(app.size().1).saturating_sub(6) / 2;
+        lines.into_iter().take(most).collect()
+    }
+
+    /// Draws the view as it stands, with the word for the link to the daemon while it is `down`, and the key that
+    /// reads the changes again only while the daemon is `reachable`.
+    pub fn draw(&mut self, app: &App, down: Option<&str>, reachable: bool) {
+        let (width, _) = app.size();
+        let inside = usize::from(width).saturating_sub(2);
+        let (title, status) = match &self.state {
+            State::Reading => ("Changes".to_owned(), "reading".to_owned()),
+            State::Refused(_) => ("Changes".to_owned(), String::new()),
+            State::Read(diff) => {
+                let title = match &diff.since {
+                    Since::Started(commit) => format!("Changes since the thread started, at {}", one_line(app, commit)),
+                    Since::Now(commit) => format!("Changes since {}", one_line(app, commit)),
+                };
+                let files = match diff.files.len() {
+                    1 => "1 file".to_owned(),
+                    files => format!("{files} files"),
+                };
+                (title, files)
+            }
+        };
+        let status = down.map_or(status, str::to_owned);
+        let status = cut_end(app, &status, inside);
+        let room = inside.saturating_sub(columns(app, &status) + usize::from(!status.is_empty()));
+        self.title.set_text(cut_end(app, &title, room));
+        self.status.set_text(status);
+        let notes = self.notes(app, width);
+        self.notes
+            .set_text(notes.join("\n"))
+            .height(u16::try_from(notes.len()).unwrap_or(0))
+            .visible(!notes.is_empty());
+        let keys = [
+            Some("esc back"),
+            Some("tab file"),
+            Some(if self.side_by_side { "s one column" } else { "s side by side" }),
+            Some("↑↓ scroll"),
+            reachable.then_some("r read again"),
+            Some("ctrl+t threads"),
+            Some("ctrl+c quit"),
+        ];
+        let keys: Vec<&str> = keys.into_iter().flatten().collect();
+        self.keys.set_text(fitted(app, &keys, usize::from(width)));
+        let (listed, shown) = self.room(app);
+        self.files.clear();
+        self.rows.clear();
+        let said = match &self.state {
+            State::Reading => Some(("Reading the changes…".to_owned(), self.theme.muted)),
+            State::Refused(why) => Some((shown_reason(app, why), self.theme.error)),
+            State::Read(diff) if diff.files.is_empty() => {
+                let since = match diff.since {
+                    Since::Started(_) => "since the thread started",
+                    Since::Now(_) => "since that commit",
+                };
+                Some((format!("Nothing has changed {since}."), self.theme.muted))
+            }
+            State::Read(_) => None,
+        };
+        if let Some((said, color)) = said {
+            self.rule.visible(false);
+            self.files.height(0);
+            for line in wrapped(app, &said, inside).into_iter().take(shown) {
+                self.rows.add(&Text::new(app, line).fg(color).padding_x(1).wrap(WrapMode::None));
+            }
+            return;
+        }
+        self.draw_files(app, listed);
+        self.rule.visible(true).set_text("─".repeat(usize::from(width)));
+        self.draw_change(app, shown);
+    }
+
+    /// Draws the list of files in `room` rows, from the one that keeps the file chosen in view.
+    fn draw_files(&mut self, app: &App, room: usize) {
+        let State::Read(diff) = &self.state else { return };
+        let inside = usize::from(app.size().0).saturating_sub(2);
+        self.files_top = self.files_top.min(self.chosen).max((self.chosen + 1).saturating_sub(room));
+        self.files.height(u16::try_from(room).unwrap_or(u16::MAX));
+        for (number, file) in diff.files.iter().enumerate().skip(self.files_top).take(room) {
+            let chosen = number == self.chosen;
+            let row = View::new(app).row().padding_x(1).overflow(Overflow::Hidden).height(1);
+            if chosen {
+                row.bg(self.theme.surface);
+            }
+            let counted = counts(file);
+            // The mark, the letter and the gap after it, and a gap before the counts.
+            let room = inside.saturating_sub(4 + columns(app, &counted) + usize::from(!counted.is_empty()));
+            let path = cut_start(app, &path_shown(app, file), room);
+            let mark = Text::new(app, if chosen { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None);
+            let (letter, color) = letter(file.change, &self.theme, &self.colors);
+            row.add(&mark);
+            row.add(&Text::new(app, format!("{letter} ")).fg(color).shrink(0.0).wrap(WrapMode::None));
+            row.add(&Text::new(app, path).grow(1.0).wrap(WrapMode::None));
+            if !counted.is_empty() {
+                row.add(&Text::new(app, format!(" {counted}")).fg(self.theme.muted).shrink(0.0).wrap(WrapMode::None));
+            }
+            self.files.add(&row);
+        }
+    }
+
+    /// Draws the change of the file chosen in `room` rows, from the first shown, laying it out first if it has not
+    /// been for this width and way.
+    fn draw_change(&mut self, app: &App, room: usize) {
+        let State::Read(diff) = &self.state else { return };
+        let Some(file) = diff.files.get(self.chosen) else { return };
+        let width = app.size().0;
+        let side_by_side = self.shows_side_by_side(width);
+        let fresh = self
+            .laid
+            .as_ref()
+            .is_some_and(|laid| (laid.file, laid.width, laid.side_by_side) == (self.chosen, width, side_by_side));
+        if !fresh {
+            self.laid = Some(lay_out(app, file, self.chosen, width, side_by_side));
+        }
+        let laid = self.laid.as_ref().expect("laid out above");
+        self.top = self.top.min(laid.rows.len().saturating_sub(room));
+        for row in laid.rows.iter().skip(self.top).take(room) {
+            self.rows.add(&self.drawn(app, laid, row));
+        }
+    }
+
+    /// The widget that shows `row` of `laid`.
+    fn drawn(&self, app: &App, laid: &Laid, row: &Row) -> View {
+        let (theme, colors) = (&self.theme, &self.colors);
+        let line = View::new(app).row().padding_x(1).overflow(Overflow::Hidden).height(1);
+        match row {
+            Row::Whole(text, tone) => {
+                let color = match tone {
+                    Tone::Hunk => theme.accent,
+                    Tone::Said => theme.muted,
+                };
+                line.add(&Text::new(app, text.clone()).fg(color).wrap(WrapMode::None));
+            }
+            Row::Line { old, new, kind, text } => {
+                line.bg(background(*kind, colors));
+                let number = |number: &Option<u32>| match number {
+                    Some(number) => format!("{number:>digits$}", digits = laid.digits),
+                    None => " ".repeat(laid.digits),
+                };
+                let gutter = format!("{} {} ", number(old), number(new));
+                let spans: Vec<Span<'static>> = vec![
+                    gutter.fg(colors.line_number),
+                    sign(*kind, old.is_some() || new.is_some(), colors),
+                    text_span(text, *kind, theme),
+                ];
+                line.add(&Text::new(app, spans).wrap(WrapMode::None));
+            }
+            Row::Pair(left, right) => {
+                let (left_width, right_width) = halves(app.size().0);
+                line.add(&self.pane(app, laid, left.as_ref(), left_width));
+                line.add(&Text::new(app, " │ ").fg(theme.border).shrink(0.0).wrap(WrapMode::None));
+                line.add(&self.pane(app, laid, right.as_ref(), right_width));
+            }
+        }
+        line
+    }
+
+    /// The widget that shows one side of a row side by side, `width` columns wide: `half` of a line, or nothing.
+    fn pane(&self, app: &App, laid: &Laid, half: Option<&Half>, width: usize) -> View {
+        let colors = &self.colors;
+        let pane = View::new(app).row().width(u16::try_from(width).unwrap_or(u16::MAX)).overflow(Overflow::Hidden);
+        if let Some(Half { number, kind, text }) = half {
+            pane.bg(background(*kind, colors));
+            let shown = match number {
+                Some(number) => format!("{number:>digits$} ", digits = laid.digits),
+                None => " ".repeat(laid.digits + 1),
+            };
+            let spans: Vec<Span<'static>> = vec![
+                shown.fg(colors.line_number),
+                sign(*kind, number.is_some(), colors),
+                text_span(text, *kind, &self.theme),
+            ];
+            pane.add(&Text::new(app, spans).wrap(WrapMode::None));
+        }
+        pane
+    }
+}
+
+/// The columns of the left and the right side of a row side by side, on a page `width` columns wide: all inside its
+/// margins but the three that part them.
+fn halves(width: u16) -> (usize, usize) {
+    let inside = usize::from(width).saturating_sub(5);
+    (inside / 2, inside - inside / 2)
+}
+
+/// `bytes` as a size the user reads.
+fn size(bytes: u64) -> String {
+    match bytes {
+        bytes if bytes >= 1024 * 1024 && bytes % (1024 * 1024) == 0 => format!("{} MiB", bytes / (1024 * 1024)),
+        bytes if bytes >= 1024 && bytes % 1024 == 0 => format!("{} KiB", bytes / 1024),
+        bytes => format!("{bytes} bytes"),
+    }
+}
+
+/// How `file`'s lines changed, as its row in the list of files says it: how many it gained and lost, or that it is
+/// binary; or nothing where that is not known.
+fn counts(file: &FileDiff) -> String {
+    match (&file.lines, &file.contents) {
+        (Some(lines), _) => format!("+{} -{}", lines.added, lines.removed),
+        (None, Contents::Binary) => "binary".to_owned(),
+        (None, _) => String::new(),
+    }
+}
+
+/// `file`'s path, as one line, after the path it had for a file Git takes as renamed or copied.
+fn path_shown(app: &App, file: &FileDiff) -> String {
+    match &file.from {
+        Some(from) => format!("{} → {}", one_line(app, from), one_line(app, &file.path)),
+        None => one_line(app, &file.path),
+    }
+}
+
+/// The letter for `change`, as Git's own short status names it, and its color.
+fn letter(change: Change, theme: &Theme, colors: &DiffColors) -> (&'static str, Color) {
+    match change {
+        Change::Added => ("A", colors.added_sign),
+        Change::Deleted => ("D", colors.removed_sign),
+        Change::Modified => ("M", theme.warning),
+        Change::Renamed => ("R", theme.accent),
+        Change::Copied => ("C", theme.accent),
+        Change::TypeChanged => ("T", theme.warning),
+        Change::Unmerged => ("U", theme.error),
+        Change::Untracked => ("?", colors.added_sign),
+    }
+}
+
+fn background(kind: Kind, colors: &DiffColors) -> Color {
+    match kind {
+        Kind::Added => colors.added_bg,
+        Kind::Removed => colors.removed_bg,
+        Kind::Context | Kind::Note => colors.context_bg,
+    }
+}
+
+/// The sign of a line of `kind`, on its first piece, or the space in its place.
+fn sign(kind: Kind, first: bool, colors: &DiffColors) -> Span<'static> {
+    match (kind, first) {
+        (Kind::Added, true) => "+ ".fg(colors.added_sign),
+        (Kind::Removed, true) => "- ".fg(colors.removed_sign),
+        _ => "  ".into(),
+    }
+}
+
+fn text_span(text: &str, kind: Kind, theme: &Theme) -> Span<'static> {
+    match kind {
+        Kind::Note => text.to_owned().fg(theme.muted),
+        _ => text.to_owned().into(),
+    }
+}
+
+/// What is said of a file whose change shows no lines, if its change does not show.
+fn said(file: &FileDiff) -> Option<String> {
+    Some(match &file.contents {
+        Contents::Hunks(hunks) if !hunks.is_empty() => return None,
+        Contents::Hunks(_) => match (&file.from, file.change) {
+            (Some(from), Change::Renamed) => format!("Renamed from {from}, with no line changed."),
+            (Some(from), _) => format!("Copied from {from}, with no line changed."),
+            (None, Change::Added | Change::Untracked) => "An empty file.".to_owned(),
+            (None, Change::Deleted) => "An empty file, deleted.".to_owned(),
+            (None, _) => "No line changed: only how Git keeps the file did.".to_owned(),
+        },
+        Contents::Binary => "A binary file, whose contents do not show.".to_owned(),
+        Contents::TooLarge => "Its change is longer than the daemon shows of one file.".to_owned(),
+        Contents::Repository => "A repository of its own, whose files do not show.".to_owned(),
+        Contents::Unread => "Not read: the changes are longer than the daemon reads.".to_owned(),
+        Contents::Unreadable => "The daemon may not read it.".to_owned(),
+    })
+}
+
+/// The rows of `file`'s change, the `number` in its list, for a page `width` columns wide, side by side if asked.
+fn lay_out(app: &App, file: &FileDiff, number: usize, width: u16, side_by_side: bool) -> Laid {
+    let inside = usize::from(width).saturating_sub(2);
+    let laid = |digits, rows| Laid { file: number, width, side_by_side, digits, rows };
+    if let Some(said) = said(file) {
+        let rows = wrapped(app, &said, inside).into_iter().map(|line| Row::Whole(line, Tone::Said)).collect();
+        return laid(1, rows);
+    }
+    let Contents::Hunks(hunks) = &file.contents else { unreachable!("only hunks have nothing said of them") };
+    let hunked = hunked(hunks);
+    let digits = digits(&hunked);
+    let mut rows = Vec::new();
+    if side_by_side {
+        let (left, right) = halves(width);
+        // The number, a space, the sign, and a space.
+        let text = |side: usize| side.saturating_sub(digits + 3);
+        pair_rows(app, &hunked, inside, (text(left), text(right)), &mut rows);
+    } else {
+        // Two numbers, a space after each, the sign, and a space.
+        let room = inside.saturating_sub(2 * digits + 4);
+        let (mut old, mut new) = (0, 0);
+        for line in &hunked {
+            match line {
+                Hunked::Header { old: from, new: to, text } => {
+                    (old, new) = (*from, *to);
+                    rows.extend(
+                        broken(app, &printable(text), inside).into_iter().map(|piece| Row::Whole(piece, Tone::Hunk)),
+                    );
+                }
+                Hunked::Line(kind, text) => {
+                    let numbers = match kind {
+                        Kind::Context => (Some(old), Some(new)),
+                        Kind::Added => (None, Some(new)),
+                        Kind::Removed => (Some(old), None),
+                        Kind::Note => (None, None),
+                    };
+                    old += u32::from(matches!(kind, Kind::Context | Kind::Removed));
+                    new += u32::from(matches!(kind, Kind::Context | Kind::Added));
+                    for (piece, text) in broken(app, &printable(text), room).into_iter().enumerate() {
+                        let (old, new) = if piece == 0 { numbers } else { (None, None) };
+                        rows.push(Row::Line { old, new, kind: *kind, text });
+                    }
+                }
+            }
+        }
+    }
+    laid(digits, rows)
+}
+
+/// A line on one side of a change side by side, with its number on that side, if it has one.
+#[derive(Clone, Copy)]
+struct Side<'a> {
+    number: Option<u32>,
+    kind: Kind,
+    text: &'a str,
+}
+
+/// The rows of `hunked` side by side, in `inside` columns, with `room` columns of text on the left and on the
+/// right: each context line on both sides, each line removed on the left beside each line added in its place on the
+/// right, and each line broken to fit, beside as many rows as the other side's takes.
+fn pair_rows(app: &App, hunked: &[Hunked], inside: usize, room: (usize, usize), rows: &mut Vec<Row>) {
+    let (mut old, mut new) = (0, 0);
+    // The lines removed and added since the last line on both sides, which pair up once the next comes.
+    let (mut removed, mut added): (Vec<Side>, Vec<Side>) = (Vec::new(), Vec::new());
+    let flush = |removed: &mut Vec<Side>, added: &mut Vec<Side>, rows: &mut Vec<Row>| {
+        for at in 0..removed.len().max(added.len()) {
+            pair(app, removed.get(at).copied(), added.get(at).copied(), room, rows);
+        }
+        removed.clear();
+        added.clear();
+    };
+    for line in hunked {
+        match *line {
+            Hunked::Header { old: from, new: to, text } => {
+                flush(&mut removed, &mut added, rows);
+                (old, new) = (from, to);
+                let pieces = broken(app, &printable(text), inside);
+                rows.extend(pieces.into_iter().map(|piece| Row::Whole(piece, Tone::Hunk)));
+            }
+            Hunked::Line(Kind::Removed, text) => {
+                if !added.is_empty() {
+                    flush(&mut removed, &mut added, rows);
+                }
+                removed.push(Side { number: Some(old), kind: Kind::Removed, text });
+                old += 1;
+            }
+            Hunked::Line(Kind::Added, text) => {
+                added.push(Side { number: Some(new), kind: Kind::Added, text });
+                new += 1;
+            }
+            // Of the line before it, on its side, or on both after a line on both.
+            Hunked::Line(Kind::Note, text) => {
+                let note = Side { number: None, kind: Kind::Note, text };
+                match (removed.is_empty(), added.is_empty()) {
+                    (_, false) => added.push(note),
+                    (false, true) => removed.push(note),
+                    (true, true) => pair(app, Some(note), Some(note), room, rows),
+                }
+            }
+            Hunked::Line(Kind::Context, text) => {
+                flush(&mut removed, &mut added, rows);
+                let side = |number| Some(Side { number: Some(number), kind: Kind::Context, text });
+                pair(app, side(old), side(new), room, rows);
+                old += 1;
+                new += 1;
+            }
+        }
+    }
+    flush(&mut removed, &mut added, rows);
+}
+
+/// The rows of a `left` and a `right` line side by side, each broken to its side's `room`, the side with fewer pieces
+/// left empty beside the other's.
+fn pair(app: &App, left: Option<Side>, right: Option<Side>, room: (usize, usize), rows: &mut Vec<Row>) {
+    let pieces = |side: Option<Side>, room: usize| -> Vec<Half> {
+        let Some(Side { number, kind, text }) = side else { return Vec::new() };
+        let pieces = broken(app, &printable(text), room).into_iter().enumerate();
+        pieces.map(|(at, text)| Half { number: number.filter(|_| at == 0), kind, text }).collect()
+    };
+    let (mut left, mut right) = (pieces(left, room.0).into_iter(), pieces(right, room.1).into_iter());
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => break,
+            (one, other) => rows.push(Row::Pair(one, other)),
+        }
+    }
+}
+
+/// The lines of `hunks`, as Git writes them in a unified diff.
+fn hunked(hunks: &str) -> Vec<Hunked<'_>> {
+    hunks
+        .split_inclusive('\n')
+        .map(|line| line.strip_suffix('\n').unwrap_or(line))
+        .map(|line| match line.as_bytes().first() {
+            Some(b'@') => {
+                let number = |mark: char| {
+                    let from = line.find(mark)? + 1;
+                    let digits = line[from..].split(|char: char| !char.is_ascii_digit()).next()?;
+                    digits.parse().ok()
+                };
+                Hunked::Header { old: number('-').unwrap_or(0), new: number('+').unwrap_or(0), text: line }
+            }
+            Some(b'+') => Hunked::Line(Kind::Added, &line[1..]),
+            Some(b'-') => Hunked::Line(Kind::Removed, &line[1..]),
+            Some(b'\\') => Hunked::Line(Kind::Note, line),
+            Some(_) => Hunked::Line(Kind::Context, &line[1..]),
+            None => Hunked::Line(Kind::Context, ""),
+        })
+        .collect()
+}
+
+/// The digits of the longest line number of `hunked`, and never fewer than one.
+fn digits(hunked: &[Hunked]) -> usize {
+    let (mut most, mut old, mut new) = (1, 0, 0);
+    for line in hunked {
+        let numbered = match line {
+            Hunked::Header { old: from, new: to, .. } => {
+                (old, new) = (*from, *to);
+                continue;
+            }
+            Hunked::Line(Kind::Context, _) => (Some(&mut old), Some(&mut new)),
+            Hunked::Line(Kind::Removed, _) => (Some(&mut old), None),
+            Hunked::Line(Kind::Added, _) => (None, Some(&mut new)),
+            Hunked::Line(Kind::Note, _) => (None, None),
+        };
+        for number in [numbered.0, numbered.1].into_iter().flatten() {
+            most = most.max(*number);
+            *number += 1;
+        }
+    }
+    most.to_string().len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::*;
+    use nullcode_protocol::{ClientMessage, DaemonMessage, Lines};
+    use opentui::testing::TestApp;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn file(path: &str, change: Change, lines: Option<(u64, u64)>, contents: Contents) -> FileDiff {
+        let lines = lines.map(|(added, removed)| Lines { added, removed });
+        FileDiff { path: path.to_owned(), from: None, change, lines, contents }
+    }
+
+    fn hunks(text: &str) -> Contents {
+        Contents::Hunks(text.to_owned())
+    }
+
+    const LIB: &str = "@@ -1,4 +1,5 @@\n use std::io;\n-fn main() {}\n+fn main() {\n+    run();\n+}\n \n fn run() {}\n";
+
+    /// Changes of three files: one changed, one new that Git does not track, and a picture.
+    fn changed() -> Diff {
+        Diff {
+            since: Since::Started("abc1234".to_owned()),
+            files: vec![
+                file("crates/daemon/src/lib.rs", Change::Modified, Some((3, 1)), hunks(LIB)),
+                file("notes.txt", Change::Untracked, Some((2, 0)), hunks("@@ -0,0 +1,2 @@\n+one\n+two\n")),
+                file("logo.png", Change::Added, None, Contents::Binary),
+            ],
+            cut: vec![],
+        }
+    }
+
+    /// A screen `width` by `height` showing [`earlier`], on which ctrl+o was pressed and the daemon answered `said`.
+    fn shown(width: u16, height: u16, said: Result<Diff, &str>) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+        let (app, sent) = showing(width, height, earlier());
+        app.press("ctrl+o");
+        let answer = match said {
+            Ok(diff) => DaemonMessage::Diff { thread: THREAD, diff },
+            Err(reason) => DaemonMessage::NoDiff { thread: THREAD, reason: reason.to_owned() },
+        };
+        app.proxy().send(answer).unwrap();
+        settled(&app);
+        (app, sent)
+    }
+
+    /// ctrl+o asks the daemon what changed and shows it in the thread's place, being read until the daemon answers;
+    /// Esc, or ctrl+o again, gives the thread back as it was, with what was typed for it.
+    #[test]
+    fn ctrl_o_shows_what_changed_in_the_threads_place_and_esc_gives_the_thread_back() {
+        let (app, sent) = showing(100, 24, earlier());
+        app.type_text("Half typed");
+        settled(&app);
+        app.press("ctrl+o");
+        let reading = settled(&app);
+        app.proxy().send(DaemonMessage::Diff { thread: THREAD, diff: changed() }).unwrap();
+        let read = settled(&app);
+        app.press("escape");
+        let back = settled(&app);
+        app.press("ctrl+o");
+        app.press("ctrl+o");
+        let again = settled(&app);
+
+        assert_eq!(sent.borrow()[..], [ClientMessage::Diff { thread: THREAD }, ClientMessage::Diff { thread: THREAD }]);
+        assert_eq!(rows(&reading)[..2], ["Changes reading", "Reading the changes…"], "{reading}");
+        assert_eq!(rows(&read)[0], "Changes since the thread started, at abc1234 3 files", "{read}");
+        assert!(back.contains("Earlier answer") && back.contains("Half typed"), "{back}");
+        assert!(again.contains("Earlier answer") && again.contains("Half typed"), "{again}");
+    }
+
+    /// The changes show at 100 columns as the files that changed, with their counts, above the change of the first,
+    /// in one column, each line with its numbers before and after; s shows it side by side, the lines removed beside
+    /// those added in their place, and Tab chooses the next file.
+    #[test]
+    fn the_changes_show_in_one_column_or_side_by_side_and_tab_chooses_the_next_file() {
+        let (app, _) = shown(100, 24, Ok(changed()));
+        let one_column = settled(&app);
+        app.press("s");
+        let side_by_side = settled(&app);
+        app.press("tab");
+        let next = settled(&app);
+        app.press("tab");
+        app.press("tab");
+        let last = settled(&app);
+
+        let rule = "─".repeat(100);
+        let expected = [
+            "Changes since the thread started, at abc1234 3 files",
+            "› M crates/daemon/src/lib.rs +3 -1",
+            "? notes.txt +2 -0",
+            "A logo.png binary",
+            &rule,
+            "@@ -1,4 +1,5 @@",
+            "1 1 use std::io;",
+            "2 - fn main() {}",
+            "2 + fn main() {",
+            "3 + run();",
+            "4 + }",
+            "3 5",
+            "4 6 fn run() {}",
+        ];
+        assert_eq!(rows(&one_column)[..13], expected, "{one_column}");
+        assert!(rows(&one_column).last().unwrap().starts_with("esc back · tab file · s side by side"), "{one_column}");
+        let paired = [
+            "@@ -1,4 +1,5 @@",
+            "1 use std::io; │ 1 use std::io;",
+            "2 - fn main() {} │ 2 + fn main() {",
+            "│ 3 + run();",
+            "│ 4 + }",
+            "3 │ 5",
+            "4 fn run() {} │ 6 fn run() {}",
+        ];
+        assert_eq!(rows(&side_by_side)[5..12], paired, "{side_by_side}");
+        assert!(rows(&next).contains(&"› ? notes.txt +2 -0".to_owned()), "{next}");
+        assert!(rows(&next).contains(&"│ 1 + one".to_owned()), "{next}");
+        assert!(rows(&last).contains(&"A binary file, whose contents do not show.".to_owned()), "{last}");
+    }
+
+    /// On a terminal too narrow for two sides, the change shows in one column, and says why, until it is wide enough.
+    #[test]
+    fn a_terminal_too_narrow_for_side_by_side_shows_one_column_and_says_so() {
+        let (app, _) = shown(60, 24, Ok(changed()));
+        app.press("s");
+        let narrow = settled(&app);
+        app.resize(100, 24);
+        let wide = settled(&app);
+
+        assert!(narrow.contains("Side by side needs 80 columns, so this shows one column."), "{narrow}");
+        assert!(rows(&narrow).contains(&"2 - fn main() {}".to_owned()), "{narrow}");
+        assert!(!wide.contains("Side by side needs"), "{wide}");
+        assert!(rows(&wide).contains(&"2 - fn main() {} │ 2 + fn main() {".to_owned()), "{wide}");
+    }
+
+    /// Every line of a change shows as a terminal would leave it, with no escape sequence reaching the terminal and a
+    /// tab as spaces, and a line too long for its row goes on in the rows after it, every column of it shown once.
+    #[test]
+    fn a_line_shows_cleaned_and_a_long_line_goes_on_in_the_rows_after_it() {
+        let long = "#".repeat(150);
+        let hunk = format!("@@ -1 +1,2 @@\n-\x1b[31mred\x1b[0m\tend\n+{long}\n+\x1b]0;title\x07after\n");
+        let diff = Diff {
+            since: Since::Started("abc1234".to_owned()),
+            files: vec![file("a.txt", Change::Modified, Some((2, 1)), hunks(&hunk))],
+            cut: vec![],
+        };
+        let (app, _) = shown(100, 24, Ok(diff));
+        let frame = settled(&app);
+
+        let rows = rows(&frame);
+        assert!(rows.contains(&"1 - red end".to_owned()), "{frame}");
+        assert!(frame.contains("red    end"), "{frame}");
+        assert!(!frame.contains('\x1b') && !frame.contains("title"), "{frame}");
+        let pieces: Vec<&String> = rows.iter().filter(|row| row.contains('#')).collect();
+        assert_eq!(pieces.len(), 2, "{frame}");
+        assert!(pieces[0].starts_with("1 + #") && pieces[1].starts_with('#'), "{frame}");
+        assert_eq!(pieces.iter().map(|row| row.matches('#').count()).sum::<usize>(), 150, "{frame}");
+        assert!(rows.contains(&"2 + after".to_owned()), "{frame}");
+    }
+
+    /// The view says what it cannot show and why: nothing changed, the daemon's reason, a thread with no starting
+    /// commit, and each bound that cut the changes.
+    #[test]
+    fn the_view_says_what_it_cannot_show_and_why() {
+        let nothing = Diff { since: Since::Started("abc1234".to_owned()), files: vec![], cut: vec![] };
+        let (app, _) = shown(100, 24, Ok(nothing));
+        let unchanged = settled(&app);
+        let (app, _) = shown(100, 24, Err("Git finds no repository for the thread's folder: not a git repository"));
+        let refused = settled(&app);
+        let mut cut = changed();
+        cut.since = Since::Now("def5678".to_owned());
+        cut.files[2].contents = Contents::Unread;
+        cut.cut = vec![Cut::Long { bytes: 4 * 1024 * 1024, every_file: true }, Cut::Untracked { listed: 1000 }];
+        let (app, _) = shown(100, 24, Ok(cut));
+        let noted = settled(&app);
+
+        assert_eq!(rows(&unchanged)[1], "Nothing has changed since the thread started.", "{unchanged}");
+        let reason = "Cannot show the changes: Git finds no repository for the thread's folder: not a git repository";
+        assert_eq!(rows(&refused)[1], reason, "{refused}");
+        assert_eq!(rows(&noted)[0], "Changes since def5678 3 files", "{noted}");
+        for said in [
+            "This thread has no record of the commit it started at, so these are the changes since the commit",
+            "The changes are longer than the 4 MiB the daemon reads, so those it did not reach show no lines.",
+            "Only the first 1000 files Git does not track are listed.",
+        ] {
+            assert!(noted.contains(said), "{said:?} is not said:\n{noted}");
+        }
+    }
+
+    /// An answer that comes for another thread, or once the daemon has answered, is not taken; one that will not
+    /// come, as the link drops, is said to be lost, and r reads again once the link is back.
+    #[test]
+    fn only_the_answer_awaited_shows_and_one_the_link_lost_says_so() {
+        let (app, sent) = showing(100, 24, earlier());
+        app.press("ctrl+o");
+        app.proxy().send(DaemonMessage::Diff { thread: nullcode_protocol::ThreadId(9), diff: changed() }).unwrap();
+        let other = settled(&app);
+        app.proxy().send(crate::link::Disconnected { retrying: true, ..dropped() }).unwrap();
+        let lost = settled(&app);
+        app.press("r");
+        let sent_while_down = sent.borrow().len();
+        app.proxy().send(crate::link::Reconnected).unwrap();
+        app.proxy().send(DaemonMessage::Opened { thread: earlier() }).unwrap();
+        let caught_up = settled(&app);
+        app.press("r");
+
+        assert!(other.contains("Reading the changes…"), "{other}");
+        assert!(lost.contains("Cannot show the changes: the link to the daemon dropped before it answered"), "{lost}");
+        assert!(!lost.contains("r read again"), "{lost}");
+        assert_eq!(sent_while_down, 1);
+        assert!(caught_up.contains("r read again"), "{caught_up}");
+        assert_eq!(sent.borrow().last(), Some(&ClientMessage::Diff { thread: THREAD }));
+        assert!(settled(&app).contains("Reading the changes…"));
+    }
+
+    /// A change of thousands of lines draws only the rows that fit, and scrolls by a row, a page, or to either end.
+    #[test]
+    fn a_long_change_draws_only_the_rows_that_fit_and_scrolls() {
+        let lines: String = (1..=5000).map(|line| format!("+line {line}\n")).collect();
+        let diff = Diff {
+            since: Since::Started("abc1234".to_owned()),
+            files: vec![file(
+                "long.txt",
+                Change::Untracked,
+                Some((5000, 0)),
+                hunks(&format!("@@ -0,0 +1,5000 @@\n{lines}")),
+            )],
+            cut: vec![],
+        };
+        let (app, _) = shown(100, 24, Ok(diff));
+        let first = settled(&app);
+        app.press("down");
+        let down = settled(&app);
+        app.press("pagedown");
+        let page = settled(&app);
+        app.press("end");
+        let end = settled(&app);
+        app.press("home");
+        let home = settled(&app);
+
+        let line = |frame: &str, at: usize| rows(frame)[at].clone();
+        assert_eq!(line(&first, 4), "1 + line 1", "{first}");
+        assert_eq!(line(&down, 3), "1 + line 1", "{down}");
+        // A page is the 20 rows the change has, of the terminal's 24.
+        assert_eq!(line(&page, 3), "21 + line 21", "{page}");
+        assert_eq!(rows(&end).iter().rev().nth(1).unwrap(), "5000 + line 5000", "{end}");
+        assert_eq!(home, first);
+    }
+
+    /// Changes of 5,000 lines across `files` files, in each half removed and half added in their place, after ten
+    /// lines that stay.
+    fn five_thousand_lines(files: usize) -> Diff {
+        let each = 5000 / files / 2;
+        let files = (0..files)
+            .map(|number| {
+                let mut hunk = format!("@@ -1,{0} +1,{0} @@ fn measured() {{\n", 10 + each);
+                for line in 0..10 {
+                    hunk += &format!(" let kept_{line} = compute(kept_{line}, \"a line that stays as it was\");\n");
+                }
+                for line in 0..each {
+                    hunk += &format!("-    let value_{line} = old_function(argument_{line}, \"what was there\");\n");
+                }
+                for line in 0..each {
+                    hunk += &format!("+    let value_{line} = new_function(argument_{line}, \"what is there now\");\n");
+                }
+                let (path, lines) =
+                    (format!("crates/measured/src/file_{number:02}.rs"), Some((each as u64, each as u64)));
+                file(&path, Change::Modified, lines, hunks(&hunk))
+            })
+            .collect();
+        Diff { since: Since::Started("abc1234".to_owned()), files, cut: vec![] }
+    }
+
+    /// Measures, rather than checks, how long the changes take to show at 100 by 40: from ctrl+o to the first screen of
+    /// [`five_thousand_lines`], across 50 files and in one, decoded from the line the daemon sends as the link decodes
+    /// it, and each key after that scrolls, chooses a file, or shows the change another way. `bin/measure` runs it, in
+    /// release.
+    #[test]
+    #[ignore = "a measurement, which bin/measure runs"]
+    fn measure_the_time_to_show_and_scroll_the_changes() {
+        for files in [50, 1] {
+            measure_changes(files);
+        }
+    }
+
+    fn measure_changes(files: usize) {
+        use std::time::{Duration, Instant};
+        let (app, _) = showing(100, 40, earlier());
+        let line = nullcode_protocol::encode(&DaemonMessage::Diff { thread: THREAD, diff: five_thousand_lines(files) });
+        let line = String::from_utf8(line).unwrap();
+        let timed = |act: &dyn Fn()| {
+            let start = Instant::now();
+            act();
+            settled(&app);
+            start.elapsed()
+        };
+        let report = |what: &str, mut times: Vec<Duration>| {
+            times.sort();
+            let median = times[times.len() / 2];
+            let worst = times[times.len() - 1];
+            println!("  {what:<40} {:>4} times, median {median:>10.2?}, worst {worst:>10.2?}", times.len());
+        };
+        let mut opening = Vec::new();
+        for _ in 0..20 {
+            opening.push(timed(&|| {
+                app.press("ctrl+o");
+                let message: DaemonMessage = nullcode_protocol::decode(line.trim_end()).unwrap();
+                app.proxy().send(message).unwrap();
+            }));
+            app.press("escape");
+            settled(&app);
+        }
+        app.press("ctrl+o");
+        app.proxy().send(nullcode_protocol::decode::<DaemonMessage>(line.trim_end()).unwrap()).unwrap();
+        settled(&app);
+        let across = if files == 1 { "in one file".to_owned() } else { format!("across {files} files") };
+        println!("The interface, for 5,000 lines changed {across}, an answer of {} bytes:", line.len());
+        report("ctrl+o to the first screen", opening);
+        for (what, key, times) in [
+            ("down, a row", "down", 200),
+            ("page down", "pagedown", 50),
+            ("up, a row", "up", 200),
+            ("end, the last row", "end", 20),
+            ("tab, the next file", "tab", files - 1),
+            ("shift+tab, the file before", "shift+tab", files - 1),
+            ("s, side by side or one column", "s", 20),
+        ] {
+            if times > 0 {
+                report(what, (0..times).map(|_| timed(&|| app.press(key))).collect());
+            }
+        }
+    }
+}
