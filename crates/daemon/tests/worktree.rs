@@ -1059,7 +1059,12 @@ fn a_start_cut_off_by_the_daemon_stopping_takes_away_all_it_made_and_leaves_noth
     let pids = beside.join("pids");
     // Both end too once the test's folder is gone, as when the test fails.
     let waits = format!("while [ -d '{}' ]; do sleep 0.05; done", beside.display());
-    hook(&path, &project, "post-checkout", &format!("({waits}) & echo $! $$ > '{}'; {waits}", pids.display()));
+    hook(
+        &path,
+        &project,
+        "post-checkout",
+        &format!("({waits}) & echo $! $$ > '{0}.part' && mv '{0}.part' '{0}'; {waits}", pids.display()),
+    );
     let run = Run::start(&path, agents());
     let (_client, pids) = run.block_on(async {
         let mut client = Client::join(&path.0).await;

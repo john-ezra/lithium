@@ -1236,15 +1236,15 @@ mod tests {
         std::fs::create_dir_all(&directory.0).unwrap();
         let folder = std::fs::canonicalize(&directory.0).unwrap();
         let (held, holds) = (folder.join("held"), folder.join("holds.sh"));
-        // The program leaves the group, says so once it has, and ends once the test's folder is gone.
+        // The program leaves the group, says so, whole, once it has, and ends once the test's folder is gone.
         let leaves = concat!(
-            r#"setpgrp(0, 0) or die; open(my $held, ">", $ARGV[0]) or die; print $held $$; close $held; "#,
-            "sleep 1 while -d $ARGV[1]"
+            r#"setpgrp(0, 0) or die; open(my $held, ">", "$ARGV[0].part") or die; print $held $$; close $held; "#,
+            r#"rename("$ARGV[0].part", $ARGV[0]) or die; sleep 1 while -d $ARGV[1]"#
         );
         let (held_name, folder_name) = (held.display(), folder.display());
         let script = format!(
             "#!/bin/sh\nperl -e '{leaves}' '{held_name}' '{folder_name}' &\n\
-             while [ ! -s '{held_name}' ]; do sleep 0.01; done\necho said; echo also >&2\n"
+             while [ ! -e '{held_name}' ]; do sleep 0.01; done\necho said; echo also >&2\n"
         );
         std::fs::write(&holds, script).unwrap();
         std::fs::set_permissions(&holds, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
@@ -1294,15 +1294,15 @@ mod tests {
     }
 
     /// A clone named `name` in `beside` of `origin`, made without the contents of any file and with none checked out,
-    /// so that a checkout has Git fetch them, from a remote that writes its process id to `answering` when asked and
-    /// then waits for the test's folder, `beside`, to go, which it does only once the test has ended.
+    /// so that a checkout has Git fetch them, from a remote that writes its process id to `answering` when asked, whole
+    /// or not at all, and then waits for the test's folder, `beside`, to go, which it does only once the test has ended.
     fn partial_clone_never_answered(beside: &Path, origin: &Path, name: &str, answering: &Path) -> PathBuf {
         let url = format!("file://{}", origin.display());
         git(beside, &["clone", "--quiet", "--filter=blob:none", "--no-checkout", &url, name]);
         let clone = beside.join(name);
         let waits = beside.join(format!("{name}-waits.sh"));
         let script = format!(
-            "#!/bin/sh\necho $$ > '{}'\nwhile [ -d '{}' ]; do sleep 0.05; done\n",
+            "#!/bin/sh\necho $$ > '{0}.part' && mv '{0}.part' '{0}'\nwhile [ -d '{1}' ]; do sleep 0.05; done\n",
             answering.display(),
             beside.display()
         );
