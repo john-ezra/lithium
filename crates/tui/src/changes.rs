@@ -201,9 +201,12 @@ impl Changes {
         if key.matches("r") {
             return Some(Asked::Read);
         }
+        // Too narrow for two sides, s would change nothing, so it keeps what was chosen for a wider terminal.
         if key.matches("s") {
-            self.side_by_side = !self.side_by_side;
-            self.top = 0;
+            if app.size().0 >= SIDE_BY_SIDE_LEAST {
+                self.side_by_side = !self.side_by_side;
+                self.top = 0;
+            }
             return None;
         }
         let files = self.files_read();
@@ -320,10 +323,11 @@ impl Changes {
             .height(u16::try_from(notes.len()).unwrap_or(0))
             .visible(!notes.is_empty());
         let files = self.files_read();
+        let other_way = if self.side_by_side { "s one column" } else { "s side by side" };
         let keys = [
             Some("esc back"),
             (files > 1).then_some("tab file"),
-            (files > 0).then_some(if self.side_by_side { "s one column" } else { "s side by side" }),
+            (files > 0 && width >= SIDE_BY_SIDE_LEAST).then_some(other_way),
             (files > 0).then_some("↑↓ scroll"),
             reachable.then_some("r read again"),
             Some("ctrl+t threads"),
@@ -847,17 +851,24 @@ mod tests {
         assert!(rows(&last).contains(&"A binary file, whose contents do not show.".to_owned()), "{last}");
     }
 
-    /// On a terminal too narrow for two sides, the change shows in one column, and says why, until it is wide enough.
+    /// Side by side chosen on a wide terminal shows as one column on one too narrow for it, which says so and offers
+    /// no s, since s would change nothing there, and does nothing; widened again, the terminal shows it side by side.
     #[test]
-    fn a_terminal_too_narrow_for_side_by_side_shows_one_column_and_says_so() {
-        let (app, _) = shown(60, 24, Ok(changed()));
+    fn a_terminal_too_narrow_for_side_by_side_shows_one_column_says_so_and_offers_no_s() {
+        let (app, _) = shown(100, 24, Ok(changed()));
         app.press("s");
+        settled(&app);
+        app.resize(60, 24);
         let narrow = settled(&app);
+        app.press("s");
+        let pressed = settled(&app);
         app.resize(100, 24);
         let wide = settled(&app);
 
         assert!(narrow.contains("Side by side needs 80 columns, so this shows one column."), "{narrow}");
         assert!(rows(&narrow).contains(&"2 - fn main() {}".to_owned()), "{narrow}");
+        assert_eq!(rows(&narrow).last().unwrap(), "esc back · tab file · ↑↓ scroll · r read again", "{narrow}");
+        assert_eq!(pressed, narrow);
         assert!(!wide.contains("Side by side needs"), "{wide}");
         assert!(rows(&wide).contains(&"2 - fn main() {} │ 2 + fn main() {".to_owned()), "{wide}");
     }
