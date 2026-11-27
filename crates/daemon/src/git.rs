@@ -261,21 +261,14 @@ impl Deadline {
 }
 
 /// What `from` gives, to its end or to the first `most` bytes, and whether it had more than that, which is left
-/// unread.
+/// unread but for one byte.
 async fn read_up_to(from: &mut (impl tokio::io::AsyncRead + Unpin), most: usize) -> io::Result<(Vec<u8>, bool)> {
     let mut kept = Vec::new();
-    let mut chunk = vec![0; 64 * 1024];
-    loop {
-        let read = from.read(&mut chunk).await?;
-        if read == 0 {
-            return Ok((kept, false));
-        }
-        let room = most - kept.len();
-        kept.extend_from_slice(&chunk[..read.min(room)]);
-        if read > room {
-            return Ok((kept, true));
-        }
-    }
+    let past = u64::try_from(most).map_or(u64::MAX, |most| most.saturating_add(1));
+    from.take(past).read_to_end(&mut kept).await?;
+    let more = kept.len() > most;
+    kept.truncate(most);
+    Ok((kept, more))
 }
 
 impl Git {

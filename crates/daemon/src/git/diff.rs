@@ -191,6 +191,9 @@ fn diff_args(commit: &str) -> Vec<&str> {
     vec![
         "-c",
         "core.quotePath=false",
+        // No pager for a diff, which Git would otherwise look for by asking whether its output is a terminal.
+        "-c",
+        "pager.diff=false",
         "diff",
         "--raw",
         "--numstat",
