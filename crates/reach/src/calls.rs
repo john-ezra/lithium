@@ -311,7 +311,12 @@ calls! {
     #[cfg(target_arch = "x86_64")]
     SYS_arch_prctl => Contained;
     // Its own signals.
-    SYS_rt_sigaction | SYS_rt_sigprocmask | SYS_rt_sigreturn | SYS_sigaltstack => Contained;
+    SYS_rt_sigaction | SYS_rt_sigprocmask | SYS_sigaltstack => Contained;
+    // Calls the kernel has the program make as a signal comes, which the program never asks for: returning from a
+    // handler, and resuming a wait that a signal, or the observer's own stop, interrupted. The resumed wait is the
+    // call the program made, which the kernel saved from that call's own arguments, so it takes none and reaches
+    // nothing the first did not.
+    SYS_rt_sigreturn | SYS_restart_syscall => Contained;
     // Descriptors it holds: reading and writing them, syncing them to disk, waiting on them, and making new ones
     // that name nothing, a pipe, an event counter, and a waiting list.
     SYS_read | SYS_write | SYS_writev | SYS_lseek | SYS_close | SYS_fstat | SYS_getdents64 | SYS_fsync
