@@ -930,7 +930,10 @@ mod tests {
 
         let all = "esc back · tab file · s side by side · ↑↓ scroll · r read again · ctrl+t threads · ctrl+c quit";
         assert_eq!(keys(Ok(changed())), all);
-        assert_eq!(keys(Ok(one)), "esc back · s side by side · ↑↓ scroll · r read again · ctrl+t threads · ctrl+c quit");
+        assert_eq!(
+            keys(Ok(one)),
+            "esc back · s side by side · ↑↓ scroll · r read again · ctrl+t threads · ctrl+c quit"
+        );
         assert_eq!(keys(Ok(nothing)), "esc back · r read again · ctrl+t threads · ctrl+c quit");
         assert_eq!(keys(Err("Git cannot tell what changed")), "esc back · r read again · ctrl+t threads · ctrl+c quit");
     }
