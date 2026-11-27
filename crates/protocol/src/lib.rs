@@ -103,8 +103,8 @@ pub enum ClientMessage {
     /// that has ended, or whose turn the user has interrupted, changes nothing.
     Answer { thread: ThreadId, item: ItemId, answer: Answer },
     /// Deletes the thread: its turn, if one runs, ends where it is, its agent is stopped, and its record is removed
-    /// from disk, with every stored content no other thread refers to. The provider's own transcript of it is left
-    /// alone. A send, interrupt, answer, or reply naming a thread the daemon no longer has changes nothing.
+    /// from disk, with every stored content no other thread refers to, or, for any the daemon cannot remove then, at
+    /// its next start. The provider's own transcript of it is left alone. A send, interrupt, answer, or reply naming a thread the daemon no longer has changes nothing.
     Delete { thread: ThreadId },
     /// Replies to the question `question` of the agent's [`ItemKind::Question`] `item`, counting from 0, if the item
     /// is still open when the daemon receives it, the question is the first without a reply, and the reply
@@ -153,11 +153,14 @@ pub enum DaemonMessage {
     Listed {
         thread: ThreadSummary,
     },
-    /// A thread deleted, which leaves the client's list. Nothing more of it comes in the list.
+    /// A thread deleted, which leaves the client's list. Nothing more of it comes in the list. A client that falls too
+    /// far behind the list is sent a whole [`DaemonMessage::List`] in place of the changes it missed, deletions among
+    /// them, so a list must be kept from both, never from this alone.
     Unlisted {
         thread: ThreadId,
     },
-    /// The thread a [`ClientMessage::Delete`] asked to delete, which is gone from disk.
+    /// The thread a [`ClientMessage::Delete`] asked to delete, which is gone from disk, and of which nothing its agent
+    /// started still runs.
     Deleted {
         thread: ThreadId,
     },
