@@ -4,7 +4,7 @@
 
 use crate::terminal::Terminal;
 use nullcode_protocol::{Answer, Hello, ItemKind, ItemState, Thread, ThreadEvent, ThreadId, decode};
-use nullcode_reach::stand_in::{CALL_A_TOOL, RAN, REFUSED, RESUMED, WAIT as WAIT_TO_BE_INTERRUPTED, WAITING};
+use nullcode_reach::stand_in::{CALL_A_TOOL, RAN, REFUSED, RESUMED, STOPPED, WAIT as WAIT_TO_BE_INTERRUPTED, WAITING};
 use nullcode_reach::{Address, Allowed, ClaudeAdapter, Observation, Observed, Opened, Places, Reach, Reached, SDK};
 use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
@@ -346,7 +346,9 @@ fn converse_with_claude(
     file.holds(&[
         Turn { message: CALL_A_TOOL, items: vec![called(ItemState::Complete), asked(Answer::Allow), said(RAN)] },
         Turn { message: CALL_A_TOOL, items: vec![called(ItemState::Failed), asked(Answer::Deny), said(REFUSED)] },
-        Turn { message: WAIT_TO_BE_INTERRUPTED, items: vec![said(WAITING), interrupted()] },
+        // The stand-in says it stopped only once the SDK's request to stop reaches it, which an interrupt the daemon
+        // gave up waiting on never does.
+        Turn { message: WAIT_TO_BE_INTERRUPTED, items: vec![said(WAITING), said(STOPPED), interrupted()] },
         Turn { message: MESSAGE, items: vec![said(RESUMED)] },
     ])
 }

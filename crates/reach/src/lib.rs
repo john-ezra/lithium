@@ -29,9 +29,11 @@ pub mod stand_in {
     pub const CALL_A_TOOL: &str = "Run a command.";
     pub const RAN: &str = "The command ran.";
     pub const REFUSED: &str = "The command was refused.";
-    /// A message the stand-in answers by beginning a reply, [`WAITING`], and then running until it is interrupted.
+    /// A message the stand-in answers by beginning a reply, [`WAITING`], and then running until the SDK asks it to
+    /// stop, when it says [`STOPPED`], which only the request reaching it brings.
     pub const WAIT: &str = "Wait to be interrupted.";
     pub const WAITING: &str = "Waiting to be interrupted.";
+    pub const STOPPED: &str = "Stopped, as the SDK asked.";
     /// What the stand-in replies to any other message, in a session of its own.
     pub const REPLY: &str = "Hello from the stand-in for claude, through the Agent SDK.";
     /// What it replies to any other message in the session it resumed.
