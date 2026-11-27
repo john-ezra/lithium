@@ -1368,9 +1368,12 @@ async fn a_message_is_answered_while_agy_writes_without_pause_between_turns() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     client.send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| thread.waiting.iter().any(|message| message.text == "Second")).await;
+    let second = thread.waiting.iter().find(|message| message.text == "Second").unwrap().id;
     let file = path.state().join("threads").join(format!("{}.jsonl", thread.id.0));
+    let line = format!(r#"{{"type":"handed_over","message":{}}}"#, second.0);
     let handed = async {
-        while !std::fs::read_to_string(&file).unwrap().contains(r#""type":"handed_over""#) {
+        while !std::fs::read_to_string(&file).unwrap().lines().any(|written| written == line) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
