@@ -2,7 +2,7 @@
 //! and judges it against what they are allowed. It is a tool for checking the programs, and neither of them links it.
 //!
 //! [`Observed`] runs a program and records each [`Reach`] it attempts, and which program made it; [`Allowed`] holds
-//! the rules it is judged by, and [`ClaudeAdapter`] the rules of Claude's adapter. All are Linux's alone: on macOS
+//! the rules it is judged by, [`ClaudeAdapter`] the rules of Claude's adapter, and [`Git`] those of the daemon's `git`. All are Linux's alone: on macOS
 //! nothing is observed.
 
 #![cfg(target_os = "linux")]
@@ -10,12 +10,14 @@
 mod adapter;
 mod allowed;
 mod calls;
+mod git;
 mod observe;
 mod reach;
 
 pub use adapter::{ClaudeAdapter, SDK};
 pub use allowed::{Allowed, Breach, Places};
 pub use calls::Held;
+pub use git::Git;
 pub use observe::{Observation, Observed};
 pub use reach::{Address, Named, Opened, Reach, Reached};
 
