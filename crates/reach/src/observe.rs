@@ -653,8 +653,8 @@ fn name(thread: pid_t, call: &str, directory: c_int, path: Vec<u8>) -> Result<Na
             Err(error) => return Err(unread(what(), error)),
         }
     };
-    let (leads_to, links) = walk(thread, &path)
-        .map_err(|unread| unread_link(&unread, format_args!("on the way along the path {call} names")))?;
+    let (leads_to, links) =
+        walk(thread, &path).map_err(|part| unlooked(&part, format_args!("on the way along the path {call} names")))?;
     Ok(Named {
         written: as_seen_by(thread, &path),
         leads_to: as_seen_by(thread, &leads_to),
@@ -694,16 +694,19 @@ fn same_file(first: &Path, second: &Path) -> bool {
     }
 }
 
-/// A link the walk found on the way along a path and could not read, so that where the path leads is unknown.
+/// A part of a path the walk could not look at on the way along it, or a link there it could not read, so that where
+/// the path leads is unknown.
 #[derive(Debug)]
-pub(crate) struct UnreadLink {
+pub(crate) struct Unlooked {
     pub at: PathBuf,
+    /// "part", or "link".
+    pub what: &'static str,
     pub error: io::Error,
 }
 
-/// That the observer could not read the link `unread`, `where` it lay.
-fn unread_link(link: &UnreadLink, place: impl fmt::Display) -> Reach {
-    unread(format!("the link at {} {place}", link.at.display()), &link.error)
+/// That the observer could not look at the `part`, `place`.
+fn unlooked(part: &Unlooked, place: impl fmt::Display) -> Reach {
+    unread(format!("the {} at {} {place}", part.what, part.at.display()), &part.error)
 }
 
 /// The most links the kernel follows in resolving one path.
@@ -711,10 +714,11 @@ const MOST_LINKS: usize = 40;
 
 /// Where the absolute `path` leads, followed from here as the kernel follows it for `thread`, and where each link
 /// read on the way lies. Each `..` goes up from where the walk has got to. The walk ends at the first part that is
-/// missing, past which the kernel goes no further, as it ends at a link it will not follow: one too many, or one in
-/// a process's entry in `/proc` that names no path, as one to a socket does. A link it cannot read leaves where the
-/// path leads unknown, and is what it returns instead.
-pub(crate) fn walk(thread: pid_t, path: &Path) -> Result<(PathBuf, Vec<PathBuf>), UnreadLink> {
+/// missing, or a file where a directory should be, past which the kernel goes no further, as it ends at a link it will
+/// not follow: one too many, or one in a process's entry in `/proc` that names no path, as one to a socket does. A
+/// part it cannot look at for any other reason, or a link it cannot read, leaves where the path leads unknown, and is
+/// what it returns instead.
+pub(crate) fn walk(thread: pid_t, path: &Path) -> Result<(PathBuf, Vec<PathBuf>), Unlooked> {
     let mut at = PathBuf::from("/");
     let mut links = Vec::new();
     let mut rest: Vec<OsString> = parts(path);
@@ -724,14 +728,18 @@ pub(crate) fn walk(thread: pid_t, path: &Path) -> Result<(PathBuf, Vec<PathBuf>)
             continue;
         }
         at = own_entry(thread, at.join(&part));
-        let Ok(metadata) = std::fs::symlink_metadata(&at) else { break };
+        let metadata = match std::fs::symlink_metadata(&at) {
+            Ok(metadata) => metadata,
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => break,
+            Err(error) => return Err(Unlooked { at, what: "part", error }),
+        };
         if !metadata.file_type().is_symlink() {
             continue;
         }
         if links.len() == MOST_LINKS {
             break;
         }
-        let target = std::fs::read_link(&at).map_err(|error| UnreadLink { at: at.clone(), error })?;
+        let target = std::fs::read_link(&at).map_err(|error| Unlooked { at: at.clone(), what: "link", error })?;
         links.push(at.clone());
         if target.is_absolute() {
             at = PathBuf::from("/");

@@ -359,12 +359,13 @@ pub(crate) fn on_the_way_to(path: &Path) -> io::Result<Vec<PathBuf>> {
 
 /// Where `path` leads, followed from here, and the links on the way, or why a link on the way cannot be read.
 fn walked(path: &Path) -> io::Result<(PathBuf, Vec<PathBuf>)> {
-    crate::observe::walk(std::process::id() as libc::pid_t, path).map_err(|unread| {
+    crate::observe::walk(std::process::id() as libc::pid_t, path).map_err(|part| {
         io::Error::other(format!(
-            "cannot read the link at {} on the way to {}: {}",
-            unread.at.display(),
+            "cannot look at the {} at {} on the way to {}: {}",
+            part.what,
+            part.at.display(),
             path.display(),
-            unread.error
+            part.error
         ))
     })
 }

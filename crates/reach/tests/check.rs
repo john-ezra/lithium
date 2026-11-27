@@ -691,6 +691,27 @@ fn a_path_through_a_link_the_observer_cannot_read_fails_the_check_as_unseen() {
     assert!(reported(&breaches, "cannot be seen"), "the path passed: {breaches:#?}");
 }
 
+/// Only a part that is missing, or a file where a directory should be, ends a path the kernel goes no further along;
+/// a part the observer may not look at leaves where the path leads unknown, though every rule allows its name.
+#[test]
+fn a_path_through_a_directory_the_observer_may_not_search_fails_the_check_as_unseen() {
+    use std::os::unix::fs::PermissionsExt;
+    let probed = Probed::new("unsearchable");
+    let locked = probed.places.folder.join("locked");
+    std::fs::create_dir_all(locked.join("inside")).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let barred = std::fs::symlink_metadata(locked.join("inside")).is_err();
+
+    let (reached, breaches) = probed.run(&["look-at", str(&locked.join("inside/file"))]);
+
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(barred, "the test needs a directory it may not search, so not to run as root");
+    let part = format!("the part at {}", locked.join("inside").display());
+    let unseen = |reach: &Reach| matches!(reach, Reach::Unseen { what } if what.contains(&part));
+    assert!(reached.iter().any(unseen), "the path was judged by its name: {reached:#?}");
+    assert!(reported(&breaches, "cannot be seen"), "the path passed: {breaches:#?}");
+}
+
 #[test]
 fn a_call_no_rule_lists_fails_the_check() {
     let probed = Probed::new("unlisted");
