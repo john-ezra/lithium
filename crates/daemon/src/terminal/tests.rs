@@ -68,10 +68,10 @@ impl Watching {
         match event {
             TerminalEvent::Screen { size, screen } => {
                 self.screen = Screen::new(size);
-                self.screen.feed(&screen.0);
+                let _ = self.screen.feed(&screen.0);
                 self.screens += 1;
             }
-            TerminalEvent::Output { bytes } => self.screen.feed(&bytes.0),
+            TerminalEvent::Output { bytes } => drop(self.screen.feed(&bytes.0)),
             TerminalEvent::Resized { size } => self.screen.resize(size),
             TerminalEvent::Ended => self.ended = true,
             TerminalEvent::Failed { reason } => panic!("the terminal failed: {reason}"),

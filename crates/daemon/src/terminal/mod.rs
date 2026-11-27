@@ -458,7 +458,8 @@ enum Taken {
     Closed,
 }
 
-/// Reads what the terminal's programs wrote, up to `buffer`'s length, takes it into the screen, and hands it on.
+/// Reads what the terminal's programs wrote, up to `buffer`'s length, takes it into the screen, and hands on what the
+/// screen gives back of it.
 fn read(shared: &Shared, mut master: &File, buffer: &mut [u8]) -> Taken {
     let (mut filled, mut closed) = (0, false);
     while filled < buffer.len() {
@@ -479,11 +480,14 @@ fn read(shared: &Shared, mut master: &File, buffer: &mut [u8]) -> Taken {
         }
         break;
     }
+    // The one place output leaves the relay, which hands on only what ends where the screen's state does.
     if filled > 0
         && let Stage::Running(live) | Stage::Closing(live) = &mut shared.lock().stage
     {
-        live.screen.feed(&buffer[..filled]);
-        let _ = live.events.send(TerminalEvent::Output { bytes: Bytes::from(&buffer[..filled]) });
+        let handed = live.screen.feed(&buffer[..filled]);
+        if !handed.is_empty() {
+            let _ = live.events.send(TerminalEvent::Output { bytes: Bytes(handed) });
+        }
     }
     match (filled, closed) {
         (_, true) => Taken::Closed,

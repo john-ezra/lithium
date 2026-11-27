@@ -9,6 +9,12 @@
 //! modes are kept beside it, from the sequences it hands on as its own unhandled.
 //!
 //! Only the screens are kept, never lines scrolled off them, so what is kept is bounded by the terminal's size.
+//!
+//! The screen's state, and so its snapshot, ends at the last whole character or sequence written: the emulator holds
+//! the start of one that is yet to end, which shows nothing until it has. What the screen hands on of what it took ends
+//! there too, and it holds back the rest until it ends, so that a client given its snapshot and then what it hands
+//! on is given each character and sequence whole, never the tail of one as text. One scanner reads the bytes for that
+//! and for the character sets, as the emulator's parser does.
 
 use nullcode_protocol::TerminalSize;
 use std::num::NonZeroU16;
@@ -16,10 +22,17 @@ use std::num::NonZeroU16;
 /// The most columns and rows a terminal is given, whatever a client asks, which bounds what its screens keep.
 pub(crate) const LARGEST: TerminalSize = TerminalSize { cols: 512, rows: 256 };
 
+/// The most of a character or sequence yet to end that is held back from what is handed on, beyond which it is handed
+/// on as it stands: more than any but a string that carries data, such as an image, which would otherwise hold back
+/// everything after it for as long as it took to end.
+const HELD_BACK: usize = 64 * 1024;
+
 /// What a terminal shows.
 pub(crate) struct Screen {
     parser: vt100::Parser<Modes>,
     charsets: Charsets,
+    /// What was taken since the last whole character or sequence, which is yet to be handed on.
+    held: Vec<u8>,
 }
 
 impl Screen {
@@ -28,13 +41,17 @@ impl Screen {
         Self {
             parser: vt100::Parser::new_with_callbacks(rows, cols, 0, Modes::default()),
             charsets: Charsets::default(),
+            held: Vec::new(),
         }
     }
 
-    /// Takes in what the terminal's programs wrote.
-    pub(crate) fn feed(&mut self, bytes: &[u8]) {
+    /// Takes in what the terminal's programs wrote, and returns what is to be handed on of it, and of what was held
+    /// back before: all of it up to where the screen's state now ends, or, past [`HELD_BACK`], all of it.
+    pub(crate) fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         let mut translated = Vec::with_capacity(bytes.len());
-        for &byte in bytes {
+        // Where the bytes taken end at a whole character or sequence, counting those held back before.
+        let mut whole = None;
+        for (at, &byte) in bytes.iter().enumerate() {
             match self.charsets.next(byte) {
                 Scanned::Byte(byte) => translated.push(byte),
                 Scanned::Drawn(drawn) => translated.extend_from_slice(drawn.encode_utf8(&mut [0; 4]).as_bytes()),
@@ -46,8 +63,18 @@ impl Screen {
                     *self.parser.callbacks_mut() = Modes::default();
                 }
             }
+            if self.charsets.is_between() {
+                whole = Some(at + 1);
+            }
         }
         self.parser.process(&translated);
+        let mut taken = std::mem::take(&mut self.held);
+        let handed = whole.map_or(0, |whole| taken.len() + whole);
+        taken.extend_from_slice(bytes);
+        if taken.len() - handed <= HELD_BACK {
+            self.held = taken.split_off(handed);
+        }
+        taken
     }
 
     pub(crate) fn resize(&mut self, size: TerminalSize) {
@@ -192,8 +219,9 @@ impl vt100::Callbacks for Modes {
 }
 
 /// Which characters the terminal draws for the letters a program writes, as it chose with designations and shifts:
-/// the main set, G0, or with a shift out, the second, G1, each ASCII or DEC Special Graphics. It reads the bytes as a
-/// terminal does to find the letters that are text, outside every escape sequence.
+/// the main set, G0, or with a shift out, the second, G1, each ASCII or DEC Special Graphics; and where the bytes stand,
+/// within a character or a sequence, or between them. It reads the bytes as the emulator's parser does, `vte`'s
+/// rendering of DEC's own, to find the letters that are text, outside every sequence, and where each sequence ends.
 #[derive(Default)]
 struct Charsets {
     scan: Scan,
@@ -201,22 +229,39 @@ struct Charsets {
     shifted: bool,
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Scan {
+    /// Between characters and sequences.
     #[default]
-    Text,
-    /// After an escape, which ends at its first byte that is not an intermediate one.
+    Ground,
+    /// Within a character of UTF-8, with `left` more bytes to come, the next of them within `next`.
+    Character { left: u8, next: (u8, u8) },
+    /// After an escape, which a byte that is neither intermediate nor control ends.
     Escape,
-    /// After an escape and the intermediate byte that names the set, G0 or G1, that the final byte designates.
-    Designating(usize),
-    /// After an escape and an intermediate byte of another sequence.
-    Intermediate,
+    /// After an escape and its intermediate bytes; with the first naming the set, G0 or G1, that its final byte
+    /// designates, if `designating` it and no other intermediate byte came after.
+    Intermediate { designating: Option<usize> },
     /// A control sequence, which ends at its final byte.
     Control,
-    /// A string, such as a window's title, which ends at a bell or a string terminator.
+    /// A device control string's parameters and intermediate bytes, until its final byte begins its data.
+    DeviceControl(Header),
+    /// A device control string's data, which ends at a string terminator.
+    DeviceData,
+    /// An operating system command, such as a window's title, which ends at a bell or a string terminator.
+    Command,
+    /// Another string, which only a string terminator ends.
     String,
-    /// An escape in a string, which ends the string if a backslash follows.
-    StringEnding,
+}
+
+/// How far a device control string's parameters and intermediate bytes have come.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Header {
+    Entry,
+    Parameters,
+    Intermediates,
+    /// Malformed, with parameters after intermediate bytes, or a private marker after parameters: its data has no
+    /// beginning, and only a string terminator ends it.
+    Ignored,
 }
 
 /// What a byte the charsets read stands for.
@@ -230,40 +275,61 @@ enum Scanned {
 }
 
 impl Charsets {
+    /// Whether the bytes read so far end between characters and sequences.
+    fn is_between(&self) -> bool {
+        self.scan == Scan::Ground
+    }
+
     fn next(&mut self, byte: u8) -> Scanned {
+        // A byte that cannot go on the character before is read as if the character had ended.
+        if let Scan::Character { left, next: (low, high) } = self.scan {
+            if (low..=high).contains(&byte) {
+                self.scan =
+                    if left == 1 { Scan::Ground } else { Scan::Character { left: left - 1, next: (0x80, 0xbf) } };
+                return Scanned::Byte(byte);
+            }
+            self.scan = Scan::Ground;
+        }
         let (next, scanned) = match (self.scan, byte) {
-            (Scan::Text, 0x1b) => (Scan::Escape, Scanned::Byte(byte)),
-            (Scan::Text, 0x0e | 0x0f) => {
+            // Anywhere, an escape begins a sequence, ending any that was under way, and a cancel ends it.
+            (_, 0x1b) => (Scan::Escape, Scanned::Byte(byte)),
+            (_, 0x18 | 0x1a) => (Scan::Ground, Scanned::Byte(byte)),
+            // Control bytes are carried out between and within escapes and control sequences, and passed over in strings.
+            (Scan::Ground | Scan::Escape | Scan::Intermediate { .. } | Scan::Control, 0x0e | 0x0f) => {
                 self.shifted = byte == 0x0e;
-                (Scan::Text, Scanned::Byte(byte))
+                (self.scan, Scanned::Byte(byte))
             }
-            (Scan::Text, 0x5f..=0x7e) if self.graphics[usize::from(self.shifted)] => {
-                (Scan::Text, Scanned::Drawn(SPECIAL_GRAPHICS[usize::from(byte - 0x5f)]))
+            (Scan::Ground, 0x5f..=0x7e) if self.graphics[usize::from(self.shifted)] => {
+                (Scan::Ground, Scanned::Drawn(SPECIAL_GRAPHICS[usize::from(byte - 0x5f)]))
             }
-            (Scan::Text, _) => (Scan::Text, Scanned::Byte(byte)),
-            (Scan::Escape, b'(') => (Scan::Designating(0), Scanned::Byte(byte)),
-            (Scan::Escape, b')') => (Scan::Designating(1), Scanned::Byte(byte)),
+            (Scan::Ground, _) => (character(byte), Scanned::Byte(byte)),
+            (Scan::Character { .. }, _) => unreachable!("a character ends before its next byte is read"),
+            (Scan::Escape, b'(') => (Scan::Intermediate { designating: Some(0) }, Scanned::Byte(byte)),
+            (Scan::Escape, b')') => (Scan::Intermediate { designating: Some(1) }, Scanned::Byte(byte)),
+            (Scan::Escape, 0x20..=0x2f) => (Scan::Intermediate { designating: None }, Scanned::Byte(byte)),
             (Scan::Escape, b'[') => (Scan::Control, Scanned::Byte(byte)),
-            (Scan::Escape, b']' | b'P' | b'_' | b'^' | b'X') => (Scan::String, Scanned::Byte(byte)),
-            (Scan::Escape, 0x20..=0x2f) => (Scan::Intermediate, Scanned::Byte(byte)),
+            (Scan::Escape, b'P') => (Scan::DeviceControl(Header::Entry), Scanned::Byte(byte)),
+            (Scan::Escape, b']') => (Scan::Command, Scanned::Byte(byte)),
+            (Scan::Escape, b'X' | b'^' | b'_') => (Scan::String, Scanned::Byte(byte)),
             (Scan::Escape, b'c') => {
                 *self = Self::default();
-                (Scan::Text, Scanned::Reset)
+                (Scan::Ground, Scanned::Reset)
             }
-            (Scan::Escape, _) => (Scan::Text, Scanned::Byte(byte)),
-            (Scan::Designating(set), _) => {
-                self.graphics[set] = byte == b'0';
-                (Scan::Text, Scanned::Byte(byte))
+            (Scan::Escape, 0x30..=0x7e) => (Scan::Ground, Scanned::Byte(byte)),
+            (Scan::Intermediate { designating }, 0x30..=0x7e) => {
+                if let Some(set) = designating {
+                    self.graphics[set] = byte == b'0';
+                }
+                (Scan::Ground, Scanned::Byte(byte))
             }
-            (Scan::Intermediate, 0x20..=0x2f) => (Scan::Intermediate, Scanned::Byte(byte)),
-            (Scan::Intermediate, _) => (Scan::Text, Scanned::Byte(byte)),
-            (Scan::Control, 0x40..=0x7e) => (Scan::Text, Scanned::Byte(byte)),
-            (Scan::Control, _) => (Scan::Control, Scanned::Byte(byte)),
-            (Scan::String, 0x07) => (Scan::Text, Scanned::Byte(byte)),
-            (Scan::String, 0x1b) => (Scan::StringEnding, Scanned::Byte(byte)),
-            (Scan::String, _) => (Scan::String, Scanned::Byte(byte)),
-            (Scan::StringEnding, b'\\') => (Scan::Text, Scanned::Byte(byte)),
-            (Scan::StringEnding, _) => (Scan::String, Scanned::Byte(byte)),
+            (Scan::Intermediate { .. }, 0x20..=0x2f) => (Scan::Intermediate { designating: None }, Scanned::Byte(byte)),
+            (Scan::Control, 0x40..=0x7e) => (Scan::Ground, Scanned::Byte(byte)),
+            (Scan::DeviceControl(header), _) if header != Header::Ignored => {
+                (Scan::DeviceControl(header).after(byte), Scanned::Byte(byte))
+            }
+            (Scan::DeviceData, 0x9c) | (Scan::Command, 0x07) => (Scan::Ground, Scanned::Byte(byte)),
+            // Any other byte within a sequence goes on with it.
+            (scan, _) => (scan, Scanned::Byte(byte)),
         };
         self.scan = next;
         scanned
@@ -282,6 +348,38 @@ impl Charsets {
     }
 }
 
+impl Scan {
+    /// Where a device control string's header stands once `byte` is read in it.
+    fn after(self, byte: u8) -> Self {
+        let Self::DeviceControl(header) = self else { return self };
+        let header = match (header, byte) {
+            (_, 0x40..=0x7e) => return Self::DeviceData,
+            (Header::Entry | Header::Parameters, 0x20..=0x2f) => Header::Intermediates,
+            (Header::Entry, 0x30..=0x3f) | (Header::Parameters, 0x30..=0x3b) => Header::Parameters,
+            (Header::Parameters, 0x3c..=0x3f) | (Header::Intermediates, 0x30..=0x3f) => Header::Ignored,
+            (header, _) => header,
+        };
+        Self::DeviceControl(header)
+    }
+}
+
+/// Where the bytes stand once `byte` is read between characters and sequences: within a character of UTF-8 it begins,
+/// as Rust reads UTF-8, which `vte` reads with; or between them, after a character or control of one byte, or one that
+/// is no UTF-8 at all.
+fn character(byte: u8) -> Scan {
+    let (left, next) = match byte {
+        0xc2..=0xdf => (1, (0x80, 0xbf)),
+        0xe0 => (2, (0xa0, 0xbf)),
+        0xed => (2, (0x80, 0x9f)),
+        0xe1..=0xef => (2, (0x80, 0xbf)),
+        0xf0 => (3, (0x90, 0xbf)),
+        0xf4 => (3, (0x80, 0x8f)),
+        0xf1..=0xf3 => (3, (0x80, 0xbf)),
+        _ => return Scan::Ground,
+    };
+    Scan::Character { left, next }
+}
+
 /// What DEC Special Graphics draws for each letter from `_` to `~`, as xterm and Ghostty draw it.
 const SPECIAL_GRAPHICS: [char; 32] = [
     '\u{a0}', '◆', '▒', '␉', '␌', '␍', '␊', '°', '±', '␤', '␋', '┘', '┐', '┌', '└', '┼', '⎺', '⎻', '─', '⎼', '⎽', '├',
@@ -296,7 +394,7 @@ mod tests {
 
     fn fed(bytes: &[u8]) -> Screen {
         let mut screen = Screen::new(SIZE);
-        screen.feed(bytes);
+        let _ = screen.feed(bytes);
         screen
     }
 
@@ -373,6 +471,69 @@ mod tests {
         assert_eq!((modes.focus, modes.kitty[0].flags, modes.other_keys), (false, 0, 0));
         assert!(screen.contents().starts_with('q'));
         assert_eq!(screen.snapshot(), fed(b"q").snapshot());
+    }
+
+    /// A client given the snapshot and then what is handed on after it shows what the terminal shows, wherever
+    /// what was written is cut, within a character of UTF-8 or a sequence: what is handed on joins the snapshot at
+    /// a whole one, and all that was written is handed on, in order, once it has ended.
+    #[test]
+    fn what_is_handed_on_after_a_snapshot_joins_it_at_a_whole_character_and_sequence() {
+        let written =
+            "é 中 😀 \x1b[1;31mred\x1b[0m \x1b]0;title\x07\x1b]2;other\x1b\\\x1bP1$qm\x1b\\\x1b(0lqk\x1b(B end"
+                .as_bytes();
+        for cut in 0..=written.len() {
+            let mut screen = Screen::new(SIZE);
+            // Cut once more, a byte on, so that what is held back is taken up again by what does not end it either.
+            let more = (cut + 1).min(written.len());
+            let before = [screen.feed(&written[..cut]), screen.feed(&written[cut..more])].concat();
+            let snapshot = screen.snapshot();
+            let after = screen.feed(&written[more..]);
+
+            let mut client = fed(&snapshot);
+            client.feed(&after);
+            let whole = fed(written);
+            assert_eq!(
+                client.parser.screen().contents_formatted(),
+                whole.parser.screen().contents_formatted(),
+                "{cut}"
+            );
+            assert_eq!([before, after].concat(), written, "{cut}");
+        }
+    }
+
+    /// What is held back of a sequence yet to end is bounded: past the bound it is handed on as it stands.
+    #[test]
+    fn what_is_held_back_of_a_sequence_yet_to_end_is_bounded() {
+        let mut screen = Screen::new(SIZE);
+
+        let started = screen.feed(b"text\x1b]52;c;");
+        let data = screen.feed(&vec![b'A'; HELD_BACK]);
+
+        assert_eq!(started, b"text");
+        assert_eq!(data.len(), "\x1b]52;c;".len() + HELD_BACK);
+        assert_eq!(screen.feed(b"\x07after"), b"\x07after");
+    }
+
+    /// The sets go on after sequences that end as the emulator ends them: a control sequence that an escape cut
+    /// short, a string that ends at an escape after an escape, and an operating system command that a bell ends; but
+    /// not after a bell in any other string, which goes on, and in which a shift is no shift.
+    #[test]
+    fn the_sets_go_on_after_each_sequence_as_the_emulator_ends_it() {
+        // G0 drawing lines, and G1 drawing lines but only once shifted to.
+        let (first, second) = (&b"\x1b(0"[..], &b"\x1b)0"[..]);
+        for (sets, sequence, drawn) in [
+            (first, &b"\x1b[1\x1b[mq"[..], "─"),
+            (first, b"\x1b]0;title\x1b\x1b\\q", "─"),
+            (second, b"\x1b]0;title\x07\x0eq", "─"),
+            (second, b"\x1bPx\x07\x0e\x1b\\q", "q"),
+            (second, b"\x1b_x\x07\x0e\x1b\\q", "q"),
+            (second, b"\x1b^x\x07\x0e\x1b\\q", "q"),
+            (second, b"\x1bXx\x07\x0e\x1b\\q", "q"),
+        ] {
+            let screen = fed(&[sets, sequence].concat());
+
+            assert_eq!(screen.contents(), drawn, "{}", sequence.escape_ascii());
+        }
     }
 
     /// Only the screens are kept: lines scrolled off them are gone, so what a terminal keeps, and its snapshot, stays
