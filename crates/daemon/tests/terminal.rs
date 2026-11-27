@@ -96,6 +96,31 @@ fn shows_line(line: &str) -> impl Fn(&Shown) -> bool {
     move |shown: &Shown| shown.contents().lines().any(|shown| shown == line)
 }
 
+/// Whether the process `pid` runs, as `/proc` says on Linux, where one that has exited and is yet to be reaped does not.
+#[cfg(target_os = "linux")]
+fn runs(pid: libc::pid_t) -> bool {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let state = stat.rsplit_once(')').and_then(|(_, after)| after.split_whitespace().next());
+    state.is_some_and(|state| !matches!(state, "Z" | "X"))
+}
+
+/// Whether the process `pid` is there to take a signal, as the daemon itself asks on macOS of what is in a session,
+/// so that one it found gone as it ended a terminal is gone here too.
+#[cfg(not(target_os = "linux"))]
+fn runs(pid: libc::pid_t) -> bool {
+    // SAFETY: a signal of 0 is never sent; kill takes integers and touches no memory.
+    unsafe { libc::kill(pid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) }
+}
+
+/// What makes a client that reads nothing fall behind a terminal, on any system, then `then`: at once more than its
+/// socket and the messages that may wait for it hold, which leaves the daemon waiting on it, and then more lines
+/// than a terminal keeps for a follower, each written on its own, and so each a message of its own however fast the
+/// terminal is read.
+fn falling_behind(then: &str) -> String {
+    let lines = "i=0; while [ $i -lt 200 ]; do echo \"line $i\"; sleep 0.01; i=$((i+1)); done";
+    format!("yes | head -c 1000000; {lines}; {then}\r")
+}
+
 async fn type_in(client: &mut Client, thread: ThreadId, text: &str) {
     client.send(ClientMessage::TerminalInput { thread, bytes: Bytes::from(text.as_bytes()), reply: false }).await;
 }
@@ -159,7 +184,7 @@ fn a_client_behind_under_focus_reporting_takes_nothing_of_the_terminal_another_d
         let mut behind = Shown::new(thread.id);
         behind.until(&mut other, |shown| shown.screens == 1).await;
 
-        type_in(&mut driver, thread.id, "printf '\\033[?1004h'; yes | head -c 4000000; echo flooded.\r").await;
+        type_in(&mut driver, thread.id, &format!("printf '\\033[?1004h'; {}", falling_behind("echo flooded."))).await;
         shown.until(&mut driver, shows_line("flooded.")).await;
         behind.until(&mut other, |shown| shows_line("flooded.")(shown)).await;
         assert!(behind.screens > 1, "the client behind was sent every byte, never the terminal as it stands");
@@ -237,28 +262,21 @@ fn deleting_a_thread_ends_its_terminal_and_everything_in_it_before_the_deletion_
         follower.send(ClientMessage::OpenTerminal { thread: thread.id, size: SIZE, following: 1 }).await;
         let mut shown = Shown::new(thread.id);
         shown.until(&mut follower, |shown| shown.screens == 1 && shown.running == Some(true)).await;
-        type_in(&mut follower, thread.id, "(trap '' HUP; exec sleep 600) & echo \"job $!.\"\r").await;
+        type_in(&mut follower, thread.id, "(trap '' HUP; exec sleep 600) & printf 'job %s.\\n' $!\r").await;
         let job = |shown: &Shown| {
             let contents = shown.contents();
             let job = contents.lines().find_map(|line| line.strip_prefix("job ")?.strip_suffix('.'));
             job.and_then(|job| job.parse::<libc::pid_t>().ok())
         };
         shown.until(&mut follower, |shown| job(shown).is_some()).await;
-        #[cfg(target_os = "linux")]
         let job = job(&shown).unwrap();
 
         let mut deleting = Client::join(&path.0).await;
         deleting.send(ClientMessage::Delete { thread: thread.id }).await;
         let answer = deleting.message().await;
-        #[cfg(target_os = "linux")]
-        let job_ran = {
-            let stat = std::fs::read_to_string(format!("/proc/{job}/stat")).unwrap_or_default();
-            let state = stat.rsplit_once(')').and_then(|(_, after)| after.split_whitespace().next());
-            state.is_some_and(|state| !matches!(state, "Z" | "X"))
-        };
+        let job_ran = runs(job);
 
         assert_eq!(answer, Some(DaemonMessage::Deleted { thread: thread.id, ended: true }));
-        #[cfg(target_os = "linux")]
         assert!(!job_ran, "a job in the terminal ran on after its thread's deletion was answered");
         let mut gone = false;
         while !(gone && shown.ended) {
@@ -347,15 +365,22 @@ fn a_client_that_falls_behind_a_terminal_is_sent_it_as_it_stands() {
         let mut shown = Shown::new(thread.id);
         shown.until(&mut client, |shown| shown.screens == 1).await;
 
-        type_in(&mut client, thread.id, "yes | head -c 20000000; echo done.\r").await;
-        // Reading nothing while the output comes, the client falls behind.
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        // Another client watches the terminal, so that this one reads nothing until all of the output has come.
+        let mut watcher = Client::join(&path.0).await;
+        watcher.open(thread.id).await;
+        let terminal = shown.terminal.unwrap();
+        watcher.send(ClientMessage::FollowTerminal { thread: thread.id, terminal, size: SIZE, following: 1 }).await;
+        let mut watched = Shown::new(thread.id);
+        watched.until(&mut watcher, |shown| shown.screens == 1).await;
+
+        type_in(&mut client, thread.id, &falling_behind("echo done.")).await;
+        watched.until(&mut watcher, shows_line("done.")).await;
 
         shown.until(&mut client, shows_line("done.")).await;
         assert!(shown.screens > 1, "the client was sent every byte, never the terminal as it stands");
         let last = shown.contents();
         let before: Vec<&str> = last.lines().take_while(|&line| line != "done.").collect();
-        assert!(before.len() > 5 && before.iter().rev().take(5).all(|&line| line == "y"), "{last}");
+        assert_eq!(before.last(), Some(&"line 199"), "{last}");
     });
     run.stop();
 }
@@ -626,7 +651,7 @@ fn a_shell_starts_with_every_signal_at_its_default_however_the_daemon_was_starte
     });
     let thread = client.thread(&folder);
     client.send(&ClientMessage::OpenTerminal { thread, size: SIZE, following: 1 });
-    let typed = Bytes::from(&b"sleep 600 & echo \"job $!.\"\r"[..]);
+    let typed = Bytes::from(&b"sleep 600 & printf 'job %s.\\n' $!\r"[..]);
     client.send(&ClientMessage::TerminalInput { thread, bytes: typed, reply: false });
     let mut shown = [Shown::new(thread)];
     let job = |shown: &Shown| {

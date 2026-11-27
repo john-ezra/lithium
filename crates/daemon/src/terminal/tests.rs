@@ -177,8 +177,9 @@ async fn a_shell_that_exits_ends_its_terminal() {
     assert_eq!((after.next().await, after.next().await), (ended, None));
 }
 
-/// A follower that has fallen behind as the shell exits is handed the terminal as it stood at the end, once, and
-/// then that it ended; and the terminal then holds nothing of what it showed for anyone.
+/// A follower that has fallen behind as the shell exits, having taken none of what was sent it, is handed the terminal
+/// as it stood at the end, once, in place of all it missed, and then that it ended; and the terminal then holds
+/// nothing of what it showed for anyone.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_follower_behind_as_the_shell_exits_is_handed_its_last_screen_once_then_that_it_ended() {
     let scratch = Scratch::new();
@@ -188,7 +189,8 @@ async fn a_follower_behind_as_the_shell_exits_is_handed_its_last_screen_once_the
     let (_behind, mut behind) = terminal.open(SIZE);
     assert!(matches!(behind.next().await, Some(TerminalEvent::Screen { .. })));
 
-    following.type_in(b"yes | head -c 4000000; echo last.; exit\r", false);
+    // Held, taking nothing, until the terminal has ended.
+    following.type_in(b"echo first.; echo last.; exit\r", false);
     let waited = Instant::now();
     while terminal.ended().is_none() {
         assert!(waited.elapsed() < HUNG, "the shell never exited");
