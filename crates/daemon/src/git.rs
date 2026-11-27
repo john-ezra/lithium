@@ -793,6 +793,9 @@ impl Git {
         for variable in REPOSITORY_VARIABLES.iter().chain(&PATHSPEC_VARIABLES).chain(&WORKINGS).chain(&[ASKS_WITH]) {
             command.env_remove(variable);
         }
+        if held {
+            command.envs(diff::HELD_REPOSITORY);
+        }
         let inherited: Vec<OsString> = match &self.environment {
             Some(environment) => environment.iter().map(|(name, _)| name.clone()).collect(),
             None => std::env::vars_os().map(|(name, _)| name).collect(),

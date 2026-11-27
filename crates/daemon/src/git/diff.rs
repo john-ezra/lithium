@@ -24,8 +24,9 @@
 //! - A submodule is told by the commit it is at, so that nothing is run in it; what changed in its own files is not.
 //! - All but finding the top of the repository is read in the top as the daemon holds it open, opened once Git has
 //!   named it: as a folder, through no link at its last part, and without waiting, should a pipe be there by then.
-//!   Every other `git` starts in that open folder, and the daemon reads the files Git does not track from it, so they
-//!   are read from the very folder Git listed them in, whatever its path names by then.
+//!   Every other `git` starts in that open folder, told the repository is the one whose `.git` is there and looking
+//!   for none above it, as [`HELD_REPOSITORY`] says, and the daemon reads the files Git does not track from it, so
+//!   they are read from the very folder Git listed them in, whatever its path names by then.
 //! - Of the files Git does not track, Git only lists those it does not ignore. The daemon reads each itself, reached
 //!   from the top it holds through folders alone, never a link, and only if it is a file: a link is shown by where it
 //!   points, as Git shows one, and a repository within, which Git names as a folder, is not read.
@@ -40,7 +41,10 @@
 //! the daemon opens it, as one moved into its place; the diff is then of that folder, all of it read in it, or refused
 //! if it is not the top of a repository. And a file Git listed may change, or another be moved to its path, before the
 //! daemon reads it, as any file may while it is read; what is read is then what is at that path below the top, never
-//! anything outside it, and it may be a file Git ignores.
+//! anything outside it, and it may be a file Git ignores. The `.git` in the top, and what it names by path, a linked
+//! worktree's folder of the repository's, and the stores of objects it borrows, are found anew by each `git`: another
+//! put in its place between two of them is read by the next, which may be another repository's. Only a repository
+//! whose `.git` is in its top has a diff, so one whose settings name its work tree from elsewhere does not.
 
 use super::{Git, PRINTED, Purpose, refused};
 use crate::child::group::Written;
@@ -471,6 +475,12 @@ impl<'a> Reader<'a> {
 /// The settings that have Git do with one thread what it would start more for where a setting turns them off: compare
 /// the files of a large index, and read an index written so that threads can.
 pub(super) const SINGLE_THREADED: [&str; 2] = ["core.preloadIndex=false", "index.threads=1"];
+
+/// What each `git` of a diff started in the top the daemon holds is given in its environment, in place of looking for
+/// a repository upward from there: the repository is the one whose `.git` is in that top, a folder or a file naming
+/// one as a linked worktree's does, and the top is its work tree, whatever its settings say of one. Without it, Git
+/// would find the repository around the top, should the top's own `.git` go away; with it, Git refuses.
+pub(super) const HELD_REPOSITORY: [(&str, &str); 2] = [("GIT_DIR", ".git"), ("GIT_WORK_TREE", ".")];
 
 /// How a child tries to start a process: [`try_a_start`], but in a test.
 type Try = fn() -> io::Result<Tried>;
@@ -1019,6 +1029,28 @@ pub(super) mod tests {
             top,
             &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--quiet", "-m", "First"],
         );
+    }
+
+    /// Once the daemon holds the top of a repository inside another, at the same commit, each `git` of the diff reads
+    /// the repository at the top it holds and looks for no other: with the inner one's own metadata moved away, the
+    /// diff is refused, and never told from the repository around it.
+    #[tokio::test]
+    async fn a_diff_reads_only_the_repository_at_the_top_it_holds() {
+        let directory = TestDirectory::new();
+        std::fs::create_dir_all(&directory.0).unwrap();
+        let outer = std::fs::canonicalize(&directory.0).unwrap().join("outer");
+        repository(&outer);
+        let inner = outer.join("inner");
+        run_git(&outer, &["clone", "--quiet", outer.to_str().unwrap(), inner.to_str().unwrap()]);
+        std::fs::write(inner.join("README.md"), "A project, changed within\n").unwrap();
+        let git = Git::with_settings("/dev/null");
+
+        let reader = Reader::new(&git, &inner, Deadline::after(DIFF_LIMIT)).await.unwrap();
+        std::fs::rename(inner.join(".git"), directory.0.join("aside")).unwrap();
+        let since = reader.since(None).await;
+
+        let said = "Git cannot tell which commit to tell what changed from: not a git repository: '.git'";
+        assert_eq!(since.err().as_deref(), Some(said));
     }
 
     /// The folder Git lists the files it does not track in is the one the daemon reads them from, though another is
