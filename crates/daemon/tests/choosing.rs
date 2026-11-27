@@ -5,7 +5,7 @@
 mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
-use nullcode_protocol::{Choosable, ClientMessage, Offer, Part, Pick, Stands, Thread};
+use nullcode_protocol::{Choosable, ClientMessage, DaemonMessage, Offer, Part, Pick, Stands, Thread, ThreadEvent};
 use nullcoded::{Adapter, Agents, Claude, TestAgent};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -35,14 +35,34 @@ const LAST: &str = "Stop after this.";
 /// stopped but whose end the daemon has yet to see.
 const LINGER: &str = "Stop reading after this.";
 
+/// A message whose turn Claude says it runs in the default mode during, whatever mode it was in, as Claude does when
+/// it leaves a mode by itself.
+const LOWERED: &str = "Leave the mode in this turn.";
+
+/// A message the stand-in begins a turn for, and then neither ends that turn nor reads anything more, an interrupt
+/// included, as an adapter that has stopped answering does.
+const UNSTOPPABLE: &str = "Begin and never end.";
+
+/// A message the stand-in writes nothing for, and after which it reads nothing more, an interrupt included.
+const STUCK: &str = "Say nothing.";
+
+/// A message the stand-in takes up only after a turn of its own, begun as the message reaches it, which runs until
+/// [`Stand::gate`] is notified.
+const OVERTAKEN: &str = "Wait behind a turn of Claude's own.";
+
 /// What a mark the stand-in writes beside what the daemon asks for looks like, which must reach no one.
 const MARK: &str = "MARK-7Q";
+
+/// What the thread says of a change Claude refused, which is Null Code's and never Claude's.
+const CHANGE_REFUSED: &str = "Claude Code refused the change, so what Claude runs on is as it was.";
 
 /// How a stand-in behaves, and what each of its adapters was sent, in order, as they were sent.
 #[derive(Clone, Default)]
 struct Stand {
     /// The models and modes it refuses, as Claude Code refuses a change.
     refuses: Vec<&'static str>,
+    /// The models it refuses the first time each is asked for, once [`Stand::gate`] is notified.
+    refuses_once: Arc<Mutex<Vec<&'static str>>>,
     /// The mode it says is in force whatever mode is asked, if any.
     in_force: Option<&'static str>,
     /// Whether it writes, beside each model, what it says of the account it is signed in to.
@@ -96,7 +116,8 @@ impl Stand {
                 Ok(result) => json!({"type": "call_result", "id": line["id"], "result": result}),
                 Err(message) => json!({"type": "call_error", "id": line["id"], "message": message}),
             };
-            let refused = |asked: &str| format!("Claude Code refuses {asked}.");
+            // What the SDK's error might say, which may name the account, and so must reach no one.
+            let refused = |asked: &str| format!("{MARK}: {asked} is not on the plan of {MARK}@example.com.");
             let written = match line["type"].as_str() {
                 None => {
                     // The options, which start it.
@@ -123,7 +144,16 @@ impl Stand {
                 }
                 Some("set_model") => {
                     let asked = line["model"].as_str().unwrap();
-                    let result = match self.refuses.contains(&asked) {
+                    let once = {
+                        let mut once = self.refuses_once.lock().unwrap();
+                        let refusing = once.contains(&asked);
+                        once.retain(|model| *model != asked);
+                        refusing
+                    };
+                    if once {
+                        self.gate.notified().await;
+                    }
+                    let result = match once || self.refuses.contains(&asked) {
                         true => Err(refused(asked)),
                         false => {
                             model = resolve(asked);
@@ -146,11 +176,33 @@ impl Stand {
                 Some("user") => {
                     let (text, uuid) = (line["message"]["content"].as_str().unwrap(), &line["uuid"]);
                     let init = json!({"type": "system", "subtype": "init", "session_id": "s",
-                        "claude_code_version": CLAUDE_CODE, "model": model, "permissionMode": mode,
-                        "user_message_uuids": [uuid]});
-                    write(&mut output, &[init]).await;
+                        "claude_code_version": CLAUDE_CODE, "model": model, "permissionMode": mode});
+                    if text == STUCK {
+                        return std::future::pending().await;
+                    }
+                    if text == OVERTAKEN {
+                        let message = json!({"id": "Mine", "content": [{"type": "text", "text": "Mine"}]});
+                        let reply = json!({"type": "assistant", "parent_tool_use_id": null, "message": message});
+                        write(&mut output, &[init.clone(), reply]).await;
+                        self.gate.notified().await;
+                        let result = json!({"type": "result", "subtype": "success", "is_error": false,
+                            "result": "Mine", "origin": {"kind": "task-notification"}});
+                        write(&mut output, &[result]).await;
+                    }
+                    let mut taking = init;
+                    taking["user_message_uuids"] = json!([uuid]);
+                    write(&mut output, &[taking]).await;
+                    if text == UNSTOPPABLE {
+                        return std::future::pending().await;
+                    }
                     if text == HELD {
                         self.gate.notified().await;
+                    }
+                    if text == LOWERED {
+                        mode = "default".to_owned();
+                        let status = json!({"type": "system", "subtype": "status", "status": "requesting",
+                            "permissionMode": mode});
+                        write(&mut output, &[status]).await;
                     }
                     let said = format!("Answered on {model} in {mode}.");
                     let message = json!({"id": text, "content": [{"type": "text", "text": said}]});
@@ -317,9 +369,10 @@ async fn the_mode_in_force_is_the_one_claude_says_even_where_it_is_not_the_one_a
     assert_eq!(mode(&thread), Some("default"), "the mode asked was shown as in force");
 }
 
-/// A change Claude refuses says why, in Claude's words, and what the thread runs on is as it was.
+/// A change Claude refuses is said in Null Code's words, which say what is still in force, and changes nothing; what
+/// Claude said of why, which may name the account, reaches no client and is not written to the thread's file.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_change_claude_refuses_says_why_in_its_words_and_changes_nothing() {
+async fn a_change_claude_refuses_is_said_in_null_codes_words_and_nothing_of_why_reaches_anyone() {
     let (path, stand) = (SocketPath::new(), Stand { refuses: vec!["sonnet", "plan"], ..Stand::default() });
     client::start_daemon(&path, stand.agents());
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
@@ -329,12 +382,63 @@ async fn a_change_claude_refuses_says_why_in_its_words_and_changes_nothing() {
     choose(&mut client, &mut thread, Part::Model, "sonnet", |stands| matches!(stands, Stands::Refused { .. })).await;
     choose(&mut client, &mut thread, Part::Mode, "plan", |stands| matches!(stands, Stands::Refused { .. })).await;
     exchange(&mut client, &mut thread, "Second").await;
+    let mut again = Client::join(&path.0).await;
+    let opened = again.open(thread.id).await;
 
-    let refused = |reason: &str| Stands::Refused { reason: reason.to_owned() };
-    assert_eq!(stands(&thread, Part::Model), Some(&refused("Claude Code refuses sonnet.")));
-    assert_eq!(stands(&thread, Part::Mode), Some(&refused("Claude Code refuses plan.")));
+    let refused = Stands::Refused { reason: CHANGE_REFUSED.to_owned() };
+    assert_eq!((stands(&thread, Part::Model), stands(&thread, Part::Mode)), (Some(&refused), Some(&refused)));
     assert_eq!((model(&thread), mode(&thread)), (Some("claude-opus-5"), Some("default")));
     assert_eq!(stand.sent().len(), 1);
+    for shown in [&thread, &opened] {
+        let shown = format!("{shown:?}");
+        assert!(!shown.contains(MARK), "{shown}");
+    }
+    for file in std::fs::read_dir(path.state().join("threads")).unwrap() {
+        let held = std::fs::read_to_string(file.unwrap().path()).unwrap();
+        assert!(!held.contains(MARK), "{held}");
+    }
+}
+
+/// A refusal answers only the change it was asked for: the same model chosen again while Claude is refusing it as
+/// asked before is not refused by that, and is set in its turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_answers_only_its_own_change_and_not_the_same_choice_made_again() {
+    let (path, stand) =
+        (SocketPath::new(), Stand { refuses_once: Arc::new(Mutex::new(vec!["sonnet"])), ..Stand::default() });
+    client::start_daemon(&path, stand.agents());
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    offered(&mut client, &mut thread).await;
+    choose(&mut client, &mut thread, Part::Model, "sonnet", |stands| *stands == Stands::Waiting).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while stand.calls("set_model").is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "the model was never set");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let again =
+        ClientMessage::Choose { thread: thread.id, part: Part::Model, choice: "sonnet".to_owned(), confirmed: false };
+    client.send(again).await;
+    // The pick made again is told as the first was, as one that waits.
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), client.message()).await.expect("the pick was not told") {
+            Some(DaemonMessage::Event { event: event @ ThreadEvent::Picked { .. }, .. }) => break thread.apply(&event),
+            Some(DaemonMessage::Event { event, .. }) => thread.apply(&event),
+            other => panic!("expected an event, got {other:?}"),
+        }
+    }
+    stand.gate.notify_one();
+    let set_twice = |stand: &Stand| stand.calls("set_model").len() == 2;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !set_twice(&stand) {
+        assert!(tokio::time::Instant::now() < deadline, "the model chosen again was never set");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    quiet(&mut client, &mut thread).await;
+    let before = stands(&thread, Part::Model).cloned();
+    exchange(&mut client, &mut thread, "After").await;
+
+    assert_eq!(before, Some(Stands::Waiting), "the choice made again was refused by the refusal of the first");
+    assert_eq!((model(&thread), stands(&thread, Part::Model)), (Some("claude-sonnet-5"), Some(&Stands::Taken)));
 }
 
 /// A change made while a turn runs is not set until the turn ends, and is set before the next message reaches Claude.
@@ -569,6 +673,226 @@ async fn what_claude_says_beside_what_the_daemon_asks_for_reaches_no_one() {
         let held = std::fs::read_to_string(file.unwrap().path()).unwrap();
         assert!(!held.contains(MARK), "{held}");
     }
+}
+
+/// The adapters started so far, each as the mode it was started in and whether it was given leave to skip the checks.
+fn started_in(stand: &Stand) -> Vec<(Value, Value)> {
+    let skipping = |options: &Value| options.get("allowDangerouslySkipPermissions").cloned().unwrap_or(Value::Null);
+    stand.sent().iter().map(|adapter| (adapter[0]["permissionMode"].clone(), skipping(&adapter[0]))).collect()
+}
+
+/// Reads `thread`'s events, applying each, until none comes for a while.
+async fn quiet(client: &mut Client, thread: &mut Thread) {
+    while let Ok(message) = tokio::time::timeout(Duration::from_millis(100), client.message()).await {
+        match message {
+            Some(DaemonMessage::Event { thread: id, event }) if id == thread.id => thread.apply(&event),
+            other => panic!("expected an event of thread {:?}, got {other:?}", thread.id),
+        }
+    }
+}
+
+/// Waits until `count` adapters have been started, and then reads until the thread is quiet.
+async fn adapters(client: &mut Client, thread: &mut Thread, stand: &Stand, count: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while stand.sent().len() < count {
+        assert!(tokio::time::Instant::now() < deadline, "only {} adapters started", stand.sent().len());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    quiet(client, thread).await;
+}
+
+/// A Claude started while bypassing permissions waits, to ask what Claude offers, starts in that mode, and the thread
+/// never says meanwhile that it runs in a mode that asks more; a milder mode chosen then is not set on it but starts
+/// the next, without leave to skip the checks, which the one started with it does not outlive the mode by.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claude_started_bypassing_permissions_to_ask_what_it_offers_is_never_said_to_ask_more_and_ends_with_it() {
+    let (path, stand) = (SocketPath::new(), Stand::default());
+    client::start_daemon(&path, stand.agents());
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    offered(&mut client, &mut thread).await;
+    exchange(&mut client, &mut thread, "First").await;
+    choose(&mut client, &mut thread, Part::Mode, "bypassPermissions", |stands| *stands == Stands::Waiting).await;
+    adapters(&mut client, &mut thread, &stand, 1).await;
+
+    client.send(ClientMessage::Choices { thread: thread.id }).await;
+    adapters(&mut client, &mut thread, &stand, 2).await;
+    let asking = (mode(&thread).map(str::to_owned), stands(&thread, Part::Mode).cloned());
+    choose(&mut client, &mut thread, Part::Mode, "plan", |stands| *stands == Stands::Waiting).await;
+    quiet(&mut client, &mut thread).await;
+    let picked = (mode(&thread).map(str::to_owned), stands(&thread, Part::Mode).cloned());
+    exchange(&mut client, &mut thread, "After").await;
+
+    assert_eq!(asking, (None, Some(Stands::Waiting)), "said to run in a mode other than the one it started in");
+    assert_eq!(picked, (None, Some(Stands::Waiting)), "plan was taken by a Claude started bypassing permissions");
+    let started =
+        [(json!("default"), Value::Null), (json!("bypassPermissions"), json!(true)), (json!("plan"), Value::Null)];
+    assert_eq!(started_in(&stand), started);
+    assert!(stand.calls("set_permission_mode").is_empty());
+    assert_eq!((mode(&thread), stands(&thread, Part::Mode)), (Some("plan"), Some(&Stands::Taken)));
+}
+
+/// Interrupts the turn that answers the message `text`, and reads until it has ended, as it does once the daemon
+/// stops waiting for an adapter that does not stop.
+async fn interrupt_unheeded(client: &mut Client, thread: &mut Thread, text: &str) {
+    let sent = |thread: &Thread| {
+        let waiting = thread.waiting.iter().find(|message| message.text == text).map(|message| message.id);
+        waiting.or_else(|| thread.items.iter().find(|item| item.text == text).map(|item| item.id))
+    };
+    until(client, thread, "the message sent", |thread| sent(thread).is_some()).await;
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: sent(thread).unwrap() }).await;
+    let ended = |thread: &Thread| thread.running_turn.is_none() && thread.waiting.is_empty();
+    let following = client.follow_until(thread, |thread| {
+        ended(thread) && thread.items.last().is_some_and(|item| item.kind == nullcode_protocol::ItemKind::Interruption)
+    });
+    tokio::time::timeout(Duration::from_secs(15), following).await.expect("the interrupted turn never ended");
+}
+
+/// Bypassing permissions lasts as long as the Claude that took it however that Claude ends, as one the daemon stops
+/// waiting for after an interrupt does, whether it had said it runs in the mode or not: the mode has lapsed, the
+/// thread says what the next Claude starts in, and that starts so, without leave to skip the checks.
+#[tokio::test(flavor = "multi_thread")]
+async fn bypassing_permissions_lapses_with_a_claude_that_did_not_stop_when_interrupted() {
+    for (text, said) in [(UNSTOPPABLE, Some(Stands::Taken)), (STUCK, Some(Stands::Waiting))] {
+        let (path, stand) = (SocketPath::new(), Stand::default());
+        client::start_daemon(&path, stand.agents());
+        let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+        offered(&mut client, &mut thread).await;
+        choose(&mut client, &mut thread, Part::Mode, "bypassPermissions", |stands| *stands == Stands::Waiting).await;
+        client.send(ClientMessage::Send { thread: thread.id, text: text.to_owned() }).await;
+        adapters(&mut client, &mut thread, &stand, 2).await;
+        let running = stands(&thread, Part::Mode).cloned();
+
+        interrupt_unheeded(&mut client, &mut thread, text).await;
+        let after = (mode(&thread).map(str::to_owned), stands(&thread, Part::Mode).cloned());
+        exchange(&mut client, &mut thread, "After").await;
+
+        assert_eq!(running, said, "when the message is {text:?}");
+        assert_eq!(after, (Some("default".to_owned()), Some(Stands::Lapsed)), "when the message is {text:?}");
+        assert_eq!(started_in(&stand)[2], (json!("default"), Value::Null), "when the message is {text:?}");
+        assert_eq!(mode(&thread), Some("default"));
+    }
+}
+
+/// While Claude holds a message it has yet to take up, as it does through a turn of its own begun as the message
+/// reached it, nothing chosen meanwhile reaches it, of either part: the message's turn runs as it was, and only once
+/// it has ended is the model set, which the thread takes only once Claude says it runs on it, and the next Claude
+/// starts bypassing permissions.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_waits_behind_a_message_claude_holds_through_a_turn_of_its_own() {
+    let (path, stand) = (SocketPath::new(), Stand::default());
+    client::start_daemon(&path, stand.agents());
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    offered(&mut client, &mut thread).await;
+    client.send(ClientMessage::Send { thread: thread.id, text: OVERTAKEN.to_owned() }).await;
+    let woke = |thread: &Thread| thread.items.iter().any(|item| item.text == "Mine");
+    until(&mut client, &mut thread, "Claude's own turn", woke).await;
+
+    choose(&mut client, &mut thread, Part::Model, "sonnet", |stands| *stands == Stands::Waiting).await;
+    choose(&mut client, &mut thread, Part::Mode, "bypassPermissions", |stands| *stands == Stands::Waiting).await;
+    stand.gate.notify_one();
+    let answered = |thread: &Thread| {
+        thread.items.iter().any(|item| item.text == "Answered on claude-opus-5 in default.")
+            && thread.running_turn.is_none()
+    };
+    until(&mut client, &mut thread, "the message answered", answered).await;
+    quiet(&mut client, &mut thread).await;
+    let between = stands(&thread, Part::Model).cloned();
+    exchange(&mut client, &mut thread, "After").await;
+
+    let sent = stand.sent();
+    let kinds: Vec<&str> = sent[0].iter().map(|line| line["type"].as_str().unwrap_or("options")).collect();
+    assert_eq!(kinds, ["options", "supported_models", "user", "set_model"]);
+    assert_eq!(between, Some(Stands::Waiting), "the model was taken before Claude said it ran on it");
+    assert_eq!(
+        (&sent[1][0]["model"], &sent[1][0]["allowDangerouslySkipPermissions"]),
+        (&json!("sonnet"), &json!(true))
+    );
+    assert_eq!(thread.items.last().unwrap().text, "Answered on claude-sonnet-5 in bypassPermissions.");
+    assert_eq!(
+        (stands(&thread, Part::Model), stands(&thread, Part::Mode)),
+        (Some(&Stands::Taken), Some(&Stands::Taken))
+    );
+}
+
+/// Runs `before` on a thread on Claude, stops the daemon, and starts another, which sends a message on the thread and
+/// returns what that message's Claude was started with and what the thread then says of it, opened and answered.
+fn across_a_restart(
+    stand: Stand,
+    before: impl AsyncFnOnce(&mut Client, &mut Thread, &Stand),
+) -> (Value, Thread, Thread) {
+    let path = SocketPath::new();
+    let run = Run::start(&path, stand.agents());
+    let id = run.block_on(async {
+        let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+        before(&mut client, &mut thread, &stand).await;
+        thread.id
+    });
+    assert!(run.stop());
+
+    let again = Stand::default();
+    let run = Run::start(&path, again.agents());
+    let after = run.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        let mut thread = client.open(id).await;
+        let opened = thread.clone();
+        exchange(&mut client, &mut thread, "After").await;
+        (again.sent()[0][0].clone(), opened, thread)
+    });
+    assert!(run.stop());
+    after
+}
+
+/// What the thread runs on is kept apart from what became of the user's last pick: a mode that lapsed, after the
+/// daemon stopped, leaves the thread in the mode taken before it, which the row says beside the lapse, and the next
+/// Claude starts in that.
+#[test]
+fn a_mode_that_lapsed_leaves_the_thread_in_the_mode_taken_before_it_through_a_restart() {
+    let (options, opened, after) = across_a_restart(Stand::default(), async |client, thread, _| {
+        offered(client, thread).await;
+        choose(client, thread, Part::Mode, "acceptEdits", |stands| *stands == Stands::Taken).await;
+        choose(client, thread, Part::Mode, "bypassPermissions", |stands| *stands == Stands::Waiting).await;
+        exchange(client, thread, "Skip them").await;
+        assert_eq!(stands(thread, Part::Mode), Some(&Stands::Taken));
+    });
+
+    assert_eq!((mode(&opened), stands(&opened, Part::Mode)), (Some("accept edits"), Some(&Stands::Lapsed)));
+    assert_eq!(
+        (&options["permissionMode"], options.get("allowDangerouslySkipPermissions")),
+        (&json!("acceptEdits"), None)
+    );
+    assert_eq!(mode(&after), Some("accept edits"));
+}
+
+/// A model refused leaves the thread on the model taken before it, after the daemon has stopped too.
+#[test]
+fn a_model_refused_leaves_the_thread_on_the_model_taken_before_it_through_a_restart() {
+    let stand = Stand { refuses: vec!["default"], ..Stand::default() };
+    let (options, opened, after) = across_a_restart(stand, async |client, thread, _| {
+        offered(client, thread).await;
+        choose(client, thread, Part::Model, "sonnet", |stands| *stands == Stands::Waiting).await;
+        exchange(client, thread, "First").await;
+        choose(client, thread, Part::Model, "default", |stands| matches!(stands, Stands::Refused { .. })).await;
+    });
+
+    assert_eq!(model(&opened), Some("claude-sonnet-5"));
+    assert_eq!(options["model"], "sonnet");
+    assert_eq!(model(&after), Some("claude-sonnet-5"));
+}
+
+/// A mode Claude says it left by itself is left: what the thread runs on follows what Claude said, so the next Claude,
+/// after the daemon has stopped, does not start in the mode the user chose before.
+#[test]
+fn a_mode_claude_left_by_itself_is_not_put_back_by_a_restart() {
+    let (options, opened, after) = across_a_restart(Stand::default(), async |client, thread, _| {
+        offered(client, thread).await;
+        choose(client, thread, Part::Mode, "acceptEdits", |stands| *stands == Stands::Taken).await;
+        exchange(client, thread, LOWERED).await;
+        assert_eq!(mode(thread), Some("default"));
+    });
+
+    assert_eq!(mode(&opened), Some("default"));
+    assert_eq!(options["permissionMode"], "default");
+    assert_eq!(mode(&after), Some("default"));
 }
 
 /// A daemon whose `test` agent replies at once.

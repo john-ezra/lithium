@@ -1,6 +1,6 @@
 use super::open_files::OpenFiles;
-use super::{Change, HandedOver, Kept};
-use nullcode_protocol::{ItemId, ThreadEvent, encode};
+use super::{Change, HandedOver, Kept, RanOn};
+use nullcode_protocol::{Choosable, ItemId, Part, ThreadEvent, encode};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
@@ -208,6 +208,19 @@ impl Journal {
         }
         open.end_run();
         open.pending.extend(encode(&Change::Kept(Kept { kept: kept.to_owned() })));
+        catch_up(&Arc::downgrade(&self.0), &mut open);
+        true
+    }
+
+    /// Records that the thread runs on `choice` of the `part`, in its place among the changes. Returns false, recording
+    /// nothing, once the store has closed. Must be called inside a Tokio runtime.
+    pub(crate) fn run_on(&self, part: Part, choice: &Choosable) -> bool {
+        let mut open = lock(&self.0);
+        if open.closed {
+            return false;
+        }
+        open.end_run();
+        open.pending.extend(encode(&Change::RanOn(RanOn { part, choice: choice.clone() })));
         catch_up(&Arc::downgrade(&self.0), &mut open);
         true
     }
@@ -568,7 +581,10 @@ pub(super) mod tests {
         let file = Arc::new(Failing { file, faults, synced: synced.clone() });
         let (thread, kept) = (Thread::new(ThreadId(id), "test", "/"), None);
         let file = ThreadFile { path, file, file_id, length: whole, whole };
-        (store.resume(LoadedThread { thread, next_item: 0, kept, handed: None, file }), synced)
+        (
+            store.resume(LoadedThread { thread, next_item: 0, kept, handed: None, runs_on: Default::default(), file }),
+            synced,
+        )
     }
 
     /// The changes of one exchange whose items start at `first`, the reply streamed in `pieces`.

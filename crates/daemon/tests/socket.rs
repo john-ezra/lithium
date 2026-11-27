@@ -1043,7 +1043,7 @@ impl Agent for Waking {
     fn wake(&mut self) -> WakeFuture<'_> {
         Box::pin(async {
             self.bell.notified().await;
-            nullcoded::Woke::Turn("The bell rang.".to_owned())
+            "The bell rang.".to_owned()
         })
     }
 }

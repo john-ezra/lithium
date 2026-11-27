@@ -38,32 +38,30 @@ pub trait Agent: Send + 'static {
     fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a>;
 
     /// Waits, between turns, until the agent starts a turn by itself, as it may when a background task of its own
-    /// finishes, and returns why, in words for the user, which open that turn in the conversation; the thread then
-    /// hands the turn to [`Self::run_turn`] as [`Start::Woke`]. Or until a program the agent ran has stopped, between
-    /// turns or in the turn before, which it says once for each program. The thread drops the future whenever a
-    /// message is to be answered first, or a choice handed over, so dropping it must lose nothing. An agent that
-    /// panics here is not asked again until it has taken a turn. By default an agent never starts a turn by itself.
+    /// finishes, and returns why, in words for the user, which open that turn in the conversation. The thread then
+    /// hands the turn to [`Self::run_turn`] as [`Start::Woke`]. The thread drops the future whenever a message is to
+    /// be answered first, so dropping it must lose nothing. An agent that panics here is not asked again until it has
+    /// taken a turn. By default an agent never starts a turn by itself.
     fn wake(&mut self) -> WakeFuture<'_> {
         Box::pin(std::future::pending())
     }
 
-    /// What the user may choose for the agent of `thread` to run on now, as its provider's program lists it, asked
-    /// between turns because a client asked. By default an agent offers nothing.
-    fn offer(&mut self, _thread: ThreadId) -> OfferFuture<'_> {
+    /// What the user may choose for the agent to run on now, as its provider's program lists it, asked between turns
+    /// because a client asked. An agent that starts a program to ask starts it through `between`, as
+    /// [`Between::start_program`] says. By default an agent offers nothing.
+    fn offer<'a>(&'a mut self, _between: &'a mut Between) -> OfferFuture<'a> {
         Box::pin(std::future::ready(Offer::Unavailable { reason: NOT_OFFERED.to_owned() }))
     }
 
-    /// Has the agent run on `choice` for the `part` from the next turn on, a choice its last [`Self::offer`] held,
-    /// handed over between turns. What it runs on is what its program says, through `settling`, now or in a turn to
-    /// come; until then the choice waits. A program that refuses it says why through `settling`. A choice that
-    /// [skips permission checks](Choosable::skips_checks) must last no longer than the program that takes it, which
-    /// nothing but such a choice may start in it, and the agent must say when that program stops, by
-    /// [`Self::wake`], or by [`Turn::program_stopped`] if a turn finds it stopped first. It is called again, with no
-    /// program running, for each choice that waits or was taken as the daemon loads the thread, but for one that skips
-    /// checks, which has lapsed then; the agent must ask its provider nothing then, as the daemon asks nothing as it
-    /// starts.
-    fn choose<'a>(&'a mut self, _part: Part, _choice: &'a Choosable, settling: &'a mut Settling) -> ChooseFuture<'a> {
-        settling.refuse(NOT_OFFERED.to_owned());
+    /// Has the [`Program`] the agent runs now take `choice` for the `part`, a choice its last [`Self::offer`] held,
+    /// handed over between turns, and only while that program runs and holds nothing of the user's yet to answer. The
+    /// program says what it runs on through its [`Program::said`], now or in a turn to come, and the choice waits
+    /// until it does. A program that refuses the choice says so through `between`. A program that cannot take the
+    /// choice as it runs, as Claude Code takes a mode that [skips permission checks](Choosable::skips_checks) only as
+    /// it starts, is ended here instead, and so is one whose answer does not come: the next program then starts on the
+    /// choice. By default an agent refuses every choice.
+    fn choose<'a>(&'a mut self, _part: Part, _choice: &'a Choosable, between: &'a mut Between) -> ChooseFuture<'a> {
+        between.refuse(NOT_OFFERED.to_owned());
         Box::pin(std::future::ready(()))
     }
 
@@ -85,21 +83,11 @@ pub trait Agent: Send + 'static {
 
 pub type TurnFuture<'a> = Pin<Box<dyn Future<Output = Result<(), TurnFailed>> + Send + 'a>>;
 
-pub type WakeFuture<'a> = Pin<Box<dyn Future<Output = Woke> + Send + 'a>>;
+pub type WakeFuture<'a> = Pin<Box<dyn Future<Output = String> + Send + 'a>>;
 
 pub type OfferFuture<'a> = Pin<Box<dyn Future<Output = Offer> + Send + 'a>>;
 
 pub type ChooseFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
-
-/// What an agent says between turns, as [`Agent::wake`] does.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Woke {
-    /// It starts a turn by itself, for this reason, in words for the user.
-    Turn(String),
-    /// A program it ran has stopped, and what that program alone held, a choice that skips permission checks among
-    /// it, has gone with it.
-    Ended,
-}
 
 /// Why an agent that offers nothing to choose offers nothing.
 pub const NOT_OFFERED: &str = "Null Code cannot change the model or the permission mode of this agent yet.";
@@ -142,26 +130,29 @@ pub(crate) async fn run_turn(agent: &mut dyn Agent, start: Start<'_>, turn: &mut
     caught(starting).await.unwrap_or_else(|panic| Err(panicked(panic)))
 }
 
-/// Waits for `agent` to start a turn by itself or say its program stopped, or `None` if the agent panicked.
-pub(crate) async fn wake(agent: &mut dyn Agent) -> Option<Woke> {
+/// Waits for `agent` to start a turn by itself, returning why, or `None` if the agent panicked.
+pub(crate) async fn wake(agent: &mut dyn Agent) -> Option<String> {
     caught(move || agent.wake()).await.ok()
 }
 
 /// What `agent` offers, or why it offers nothing, as when it panicked.
-pub(crate) async fn offer(agent: &mut dyn Agent, thread: ThreadId) -> Offer {
-    caught(move || agent.offer(thread)).await.unwrap_or_else(|panic| Offer::Unavailable { reason: panicked(panic).0 })
+pub(crate) async fn offer(agent: &mut dyn Agent, between: &mut Between) -> Offer {
+    caught(move || agent.offer(between)).await.unwrap_or_else(|_| Offer::Unavailable { reason: FAILED.to_owned() })
 }
 
 /// Hands `choice` of the `part` to `agent`, refusing it if the agent panics.
-pub(crate) async fn choose(agent: &mut dyn Agent, part: Part, choice: &Choosable, settling: &mut Settling) {
+pub(crate) async fn choose(agent: &mut dyn Agent, part: Part, choice: &Choosable, between: &mut Between) {
     let chose = {
-        let lent = &mut *settling;
+        let lent = &mut *between;
         caught(move || agent.choose(part, choice, lent)).await
     };
-    if let Err(panic) = chose {
-        settling.refuse(panicked(panic).0);
+    if chose.is_err() {
+        between.refuse(FAILED.to_owned());
     }
 }
+
+/// Why nothing is offered, or a choice changed nothing, when the agent failed as it was asked.
+const FAILED: &str = "The agent failed unexpectedly as it was asked.";
 
 /// What the future `start` makes comes to, or the panic of the call that makes it or of the future.
 async fn caught<'a, T>(
@@ -187,38 +178,92 @@ fn panicked(panic: Box<dyn Any + Send>) -> TurnFailed {
     TurnFailed(format!("The agent failed unexpectedly: {message}"))
 }
 
-/// A choice being handed to an agent, through which the agent says what its program says of it.
-pub struct Settling {
+/// What a program of the agent's runs on, or is to: for each part, the choice, if Null Code knows which, and
+/// otherwise its provider's own default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunsOn {
+    pub model: Option<Choosable>,
+    pub mode: Option<Choosable>,
+}
+
+impl RunsOn {
+    pub fn of(&self, part: Part) -> Option<&Choosable> {
+        match part {
+            Part::Model => self.model.as_ref(),
+            Part::Mode => self.mode.as_ref(),
+        }
+    }
+
+    pub(crate) fn set(&mut self, part: Part, choice: Option<Choosable>) {
+        match part {
+            Part::Model => self.model = choice,
+            Part::Mode => self.mode = choice,
+        }
+    }
+}
+
+/// A program the agent runs for a thread, such as a provider's, as the thread follows it from its start until it
+/// ends, however it ends: dropped, the program has ended for the thread. What it was started on and what it last said
+/// it runs on are its own, and go with it, so that what the thread says of what it runs on is always of the program
+/// that will run its next turn, or else of what the next program will start on. The thread follows one program at a
+/// time; one started takes the place of any before it.
+pub struct Program {
+    record: Arc<Record>,
+    id: u64,
+}
+
+impl Program {
+    /// Starts following a program for the thread of `record`, to start on what this returns with it, `defaults`
+    /// standing for each part on which the thread has not yet run on a choice: what the user chose and the program
+    /// has yet to say it took, or else what the thread last ran on.
+    fn start(record: &Arc<Record>, defaults: RunsOn) -> (Self, RunsOn) {
+        let (id, on) = record.start_program(defaults);
+        (Self { record: Arc::clone(record), id }, on)
+    }
+
+    /// The program says it runs as `settings` say now, in the thread's words, and, where the agent knows it, which
+    /// choice of each part said that is, in `on`. The thread holds each setting said in place of what it held, and,
+    /// but for a choice that skips permission checks, runs on what the program runs on after it, too.
+    pub fn said(&self, settings: Settings, on: RunsOn) {
+        self.record.program_said(self.id, settings, on);
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        self.record.program_ended(self.id);
+    }
+}
+
+/// The thread, between turns, as the agent is asked what it offers or handed a choice.
+pub struct Between {
     record: Arc<Record>,
     refused: Option<String>,
 }
 
-impl Settling {
+impl Between {
     pub(crate) fn new(record: Arc<Record>) -> Self {
         Self { record, refused: None }
     }
 
-    /// The agent's program says what the agent runs on now, as [`Turn::settings`] says.
-    pub fn settings(&mut self, settings: Settings) {
-        self.record.settle(settings);
+    /// Starts following a program the agent is about to start, which is to start on what this returns, as
+    /// [`Turn::start_program`] says.
+    pub fn start_program(&mut self, defaults: RunsOn) -> (Program, RunsOn) {
+        Program::start(&self.record, defaults)
     }
 
-    /// The agent's program refused the choice, for `reason`, in its words.
+    /// The agent's program refused the choice handed over, for `reason`, in Null Code's words, as nothing the program
+    /// says of why is passed on.
     pub fn refuse(&mut self, reason: String) {
         self.refused = Some(reason);
     }
 
-    /// Keeps `kept` for the thread's agent, as [`Turn::keep`] does.
-    pub fn keep(&mut self, kept: &str) {
-        self.record.keep(kept);
-    }
-
-    /// The thread the choice is of.
+    /// The thread the agent answers.
     pub fn thread(&self) -> ThreadId {
         self.record.id()
     }
 
-    /// Why the agent's program refused the choice, if it did.
+    /// Why the agent's program refused the choice handed over, if it did.
     pub(crate) fn refused(self) -> Option<String> {
         self.refused
     }
@@ -425,15 +470,18 @@ impl Turn {
         self.record.keep(kept);
     }
 
-    /// A program the agent ran before this turn has stopped, as the turn found, before the thread heard of it from
-    /// [`Agent::wake`]: what that program alone held has gone with it, as [`Woke::Ended`] says.
-    pub fn program_stopped(&mut self) {
-        self.record.lapse(false);
+    /// Starts following a program the agent is about to start, which is to start on what this returns: for each
+    /// part, the choice the user made that the program before did not say it took, or else what the thread last ran
+    /// on, or else what `defaults` hold, which the thread then runs on until it runs on another choice. A choice that
+    /// [skips permission checks](Choosable::skips_checks) the program starts on lasts only as long as the program.
+    pub fn start_program(&mut self, defaults: RunsOn) -> (Program, RunsOn) {
+        Program::start(&self.record, defaults)
     }
 
     /// The agent's program says what the agent runs on now, in the thread's words: the thread keeps each setting it
     /// says in place of what it was said before, and the others as they were. It is what the program says is in force,
-    /// never what the agent asked for.
+    /// never what the agent asked for. An agent that follows its programs as [`Program`]s says it through
+    /// [`Program::said`] instead.
     pub fn settings(&mut self, settings: Settings) {
         self.record.settle(settings);
     }

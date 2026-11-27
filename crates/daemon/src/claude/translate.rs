@@ -482,20 +482,44 @@ impl Shown {
     }
 }
 
-/// The adapter's answer to the daemon's call `id`, if `line` is one: what the call came to, or what the SDK said
-/// as it refused it.
-pub fn answer(line: &str, id: u64) -> Option<Result<serde_json::Value, String>> {
+/// How the adapter answered a call of the daemon's.
+#[derive(Debug, PartialEq)]
+pub enum Answered {
+    /// With what the call came to, as much of it as the daemon asked for.
+    With(serde_json::Value),
+    /// That the SDK refused it, which is all the adapter says, as what the SDK says of why is free to name anything.
+    Refused,
+}
+
+/// The adapter's answer to the daemon's call `id`, if `line` is one.
+pub fn answer(line: &str, id: u64) -> Option<Answered> {
     #[derive(Deserialize)]
     #[serde(tag = "type", rename_all = "snake_case")]
     enum Answer {
         CallResult { id: u64, result: serde_json::Value },
-        CallError { id: u64, message: String },
+        CallError { id: u64 },
     }
     match serde_json::from_str(line).ok()? {
-        Answer::CallResult { id: answered, result } if answered == id => Some(Ok(result)),
-        Answer::CallError { id: answered, message } if answered == id => Some(Err(message)),
+        Answer::CallResult { id: answered, result } if answered == id => Some(Answered::With(result)),
+        Answer::CallError { id: answered } if answered == id => Some(Answered::Refused),
         _ => None,
     }
+}
+
+/// `line` with nothing of what it says Claude runs on, if it is a line that says that: what a turn Claude began
+/// before a change was taken says of the model and the mode is no longer so once the change is.
+pub fn unsaid(line: &str) -> String {
+    let Ok(serde_json::Value::Object(mut message)) = serde_json::from_str(line) else {
+        return line.to_owned();
+    };
+    if message.get("type").and_then(serde_json::Value::as_str) != Some("system") {
+        return line.to_owned();
+    }
+    let said = [message.remove("model"), message.remove("permissionMode")];
+    if said.iter().all(Option::is_none) {
+        return line.to_owned();
+    }
+    serde_json::Value::Object(message).to_string()
 }
 
 /// Whether `line` is the adapter's report of its own failure, whatever turn it falls in.
@@ -1134,14 +1158,22 @@ pub(crate) fn mode_words(mode: String) -> String {
 
 /// The permission modes the user may choose, every one the SDK declares, since it lists none.
 pub fn modes() -> Vec<Choosable> {
-    let mode = |(id, words, description): &(&str, &str, &str)| Choosable {
+    MODES.iter().map(choosable_mode).collect()
+}
+
+/// The permission mode Claude Code names `mode`, as the user may choose it, if the SDK declares it.
+pub fn mode(mode: &str) -> Option<Choosable> {
+    MODES.iter().find(|(id, ..)| *id == mode).map(choosable_mode)
+}
+
+fn choosable_mode((id, words, description): &(&str, &str, &str)) -> Choosable {
+    Choosable {
         id: (*id).to_owned(),
         name: (*words).to_owned(),
         description: (*description).to_owned(),
         skips_checks: *id == SKIPPING,
-        said_as: None,
-    };
-    MODES.iter().map(mode).collect()
+        said_as: Some((*words).to_owned()),
+    }
 }
 
 /// The fields of each model the SDK lists that the daemon reads, which are all the adapter passes on.

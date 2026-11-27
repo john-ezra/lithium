@@ -23,9 +23,10 @@ mod open_files;
 
 pub(crate) use journal::Journal;
 
+use crate::agent::RunsOn;
 use content::{Content, sync_directory};
 use journal::{FileId, Removal, ThreadFile};
-use nullcode_protocol::{Attachment, ItemId, Thread, ThreadEvent, ThreadId, decode, encode};
+use nullcode_protocol::{Attachment, Choosable, ItemId, Part, Thread, ThreadEvent, ThreadId, decode, encode};
 use open_files::OpenFiles;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -120,6 +121,8 @@ pub(crate) struct LoadedThread {
     /// The waiting message last handed to the thread's agent, if it still waits: the daemon stopped after handing it
     /// over and before the agent took it up.
     pub handed: Option<ItemId>,
+    /// What the thread last ran on, as the thread settled it.
+    pub runs_on: RunsOn,
     file: ThreadFile,
 }
 
@@ -133,6 +136,8 @@ pub(crate) struct StoredThread {
     /// The waiting message last handed to the thread's agent, if it still waits: the daemon stopped after handing it
     /// over and before the agent took it up.
     pub handed: Option<ItemId>,
+    /// What the thread last ran on, as the thread settled it.
+    pub runs_on: RunsOn,
     pub journal: Journal,
 }
 
@@ -191,6 +196,7 @@ pub(crate) enum Change {
     Thread(ThreadEvent),
     Kept(Kept),
     HandedOver(HandedOver),
+    RanOn(RanOn),
 }
 
 /// What the thread's agent asked to keep, such as a provider's session, which replaces what it kept before. Only
@@ -208,6 +214,15 @@ pub(crate) struct Kept {
 #[serde(tag = "type", rename = "handed_over")]
 pub(crate) struct HandedOver {
     pub message: ItemId,
+}
+
+/// That the thread runs on `choice` of the `part`, which the program the agent starts next starts on unless the user
+/// chooses otherwise, in place of what it ran on before. Only the daemon reads it.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename = "runs_on")]
+pub(crate) struct RanOn {
+    pub part: Part,
+    pub choice: Choosable,
 }
 
 impl Store {
@@ -388,6 +403,7 @@ impl Store {
                 next_item: 0,
                 kept: None,
                 handed: None,
+                runs_on: RunsOn::default(),
                 journal: self.journal(&open, file),
             });
         }
@@ -431,24 +447,24 @@ impl Store {
             return Err(refuse(format!("its id is above the largest a thread may have, {MAX_ID}")));
         }
         let file_id = FileId::of(metadata);
-        let Replayed { thread, kept, handed, whole } = replay(id, &contents).map_err(refuse)?;
+        let Replayed { thread, kept, handed, runs_on, whole } = replay(id, &contents).map_err(refuse)?;
         let ids = thread.items.iter().map(|item| item.id).chain(thread.waiting.iter().map(|message| message.id));
         let next_item = ids.map(|id| id.0 + 1).max().unwrap_or(0);
         let (length, whole) = (contents.len() as u64, whole as u64);
         let file = ThreadFile { path, file: Arc::new(file), file_id, length, whole };
-        Ok(LoadedThread { thread, next_item, kept, handed, file })
+        Ok(LoadedThread { thread, next_item, kept, handed, runs_on, file })
     }
 
     /// Goes on recording the thread `loaded` in the file it was read from. Only a thread that will be served is
     /// resumed, so that the store holds no file open that nothing can write to. Once the store has closed, the
     /// thread records nothing, as any thread then does.
     pub(crate) fn resume(&self, loaded: LoadedThread) -> StoredThread {
-        let LoadedThread { thread, next_item, kept, handed, file } = loaded;
+        let LoadedThread { thread, next_item, kept, handed, runs_on, file } = loaded;
         let open = self.0.open.read().expect("the store's state is consistent");
         if file.length > file.whole && *open {
             eprintln!("nullcoded: {} ends in a line cut short, which is dropped", file.path.display());
         }
-        StoredThread { thread, next_item, kept, handed, journal: self.journal(&open, file) }
+        StoredThread { thread, next_item, kept, handed, runs_on, journal: self.journal(&open, file) }
     }
 
     /// Keeps `bytes`, whose media type is `media_type`, for an item to refer to. Text of up to
@@ -702,6 +718,7 @@ struct Replayed {
     thread: Thread,
     kept: Option<String>,
     handed: Option<ItemId>,
+    runs_on: RunsOn,
     /// The length of the file's whole lines, all that was read.
     whole: usize,
 }
@@ -731,7 +748,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
 
     let worktree = header.worktree.is_some();
     let mut thread = Thread { worktree, ..Thread::new(id, header.agent, header.folder) };
-    let (mut kept, mut handed) = (None, None);
+    let (mut kept, mut handed, mut runs_on) = (None, None, RunsOn::default());
     for (number, line) in (2..).zip(lines) {
         let change: Change = decode(line).map_err(|error| format!("line {number} is {error}"))?;
         match change {
@@ -750,10 +767,11 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
             Change::Thread(event) => thread.apply(&event),
             Change::Kept(Kept { kept: value }) => kept = Some(value),
             Change::HandedOver(HandedOver { message }) => handed = Some(message),
+            Change::RanOn(RanOn { part, choice }) => runs_on.set(part, Some(choice)),
         }
     }
     let handed = handed.filter(|handed| thread.waiting.iter().any(|message| message.id == *handed));
-    Ok(Replayed { thread, kept, handed, whole })
+    Ok(Replayed { thread, kept, handed, runs_on, whole })
 }
 
 /// The ids of the thread files in `threads`, in increasing order, each named as [`thread_id`] says.

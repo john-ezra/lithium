@@ -1,9 +1,9 @@
 use crate::account::{Account, Following};
-use crate::agent::{self, Agent, EndedFuture, Ending, FromUser, Opening, Settling, Start, Turn, TurnFailed, Woke};
+use crate::agent::{self, Agent, Between, EndedFuture, Ending, FromUser, Opening, RunsOn, Start, Turn, TurnFailed};
 use crate::store::{Journal, Store, StoredThread};
 use nullcode_protocol::{
     Answer, Attachment, Choosable, Head, Item, ItemId, ItemKind, ItemState, Limits, Offer, Part, Pick, Question, Reply,
-    Settings, Stands, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary, WaitingMessage,
+    Setting, Settings, Stands, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary, WaitingMessage,
 };
 use std::io;
 use std::path::Path;
@@ -64,8 +64,7 @@ impl Thread {
     ) -> Self {
         let (id, handed) = (stored.thread.id, stored.handed);
         let record = Arc::new(Record::open(stored, list));
-        // No program the agent ran is running, so no choice that skips checks holds.
-        record.lapse(true);
+        record.loaded();
         let limits = account.follow(&record);
         if let Some(turn) = Turn::left_running(record.clone(), store.clone(), account.clone()) {
             turn.finish(Ending::Failed(TurnFailed(
@@ -202,11 +201,7 @@ async fn answer(
             // only in the middle of that turn.
             biased;
             woke = agent::wake(agent.as_mut()), if listening => match woke {
-                Some(Woke::Turn(why)) => Opening::Woke(why),
-                Some(Woke::Ended) => {
-                    record.lapse(false);
-                    continue;
-                }
+                Some(why) => Opening::Woke(why),
                 None => {
                     listening = false;
                     continue;
@@ -215,15 +210,14 @@ async fn answer(
             next = next(&record, &mut waits) => match next {
                 Some(Next::Message(message)) => Opening::Message(message),
                 Some(Next::Offer) => {
-                    record.offered(agent::offer(agent.as_mut(), record.id()).await);
+                    let offer = agent::offer(agent.as_mut(), &mut Between::new(record.clone())).await;
+                    record.offered(offer);
                     continue;
                 }
-                Some(Next::Choose(part, choice)) => {
-                    let mut settling = Settling::new(record.clone());
-                    agent::choose(agent.as_mut(), part, &choice, &mut settling).await;
-                    if let Some(reason) = settling.refused() {
-                        record.refuse(part, &choice, reason);
-                    }
+                Some(Next::Choose(handing)) => {
+                    let mut between = Between::new(record.clone());
+                    agent::choose(agent.as_mut(), handing.part, &handing.choice, &mut between).await;
+                    record.handed_over(handing, between.refused());
                     continue;
                 }
                 None => return,
@@ -252,12 +246,23 @@ enum Next {
     Message(WaitingMessage),
     /// Ask the agent what the user may choose.
     Offer,
-    /// Hand the agent what the user chose of the part.
-    Choose(Part, Choosable),
+    /// Hand the program the agent runs what the user chose of a part.
+    Choose(HandOver),
+}
+
+/// A pick being handed to the program the agent runs.
+struct HandOver {
+    part: Part,
+    choice: Choosable,
+    /// The hand-over's own id, by which its end is told from that of another of the same pick.
+    id: u64,
+    /// The program it is handed to.
+    program: u64,
 }
 
 /// What the thread is to do next, once there is something: what the user asks of the agent's settings comes before
-/// a message, so that it is taken for the message's turn. `None` once the thread is gone.
+/// a message, so that it is taken for the message's turn, unless the agent holds a message already, which it answers
+/// first. `None` once the thread is gone.
 async fn next(record: &Record, waits: &mut mpsc::UnboundedReceiver<()>) -> Option<Next> {
     loop {
         if let Some(next) = record.next_request() {
@@ -344,9 +349,53 @@ struct State {
     handed: Option<ItemId>,
     /// Whether a client has asked what the user may choose, and the agent has yet to be asked.
     offer_wanted: bool,
-    /// Whether the agent has been handed the thread's pick of the model, and of the mode. A pick waits for the
-    /// program's word only once it has been; one made while a turn runs waits for the turn to end first.
-    picks_handed: [bool; 2],
+    /// What the thread last ran on, of each part, which a program the agent starts starts on unless the user chose
+    /// otherwise: what a program the thread followed last said it ran on, took, or was started on, but never a choice
+    /// that skips permission checks, which lasts only as long as its program.
+    runs_on: RunsOn,
+    /// The program the agent runs for the thread, which the thread follows, if one runs.
+    program: Option<Followed>,
+    /// Where each part's pick is on its way to the agent's programs, by [`slot`], while it is.
+    handing: [Option<Handing>; 2],
+    /// The id the next program the thread follows, or the next hand-over, takes.
+    next_handing: u64,
+}
+
+/// A program of the agent's that the thread follows.
+struct Followed {
+    id: u64,
+    /// What it runs on, as far as the thread knows: what it was started on, took as it ran, or said it runs on.
+    on: RunsOn,
+}
+
+/// Where the thread's pick of a part is on its way to the agent's programs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Handing {
+    /// Handed to the program `program` as it runs, as the hand-over `id`, which has yet to end.
+    Handing { id: u64, program: u64 },
+    /// Taken by the program `program`: it started on the pick, or took it as it ran.
+    Took { program: u64 },
+}
+
+impl Handing {
+    fn program(self) -> u64 {
+        match self {
+            Self::Handing { program, .. } | Self::Took { program } => program,
+        }
+    }
+}
+
+/// The thread's words for `choice` while it is in force, if it has them.
+fn said_of(choice: &Choosable) -> Option<Setting> {
+    choice.said_as.clone().and_then(Setting::new)
+}
+
+/// The setting of `settings` for the `part`.
+fn setting(settings: &mut Settings, part: Part) -> &mut Option<Setting> {
+    match part {
+        Part::Model => &mut settings.model,
+        Part::Mode => &mut settings.mode,
+    }
 }
 
 /// Where a part's pick is noted among those of a thread.
@@ -375,11 +424,21 @@ impl State {
         self.next_item += 1;
         id
     }
+
+    fn next_handing(&mut self) -> u64 {
+        self.next_handing += 1;
+        self.next_handing
+    }
+
+    /// The id of the program the thread follows, if it follows one.
+    fn program(&self) -> Option<u64> {
+        self.program.as_ref().map(|followed| followed.id)
+    }
 }
 
 impl Record {
     fn open(stored: StoredThread, list: Listing) -> Self {
-        let StoredThread { thread, next_item, journal, .. } = stored;
+        let StoredThread { thread, next_item, journal, runs_on, .. } = stored;
         let events = Some(broadcast::channel(EVENT_BACKLOG).0);
         let summary = thread.summary();
         // No one following the list is not a failure.
@@ -394,7 +453,10 @@ impl Record {
             turn: None,
             handed: None,
             offer_wanted: false,
-            picks_handed: [false; 2],
+            runs_on,
+            program: None,
+            handing: [None; 2],
+            next_handing: 0,
         };
         Self { state: Mutex::new(state) }
     }
@@ -644,24 +706,21 @@ impl Record {
     }
 
     /// Records that the agent runs as `said` says, each setting it says in place of what the thread held, if that
-    /// changes any, so that each change is written once however often the provider says the same. A pick of a part
-    /// said that waits, and that the agent has been handed, has been taken: what the program says after taking it is
-    /// what it runs on.
+    /// changes any, so that each change is written once however often the provider says the same.
     pub(crate) fn settle(&self, said: Settings) {
         let mut state = self.lock();
-        let taken = [said.model.is_some(), said.mode.is_some()];
         let held = &state.thread.settings;
         let settings = Settings {
             model: said.model.or_else(|| held.model.clone()),
             mode: said.mode.or_else(|| held.mode.clone()),
         };
-        if settings != *held {
-            Self::publish_locked(&mut state, ThreadEvent::SettingsChanged { settings });
-        }
-        for part in PARTS {
-            if taken[slot(part)] && state.picks_handed[slot(part)] {
-                Self::restand(&mut state, part, |stands| matches!(stands, Stands::Waiting), Stands::Taken);
-            }
+        Self::show_settings(&mut state, settings);
+    }
+
+    /// Records that the agent runs as `settings` say, whole, if that is not what the thread held.
+    fn show_settings(state: &mut State, settings: Settings) {
+        if settings != state.thread.settings {
+            Self::publish_locked(state, ThreadEvent::SettingsChanged { settings });
         }
     }
 
@@ -670,6 +729,157 @@ impl Record {
         let Some(pick) = state.thread.chosen.of(part).filter(|pick| now(&pick.stands)) else { return };
         let pick = Pick { choice: pick.choice.clone(), stands };
         Self::publish_locked(state, ThreadEvent::Picked { part, pick });
+    }
+
+    /// The choice of the `part` the thread's pick holds, if the pick waits.
+    fn waiting_pick(state: &State, part: Part) -> Option<Choosable> {
+        state.thread.chosen.of(part).filter(|pick| pick.stands == Stands::Waiting).map(|pick| pick.choice.clone())
+    }
+
+    /// Records that the thread runs on `choice` of the `part`, if it ran on another.
+    fn run_on(state: &mut State, part: Part, choice: Choosable) {
+        if state.runs_on.of(part) != Some(&choice) && state.journal.run_on(part, &choice) {
+            state.runs_on.set(part, Some(choice));
+        }
+    }
+
+    /// Takes it, as the daemon loads the thread, that no program of the agent's runs, as none does: a pick that skips
+    /// permission checks, which lasted only as long as its program, has lapsed, whether it was taken or waited for the
+    /// next program, and the thread says of each part what the next program will start on, where it knows.
+    pub(crate) fn loaded(&self) {
+        let mut state = self.lock();
+        let mut settings = state.thread.settings.clone();
+        for part in PARTS {
+            let lapses =
+                state.thread.chosen.of(part).is_some_and(|pick| {
+                    pick.choice.skips_checks && matches!(pick.stands, Stands::Waiting | Stands::Taken)
+                });
+            if lapses {
+                Self::restand(&mut state, part, |_| true, Stands::Lapsed);
+            }
+            if let Some(next) = Self::next_start(&state, part, lapses) {
+                *setting(&mut settings, part) = next;
+            }
+        }
+        Self::show_settings(&mut state, settings);
+    }
+
+    /// What the thread says the next program of the agent's will start on of the `part`, once none runs, if it is to
+    /// change what it says: nothing where a pick waits, which says that itself; what the thread runs on, where it knows;
+    /// or else nothing, if what it said is `stale`.
+    fn next_start(state: &State, part: Part, stale: bool) -> Option<Option<Setting>> {
+        match (Self::waiting_pick(state, part), state.runs_on.of(part)) {
+            (Some(_), _) => Some(None),
+            (None, Some(ran)) => Some(said_of(ran)),
+            (None, None) => stale.then_some(None),
+        }
+    }
+
+    /// Starts following a program the agent is about to start, in place of any the thread followed, and returns its id
+    /// and what it is to start on: of each part, the pick that waits, which the program takes in starting, or else
+    /// what the thread last ran on, `defaults` standing for what the thread has never run on a choice of, which the
+    /// thread then runs on. The thread says the program runs on what it starts on, where it knows the words for it, and
+    /// on nothing yet of a part it starts on a pick of, which the pick says is the next turn's.
+    pub(crate) fn start_program(&self, defaults: RunsOn) -> (u64, RunsOn) {
+        let mut state = self.lock();
+        if let Some(before) = state.program() {
+            Self::end_program(&mut state, before);
+        }
+        let id = state.next_handing();
+        let (mut on, mut settings) = (RunsOn::default(), state.thread.settings.clone());
+        for part in PARTS {
+            if let (None, Some(default)) = (state.runs_on.of(part), defaults.of(part)) {
+                Self::run_on(&mut state, part, default.clone());
+            }
+            let starting = match Self::waiting_pick(&state, part) {
+                Some(picked) => {
+                    state.handing[slot(part)] = Some(Handing::Took { program: id });
+                    *setting(&mut settings, part) = None;
+                    Some(picked)
+                }
+                None => {
+                    let ran = state.runs_on.of(part).cloned();
+                    if let Some(ran) = &ran {
+                        *setting(&mut settings, part) = said_of(ran);
+                    }
+                    ran
+                }
+            };
+            on.set(part, starting);
+        }
+        Self::show_settings(&mut state, settings);
+        state.program = Some(Followed { id, on: on.clone() });
+        (id, on)
+    }
+
+    /// Records that the program `program` says it runs as `said` says, and, where the agent knows it, on the choices
+    /// `on` holds, if it is the program the thread follows: each setting said in place of what the thread held; a pick
+    /// the program was handed and has yet to say it took, of a part said, taken; and what the program runs on of each
+    /// part said, unless it skips permission checks, what the thread runs on after it too.
+    pub(crate) fn program_said(&self, program: u64, said: Settings, on: RunsOn) {
+        let mut state = self.lock();
+        if state.program() != Some(program) {
+            return;
+        }
+        let mut settings = state.thread.settings.clone();
+        let mut taken = Vec::new();
+        for part in PARTS {
+            let Some(words) = setting(&mut said.clone(), part).clone() else { continue };
+            *setting(&mut settings, part) = Some(words.clone());
+            let handed = state.handing[slot(part)].is_some_and(|handing| handing.program() == program);
+            let picked = Self::waiting_pick(&state, part).filter(|_| handed);
+            let followed = state.program.as_mut().expect("the program said is the one followed");
+            if let Some(choice) = on.of(part).cloned().or_else(|| picked.clone()) {
+                followed.on.set(part, Some(choice));
+            }
+            let ran = followed.on.of(part).filter(|choice| !choice.skips_checks).cloned();
+            if let Some(mut ran) = ran {
+                ran.said_as = Some(words.to_string());
+                Self::run_on(&mut state, part, ran);
+            }
+            if picked.is_some() {
+                state.handing[slot(part)] = Some(Handing::Took { program });
+                taken.push(part);
+            }
+        }
+        Self::show_settings(&mut state, settings);
+        for part in taken {
+            Self::restand(&mut state, part, |stands| *stands == Stands::Waiting, Stands::Taken);
+        }
+    }
+
+    /// Records that the program `program` has ended, if it is the one the thread follows.
+    pub(crate) fn program_ended(&self, program: u64) {
+        let mut state = self.lock();
+        if state.program() == Some(program) {
+            Self::end_program(&mut state, program);
+        }
+    }
+
+    /// Stops following the program `program`, which has ended: a pick that skips permission checks it took, by
+    /// starting on it, has lapsed, as it lasts only as long as the program; any other it was handed waits for the next
+    /// program if it still waited; and the thread says of each part what the next program will start on, as
+    /// [`Self::next_start`] says, and nothing of what this one said of a choice it ran on that the next will not start
+    /// on.
+    fn end_program(state: &mut State, program: u64) {
+        let Some(followed) = state.program.take().filter(|followed| followed.id == program) else { return };
+        let mut settings = state.thread.settings.clone();
+        for part in PARTS {
+            let handing = state.handing[slot(part)].filter(|handing| handing.program() == program);
+            if handing.is_some() {
+                state.handing[slot(part)] = None;
+            }
+            if let Some(Handing::Took { .. }) = handing {
+                let skipping = |stands: &Stands| matches!(stands, Stands::Waiting | Stands::Taken);
+                if state.thread.chosen.of(part).is_some_and(|pick| pick.choice.skips_checks) {
+                    Self::restand(state, part, skipping, Stands::Lapsed);
+                }
+            }
+            if let Some(next) = Self::next_start(state, part, followed.on.of(part).is_some()) {
+                *setting(&mut settings, part) = next;
+            }
+        }
+        Self::show_settings(state, settings);
     }
 
     /// Notes that a client asks what the user may choose, and tells the thread's clients that the agent is being
@@ -691,8 +901,9 @@ impl Record {
         }
     }
 
-    /// Records the user's choice of `id` for the `part`, as one that waits to be handed to the agent, if the offer
-    /// holds it, and if it skips permission checks only once the user `confirmed` it, and says whether it did.
+    /// Records the user's choice of `id` for the `part`, as one that waits for the agent's program, if the offer holds
+    /// it, and if it skips permission checks only once the user `confirmed` it, and says whether it did. A pick handed
+    /// to a program before it is no longer on its way.
     fn pick(&self, part: Part, id: &str, confirmed: bool) -> bool {
         let mut state = self.lock();
         let Some(choice) = state.thread.offer.find(part, id).filter(|choice| confirmed || !choice.skips_checks) else {
@@ -702,53 +913,51 @@ impl Record {
         if !Self::publish_locked(&mut state, ThreadEvent::Picked { part, pick }) {
             return false;
         }
-        state.picks_handed[slot(part)] = false;
+        state.handing[slot(part)] = None;
         true
     }
 
-    /// What is to be asked of the agent, or handed to it, before the next message: the offer a client asked for, and
-    /// then each pick that waits, or was taken by an agent before this one, and has yet to be handed to this one, which
-    /// is handed over now.
+    /// What is to be asked of the agent, or handed to it, before the next message, while the agent holds no message
+    /// of the user's that it has yet to take up: the offer a client asked for, and then, while the thread follows a
+    /// program, each pick that waits and is on no way to it, which is handed to that program now.
     fn next_request(&self) -> Option<Next> {
         let mut state = self.lock();
+        if state.handed.is_some() {
+            return None;
+        }
         if std::mem::take(&mut state.offer_wanted) {
             return Some(Next::Offer);
         }
-        let waiting = |part: &Part| {
-            let pick = state.thread.chosen.of(*part);
-            let holds = |pick: &Pick| matches!(pick.stands, Stands::Waiting | Stands::Taken);
-            pick.is_some_and(holds) && !state.picks_handed[slot(*part)]
-        };
-        let part = PARTS.into_iter().find(waiting)?;
-        let choice = state.thread.chosen.of(part)?.choice.clone();
-        state.picks_handed[slot(part)] = true;
-        Some(Next::Choose(part, choice))
+        let program = state.program()?;
+        let (part, choice) = PARTS.into_iter().find_map(|part| {
+            let unhanded = state.handing[slot(part)].is_none();
+            Self::waiting_pick(&state, part).filter(|_| unhanded).map(|choice| (part, choice))
+        })?;
+        let id = state.next_handing();
+        state.handing[slot(part)] = Some(Handing::Handing { id, program });
+        Some(Next::Choose(HandOver { part, choice, id, program }))
     }
 
-    /// Records that the agent's program refused `choice` of the `part`, for `reason`, if it is still the pick that
-    /// waits.
-    fn refuse(&self, part: Part, choice: &Choosable, reason: String) {
+    /// Records how `handing` ended: refused, for `refused`, or else taken by the program it was handed to, unless that
+    /// program ended first. A hand-over the user's next pick overtook changes no pick, but the program that took it
+    /// runs on its choice all the same.
+    fn handed_over(&self, handing: HandOver, refused: Option<String>) {
         let mut state = self.lock();
-        let ours = |stands: &Stands| matches!(stands, Stands::Waiting);
-        if state.thread.chosen.of(part).is_some_and(|pick| pick.choice == *choice) {
-            Self::restand(&mut state, part, ours, Stands::Refused { reason });
-        }
-    }
-
-    /// Records that a pick that skips permission checks no longer holds, as a program the agent ran has stopped, or,
-    /// if `loading`, as the daemon has: one taken, or one handed to the agent, which the program that stopped may have
-    /// been started for; and as the daemon loads, one that waits too.
-    pub(crate) fn lapse(&self, loading: bool) {
-        let mut state = self.lock();
-        for part in PARTS {
-            let handed = loading || state.picks_handed[slot(part)];
-            let lapses = |stands: &Stands| match stands {
-                Stands::Taken => true,
-                Stands::Waiting => handed,
-                Stands::Refused { .. } | Stands::Lapsed => false,
-            };
-            if state.thread.chosen.of(part).is_some_and(|pick| pick.choice.skips_checks) {
-                Self::restand(&mut state, part, lapses, Stands::Lapsed);
+        let HandOver { part, choice, id, program } = handing;
+        let ours = state.handing[slot(part)] == Some(Handing::Handing { id, program });
+        match refused {
+            Some(reason) if ours => {
+                state.handing[slot(part)] = None;
+                Self::restand(&mut state, part, |stands| *stands == Stands::Waiting, Stands::Refused { reason });
+            }
+            Some(_) => {}
+            None => {
+                if ours {
+                    state.handing[slot(part)] = Some(Handing::Took { program });
+                }
+                if let Some(followed) = state.program.as_mut().filter(|followed| followed.id == program) {
+                    followed.on.set(part, Some(choice));
+                }
             }
         }
     }
@@ -1102,7 +1311,7 @@ mod tests {
         fn wake(&mut self) -> crate::agent::WakeFuture<'_> {
             Box::pin(async {
                 self.bell.notified().await;
-                crate::agent::Woke::Turn("Rang".to_owned())
+                "Rang".to_owned()
             })
         }
     }
@@ -1632,18 +1841,23 @@ mod tests {
 
     /// An agent whose program, handed the first message, begins a turn by itself before taking the message up, once
     /// `gate` lets it; that turn and every later one answer at once. It notes what opened each turn it takes in
-    /// `opened`, once it has handed the first message over.
+    /// `opened`, once it has handed the first message over, and there too each offer and choice it is asked for; it
+    /// offers what a [`Choosing`] agent does, from a program it starts as it is asked, and takes every choice.
+    #[derive(Default)]
     struct Overtaken {
         gate: Arc<tokio::sync::Notify>,
         opened: Opened,
         /// Whether its program has begun a turn by itself that the thread has yet to be told of.
         began: bool,
+        /// Whether it has handed its first message over.
+        handed: bool,
+        program: Option<crate::agent::Program>,
     }
 
     impl Agent for Overtaken {
         fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
             Box::pin(async move {
-                let first = self.opened.lock().unwrap().is_empty();
+                let first = !std::mem::replace(&mut self.handed, true);
                 if first {
                     turn.handing_over()?;
                 }
@@ -1666,8 +1880,31 @@ mod tests {
                 if !std::mem::take(&mut self.began) {
                     std::future::pending::<()>().await;
                 }
-                crate::agent::Woke::Turn("Began".to_owned())
+                "Began".to_owned()
             })
+        }
+
+        fn offer<'a>(&'a mut self, between: &'a mut Between) -> crate::agent::OfferFuture<'a> {
+            self.opened.lock().unwrap().push("offer".to_owned());
+            if self.program.is_none() {
+                self.program = Some(between.start_program(RunsOn::default()).0);
+            }
+            Box::pin(std::future::ready(choices()))
+        }
+
+        fn choose<'a>(
+            &'a mut self,
+            part: Part,
+            choice: &'a Choosable,
+            _between: &'a mut Between,
+        ) -> crate::agent::ChooseFuture<'a> {
+            self.opened.lock().unwrap().push(format!("choose {}", choice.id));
+            let mut on = RunsOn::default();
+            on.set(part, Some(choice.clone()));
+            if let Some(program) = &self.program {
+                program.said(said(&on), on);
+            }
+            Box::pin(std::future::ready(()))
         }
     }
 
@@ -1679,7 +1916,7 @@ mod tests {
         worktree: Option<&Worktree>,
     ) -> (Thread, Arc<tokio::sync::Notify>, Opened, broadcast::Receiver<ThreadEvent>) {
         let (gate, opened) = (Arc::<tokio::sync::Notify>::default(), Opened::default());
-        let agent = Overtaken { gate: Arc::clone(&gate), opened: Arc::clone(&opened), began: false };
+        let agent = Overtaken { gate: Arc::clone(&gate), opened: Arc::clone(&opened), ..Overtaken::default() };
         let thread = Thread::start(
             store.create("test", folder, worktree).unwrap(),
             store.clone(),
@@ -1788,7 +2025,7 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let faults = Faults::default();
         let (gate, opened) = (Arc::<tokio::sync::Notify>::default(), Opened::default());
-        let agent = Overtaken { gate: Arc::clone(&gate), opened: Arc::clone(&opened), began: false };
+        let agent = Overtaken { gate: Arc::clone(&gate), opened: Arc::clone(&opened), ..Overtaken::default() };
         let stored = failing_thread(&directory, &store, 1, faults.clone());
         let thread = Thread::start(stored, store.clone(), Box::new(agent), unlisted(), Account::new(false));
         let (_, mut events) = thread.subscribe().unwrap();
@@ -2110,16 +2347,19 @@ mod tests {
     /// What an agent was asked to do, in order, as a [`Choosing`] agent notes it.
     type Log = Arc<Mutex<Vec<String>>>;
 
-    /// An agent that offers two models and two modes, the second of which skips permission checks; takes each
-    /// choice by saying it runs on it, unless it `refuses`; says its program stopped whenever `stops` is notified;
-    /// notes in `log` what it is asked; and whose first turn waits for `gate`. Each turn ends saying the mode it ran
-    /// in, as Claude Code says its mode as it changes in a turn.
+    /// An agent that offers two models and two modes, the second of which skips permission checks, from a program it
+    /// starts as it is first asked, or as its first turn starts, and says at once that it runs on what that started on;
+    /// takes each choice by saying it runs on it, unless it `refuses` it; ends its program whenever `stops` is notified;
+    /// notes in `log` what it is asked; and whose
+    /// first turn waits for `gate`. Each turn ends saying the mode it ran in, as Claude Code says its mode as it
+    /// changes in a turn.
     struct Choosing {
         log: Log,
         gate: Arc<tokio::sync::Notify>,
         stops: Arc<tokio::sync::Notify>,
         refuses: Option<&'static str>,
         turns: u32,
+        program: Option<crate::agent::Program>,
     }
 
     fn choosable(id: &str, skips_checks: bool) -> Choosable {
@@ -2140,9 +2380,29 @@ mod tests {
         }
     }
 
+    /// What `on` says in the thread's words, as a [`Choosing`] agent says it.
+    fn said(on: &RunsOn) -> Settings {
+        let said = |part| on.of(part).and_then(|choice: &Choosable| Setting::new(choice.said_as.clone().unwrap()));
+        Settings { model: said(Part::Model), mode: said(Part::Mode) }
+    }
+
+    impl Choosing {
+        /// Starts its program, if none runs, through `start`, and notes what it started on.
+        fn started(&mut self, start: impl FnOnce() -> (crate::agent::Program, RunsOn)) {
+            if self.program.is_none() {
+                let (program, on) = start();
+                let ids = |part| on.of(part).map_or("none".to_owned(), |choice: &Choosable| choice.id.clone());
+                self.log.lock().unwrap().push(format!("start {} {}", ids(Part::Model), ids(Part::Mode)));
+                program.said(said(&on), on);
+                self.program = Some(program);
+            }
+        }
+    }
+
     impl Agent for Choosing {
         fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
             self.turns += 1;
+            self.started(|| turn.start_program(RunsOn::default()));
             self.log.lock().unwrap().push(format!("turn {start:?}"));
             let first = self.turns == 1;
             Box::pin(async move {
@@ -2152,20 +2412,25 @@ mod tests {
                 }
                 let reply = turn.start_item(ItemKind::AssistantText, "Answered");
                 turn.complete(reply);
-                turn.settings(Settings { model: None, mode: Setting::new("in the turn") });
+                if let Some(program) = &self.program {
+                    program.said(Settings { model: None, mode: Setting::new("in the turn") }, RunsOn::default());
+                }
                 Ok(())
             })
         }
 
         fn wake(&mut self) -> crate::agent::WakeFuture<'_> {
             Box::pin(async {
-                self.stops.notified().await;
-                Woke::Ended
+                loop {
+                    self.stops.notified().await;
+                    self.program = None;
+                }
             })
         }
 
-        fn offer(&mut self, _thread: ThreadId) -> crate::agent::OfferFuture<'_> {
+        fn offer<'a>(&'a mut self, between: &'a mut Between) -> crate::agent::OfferFuture<'a> {
             self.log.lock().unwrap().push("offer".to_owned());
+            self.started(|| between.start_program(RunsOn::default()));
             Box::pin(std::future::ready(choices()))
         }
 
@@ -2173,21 +2438,37 @@ mod tests {
             &'a mut self,
             part: Part,
             choice: &'a Choosable,
-            settling: &'a mut Settling,
+            between: &'a mut Between,
         ) -> crate::agent::ChooseFuture<'a> {
             self.log.lock().unwrap().push(format!("choose {}", choice.id));
             match self.refuses {
-                Some(why) => settling.refuse(why.to_owned()),
+                Some(why) => between.refuse(why.to_owned()),
                 None => {
-                    let said = Setting::new(choice.said_as.clone().unwrap());
-                    settling.settings(match part {
-                        Part::Model => Settings { model: said, mode: None },
-                        Part::Mode => Settings { model: None, mode: said },
-                    });
+                    let mut on = RunsOn::default();
+                    on.set(part, Some(choice.clone()));
+                    if let Some(program) = &self.program {
+                        program.said(said(&on), on);
+                    }
                 }
             }
             Box::pin(std::future::ready(()))
         }
+    }
+
+    /// A [`Choosing`] agent that refuses as `refuses` says, noting in `log`.
+    fn choosing_agent(log: &Log, refuses: Option<&'static str>) -> Choosing {
+        Choosing { log: log.clone(), gate: Arc::default(), stops: Arc::default(), refuses, turns: 0, program: None }
+    }
+
+    /// A thread started from `stored` on `agent`, its gate, what stops its program, and its log.
+    fn choosing_on(
+        store: &Store,
+        stored: StoredThread,
+        agent: Choosing,
+    ) -> (Thread, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>, Log) {
+        let (gate, stops, log) = (agent.gate.clone(), agent.stops.clone(), agent.log.clone());
+        let thread = Thread::start(stored, store.clone(), Box::new(agent), unlisted(), Account::new(false));
+        (thread, gate, stops, log)
     }
 
     /// A thread on a [`Choosing`] agent, started from `stored`, its gate, what stops its program, and its log.
@@ -2196,10 +2477,7 @@ mod tests {
         stored: StoredThread,
         refuses: Option<&'static str>,
     ) -> (Thread, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>, Log) {
-        let (gate, stops, log) = (Arc::<tokio::sync::Notify>::default(), Arc::default(), Log::default());
-        let agent = Choosing { log: log.clone(), gate: gate.clone(), stops: Arc::clone(&stops), refuses, turns: 0 };
-        let thread = Thread::start(stored, store.clone(), Box::new(agent), unlisted(), Account::new(false));
-        (thread, gate, stops, log)
+        choosing_on(store, stored, choosing_agent(&Log::default(), refuses))
     }
 
     /// The next event of `events` that is about choosing.
@@ -2225,6 +2503,16 @@ mod tests {
         while next_choosing(events).await != (ThreadEvent::Offered { offer: choices() }) {}
     }
 
+    /// Returns once the thread's turns have ended `turns` times.
+    async fn turns_ended(events: &mut broadcast::Receiver<ThreadEvent>, turns: usize) {
+        let ending = async {
+            for _ in 0..turns {
+                while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), ending).await.expect("the turns never ended");
+    }
+
     /// Nothing is asked of the agent until a client asks; then the thread says it is asking, and what the agent
     /// offers. A choice the offer holds waits, and is taken once the agent says it runs on it; one it does not hold
     /// changes nothing.
@@ -2248,11 +2536,11 @@ mod tests {
         assert_eq!(next_choosing(&mut events).await, picked(Part::Model, choosable("two", false), Stands::Taken));
         let snapshot = thread.subscribe().unwrap().0;
         assert_eq!(snapshot.settings.model.as_deref(), Some("two said"));
-        assert_eq!(*log.lock().unwrap(), ["offer", "choose two"]);
+        assert_eq!(*log.lock().unwrap(), ["offer", "start none none", "choose two"]);
         // Asked again, the agent is asked again, and the thread, which holds the same offer, tells nothing new.
         thread.choices();
         let asked_again = async {
-            while log.lock().unwrap().len() < 3 {
+            while log.lock().unwrap().len() < 4 {
                 tokio::task::yield_now().await
             }
         };
@@ -2280,16 +2568,16 @@ mod tests {
         thread.send("Second".to_owned());
         waits(&mut events, "Second").await;
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(*log.lock().unwrap(), ["offer", r#"turn Message("First")"#], "the turn that runs was changed");
+        let running = ["offer", "start none none", r#"turn Message("First")"#];
+        assert_eq!(*log.lock().unwrap(), running, "the turn that runs was changed");
         gate.notify_one();
         // What the turn that ran said of the mode was before the choice reached the agent, so it took nothing.
-        let ended = async { while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {} };
-        tokio::time::timeout(Duration::from_secs(5), ended).await.expect("the first turn never ended");
+        turns_ended(&mut events, 1).await;
         assert_eq!(next_choosing(&mut events).await, picked(Part::Mode, choosable("asks", false), Stands::Taken));
-        let second = async { while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {} };
-        tokio::time::timeout(Duration::from_secs(5), second).await.expect("the second turn never ended");
+        turns_ended(&mut events, 1).await;
 
-        let expected = ["offer", r#"turn Message("First")"#, "choose asks", r#"turn Message("Second")"#];
+        let expected =
+            ["offer", "start none none", r#"turn Message("First")"#, "choose asks", r#"turn Message("Second")"#];
         assert_eq!(*log.lock().unwrap(), expected);
     }
 
@@ -2313,13 +2601,13 @@ mod tests {
         stops.notify_one();
 
         assert_eq!(next_choosing(&mut events).await, picked(Part::Mode, choosable("skips", true), Stands::Lapsed));
-        assert_eq!(*log.lock().unwrap(), ["offer", "choose one", "choose skips"]);
-        let chosen = thread.subscribe().unwrap().0.chosen;
-        assert_eq!(chosen.model.unwrap().stands, Stands::Taken);
+        assert_eq!(*log.lock().unwrap(), ["offer", "start none none", "choose one", "choose skips"]);
+        let snapshot = thread.subscribe().unwrap().0;
+        assert_eq!(snapshot.chosen.model.unwrap().stands, Stands::Taken);
+        assert_eq!(snapshot.settings.mode, None, "the mode of a program that ended was still said");
     }
 
-    /// A choice the agent's program refuses says why, in the program's words, and what the thread runs on is as it
-    /// was.
+    /// A choice the agent's program refuses says why, in the words the agent gives the thread, and what the thread runs on is as it was.
     #[tokio::test]
     async fn a_refused_choice_says_why_and_changes_nothing_the_thread_runs_on() {
         let directory = TestDirectory::new();
@@ -2337,53 +2625,127 @@ mod tests {
         assert_eq!(thread.subscribe().unwrap().0.settings, Settings::default());
     }
 
-    /// As the daemon loads a thread, no program its agent ran is running, so a choice that skips checks has lapsed,
-    /// whether it was taken or waited, and nothing is asked of the agent, but a choice that waits is handed over
-    /// again, for the next program to start on.
+    /// While the agent's program holds a message of the user's that it has yet to take up, as when it began a turn of
+    /// its own first, nothing the user chooses meanwhile reaches it, of either part: what is chosen is handed over only
+    /// once that message's turn is over.
     #[tokio::test]
-    async fn a_thread_loaded_again_lapses_what_skipped_checks_and_hands_over_again_what_waits() {
+    async fn a_choice_waits_behind_a_message_the_agent_holds_through_a_turn_it_began_first() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (gate, opened) = (Arc::<tokio::sync::Notify>::default(), Opened::default());
+        let agent = Overtaken { gate: Arc::clone(&gate), opened: Arc::clone(&opened), ..Overtaken::default() };
+        let stored = store.create("test", "/", None).unwrap();
+        let thread = Thread::start(stored, store.clone(), Box::new(agent), unlisted(), Account::new(false));
+        let mut events = thread.events().unwrap();
+        offered(&thread, &mut events).await;
+        thread.send("First".to_owned());
+        while opened.lock().unwrap().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+
+        thread.choose(Part::Model, "two", false);
+        thread.choose(Part::Mode, "skips", true);
+        gate.notify_one();
+        turns_ended(&mut events, 2).await;
+        let taken = |part| thread.subscribe().unwrap().0.chosen.of(part).map(|pick| pick.stands.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while taken(Part::Mode) != Some(Stands::Taken) && Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+
+        let expected = ["offer", r#"Message("First")"#, "Woke", r#"Message("First")"#, "choose two", "choose skips"];
+        assert_eq!(*opened.lock().unwrap(), expected);
+    }
+
+    /// As the daemon loads a thread, no program its agent ran is running, so a choice that skips checks has lapsed,
+    /// whether it was taken or waited, and nothing is asked of the agent; a choice that waits is taken by the next
+    /// program as it starts.
+    #[tokio::test]
+    async fn a_thread_loaded_again_lapses_what_skipped_checks_and_starts_its_next_program_on_what_waits() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let record = Record::open(store.create("test", "/", None).unwrap(), unlisted());
         record.publish(picked(Part::Model, choosable("two", false), Stands::Waiting));
         record.publish(picked(Part::Mode, choosable("skips", true), Stands::Taken));
-        let id = record.id();
-        drop(record);
-
-        let (thread, _gate, _stops, log) = choosing(&store, store.resume(store.load(id).unwrap()), None);
-        let mut events = thread.events().unwrap();
-        let chosen = thread.subscribe().unwrap().0.chosen;
-        assert_eq!(chosen.mode.map(|pick| pick.stands), Some(Stands::Lapsed));
-        assert_eq!(next_choosing(&mut events).await, picked(Part::Model, choosable("two", false), Stands::Taken));
-
-        assert_eq!(*log.lock().unwrap(), ["choose two"]);
-        let file = String::from_utf8(std::fs::read(directory.thread_file(id.0)).unwrap()).unwrap();
-        assert_eq!(file.matches(r#""type":"lapsed""#).count(), 1, "{file}");
-    }
-
-    /// A choice taken before the daemon stopped is handed to the agent the thread is loaded with, once, for the next
-    /// program to start on, and still stands as taken; one that waited and skipped checks has lapsed, and is not.
-    #[tokio::test]
-    async fn a_thread_loaded_again_hands_over_once_what_was_taken() {
-        let directory = TestDirectory::new();
-        let store = Store::open(&directory.0).unwrap();
-        let record = Record::open(store.create("test", "/", None).unwrap(), unlisted());
-        record.publish(picked(Part::Model, choosable("one", false), Stands::Taken));
-        record.publish(picked(Part::Mode, choosable("skips", true), Stands::Waiting));
+        record.publish(ThreadEvent::SettingsChanged {
+            settings: said(&RunsOn { model: None, mode: Some(choosable("skips", true)) }),
+        });
         let id = record.id();
         drop(record);
 
         let (thread, gate, _stops, log) = choosing(&store, store.resume(store.load(id).unwrap()), None);
+        let (snapshot, mut events) = thread.subscribe().unwrap();
+        tokio::task::yield_now().await;
+        let asked = log.lock().unwrap().clone();
+        thread.send("After".to_owned());
+        gate.notify_one();
+        turns_ended(&mut events, 1).await;
+
+        assert_eq!(snapshot.chosen.mode.map(|pick| pick.stands), Some(Stands::Lapsed));
+        assert_eq!(snapshot.settings.mode, None, "a mode that lapsed was still said");
+        assert!(asked.is_empty(), "the agent was asked {asked:?} as the thread loaded");
+        assert_eq!(log.lock().unwrap()[0], "start two none");
+        let chosen = thread.subscribe().unwrap().0.chosen;
+        assert_eq!(chosen.model.map(|pick| pick.stands), Some(Stands::Taken));
+        let file = String::from_utf8(std::fs::read(directory.thread_file(id.0)).unwrap()).unwrap();
+        assert_eq!(file.matches(r#""type":"lapsed""#).count(), 1, "{file}");
+    }
+
+    /// What the thread runs on is kept apart from what became of the user's last pick: a choice that lapsed, or that
+    /// was refused, leaves the thread on what it ran on before it, and the next program, after the daemon has
+    /// stopped, starts on that.
+    #[tokio::test]
+    async fn a_pick_that_came_to_nothing_leaves_the_thread_on_what_it_ran_on_before_through_a_restart() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (thread, _gate, stops, _log) = choosing(&store, store.create("test", "/", None).unwrap(), None);
+        let mut events = thread.events().unwrap();
+        offered(&thread, &mut events).await;
+        thread.choose(Part::Model, "two", false);
+        thread.choose(Part::Mode, "asks", false);
+        while next_choosing(&mut events).await != picked(Part::Mode, choosable("asks", false), Stands::Taken) {}
+        thread.choose(Part::Mode, "skips", true);
+        while next_choosing(&mut events).await != picked(Part::Mode, choosable("skips", true), Stands::Taken) {}
+        stops.notify_one();
+        while next_choosing(&mut events).await != picked(Part::Mode, choosable("skips", true), Stands::Lapsed) {}
+        let id = thread.id();
+        thread.stop().await;
+        drop(thread);
+
+        let log = Log::default();
+        let agent = choosing_agent(&log, None);
+        let (thread, gate, _stops, log) = choosing_on(&store, store.resume(store.load(id).unwrap()), agent);
         let mut events = thread.events().unwrap();
         thread.send("After".to_owned());
         gate.notify_one();
-        let ended = async { while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {} };
-        tokio::time::timeout(Duration::from_secs(5), ended).await.expect("the turn never ended");
+        turns_ended(&mut events, 1).await;
 
-        assert_eq!(*log.lock().unwrap(), ["choose one", r#"turn Message("After")"#]);
-        let chosen = thread.subscribe().unwrap().0.chosen;
-        assert_eq!(chosen.model.map(|pick| pick.stands), Some(Stands::Taken));
-        assert_eq!(chosen.mode.map(|pick| pick.stands), Some(Stands::Lapsed));
+        assert_eq!(log.lock().unwrap()[0], "start two asks");
+    }
+
+    /// When the agent's program says by itself that it runs on another choice, the thread runs on that after it, so
+    /// that a mode Claude left is not put back as the next program starts, but one that skips checks is never kept so.
+    #[tokio::test]
+    async fn the_thread_runs_on_what_its_program_last_said_it_ran_on_but_a_choice_that_skips_checks() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (thread, _gate, stops, log) = choosing(&store, store.create("test", "/", None).unwrap(), None);
+        let mut events = thread.events().unwrap();
+        offered(&thread, &mut events).await;
+        thread.choose(Part::Mode, "skips", true);
+        while next_choosing(&mut events).await != picked(Part::Mode, choosable("skips", true), Stands::Taken) {}
+        stops.notify_one();
+        while next_choosing(&mut events).await != picked(Part::Mode, choosable("skips", true), Stands::Lapsed) {}
+
+        thread.choices();
+        let started = async {
+            while log.lock().unwrap().iter().filter(|done| done.starts_with("start")).count() < 2 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), started).await.expect("no program started again");
+
+        assert_eq!(log.lock().unwrap().iter().rfind(|done| done.starts_with("start")).unwrap(), "start none none");
     }
 
     /// An agent that offers nothing to choose says so, as Codex and Antigravity do for now.

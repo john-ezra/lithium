@@ -24,7 +24,8 @@
 //! A thread also says what its agent runs on, its [`Settings`], as the agent's provider says, which the thread keeps,
 //! and the user's [`Limits`] on the provider's account, as the provider last said during a turn, which the daemon
 //! keeps only while it runs, for every thread of that agent at once. A [`ClientMessage::Choices`] asks what the user
-//! may choose for it to run on instead, which the thread then holds as its [`Offer`], and a [`ClientMessage::Choose`]
+//! may choose for it to run on instead, which the thread then holds as its [`Offer`]: the offer is the thread's, told
+//! to every client that follows it and carried in its snapshot, whichever client asked. A [`ClientMessage::Choose`]
 //! chooses one, which the thread holds as its [`Pick`] of that [`Part`] until the agent takes it, and after: what the
 //! thread runs on is still only what the provider says, and a pick says only what was asked and how that went.
 //!
@@ -145,15 +146,17 @@ pub enum ClientMessage {
     /// said, if Git says otherwise than before.
     Look { thread: ThreadId },
     /// Asks what the user may choose for the thread's agent to run on. The daemon answers only with
-    /// [`ThreadEvent::Offered`]: at once, that it is asking, unless the thread holds choices already, and then what the
-    /// agent offers, once it has said. Between turns the agent is asked at once, and while a turn runs, once the turn
-    /// ends. Nothing else asks, so a thread offers nothing until a client asks.
+    /// [`ThreadEvent::Offered`], told to every client that follows the thread, as the offer is the thread's: at once,
+    /// that it is asking, unless the thread holds choices already, and then what the agent offers, once it has said.
+    /// Between turns the agent is asked at once, and while a turn runs, or the agent holds a message it has yet to
+    /// take up, once that turn ends. Nothing else asks, so a thread offers nothing until a client asks.
     Choices { thread: ThreadId },
     /// Chooses `choice`, by its [`Choosable::id`], for the `part` of what the thread's agent runs on, if the thread's
     /// [`Offer`] holds it, and one that [skips permission checks](Choosable::skips_checks) only if `confirmed`, which
     /// says the user confirmed it by a second, deliberate step. It is then the thread's [`Pick`] of that part, which
-    /// waits until the agent takes it: between turns at once, and while a turn runs once the turn ends, so that a
-    /// choice never changes a turn that runs. Any other choice changes nothing.
+    /// waits until the agent takes it: between turns at once, where the agent's program runs, and while a turn runs,
+    /// or the agent holds a message it has yet to take up, once that turn ends, so that a choice never changes a turn
+    /// that runs; or else as the agent's next program starts. Any other choice changes nothing.
     Choose {
         thread: ThreadId,
         part: Part,
@@ -365,8 +368,9 @@ pub enum ThreadEvent {
     LimitsChanged {
         limits: Limits,
     },
-    /// The daemon now holds `offer` of what the user may choose for the thread's agent to run on. It is the agent's
-    /// program's to say, so the daemon keeps it only while it runs, and it is never recorded.
+    /// The daemon now holds `offer` of what the user may choose for the thread's agent to run on, which every client
+    /// that follows the thread is told. It is the agent's program's to say, so the daemon keeps it only while it runs,
+    /// and it is never recorded.
     Offered {
         offer: Offer,
     },
@@ -407,13 +411,15 @@ pub struct Thread {
     pub head: Option<Head>,
     /// Whether the folder is in a worktree the daemon made for the thread when it started.
     pub worktree: bool,
-    /// What the thread's agent runs on, as its provider last said, which the thread keeps: after the daemon restarts,
-    /// what it last ran on until the provider says otherwise.
+    /// What the thread's agent runs on, as [`Settings`] says, which the thread keeps: after the daemon restarts, what
+    /// the next program will start on, which is what the thread last ran on, but for a mode that skipped permission
+    /// checks, which has lapsed.
     pub settings: Settings,
     /// The user's limits on the agent's provider's account, which the daemon does not keep: after it restarts, they
     /// are not yet known until a turn on the same agent hears of them.
     pub limits: Limits,
-    /// What the user may choose for the agent to run on, as the agent last offered, which the daemon does not keep.
+    /// What the user may choose for the agent to run on, as the agent last offered, which the daemon does not keep
+    /// once it stops.
     pub offer: Offer,
     /// What the user last chose of each part, and how it stands.
     pub chosen: Chosen,
@@ -502,15 +508,19 @@ pub enum Stands {
     Waiting,
     /// The agent's program took it, and has said what it runs on since.
     Taken,
-    /// The agent's program refused it, for this reason, in its own words.
+    /// The agent's program refused it, for this reason, in Null Code's words, which pass on nothing the program said
+    /// of why: what the thread runs on is as it was.
     Refused { reason: String },
     /// It [skips permission checks](Choosable::skips_checks), and the program that took it, or would have, has
-    /// stopped, or the daemon has, so it holds no more: the next program starts as though it had not been chosen.
+    /// stopped, or the daemon has, so it holds no more: the next program starts on what the thread ran on before it.
     Lapsed,
 }
 
-/// What a thread's agent runs on, as its provider's own program last said, which is never what Null Code asked it to
-/// run on: each part is there only once the program has said it.
+/// What a thread's agent runs on, as the provider's own program that runs its next turn last said, which is never what
+/// Null Code asked it to run on: each part is there only once a program has said it, and of a part a program started
+/// on a [`Pick`] of, only once that program says it, the pick saying meanwhile what it is to run on. Where no program
+/// runs, it is what the next will start on, where the thread knows it: what the thread last ran on, and nothing of a
+/// part a pick waits for.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "SettingsSaid")]
 pub struct Settings {

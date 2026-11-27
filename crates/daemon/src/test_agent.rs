@@ -1,5 +1,5 @@
-use crate::agent::{Agent, ChooseFuture, FromUser, OfferFuture, Settling, Start, Turn, TurnFuture};
-use nullcode_protocol::{Choosable, ItemKind, Offer, Part, Setting, Settings, ThreadId};
+use crate::agent::{Agent, Between, ChooseFuture, FromUser, OfferFuture, Program, RunsOn, Start, Turn, TurnFuture};
+use nullcode_protocol::{Choosable, ItemKind, Offer, Part, Setting, Settings};
 use std::time::Duration;
 
 /// What the test agent answers to every message.
@@ -21,17 +21,30 @@ const MODES: [(&str, &str, &str, bool); 2] = [
 ];
 
 /// The built-in agent: it answers every message with [`REPLY`], one word at a time, and stops where it is when
-/// interrupted. It offers models and permission modes that change nothing, and runs on each as soon as it is chosen,
-/// as it has no program to ask.
+/// interrupted. It offers models and permission modes that change nothing, as the program it says it runs from the
+/// first time it is asked what it offers, which is itself and never ends, and runs on each as soon as it is chosen.
 pub struct TestAgent {
     piece_delay: Duration,
+    program: Option<Program>,
 }
 
 impl TestAgent {
     /// An agent that waits `piece_delay` before each piece of its reply, so the stream can be watched.
     pub fn new(piece_delay: Duration) -> Self {
-        Self { piece_delay }
+        Self { piece_delay, program: None }
     }
+}
+
+/// One of the test agent's choices, by its id, name, and description, and whether it skips the checks.
+fn choosable((id, name, description, skips_checks): (&str, &str, &str, bool)) -> Choosable {
+    let said_as = Some(name.to_owned());
+    Choosable { id: id.to_owned(), name: name.to_owned(), description: description.to_owned(), skips_checks, said_as }
+}
+
+/// What the test agent runs on of `on`, in the thread's words.
+fn said(on: &RunsOn) -> Settings {
+    let said = |part| on.of(part).and_then(|choice: &Choosable| Setting::new(choice.name.clone()));
+    Settings { model: said(Part::Model), mode: said(Part::Mode) }
 }
 
 impl Default for TestAgent {
@@ -55,25 +68,26 @@ impl Agent for TestAgent {
         })
     }
 
-    fn offer(&mut self, _thread: ThreadId) -> OfferFuture<'_> {
-        let choosable = |(id, name, description, skips_checks): (&str, &str, &str, bool)| Choosable {
-            id: id.to_owned(),
-            name: name.to_owned(),
-            description: description.to_owned(),
-            skips_checks,
-            said_as: None,
-        };
+    /// Starts its program the first time, on what the thread holds, its first model and mode standing for what the
+    /// thread has never run on, and says at once that it runs on that.
+    fn offer<'a>(&'a mut self, between: &'a mut Between) -> OfferFuture<'a> {
         let models = MODELS.map(|(id, name, description)| choosable((id, name, description, false)));
-        let offer = Offer::Choices { models: models.to_vec(), modes: MODES.map(choosable).to_vec() };
-        Box::pin(std::future::ready(offer))
+        let modes = MODES.map(choosable);
+        if self.program.is_none() {
+            let defaults = RunsOn { model: Some(models[0].clone()), mode: Some(modes[0].clone()) };
+            let (program, on) = between.start_program(defaults);
+            program.said(said(&on), on);
+            self.program = Some(program);
+        }
+        Box::pin(std::future::ready(Offer::Choices { models: models.to_vec(), modes: modes.to_vec() }))
     }
 
-    fn choose<'a>(&'a mut self, part: Part, choice: &'a Choosable, settling: &'a mut Settling) -> ChooseFuture<'a> {
-        let said = Setting::new(choice.name.clone());
-        settling.settings(match part {
-            Part::Model => Settings { model: said, mode: None },
-            Part::Mode => Settings { model: None, mode: said },
-        });
+    fn choose<'a>(&'a mut self, part: Part, choice: &'a Choosable, _between: &'a mut Between) -> ChooseFuture<'a> {
+        if let Some(program) = &self.program {
+            let mut on = RunsOn::default();
+            on.set(part, Some(choice.clone()));
+            program.said(said(&on), on);
+        }
         Box::pin(std::future::ready(()))
     }
 }
