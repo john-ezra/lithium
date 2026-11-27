@@ -1,7 +1,7 @@
 use nullcode_protocol::{
-    Answer, Attachment, Choice, ClientMessage, ContentHash, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState,
-    Question, Questions, Reply, Request, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, WaitingMessage,
-    decode, encode,
+    Answer, Attachment, Choice, ClientMessage, ContentHash, DaemonMessage, Head, Hello, Item, ItemId, ItemKind,
+    ItemState, NewWorktree, Question, Questions, Reply, Request, Thread, ThreadEvent, ThreadId, ThreadState,
+    ThreadSummary, WaitingMessage, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -76,17 +76,28 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         .collect(),
         waiting: vec![WaitingMessage { id: ItemId(5), text: text.clone() }],
         running_turn: Some(ItemId(0)),
+        head: Some(Head::Branch("feat/two-words".to_owned())),
+        worktree: true,
     };
 
     round_trip(&Hello::current());
-    round_trip(&ClientMessage::Start { agent: Some("test".to_owned()), folder: snapshot.folder.clone() });
-    round_trip(&ClientMessage::Start { agent: None, folder: snapshot.folder.clone() });
+    let folder = snapshot.folder.clone();
+    round_trip(&ClientMessage::Start { agent: Some("test".to_owned()), folder: folder.clone(), worktree: None });
+    round_trip(&ClientMessage::Start { agent: None, folder: folder.clone(), worktree: None });
+    for branch in [None, Some("feat/login".to_owned())] {
+        round_trip(&ClientMessage::Start {
+            agent: None,
+            folder: folder.clone(),
+            worktree: Some(NewWorktree { branch }),
+        });
+    }
     round_trip(&ClientMessage::Send { thread, text: text.clone() });
     round_trip(&ClientMessage::Open { thread });
     round_trip(&ClientMessage::Interrupt { thread, turn: item });
     round_trip(&ClientMessage::Answer { thread, item, answer: Answer::Allow });
     round_trip(&ClientMessage::Answer { thread, item, answer: Answer::Deny });
     round_trip(&ClientMessage::Reply { thread, item, question: 1, reply: replies[0].clone() });
+    round_trip(&ClientMessage::Look { thread });
     round_trip(&DaemonMessage::Opened { thread: snapshot.clone() });
     round_trip(&DaemonMessage::Refused { reason: text.clone() });
     round_trip(&ClientMessage::List);
@@ -120,6 +131,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::Questioned { item, questions: questions.clone() },
         ThreadEvent::Replied { item, reply: replies[1].clone() },
         ThreadEvent::TurnCompleted,
+        ThreadEvent::HeadChanged { head: Some(Head::Branch(text.clone())) },
+        ThreadEvent::HeadChanged { head: Some(Head::Detached("a1b2c3d".to_owned())) },
+        ThreadEvent::HeadChanged { head: None },
     ] {
         round_trip(&DaemonMessage::Event { thread, event });
     }

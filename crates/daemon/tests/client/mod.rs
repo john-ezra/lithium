@@ -5,7 +5,7 @@
 use nullcode_protocol::{
     ClientMessage, DaemonMessage, Hello, Thread, ThreadEvent, ThreadId, ThreadSummary, decode, encode,
 };
-use nullcoded::{Agents, LocalSocket, Store, serve};
+use nullcoded::{Agents, Git, LocalSocket, Store, serve};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -13,6 +13,11 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+
+/// How long a test waits for what the daemon is to do before taking the test as hung, so that it ends: no claim of how
+/// fast the daemon is, and so far beyond anything a loaded machine takes, an interrupted agent's stopping, in which the
+/// daemon may send nothing, and a refused start's every `git` among it.
+pub const HUNG: Duration = Duration::from_secs(120);
 
 /// A socket path in a directory of its own, removed with the directory when dropped.
 pub struct SocketPath(pub PathBuf);
@@ -44,7 +49,12 @@ impl Drop for SocketPath {
 pub fn start_daemon(path: &SocketPath, agents: Agents) {
     let socket = LocalSocket::bind(&path.0).expect("bind the socket");
     let store = Store::open(&path.state()).expect("open the state");
-    tokio::spawn(serve(socket, store, agents));
+    tokio::spawn(serve(socket, store, agents, isolated_git()));
+}
+
+/// The `git` a test's daemon runs, which reads no one's settings, so that no test reads or depends on the user's.
+pub fn isolated_git() -> Git {
+    Git::with_settings("/dev/null")
 }
 
 /// A daemon in a runtime of its own, so that ending the run ends everything the daemon started, as the end of its
@@ -52,6 +62,7 @@ pub fn start_daemon(path: &SocketPath, agents: Agents) {
 pub struct Run {
     runtime: tokio::runtime::Runtime,
     store: Store,
+    git: Git,
     serving: tokio::task::JoinHandle<std::io::Result<std::convert::Infallible>>,
 }
 
@@ -60,17 +71,18 @@ impl Run {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let store = Store::open(&path.state()).expect("open the state");
         let socket = runtime.block_on(async { LocalSocket::bind(&path.0) }).expect("bind the socket");
-        let serving = runtime.spawn(serve(socket, store.clone(), agents));
-        Self { runtime, store, serving }
+        let git = isolated_git();
+        let serving = runtime.spawn(serve(socket, store.clone(), agents, git.clone()));
+        Self { runtime, store, git, serving }
     }
 
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
         self.runtime.block_on(future)
     }
 
-    /// Stops the daemon as a signal does: it stops serving, letting go of every thread no client holds, and closes
-    /// its store, so what it held back is written, and the disk has it all. Returns whether the store said the disk
-    /// has every change it recorded.
+    /// Stops the daemon as a signal does: it stops serving, letting go of every thread no client holds, closes its
+    /// store, so what it held back is written, and the disk has it all, and then ends every `git` it runs. Returns
+    /// whether the store said the disk has every change it recorded.
     pub fn stop(self) -> bool {
         self.stopping(|| {}, async {}).0
     }
@@ -94,7 +106,8 @@ impl Run {
         let _ = self.runtime.block_on(self.serving);
         between();
         let saved = self.store.close();
-        (saved, self.runtime.block_on(stopping))
+        let (stopped, ()) = self.runtime.block_on(async { tokio::join!(stopping, self.git.stop()) });
+        (saved, stopped)
     }
 
     /// Ends the daemon as `kill -9` does: what it held back is lost, and only what it had written stays.
@@ -134,7 +147,8 @@ impl Client {
 
     /// Starts a thread on this connection.
     pub async fn start(&mut self, agent: &str, folder: &str) -> Thread {
-        self.send(ClientMessage::Start { agent: Some(agent.to_owned()), folder: folder.to_owned() }).await;
+        self.send(ClientMessage::Start { agent: Some(agent.to_owned()), folder: folder.to_owned(), worktree: None })
+            .await;
         self.opened().await
     }
 
@@ -186,10 +200,9 @@ impl Client {
 
     /// The next line, or `None` once the daemon closes the connection.
     pub async fn line(&mut self) -> Option<String> {
-        // Longer than an interrupted agent has to stop, in which the daemon may send nothing.
-        tokio::time::timeout(Duration::from_secs(10), self.lines.next_line())
+        tokio::time::timeout(HUNG, self.lines.next_line())
             .await
-            .expect("the daemon answers within ten seconds")
+            .expect("the daemon answered nothing for as long as a hung test is given")
             .expect("read")
     }
 

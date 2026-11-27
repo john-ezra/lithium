@@ -11,6 +11,8 @@ pub struct Wants {
     /// What the page says of the daemon, under the bar: why the link to it is down, or that it does not yet follow
     /// the thread shown; and what is in the message box that was not sent, or was given back, and why.
     pub refusal: u16,
+    /// The choice of a worktree for the new thread shown, while it is to start in one.
+    pub choice: u16,
     /// Whether other threads ask, which the notice above the message box says.
     pub notice: bool,
     /// The lines of the message box's text, at least one.
@@ -38,6 +40,7 @@ pub struct Rows {
     pub line: u16,
     pub glance: u16,
     pub keys: u16,
+    pub choice: u16,
     pub refusal: u16,
     pub notice: u16,
     /// The lines of the message box's text, inside its two borders, which show only with a line.
@@ -49,10 +52,10 @@ pub const CONVERSATION_LEAST: u16 = 5;
 
 /// The rows of a page `height` rows high that each part of `wants` gets. Kept first, in this order: the bar; the
 /// message box with one line; and the keys that answer the request with the first row of its line, which says what
-/// they answer, whole or not at all. Then, as far as the rows go: the rest of the request's line; what the page says
-/// of the daemon; the notice; the message box's further lines; the conversation, to [`CONVERSATION_LEAST`]; the
-/// glance; and the conversation all that is left. The conversation gives the request its gap once it has a row
-/// besides.
+/// they answer, whole or not at all. Then, as far as the rows go: the rest of the request's line; the choice of a
+/// worktree for a new thread; what the page says of the daemon; the notice; the message box's further lines; the
+/// conversation, to [`CONVERSATION_LEAST`]; the glance; and the conversation all that is left. The conversation gives
+/// the request its gap once it has a row besides.
 pub fn share(height: u16, wants: Wants) -> Rows {
     let mut left = Left(height);
     let mut rows = Rows { bar: left.take(1), ..Rows::default() };
@@ -66,6 +69,7 @@ pub fn share(height: u16, wants: Wants) -> Rows {
     if let Some(request) = wants.request {
         rows.line += left.take(request.line.saturating_sub(rows.line));
     }
+    rows.choice = left.take(wants.choice);
     rows.refusal = left.take(wants.refusal);
     rows.notice = left.take(u16::from(wants.notice));
     if rows.message > 0 {
@@ -106,7 +110,7 @@ mod tests {
     #[test]
     fn the_rows_go_to_what_is_kept_first_then_in_order_and_the_conversation_takes_what_is_left() {
         let asks = |line, glance, keys| Some(Request { line, glance, keys });
-        let wants = |request, refusal, notice, message| Wants { request, refusal, notice, message };
+        let wants = |request, refusal, notice, message| Wants { request, refusal, notice, message, choice: 0 };
         let rows = |bar, conversation, gap, line, glance, keys, refusal, notice, message| Rows {
             bar,
             conversation,
@@ -117,6 +121,7 @@ mod tests {
             refusal,
             notice,
             message,
+            choice: 0,
         };
         #[rustfmt::skip]
         let table = [
@@ -150,13 +155,18 @@ mod tests {
             // A new thread the daemon would not start.
             (24, wants(None, 2, false, 1), rows(1, 18, 0, 0, 0, 0, 2, 0, 1)),
             (5, wants(None, 3, false, 1), rows(1, 0, 0, 0, 0, 0, 1, 0, 1)),
+            // A new thread to start in a worktree, whose choice takes its row before why it would not start.
+            (24, Wants { choice: 1, ..wants(None, 0, false, 1) }, Rows { choice: 1, ..rows(1, 19, 0, 0, 0, 0, 0, 0, 1) }),
+            (24, Wants { choice: 1, ..wants(None, 2, false, 1) }, Rows { choice: 1, ..rows(1, 17, 0, 0, 0, 0, 2, 0, 1) }),
+            (5, Wants { choice: 1, ..wants(None, 3, false, 1) }, Rows { choice: 1, ..rows(1, 0, 0, 0, 0, 0, 0, 0, 1) }),
+            (4, Wants { choice: 1, ..wants(None, 0, false, 1) }, rows(1, 0, 0, 0, 0, 0, 0, 0, 1)),
         ];
         for (height, wants, expected) in table {
             let given = share(height, wants);
             assert_eq!(given, expected, "{height} rows for {wants:?}");
             let message = if given.message > 0 { given.message + 2 } else { 0 };
             let parts = [given.bar, given.conversation, given.gap, given.line, given.glance, given.keys];
-            let total: u16 = parts.iter().sum::<u16>() + given.refusal + given.notice + message;
+            let total: u16 = parts.iter().sum::<u16>() + given.choice + given.refusal + given.notice + message;
             assert!(total <= height, "{height} rows for {wants:?}: {total} given");
         }
     }

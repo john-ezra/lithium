@@ -10,8 +10,9 @@ use crate::fit::{
     columns, cut_end, cut_start, fitted, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
 };
 use crate::link::{Disconnected, Reconnected};
-use crate::list::{Chosen, List, state_word};
+use crate::list::{Chosen, List, branch_shown, state_word};
 use crate::page;
+use crate::worktree::Choice;
 use nullcode_protocol::{ClientMessage, DaemonMessage, Reply, Thread, ThreadEvent, ThreadId};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -59,9 +60,17 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
         .padding_x(1)
         .child(&message);
     let others = Text::new(app, "").fg(theme.warning).padding_x(2).wrap(WrapMode::None).visible(false);
+    let choice = Choice::new(app, &message);
     let body = View::new(app).column();
-    let page =
-        View::new(app).column().grow(1.0).child(&bar).child(&refusal).child(&body).child(&others).child(&message_box);
+    let page = View::new(app)
+        .column()
+        .grow(1.0)
+        .child(&bar)
+        .child(&refusal)
+        .child(&body)
+        .child(&others)
+        .child(&choice.view)
+        .child(&message_box);
     let list = List::new(app, home.clone());
     app.root().add(&page).add(&list.view);
     let mut following = HashSet::new();
@@ -96,6 +105,7 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
         message_box,
         message: message.clone(),
         others,
+        choice,
         body,
         page,
         refusal,
@@ -184,10 +194,11 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
             if text.trim().is_empty() || !screen.reachable() {
                 return;
             }
+            let worktree = screen.choice.wanted();
             let sent = match &mut screen.shown {
                 Shown::New(New { stage: Stage::Starting(_), .. }) => return,
                 Shown::New(New { agent, folder, stage }) => {
-                    let start = ClientMessage::Start { agent: agent.clone(), folder: folder.clone() };
+                    let start = ClientMessage::Start { agent: agent.clone(), folder: folder.clone(), worktree };
                     let sent = (screen.send)(start);
                     if sent {
                         *stage = Stage::Starting(text.to_owned());
@@ -329,6 +340,8 @@ struct Screen {
     message: Textarea,
     /// Above the message box, while other threads ask the user's permission: how many, and the key to see them.
     others: Text,
+    /// Above the message box of a new thread, whether it is to start in a new worktree.
+    choice: Choice,
     /// Where the conversation of a thread the daemon has shows.
     body: View,
     /// Everything that shows the thread, which the list takes the place of.
@@ -351,26 +364,43 @@ const FOLDER_LEAST: usize = 12;
 /// The least of the title the bar shows, cut, rather than none of it, and beside a folder, rather than no folder.
 const TITLE_LEAST: usize = 2;
 
-/// The thread's `title`, `folder`, and `agent`, for a bar with `room` columns for them, as many as fit in that order
-/// of importance: the agent gives way first, then the title and the folder share the room, the folder taking up to
-/// half, whole if it fits there and else cut at its start so that its end stays, and on a bar too narrow for the least
-/// of it, with the separator and some of the title beside it, the title is all there is, if there is room for the
-/// least of it.
-fn bar(app: &App, title: &str, folder: &str, agent: &str, room: usize) -> String {
-    let whole = [title, folder, agent].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
-    let without_agent = format!("{title} · {folder}");
-    if let Some(shown) = [whole, without_agent].into_iter().find(|shown| columns(app, shown) <= room) {
+/// The thread's `title`, `folder`, `branch`, and `agent`, for a bar with `room` columns for them, as many as fit in
+/// that order of importance: the agent gives way first; then the folder is cut at its start, so that its end stays,
+/// down to the least of it, before the branch gives way, whole; then the folder is cut again; and on a bar too narrow
+/// for the least of it, with the separator and some of the title beside it, the title is all there is, if there is
+/// room for the least of it.
+fn bar(app: &App, title: &str, folder: &str, branch: &str, agent: &str, room: usize) -> String {
+    let whole = [title, folder, branch, agent].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>();
+    let whole = whole.join(" · ");
+    if columns(app, &whole) <= room {
+        return whole;
+    }
+    let beside_branch = room.checked_sub(3 + columns(app, branch)).filter(|_| !branch.is_empty());
+    if let Some(shown) = beside_branch.and_then(|room| with_folder(app, title, folder, room)) {
+        return format!("{shown} · {branch}");
+    }
+    if let Some(shown) = with_folder(app, title, folder, room) {
         return shown;
+    }
+    let whole = columns(app, title) <= room;
+    if whole || room >= TITLE_LEAST { cut_end(app, title, room) } else { String::new() }
+}
+
+/// `title` and `folder` in `room` columns: whole if they fit, and else the folder takes up to half, whole if it fits
+/// there and else cut at its start, and the title the rest, cut at its end; or nothing if that leaves too little of
+/// the folder to tell it by, or no room beside it for the separator and the least of the title.
+fn with_folder(app: &App, title: &str, folder: &str, room: usize) -> Option<String> {
+    let whole = format!("{title} · {folder}");
+    if columns(app, &whole) <= room {
+        return Some(whole);
     }
     let length = columns(app, folder);
     let kept = length.min(room / 2);
-    // Too little of the folder to tell it by, or no room beside it for the separator and some of the title.
     if kept < length.min(FOLDER_LEAST) || room < kept + 3 + TITLE_LEAST {
-        let whole = columns(app, title) <= room;
-        return if whole || room >= TITLE_LEAST { cut_end(app, title, room) } else { String::new() };
+        return None;
     }
     let folder = cut_start(app, folder, kept);
-    format!("{} · {folder}", cut_end(app, title, room.saturating_sub(3 + columns(app, &folder))))
+    Some(format!("{} · {folder}", cut_end(app, title, room.saturating_sub(3 + columns(app, &folder)))))
 }
 
 /// The word for the link to the daemon while it is down, which the bar and the list show in place of where the thread
@@ -395,7 +425,7 @@ fn down_said(app: &App, Disconnected { reason, retrying, .. }: &Disconnected) ->
 
 impl Screen {
     /// Acts on `key` before the message box sees it, and says whether it did: in the list while it shows, and else
-    /// ctrl+t, which shows it, and the conversation's keys.
+    /// ctrl+t, which shows it, a new thread's worktree choice, and the conversation's keys.
     fn key(&mut self, app: &App, key: &KeyEvent) -> bool {
         if key.kind == KeyEventKind::Release {
             return false;
@@ -413,8 +443,20 @@ impl Screen {
             self.take_kept(app);
             return true;
         }
-        let Shown::Thread(conversation) = &self.shown else {
-            return false;
+        let conversation = match &self.shown {
+            Shown::Thread(conversation) => conversation,
+            Shown::New(New { stage: Stage::Starting(_), .. }) => return false,
+            Shown::New(_) if key.matches("ctrl+g") => {
+                self.choice.toggle(&self.message);
+                self.refresh(app);
+                return true;
+            }
+            Shown::New(_) if self.choice.is_on() && key.matches("tab") => {
+                self.choice.switch(&self.message);
+                self.refresh(app);
+                return true;
+            }
+            Shown::New(_) => return false,
         };
         let did = conversation.borrow_mut().key(app, key);
         self.refresh(app);
@@ -436,19 +478,20 @@ impl Screen {
             conversation.borrow_mut().set_typed(app, self.message.text());
         }
         let width = usize::from(app.size().0);
-        let (title, folder, agent, state, running, enter_allows) = match &self.shown {
+        let (title, folder, branch, agent, state, running, enter_allows) = match &self.shown {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
                 let state = state_word(thread.state(), &self.theme).0;
                 let (folder, agent) = (thread.folder.clone(), thread.agent.clone());
-                let title = thread.title().into_owned();
-                (title, folder, agent, state, conversation.interrupts(), conversation.enter_allows())
+                let (title, branch) =
+                    (thread.title().into_owned(), branch_shown(app, thread.head.as_ref(), thread.worktree));
+                (title, folder, branch, agent, state, conversation.interrupts(), conversation.enter_allows())
             }
             Shown::New(New { agent, folder, stage }) => {
                 let state = if matches!(stage, Stage::Starting(_)) { "starting" } else { "idle" };
                 let agent = agent.as_ref().or(self.first_agent.as_ref()).cloned().unwrap_or_default();
-                (String::new(), folder.clone(), agent, state, false, false)
+                (String::new(), folder.clone(), String::new(), agent, state, false, false)
             }
         };
         let status = self.disconnected.as_ref().map_or(state, down_word);
@@ -459,21 +502,26 @@ impl Screen {
         let folder = one_line(app, &folder_as_shown(&folder, self.home.as_deref()));
         // The bar's margins, and a gap before the status.
         let room = width.saturating_sub(4 + columns(app, &status));
-        let title = bar(app, title, &folder, &agent, room);
+        let title = bar(app, title, &folder, &branch, &agent, room);
         // An empty title would still take a column of the bar, which the status may need.
         self.title.visible(!title.is_empty());
         self.title.set_text(title);
         self.status.set_text(status);
         let about = self.about_daemon(app);
         let reachable = self.reachable();
+        let choosing = matches!(&self.shown, Shown::New(New { stage, .. }) if !matches!(stage, Stage::Starting(_)));
+        let (worktree, naming) = (choosing && self.choice.is_on(), choosing && self.choice.has_keyboard());
         let hints = [
             (reachable && running).then_some("esc interrupt"),
             Some("ctrl+t threads"),
             (!self.kept.is_empty()).then_some("ctrl+r kept"),
             // Enter allows the request ctrl+y was pressed for.
-            (reachable && !enter_allows).then_some("enter send"),
+            (reachable && !enter_allows && !naming).then_some("enter send"),
+            naming.then_some("tab message"),
+            (worktree && !naming).then_some("tab branch"),
+            choosing.then_some(if worktree { "ctrl+g no worktree" } else { "ctrl+g worktree" }),
             Some("ctrl+c quit"),
-            Some("shift+enter new line"),
+            (!naming).then_some("shift+enter new line"),
         ];
         let hints: Vec<&str> = hints.into_iter().flatten().collect();
         // The border's two corners, and a stretch of it on each side of the title.
@@ -522,8 +570,8 @@ impl Screen {
     }
 
     /// Gives each part of the page the rows [`page::share`] decides it gets of what there is to show: the bar, the
-    /// thread's conversation and its request, what is said `about` the daemon, the notice if there is to be one, and
-    /// the message box. A part given none is not drawn.
+    /// thread's conversation and its request, the new thread's worktree choice, what is said `about` the daemon, the
+    /// notice if there is to be one, and the message box. A part given none is not drawn.
     fn lay_out(&self, app: &App, about: Option<&str>, notice: bool) {
         let (width, height) = app.size();
         // The refusal's margins.
@@ -543,6 +591,7 @@ impl Screen {
             request: conversation.and_then(|conversation| conversation.borrow().wants(app)),
             refusal: refusal.as_ref().map_or(0, |(_, lines)| rows(lines.len())),
             notice,
+            choice: u16::from(conversation.is_none() && self.choice.is_on()),
             message: typed
                 .map_or(1, |(typed, _)| u16::try_from(typed).unwrap_or(MESSAGE_LINES))
                 .clamp(1, MESSAGE_LINES),
@@ -556,10 +605,13 @@ impl Screen {
             conversation.borrow_mut().fit(app, given);
         }
         self.others.height(given.notice).visible(given.notice > 0);
+        self.choice.lay_out(app, given.choice);
         self.message.height(given.message);
         self.message_box.height(given.message + 2).visible(given.message > 0);
-        // A widget hidden loses the keyboard, which the message box has whenever the page shows.
-        if given.message > 0 && self.page.is_visible() && !self.message.is_focused() {
+        // A widget hidden loses the keyboard, which the message box has whenever the page shows but while the branch
+        // of a worktree is typed.
+        let naming = self.choice.has_keyboard();
+        if given.message > 0 && self.page.is_visible() && !self.message.is_focused() && !naming {
             self.message.focus();
         }
     }
@@ -604,7 +656,10 @@ impl Screen {
                 self.body.add(&conversation.borrow().view);
                 self.drafts.remove(&conversation.borrow().thread().id)
             }
-            Shown::New(_) => None,
+            Shown::New(_) => {
+                self.choice.reset();
+                None
+            }
         };
         match std::mem::replace(&mut self.shown, shown) {
             Shown::Thread(left) => {
@@ -680,13 +735,18 @@ impl Screen {
         !key.matches("ctrl+c")
     }
 
-    /// Shows the thread `id`, at once if the screen follows it already, else once the daemon has opened it.
+    /// Shows the thread `id`, at once if the screen follows it already, asking the daemon to look where its folder
+    /// stands now, as opening it does, else once the daemon has opened it. A thread the connection does not follow
+    /// yet is not asked about, as the daemon may no longer have it; opening it again looks for itself.
     fn open(&mut self, app: &App, id: ThreadId) {
-        if self.shown_id() == Some(id) {
-            return self.reveal(app);
-        }
-        if let Some(thread) = self.followed.remove(&id) {
-            return self.show_thread(app, thread);
+        if self.shown_id() == Some(id) || self.followed.contains_key(&id) {
+            if self.disconnected.is_none() && self.following.contains(&id) {
+                (self.send)(ClientMessage::Look { thread: id });
+            }
+            return match self.followed.remove(&id) {
+                Some(thread) => self.show_thread(app, thread),
+                None => self.reveal(app),
+            };
         }
         if self.opening.iter().any(|opening| matches!(opening, Opening::Thread(asked) if *asked == id)) {
             self.wanted = Some(id);
@@ -708,6 +768,8 @@ impl Screen {
         self.following.insert(id);
         match self.opening.pop_front() {
             Some(Opening::Start) => {
+                // The choice was the new thread's, which is now started.
+                self.choice.reset();
                 let conversation = Conversation::new(app, thread, true);
                 self.body.add(&conversation.borrow().view);
                 let first = match std::mem::replace(&mut self.shown, Shown::Thread(conversation)) {
@@ -982,7 +1044,7 @@ mod tests {
     use super::*;
     use crate::conversation::ARM_AFTER;
     use crate::testing::*;
-    use nullcode_protocol::{Answer, ItemId, ItemKind, Question, Reply, ThreadEvent, ThreadState};
+    use nullcode_protocol::{Answer, Head, ItemId, ItemKind, NewWorktree, Question, Reply, ThreadEvent, ThreadState};
     use opentui::testing::TestApp;
     use std::time::Duration;
 
@@ -1041,7 +1103,7 @@ mod tests {
         let app = TestApp::new(80, 24);
         let (title, folder) = ("Fix the flaky test in the socket module", "~/projects/nullcode/crates/daemon");
         let shown: Vec<String> =
-            [84, 83, 74, 40, 23].into_iter().map(|room| bar(&app, title, folder, "claude", room)).collect();
+            [84, 83, 74, 40, 23].into_iter().map(|room| bar(&app, title, folder, "", "claude", room)).collect();
 
         let expected = [
             "Fix the flaky test in the socket module · ~/projects/nullcode/crates/daemon · claude",
@@ -1051,11 +1113,106 @@ mod tests {
             "Fix the flaky test in…",
         ];
         assert_eq!(shown, expected);
-        assert_eq!(bar(&app, "new thread", "~/project", "", 80), "new thread · ~/project", "an unnamed agent shows");
+        assert_eq!(
+            bar(&app, "new thread", "~/project", "", "", 80),
+            "new thread · ~/project",
+            "an unnamed agent shows"
+        );
         let short: Vec<String> =
-            [40, 20, 17].into_iter().map(|room| bar(&app, title, "~/project", "claude", room)).collect();
+            [40, 20, 17].into_iter().map(|room| bar(&app, title, "~/project", "", "claude", room)).collect();
         let expected = ["Fix the flaky test in the s… · ~/project", "Fix the… · ~/project", "Fix the flaky te…"];
         assert_eq!(short, expected, "a short folder stays whole while it takes no more than half");
+    }
+
+    /// Where the folder stands in Git shows after the folder, as the branch or, off every branch, the commit, marked
+    /// when the folder is a worktree the daemon made. It gives way after the agent, whole or not at all, once the
+    /// folder beside it is cut to the least of it, as the long folder of a worktree soon is.
+    #[test]
+    fn the_bar_names_the_branch_after_the_folder_and_it_gives_way_after_the_agent_and_the_folders_start() {
+        let app = TestApp::new(80, 24);
+        let (title, folder) = ("Fix the flaky test in the socket module", "~/projects/nullcode/crates/daemon");
+        let shown: Vec<String> = [106, 105, 97, 60, 46, 45]
+            .into_iter()
+            .map(|room| bar(&app, title, folder, "worktree feat/login", "claude", room))
+            .collect();
+
+        let expected = [
+            "Fix the flaky test in the socket module · ~/projects/nullcode/crates/daemon · worktree feat/login · claude",
+            "Fix the flaky test in the socket module · ~/projects/nullcode/crates/daemon · worktree feat/login",
+            "Fix the flaky test in the socket module · ~/projects/nullcode/crates/daemon · worktree feat/login",
+            "Fix the flaky t… · …code/crates/daemon · worktree feat/login",
+            "Fix the… · …ates/daemon · worktree feat/login",
+            "Fix the flaky test… · …ullcode/crates/daemon",
+        ];
+        assert_eq!(shown, expected);
+    }
+
+    /// The bar follows where Git says the thread's folder stands, as the daemon tells it: a branch, a commit off every
+    /// branch, a worktree the daemon made, and nothing at all for a folder in no repository.
+    #[test]
+    fn the_bar_follows_the_branch_git_says_the_folder_is_on() {
+        let (app, _) = screen();
+        let unknown = settled(&app);
+        let mut heads = Vec::new();
+        for head in [Some(Head::Branch("main".to_owned())), Some(Head::Detached("1a2b3c4".to_owned())), None] {
+            app.proxy().send(event(ThreadEvent::HeadChanged { head })).unwrap();
+            heads.push(rows(&settled(&app))[0].clone());
+        }
+        let made = Thread {
+            head: Some(Head::Branch("nullcode-1".to_owned())),
+            worktree: true,
+            ..Thread::new(THREAD, "test", "/home/someone/.local/state/nullcode/worktrees/project/nullcode-1")
+        };
+        let (app, _) = showing(120, 10, made.clone());
+        let in_worktree = rows(&settled(&app))[0].clone();
+        let (app, _) = showing(120, 10, Thread { head: None, ..made });
+        let worktree_gone = rows(&settled(&app))[0].clone();
+
+        assert_eq!(rows(&unknown)[0], "Earlier question · ~/project · test idle", "{unknown}");
+        let expected = [
+            "Earlier question · ~/project · main · test idle",
+            "Earlier question · ~/project · 1a2b3c4 · test idle",
+            "Earlier question · ~/project · test idle",
+        ];
+        assert_eq!(heads, expected);
+        assert_eq!(
+            in_worktree,
+            "new thread · ~/.local/state/nullcode/worktrees/project/nullcode-1 · worktree nullcode-1 · test idle"
+        );
+        assert_eq!(
+            worktree_gone,
+            "new thread · ~/.local/state/nullcode/worktrees/project/nullcode-1 · worktree · test idle"
+        );
+    }
+
+    /// A branch's name comes from outside, so it shows in the bar as one line of its words, starting with a character
+    /// of its own, and the bar, measured whole, fits the terminal at every width, whatever the name holds.
+    #[test]
+    fn a_branch_shows_in_the_bar_as_one_tidy_line_and_the_bar_fits_whatever_the_branch_holds() {
+        let names = [
+            ("feat/login\n", "worktree feat/login"),
+            ("\u{0301}feat \x1b[31mlogin\x1b[0m", "worktree feat login"),
+            ("\u{FE0F}修复/套接字", "worktree 修复/套接字"),
+            ("\u{2764}\u{FE0F}", "worktree \u{2764}\u{FE0F}"),
+            ("\x07", "worktree"),
+        ];
+        for (name, expected) in names {
+            let thread = Thread {
+                head: Some(Head::Branch(name.to_owned())),
+                worktree: true,
+                ..Thread::new(THREAD, "test", "/home/someone/project")
+            };
+            let (app, _) = showing(120, 10, thread);
+            let bar = rows(&settled(&app))[0].clone();
+            assert_eq!(bar, format!("new thread · ~/project · {expected} · test idle"), "{name:?}");
+            for width in 1..90 {
+                app.resize(width, 10);
+                let frame = settled(&app);
+                for line in frame.lines() {
+                    assert!(columns(&app, line) <= usize::from(width), "{name:?} at {width}: {line:?}\n{frame}");
+                }
+            }
+        }
     }
 
     /// What comes from outside, a folder's name and a title, shows in the bar as one printable line.
@@ -1080,7 +1237,7 @@ mod tests {
         let title = "Fix the flaky test in the socket module";
         for folder in ["~", "/", "~/project", "~/projects/nullcode/crates/daemon"] {
             for room in 0..90 {
-                let shown = bar(&app, title, folder, "claude", room);
+                let shown = bar(&app, title, folder, "worktree main", "claude", room);
                 assert!(columns(&app, &shown) <= room, "{folder:?} in {room}: {shown:?}");
                 assert_ne!(shown, "…", "{folder:?} in {room}: an ellipsis of nothing");
                 if let Some((before, _)) = shown.split_once(" · ") {
@@ -1088,8 +1245,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(bar(&app, title, "/", "claude", 5), "Fix…");
-        assert_eq!(bar(&app, title, "/", "claude", 6), "F… · /");
+        assert_eq!(bar(&app, title, "/", "main", "claude", 5), "Fix…");
+        assert_eq!(bar(&app, title, "/", "main", "claude", 6), "F… · /");
     }
 
     /// However narrow the terminal, the bar is one row, and where the thread stands shows at its end, cut there if it
@@ -1280,10 +1437,13 @@ mod tests {
         app.press("enter");
         let other = settled(&app);
 
-        assert_eq!(sent_down, [ClientMessage::Open { thread: ThreadId(4) }]);
+        // Going back to the thread shown asks the daemon only to look where its folder stands.
+        let look = ClientMessage::Look { thread: ThreadId(1) };
+        assert_eq!(sent_down, [ClientMessage::Open { thread: ThreadId(4) }, look]);
         let open = |id| ClientMessage::Open { thread: ThreadId(id) };
         assert_eq!(sent_back, [ClientMessage::List, open(1), open(4)]);
-        assert_eq!(sent.borrow().len(), 4, "going back to the other thread asked the daemon: {:?}", sent.borrow());
+        let then = &sent.borrow()[sent_down.len() + sent_back.len()..];
+        assert_eq!(then, [ClientMessage::Look { thread: ThreadId(4) }], "going back to the other asked for it again");
         assert!(in_order(&shown, &["Earlier answer", "Asked meanwhile", "Answered meanwhile"]), "{shown}");
         assert_eq!(shown.matches("Earlier answer").count(), 1, "{shown}");
         assert_eq!(shown.matches("Asked meanwhile").count(), 1, "{shown}");
@@ -1488,7 +1648,8 @@ mod tests {
         assert_eq!(rows(&other)[0], "Another store's question · /srv/other · test idle", "{other}");
         assert!(other.contains("Its answer") && !other.contains("Earlier answer"), "{other}");
         assert!(!other.contains("│ Typed for"), "what was typed for the thread let go went to another:\n{other}");
-        assert_eq!(*sent.borrow(), [ClientMessage::List, ClientMessage::Open { thread: THREAD }]);
+        let (open, look) = (ClientMessage::Open { thread: THREAD }, ClientMessage::Look { thread: THREAD });
+        assert_eq!(*sent.borrow(), [ClientMessage::List, open, look], "choosing the other asks only where it stands");
     }
 
     /// A thread the daemon says it does not have is forgotten: what was typed for it is kept, it is never asked for
@@ -2061,21 +2222,26 @@ mod tests {
             let (app, sent) = asked();
             app.proxy().send(listed(summary(1, PROJECT, "Earlier question", ThreadState::Asking))).unwrap();
             settled(&app);
+            // Choosing the thread asks the daemon to look where it stands, which answers nothing.
+            let answers = || -> Vec<ClientMessage> {
+                sent.borrow().iter().filter(|sent| matches!(sent, ClientMessage::Answer { .. })).cloned().collect()
+            };
             app.press("ctrl+t");
             app.press(back);
             app.press("ctrl+y");
-            let sent_early = sent.borrow().clone();
+            let sent_early = answers();
             app.advance(ARM_AFTER);
             app.press("ctrl+y");
 
             assert_eq!(sent_early, [], "{back} back from the list left the keys acting");
             let allow = ClientMessage::Answer { thread: THREAD, item: ItemId(4), answer: Answer::Allow };
-            assert_eq!(sent.borrow()[..], [allow], "{back}");
+            assert_eq!(answers(), [allow], "{back}");
         }
     }
 
-    /// A thread opened once stays followed: going back to it asks the daemon for nothing and shows at once what
-    /// happened while it was away, and what was typed for each thread waits in its own box.
+    /// A thread opened once stays followed: going back to it shows at once what happened while it was away, and
+    /// what was typed for each thread waits in its own box. Choosing a thread asks the daemon only to look where its
+    /// folder stands now, as opening one does, whether it was away or shown.
     #[test]
     fn going_back_to_a_thread_shows_at_once_what_happened_while_away_and_what_was_typed_for_it() {
         let (app, sent) = listing(80, 24, threads());
@@ -2102,7 +2268,8 @@ mod tests {
         app.press("enter");
         let again = settled(&app);
 
-        assert_eq!(*sent.borrow(), [ClientMessage::Open { thread: ThreadId(4) }], "going back asked the daemon");
+        let look = |id| ClientMessage::Look { thread: ThreadId(id) };
+        assert_eq!(*sent.borrow(), [ClientMessage::Open { thread: ThreadId(4) }, look(1), look(4)]);
         assert!(!opened.contains("Half a thought"), "what was typed for one thread shows in another:\n{opened}");
         assert!(!away.contains("Answered while away"), "{away}");
         assert_eq!(rows(&back)[0], "Earlier question · ~/project · test working", "{back}");
@@ -2144,7 +2311,19 @@ mod tests {
     }
 
     fn start(agent: Option<&str>, folder: &str) -> ClientMessage {
-        ClientMessage::Start { agent: agent.map(str::to_owned), folder: folder.to_owned() }
+        ClientMessage::Start { agent: agent.map(str::to_owned), folder: folder.to_owned(), worktree: None }
+    }
+
+    fn start_in_worktree(branch: Option<&str>) -> ClientMessage {
+        let worktree = Some(NewWorktree { branch: branch.map(str::to_owned) });
+        ClientMessage::Start { agent: Some("test".to_owned()), folder: PROJECT.to_owned(), worktree }
+    }
+
+    /// The row above the message box, which shows the worktree choice while it is made.
+    fn choice(frame: &str) -> String {
+        let rows = rows(frame);
+        let above = rows.iter().position(|row| row.starts_with('╭')).unwrap_or_else(|| panic!("no box:\n{frame}"));
+        rows[above - 1].clone()
     }
 
     /// A new thread shows before it starts, with its folder and agent, and starts with the first message sent to it,
@@ -2227,6 +2406,106 @@ mod tests {
         assert!(gone.starts_with(" Threads"), "the list does not show once the start cannot be answered:\n{gone}");
         assert!(back.contains("Cannot start the thread: the link to the daemon dropped before it answered"), "{back}");
         assert!(back.contains("│ Hello"), "the first message is lost:\n{back}");
+    }
+
+    /// Ctrl+g chooses to start the new thread in a new worktree of its folder's repository, on a branch whose name the
+    /// user types, tab or enter going on to the message, which starts the thread there.
+    #[test]
+    fn ctrl_g_starts_the_new_thread_in_a_new_worktree_on_the_branch_typed() {
+        let (app, sent) = new_thread(Some("test"), PROJECT);
+        let folder_itself = settled(&app);
+        app.press("ctrl+g");
+        let chosen = settled(&app);
+        app.type_text("feat/login");
+        let named = settled(&app);
+        app.press("enter");
+        app.type_text("Hello");
+        let typing = settled(&app);
+        app.press("enter");
+
+        assert!(!folder_itself.contains("worktree on"), "{folder_itself}");
+        assert!(keys(&folder_itself).contains("ctrl+g worktree"), "{folder_itself}");
+        assert_eq!(choice(&chosen), "in a new worktree on branch named by the daemon", "{chosen}");
+        assert_eq!(keys(&chosen), "ctrl+t threads · tab message · ctrl+g no worktree · ctrl+c quit", "{chosen}");
+        assert_eq!(choice(&named), "in a new worktree on branch feat/login", "{named}");
+        assert!(typing.contains("│ Hello"), "the message was not typed in its box:\n{typing}");
+        assert!(keys(&typing).starts_with("ctrl+t threads · enter send · tab branch · ctrl+g no worktree"), "{typing}");
+        assert_eq!(*sent.borrow(), [start_in_worktree(Some("feat/login"))]);
+    }
+
+    /// A branch left empty, or only spaces, is the daemon's to name, and ctrl+g again starts the thread in the folder
+    /// itself, with the message box to type in.
+    #[test]
+    fn a_worktree_branch_left_empty_is_the_daemons_to_name_and_ctrl_g_again_takes_the_worktree_away() {
+        let (app, sent) = new_thread(Some("test"), PROJECT);
+        app.press("ctrl+g");
+        app.type_text("  ");
+        app.press("tab");
+        app.type_text("Hello");
+        app.press("enter");
+        let (folder_itself, sent_without) = new_thread(Some("test"), PROJECT);
+        folder_itself.press("ctrl+g");
+        folder_itself.type_text("feat/login");
+        folder_itself.press("ctrl+g");
+        folder_itself.type_text("Hello");
+        let typing = settled(&folder_itself);
+        folder_itself.press("enter");
+
+        assert_eq!(*sent.borrow(), [start_in_worktree(None)]);
+        assert!(!typing.contains("worktree on"), "{typing}");
+        assert!(typing.contains("│ Hello"), "{typing}");
+        assert_eq!(*sent_without.borrow(), [start(Some("test"), PROJECT)]);
+    }
+
+    /// A start in a worktree the daemon refuses keeps its choice, to send again as it was or to change; a new thread
+    /// chosen afterwards starts in its folder itself until ctrl+g says otherwise.
+    #[test]
+    fn a_start_in_a_worktree_the_daemon_refuses_keeps_its_choice_and_a_new_thread_starts_without_one() {
+        let (app, sent) = new_thread(Some("test"), PROJECT);
+        app.press("ctrl+g");
+        app.type_text("main");
+        app.press("tab");
+        app.type_text("Hello");
+        app.press("enter");
+        let reason = "the repository has a branch named main already".to_owned();
+        app.proxy().send(DaemonMessage::Refused { reason }).unwrap();
+        let refused = settled(&app);
+        app.press("ctrl+t");
+        app.press("n");
+        let new = settled(&app);
+
+        assert_eq!(choice(&refused), "in a new worktree on branch main", "{refused}");
+        assert!(
+            refused.contains("Cannot start the thread: the repository has a branch named main already"),
+            "{refused}"
+        );
+        assert!(refused.contains("│ Hello"), "{refused}");
+        assert!(!new.contains("worktree on"), "{new}");
+        assert!(keys(&new).contains("ctrl+g worktree"), "{new}");
+        assert_eq!(*sent.borrow(), [start_in_worktree(Some("main"))]);
+    }
+
+    /// A thread started in a worktree that the daemon no longer has once the link is back becomes a new thread where
+    /// it worked, which, like any new thread, starts in its folder itself until ctrl+g says otherwise.
+    #[test]
+    fn a_thread_started_in_a_worktree_and_let_go_becomes_a_new_thread_without_the_worktree_choice() {
+        let (app, sent) = new_thread(Some("test"), PROJECT);
+        app.press("ctrl+g");
+        app.type_text("feat/login");
+        app.press("tab");
+        app.type_text("Hello");
+        app.press("enter");
+        app.proxy().send(DaemonMessage::Opened { thread: Thread::new(THREAD, "test", PROJECT) }).unwrap();
+        settled(&app);
+        back(&app, Vec::new());
+        app.proxy().send(DaemonMessage::Refused { reason: "this daemon has no thread 1".to_owned() }).unwrap();
+        let let_go = settled(&app);
+        app.type_text("Again");
+        app.press("enter");
+
+        assert!(!let_go.contains("worktree on"), "{let_go}");
+        assert!(keys(&let_go).contains("ctrl+g worktree"), "{let_go}");
+        assert_eq!(sent.borrow().last(), Some(&start(Some("test"), PROJECT)));
     }
 
     /// A thread chosen in the list shows once the daemon has opened it only if the user still waits for it there: not

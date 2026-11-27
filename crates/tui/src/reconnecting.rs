@@ -8,7 +8,7 @@ use crate::testing::{TestDirectory, rows, settled};
 use nullcode_protocol::{
     ClientMessage, DaemonMessage, Hello, ItemKind, PROTOCOL_VERSION, Thread, ThreadEvent, ThreadId, decode, encode,
 };
-use nullcoded::{Agent, Agents, FromUser, LocalSocket, Store, TestAgent, Turn, TurnFuture, serve};
+use nullcoded::{Agent, Agents, FromUser, Git, LocalSocket, Store, TestAgent, Turn, TurnFuture, serve};
 use opentui::testing::TestApp;
 use std::convert::Infallible;
 use std::io;
@@ -80,6 +80,7 @@ impl Agent for Stalls {
 struct Daemon {
     runtime: Runtime,
     store: Store,
+    git: Git,
     serving: JoinHandle<io::Result<Infallible>>,
 }
 
@@ -94,16 +95,20 @@ impl Daemon {
         let store = Store::open(&places.state()).unwrap();
         let socket = runtime.block_on(async { LocalSocket::bind(&places.socket()) }).unwrap();
         let agents = Agents::new().register("test", move |_, _| agent());
-        let serving = runtime.spawn(serve(socket, store.clone(), agents));
-        Self { runtime, store, serving }
+        // Git with no settings of the user's, as the daemon's tests run it.
+        let git = Git::with_settings("/dev/null");
+        let serving = runtime.spawn(serve(socket, store.clone(), agents, git.clone()));
+        Self { runtime, store, git, serving }
     }
 
-    /// Stops the daemon as a signal does: it stops serving, which removes its socket, and closes its store, so the
-    /// disk has what it held; then everything it started ends with its runtime, its connections among them.
+    /// Stops the daemon as a signal does: it stops serving, which removes its socket, closes its store, so the disk
+    /// has what it held, and ends what it runs of Git; then everything it started ends with its runtime, its
+    /// connections among them.
     fn stop(self) {
         self.serving.abort();
         let _ = self.runtime.block_on(self.serving);
         self.store.close();
+        self.runtime.block_on(self.git.stop());
     }
 }
 
@@ -316,7 +321,8 @@ impl Client {
 
     /// Starts a thread on the test agent in the places' folder and follows it.
     async fn start(&mut self, places: &Places) -> Thread {
-        self.send(ClientMessage::Start { agent: Some("test".to_owned()), folder: places.folder() }).await;
+        self.send(ClientMessage::Start { agent: Some("test".to_owned()), folder: places.folder(), worktree: None })
+            .await;
         match self.message().await {
             DaemonMessage::Opened { thread } => thread,
             other => panic!("the daemon did not start the thread: {other:?}"),
