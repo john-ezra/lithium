@@ -22,8 +22,9 @@ pub const HUNG: Duration = Duration::from_secs(120);
 /// The longest a socket's path may be: macOS allows 104 bytes with the zero that ends it, and Linux 108.
 const LONGEST_SOCKET: usize = 104 - 1;
 
-/// A socket path in a directory of its own, removed with the directory when dropped.
-pub struct SocketPath(pub PathBuf);
+/// A socket path in a directory of its own, and every daemon [`start_daemon`] serves at it, which are stopped when it
+/// is dropped, and waited for, before the directory is removed.
+pub struct SocketPath(pub PathBuf, std::sync::Mutex<Vec<Run>>);
 
 impl SocketPath {
     /// One in the temporary directory or, where the path there would be too long for the system, in `/tmp`.
@@ -32,9 +33,9 @@ impl SocketPath {
         let own = format!("nullcoded-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
         let path = std::env::temp_dir().join(&own).join("nullcoded.sock");
         if path.as_os_str().len() <= LONGEST_SOCKET {
-            Self(path)
+            Self(path, Default::default())
         } else {
-            Self(Path::new("/tmp").join(own).join("nullcoded.sock"))
+            Self(Path::new("/tmp").join(own).join("nullcoded.sock"), Default::default())
         }
     }
 
@@ -46,15 +47,22 @@ impl SocketPath {
 
 impl Drop for SocketPath {
     fn drop(&mut self) {
+        let runs = std::mem::take(self.1.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        // Stopped on a thread of its own, since a runtime can be neither waited on nor dropped inside the test's.
+        let stopped = std::thread::spawn(|| runs.into_iter().for_each(|run| _ = run.stop())).join();
+        if let Err(panicked) = stopped
+            && !std::thread::panicking()
+        {
+            std::panic::resume_unwind(panicked);
+        }
         nullcoded::remove_test_folder(self.0.parent().unwrap());
     }
 }
 
-/// Serves a daemon on `agents` at `path`, keeping its state beside the socket, until the test's runtime ends.
+/// Serves a daemon on `agents` at `path`, keeping its state beside the socket, until `path` is dropped.
 pub fn start_daemon(path: &SocketPath, agents: Agents) {
-    let socket = LocalSocket::bind(&path.0).expect("bind the socket");
-    let store = Store::open(&path.state()).expect("open the state");
-    tokio::spawn(serve(socket, store, agents, isolated_git(), isolated_terminals(path)));
+    let run = Run::start(path, agents);
+    path.1.lock().unwrap().push(run);
 }
 
 /// The terminals a test's daemon opens, whose shell is `sh` at home beside the socket, so that it reads no one's
@@ -86,7 +94,10 @@ impl Run {
     pub fn start(path: &SocketPath, agents: Agents) -> Self {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let store = Store::open(&path.state()).expect("open the state");
-        let socket = runtime.block_on(async { LocalSocket::bind(&path.0) }).expect("bind the socket");
+        let socket = {
+            let _entered = runtime.enter();
+            LocalSocket::bind(&path.0).expect("bind the socket")
+        };
         let (git, terminals) = (isolated_git(), isolated_terminals(path));
         let serving = runtime.spawn(serve(socket, store.clone(), agents, git.clone(), terminals.clone()));
         Self { runtime, store, git, terminals, serving }
