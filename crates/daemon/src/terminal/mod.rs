@@ -97,7 +97,12 @@ impl Terminals {
     /// [`Groups::end_all_of`] says, and every relay to have returned, which each is given only as long as ending a
     /// group may take.
     pub(crate) async fn end_all_of(&self, thread: ThreadId) -> bool {
-        let within = tokio::time::Instant::now() + ENDED_WITHIN;
+        self.end_all_within(thread, ENDED_WITHIN).await
+    }
+
+    /// Ends `thread`'s terminals as [`Terminals::end_all_of`] does, giving their relays until `bound` from now.
+    async fn end_all_within(&self, thread: ThreadId, bound: std::time::Duration) -> bool {
+        let within = tokio::time::Instant::now() + bound;
         let emptied = self.groups.end_all_of(thread).await;
         let relays = self.relays.lock().expect("the relays are consistent").remove(&thread).unwrap_or_default();
         let returned = async {
