@@ -4,7 +4,7 @@
 
 mod client;
 
-use client::{Client, Run, SocketPath, start_daemon};
+use client::{Client, HUNG, Run, SocketPath, start_daemon};
 use nullcode_protocol::{ClientMessage, DaemonMessage, Head, ItemKind, NewWorktree, Thread, ThreadSummary};
 use nullcoded::{Agent, Agents, Start, Turn, TurnFuture};
 use std::path::{Path, PathBuf};
@@ -432,7 +432,7 @@ impl Daemon {
         let daemon = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         let listening = std::time::Instant::now();
         while std::os::unix::net::UnixStream::connect(&path.0).is_err() {
-            assert!(listening.elapsed() < Duration::from_secs(10), "the daemon did not listen");
+            assert!(listening.elapsed() < HUNG, "the daemon did not listen");
             std::thread::sleep(Duration::from_millis(5));
         }
         Self(daemon)
@@ -686,7 +686,8 @@ async fn a_start_that_cannot_take_away_what_it_made_says_what_is_left_and_where(
     assert!(reason.starts_with("Git would not make the worktree") && reason.ends_with(&left), "{reason}");
 }
 
-/// A start whose checkout is slow holds up no start in another repository.
+/// A start whose checkout is held, by a hook that waits for the test, holds up no start in another repository, which
+/// starts while it is held.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_start_holds_up_no_start_in_another_repository() {
     let path = SocketPath::new();
@@ -703,11 +704,14 @@ async fn a_slow_start_holds_up_no_start_in_another_repository() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    let started = tokio::time::timeout(Duration::from_secs(5), start_in_worktree(&mut client, &fast, None)).await;
+    // Were it to wait for the slow start, it would wait for ever, as the slow one is released only after it.
+    let started = start_in_worktree(&mut client, &fast, None).await;
 
+    let held = !slow_start.is_finished();
     std::fs::write(&release, "").unwrap();
     let slowly = slow_start.await.unwrap();
-    assert!(started.is_ok(), "a start in another repository waited for the slow one");
+    assert!(held, "the slow start was not held");
+    assert_eq!(started.folder, text(&worktrees(&path, "fast").join("nullcode-1")));
     assert_eq!(slowly.folder, text(&worktrees(&path, "slow").join("nullcode-1")));
 }
 
@@ -739,10 +743,10 @@ async fn a_slow_start_holds_up_nothing_else_its_client_follows() {
 
     let mut other = Client::join(&path.0).await;
     other.send(ClientMessage::Send { thread: followed.id, text: "Hi".to_owned() }).await;
-    let answered = tokio::time::timeout(Duration::from_secs(5), client.events_until_turn_completes(followed.id)).await;
+    // Were they to wait for the start, they would wait for ever, as the start is released only after them.
+    client.events_until_turn_completes(followed.id).await;
 
     std::fs::write(&release, "").unwrap();
-    assert!(answered.is_ok(), "the thread's events waited for the start");
     loop {
         match client.message().await {
             Some(DaemonMessage::Opened { thread }) => break assert!(thread.worktree),
@@ -841,10 +845,10 @@ async fn a_client_that_looks_at_a_thread_again_is_told_where_its_folder_stands_n
     until_on(&mut client, &mut thread, branch("renamed")).await;
 }
 
-/// Whether the process `pid` is still there, waiting at most a second for it to go, as a process killed a moment ago
-/// may not yet have.
+/// Whether the process `pid` is still there, waiting for it to go as long as a hung test is given, as a process killed
+/// a moment ago may not yet have.
 fn still_there(pid: libc::pid_t) -> bool {
-    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    let deadline = std::time::Instant::now() + HUNG;
     // SAFETY: a signal of 0 is never sent; kill only checks that the process is there to take one.
     while unsafe { libc::kill(pid, 0) } == 0 {
         if std::time::Instant::now() > deadline {
@@ -904,9 +908,10 @@ fn git_has_no_terminal_to_ask_on_even_when_the_daemon_runs_in_one() {
     let opens = format!("if (: < /dev/tty) 2>/dev/null; then echo opened; else echo none; fi > '{}'", asked.display());
     hook(&path, &project, "post-checkout", &opens);
     let (mut ours, mut theirs) = (0, 0);
-    // SAFETY: both descriptors are written by the call, and no name, settings, or size is given.
-    let opened =
-        unsafe { libc::openpty(&mut ours, &mut theirs, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) };
+    use std::ptr::null_mut;
+    // SAFETY: both descriptors are written by the call, and no name, settings, or size is given. The settings and the
+    // size are read only, though Apple's declaration does not say so, so a pointer that may write fits either.
+    let opened = unsafe { libc::openpty(&mut ours, &mut theirs, null_mut(), null_mut(), null_mut()) };
     assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
     // SAFETY: openpty made both, and nothing else owns them.
     let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
@@ -919,10 +924,11 @@ fn git_has_no_terminal_to_ask_on_even_when_the_daemon_runs_in_one() {
         .stdin(Stdio::from(theirs.try_clone().unwrap()))
         .stdout(Stdio::from(theirs.try_clone().unwrap()))
         .stderr(Stdio::from(theirs));
-    // SAFETY: the closure runs in the forked child and only makes system calls.
+    // SAFETY: the closure runs in the forked child, and login_tty only makes system calls: it leads a new session,
+    // makes the terminal on the descriptor its controlling terminal, and duplicates it onto the standard three.
     unsafe {
         daemon.pre_exec(|| {
-            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
+            if libc::login_tty(0) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -1144,9 +1150,9 @@ async fn reads_that_never_end_hold_up_no_other_threads_branch_and_their_git_is_e
     }
     let mut thread = client.start("where", text(&project)).await;
 
-    let read = tokio::time::timeout(Duration::from_secs(60), until_on(&mut client, &mut thread, branch("main"))).await;
+    // Were the reads that never end to hold this one up, it would wait for ever.
+    until_on(&mut client, &mut thread, branch("main")).await;
 
-    assert!(read.is_ok(), "the reads that never end held up another thread's");
     #[cfg(target_os = "linux")]
     {
         let in_stuck = || {
@@ -1156,7 +1162,7 @@ async fn reads_that_never_end_hold_up_no_other_threads_branch_and_their_git_is_e
                 .filter(|cwd| cwd == &stuck)
                 .count()
         };
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + HUNG;
         while in_stuck() > 0 && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -1194,4 +1200,53 @@ async fn a_worktree_that_needs_what_a_partial_clone_lacks_says_so_from_below_the
     assert!(borrowing.starts_with("Git would not make the worktree: ") && borrowing.ends_with(ends), "{borrowing}");
     assert_eq!(ran(&path), Vec::<String>::new(), "a remote was asked");
     assert_eq!(kept(&path), (Vec::new(), Vec::new()));
+}
+
+/// A start that does not finish takes away the folders it made to hold its worktree and Git's record of it, the
+/// daemon's folder for the repository's worktrees and the repository's for its records, once they are empty again,
+/// and only those: one that was there before the start, empty or not, stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_start_takes_away_the_folders_it_made_to_hold_its_worktree_and_only_those() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let fresh = repository(&path, "fresh");
+    hook(&path, &fresh, "post-checkout", "exit 1");
+    let recorded = repository(&path, "recorded");
+    std::fs::create_dir(recorded.join(".git/worktrees")).unwrap();
+    hook(&path, &recorded, "post-checkout", "exit 1");
+    let busy = repository(&path, "busy");
+    let refuses = path.0.parent().unwrap().join("refuses");
+    hook(&path, &busy, "post-checkout", &format!("if [ -e '{}' ]; then exit 1; fi", refuses.display()));
+    let mut client = Client::join(&path.0).await;
+    let first = start_in_worktree(&mut client, &busy, None).await;
+    std::fs::write(&refuses, "").unwrap();
+
+    for repository in [&fresh, &recorded, &busy] {
+        refused(&mut client, repository, None).await;
+    }
+
+    assert!(!worktrees(&path, "fresh").exists(), "the daemon's folder for the repository's worktrees is left");
+    assert!(!fresh.join(".git/worktrees").exists(), "the repository's folder for its records of worktrees is left");
+    assert!(!worktrees(&path, "recorded").exists());
+    assert!(recorded.join(".git/worktrees").is_dir(), "a folder that was there before the start is gone");
+    assert_eq!(kept(&path).1, ["busy/nullcode-1"]);
+    assert!(Path::new(&first.folder).is_dir() && busy.join(".git/worktrees/nullcode-1").is_dir());
+}
+
+/// What Git says over several lines reads, in a refusal, as the separate statements it wrote.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_git_says_over_several_lines_reads_as_separate_statements() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    let says = "echo 'error: the first thing is wrong' >&2; echo 'the second thing is too' >&2; \
+                echo 'hint: run something' >&2; echo 'Listed: ' >&2; echo '  one.txt' >&2; echo 'Done.' >&2; exit 1";
+    hook(&path, &project, "post-checkout", says);
+    let mut client = Client::join(&path.0).await;
+
+    let reason = refused(&mut client, &project, None).await;
+
+    let said =
+        "Git would not make the worktree: the first thing is wrong; the second thing is too; Listed: one.txt; Done.";
+    assert_eq!(reason, said);
 }

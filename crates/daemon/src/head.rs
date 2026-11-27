@@ -114,7 +114,12 @@ mod tests {
             heads.read();
         }
         gate.add_permits(10);
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Both reads are done once two permits are gone. A third would follow at once, so a moment more would show
+        // it; a slow machine could only miss one, never make one.
+        while gate.available_permits() > 8 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
 
         assert_eq!(reads.load(Ordering::SeqCst), 2);
     }

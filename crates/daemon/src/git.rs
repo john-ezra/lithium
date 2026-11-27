@@ -189,6 +189,10 @@ struct Making {
     /// The branch, which no branch had before, and the commit the start puts it at.
     branch: String,
     commit: String,
+    /// The folders that hold the worktree's and Git's record of it that were not there before the start, innermost
+    /// first, each to take away once it is empty again: the repository's for its records, which Git makes, and the
+    /// daemon's for the repository's worktrees, which [`reserve`] makes.
+    holders: Vec<PathBuf>,
 }
 
 /// Where a folder that a worktree is made from stands in its repository.
@@ -284,12 +288,17 @@ impl Git {
 
         let cannot = |error: io::Error| format!("the daemon cannot find the repository's Git directory: {error}");
         let real = std::fs::canonicalize(&repository).map_err(cannot)?;
-        let (directory, identity) = reserve(
+        let records = real.join("worktrees");
+        let records = std::fs::symlink_metadata(&records)
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+            .then_some(records);
+        let Reserved { directory, identity, holder } = reserve(
             worktrees,
             &folder_name(&repository_name(&repository), "repository"),
             &folder_name(&branch, "worktree"),
         )?;
-        let made = Making { repository: real, directory, identity, branch, commit };
+        let holders = records.into_iter().chain(holder).collect();
+        let made = Making { repository: real, directory, identity, branch, commit, holders };
         let Some(path) = made.directory.to_str().map(str::to_owned) else {
             let why = "the daemon's state directory has a name that is not UTF-8".to_owned();
             return Err(self.take_away(&made, why).await);
@@ -354,6 +363,19 @@ impl Git {
             Ok(Some(record)) if left.is_empty() && std::fs::remove_dir_all(&record).is_ok() => {}
             Ok(Some(record)) => left.push(format!("Git's record of the worktree at {}", record.display())),
             Err(()) => left.push(format!("whatever Git keeps of the worktree in {}", records.display())),
+        }
+        if left.is_empty() {
+            for holder in &made.holders {
+                match std::fs::remove_dir(holder) {
+                    // Not the start's alone once something else is in it, as another start's worktree.
+                    Err(error)
+                        if !matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty) =>
+                    {
+                        left.push(format!("the empty folder at {}", holder.display()));
+                    }
+                    _ => {}
+                }
+            }
         }
         if let Some(branch) = self.take_branch(made, left.is_empty()).await {
             left.push(branch);
@@ -546,7 +568,9 @@ impl Ran {
     }
 
     /// Why the command failed, for the user: `context`, then what Git said, without the words that mark how
-    /// serious it is and without the hints, which name commands the user is not running.
+    /// serious it is and without the hints, which name commands the user is not running. Each line Git wrote is a
+    /// statement of its own, set off from the next by a semicolon, but for one Git ended itself, as a line that
+    /// introduces a list does with a colon.
     fn refused(&self, context: &str) -> String {
         let said: Vec<&str> = self
             .stderr
@@ -557,9 +581,16 @@ impl Ran {
                 ["fatal: ", "error: ", "warning: "].iter().find_map(|mark| line.strip_prefix(mark)).unwrap_or(line)
             })
             .collect();
-        match said.is_empty() {
+        let mut joined = String::new();
+        for line in said {
+            if !joined.is_empty() {
+                joined += if joined.ends_with(['.', ':', ';', '!', '?']) { " " } else { "; " };
+            }
+            joined += line;
+        }
+        match joined.is_empty() {
             true => context.to_owned(),
-            false => format!("{context}: {}", said.join(" ")),
+            false => format!("{context}: {joined}"),
         }
     }
 }
@@ -646,24 +677,47 @@ fn lexically(path: &Path) -> PathBuf {
     read
 }
 
-/// A new, empty folder for a worktree in the folder `repository` of `worktrees`, made if need be, named `name`, or
-/// `name` and the lowest number from 2 that no folder there has; named with every link resolved, and with its device
-/// and inode. Each folder in `worktrees` is made here and reached through no link, so the worktree's folder is in
-/// `worktrees` whatever has been put there.
-fn reserve(worktrees: &Path, repository: &str, name: &str) -> Result<(PathBuf, (u64, u64)), String> {
+/// A folder made for a worktree, with its device and inode, and the folder that holds it if that was made for it.
+struct Reserved {
+    directory: PathBuf,
+    identity: (u64, u64),
+    holder: Option<PathBuf>,
+}
+
+/// A new, empty folder for a worktree in the folder `repository` of `worktrees`, named `name`, or `name` and the lowest
+/// number from 2 that no folder there has; named with every link resolved, with its device and inode, and with the
+/// folder `repository` if this made it. Each folder in `worktrees` is made here and reached through no link, so the
+/// worktree's folder is in `worktrees` whatever has been put there.
+fn reserve(worktrees: &Path, repository: &str, name: &str) -> Result<Reserved, String> {
     let cannot = |error: io::Error| format!("the daemon cannot make a folder for the worktree: {error}");
     std::fs::create_dir_all(worktrees).map_err(cannot)?;
     let parent = std::fs::canonicalize(worktrees).map_err(cannot)?.join(repository);
-    match std::fs::create_dir(&parent) {
-        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(cannot(error)),
-        _ => {}
+    loop {
+        let made = match std::fs::create_dir(&parent) {
+            Ok(()) => Some(parent.clone()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => None,
+            Err(error) => return Err(cannot(error)),
+        };
+        if std::fs::symlink_metadata(&parent).map_err(cannot)?.file_type().is_symlink() {
+            return Err(format!(
+                "{} is a link, and the daemon makes a worktree only in a folder of its own",
+                parent.display()
+            ));
+        }
+        match reserve_in(&parent, name) {
+            // Taken away, empty, by a start in another repository of the same name as this looked: made again.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            reserved => {
+                let (directory, identity) = reserved.map_err(cannot)?;
+                return Ok(Reserved { directory, identity, holder: made });
+            }
+        }
     }
-    if std::fs::symlink_metadata(&parent).map_err(cannot)?.file_type().is_symlink() {
-        return Err(format!(
-            "{} is a link, and the daemon makes a worktree only in a folder of its own",
-            parent.display()
-        ));
-    }
+}
+
+/// A new, empty folder in `parent`, named `name`, or `name` and the lowest number from 2 that no folder there has,
+/// with its device and inode.
+fn reserve_in(parent: &Path, name: &str) -> io::Result<(PathBuf, (u64, u64))> {
     for number in 1.. {
         let path = match number {
             1 => parent.join(name),
@@ -675,12 +729,12 @@ fn reserve(worktrees: &Path, repository: &str, name: &str) -> Result<(PathBuf, (
                     Ok(made) => Ok((path, (made.dev(), made.ino()))),
                     Err(error) => {
                         let _ = std::fs::remove_dir(&path);
-                        Err(cannot(error))
+                        Err(error)
                     }
                 };
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(cannot(error)),
+            Err(error) => return Err(error),
         }
     }
     unreachable!("there is a number no folder has")

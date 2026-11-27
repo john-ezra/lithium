@@ -14,6 +14,11 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
+/// How long a test waits for what the daemon is to do before taking the test as hung, so that it ends: no claim of how
+/// fast the daemon is, and so far beyond anything a loaded machine takes, an interrupted agent's stopping, in which the
+/// daemon may send nothing, and a refused start's every `git` among it.
+pub const HUNG: Duration = Duration::from_secs(120);
+
 /// A socket path in a directory of its own, removed with the directory when dropped.
 pub struct SocketPath(pub PathBuf);
 
@@ -195,10 +200,9 @@ impl Client {
 
     /// The next line, or `None` once the daemon closes the connection.
     pub async fn line(&mut self) -> Option<String> {
-        // Longer than an interrupted agent has to stop, in which the daemon may send nothing.
-        tokio::time::timeout(Duration::from_secs(10), self.lines.next_line())
+        tokio::time::timeout(HUNG, self.lines.next_line())
             .await
-            .expect("the daemon answers within ten seconds")
+            .expect("the daemon answered nothing for as long as a hung test is given")
             .expect("read")
     }
 
