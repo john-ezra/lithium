@@ -5,7 +5,12 @@
 //! reaching no remote, and besides:
 //!
 //! - No filter: each filter the settings name is given no command and is not required, so Git compares a file as it
-//!   is on the disk. No program turns a file into text, no program of the user's shows the diff, and no file orders it.
+//!   is on the disk. Git reads a filter's command from the settings as it starts, and nothing tells it to run none
+//!   whatever they say, so the daemon asks which filters they name before Git compares and again once it has ended,
+//!   and refuses the diff if they then name one they did not, which Git may have run. What that leaves possible: a
+//!   filter named after the first asking and taken away again before the second, while Git read the settings, runs
+//!   unseen, and the diff shows what it made of a file; and a filter that has the diff refused has run.
+//! - No program turns a file into text, no program of the user's shows the diff, and no file orders it.
 //! - Every path is from the top of the repository, with the prefixes Git gives by default, and in the bytes Git has
 //!   for it, whatever the user's settings for diffs.
 //! - A submodule is told by the commit it is at, so that nothing is run in it; what changed in its own files is not.
@@ -27,7 +32,8 @@
 
 use super::{Bounds, Deadline, Git, Printed, Purpose, refused};
 use nullcode_protocol::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
-use std::ffi::{CString, OsStr};
+use std::collections::BTreeSet;
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -179,27 +185,33 @@ impl<'a> Reader<'a> {
         Ok((commit, if started_at.is_some() { Since::Started(short) } else { Since::Now(short) }))
     }
 
-    /// What Git prints of what differs from `commit` in the files it tracks, as [`diff_args`] has it, with no filter.
+    /// What Git prints of what differs from `commit` in the files it tracks, as [`diff_args`] has it, with no filter
+    /// the settings name before it starts nor once it has ended.
     async fn tracked(&self, commit: &str) -> Result<Printed, String> {
-        let filters = ["config", "-z", "--name-only", "--get-regexp", r"^filter\."];
-        let filters = self.read(&filters, SAID).await?;
-        // Git says 1 where no setting is named so.
-        if !matches!(filters.code, Some(0 | 1)) || filters.cut {
-            return Err(refused(&filters.stderr, "Git cannot read the repository's settings"));
-        }
+        let filters = self.filters().await?;
         let mut command = self.command(diff_args(commit));
-        let unset = unset_filters(&filters.stdout);
-        command.env("GIT_CONFIG_COUNT", unset.len().to_string());
-        for (number, (key, value)) in unset.iter().enumerate() {
-            command
-                .env(format!("GIT_CONFIG_KEY_{number}"), OsStr::from_bytes(key))
-                .env(format!("GIT_CONFIG_VALUE_{number}"), value);
-        }
+        command.envs(numbered(0, &unset_filters(&filters)));
         let tracked = self.run(command, LONGEST).await?;
         if tracked.code != Some(0) && !tracked.cut {
             return Err(refused(&tracked.stderr, "Git cannot tell what changed"));
         }
+        if !self.filters().await?.is_subset(&filters) {
+            return Err("the Git settings named a new filter while the daemon read what changed, which Git may have \
+                        run, so nothing Git said is shown"
+                .to_owned());
+        }
         Ok(tracked)
+    }
+
+    /// The names of the filters the settings name.
+    async fn filters(&self) -> Result<BTreeSet<Vec<u8>>, String> {
+        let listing = ["config", "-z", "--name-only", "--get-regexp", r"^filter\."];
+        let listed = self.read(&listing, SAID).await?;
+        // Git says 1 where no setting is named so.
+        if !matches!(listed.code, Some(0 | 1)) || listed.cut {
+            return Err(refused(&listed.stderr, "Git cannot read the repository's settings"));
+        }
+        Ok(filter_names(&listed.stdout))
     }
 
     /// The paths, from the top, of the first [`MOST_UNTRACKED`] files Git does not track and does not ignore, and
@@ -285,24 +297,38 @@ fn diff_args(commit: &str) -> Vec<&str> {
     ]
 }
 
-/// The settings that take away the command of every filter named in `names`, as `git config -z --name-only` lists
-/// the settings of filters, and make none required, which Git would otherwise stop at for want of a command. A name
-/// may hold any character, so each goes to Git in its environment rather than as `-c` would read it.
-fn unset_filters(names: &[u8]) -> Vec<(Vec<u8>, &'static str)> {
-    let mut filters: Vec<&[u8]> = names
+/// The names of the filters whose settings `git config -z --name-only` listed as `listed`, which may hold any
+/// character.
+fn filter_names(listed: &[u8]) -> BTreeSet<Vec<u8>> {
+    listed
         .split(|byte| *byte == 0)
         .filter_map(|name| name.strip_prefix(b"filter."))
-        .filter_map(|rest| rest.iter().rposition(|byte| *byte == b'.').map(|dot| &rest[..dot]))
-        .collect();
-    filters.sort_unstable();
-    filters.dedup();
+        .filter_map(|rest| rest.iter().rposition(|byte| *byte == b'.').map(|dot| rest[..dot].to_vec()))
+        .collect()
+}
+
+/// The settings that take away the command of each of `filters`, and make none required, which Git would otherwise
+/// stop at for want of a command.
+fn unset_filters(filters: &BTreeSet<Vec<u8>>) -> Vec<(Vec<u8>, &'static str)> {
     let mut unset = Vec::new();
     for filter in filters {
         for (key, value) in [("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")] {
-            unset.push(([b"filter.", filter, b".", key.as_bytes()].concat(), value));
+            unset.push(([b"filter.", &filter[..], b".", key.as_bytes()].concat(), value));
         }
     }
     unset
+}
+
+/// The variables of Git's environment that give it `settings`, numbered after the `after` the environment gives it
+/// already, so that each of these outranks any of those, as Git takes the last it reads of a setting. A setting's name
+/// may hold any character, so it goes to Git there rather than as `-c` would read it.
+fn numbered(after: usize, settings: &[(Vec<u8>, &str)]) -> Vec<(OsString, OsString)> {
+    let mut variables = vec![("GIT_CONFIG_COUNT".into(), (after + settings.len()).to_string().into())];
+    for (number, (key, value)) in (after..).zip(settings) {
+        variables.push((format!("GIT_CONFIG_KEY_{number}").into(), OsStr::from_bytes(key).to_owned()));
+        variables.push((format!("GIT_CONFIG_VALUE_{number}").into(), value.into()));
+    }
+    variables
 }
 
 /// One file in what Git printed, as it is read.
@@ -791,8 +817,10 @@ mod tests {
     fn every_filter_named_is_given_no_command() {
         let names = b"filter.lfs.clean\0filter.lfs.smudge\0filter.a.b=c.process\0filter.lfs.required\0";
 
-        let unset: Vec<(String, &str)> =
-            unset_filters(names).into_iter().map(|(key, value)| (String::from_utf8(key).unwrap(), value)).collect();
+        let unset: Vec<(String, &str)> = unset_filters(&filter_names(names))
+            .into_iter()
+            .map(|(key, value)| (String::from_utf8(key).unwrap(), value))
+            .collect();
 
         let expected: Vec<(String, &str)> = ["a.b=c", "lfs"]
             .into_iter()
@@ -802,5 +830,26 @@ mod tests {
             })
             .collect();
         assert_eq!(unset, expected);
+    }
+
+    /// The settings the daemon gives Git in its environment are numbered after those the environment gives already.
+    #[test]
+    fn the_settings_given_are_numbered_after_those_given_already() {
+        let settings = [(b"filter.lfs.clean".to_vec(), ""), (b"filter.lfs.required".to_vec(), "false")];
+
+        let variables: Vec<(String, String)> = numbered(2, &settings)
+            .into_iter()
+            .map(|(name, value)| (name.into_string().unwrap(), value.into_string().unwrap()))
+            .collect();
+
+        let expected = [
+            ("GIT_CONFIG_COUNT", "4"),
+            ("GIT_CONFIG_KEY_2", "filter.lfs.clean"),
+            ("GIT_CONFIG_VALUE_2", ""),
+            ("GIT_CONFIG_KEY_3", "filter.lfs.required"),
+            ("GIT_CONFIG_VALUE_3", "false"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()));
+        assert_eq!(variables, expected);
     }
 }

@@ -375,6 +375,56 @@ async fn reading_what_changed_runs_nothing_the_repository_sets_up_and_writes_not
     assert!(!project.join(".git/index.lock").exists());
 }
 
+/// A filter the settings name only once the daemon has listed the filters to give no command, which Git may have run
+/// with the command it was given, has the daemon show nothing Git said. Here the settings name it while Git compares
+/// the files, which Git holds up to read the attributes of the repository's top, a pipe the test answers.
+#[tokio::test]
+async fn a_filter_named_in_the_settings_while_git_read_them_has_nothing_shown() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    let mut client = Client::join(&path.0).await;
+    let thread = start(&mut client, &project, None).await;
+    std::fs::write(project.join("README.md"), "A project, changed\n").unwrap();
+    let attributes = std::ffi::CString::new(project.join(".gitattributes").as_os_str().as_bytes()).unwrap();
+    // SAFETY: the path is a C string.
+    assert_eq!(unsafe { libc::mkfifo(attributes.as_ptr(), 0o600) }, 0);
+    let answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let answering = {
+        let (project, answered) = (project.clone(), answered.clone());
+        std::thread::spawn(move || {
+            let mut named = false;
+            while !answered.load(std::sync::atomic::Ordering::Relaxed) {
+                let opened = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(project.join(".gitattributes"));
+                match opened {
+                    Ok(_held) if !named => {
+                        git(&project, &["config", "filter.late.clean", "cat"]);
+                        named = true;
+                    }
+                    Ok(_) => {}
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                }
+            }
+            named
+        })
+    };
+
+    let said = diff(&mut client, thread.id).await;
+    answered.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    assert!(answering.join().unwrap(), "Git never read the attributes");
+    assert_eq!(
+        said,
+        Err("the Git settings named a new filter while the daemon read what changed, which Git may have run, so \
+             nothing Git said is shown"
+            .to_owned())
+    );
+}
+
 /// A file is told by its own name whatever it holds: a quote, a tab, a line break, or bytes that are not UTF-8, which
 /// are shown as UTF-8 shows what it cannot read; and its contents are the ones Git gave for that name.
 #[tokio::test]
