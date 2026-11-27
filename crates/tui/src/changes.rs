@@ -1,9 +1,11 @@
 //! What has changed in a thread's folder, which ctrl+o shows in the thread's place: since when, the files that changed
 //! with how many lines each gained and lost, and the change of the file chosen, in one column or side by side.
 //!
-//! The daemon reads what changed when asked, and the view shows that until it is asked again. Each line of a change
-//! is from the folder, so it shows as [`printable`] leaves it, broken to fit, its every space kept; and only the rows
-//! that fit are given widgets, so a change of thousands of lines costs what a screenful does.
+//! The daemon reads what changed when asked, and the view shows that until it is asked again. What the daemon sends is
+//! from outside, so it is cleaned where it enters the view, once, and the view's own words are built only of what is
+//! clean: the commit, each path, and a reason as one line each, as they are taken, and each line of a change, from
+//! the folder, as [`printable`] leaves it, broken to fit, its every space kept, as it is laid out in rows. Only the
+//! rows that fit are given widgets, so a change of thousands of lines costs what a screenful does.
 
 use crate::fit::{broken, columns, cut_end, cut_start, fitted, one_line, printable, shown_reason, wrapped};
 use nullcode_protocol::{Change, Contents, Cut, Diff, FileDiff, Since, ThreadId};
@@ -182,26 +184,27 @@ impl Changes {
     /// Takes what the daemon said of the changes for the request numbered `request`, if it is the latest and not yet
     /// answered, and says whether it is. The file chosen stays chosen, if it is still among them, and else the one now
     /// in its row.
-    pub fn answered(&mut self, request: u64, said: Result<&Diff, &str>) -> bool {
+    pub fn answered(&mut self, app: &App, request: u64, said: Result<&Diff, &str>) -> bool {
         if request != self.asked || !matches!(self.state, State::Reading) {
             return false;
         }
         self.state = match said {
             Ok(diff) => {
+                let diff = cleaned(app, diff);
                 let kept = self.keep.take().and_then(|path| diff.files.iter().position(|file| file.path == path));
                 self.chosen = kept.unwrap_or(self.chosen).min(diff.files.len().saturating_sub(1));
-                State::Read(diff.clone())
+                State::Read(diff)
             }
-            Err(reason) => State::Refused(format!("Cannot show the changes: {reason}")),
+            Err(reason) => refused(app, reason),
         };
         self.laid = None;
         true
     }
 
     /// Takes it that the daemon will not answer what is being read, for `why`.
-    pub fn unanswered(&mut self, why: &str) {
+    pub fn unanswered(&mut self, app: &App, why: &str) {
         if matches!(self.state, State::Reading) {
-            self.state = State::Refused(format!("Cannot show the changes: {why}"));
+            self.state = refused(app, why);
         }
     }
 
@@ -320,8 +323,8 @@ impl Changes {
             State::Refused(_) => ("Changes".to_owned(), String::new()),
             State::Read(diff) => {
                 let title = match &diff.since {
-                    Since::Started(commit) => format!("Changes since the thread started, at {}", one_line(app, commit)),
-                    Since::Now(commit) => format!("Changes since {}", one_line(app, commit)),
+                    Since::Started(commit) => format!("Changes since the thread started, at {commit}"),
+                    Since::Now(commit) => format!("Changes since {commit}"),
                 };
                 let files = match diff.files.len() {
                     1 => "1 file".to_owned(),
@@ -358,7 +361,7 @@ impl Changes {
         self.rows.clear();
         let said = match &self.state {
             State::Reading => Some(("Reading the changes…".to_owned(), self.theme.muted)),
-            State::Refused(why) => Some((shown_reason(app, why), self.theme.error)),
+            State::Refused(why) => Some((why.clone(), self.theme.error)),
             State::Read(diff) if diff.files.is_empty() => {
                 let since = match diff.since {
                     Since::Started(_) => "since the thread started",
@@ -396,7 +399,7 @@ impl Changes {
             let counted = counts(file);
             // The mark, the letter and the gap after it, and a gap before the counts.
             let room = inside.saturating_sub(4 + columns(app, &counted) + usize::from(!counted.is_empty()));
-            let path = cut_start(app, &path_shown(app, file), room);
+            let path = cut_start(app, &path_shown(file), room);
             let mark = Text::new(app, if chosen { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None);
             let (letter, color) = letter(file.change, &self.theme, &self.colors);
             row.add(&mark);
@@ -513,12 +516,36 @@ fn counts(file: &FileDiff) -> String {
     }
 }
 
-/// `file`'s path, as one line, after the path it had for a file Git takes as renamed or copied.
-fn path_shown(app: &App, file: &FileDiff) -> String {
+/// `file`'s path, after the path it had for a file Git takes as renamed or copied.
+fn path_shown(file: &FileDiff) -> String {
     match &file.from {
-        Some(from) => format!("{} → {}", one_line(app, from), one_line(app, &file.path)),
-        None => one_line(app, &file.path),
+        Some(from) => format!("{from} → {}", file.path),
+        None => file.path.clone(),
     }
+}
+
+/// `diff` as the view keeps it, each piece of text in it that a sentence or a row is built of as [`one_line`] leaves
+/// it: the commit and every path. The lines of each change are cleaned as each is laid out in rows of its own.
+fn cleaned(app: &App, diff: &Diff) -> Diff {
+    let since = match &diff.since {
+        Since::Started(commit) => Since::Started(one_line(app, commit)),
+        Since::Now(commit) => Since::Now(one_line(app, commit)),
+    };
+    let files = diff
+        .files
+        .iter()
+        .map(|file| FileDiff {
+            path: one_line(app, &file.path),
+            from: file.from.as_deref().map(|from| one_line(app, from)),
+            ..file.clone()
+        })
+        .collect();
+    Diff { since, files, cut: diff.cut.clone() }
+}
+
+/// That the changes cannot show, for `reason`, from outside, as [`shown_reason`] leaves it.
+fn refused(app: &App, reason: &str) -> State {
+    State::Refused(format!("Cannot show the changes: {}", shown_reason(app, reason)))
 }
 
 /// The letter for `change`, as Git's own short status names it, and its color.
@@ -720,11 +747,13 @@ fn hunked(hunks: &str) -> Vec<Hunked<'_>> {
                 };
                 Hunked::Header { old: number('-').unwrap_or(0), new: number('+').unwrap_or(0), text: line }
             }
+            // Each mark Git starts a line with is one byte, which is all that is taken off.
             Some(b'+') => Hunked::Line(Kind::Added, &line[1..]),
             Some(b'-') => Hunked::Line(Kind::Removed, &line[1..]),
+            Some(b' ') => Hunked::Line(Kind::Context, &line[1..]),
             Some(b'\\') => Hunked::Line(Kind::Note, line),
-            Some(_) => Hunked::Line(Kind::Context, &line[1..]),
-            None => Hunked::Line(Kind::Context, ""),
+            // A line Git would not write, which shows whole.
+            _ => Hunked::Line(Kind::Context, line),
         })
         .collect()
 }
@@ -991,6 +1020,31 @@ mod tests {
         );
         assert_eq!(keys(Ok(nothing)), "esc back · r read again · ctrl+t threads · ctrl+c quit");
         assert_eq!(keys(Err("Git cannot tell what changed")), "esc back · r read again · ctrl+t threads · ctrl+c quit");
+    }
+
+    /// What the daemon sends is cleaned as it enters the view, so a sentence is built only of clean parts: a carriage
+    /// return in a path the file had, or in a reason, writes over nothing of the view's own words, a reason that shows
+    /// as nothing is said to, and a line that does not start as Git starts one shows whole, without a panic.
+    #[test]
+    fn what_the_daemon_sends_is_cleaned_before_any_sentence_is_built_of_it() {
+        let mut renamed = file("new.txt", Change::Renamed, Some((0, 0)), hunks(""));
+        renamed.from = Some("old\rRENAMED".to_owned());
+        let odd = file("odd.txt", Change::Modified, Some((1, 0)), hunks("@@ -1 +1 @@\n\u{e9}t\u{e9}\n"));
+        let diff = Diff { since: Since::Started("abc\r1234".to_owned()), files: vec![renamed, odd], cut: vec![] };
+        let (app, _) = shown(100, 24, Ok(diff));
+        let read = settled(&app);
+        app.press("tab");
+        let odd = settled(&app);
+        let (app, _) = shown(100, 24, Err("\rGit refused"));
+        let overwritten = settled(&app);
+        let (app, _) = shown(100, 24, Err("\r"));
+        let invisible = settled(&app);
+
+        assert!(rows(&read).iter().any(|row| row.starts_with("Renamed from RENAMED")), "{read}");
+        assert!(rows(&read)[0].starts_with("Changes since the thread started, at 1234"), "{read}");
+        assert!(rows(&odd).iter().any(|row| row.ends_with("\u{e9}t\u{e9}")), "{odd}");
+        assert_eq!(rows(&overwritten)[1], "Cannot show the changes: Git refused", "{overwritten}");
+        assert_eq!(rows(&invisible)[1], "Cannot show the changes: the reason given shows as nothing", "{invisible}");
     }
 
     /// Only the answer to the latest request shows: one to a request asked before it, as r or Esc and ctrl+o ask

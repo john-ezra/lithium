@@ -481,7 +481,7 @@ impl Screen {
         }
         if key.matches("ctrl+o") {
             if let Some(thread) = self.shown_id().filter(|_| self.reachable()) {
-                self.read_changes(thread);
+                self.read_changes(app, thread);
                 self.cover(app, Over::Changes);
             }
             return true;
@@ -823,7 +823,7 @@ impl Screen {
             Some(Asked::Threads) => self.show_list(app),
             Some(Asked::Read) => {
                 if let Some(thread) = self.shown_id().filter(|_| self.reachable()) {
-                    self.read_changes(thread);
+                    self.read_changes(app, thread);
                 }
                 self.draw_over(app);
             }
@@ -834,17 +834,17 @@ impl Screen {
 
     /// Asks the daemon what has changed in the folder of `thread`, which the changes then show being read, or why
     /// they cannot be.
-    fn read_changes(&mut self, thread: ThreadId) {
+    fn read_changes(&mut self, app: &App, thread: ThreadId) {
         let request = self.changes.reading(thread);
         if !(self.send)(ClientMessage::Diff { thread, request }) {
-            self.changes.unanswered(DROPPED);
+            self.changes.unanswered(app, DROPPED);
         }
     }
 
     /// Takes what the daemon `said` of what changed in a thread's folder for the request numbered `request`, which
     /// shows if it answers the latest.
     fn answered(&mut self, app: &App, request: u64, said: Result<&nullcode_protocol::Diff, &String>) {
-        if self.changes.answered(request, said.map_err(String::as_str)) && self.over == Some(Over::Changes) {
+        if self.changes.answered(app, request, said.map_err(String::as_str)) && self.over == Some(Over::Changes) {
             self.draw_over(app);
         }
     }
@@ -1119,7 +1119,7 @@ impl Screen {
                 Opening::Again(_) => {}
             }
         }
-        self.changes.unanswered(DROPPED);
+        self.changes.unanswered(app, DROPPED);
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_reachable(app, false);
         }
