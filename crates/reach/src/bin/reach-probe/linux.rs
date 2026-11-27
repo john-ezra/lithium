@@ -43,6 +43,7 @@
 //!   those arguments, in which `child` stands for the child's id and `group` for its group's, negated;
 //! - `observe-unable <act>`: observes `<act>` done by this program again, while the kernel refuses to say what each
 //!   system call is, and prints what it saw, one reach a line;
+//! - `free <bytes>`: takes two blocks of that many bytes from the C library's allocator, then frees them;
 //! - `in-thread <act>`: does `<act>` on a new thread;
 //! - `in-child <act>`: does `<act>` in a new process, this program again.
 
@@ -199,6 +200,10 @@ fn perform(act: &[String]) -> Result<(), String> {
             unsafe { libc::syscall(libc::SYS_capget, header.as_ptr(), data.as_mut_ptr()) };
         }
         [verb, number, arguments @ ..] if verb == "with-child" => with_child(number, arguments)?,
+        [verb, bytes] if verb == "free" => {
+            let bytes = parse_number(bytes)? as usize;
+            drop(std::hint::black_box([vec![1u8; bytes], vec![1u8; bytes]]));
+        }
         [verb, act @ ..] if verb == "observe-unable" => return observe_unable(act),
         [verb, act @ ..] if verb == "in-thread" => {
             let act = act.to_vec();
