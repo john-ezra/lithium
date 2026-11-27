@@ -231,6 +231,7 @@ fn deleting_a_thread_ends_its_terminal_and_everything_in_it_before_the_deletion_
             job.and_then(|job| job.parse::<libc::pid_t>().ok())
         };
         shown.until(&mut follower, |shown| job(shown).is_some()).await;
+        #[cfg(target_os = "linux")]
         let job = job(&shown).unwrap();
 
         let mut deleting = Client::join(&path.0).await;
@@ -407,6 +408,7 @@ impl Connection {
         connection
     }
 
+    #[cfg(target_os = "linux")]
     fn join(path: &SocketPath) -> Self {
         Self::new(UnixStream::connect(&path.0).unwrap())
     }
