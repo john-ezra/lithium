@@ -1,4 +1,4 @@
-use crate::daemon::{Daemon, Opened};
+use crate::daemon::{Daemon, Opened, no_such_thread};
 use crate::terminal::{Feed, Following};
 use crate::thread::{ListChange, Thread};
 use nullcode_protocol::{
@@ -23,12 +23,13 @@ const MESSAGES_IN_FLIGHT: usize = 16;
 /// it holds for the client, which a client that follows a terminal brings to a few megabytes: the messages in its
 /// outbox, the tasks that feed it, and what they hold, as a terminal's output the client has yet to be handed and its
 /// last screen. The client's socket takes more of what is written only once the client has read most of what waits in
-/// it: on Linux, some 180 KB of the 210 KB or so that a full one holds by default, as measured. So this bounds how long a client may go without reading that much, not how long it may go without reading at all,
-/// and one that reads on but takes only a little at a time may be let go. A client that takes all that waits each
-/// time it reads, as the interface does, is let go only once it has stopped, as one suspended or stuck has; one let go
-/// that comes back is sent everything it follows as it stands. What the client's socket has taken is the system's to
-/// hold, not the daemon's: a stopped client owed no more than its socket holds, as an ended terminal's last screen may
-/// be, is never waited on, so it stays connected, and that waits in its socket, for as long as it stays.
+/// it: on Linux, some 180 KB of the 210 KB or so that a full one holds by default, as measured. So this bounds how long
+/// a client may go without reading that much, not how long it may go without reading at all, and one that reads on but
+/// takes only a little at a time may be let go. A client that takes all that waits each time it reads, as the interface
+/// does, is let go only once it has stopped, as one suspended or stuck has; one let go that comes back is sent
+/// everything it follows as it stands. What the client's socket has taken is the system's to hold, not the daemon's: a
+/// stopped client owed no more than its socket holds, as an ended terminal's last screen may be, is never waited on, so
+/// it stays connected, and that waits in its socket, for as long as it stays.
 const STALLED_AFTER: Duration = Duration::from_secs(30);
 
 /// Why a client was let go, having made no room for what was written to it for [`STALLED_AFTER`].
@@ -66,6 +67,11 @@ async fn exchange(
     let (outbox, mut queue) = mpsc::channel(MESSAGES_IN_FLIGHT);
     // Dropped with the connection, which stops following its threads.
     let mut followed = JoinSet::new();
+    // The diff the client asked for last, while it is being read. It is answered once it is read, after whatever came
+    // between, which is why its answer names its request. A request ends the one before it, and the connection's end
+    // ends the last, each ending every `git` still reading it.
+    let mut reading = JoinSet::new();
+    let mut asked: Option<AbortHandle> = None;
     let mut following = HashSet::new();
     // The terminals the connection follows, by their threads, each with the task that hands on its changes.
     let mut terminals: HashMap<ThreadId, (Following, AbortHandle)> = HashMap::new();
@@ -120,7 +126,7 @@ async fn exchange(
                         continue;
                     }
                     ClientMessage::Open { thread: id } => {
-                        daemon.open_thread(id).ok_or_else(|| format!("this daemon has no thread {}", id.0))
+                        daemon.open_thread(id).ok_or_else(|| no_such_thread(id))
                     }
                     ClientMessage::List => {
                         let answer = if listing.is_some() {
@@ -211,6 +217,25 @@ async fn exchange(
                         }
                         continue;
                     }
+                    ClientMessage::Diff { thread: id, request } => {
+                        if let Some(earlier) = asked.take() {
+                            earlier.abort();
+                        }
+                        // A client may name a thread another has just deleted.
+                        let Some(diff) = daemon.diff(id) else {
+                            writer.send(&DaemonMessage::NoDiff { thread: id, request, reason: no_such_thread(id) }).await?;
+                            continue;
+                        };
+                        let outbox = outbox.clone();
+                        asked = Some(reading.spawn(async move {
+                            let answer = match diff.await {
+                                Ok(diff) => DaemonMessage::Diff { thread: id, request, diff },
+                                Err(reason) => DaemonMessage::NoDiff { thread: id, request, reason },
+                            };
+                            let _ = outbox.send(answer).await;
+                        }));
+                        continue;
+                    }
                 };
                 let answer = opened_answer(opened, &mut following, &mut followed, &outbox);
                 writer.send(&answer).await?;
@@ -227,6 +252,7 @@ async fn exchange(
                     hand_on(&mut deleting, &following, listing.as_ref(), &mut followed, &outbox);
                 }
             }
+            Some(_) = reading.join_next(), if !reading.is_empty() => {}
         }
     }
 }
@@ -337,7 +363,7 @@ fn opened_answer(
                 followed.spawn(follow(thread, events, outbox.clone()));
                 DaemonMessage::Opened { thread: snapshot }
             }
-            None => DaemonMessage::Refused { reason: format!("this daemon has no thread {}", thread.id().0) },
+            None => DaemonMessage::Refused { reason: no_such_thread(thread.id()) },
         },
         Err(reason) => DaemonMessage::Refused { reason },
     }
@@ -401,7 +427,7 @@ fn take_terminal(
         Some(Opened::Ended(session)) => TerminalEvent::Ended { session },
         Some(Opened::Failed(reason)) => TerminalEvent::Failed { reason },
         // A client may name a thread another has just deleted.
-        None => TerminalEvent::Failed { reason: format!("this daemon has no thread {}", thread.0) },
+        None => TerminalEvent::Failed { reason: no_such_thread(thread) },
     };
     Some(DaemonMessage::Terminal { thread, following, event })
 }

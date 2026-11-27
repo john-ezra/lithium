@@ -1388,7 +1388,7 @@ mod tests {
         assert_eq!(panel(&frame), shown, "{frame}");
         assert!(frame.contains(&format!("? {WRITE} · asking")), "the call is not marked as asking:\n{frame}");
         assert_eq!(frame.matches("content: Two").count(), 1, "the input shows twice:\n{frame}");
-        assert_eq!(keys(&frame), "esc interrupt · ctrl+t threads · enter send · ctrl+c quit");
+        assert_eq!(keys(&frame), "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit");
         assert!(frame.lines().next().unwrap().ends_with("asking"), "{frame}");
         assert_eq!(*sent.borrow(), [answer(4, Answer::Allow)]);
     }
@@ -1484,7 +1484,7 @@ mod tests {
 
         assert_eq!(panel(&before).last().unwrap(), "ctrl+y then enter allow · ctrl+n deny", "{before}");
         assert_eq!(panel(&after).last().unwrap(), "enter allow · ctrl+n deny · any other key cancels", "{after}");
-        assert_eq!(keys(&after), "esc interrupt · ctrl+t threads · ctrl+c quit · shift+enter new line", "{after}");
+        assert_eq!(keys(&after), "esc interrupt · ctrl+t threads · ctrl+o changes · ctrl+c quit", "{after}");
         assert!(sent_after.is_empty(), "ctrl+y alone sent {sent_after:?}");
         assert_eq!(panel(&cancelled).last().unwrap(), "ctrl+y then enter allow · ctrl+n deny", "{cancelled}");
         assert!(cancelled.contains("│ x"), "the other key did not reach the message box:\n{cancelled}");
@@ -1618,7 +1618,11 @@ mod tests {
         assert_eq!(panel(&frame), [&format!("? {WRITE}") as &str, ALLOW], "{frame}");
         assert!(frame.lines().next().unwrap().ends_with("asking"), "the bar is gone:\n{frame}");
         assert!(frame.lines().any(|row| row.trim_start().starts_with('╭')), "the message box is cut:\n{frame}");
-        assert_eq!(keys(&frame), "esc interrupt · ctrl+t threads · enter send · ctrl+c quit", "{frame}");
+        assert_eq!(
+            keys(&frame),
+            "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit",
+            "{frame}"
+        );
     }
 
     /// On a narrow terminal the request's line and its keys wrap, and none of them is lost.

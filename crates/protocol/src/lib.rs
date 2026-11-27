@@ -21,6 +21,13 @@
 //! refers to content the daemon keeps once, by the content's hash. The daemon may send a fresh
 //! [`DaemonMessage::Snapshot`] of a thread at any time, which replaces the client's copy.
 //!
+//! A [`ClientMessage::Diff`] asks what differs in the repository of a thread's folder from the commit the folder was at
+//! when the thread started, which the daemon reads from Git each time it is asked, with a Git that can start no
+//! program, so that nothing of the user's or the repository's runs for it, and keeps nowhere, and answers with a
+//! [`DaemonMessage::Diff`], or a [`DaemonMessage::NoDiff`] that says why there is none, each naming the request it
+//! answers. One request at a time is read for a connection: a new one ends any it had not answered, which goes
+//! unanswered.
+//!
 //! A thread also says what its agent runs on, its [`Settings`], as the agent's provider says, which the thread keeps,
 //! and the user's [`Limits`] on the provider's account, as the provider last said during a turn, which the daemon
 //! keeps only while it runs, for every thread of that agent at once.
@@ -48,12 +55,13 @@
 //! everything its agent started, and everything in its terminal, is known to have ended, ends the thread for each
 //! connection that follows it with [`DaemonMessage::Gone`], after its last event, and takes it out of the list for each
 //! that follows the list with [`DaemonMessage::Unlisted`], after its last summary. On the connection that asked, the
-//! answer comes after both, where that connection follows the thread or the list, so nothing of the thread follows it.
-//! A daemon never gives a deleted thread's id to another thread of the same state, so a client that still holds it is
-//! never shown another conversation under it by that daemon, or by one that comes back on that state. A daemon on other
-//! state numbers its threads by its own count, so an id names a thread only within one daemon's state. A connection
-//! that follows the thread's terminal is told it ended as for any terminal, by the terminal's own
-//! [`TerminalEvent::Ended`], which may come before the thread's end or after it.
+//! answer comes after both, where that connection follows the thread or the list, so nothing of the thread follows it
+//! but the answer to a diff of its folder asked before, which Git tells of the folder rather than the thread. A daemon
+//! never gives a deleted thread's id to another thread of the same state, so a client that still holds it is never
+//! shown another conversation under it by that daemon, or by one that comes back on that state. A daemon on other state
+//! numbers its threads by its own count, so an id names a thread only within one daemon's state. A connection that
+//! follows the thread's terminal is told it ended as for any terminal, by the terminal's own [`TerminalEvent::Ended`],
+//! which may come before the thread's end or after it.
 //!
 //! Nothing here opens a socket, so any transport that carries lines can carry the protocol.
 //!
@@ -61,13 +69,15 @@
 //! never by what it held, and [`log_panics_by_place_only`] has a program log its panics by where they happened.
 
 mod attachment;
+mod diff;
 mod frame;
 mod local;
 mod log;
 mod terminal;
 
 pub use attachment::{Attachment, ContentHash};
-pub use frame::{DecodeError, decode, encode};
+pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
+pub use frame::{DecodeError, decode, encode, written};
 pub use local::{LocalUser, local_socket_path};
 pub use log::log_panics_by_place_only;
 pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalSession, TerminalSize};
@@ -78,7 +88,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +162,14 @@ pub enum ClientMessage {
     /// shows a thread it follows again. The daemon answers only with a [`ThreadEvent::HeadChanged`], once Git has
     /// said, if Git says otherwise than before.
     Look { thread: ThreadId },
+    /// Asks what differs in the repository of the folder of `thread` from the commit the folder was at when the
+    /// thread started, or, for a thread with no record of that, from the commit it is at now. The daemon reads it
+    /// from Git now, with a Git that can start no program, so that nothing of the user's or the repository's runs for
+    /// it and every file compares as it is on the disk, and answers once Git has said, with a [`DaemonMessage::Diff`]
+    /// or a [`DaemonMessage::NoDiff`], which may come after the answers to what was sent after it. `request` is the client's number for the request,
+    /// which the answer names. It ends any `Diff` the connection sent before that has not been answered, which then
+    /// is not; a thread the daemon does not have is answered with a `NoDiff`.
+    Diff { thread: ThreadId, request: u64 },
     /// Opens the terminal of `thread` that runs, or one started at `size` if none runs, as the user asks for it,
     /// from a connection whose room for it is `size`, which the terminal takes, as typing into it does. The daemon
     /// answers with a [`TerminalEvent::Screen`], then each change to the terminal until the connection leaves it or
@@ -236,6 +254,20 @@ pub enum DaemonMessage {
     Listed {
         thread: ThreadSummary,
     },
+    /// What differs in the repository of the folder of `thread`, as the [`ClientMessage::Diff`] numbered `request`
+    /// asked.
+    Diff {
+        thread: ThreadId,
+        request: u64,
+        diff: Diff,
+    },
+    /// Why there is no diff of `thread` for the [`ClientMessage::Diff`] numbered `request`, in words for the user:
+    /// its folder is in no repository, say, or Git refused, or the daemon has no such thread.
+    NoDiff {
+        thread: ThreadId,
+        request: u64,
+        reason: String,
+    },
     /// A change to the terminal of `thread` that the connection follows, by the following the client numbered
     /// `following` as it asked for it.
     Terminal {
@@ -258,7 +290,8 @@ pub enum DaemonMessage {
         ended: bool,
     },
     /// A thread the connection follows that was deleted, after its last event: the daemon has it no more, and nothing
-    /// more of it comes, but for its terminal's own end, if the connection follows that.
+    /// more of it comes, but for its terminal's own end, if the connection follows that, and the answer to a diff of
+    /// its folder asked before.
     Gone {
         thread: ThreadId,
     },

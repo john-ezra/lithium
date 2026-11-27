@@ -1176,6 +1176,24 @@ mod tests {
         assert_eq!(decode_address(&sockaddr(libc::AF_INET, &port)), None);
     }
 
+    /// A program may set its threads' names, and is held to give up running a program with more rights than it has,
+    /// only by setting it: clearing it, and every other option of its own process, is refused.
+    #[test]
+    fn of_its_own_options_a_program_names_threads_and_is_held_to_give_up_gaining_rights() {
+        let (call, treatment) = calls::treatment(libc::SYS_prctl).unwrap();
+        let decoded = |option: c_int, setting: u64| {
+            decode(0, call, treatment, [option as u64, setting, 0, 0, 0, 0]).unwrap_or_else(|reach| vec![reach])
+        };
+        let refused = |reaches: &[Reach]| reaches.iter().any(|reach| matches!(reach, Reach::Refused { .. }));
+
+        assert_eq!(decoded(libc::PR_SET_NAME, 0), []);
+        assert_eq!(decoded(libc::PR_SET_NO_NEW_PRIVS, 1), [Reach::Held { call, held: Held::GainsNoRights }]);
+        assert!(refused(&decoded(libc::PR_SET_NO_NEW_PRIVS, 0)));
+        for other in [libc::PR_SET_DUMPABLE, libc::PR_CAP_AMBIENT, libc::PR_SET_SECCOMP, libc::PR_GET_NO_NEW_PRIVS] {
+            assert!(refused(&decoded(other, 1)), "option {other} was allowed");
+        }
+    }
+
     /// A status as `waitpid` reports a thread stopped by `signal`.
     fn stopped(signal: c_int) -> c_int {
         (signal << 8) | 0x7f

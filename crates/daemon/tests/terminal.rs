@@ -2,11 +2,12 @@
 //! does.
 
 mod client;
+mod repository;
 
 use client::{Client, HUNG, Run, SocketPath};
 use nullcode_protocol::{
-    Bytes, ClientMessage, DaemonMessage, Hello, TerminalEvent, TerminalId, TerminalSession, TerminalSize, ThreadEvent,
-    ThreadId, decode, encode,
+    Bytes, Change, ClientMessage, DaemonMessage, Hello, TerminalEvent, TerminalId, TerminalSession, TerminalSize,
+    ThreadEvent, ThreadId, decode, encode,
 };
 use nullcoded::{Agents, TestAgent};
 use std::io::{self, BufRead, Write};
@@ -162,6 +163,39 @@ fn a_terminal_runs_in_its_threads_folder_and_outlives_the_client_that_opened_it(
 
         type_in(&mut client, thread, "exit\r").await;
         shown.until(&mut client, |shown| shown.ended && shown.running == Some(false)).await;
+    });
+    run.stop();
+}
+
+/// A client that follows a thread's terminal may ask what has changed in the thread's folder, and is answered among
+/// what the terminal sends, with what its shell changed there; and the terminal goes on as it did.
+#[test]
+fn what_changed_in_a_folder_is_answered_beside_its_terminal_and_tells_of_what_its_shell_did() {
+    let path = SocketPath::new();
+    let run = Run::start(&path, agents());
+    let folder = repository::repository(&path, "repository");
+    run.block_on(async {
+        let (mut client, thread) = Client::with_thread(&path.0, "test", repository::text(&folder)).await;
+        client.send(ClientMessage::OpenTerminal { thread: thread.id, size: SIZE, following: 1 }).await;
+        let mut shown = Shown::new(thread.id);
+        shown.until(&mut client, |shown| shown.screens == 1).await;
+        type_in(&mut client, thread.id, "echo notes > made.txt; echo made.\r").await;
+        shown.until(&mut client, shows_line("made.")).await;
+
+        client.send(ClientMessage::Diff { thread: thread.id, request: 1 }).await;
+        let diff = loop {
+            match client.message().await.expect("the daemon answers") {
+                DaemonMessage::Diff { thread: of, request: 1, diff } if of == thread.id => break diff,
+                DaemonMessage::NoDiff { reason, .. } => panic!("there is no diff: {reason}"),
+                other => shown.take(other),
+            }
+        };
+        let files: Vec<_> = diff.files.iter().map(|file| (file.path.as_str(), file.change)).collect();
+        assert_eq!(files, [("made.txt", Change::Untracked)]);
+        type_in(&mut client, thread.id, "echo after.\r").await;
+        shown.until(&mut client, shows_line("after.")).await;
+        type_in(&mut client, thread.id, "exit\r").await;
+        shown.until(&mut client, |shown| shown.ended).await;
     });
     run.stop();
 }

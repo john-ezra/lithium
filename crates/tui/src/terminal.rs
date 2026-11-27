@@ -454,15 +454,15 @@ mod tests {
         assert_eq!(rows(&shown), ["terminal · ~/project idle · ctrl+] thread", "$ ls", "notes.txt src", "$"]);
     }
 
-    /// Every key but ctrl+] goes to the terminal's programs, as the emulator encodes it, ctrl+c and esc too, which
-    /// on the thread's page quit and interrupt; and what the terminal replies to what its programs ask goes as a
-    /// reply.
+    /// Every key but ctrl+] goes to the terminal's programs, as the emulator encodes it, ctrl+c, esc, ctrl+t, and
+    /// ctrl+o too, which on the thread's page quit, interrupt, and show the list and the changes; and what the
+    /// terminal replies to what its programs ask goes as a reply.
     #[test]
     fn every_key_but_ctrl_close_bracket_goes_to_the_terminal_and_its_replies_go_as_replies() {
         let (app, sent) = opened(100, 30);
 
         app.type_text("ls");
-        for key in ["enter", "ctrl+c", "esc", "ctrl+t", "tab"] {
+        for key in ["enter", "ctrl+c", "esc", "ctrl+t", "ctrl+o", "tab"] {
             app.press(key);
         }
         output(&app, b"\x1b[6n");
@@ -470,13 +470,56 @@ mod tests {
         settled(&app);
         settled(&app);
 
-        let expected: Vec<(Vec<u8>, bool)> = [&b"l"[..], b"s", b"\r", b"\x03", b"\x1b", b"\x14", b"\t"]
+        let expected: Vec<(Vec<u8>, bool)> = [&b"l"[..], b"s", b"\r", b"\x03", b"\x1b", b"\x14", b"\x0f", b"\t"]
             .into_iter()
             .map(|bytes| (bytes.to_vec(), false))
             .chain([(b"\x1b[3;3R".to_vec(), true)])
             .collect();
         assert_eq!(typed(&sent), expected);
         assert!(!app.is_quitting(), "ctrl+c in the terminal quit");
+    }
+
+    /// Ctrl+] from what changed in the thread's folder shows the thread's terminal in its place, asking the daemon for
+    /// it, and ctrl+] from there gives the thread back. What the daemon says of the changes while the terminal shows,
+    /// or of the terminal once it no longer does, draws nothing over the view that shows; and the changes, asked for
+    /// again, show what the daemon says then.
+    #[test]
+    fn the_changes_and_the_terminal_take_each_others_place_and_neither_draws_over_the_other() {
+        let (app, sent) = showing(100, 30, earlier());
+        let asked = |sent: &RefCell<Vec<ClientMessage>>| {
+            let asked = sent.borrow().iter().rev().find_map(|message| match message {
+                ClientMessage::Diff { request, .. } => Some(*request),
+                _ => None,
+            });
+            asked.expect("the changes were asked for")
+        };
+        let size = TerminalSize { cols: 100, rows: 29 };
+
+        app.press("ctrl+o");
+        let changes = settled(&app);
+        let request = asked(&sent);
+        app.press("ctrl+]");
+        terminal(&app, 1, screen(size, LISTED));
+        let reason = "Git refused".to_owned();
+        app.proxy().send(DaemonMessage::NoDiff { thread: THREAD, request, reason: reason.clone() }).unwrap();
+        let shown = settled(&app);
+        app.press("ctrl+]");
+        let back = settled(&app);
+        output(&app, b"late");
+        let after = settled(&app);
+        app.press("ctrl+o");
+        let request = asked(&sent);
+        app.proxy().send(DaemonMessage::NoDiff { thread: THREAD, request, reason }).unwrap();
+        let again = settled(&app);
+
+        assert!(keys(&changes).ends_with("ctrl+c quit · ctrl+] terminal"), "{changes}");
+        assert!(sent.borrow().contains(&ClientMessage::OpenTerminal { thread: THREAD, size, following: 1 }));
+        assert_eq!(rows(&shown), ["terminal · ~/project idle · ctrl+] thread", "$ ls", "notes.txt src", "$"]);
+        assert!(rows(&back)[0].starts_with("Earlier question"), "{back}");
+        assert!(sent.borrow().contains(&ClientMessage::LeaveTerminal { thread: THREAD }));
+        assert_eq!(after, back);
+        assert!(rows(&again)[0].starts_with("Changes"), "{again}");
+        assert!(again.contains("Git refused"), "{again}");
     }
 
     /// Ctrl+] goes back to the thread, which then says its terminal is open, and the terminal goes on in the

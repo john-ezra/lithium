@@ -509,6 +509,23 @@ mod tests {
         }
     }
 
+    /// The kernel's setting that glibc's allocator reads may be opened by any program, by its path and no other: no
+    /// other setting of the kernel's, and nothing a link there would lead to.
+    #[test]
+    fn the_kernel_setting_glibc_reads_to_give_back_memory_is_allowed_by_its_path_alone() {
+        let allowed = allowed("/home/user", "/var/state", "/srv/project");
+        let setting = "/proc/sys/vm/overcommit_memory";
+
+        for by in [None, Some(Path::new("/usr/bin/git"))] {
+            assert_eq!(allowed.judge(by, &open(plain(setting))), None);
+        }
+        for other in ["/proc/sys/vm/overcommit_ratio", "/proc/sys/vm/swappiness", "/proc/sys/vm"] {
+            assert!(allowed.judge(None, &open(plain(other))).is_some(), "{other} was allowed");
+        }
+        let elsewhere = named(setting, "/etc/shadow", &[setting]);
+        assert!(allowed.judge(None, &open(elsewhere)).is_some());
+    }
+
     #[test]
     fn the_threads_folder_is_allowed_inside_the_home_directory_as_projects_are_kept_there() {
         let allowed = allowed("/home/user", "/home/user/.local/state/nullcode", "/home/user/Projects/app");

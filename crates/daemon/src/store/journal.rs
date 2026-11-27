@@ -480,7 +480,7 @@ pub(super) mod tests {
     use super::{COMBINE_FOR, FileId, Journal, Target, ThreadFile, Unwritten};
     use crate::store::open_files::OpenFiles;
     use crate::store::tests::{TestDirectory, header, held_open};
-    use crate::store::{LoadedThread, Store, StoredThread, VERSION};
+    use crate::store::{LoadedThread, Origin, Store, StoredThread, VERSION};
     use nullcode_protocol::{ItemId, ItemKind, Thread, ThreadEvent, ThreadId};
     use std::collections::VecDeque;
     use std::fs::File;
@@ -568,7 +568,7 @@ pub(super) mod tests {
         let file = Arc::new(Failing { file, faults, synced: synced.clone() });
         let (thread, kept) = (Thread::new(ThreadId(id), "test", "/"), None);
         let file = ThreadFile { path, file, file_id, length: whole, whole };
-        (store.resume(LoadedThread { thread, next_item: 0, kept, handed: None, file }), synced)
+        (store.resume(LoadedThread { thread, next_item: 0, kept, started_at: None, handed: None, file }), synced)
     }
 
     /// The changes of one exchange whose items start at `first`, the reply streamed in `pieces`.
@@ -766,7 +766,8 @@ pub(super) mod tests {
     async fn a_thread_whose_file_was_closed_to_make_room_writes_its_next_change_to_that_same_file() {
         let directory = TestDirectory::new();
         let store = Store::open_holding(&directory.0, 2).unwrap();
-        let journals: Vec<Journal> = (0..5).map(|_| store.create("test", "/", None).unwrap().journal).collect();
+        let journals: Vec<Journal> =
+            (0..5).map(|_| store.create("test", "/", &Origin::default()).unwrap().journal).collect();
         let (mut most_held, mut most_open) = (0, 0);
         for round in 0..2 {
             for (n, journal) in journals.iter().enumerate() {
@@ -792,9 +793,9 @@ pub(super) mod tests {
     async fn a_closed_file_replaced_or_changed_since_is_never_written_to_and_the_thread_says_why() {
         let directory = TestDirectory::new();
         let store = Store::open_holding(&directory.0, 1).unwrap();
-        let replaced = store.create("test", "/", None).unwrap().journal;
-        let changed = store.create("test", "/", None).unwrap().journal;
-        let _last = store.create("test", "/", None).unwrap().journal;
+        let replaced = store.create("test", "/", &Origin::default()).unwrap().journal;
+        let changed = store.create("test", "/", &Origin::default()).unwrap().journal;
+        let _last = store.create("test", "/", &Origin::default()).unwrap().journal;
         // The same bytes as the file it replaces, so only which file it is tells them apart.
         let staged = directory.0.join("replacement");
         std::fs::write(&staged, header(1, VERSION)).unwrap();
@@ -860,8 +861,8 @@ pub(super) mod tests {
     async fn whatever_is_put_at_a_closed_files_path_is_refused_without_waiting_and_the_thread_recovers() {
         let directory = TestDirectory::new();
         let store = Store::open_holding(&directory.0, 1).unwrap();
-        let journal = Arc::new(store.create("test", "/", None).unwrap().journal);
-        let _last = store.create("test", "/", None).unwrap().journal;
+        let journal = Arc::new(store.create("test", "/", &Origin::default()).unwrap().journal);
+        let _last = store.create("test", "/", &Origin::default()).unwrap().journal;
         let (path, aside) = (directory.thread_file(1), directory.0.join("aside"));
         std::fs::rename(&path, &aside).unwrap();
 
@@ -896,9 +897,9 @@ pub(super) mod tests {
     async fn a_stop_with_a_pipe_at_a_changed_files_path_finishes() {
         let directory = TestDirectory::new();
         let store = Store::open_holding(&directory.0, 1).unwrap();
-        let journal = store.create("test", "/", None).unwrap().journal;
+        let journal = store.create("test", "/", &Origin::default()).unwrap().journal;
         journal.record(&ThreadEvent::TurnCompleted);
-        let _last = store.create("test", "/", None).unwrap().journal;
+        let _last = store.create("test", "/", &Origin::default()).unwrap().journal;
         std::fs::rename(directory.thread_file(1), directory.0.join("aside")).unwrap();
         make_fifo(&directory.thread_file(1));
 
@@ -981,7 +982,8 @@ pub(super) mod tests {
         let store = Store::open_with(&directory.0, watched(1, &log, None)).unwrap();
         std::fs::write(directory.thread_file(1), header(1, VERSION)).unwrap();
         let _unchanged_and_closed = store.resume(store.load(ThreadId(1)).unwrap()).journal;
-        let changed: Vec<Journal> = (0..4).map(|_| store.create("test", "/", None).unwrap().journal).collect();
+        let changed: Vec<Journal> =
+            (0..4).map(|_| store.create("test", "/", &Origin::default()).unwrap().journal).collect();
         for journal in &changed {
             journal.record(&ThreadEvent::TurnCompleted);
         }
@@ -1057,7 +1059,8 @@ pub(super) mod tests {
         let ((begun, has_begun), (let_go, go)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
         let (log, held) = (Log::default(), Held { begun, go });
         let store = Store::open_with(&directory.0, watched(2, &log, Some((directory.thread_file(3), held)))).unwrap();
-        let [closed, open, under_way] = [(); 3].map(|_| Arc::new(store.create("test", "/", None).unwrap().journal));
+        let [closed, open, under_way] =
+            [(); 3].map(|_| Arc::new(store.create("test", "/", &Origin::default()).unwrap().journal));
         // Each writes once, opening its file again, so that the first's file is the one closed to make room as the
         // third writes, and the third's write is held inside its append.
         closed.record(&waiting(0, "Closed"));
@@ -1117,7 +1120,7 @@ pub(super) mod tests {
         journal.record(&events[0]);
         let failed = journal.behind().is_some();
 
-        let _other = store.create("test", "/", None).unwrap().journal;
+        let _other = store.create("test", "/", &Origin::default()).unwrap().journal;
         tokio::time::sleep(Duration::from_secs(5)).await;
 
         assert!(failed && journal.behind().is_none(), "the write was not tried again, or failed again");
@@ -1128,7 +1131,7 @@ pub(super) mod tests {
     async fn appends_to_one_item_are_stored_as_one_change_never_one_per_append_or_a_copy_of_the_item() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let journal = store.create("test", "/", None).unwrap().journal;
+        let journal = store.create("test", "/", &Origin::default()).unwrap().journal;
         let pieces: Vec<String> = (0..40).map(|n| format!("piece{n} ")).collect();
 
         journal.record(&ThreadEvent::ItemStarted {
@@ -1156,7 +1159,7 @@ pub(super) mod tests {
     async fn a_long_stream_reaches_the_file_a_run_at_a_time_while_it_streams() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let journal = store.create("test", "/", None).unwrap().journal;
+        let journal = store.create("test", "/", &Origin::default()).unwrap().journal;
 
         // A piece every 300 milliseconds for three seconds, so no piece falls due with a run's end.
         for n in 0..10 {
@@ -1173,7 +1176,7 @@ pub(super) mod tests {
     async fn appends_to_another_item_end_the_run_before_them() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let journal = store.create("test", "/", None).unwrap().journal;
+        let journal = store.create("test", "/", &Origin::default()).unwrap().journal;
 
         for event in [appended(0, "a"), appended(0, "b"), appended(1, "c"), appended(0, "d")] {
             journal.record(&event);
@@ -1187,7 +1190,7 @@ pub(super) mod tests {
     async fn closing_the_store_writes_what_was_held_back_and_records_nothing_after() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let journal = store.create("test", "/", None).unwrap().journal;
+        let journal = store.create("test", "/", &Origin::default()).unwrap().journal;
         journal.record(&appended(0, "held back"));
 
         store.close();
@@ -1207,9 +1210,9 @@ pub(super) mod tests {
         let ((begun, has_begun), (let_go, go)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
         let (log, held) = (Log::default(), Held { begun, go });
         let store = Store::open_with(&directory.0, watched(1, &log, Some((directory.thread_file(1), held)))).unwrap();
-        let StoredThread { thread, journal, .. } = store.create("test", "/", None).unwrap();
+        let StoredThread { thread, journal, .. } = store.create("test", "/", &Origin::default()).unwrap();
         // Closes the first thread's file to make room, so that its next change opens it again, watched.
-        let _other = store.create("test", "/", None).unwrap().journal;
+        let _other = store.create("test", "/", &Origin::default()).unwrap().journal;
         let journal = Arc::new(journal);
         let writing = std::thread::spawn({
             let (journal, runtime) = (journal.clone(), runtime.handle().clone());
@@ -1253,7 +1256,7 @@ pub(super) mod tests {
         let directory = TestDirectory::new();
         let log = Log::default();
         let store = Store::open_with(&directory.0, watched(1, &log, None)).unwrap();
-        let [closed, open] = [(); 2].map(|_| store.create("test", "/", None).unwrap());
+        let [closed, open] = [(); 2].map(|_| store.create("test", "/", &Origin::default()).unwrap());
         for (n, created) in [&closed, &open].into_iter().enumerate() {
             created.journal.record(&waiting(0, &n.to_string()));
         }
@@ -1282,7 +1285,7 @@ pub(super) mod tests {
     async fn what_a_deleted_thread_held_back_or_waited_to_try_again_is_never_written() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let held_back = store.create("test", "/", None).unwrap();
+        let held_back = store.create("test", "/", &Origin::default()).unwrap();
         held_back.journal.record(&appended(0, "held back"));
         let (failed, _) = failing_journal(&directory, &store, 2, vec![Fault::Refused]);
         failed.record(&waiting(0, "Failed"));

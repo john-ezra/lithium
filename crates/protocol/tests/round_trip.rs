@@ -1,8 +1,9 @@
 use nullcode_protocol::{
-    Answer, Attachment, Bytes, Choice, ClientMessage, ContentHash, DaemonMessage, Head, Heard, Hello, Item, ItemId,
-    ItemKind, ItemState, Limit, Limits, Models, NewWorktree, Question, Questions, Reply, Request, Setting, Settings,
-    TerminalEvent, TerminalId, TerminalSession, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState,
-    ThreadSummary, Used, WaitingMessage, Window, decode, encode,
+    Answer, Attachment, Bytes, Change, Choice, ClientMessage, ContentHash, Contents, Cut, DaemonMessage, Diff,
+    FileDiff, Head, Heard, Hello, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, Models, NewWorktree,
+    Question, Questions, Reply, Request, Setting, Settings, Since, TerminalEvent, TerminalId, TerminalSession,
+    TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Used, WaitingMessage, Window, decode,
+    encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -116,6 +117,53 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::Answer { thread, item, answer: Answer::Deny });
     round_trip(&ClientMessage::Reply { thread, item, question: 1, reply: replies[0].clone() });
     round_trip(&ClientMessage::Look { thread });
+    round_trip(&ClientMessage::Diff { thread, request: u64::MAX });
+    let changes = every(Change::Added, |change| match change {
+        Change::Added => Some(Change::Deleted),
+        Change::Deleted => Some(Change::Modified),
+        Change::Modified => Some(Change::Renamed),
+        Change::Renamed => Some(Change::Copied),
+        Change::Copied => Some(Change::TypeChanged),
+        Change::TypeChanged => Some(Change::Unmerged),
+        Change::Unmerged => Some(Change::Untracked),
+        Change::Untracked => None,
+    });
+    let contents = every(Contents::Hunks(format!("@@ -1 +1 @@\n-{text}\n+{text}\n")), |contents| match contents {
+        Contents::Hunks(_) => Some(Contents::Binary),
+        Contents::Binary => Some(Contents::TooLarge),
+        Contents::TooLarge => Some(Contents::Repository),
+        Contents::Repository => Some(Contents::Unread),
+        Contents::Unread => Some(Contents::Unreadable),
+        Contents::Unreadable => None,
+    });
+    let cuts = every(Cut::Long { bytes: 4 << 20, every_file: false }, |cut| match cut {
+        Cut::Long { every_file: false, .. } => Some(Cut::Long { bytes: 4 << 20, every_file: true }),
+        Cut::Long { every_file: true, .. } => Some(Cut::Untracked { listed: 1000 }),
+        Cut::Untracked { .. } => Some(Cut::Late { seconds: 10 }),
+        Cut::Late { .. } => Some(Cut::Failed),
+        Cut::Failed => None,
+    });
+    assert_eq!((changes.len(), contents.len(), cuts.len()), (8, 6, 5));
+    let files = changes
+        .into_iter()
+        .zip(contents.iter().cycle().cloned())
+        .chain(contents.iter().cloned().map(|contents| (Change::Untracked, contents)))
+        .zip(0..)
+        .map(|((change, contents), n)| FileDiff {
+            path: format!("{text}{n}"),
+            from: (change == Change::Renamed).then(|| text.clone()),
+            change,
+            lines: (n % 2 == 0).then_some(Lines { added: n, removed: 1 }),
+            contents,
+        })
+        .collect();
+    for since in [Since::Started("a1b2c3d".to_owned()), Since::Now("e4f5a6b".to_owned())] {
+        let diff = Diff { since, files: Vec::new(), cut: cuts.clone() };
+        round_trip(&DaemonMessage::Diff { thread, request: 0, diff });
+    }
+    let diff = Diff { since: Since::Started("a1b2c3d".to_owned()), files, cut: Vec::new() };
+    round_trip(&DaemonMessage::Diff { thread, request: 1, diff });
+    round_trip(&DaemonMessage::NoDiff { thread, request: u64::MAX, reason: text.clone() });
     // Every byte there is, as a terminal's programs may write any.
     let bytes = Bytes((0..=255).collect());
     let size = TerminalSize { cols: 100, rows: 29 };
@@ -392,4 +440,14 @@ fn a_request_holds_the_call_it_is_about_how_it_may_be_allowed_and_then_its_answe
             ),
         ]
     );
+}
+
+/// Every value from `first` that `next` leads to, in order. Each `next` matches every variant, so a variant added to
+/// the protocol is not one the round trip can leave out.
+fn every<T>(first: T, next: impl Fn(&T) -> Option<T>) -> Vec<T> {
+    let mut all = vec![first];
+    while let Some(after) = next(all.last().expect("never empty")) {
+        all.push(after);
+    }
+    all
 }

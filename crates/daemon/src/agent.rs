@@ -381,6 +381,7 @@ impl Turn {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::store::Origin;
     use crate::store::tests::TestDirectory;
     use crate::thread::Thread;
     use tokio::sync::broadcast;
@@ -431,7 +432,7 @@ pub(crate) mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let account = Account::new(agent.hears_limits());
-        let stored = store.create("test", "/", None).unwrap();
+        let stored = store.create("test", "/", &Origin::default()).unwrap();
         let thread = Thread::start(stored, store.clone(), agent, broadcast::channel(1).0, account);
         let (_, events) = thread.subscribe().unwrap();
         Started { _directory: directory, store, thread, events }

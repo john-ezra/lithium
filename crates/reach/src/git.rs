@@ -32,10 +32,21 @@ pub struct Git {
 impl Allowed {
     /// These rules, and those of the daemon's `git`, run as `git` says.
     pub fn with_git(self, git: &Git) -> io::Result<Self> {
+        self.with_git_that(git, Starting::Itself)
+    }
+
+    /// These rules, and those of a `git` the daemon runs that starts nothing at all, as a `git` of a diff cannot, and
+    /// of what the daemon does to keep it from starting anything.
+    pub fn with_git_starting_nothing(self, git: &Git) -> io::Result<Self> {
+        self.with_git_that(git, Starting::Nothing)
+    }
+
+    /// These rules, and those of the daemon's `git`, which may start `starting`.
+    fn with_git_that(self, git: &Git, starting: Starting) -> io::Result<Self> {
         let again = git.programs.join("git");
         let each =
             |files: Vec<PathBuf>, reason| Rule { covers: Covers::Each(files), verdict: Verdict::Allowed, reason };
-        let daemon = Program {
+        let mut daemon = Program {
             program: git.daemon.clone(),
             rules: vec![
                 each(
@@ -64,6 +75,9 @@ impl Allowed {
                 // `git`, in that moment, which makes itself the leader of a session of its own, and so of a process
                 // group of its own, with no terminal.
                 Held::LeadsANewSession,
+                // `git` run to read what changed, in that moment, which moves into the top of the repository as the
+                // daemon holds it open, so that Git reads the very folder the daemon reads from.
+                Held::MovesIntoAHeldFolder,
                 // `git`, which the daemon's runtime holds a descriptor for, to learn when it ends.
                 Held::WatchesChildren,
                 // `git`, which the daemon asks whether it has ended, leaving it unreaped, and then reaps.
@@ -73,6 +87,17 @@ impl Allowed {
                 Held::SignalsChildren,
             ],
         };
+        if let Starting::Nothing = starting {
+            daemon.makes.extend([
+                // `git` run to read what changed, in the moment between its start and its running, which gives up
+                // running a program with more rights than it has, so that it cannot start with rights that would
+                // exempt it from the limit on processes that keeps it from starting anything.
+                Held::GainsNoRights,
+                // `git` run to read what changed, in that moment, which asks which user it runs as and what
+                // capabilities it holds, so that Git runs only where the limit on processes binds.
+                Held::Rights,
+            ]);
+        }
         let rules = |program: &PathBuf| -> io::Result<Vec<Rule>> {
             Ok(vec![
                 each(
@@ -124,13 +149,25 @@ impl Allowed {
             seen.push(program.clone());
             programs.push(Program {
                 rules: rules(&program)?,
-                starts: vec![Start::by(&again)?],
+                starts: match starting {
+                    Starting::Itself => vec![Start::by(&again)?],
+                    Starting::Nothing => Vec::new(),
+                },
                 makes: makes.clone(),
                 program,
             });
         }
         Ok(self.with(programs))
     }
+}
+
+/// What the daemon's `git` may start.
+#[derive(Clone, Copy)]
+enum Starting {
+    /// Itself again, by its name in Git's own directory of programs, for the part of a command it runs as a command of
+    /// its own.
+    Itself,
+    Nothing,
 }
 
 #[cfg(test)]
@@ -152,6 +189,8 @@ mod tests {
         git: PathBuf,
         daemon: PathBuf,
         allowed: Allowed,
+        /// The same rules, for a `git` that starts nothing.
+        reading: Allowed,
     }
 
     impl Laid {
@@ -179,7 +218,8 @@ mod tests {
                 settings: base.join("settings"),
             };
             let allowed = Allowed::new(&places).unwrap().with_git(&git_runs).unwrap();
-            Self { base, git, daemon, allowed }
+            let reading = Allowed::new(&places).unwrap().with_git_starting_nothing(&git_runs).unwrap();
+            Self { base, git, daemon, allowed, reading }
         }
 
         fn judged(&self, by: &Path, reach: &Reach) -> Option<String> {
@@ -210,6 +250,17 @@ mod tests {
         assert!(laid.allowed.judge(None, &first).is_some(), "a program the observer could not name was allowed `git`");
     }
 
+    /// A `git` that starts nothing is refused even itself again, and the daemon still starts it.
+    #[test]
+    fn a_git_that_starts_nothing_is_refused_itself_again() {
+        let laid = Laid::new("starts-nothing");
+        let start = |path: &Path| Reach::Exec { path: named(path) };
+        let (first, again) = (start(&laid.base.join("bin/git")), start(&laid.base.join("git-core/git")));
+
+        assert_eq!(laid.reading.judge(Some(&laid.daemon), &first), None, "the daemon was refused `git`");
+        assert!(laid.reading.judge(Some(&laid.git), &again).is_some(), "`git` was allowed to start itself again");
+    }
+
     /// `git` reads the settings the check gives it, and nothing of the user's: the check passes or fails the same,
     /// whatever the user's own settings for Git are.
     #[test]
@@ -226,17 +277,36 @@ mod tests {
     }
 
     #[test]
-    fn the_daemon_alone_leads_git_into_a_session_of_its_own_and_ends_it() {
+    fn the_daemon_alone_leads_git_into_a_session_of_its_own_and_a_folder_it_holds_and_ends_it() {
         let laid = Laid::new("held");
         let held = |call, held| Reach::Held { call, held };
         let (session, signals) = (held("setsid", Held::LeadsANewSession), held("kill", Held::SignalsChildren));
         let working = held("getcwd", Held::WorkingDirectory);
+        let moves = held("fchdir", Held::MovesIntoAHeldFolder);
 
-        for reach in [&session, &signals] {
+        for reach in [&session, &signals, &moves] {
             assert_eq!(laid.judged(&laid.daemon, reach), None, "the daemon was refused {reach}");
             assert!(laid.judged(&laid.git, reach).is_some(), "`git` was allowed {reach}");
         }
         assert_eq!(laid.judged(&laid.git, &working), None, "`git` was refused reading its working directory");
         assert!(laid.judged(&laid.daemon, &working).is_some(), "the daemon was allowed reading its working directory");
+    }
+
+    /// Only the daemon whose `git` starts nothing, as a diff's, asks for it which user it runs as and what
+    /// capabilities it holds, and has it give up gaining rights: neither the daemon whose `git` may start itself again
+    /// nor `git` may, and the daemon may still not read the system's name.
+    #[test]
+    fn only_the_daemon_keeping_a_diffs_git_from_starting_anything_asks_its_rights_and_gives_up_gaining_more() {
+        let laid = Laid::new("rights");
+        let held = |call, held| Reach::Held { call, held };
+        let (rights, gains) = (held("capget", Held::Rights), held("prctl", Held::GainsNoRights));
+
+        for reach in [&rights, &gains] {
+            assert_eq!(laid.reading.judge(Some(&laid.daemon), reach), None, "the daemon was refused {reach}");
+            assert!(laid.judged(&laid.daemon, reach).is_some(), "the daemon was allowed {reach} for every `git`");
+            assert!(laid.reading.judge(Some(&laid.git), reach).is_some(), "`git` was allowed {reach}");
+        }
+        let named = held("uname", Held::SystemName);
+        assert!(laid.reading.judge(Some(&laid.daemon), &named).is_some(), "the daemon was allowed {named}");
     }
 }

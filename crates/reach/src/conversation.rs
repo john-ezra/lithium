@@ -1,8 +1,8 @@
 //! The check: a conversation through the interface with the daemon's built-in test agent, in a thread started in a
-//! new worktree of a repository, whose terminal is opened, with a stand-in for the user's shell, and come back to;
-//! and, where the Agent SDK is installed, another with Claude, through its adapter and the SDK, with a stand-in for
-//! `claude`; every program in them observed, the `git` the daemon runs among them, and everything they reached
-//! judged, each conversation's by the rules of what it runs.
+//! new worktree of a repository, whose terminal is opened, with a stand-in for the user's shell, and come back to, and
+//! whose changes it then shows; and, where the Agent SDK is installed, another with Claude, through its adapter and
+//! the SDK, with a stand-in for `claude`; every program in them observed, the `git` the daemon runs among them, and
+//! everything they reached judged, each conversation's by the rules of what it runs.
 
 use crate::terminal::Terminal;
 use nullcode_protocol::{Answer, Hello, ItemKind, ItemState, Thread, ThreadId, decode};
@@ -103,10 +103,14 @@ pub fn check(daemon: &Path, interface: &Path, stand_in: &Path, shell: &Path) -> 
         Ok(allowed) => allowed,
         Err(error) => return failed(error),
     };
+    let reading = match Allowed::new(&places).and_then(|allowed| allowed.with_git_starting_nothing(&daemon_runs.git)) {
+        Ok(allowed) => allowed,
+        Err(error) => return failed(format!("cannot work out what the programs are allowed: {error}")),
+    };
     let log = scratch.0.join("daemon.log");
-    let runs = RefCell::new(Vec::new());
-    let mut conversation = converse_with_the_test_agent(&places, &daemon_runs, &log, &runs);
-    let mut conversations = vec![(&with_the_test_agent, runs.into_inner())];
+    let (runs, reads) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+    let mut conversation = converse_with_the_test_agent(&places, &daemon_runs, &log, &runs, &reads);
+    let mut conversations = vec![(&with_the_test_agent, runs.into_inner()), (&reading, reads.into_inner())];
     if let (Ok(others), Some(claude), Some(with_claude)) = (&conversation, &claude, &with_claude) {
         let runs = RefCell::new(Vec::new());
         conversation =
@@ -253,19 +257,24 @@ fn places(scratch: &Scratch, daemon: &Path, interface: &Path) -> Result<Places, 
     })
 }
 
-/// Holds the conversation with the daemon's built-in test agent, recording each program's run in `runs` as it ends,
-/// or, if the conversation fails, once it has been ended, so that what each reached is judged either way. It starts a
-/// thread in a new worktree of the folder's repository, on the branch the daemon names, sends a message, and waits for
-/// the turn that answers it to end; opens the thread's terminal, types a line into its shell, and goes back to the
-/// thread, leaving the shell running as the interface quits; starts the interface again, comes back to the terminal,
-/// which shows the line the shell heard, and ends the shell. Then it starts the daemon again and opens the thread,
-/// which the daemon reads back, and deletes it from the list, which leaves the worktree as it was. Its result is the
+/// Holds the conversation with the daemon's built-in test agent, recording each program's run in `runs` as it ends, or,
+/// if the conversation fails, once it has been ended, so that what each reached is judged either way, but for the
+/// daemon's second run and the interface it serves then, which go in `reads`, to be judged by rules under which `git`
+/// starts nothing: a `git` of a diff can start nothing, and those of the run that read where a folder stands need to
+/// start nothing. It starts a thread in a new worktree of the folder's repository, on the branch the daemon names,
+/// sends a message, and waits for the turn that answers it to end; opens the thread's terminal, types a line into its
+/// shell, and goes back to the thread, leaving the shell running as the interface quits; starts the interface again,
+/// comes back to the terminal, which shows the line the shell heard, and ends the shell. Then it changes a file of the
+/// worktree and adds two Git does not track, a file and a link, starts the daemon again, opens the thread, which the
+/// daemon reads back, shows what changed in its folder, which the daemon reads with `git` and by reading the files Git
+/// does not track, and deletes the thread from the list, which leaves the worktree as it was. Its result is the
 /// thread's id.
 fn converse_with_the_test_agent(
     places: &Places,
     daemon_runs: &DaemonRuns,
     log: &Path,
     runs: &RefCell<Vec<Run>>,
+    reads: &RefCell<Vec<Run>>,
 ) -> Result<String, String> {
     let [daemon, interface] = places.programs.as_slice() else { unreachable!("the places name both programs") };
     let reply_ends = nullcoded::REPLY.split_whitespace().last().expect("the reply has words");
@@ -330,15 +339,27 @@ fn converse_with_the_test_agent(
     if !worktree.join(README).is_file() {
         return Err(format!("the thread's worktree is not at {}, with the repository's commit", worktree.display()));
     }
+    let changing = |error: std::io::Error| format!("cannot change the thread's worktree: {error}");
+    std::fs::write(worktree.join(README), CHANGED).map_err(changing)?;
+    std::fs::write(worktree.join(NOTES), "Notes\n").map_err(changing)?;
+    std::os::unix::fs::symlink(NOTES, worktree.join(LINK)).map_err(changing)?;
 
-    let second = Running::new("nullcoded, second run", start_daemon(places, daemon, daemon_runs, log)?, runs);
+    let second = Running::new("nullcoded, second run", start_daemon(places, daemon, daemon_runs, log)?, reads);
     second.until_it_answers(&places.socket)?;
     let (opening, mut terminal) = start_interface(places, interface, &["--thread".as_ref(), thread.as_ref()])?;
-    let opening = Running::new("nullcode, opening the thread again and deleting it", opening, runs);
+    let opening =
+        Running::new("nullcode, opening the thread again, showing what changed, and deleting it", opening, reads);
     // Each word of the reply, in order, as the interface draws it from the thread the daemon read back.
     for word in drawn_words(nullcoded::REPLY) {
         terminal.wait_for(&word, WAIT)?;
     }
+    // The list of files, then the change of the first, the one Git tracks. Each is drawn where the view, as it says
+    // the changes are being read, left the screen empty, so it is drawn whole, where text drawn over other text is
+    // drawn only where it differs.
+    terminal.type_keys(CONTROL_O).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.wait_for(LINK, WAIT)?;
+    terminal.wait_for(CHANGED.trim_end(), WAIT)?;
+    // The list, from the changes, as ctrl+t shows it from there.
     terminal.type_keys(CONTROL_T).map_err(|error| format!("cannot type into the interface: {error}"))?;
     // The thread's row, chosen, which shows only once the daemon has listed its threads, as it may after the thread
     // has opened, the list being asked for after the thread is.
@@ -435,11 +456,12 @@ fn converse_with_claude(
 }
 
 /// What the interface quits on and shows the list by, and the keys that allow a request, deny it, and interrupt a
-/// turn, that choose, on a new thread's page, to start it in a new worktree, and that open a thread's terminal and go
-/// back from it.
+/// turn, that choose, on a new thread's page, to start it in a new worktree, that open a thread's terminal and go
+/// back from it, and that show what changed in a thread's folder.
 const CONTROL_C: &[u8] = b"\x03";
 const CONTROL_BRACKET: &[u8] = b"\x1d";
 const CONTROL_G: &[u8] = b"\x07";
+const CONTROL_O: &[u8] = b"\x0f";
 const CONTROL_T: &[u8] = b"\x14";
 const CONTROL_Y: &[u8] = b"\x19";
 const CONTROL_N: &[u8] = b"\x0e";
@@ -477,6 +499,13 @@ const BRANCH: &str = "nullcode-1";
 
 /// The one file of the repository the conversation's thread works in.
 const README: &str = "README.md";
+
+/// What the thread's worktree's README holds once changed.
+const CHANGED: &str = "Changed in the worktree\n";
+
+/// The files the conversation adds to the thread's worktree, which Git does not track: a file, and a link to it.
+const NOTES: &str = "notes.txt";
+const LINK: &str = "notes-link";
 
 /// How the daemon runs in both conversations: with a `PATH` on which every program it starts is found first where the
 /// check put it, `git` among them; with settings for `git` of the check's own in place of the user's and the

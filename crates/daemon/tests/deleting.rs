@@ -173,7 +173,8 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
     assert_eq!(listed, Vec::<ThreadSummary>::new(), "the deleted thread is still listed");
 }
 
-/// Whether `message` is about `thread`, as anything of a thread's own, or its place in the list, is.
+/// Whether `message` is about `thread`, as anything of a thread's own, or its place in the list, is, and an answer to a
+/// request, a diff of its folder among them, is not.
 fn about(message: &DaemonMessage, thread: ThreadId) -> bool {
     match message {
         DaemonMessage::Opened { thread: whole } | DaemonMessage::Snapshot { thread: whole } => whole.id == thread,
@@ -184,7 +185,8 @@ fn about(message: &DaemonMessage, thread: ThreadId) -> bool {
         DaemonMessage::Listed { thread: summary } => summary.id == thread,
         DaemonMessage::List { threads, .. } => threads.iter().any(|summary| summary.id == thread),
         // A terminal's messages are its own, which end with its own end, as a deleted thread's terminal's do.
-        DaemonMessage::Refused { .. } | DaemonMessage::Terminal { .. } => false,
+        DaemonMessage::Terminal { .. } => false,
+        DaemonMessage::Refused { .. } | DaemonMessage::Diff { .. } | DaemonMessage::NoDiff { .. } => false,
     }
 }
 

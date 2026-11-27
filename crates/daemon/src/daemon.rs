@@ -2,10 +2,10 @@ use crate::account::Account;
 use crate::agent::{Agent, Constructor};
 use crate::git::Git;
 use crate::head::Heads;
-use crate::store::Store;
+use crate::store::{Origin, Store};
 use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
-use nullcode_protocol::{NewWorktree, TerminalId, TerminalSession, TerminalSize, ThreadId, ThreadSummary};
+use nullcode_protocol::{Diff, NewWorktree, TerminalId, TerminalSession, TerminalSize, ThreadId, ThreadSummary};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
@@ -76,6 +76,11 @@ impl Accounts {
     }
 }
 
+/// Why the daemon cannot do what a client asked of the thread `id`, which it does not have, in words for the user.
+pub(crate) fn no_such_thread(id: ThreadId) -> String {
+    format!("this daemon has no thread {}", id.0)
+}
+
 /// A thread's terminal, as a client that asked for it is given it.
 pub(crate) enum Opened {
     /// The terminal that runs, or was started, to follow.
@@ -86,18 +91,20 @@ pub(crate) enum Opened {
     Failed(String),
 }
 
-/// A thread the daemon serves, what reads where its folder stands in Git, and its terminal, if it has had one, which
-/// ends as it is dropped.
+/// A thread the daemon serves, what reads where its folder stands in Git, the commit the folder was at when the
+/// thread started, if Git could say, which what has changed in it is told from, and its terminal, if it has had one,
+/// which ends as it is dropped.
 struct Served {
     thread: Arc<Thread>,
     head: Heads,
+    started_at: Option<String>,
     terminal: Option<Terminal>,
 }
 
 impl Served {
-    fn new(thread: Thread, git: &Git) -> Self {
+    fn new(thread: Thread, started_at: Option<String>, git: &Git) -> Self {
         let thread = Arc::new(thread);
-        Self { head: Heads::follow(&thread, git.clone()), thread, terminal: None }
+        Self { head: Heads::follow(&thread, git.clone()), thread, started_at, terminal: None }
     }
 }
 
@@ -127,9 +134,11 @@ impl Daemon {
                 return;
             };
             let mut stored = store.resume(loaded);
-            let agent = constructor(Path::new(&stored.thread.folder), stored.kept.take());
+            let (agent, started_at) =
+                (constructor(Path::new(&stored.thread.folder), stored.kept.take()), stored.started_at.take());
             let account = accounts.of(&stored.thread.agent, agent.as_ref());
-            threads.insert(id, Served::new(Thread::start(stored, store.clone(), agent, list.clone(), account), &git));
+            let thread = Thread::start(stored, store.clone(), agent, list.clone(), account);
+            threads.insert(id, Served::new(thread, started_at, &git));
         })?;
         if let Some(why) = unknown {
             eprintln!(
@@ -141,9 +150,9 @@ impl Daemon {
     }
 
     /// Starts a thread on the agent registered as `agent`, or on the first registered if `agent` is `None`, working
-    /// in `folder`, or with `worktree` in a new worktree of the repository `folder` is in. The error says, for the
-    /// user, why there is none, and then there is no new worktree or branch either. Must be called inside a Tokio
-    /// runtime.
+    /// in `folder`, or with `worktree` in a new worktree of the repository `folder` is in, and keeps the commit the
+    /// folder is at as it starts, if Git can say. The error says, for the user, why there is none, and then there is
+    /// no new worktree or branch either. Must be called inside a Tokio runtime.
     pub(crate) async fn start(
         &self,
         agent: Option<&str>,
@@ -165,13 +174,16 @@ impl Daemon {
             None => None,
         };
         let (store, name) = (self.store.clone(), agent.to_owned());
-        let (path, worktree) = match &made {
-            Some(made) => (made.folder.clone(), Some(made.worktree.clone())),
-            None => (folder.clone(), None),
+        let (path, origin) = match &made {
+            Some(made) => {
+                let started_at = Some(made.commit().to_owned());
+                (made.folder.clone(), Origin { worktree: Some(made.worktree.clone()), started_at })
+            }
+            None => (folder.clone(), Origin { worktree: None, started_at: self.git.commit(Path::new(&folder)).await }),
         };
         let kept = path.clone();
-        let created = tokio::task::spawn_blocking(move || store.create(&name, &kept, worktree.as_ref())).await;
-        let stored = match created.map_err(io::Error::other).flatten() {
+        let created = tokio::task::spawn_blocking(move || store.create(&name, &kept, &origin)).await;
+        let mut stored = match created.map_err(io::Error::other).flatten() {
             Ok(stored) => stored,
             Err(error) => {
                 let why = format!("the daemon cannot keep a new thread: {error}");
@@ -181,11 +193,11 @@ impl Daemon {
                 });
             }
         };
-        let (id, agent) = (stored.thread.id, constructor(Path::new(&path), None));
+        let (id, agent, started_at) = (stored.thread.id, constructor(Path::new(&path), None), stored.started_at.take());
         let account = self.accounts.of(&stored.thread.agent, agent.as_ref());
         let mut threads = self.lock();
         let thread = Thread::start(stored, self.store.clone(), agent, self.list.clone(), account);
-        let served = Served::new(thread, &self.git);
+        let served = Served::new(thread, started_at, &self.git);
         served.head.read();
         let thread = served.thread.clone();
         threads.insert(id, served);
@@ -202,6 +214,16 @@ impl Daemon {
         let served = threads.get(&id)?;
         served.head.read();
         Some(served.thread.clone())
+    }
+
+    /// What reads what has changed in the folder of the thread `id`, if there is one, since the commit the folder was
+    /// at when the thread started, or else since the commit it is at now. The error says, for the user, why that
+    /// cannot be told.
+    pub(crate) fn diff(&self, id: ThreadId) -> Option<impl Future<Output = Result<Diff, String>> + Send + 'static> {
+        let threads = self.lock();
+        let served = threads.get(&id)?;
+        let (git, folder, started_at) = (self.git.clone(), served.thread.folder(), served.started_at.clone());
+        Some(async move { git.diff(Path::new(&folder), started_at.as_deref()).await })
     }
 
     /// Opens the terminal of the thread `id` for a client whose room for it is `size`: the one that runs, or else one
@@ -272,7 +294,7 @@ impl Daemon {
     /// known, as [`Thread::stop`] and [`Terminals::end_all_of`] say. The error says, for the user, why it was not
     /// deleted.
     pub(crate) async fn delete(&self, id: ThreadId) -> Result<bool, String> {
-        let thread = self.thread(id).ok_or_else(|| format!("this daemon has no thread {}", id.0))?;
+        let thread = self.thread(id).ok_or_else(|| no_such_thread(id))?;
         thread.delete(self.store.clone()).await.map_err(|error| error.to_string())?;
         let served = self.lock().remove(&id);
         // Its terminal, if one runs, begins to end as it is dropped, as every follower of it is told.
@@ -392,7 +414,7 @@ mod tests {
         {
             let store = Store::open(&directory.0).unwrap();
             for agent in ["gone", "test", "gone"] {
-                store.create(agent, "/", None).unwrap();
+                store.create(agent, "/", &Origin::default()).unwrap();
             }
             store.close();
         }
@@ -539,8 +561,8 @@ mod tests {
         let directory = TestDirectory::new();
         let (header, image) = {
             let store = Store::open(&directory.0).unwrap();
-            let first = store.create("test", "/", None).unwrap();
-            let second = store.create("test", "/", None).unwrap();
+            let first = store.create("test", "/", &Origin::default()).unwrap();
+            let second = store.create("test", "/", &Origin::default()).unwrap();
             let Attachment::Stored { sha256, .. } = store.keep(second.thread.id, "image/png", vec![7; 1000]).unwrap()
             else {
                 panic!("the image was not stored")
@@ -574,7 +596,7 @@ mod tests {
         let directory = TestDirectory::new();
         let image = {
             let store = Store::open(&directory.0).unwrap();
-            let thread = store.create("test", "/", None).unwrap();
+            let thread = store.create("test", "/", &Origin::default()).unwrap();
             let Attachment::Stored { sha256, .. } = store.keep(thread.thread.id, "image/png", vec![7; 1000]).unwrap()
             else {
                 panic!("the image was not stored")
