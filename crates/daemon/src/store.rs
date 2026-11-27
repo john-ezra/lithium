@@ -476,11 +476,12 @@ impl Store {
     /// thread is given it again, its file is removed, as the journal's [`Journal::remove`] says, and its removal
     /// synced to disk, and then, once the disk keeps the removal of the file's last name, each content file no other
     /// thread refers to is removed. A file that was not at its name, or had another, may still be read, so its
-    /// content is left for the next start, which reads every entry among the thread files. A crash before the file's removal is on disk leaves the thread whole, its file being written only by
-    /// appending; one after leaves at most content no thread refers to, which the next daemon's [`Self::sweep`]
-    /// removes. Where the removal cannot be synced, or a content file cannot be removed, the thread is deleted all
-    /// the same, and its content left for that sweep: a power cut may then bring the thread back, whole. The error
-    /// says why nothing was deleted. Blocks on the disk.
+    /// content is left for the next start, which reads every entry among the thread files. A crash before the file's
+    /// removal is on disk leaves the thread whole, its file being written only by appending; one after leaves at most
+    /// content no thread refers to, which the next daemon's [`Self::sweep`] removes. Where the removal cannot be
+    /// synced, or a content file cannot be removed, the thread is deleted all the same, and its content left for that
+    /// sweep: a power cut may then bring the thread back, whole. The error says why nothing was deleted. Blocks on
+    /// the disk.
     pub(crate) fn delete(&self, id: ThreadId, journal: &Journal) -> io::Result<()> {
         let _open = self.writing()?;
         self.write_last_thread()?;

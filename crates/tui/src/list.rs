@@ -99,6 +99,7 @@ struct Showing {
     lines: Vec<String>,
     armed: Rc<Cell<bool>>,
 }
+
 /// What a confirmation says of a deletion under the line that names the thread.
 const DELETES: &str = "Null Code removes its record from disk, for good. The provider's own transcript of it, if it \
                        keeps one, is left alone.";
