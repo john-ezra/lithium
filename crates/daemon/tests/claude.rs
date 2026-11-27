@@ -1936,14 +1936,14 @@ async fn a_message_written_to_a_kept_adapter_that_stopped_reading_and_then_to_a_
     let launch = move || {
         let (daemon_input, input) = tokio::io::duplex(1 << 16);
         let (mut output, daemon_output) = tokio::io::duplex(1 << 16);
-        let turns = vec![reply("One")];
+        let one = reply("One");
         match std::mem::replace(&mut *first.lock().unwrap(), false) {
             true => drop(tokio::spawn(async move {
                 let mut lines = BufReader::new(input).lines();
                 next(&mut lines).await;
                 let uuid = next(&mut lines).await["uuid"].as_str().unwrap().to_owned();
                 drop(lines);
-                write(&mut output, &turns[0], &uuid).await;
+                write(&mut output, &one, &uuid).await;
                 std::future::pending::<()>().await;
             })),
             false => drop(tokio::spawn(play(vec![reply("Two")], input, output, Arc::default()))),
