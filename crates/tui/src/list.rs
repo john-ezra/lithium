@@ -3,7 +3,9 @@
 //! The list is drawn from the daemon's summaries alone, as it last told them, and only the rows that fit are given
 //! widgets, so a list of hundreds costs what a screenful does.
 
-use crate::fit::{columns, cut_end, cut_start, fitted, folder_as_shown, one_line, wrapped, wrapped_within};
+use crate::fit::{
+    columns, cut_end, cut_start, fitted, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
+};
 use nullcode_protocol::{ThreadId, ThreadState, ThreadSummary};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -122,9 +124,10 @@ impl List {
         self.refusal = None;
     }
 
-    /// Says, until the next key, why the daemon would not open the thread chosen.
-    pub fn refuse(&mut self, reason: &str) {
-        self.refusal = Some(format!("Cannot open it: {reason}"));
+    /// Says, until the next key, why the daemon would not open the thread chosen: `reason`, from outside, as
+    /// [`shown_reason`] shows it, so that nothing in it reaches past it.
+    pub fn refuse(&mut self, app: &App, reason: &str) {
+        self.refusal = Some(format!("Cannot open it: {}", shown_reason(app, reason)));
     }
 
     /// Acts on `key`, and says what the user chose by it, if anything. `here` is the folder and agent of the thread
@@ -191,8 +194,9 @@ impl List {
         lines.min(usize::from(height).saturating_sub(2))
     }
 
-    /// Draws the list as it stands, from the row that keeps the cursor in view.
-    pub fn draw(&mut self, app: &App, disconnected: bool) {
+    /// Draws the list as it stands, from the row that keeps the cursor in view, with the word for the link to the
+    /// daemon while it is `down`.
+    pub fn draw(&mut self, app: &App, down: Option<&str>) {
         if self.cursor.is_none_or(|cursor| !self.threads.contains_key(&cursor)) {
             self.cursor = None;
             self.step(0);
@@ -200,10 +204,10 @@ impl List {
         let (width, theme) = (app.size().0, &self.theme);
         let inside = inside(width);
         let asking = self.asking_besides(None);
-        let status = match (disconnected, asking) {
-            (true, _) => "disconnected".to_owned(),
-            (false, 0) => String::new(),
-            (false, asking) => format!("{asking} asking"),
+        let status = match (down, asking) {
+            (Some(down), _) => down.to_owned(),
+            (None, 0) => String::new(),
+            (None, asking) => format!("{asking} asking"),
         };
         let title = cut_end(app, "Threads", inside);
         // The status shows whole, a column clear of the title, or not at all.

@@ -1,8 +1,11 @@
+mod catch_up;
 mod conversation;
 mod fit;
 mod link;
 mod list;
 mod page;
+#[cfg(test)]
+mod reconnecting;
 mod screen;
 #[cfg(test)]
 mod testing;
@@ -12,6 +15,7 @@ use nullcode_protocol::{ClientMessage, ThreadId, local_socket_path, log_panics_b
 use opentui::prelude::*;
 use screen::Start;
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 const USAGE: &str = "\
@@ -32,17 +36,23 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(error) => {
-            eprintln!("nullcode: {error}\n\n{USAGE}");
+            eprintln!("{}\n\n{USAGE}", failure(&error));
             return ExitCode::FAILURE;
         }
     };
     match run(request) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("nullcode: {error}");
+            eprintln!("{}", failure(&error));
             ExitCode::FAILURE
         }
     }
+}
+
+/// What the program says of `error` when it stops for it, in a line of its own: an error may hold a path or an
+/// argument from outside, which is written to the terminal as text on the screen is.
+fn failure(error: &dyn std::fmt::Display) -> String {
+    format!("nullcode: {}", fit::printable_line(&error.to_string()))
 }
 
 /// The thread the command line asks for.
@@ -101,21 +111,26 @@ fn run(request: Request) -> Result<(), Box<dyn std::error::Error>> {
     let _entered = runtime.enter();
     // Connecting, and opening a thread asked for by its id, before the app takes the terminal leaves any failure
     // readable in the shell.
-    let mut link = runtime.block_on(Link::connect(&local_socket_path()))?;
+    let path = local_socket_path();
+    let mut link = runtime.block_on(Link::connect(&path))?;
     let start = match request {
         Request::Start { agent, folder } => Start::New { agent, folder },
         Request::Open(thread) => Start::Thread(runtime.block_on(link.open(thread))?),
     };
 
     let app = App::new(AppOptions::default().with_title("Null Code"))?;
-    let outbox = link.carry(app.proxy());
-    // A closed outbox means the link is gone, and the screen says so once the app runs.
-    let _ = outbox.send(ClientMessage::List);
-    screen::build(&app, start, std::env::var("HOME").ok(), move |message| {
-        let _ = outbox.send(message);
-    });
+    show(&app, link, path, start, std::env::var("HOME").ok());
     app.run()?;
     Ok(())
+}
+
+/// Fills `app` with the screen, showing `start`, and folders in `home` from a `~`, and carries what passes between it
+/// and the daemon over `link`, and over a new connection to the daemon at `path` each time one ends, on the current
+/// Tokio runtime.
+fn show(app: &App, link: Link, path: PathBuf, start: Start, home: Option<String>) {
+    let outbox = link.carry(path, app.proxy());
+    outbox.send(ClientMessage::List);
+    screen::build(app, start, home, move |message| outbox.send(message));
 }
 
 #[cfg(test)]
@@ -147,8 +162,7 @@ mod tests {
     /// thread shows the folder it has once it starts.
     #[test]
     fn the_folder_is_named_with_every_link_in_its_path_resolved() {
-        let directory =
-            TestDirectory(std::env::temp_dir().join(format!("nullcode-folder-test-{}", std::process::id())));
+        let directory = TestDirectory::new("folder");
         let real = directory.0.join("real");
         std::fs::create_dir_all(real.join("project")).unwrap();
         std::os::unix::fs::symlink(&real, directory.0.join("link")).unwrap();
@@ -163,8 +177,7 @@ mod tests {
     /// shows.
     #[test]
     fn a_path_that_is_missing_or_not_a_folder_is_refused_on_the_command_line() {
-        let directory = TestDirectory(std::env::temp_dir().join(format!("nullcode-file-test-{}", std::process::id())));
-        std::fs::create_dir_all(&directory.0).unwrap();
+        let directory = TestDirectory::new("file");
         let file = directory.0.join("notes.txt");
         std::fs::write(&file, "notes").unwrap();
         let (file, missing) = (file.to_str().unwrap(), directory.0.join("missing"));
@@ -173,6 +186,23 @@ mod tests {
 
         assert!(refused.contains("not a folder"), "{refused}");
         assert!(request(&[missing.to_str().unwrap()]).unwrap_err().contains("cannot find the folder"));
+    }
+
+    /// An error may hold what came from outside, as a path or an argument does, which the terminal is shown as one
+    /// line, of what it would show of it.
+    #[test]
+    fn what_the_program_says_when_it_stops_is_one_printable_line() {
+        let directory = TestDirectory::new("failure");
+        let path = directory.0.join("x\rbad\u{1b}]0;title\u{7}/so\u{301}ck\n界");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let error = runtime.block_on(Link::connect(&path)).err().expect("no daemon listens there");
+
+        let said = failure(&error);
+
+        // The carriage return goes back to the start of the error, as on the terminal, where what follows writes
+        // over it; the escape sequence shows nothing, and the line break parts two words.
+        let shown = format!("bad/so\u{301}ck is listening at {}/x 界; start one with nullcoded", directory.0.display());
+        assert_eq!(said, format!("nullcode: {shown}"));
     }
 
     #[test]
