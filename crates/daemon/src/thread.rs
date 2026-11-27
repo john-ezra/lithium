@@ -16,7 +16,8 @@ use tokio::time::Instant;
 /// The most events a client may fall behind by before it is sent a fresh snapshot instead.
 const EVENT_BACKLOG: usize = 1024;
 
-/// Where threads send their summaries, and the daemon each thread deleted, to every client that follows its list.
+/// Where each thread sends its summaries, and its deletion, to every client that follows the daemon's list, each
+/// before the thread's own clients hear of it.
 pub(crate) type Listing = broadcast::Sender<ListChange>;
 
 /// A change to the daemon's list of threads.
@@ -126,9 +127,10 @@ impl Thread {
     }
 
     /// The thread as a list shows it now, held so: no change to it is made, and so none sent to the list, until
-    /// the hold is let go.
-    pub fn hold_summary(&self) -> HeldSummary<'_> {
-        HeldSummary(self.record.lock())
+    /// the hold is let go; or `None` once the thread is deleted, when the list has been told it left.
+    pub fn hold_summary(&self) -> Option<HeldSummary<'_>> {
+        let state = self.record.lock();
+        state.events.is_some().then_some(HeldSummary(state))
     }
 
     /// Adds the user's message, which its client named `send_id`, to the thread, where it waits until the turns
@@ -155,8 +157,8 @@ impl Thread {
     }
 
     /// Deletes the thread from `store`, as [`Store::delete`] says, once a change being made to it has been made:
-    /// nothing more changes it, its events end, and its account holds nothing of it. The error says why nothing was
-    /// deleted, and the thread goes on as it was. [`Self::stop`] then ends its agent.
+    /// nothing more changes it, it leaves the list, its events end, and its account holds nothing of it. The error
+    /// says why nothing was deleted, and the thread goes on as it was. [`Self::stop`] then ends its agent.
     pub async fn delete(&self, store: Store) -> io::Result<()> {
         let record = self.record.clone();
         tokio::task::spawn_blocking(move || record.delete(&store)).await.map_err(io::Error::other)??;
@@ -638,13 +640,16 @@ impl Record {
         Some((state.thread.clone(), state.events.as_ref()?.subscribe()))
     }
 
-    /// Deletes the thread from `store`, after which no change is made to it, and ends its events and its turn.
+    /// Deletes the thread from `store`, after which no change is made to it, takes it out of the list, and ends its
+    /// events and its turn.
     fn delete(&self, store: &Store) -> io::Result<()> {
         let mut state = self.lock();
         if state.events.is_none() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "it has been deleted already"));
         }
         store.delete(state.thread.id, &state.journal)?;
+        // Before its events end, as a change is told to the list before the thread's clients.
+        let _ = state.list.send(ListChange::Unlisted(state.thread.id));
         state.events = None;
         state.turn = None;
         Ok(())
@@ -660,13 +665,11 @@ impl Record {
         true
     }
 
-    /// Applies `event` to the thread, held as `state`, and tells its clients, and the list if its summary changes.
+    /// Applies `event` to the thread, held as `state`, and tells the list if its summary changes, and then its clients.
     fn tell_locked(state: &mut State, event: ThreadEvent) {
         // A thread deleted has told its clients and the list its last.
         let Some(events) = &state.events else { return };
         state.thread.apply(&event);
-        // No subscribers is not a failure: the record still holds the change.
-        let _ = events.send(event);
         // Most changes, such as appended text, leave the summary as it was, and are told apart from those that do
         // without building one.
         let summary = &state.summary;
@@ -675,8 +678,11 @@ impl Record {
             || state.thread.head != summary.head
         {
             state.summary = state.thread.summary();
+            // Before the thread's clients, any of whom may change another thread the moment they hear of this.
             let _ = state.list.send(ListChange::Listed(state.summary.clone()));
         }
+        // No subscribers is not a failure: the record still holds the change.
+        let _ = events.send(event);
     }
 }
 
@@ -686,7 +692,7 @@ mod tests {
     use crate::agent::TurnFuture;
     use crate::store::tests::TestDirectory;
     use crate::store::{Store, Worktree};
-    use nullcode_protocol::{Limit, Setting, Used, Window};
+    use nullcode_protocol::{Limit, Setting, ThreadState, Used, Window};
 
     /// A listing no one follows.
     fn unlisted() -> Listing {
@@ -1839,5 +1845,72 @@ mod tests {
         }
         drop(kept);
         assert_eq!(account.followers(), 0);
+    }
+
+    /// What a follower of the list has been told at the moment a follower of the thread is woken to hear of a change.
+    struct Woken {
+        list: Mutex<broadcast::Receiver<ListChange>>,
+        told: Mutex<Option<Result<ListChange, broadcast::error::TryRecvError>>>,
+    }
+
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            let mut told = self.told.lock().unwrap();
+            if told.is_none() {
+                *told = Some(self.list.lock().unwrap().try_recv());
+            }
+        }
+    }
+
+    /// What the list holds once `change` is made to the thread of `record`, whose list `listed` follows, at the very
+    /// moment the change wakes a follower of the thread: a broadcast wakes those waiting on it inside its send.
+    fn listed_as_the_thread_is_heard(
+        record: &Record,
+        listed: broadcast::Receiver<ListChange>,
+        change: impl FnOnce(),
+    ) -> Result<ListChange, broadcast::error::TryRecvError> {
+        let (_, mut events) = record.subscribe().unwrap();
+        let woken = Arc::new(Woken { list: Mutex::new(listed), told: Mutex::new(None) });
+        let waker = std::task::Waker::from(woken.clone());
+        let mut hearing = pin!(events.recv());
+        assert!(hearing.as_mut().poll(&mut std::task::Context::from_waker(&waker)).is_pending());
+
+        change();
+
+        woken.told.lock().unwrap().take().expect("the thread's follower was not woken")
+    }
+
+    /// The list is told of a change to a thread before anyone who follows the thread can hear of it, so a change made
+    /// in answer to it, to another thread, never comes before it in the list.
+    #[test]
+    fn the_list_is_told_of_a_change_before_the_threads_followers_hear_of_it() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (list, mut listed) = broadcast::channel(16);
+        let record = Record::open(store.create("test", "/", None).unwrap(), list);
+        while listed.try_recv().is_ok() {}
+
+        let told = listed_as_the_thread_is_heard(&record, listed, || record.wait("Hello".to_owned()));
+
+        let Ok(ListChange::Listed(summary)) = told else { panic!("the list had not been told: {told:?}") };
+        assert_eq!((summary.title.as_str(), summary.state), ("Hello", ThreadState::Working));
+    }
+
+    /// The list is told that a thread was deleted before anyone who follows the thread hears that it is gone.
+    #[test]
+    fn the_list_is_told_of_a_deletion_before_the_threads_followers_hear_of_it() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (list, mut listed) = broadcast::channel(16);
+        let record = Record::open(store.create("test", "/", None).unwrap(), list);
+        while listed.try_recv().is_ok() {}
+
+        let told = listed_as_the_thread_is_heard(&record, listed, || record.delete(&store).unwrap());
+
+        assert_eq!(told, Ok(ListChange::Unlisted(record.id())));
     }
 }
