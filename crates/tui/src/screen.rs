@@ -335,7 +335,7 @@ impl Screen {
                 let state = state_word(thread.state(), &self.theme).0;
                 let (folder, agent) = (thread.folder.clone(), thread.agent.clone());
                 let title = thread.title().into_owned();
-                (title, folder, agent, state, thread.running_turn.is_some(), conversation.enter_allows())
+                (title, folder, agent, state, conversation.interrupts(), conversation.enter_allows())
             }
             Shown::New(New { agent, folder, stage }) => {
                 let state = if matches!(stage, Stage::Starting(_)) { "starting" } else { "idle" };
