@@ -1025,7 +1025,17 @@ mod tests {
                       Code stopped it. This message may or may not have reached Codex; if you still want it answered, \
                       send it again.";
         let refused = "Codex did not take this message: an error Null Code cannot read";
-        for (written, why) in [(r#"{"id":99}"#, unread), (r#"{"id":3,"error":"no"}"#, refused)] {
+        let named = r#"{"turn":{"id":"turn","items":[],"status":"inProgress","error":null}}"#;
+        let method_null = format!(r#"{{"id":3,"method":null,"result":{named}}}"#);
+        let positional = format!(r#"[3,null,null,{named},null]"#);
+        let cases = [
+            (r#"{"id":99}"#, unread),
+            (r#"{"id":null,"method":"item/started","params":{}}"#, unread),
+            (method_null.as_str(), unread),
+            (positional.as_str(), unread),
+            (r#"{"id":3,"error":"no"}"#, refused),
+        ];
+        for (written, why) in cases {
             let writes = [answers(3), vec![format!("{written}\n").into_bytes()]].concat();
             let (sent, let_go) = (Arc::default(), Arc::default());
             let agent = codex(vec![Script { writes, closing: false }], &sent, &let_go);

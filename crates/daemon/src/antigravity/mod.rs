@@ -626,6 +626,7 @@ mod tests {
     use crate::agent::tests::answered_within;
     use crate::child::tests::{Script, playing};
     use nullcode_protocol::ItemKind::{self, Failure, UserMessage};
+    use serde_json::{Value, json};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -639,17 +640,25 @@ mod tests {
     /// `agy`'s answer to `session/prompt`, the third call, ending the turn as it should.
     const ENDED: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"stopReason\":\"end_turn\"}}\n";
 
-    /// An Antigravity whose one `agy` plays `script`, as [`playing`] says, counting in `let_go` each the daemon lets
-    /// go.
-    fn agy(script: Script, let_go: &Arc<AtomicUsize>) -> AntigravityAgent {
-        let launch = playing("Antigravity's agy", vec![script], Arc::new(Mutex::new(Vec::new())), Arc::clone(let_go));
+    /// An Antigravity whose one `agy` plays `script`, as [`playing`] says, noting in `sent` the lines it is sent, and
+    /// counting in `let_go` each the daemon lets go.
+    fn agy(script: Script, sent: &Arc<Mutex<Vec<Vec<String>>>>, let_go: &Arc<AtomicUsize>) -> AntigravityAgent {
+        let launch = playing("Antigravity's agy", vec![script], Arc::clone(sent), Arc::clone(let_go));
         Antigravity::new(move |_| launch()).agent(Path::new("/"), None)
     }
 
     /// The conversation once the message "First" has been answered, which must be within twice the time an answer
     /// owed has, and how long that took.
     async fn answered(script: Script) -> (Vec<(ItemKind, String)>, Duration) {
-        let agent = agy(script, &Arc::default());
+        answered_noting(script, &Arc::default()).await
+    }
+
+    /// The conversation as [`answered`] gives it, noting in `sent` the lines `agy` was sent.
+    async fn answered_noting(
+        script: Script,
+        sent: &Arc<Mutex<Vec<Vec<String>>>>,
+    ) -> (Vec<(ItemKind, String)>, Duration) {
+        let agent = agy(script, sent, &Arc::default());
         answered_within(Box::new(agent), ANSWER_WITHIN * 2).await.expect("the turn never ended")
     }
 
@@ -658,7 +667,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_answer_agy_owes_that_has_not_come_when_due_ends_the_turn_before_the_message_is_sent() {
         let let_go = Arc::default();
-        let agent = agy(Script { writes: vec![INITIALIZED.to_vec()], closing: false }, &let_go);
+        let agent = agy(Script { writes: vec![INITIALIZED.to_vec()], closing: false }, &Arc::default(), &let_go);
 
         let conversation = answered_within(Box::new(agent), ANSWER_WITHIN * 2).await;
 
@@ -691,17 +700,48 @@ mod tests {
         }
     }
 
-    /// The Agent Client Protocol is JSON-RPC 2.0, so while `agy` owes an answer, a line that says it is of another
-    /// version is no message of the protocol, and may have been the answer: the turn fails as it comes.
+    /// The Agent Client Protocol is JSON-RPC 2.0, so while `agy` owes an answer, a line that is no message of it may
+    /// have been the answer, and the turn fails as it comes: one that says it is of another version, one whose
+    /// `method` is `null`, which is a method that is not a string and not one that is absent, one that is an array,
+    /// however its items line up, and a result whose id is `null`.
     #[tokio::test(start_paused = true)]
-    async fn a_line_of_another_version_of_json_rpc_while_agy_owes_an_answer_fails_the_turn() {
-        let other = b"{\"jsonrpc\":\"1.0\",\"id\":1,\"result\":{\"sessionId\":\"session\"}}\n";
-        let writes = vec![INITIALIZED.to_vec(), other.to_vec(), ENDED.to_vec()];
+    async fn a_line_that_is_no_message_of_json_rpc_2_while_agy_owes_an_answer_fails_the_turn() {
+        let lines = [
+            r#"{"jsonrpc":"1.0","id":1,"result":{"sessionId":"session"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":null,"result":{"sessionId":"bogus"}}"#,
+            r#"["2.0",1,null,null,{"sessionId":"bogus"}]"#,
+            r#"{"jsonrpc":"2.0","id":null,"result":{"sessionId":"bogus"}}"#,
+        ];
+        for line in lines {
+            let writes = vec![INITIALIZED.to_vec(), format!("{line}\n").into_bytes(), ENDED.to_vec()];
 
-        let (items, took) = answered(Script { writes, closing: false }).await;
+            let (items, took) = answered(Script { writes, closing: false }).await;
 
-        assert_eq!(items, [(UserMessage, "First".to_owned()), (Failure, UNFOLLOWABLE.to_owned())]);
+            assert_eq!(items, [(UserMessage, "First".to_owned()), (Failure, UNFOLLOWABLE.to_owned())], "{line}");
+            assert!(took < ANSWER_WITHIN, "{took:?}");
+        }
+    }
+
+    /// The Agent Client Protocol's ids include `null`: a request with that id is a request, which Null Code answers by
+    /// it, refusing what it does not serve, and an error with that id answers a request whose id could not be read,
+    /// which is none Null Code made, since it numbers every call, so it is passed over, and the call's answer is
+    /// still awaited.
+    #[tokio::test(start_paused = true)]
+    async fn a_null_id_from_agy_names_a_request_answered_by_it_or_an_error_answering_no_call() {
+        let asked = br#"{"jsonrpc":"2.0","id":null,"method":"fs/read_text_file","params":{"path":"/x"}}"#;
+        let failed = br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#;
+        let first = [asked.as_slice(), b"\n", failed.as_slice(), b"\n", INITIALIZED].concat();
+        let sent = Arc::default();
+
+        let (items, took) =
+            answered_noting(Script { writes: vec![first, OPENED.to_vec(), ENDED.to_vec()], closing: false }, &sent)
+                .await;
+
+        assert_eq!(items, [(UserMessage, "First".to_owned())]);
         assert!(took < ANSWER_WITHIN, "{took:?}");
+        let refused = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32601, "message": "Method not found"}});
+        let sent: Vec<Value> = sent.lock().unwrap()[0].iter().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert!(sent.contains(&refused), "{sent:?}");
     }
 
     /// An `agy` whose output ends in the middle of a line has stopped as it wrote it: the turn says Antigravity
