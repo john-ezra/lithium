@@ -353,7 +353,7 @@ async fn receive(lines: &mut Lines<BufReader<OwnedReadHalf>>, mut received: u64,
 mod tests {
     use super::*;
     use crate::testing::TestDirectory;
-    use nullcode_protocol::SendId;
+    use nullcode_protocol::{NewWorktree, SendId};
     use std::io::Read;
 
     /// A dropped link is tried again at once, then after waits that double to a few seconds and stay there; one that
@@ -518,42 +518,55 @@ mod tests {
 
     /// When the connection ends, what the link was handed and never wrote whole is told back, so the app can say it
     /// was not sent and send it again: what it wrote none of, and what it wrote only part of, which the daemon never
-    /// reads, as a line is a request only once its newline comes. What it wrote whole is not, since only the daemon
-    /// can tell whether it was read.
+    /// reads, as a line is a request only once its newline comes, a message's or a start's. What it wrote whole is
+    /// not, since only the daemon can tell whether it was read.
     #[test]
     fn a_connection_that_ends_tells_back_what_it_was_handed_and_never_wrote_whole() {
-        let (_directory, path) = socket_place("unsent");
-        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        let daemon = std::thread::spawn(move || {
-            use std::io::{BufRead, Read, Write};
-            let (mut connection, _) = listener.accept().unwrap();
-            connection.write_all(&encode(&Hello::current())).unwrap();
-            let mut reading = std::io::BufReader::new(connection);
-            reading.read_line(&mut String::new()).unwrap();
-            reading.read_line(&mut String::new()).unwrap();
-            // Of the line after the whole one, a part, and then the daemon goes away.
-            reading.read_exact(&mut [0; 1024]).unwrap();
-        });
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let link = runtime.block_on(Link::connect_as(&path, LocalUser::current(), HELLO_WITHIN)).ok().unwrap();
-        let (connection, queue) = mpsc::unbounded_channel();
-        // The second far longer than a socket holds, so that the daemon going away cuts it part way.
-        let handed = ["Whole".to_owned(), "Cut ".repeat(4 << 20), "Never begun".to_owned()]
-            .map(|text| ClientMessage::Send { thread: ThreadId(1), text, send_id: SendId::new().unwrap() });
-        for message in &handed {
-            connection.send(message.clone()).unwrap();
+        // Each far longer than a socket holds, so that the daemon going away cuts it part way.
+        let send_id = || SendId::new().unwrap();
+        let cut = [
+            ClientMessage::Send { thread: ThreadId(1), text: "Cut ".repeat(4 << 20), send_id: send_id() },
+            ClientMessage::Start {
+                agent: None,
+                folder: "/cut".repeat(4 << 20),
+                worktree: Some(NewWorktree { branch: None }),
+                send_id: send_id(),
+            },
+        ];
+        for cut in cut {
+            let (_directory, path) = socket_place("unsent");
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            let daemon = std::thread::spawn(move || {
+                use std::io::{BufRead, Read, Write};
+                let (mut connection, _) = listener.accept().unwrap();
+                connection.write_all(&encode(&Hello::current())).unwrap();
+                let mut reading = std::io::BufReader::new(connection);
+                reading.read_line(&mut String::new()).unwrap();
+                reading.read_line(&mut String::new()).unwrap();
+                // Of the line after the whole one, a part, and then the daemon goes away.
+                reading.read_exact(&mut [0; 1024]).unwrap();
+            });
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let link = runtime.block_on(Link::connect_as(&path, LocalUser::current(), HELLO_WITHIN)).ok().unwrap();
+            let (connection, queue) = mpsc::unbounded_channel();
+            let sent =
+                |text: &str| ClientMessage::Send { thread: ThreadId(1), text: text.to_owned(), send_id: send_id() };
+            let handed = [sent("Whole"), cut, sent("Never begun")];
+            for message in &handed {
+                connection.send(message.clone()).unwrap();
+            }
+            let app = opentui::testing::TestApp::new(20, 5);
+
+            let ended = runtime.block_on(link.serve(queue, &app.proxy()));
+            daemon.join().unwrap();
+
+            let (_, unsent) = ended.expect("the app is there");
+            let begun = |messages: &[ClientMessage]| -> Vec<String> {
+                messages.iter().map(|message| encode(message).into_iter().take(48).map(char::from).collect()).collect()
+            };
+            assert_eq!(begun(&unsent), begun(&handed[1..]), "told back otherwise than the lines not written whole");
+            assert!(unsent == handed[1..], "what was told back is not what was handed");
+            assert!(connection.send(ClientMessage::List).is_err(), "the connection that ended still takes messages");
         }
-        let app = opentui::testing::TestApp::new(20, 5);
-
-        let ended = runtime.block_on(link.serve(queue, &app.proxy()));
-        daemon.join().unwrap();
-
-        let (_, unsent) = ended.expect("the app is there");
-        let begun = |messages: &[ClientMessage]| -> Vec<String> {
-            messages.iter().map(|message| encode(message).into_iter().take(48).map(char::from).collect()).collect()
-        };
-        assert_eq!(begun(&unsent), begun(&handed[1..]), "told back otherwise than the lines not written whole");
-        assert!(unsent == handed[1..], "what was told back is not what was handed");
-        assert!(connection.send(ClientMessage::List).is_err(), "the connection that ended still takes messages");
     }
 }
