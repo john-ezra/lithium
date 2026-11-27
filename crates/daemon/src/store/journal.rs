@@ -49,6 +49,15 @@ impl FileId {
     }
 }
 
+/// What removing a journal's file came to.
+#[derive(Debug, PartialEq)]
+pub(super) enum Removal {
+    /// The file is gone: it was removed at its path, which was its only name.
+    Gone,
+    /// The file was not at its path, or had another name besides, so it may still be read there.
+    Elsewhere,
+}
+
 /// A thread's file as the store read or made it: open, which file it is, its length, and how much of that is whole
 /// lines, any part of a line after them having been cut short by a crash.
 pub(super) struct ThreadFile {
@@ -239,6 +248,32 @@ impl Journal {
         lock(&self.0).behind.clone()
     }
 
+    /// Removes the journal's file, once a write it has under way has ended, and ends the journal: it records nothing
+    /// more, drops what it held back, and closes the file, which nothing opens again. A file put at its path by
+    /// something other than the daemon is never removed, and the journal goes on as it was. Says whether the file is
+    /// gone: removed at its path, its only name, or else not at its path, or known by another name besides, and so
+    /// perhaps still there to be read. Must be called only while the store is open.
+    pub(super) fn remove(&self) -> io::Result<Removal> {
+        let mut open = lock(&self.0);
+        let removal = match std::fs::symlink_metadata(&open.path) {
+            Ok(there) if FileId::of(&there) != open.file_id => {
+                return Err(io::Error::other("its file has been replaced by another, which is left as it is"));
+            }
+            Ok(there) => {
+                std::fs::remove_file(&open.path)?;
+                if there.nlink() == 1 { Removal::Gone } else { Removal::Elsewhere }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Removal::Elsewhere,
+            Err(error) => return Err(error),
+        };
+        open.closed = true;
+        open.run = None;
+        open.pending.clear();
+        open.unsynced = false;
+        open.files.release(open.key);
+        Ok(removal)
+    }
+
     /// Why changes clients have seen are missing from the file, if they still are once the journal has tried to write
     /// them now. Must be called inside a Tokio runtime.
     pub(crate) fn behind_now(&self) -> Option<String> {
@@ -251,6 +286,11 @@ impl Journal {
 }
 
 impl Shared {
+    /// Whether this is the store's hold on `journal`.
+    pub(super) fn is(&self, journal: &Journal) -> bool {
+        Arc::ptr_eq(&self.0, &journal.0)
+    }
+
     /// The file the journal records to.
     #[cfg(test)]
     pub(super) fn path(&self) -> PathBuf {
@@ -394,7 +434,7 @@ fn reopen(path: &Path) -> io::Result<File> {
 }
 
 /// Has writes to `file` wait as writes to any file the daemon opened do, undoing the opening's not waiting.
-fn set_blocking(file: &File) -> io::Result<()> {
+pub(super) fn set_blocking(file: &File) -> io::Result<()> {
     let descriptor = file.as_raw_fd();
     // SAFETY: both calls only read and change the flags of a descriptor the file holds open.
     let set = unsafe {
@@ -728,7 +768,7 @@ pub(super) mod tests {
         let store = Store::open_holding(&directory.0, 2).unwrap();
         let journals: Vec<Journal> =
             (0..5).map(|_| store.create("test", "/", &Origin::default()).unwrap().journal).collect();
-        let (mut most_held, mut most_open) = (0, None);
+        let (mut most_held, mut most_open) = (0, 0);
         for round in 0..2 {
             for (n, journal) in journals.iter().enumerate() {
                 journal.record(&waiting(round, &n.to_string()));
@@ -739,7 +779,7 @@ pub(super) mod tests {
         store.close();
 
         assert_eq!(most_held, 2, "the store held open more thread files than it may, or fewer than it could");
-        assert!(most_open.is_none_or(|open| open <= 2), "{most_open:?} thread files were open at once");
+        assert!(most_open <= 2, "{most_open} thread files were open at once");
         for n in 0..5 {
             let changes = [waiting_line(0, &n.to_string()), waiting_line(1, &n.to_string())];
             assert_eq!(directory.changes(n + 1), changes, "thread {}", n + 1);
@@ -1158,5 +1198,105 @@ pub(super) mod tests {
         tokio::time::sleep(Duration::from_secs(2)).await;
 
         assert_eq!(directory.changes(1), [appended_line(0, "held back")]);
+    }
+
+    /// A deletion of a thread whose change is being written waits for that write to end, and then removes the file,
+    /// which nothing opens or writes again: the write under way cannot land in a file put back at its path.
+    #[test]
+    fn a_thread_deleted_as_its_change_is_written_is_removed_once_the_write_ends_and_never_opened_again() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let ((begun, has_begun), (let_go, go)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        let (log, held) = (Log::default(), Held { begun, go });
+        let store = Store::open_with(&directory.0, watched(1, &log, Some((directory.thread_file(1), held)))).unwrap();
+        let StoredThread { thread, journal, .. } = store.create("test", "/", &Origin::default()).unwrap();
+        // Closes the first thread's file to make room, so that its next change opens it again, watched.
+        let _other = store.create("test", "/", &Origin::default()).unwrap().journal;
+        let journal = Arc::new(journal);
+        let writing = std::thread::spawn({
+            let (journal, runtime) = (journal.clone(), runtime.handle().clone());
+            move || {
+                let _entered = runtime.enter();
+                journal.record(&waiting(0, "Under way"))
+            }
+        });
+        has_begun.recv().unwrap();
+
+        let (deleted, has_deleted) = std::sync::mpsc::channel();
+        let deleting = std::thread::spawn({
+            let (store, journal) = (store.clone(), journal.clone());
+            move || deleted.send(store.delete(thread.id, &journal).map_err(|error| error.to_string())).unwrap()
+        });
+        let deleted_before_the_write_ended = has_deleted.recv_timeout(Duration::from_millis(200)).ok();
+        let_go.send(()).unwrap();
+        let recorded = writing.join().unwrap();
+        let deleted = has_deleted.recv().unwrap();
+        deleting.join().unwrap();
+        let recorded_after = journal.record(&waiting(1, "After"));
+
+        assert_eq!(deleted_before_the_write_ended, None, "the deletion did not wait for the write under way");
+        assert!(recorded, "the write under way as the deletion began was refused");
+        assert_eq!(deleted, Ok(()));
+        assert!(!directory.thread_file(1).exists(), "the thread's file is still there");
+        assert!(!recorded_after, "a change was taken after the thread was deleted");
+        assert_eq!(
+            times(&log, Done::Opened, &directory.thread_file(1)),
+            1,
+            "the deleted thread's file was opened again"
+        );
+        assert!(store.close(), "the store does not say the disk has every change");
+    }
+
+    /// The store may hold a thread's file open or have closed it to make room. Either way, deleting the thread leaves
+    /// nothing that opens it again by its path or keeps it open: the file is gone, no change reaches its path, and
+    /// the store's close, which syncs each file it changed, has none of it left to sync.
+    #[tokio::test]
+    async fn a_thread_deleted_whether_its_file_is_held_open_or_was_closed_is_never_opened_again() {
+        let directory = TestDirectory::new();
+        let log = Log::default();
+        let store = Store::open_with(&directory.0, watched(1, &log, None)).unwrap();
+        let [closed, open] = [(); 2].map(|_| store.create("test", "/", &Origin::default()).unwrap());
+        for (n, created) in [&closed, &open].into_iter().enumerate() {
+            created.journal.record(&waiting(0, &n.to_string()));
+        }
+        let was_held = (store.0.files.count(), held_open(&directory));
+
+        let deleted = [&closed, &open].map(|created| store.delete(created.thread.id, &created.journal).is_ok());
+        let recorded_after = [&closed, &open].map(|created| created.journal.record(&waiting(1, "After")));
+        let saved = store.close();
+
+        assert_eq!(was_held, (1, 1), "the store did not hold the second file open, with the first closed");
+        assert_eq!(deleted, [true, true]);
+        assert_eq!((store.0.files.count(), held_open(&directory)), (0, 0), "a deleted thread's file is held");
+        assert_eq!(recorded_after, [false, false], "a change was taken after its thread was deleted");
+        for id in 1..=2 {
+            let file = directory.thread_file(id);
+            assert!(!file.exists(), "thread {id}'s file is still there");
+            assert_eq!(times(&log, Done::Opened, &file), 1, "thread {id}'s file was opened again");
+            assert_eq!(times(&log, Done::Synced, &file), 0, "thread {id}'s file was synced after its deletion");
+        }
+        assert!(saved, "the store does not say the disk has every change");
+    }
+
+    /// Text held back to be written as one change, and a write waiting to be tried again, would each be written by a
+    /// timer after the thread was deleted, putting a file back at its path; neither is.
+    #[tokio::test(start_paused = true)]
+    async fn what_a_deleted_thread_held_back_or_waited_to_try_again_is_never_written() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let held_back = store.create("test", "/", &Origin::default()).unwrap();
+        held_back.journal.record(&appended(0, "held back"));
+        let (failed, _) = failing_journal(&directory, &store, 2, vec![Fault::Refused]);
+        failed.record(&waiting(0, "Failed"));
+        let waited = failed.behind().is_some();
+
+        store.delete(held_back.thread.id, &held_back.journal).unwrap();
+        store.delete(ThreadId(2), &failed).unwrap();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+
+        assert!(waited, "the failed write was not waiting to be tried again");
+        assert!(!directory.thread_file(1).exists(), "the text held back was written after the deletion");
+        assert!(!directory.thread_file(2).exists(), "the failed write was tried again after the deletion");
     }
 }

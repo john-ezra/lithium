@@ -1,7 +1,7 @@
 //! The check: a conversation through the interface with the daemon's built-in test agent, in a thread started in a
-//! new worktree of a repository, whose changes it then shows, and, where the Agent SDK is installed, another with Claude, through its adapter and
-//! the SDK, with a stand-in for `claude`; every program in them observed, the `git` the daemon runs among them, and
-//! everything they reached judged, each conversation's by the rules of what it runs.
+//! new worktree of a repository, whose changes it then shows, and, where the Agent SDK is installed, another with
+//! Claude, through its adapter and the SDK, with a stand-in for `claude`; every program in them observed, the `git`
+//! the daemon runs among them, and everything they reached judged, each conversation's by the rules of what it runs.
 
 use crate::terminal::Terminal;
 use nullcode_protocol::{Answer, Hello, ItemKind, ItemState, Thread, ThreadId, decode};
@@ -40,6 +40,8 @@ enum Expected {
     Bind(PathBuf),
     Connect(PathBuf),
     Open(PathBuf),
+    /// Remove the file at this path.
+    Remove(PathBuf),
     /// Start the program by this name.
     Start(PathBuf),
 }
@@ -51,6 +53,7 @@ impl Expected {
             | (Self::Connect(name), Reach::Address { call: "connect", address: Address::Unix(path) })
             | (Self::Start(name), Reach::Exec { path }) => path.written == *name,
             (Self::Open(file), Reach::Open { opened: Opened::File(opened), .. }) => opened == file,
+            (Self::Remove(file), Reach::Path { call: "unlink" | "unlinkat", path, .. }) => path.leads_to == *file,
             _ => false,
         })
     }
@@ -62,6 +65,7 @@ impl fmt::Display for Expected {
             Self::Bind(socket) => write!(formatter, "bind its socket at {}", socket.display()),
             Self::Connect(socket) => write!(formatter, "connect to the socket at {}", socket.display()),
             Self::Open(file) => write!(formatter, "open {}", file.display()),
+            Self::Remove(file) => write!(formatter, "remove {}", file.display()),
             Self::Start(program) => write!(formatter, "start {}", program.display()),
         }
     }
@@ -249,8 +253,9 @@ fn places(scratch: &Scratch, daemon: &Path, interface: &Path) -> Result<Places, 
 /// or, if the conversation fails, once it has been ended, so that what each reached is judged either way. It starts a
 /// thread in a new worktree of the folder's repository, on the branch the daemon names, sends a message, and waits for
 /// the turn that answers it to end; then changes a file of the worktree and adds two Git does not track, a file and a
-/// link, starts the daemon again, opens the thread, which the daemon reads back, and shows what changed in its folder,
-/// which the daemon reads with `git` and by reading the files Git does not track. Its result is the thread's id.
+/// link, starts the daemon again, opens the thread, which the daemon reads back, shows what changed in its folder,
+/// which the daemon reads with `git` and by reading the files Git does not track, and deletes the thread from the
+/// list, which leaves the worktree as it was. Its result is the thread's id.
 fn converse_with_the_test_agent(
     places: &Places,
     daemon_runs: &DaemonRuns,
@@ -304,7 +309,8 @@ fn converse_with_the_test_agent(
     let second = Running::new("nullcoded, second run", start_daemon(places, daemon, daemon_runs, log)?, runs);
     second.until_it_answers(&places.socket)?;
     let (opening, mut terminal) = start_interface(places, interface, &["--thread".as_ref(), thread.as_ref()])?;
-    let opening = Running::new("nullcode, opening the thread again", opening, runs);
+    let opening =
+        Running::new("nullcode, opening the thread again, showing what changed, and deleting it", opening, runs);
     // Each word of the reply, in order, as the interface draws it from the thread the daemon read back.
     for word in drawn_words(nullcoded::REPLY) {
         terminal.wait_for(&word, WAIT)?;
@@ -315,10 +321,29 @@ fn converse_with_the_test_agent(
     terminal.type_keys(CONTROL_O).map_err(|error| format!("cannot type into the interface: {error}"))?;
     terminal.wait_for(LINK, WAIT)?;
     terminal.wait_for(CHANGED.trim_end(), WAIT)?;
+    // The list, from the changes, as ctrl+t shows it from there.
+    terminal.type_keys(CONTROL_T).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    // The thread's row, chosen, which shows only once the daemon has listed its threads, as it may after the thread
+    // has opened, the list being asked for after the thread is.
+    terminal.wait_for("› idle", WAIT)?;
+    terminal.type_keys(b"d").map_err(|error| format!("cannot type into the interface: {error}"))?;
+    // Drawn only once the key that confirms acts.
+    terminal.wait_for("ctrl+y delete", WAIT)?;
+    terminal.type_keys(CONTROL_Y).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    // Drawn only once the daemon has answered that the thread is deleted, which it does once its file is gone.
+    terminal.wait_for("Deleted “", WAIT)?;
+    if std::fs::symlink_metadata(&kept).is_ok() {
+        return Err(format!("{} was still there once the daemon said its thread was deleted", kept.display()));
+    }
+    if !worktree.join(README).is_file() {
+        return Err(format!("the thread's worktree at {} went with the thread", worktree.display()));
+    }
     terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
     opening.finish(connects())?;
     second.signal(libc::SIGTERM)?;
-    second.finish(keeps())?;
+    let mut deletes = keeps();
+    deletes.push(Expected::Remove(kept));
+    second.finish(deletes)?;
     Ok(thread)
 }
 
@@ -392,11 +417,12 @@ fn converse_with_claude(
     ])
 }
 
-/// What the interface quits on, and the keys that allow a request, deny it, and interrupt a turn, and that choose, on a
-/// new thread's page, to start it in a new worktree.
+/// What the interface quits on and shows the list by, and the keys that allow a request, deny it, and interrupt a
+/// turn, and that choose, on a new thread's page, to start it in a new worktree.
 const CONTROL_C: &[u8] = b"\x03";
 const CONTROL_G: &[u8] = b"\x07";
 const CONTROL_O: &[u8] = b"\x0f";
+const CONTROL_T: &[u8] = b"\x14";
 const CONTROL_Y: &[u8] = b"\x19";
 const CONTROL_N: &[u8] = b"\x0e";
 const ESCAPE: &[u8] = b"\x1b";
