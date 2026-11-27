@@ -3,7 +3,9 @@
 
 mod client;
 
-use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Thinking, ToolCall, UserMessage, Wake};
+use ItemKind::{
+    AssistantText, Failure, Interruption, PermissionRequest, Question, Thinking, ToolCall, UserMessage, Wake,
+};
 use client::{Client, Run, SocketPath, temp_folder};
 use nullcode_protocol::{
     Answer, Attachment, ClientMessage, Item, ItemId, ItemKind, ItemState, Request, Thread, ThreadEvent,
@@ -62,7 +64,6 @@ fn options(session: Option<&str>) -> Value {
         "systemPrompt": {"type": "preset", "preset": "claude_code"},
         "settingSources": ["user", "project", "local"],
         "permissionMode": "default",
-        "disallowedTools": ["AskUserQuestion"],
         "pathToClaudeCodeExecutable": PROGRAM,
     });
     if let Some(session) = session {
@@ -1844,6 +1845,100 @@ async fn a_permission_request_still_open_when_claudes_turn_ends_is_denied() {
     assert_eq!(thread.items[2].request.as_ref().and_then(|request| request.answer), None);
     let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
     assert_eq!(launches, [vec![options(None), user("First"), unaskable(1), user("Second")]]);
+}
+
+/// The adapter's request `id` for the user's replies to a question, asked with Claude's question tool in `input`.
+fn asks_questions(id: u64, input: Value) -> String {
+    json!({"type": "permission_request", "id": id, "tool_name": "AskUserQuestion", "input": input,
+        "options": {"toolUseID": "toolu_q"}})
+    .to_string()
+}
+
+/// One question, as Claude's question tool takes it.
+fn which_library() -> Value {
+    json!({"questions": [{"question": "Which library?", "header": "Library", "multiSelect": false,
+        "options": [{"label": "date-fns", "description": "Small"}, {"label": "Luxon", "description": "Zones"}]}]})
+}
+
+/// Questions that come while no turn is running cannot be put to the user, and what asked them would wait for ever,
+/// so they are refused at once, and Claude is told to ask them in its reply, where the user can read them.
+#[tokio::test(flavor = "multi_thread")]
+async fn questions_asked_between_turns_are_refused_at_once_and_claude_is_told_to_ask_them_in_its_reply() {
+    let mut first = reply("One");
+    first.push(asks_questions(1, which_library()));
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![first, vec![], reply("Two")]], given.clone()));
+
+    let thread = converse_in_time(&path.0, &["First", "Second"]).await;
+
+    assert_eq!(conversation(&thread), ANSWERED);
+    let refused = json!({"type": "permission_result", "id": 1, "result": {"behavior": "deny",
+        "message": "The user cannot be asked while no turn is running. Ask them in your reply instead."}});
+    let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
+    assert_eq!(launches, [vec![options(None), user("First"), refused, user("Second")]]);
+}
+
+/// Questions still asking as their turn ends will never be replied to, so they fail, and Claude, which may still
+/// wait on them, is told to ask them in its reply.
+#[tokio::test(flavor = "multi_thread")]
+async fn questions_still_asking_as_their_turn_ends_fail_and_claude_is_told_to_ask_them_in_its_reply() {
+    let mut first = reply("One");
+    first.insert(2, asks_questions(1, which_library()));
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![first, vec![], reply("Two")]], given.clone()));
+
+    let thread = converse_in_time(&path.0, &["First", "Second"]).await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "One", false),
+            (Question, "", true),
+            (UserMessage, "Second", false),
+            (AssistantText, "Two", false),
+        ]
+    );
+    assert_eq!(thread.items[2].questions.as_ref().map(|asked| (asked.asked.len(), &asked.replies)), Some((1, &None)));
+    let refused = json!({"type": "permission_result", "id": 1, "result": {"behavior": "deny",
+        "message": "The user cannot be asked while no turn is running. Ask them in your reply instead."}});
+    let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
+    assert_eq!(launches, [vec![options(None), user("First"), refused, user("Second")]]);
+}
+
+/// Questions Null Code cannot read cannot be put to the user, so they are refused, and Claude is told why and to ask
+/// them in its reply; the question tool's call then fails, and shows, saying why.
+#[tokio::test(flavor = "multi_thread")]
+async fn questions_null_code_cannot_read_are_refused_and_their_call_shows_why() {
+    let why = "Null Code could not read these questions, so they were not put to the user. Ask them in your reply \
+               instead.";
+    let call = json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "m", "content": [
+        {"type": "tool_use", "id": "toolu_q", "name": "AskUserQuestion", "input": {"questions": "Which?"}}
+    ]}});
+    let failed = json!({"type": "user", "parent_tool_use_id": null, "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "toolu_q", "is_error": true, "content": why}
+    ]}});
+    let [begun, text, result] = <[String; 3]>::try_from(reply("Asked")).unwrap();
+    let asking = vec![begun, call.to_string(), asks_questions(1, json!({"questions": "Which?"}))];
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![asking, vec![failed.to_string(), text, result]]], given.clone()));
+
+    let thread = converse_in_time(&path.0, &["First"]).await;
+
+    assert_eq!(
+        conversation(&thread),
+        [(UserMessage, "First", false), (ToolCall, "AskUserQuestion Which?", true), (AssistantText, "Asked", false)]
+    );
+    assert_eq!(
+        thread.items[1].attachments,
+        [Attachment::Inline { media_type: "text/plain".to_owned(), text: why.to_owned() }]
+    );
+    let refused = json!({"type": "permission_result", "id": 1, "result": {"behavior": "deny", "message": why}});
+    let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
+    assert_eq!(launches, [vec![options(None), user("First"), refused]]);
 }
 
 /// A request Claude withdraws is no longer open, so the turn's end denies nothing for it.

@@ -4,8 +4,8 @@
 use crate::conversation::ARM_AFTER;
 use crate::screen::{Start, build};
 use nullcode_protocol::{
-    Attachment, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Thread, ThreadEvent, ThreadId,
-    ThreadState, ThreadSummary,
+    Attachment, Choice, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Question, Thread, ThreadEvent,
+    ThreadId, ThreadState, ThreadSummary,
 };
 use opentui::testing::TestApp;
 use std::cell::RefCell;
@@ -36,6 +36,7 @@ pub(crate) fn earlier() -> Thread {
                 attachments: Vec::new(),
                 state: ItemState::Complete,
                 request: None,
+                questions: None,
             },
             Item {
                 id: ItemId(1),
@@ -44,6 +45,7 @@ pub(crate) fn earlier() -> Thread {
                 attachments: Vec::new(),
                 state: ItemState::Complete,
                 request: None,
+                questions: None,
             },
         ],
         waiting: Vec::new(),
@@ -136,6 +138,60 @@ pub(crate) fn asks(item: u64, text: &str, call: Option<ItemId>, deliberate: bool
 /// item 3.
 pub(crate) fn asked() -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     asked_with(Some(ItemId(3)), false)
+}
+
+/// A question `text`, with a choice for each of `choices`, a label and its description, that takes `several` of them
+/// if it says so.
+pub(crate) fn question(text: &str, choices: &[(&str, &str)], several: bool) -> Question {
+    let choices = choices
+        .iter()
+        .map(|&(label, description)| Choice { label: label.to_owned(), description: description.to_owned() })
+        .collect();
+    Question { header: "Header".to_owned(), text: text.to_owned(), choices, several }
+}
+
+/// The question of which library, one of two.
+pub(crate) fn library() -> Question {
+    question("Which library?", &[("date-fns", "Small and modular"), ("Luxon", "Time zones built in")], false)
+}
+
+/// The question of which features, any of three.
+pub(crate) fn features() -> Question {
+    question(
+        "Which features?",
+        &[("Dark mode", "Follows the system"), ("Export", "To CSV"), ("Sync", "Across devices")],
+        true,
+    )
+}
+
+/// A screen `width` by `height` whose running turn puts `questions` to the user, as the item 3, the moment they come.
+pub(crate) fn questioned_unarmed(
+    width: u16,
+    height: u16,
+    questions: Vec<Question>,
+) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+    let (app, sent) = showing(width, height, earlier());
+    for message in [
+        waiting(2, "Pick a date library"),
+        event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+        event(ThreadEvent::Questioned { item: ItemId(3), questions }),
+    ] {
+        app.proxy().send(message).unwrap();
+    }
+    settled(&app);
+    (app, sent)
+}
+
+/// The screen of [`questioned_unarmed`] once the questions have asked for a moment.
+pub(crate) fn questioned(
+    width: u16,
+    height: u16,
+    questions: Vec<Question>,
+) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+    let (app, sent) = questioned_unarmed(width, height, questions);
+    app.advance(ARM_AFTER);
+    settled(&app);
+    (app, sent)
 }
 
 pub(crate) fn attached(item: u64, attachment: Attachment) -> DaemonMessage {

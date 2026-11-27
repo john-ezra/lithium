@@ -12,7 +12,9 @@
 //! [`ThreadEvent::Woke`], and the messages sent while it runs wait behind it as behind any turn. Each turn is named by
 //! the item that opened it, the user's message or the agent's reason, in [`Thread::running_turn`] and in a
 //! [`ClientMessage::Interrupt`]. An agent's request for the user's permission is an item too, a
-//! [`ItemKind::PermissionRequest`] that any client may answer with a [`ClientMessage::Answer`]. A reply streams as
+//! [`ItemKind::PermissionRequest`] that any client may answer with a [`ClientMessage::Answer`], and so are the
+//! questions an agent asks the user, a [`ItemKind::Question`] that any client may reply to with a
+//! [`ClientMessage::Reply`]. A reply streams as
 //! [`ThreadEvent::TextAppended`] changes to its item, never as copies of the whole item. An image or a large output
 //! reaches an item as an [`Attachment`] that refers to content the daemon keeps once, by the content's hash. The
 //! daemon may send a fresh [`DaemonMessage::Snapshot`] of a thread at any time, which replaces the client's copy.
@@ -42,7 +44,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +93,11 @@ pub enum ClientMessage {
     /// answer: the answer reaches the agent and every client, as [`ThreadEvent::Answered`]. An answer to a request
     /// that has ended, or whose turn the user has interrupted, changes nothing.
     Answer { thread: ThreadId, item: ItemId, answer: Answer },
+    /// Replies to the agent's [`ItemKind::Question`] `item`, one reply for each of its questions, in their order, if it
+    /// is still open when the daemon receives them and each reply [fits](Reply::fits) its question: the replies reach
+    /// the agent and every client, as [`ThreadEvent::Replied`]. Replies to questions that have ended, or whose turn
+    /// the user has interrupted, or that do not fit, change nothing.
+    Reply { thread: ThreadId, item: ItemId, replies: Vec<Reply> },
 }
 
 /// The user's answer to an agent's request for permission.
@@ -153,7 +160,7 @@ pub enum ThreadState {
     Idle,
     /// A turn runs, or a message waits for one.
     Working,
-    /// The running turn waits for the user to answer a permission request.
+    /// The running turn waits for the user to answer a permission request or reply to a question.
     Asking,
     /// No turn runs or waits, and the last turn failed.
     Failed,
@@ -221,6 +228,17 @@ pub enum ThreadEvent {
         item: ItemId,
         answer: Answer,
     },
+    /// The agent asks the user `questions` at once, as the [`ItemKind::Question`] `item`, which starts open.
+    Questioned {
+        item: ItemId,
+        questions: Vec<Question>,
+    },
+    /// The user replied to the questions `item` asks, one reply each, in their order, and the item completes with
+    /// them. As with [`ThreadEvent::Answered`], it is what the user replied, not what came of it.
+    Replied {
+        item: ItemId,
+        replies: Vec<Reply>,
+    },
     TurnCompleted,
 }
 
@@ -272,6 +290,74 @@ pub struct Item {
     /// kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<Request>,
+    /// What a [`ItemKind::Question`] asks, and how the user replied; nothing for any other kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub questions: Option<Questions>,
+}
+
+/// The questions an agent asks the user at once, and the user's replies, once there are.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Questions {
+    /// In the order the agent asked them.
+    pub asked: Vec<Question>,
+    /// One for each question, in their order, once the user has replied.
+    pub replies: Option<Vec<Reply>>,
+}
+
+/// A question an agent asks the user, with the choices it offers as answers. The user may always answer in words
+/// of their own instead.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    /// A word or two for what it is about, such as "Library", in the agent's words.
+    pub header: String,
+    /// The question itself, in the agent's words.
+    pub text: String,
+    pub choices: Vec<Choice>,
+    /// Whether the user may choose several of the choices, rather than one.
+    pub several: bool,
+}
+
+/// One answer an agent offers to its question.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Choice {
+    /// The answer, in a few words.
+    pub label: String,
+    /// What choosing it would mean, in the agent's words, or nothing.
+    pub description: String,
+}
+
+/// The user's reply to one question.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reply {
+    /// Those of the question's choices, by their places among them, counting from 0, in the order the question gives
+    /// them.
+    Chose(Vec<u32>),
+    /// Words of the user's own, exactly as typed.
+    Wrote(String),
+}
+
+impl Reply {
+    /// Whether this is a reply `question` allows: one of its choices, or several if it allows several, each named
+    /// once and in order, or words that are more than white space.
+    pub fn fits(&self, question: &Question) -> bool {
+        match self {
+            Reply::Chose(chosen) => {
+                let within = chosen.iter().all(|&choice| (choice as usize) < question.choices.len());
+                let in_order = chosen.is_sorted_by(|before, after| before < after);
+                within && in_order && (chosen.len() == 1 || (question.several && !chosen.is_empty()))
+            }
+            Reply::Wrote(words) => !words.trim().is_empty(),
+        }
+    }
+}
+
+impl Questions {
+    /// Whether `replies` reply to these questions: one each, each fitting its question.
+    pub fn replied_by(&self, replies: &[Reply]) -> bool {
+        replies.len() == self.asked.len()
+            && self.asked.iter().zip(replies).all(|(question, reply)| reply.fits(question))
+    }
 }
 
 /// An agent's request for the user's permission to use a tool.
@@ -324,6 +410,18 @@ pub enum ItemKind {
     /// of its own that finished. It joins the conversation complete, and opens that turn as a user's message opens the
     /// turn that answers it.
     Wake,
+    /// The agent asks the user one or more questions at once, which [`Item::questions`] holds, each with choices to
+    /// answer it by; its text is empty. It starts with [`ThreadEvent::Questioned`] and stays open until the user
+    /// replies to every question, when it completes holding the replies, or until its turn ends without them, when it
+    /// fails.
+    Question,
+}
+
+impl ItemKind {
+    /// Whether an item of this kind waits, while it is open, for the user to answer it.
+    pub fn asks_the_user(self) -> bool {
+        matches!(self, ItemKind::PermissionRequest | ItemKind::Question)
+    }
 }
 
 impl Thread {
@@ -356,6 +454,7 @@ impl Thread {
                         attachments: Vec::new(),
                         state: ItemState::Complete,
                         request: None,
+                        questions: None,
                     });
                 }
             }
@@ -368,6 +467,7 @@ impl Thread {
                     attachments: Vec::new(),
                     state: ItemState::Complete,
                     request: None,
+                    questions: None,
                 });
             }
             ThreadEvent::TurnCompleted => self.running_turn = None,
@@ -379,6 +479,7 @@ impl Thread {
                     attachments: Vec::new(),
                     state: ItemState::Open,
                     request: None,
+                    questions: None,
                 });
             }
             ThreadEvent::Asked { item, text, call, deliberate, input } => {
@@ -389,6 +490,7 @@ impl Thread {
                     attachments: input.iter().cloned().collect(),
                     state: ItemState::Open,
                     request: Some(Request { call: *call, deliberate: *deliberate, answer: None }),
+                    questions: None,
                 });
             }
             ThreadEvent::TextAppended { item, text } => {
@@ -419,6 +521,25 @@ impl Thread {
                     }
                 }
             }
+            ThreadEvent::Questioned { item, questions } => {
+                self.items.push(Item {
+                    id: *item,
+                    kind: ItemKind::Question,
+                    text: String::new(),
+                    attachments: Vec::new(),
+                    state: ItemState::Open,
+                    request: None,
+                    questions: Some(Questions { asked: questions.clone(), replies: None }),
+                });
+            }
+            ThreadEvent::Replied { item, replies } => {
+                if let Some(item) = self.item_mut(*item) {
+                    item.state = ItemState::Complete;
+                    if let Some(questions) = &mut item.questions {
+                        questions.replies = Some(replies.clone());
+                    }
+                }
+            }
         }
     }
 
@@ -439,8 +560,8 @@ impl Thread {
         }
     }
 
-    /// Where the thread stands. A request is open only while its turn runs, so only that turn's items are looked
-    /// at, and the state costs no more to tell in a long thread than in a short one.
+    /// Where the thread stands. A request or a question is open only while its turn runs, so only that turn's items
+    /// are looked at, and the state costs no more to tell in a long thread than in a short one.
     pub fn state(&self) -> ThreadState {
         let Some(turn) = self.running_turn else {
             return match self.items.last() {
@@ -449,7 +570,7 @@ impl Thread {
                 _ => ThreadState::Idle,
             };
         };
-        let open = |item: &Item| item.kind == ItemKind::PermissionRequest && item.state == ItemState::Open;
+        let open = |item: &Item| item.kind.asks_the_user() && item.state == ItemState::Open;
         match self.items.iter().rev().take_while(|item| item.id != turn).any(open) {
             true => ThreadState::Asking,
             false => ThreadState::Working,
@@ -528,5 +649,58 @@ mod tests {
         assert_eq!(thread(&failure).state(), Failed);
         assert_eq!(thread(&[&failure[..], &[waits(2, "Again")]].concat()).state(), Working);
         assert_eq!(thread(&interrupted).state(), Idle);
+    }
+
+    fn question(choices: usize, several: bool) -> Question {
+        let choice = |n| Choice { label: format!("Choice {n}"), description: String::new() };
+        Question {
+            header: "Pick".to_owned(),
+            text: "Which?".to_owned(),
+            choices: (0..choices).map(choice).collect(),
+            several,
+        }
+    }
+
+    /// A thread asks while a question is open, as while a request is, and stops once the user has replied.
+    #[test]
+    fn a_thread_is_asking_while_a_question_is_open_and_its_replies_complete_it() {
+        let asked = ThreadEvent::Questioned { item: ItemId(1), questions: vec![question(2, false)] };
+        let replied = ThreadEvent::Replied { item: ItemId(1), replies: vec![Reply::Chose(vec![1])] };
+
+        let asking = thread(&[waits(0, "Hi"), turn(0), asked.clone()]);
+        let answered = thread(&[waits(0, "Hi"), turn(0), asked, replied]);
+
+        assert_eq!(asking.state(), ThreadState::Asking);
+        assert_eq!(answered.state(), ThreadState::Working);
+        let item = &answered.items[1];
+        assert_eq!((item.kind, item.state), (ItemKind::Question, ItemState::Complete));
+        assert_eq!(item.questions.as_ref().unwrap().replies, Some(vec![Reply::Chose(vec![1])]));
+    }
+
+    /// A reply fits its question only as the question allows: one choice of its own, or several where it allows
+    /// them, each once and in order, or words that say something.
+    #[test]
+    fn a_reply_fits_its_question_only_as_the_question_allows() {
+        let (one, several) = (question(3, false), question(3, true));
+        #[rustfmt::skip]
+        let table = [
+            (Reply::Chose(vec![0]), true, true),
+            (Reply::Chose(vec![2]), true, true),
+            (Reply::Chose(vec![3]), false, false),
+            (Reply::Chose(vec![]), false, false),
+            (Reply::Chose(vec![0, 2]), false, true),
+            (Reply::Chose(vec![0, 1, 2]), false, true),
+            (Reply::Chose(vec![2, 0]), false, false),
+            (Reply::Chose(vec![1, 1]), false, false),
+            (Reply::Wrote("Neither".to_owned()), true, true),
+            (Reply::Wrote(" \n".to_owned()), false, false),
+        ];
+        for (reply, fits_one, fits_several) in table {
+            assert_eq!((reply.fits(&one), reply.fits(&several)), (fits_one, fits_several), "{reply:?}");
+        }
+        let questions = Questions { asked: vec![one, several], replies: None };
+        assert!(questions.replied_by(&[Reply::Chose(vec![0]), Reply::Chose(vec![0, 1])]));
+        assert!(!questions.replied_by(&[Reply::Chose(vec![0])]), "a question was left without a reply");
+        assert!(!questions.replied_by(&[Reply::Chose(vec![0, 1]), Reply::Chose(vec![0])]));
     }
 }

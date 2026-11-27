@@ -312,21 +312,29 @@ impl Screen {
             return false;
         };
         let did = conversation.borrow_mut().key(app, key);
-        self.refresh(app);
-        match did {
-            Key::Passed => false,
-            Key::Taken => true,
-            Key::Sends(message) => {
-                (self.send)(message);
-                true
+        let (taken, sends) = match did {
+            Key::Passed => (false, None),
+            Key::Taken => (true, None),
+            Key::Sends(message) => (true, Some(message)),
+            Key::TakesWords(message) => {
+                self.message.set_text("");
+                (true, message)
             }
+        };
+        if let Some(message) = sends {
+            (self.send)(message);
         }
+        self.refresh(app);
+        taken
     }
 
     /// Shows where the thread stands in the bar, why it would not start if it would not, the notice of other threads
     /// that ask, and under the message box the keys that work now but for those that answer a request, which the panel
     /// names, as many as fit; and shares the page's rows among them.
     fn refresh(&self, app: &App) {
+        if let Shown::Thread(conversation) = &self.shown {
+            conversation.borrow_mut().set_typed(app, self.message.text());
+        }
         let width = usize::from(app.size().0);
         let (title, folder, agent, state, running, enter_allows) = match &self.shown {
             Shown::Thread(conversation) => {

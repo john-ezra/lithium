@@ -16,14 +16,14 @@ pub struct Wants {
     pub message: u16,
 }
 
-/// What the request that asks would take.
+/// What the request or the question that asks would take.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Request {
     /// Its line, which says what it asks.
     pub line: u16,
-    /// The glance at the input it would run with.
+    /// The glance at the input a request would run with.
     pub glance: u16,
-    /// The keys that answer it, none while they cannot act.
+    /// The keys that answer it, with a question's choices, which they choose among; none while they cannot act.
     pub keys: u16,
 }
 

@@ -91,7 +91,7 @@ impl Agent for Asking {
             let answer = loop {
                 match turn.from_user().await {
                     FromUser::Answer { request: answered, answer } if answered == request.id() => break answer,
-                    FromUser::Answer { .. } => {}
+                    FromUser::Answer { .. } | FromUser::Reply { .. } => {}
                     FromUser::Interrupt => return Ok(()),
                 }
             };
@@ -118,6 +118,7 @@ impl Agent for HoldingOn {
                         return Ok(());
                     }
                     FromUser::Interrupt => asked.push(turn.ask("Write more.txt", None, false, None).await),
+                    FromUser::Reply { .. } => {}
                 }
             }
         })
@@ -292,7 +293,7 @@ fn a_request_pending_when_the_daemon_stops_comes_back_unanswered() {
 }
 
 fn item(id: u64, kind: ItemKind, text: &str, state: ItemState) -> Item {
-    Item { id: ItemId(id), kind, text: text.to_owned(), attachments: Vec::new(), state, request: None }
+    Item { id: ItemId(id), kind, text: text.to_owned(), attachments: Vec::new(), state, request: None, questions: None }
 }
 
 /// The thread after one exchange: the user's message, and the test agent's reply in full.
@@ -1019,7 +1020,7 @@ impl Agent for Waking {
                         turn.complete(reply);
                         return Ok(());
                     }
-                    FromUser::Answer { .. } => {}
+                    FromUser::Answer { .. } | FromUser::Reply { .. } => {}
                     FromUser::Interrupt => return Ok(()),
                 }
             }

@@ -1,11 +1,14 @@
 //! The view of one thread's conversation: the conversation and under it the messages that wait, and the permission
-//! request that asks, pinned under them. It is drawn from the thread alone, as the daemon last told it, so that a
-//! client that opens the thread late draws what one that watched every event come draws. It knows nothing of other
-//! threads, and says what the user's keys asked of the daemon rather than send it.
+//! request or the questions that ask, pinned under them. It is drawn from the thread alone, as the daemon last told
+//! it, so that a client that opens the thread late draws what one that watched every event come draws, but for the
+//! replies chosen to questions and not yet sent. It knows nothing of other threads, and says what the user's keys
+//! asked of the daemon rather than send it.
 
 use crate::fit::{columns, cut_end, least, one_line, printable, wrapped, wrapped_within};
 use crate::page;
-use nullcode_protocol::{Answer, Attachment, ClientMessage, Item, ItemId, ItemKind, ItemState, Thread, ThreadEvent};
+use nullcode_protocol::{
+    Answer, Attachment, ClientMessage, Item, ItemId, ItemKind, ItemState, Question, Reply, Thread, ThreadEvent,
+};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -25,6 +28,9 @@ pub enum Key {
     Taken,
     /// Taken, asking the daemon for this.
     Sends(ClientMessage),
+    /// Taken as a reply in the words typed in the message box, which the box then lets go of, asking the daemon for
+    /// this if it was the last reply the questions wanted.
+    TakesWords(Option<ClientMessage>),
 }
 
 /// A thread's conversation, and the widgets that show it.
@@ -41,8 +47,10 @@ pub struct Conversation {
     given: page::Rows,
     /// The terminal's width as the conversation was last drawn for it.
     width: u16,
-    /// The request that asks, as the panel shows it.
+    /// The request or the questions that ask, as the panel shows them.
     asking: Option<Asking>,
+    /// What the message box holds, which the questions that ask may be replied to in.
+    typed: String,
     /// Counts each start of the answer keys' moment, so that only the timer of the latest has them act.
     arming: u64,
     theme: Theme,
@@ -88,6 +96,7 @@ impl Conversation {
                 given: page::Rows::default(),
                 width: app.size().0,
                 asking: None,
+                typed: String::new(),
                 arming: 0,
                 theme: app.theme(),
                 column,
@@ -113,7 +122,15 @@ impl Conversation {
 
     /// Whether enter allows the request that asks, as ctrl+y has asked it to, rather than send.
     pub fn enter_allows(&self) -> bool {
-        self.asking.as_ref().is_some_and(|asking| asking.ready)
+        matches!(self.asking, Some(Asking { answering: Answering::Request { ready: true }, .. }))
+    }
+
+    /// Takes it that the message box holds `typed`.
+    pub fn set_typed(&mut self, app: &App, typed: String) {
+        if self.typed != typed {
+            self.typed = typed;
+            self.draw_panel(app);
+        }
     }
 
     /// Takes it that the daemon cannot be reached any more.
@@ -131,24 +148,34 @@ impl Conversation {
         self.draw_panel(app);
     }
 
-    /// What the panel would show of the request that asks, in rows at the terminal's width, if one asks. Its keys
-    /// want the most rows any of the ways it names them takes, so that pressing one moves nothing, and none while
-    /// they cannot act or the panel is too narrow for one of them whole.
+    /// What the panel would show of the request or the question that asks, in rows at the terminal's width, if one
+    /// asks. Its keys want the most rows any of the ways it names them takes, so that pressing one moves nothing, and
+    /// a question's choices a row each with them; and none while they cannot act or the panel is too narrow for one
+    /// of them whole.
     pub fn wants(&self, app: &App) -> Option<page::Request> {
-        let (_, request) = self.asking_item()?;
+        let (asking, item) = self.asking_item()?;
         let room = panel_room(app);
-        let line = wrapped(app, &request_line(request), room).len().min(LINE_ROWS);
-        let glance = request.attachments.iter().flat_map(glance).count().min(GLANCE_LINES + 1);
-        let deliberate = request.request.is_some_and(|request| request.deliberate);
-        let named: &[&[&str]] =
-            if deliberate { &[hints(true, false), hints(true, true)] } else { &[hints(false, false)] };
+        let (line, glanced, named, choices) = match &asking.answering {
+            Answering::Request { .. } => {
+                let glanced = item.attachments.iter().flat_map(glance).count().min(GLANCE_LINES + 1);
+                let deliberate = item.request.is_some_and(|request| request.deliberate);
+                let named =
+                    if deliberate { vec![hints(true, false), hints(true, true)] } else { vec![hints(false, false)] };
+                (request_line(item), glanced, named, 0)
+            }
+            Answering::Questions { replies, .. } => {
+                let (at, asked) = shown_question(item, replies)?;
+                (question_line(asked, at), 0, vec![QUESTION_HINTS], choice_rows(&asked[at]).len())
+            }
+        };
+        let line = wrapped(app, &line, room).len().min(LINE_ROWS);
         let whole = named.iter().flat_map(|hints| hints.iter()).all(|hint| hint.chars().count() <= room);
         let keys = match self.reachable && whole {
-            true => named.iter().map(|hints| hint_rows(hints, room).len()).max().unwrap_or(0),
+            true => choices + named.iter().map(|hints| hint_rows(hints, room).len()).max().unwrap_or(0),
             false => 0,
         };
         let rows = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
-        Some(page::Request { line: rows(line), glance: rows(glance), keys: rows(keys) })
+        Some(page::Request { line: rows(line), glance: rows(glanced), keys: rows(keys) })
     }
 
     /// Takes the rows the page gives the conversation, the gap above the panel, and the panel's parts, as `rows`
@@ -165,21 +192,21 @@ impl Conversation {
         self.draw_panel(app);
     }
 
-    /// Whether the request that asks is on screen with the keys that answer it, which is when their moment runs.
+    /// Whether what asks is on screen with the keys that answer it, which is when their moment runs.
     fn in_view(&self) -> bool {
         self.showing && self.given.keys > 0
     }
 
-    /// Starts the answer keys' moment over if the request that asks came into view or left it since it `was` in
-    /// view, and cancels an allow begun if it left, so that the keys never answer a request the user has not seen as
-    /// it stands with them.
+    /// Starts the answer keys' moment over if what asks came into view or left it since it `was` in view, and
+    /// cancels an allow begun if it left, so that the keys never answer what the user has not seen as it stands with
+    /// them.
     fn seen(&mut self, app: &App, was: bool) {
         if self.in_view() == was {
             return;
         }
         self.arm(app);
-        if let Some(asking) = self.asking.as_mut().filter(|_| was) {
-            asking.ready = false;
+        if was && let Some(Asking { answering: Answering::Request { ready }, .. }) = &mut self.asking {
+            *ready = false;
         }
     }
 
@@ -189,8 +216,8 @@ impl Conversation {
         self.draw_afresh(app);
     }
 
-    /// Draws again, for the terminal's width, what is cut to it: the rows of calls and of requests, in one pass over
-    /// the thread, since a thread may hold thousands of them.
+    /// Draws again, for the terminal's width, what is cut to it: the rows of calls, of requests, and of questions, in
+    /// one pass over the thread, since a thread may hold thousands of them.
     fn refit(&mut self, app: &App) {
         self.width = app.size().0;
         let (thread, theme, room) = (&self.thread, &self.theme, conversation_room(app));
@@ -202,8 +229,10 @@ impl Conversation {
             }
         }
         for item in &thread.items {
-            if let Some(Shown::Own { body: body @ (Body::Tool(_) | Body::Request { .. }), .. }) =
-                self.items.get(&item.id)
+            if let Some(Shown::Own {
+                body: body @ (Body::Tool(_) | Body::Request { .. } | Body::Question { .. }),
+                ..
+            }) = self.items.get(&item.id)
             {
                 #[cfg(test)]
                 self.redrawn.push(item.id);
@@ -301,6 +330,13 @@ impl Conversation {
                 column.add(&line);
                 Body::Request { line, lines }
             }
+            ItemKind::Question => {
+                // Each row cut to fit before it is shown.
+                let rows = Text::new(app, "").wrap(WrapMode::None);
+                let line = quote(app, theme.warning, &rows);
+                column.add(&line);
+                Body::Question { line, rows }
+            }
             // Words of the turn's own, about why it began or how it ended, which the agent did not say.
             ItemKind::Wake | ItemKind::Interruption => {
                 let words = Text::new(app, "").fg(theme.muted);
@@ -351,7 +387,7 @@ impl Conversation {
                 *held = item.text.len();
                 markdown.streaming(item.state == ItemState::Open);
             }
-            Body::Tool(_) | Body::Request { .. } => {
+            Body::Tool(_) | Body::Request { .. } | Body::Question { .. } => {
                 let asking = asking(thread).map(|request| request.id);
                 draw_rows(body, app, room, item, open_request_about(thread, id), asking, theme);
             }
@@ -364,34 +400,38 @@ impl Conversation {
         }
     }
 
-    /// Follows the request that asks as it changes: draws the one that stopped asking and the one that started, and
-    /// the panel, and starts the answer keys' moment over whenever what the panel shows of it changes, which cancels
-    /// an allow begun.
+    /// Follows what asks as it changes: draws what stopped asking and what started, and the panel, and starts the
+    /// answer keys' moment over whenever what the panel shows of it changes, which cancels an allow begun and the
+    /// replies chosen to questions but not yet sent.
     fn follow_asking(&mut self, app: &App) {
-        let now = asking(&self.thread).map(|request| (request.id, (request.text.clone(), request.attachments.len())));
-        let before = self.asking.as_ref().map(|asking| asking.request);
+        let now = asking(&self.thread).map(|item| (item.id, (item.text.clone(), item.attachments.len())));
+        let before = self.asking.as_ref().map(|asking| asking.item);
         let unchanged = match (&self.asking, &now) {
-            (Some(asking), Some((request, shown))) => asking.request == *request && asking.shown == *shown,
+            (Some(asking), Some((item, shown))) => asking.item == *item && asking.shown == *shown,
             (None, None) => true,
             _ => false,
         };
         if !unchanged {
-            let after = now.as_ref().map(|(request, _)| *request);
-            self.asking = now.map(|(request, shown)| Asking { request, shown, armed: false, ready: false });
+            let after = now.as_ref().map(|(item, _)| *item);
+            let answering = |item| match self::item(&self.thread, item).map(|item| item.kind) {
+                Some(ItemKind::Question) => Answering::Questions { replies: Vec::new(), mark: 0, picked: Vec::new() },
+                _ => Answering::Request { ready: false },
+            };
+            self.asking = now.map(|(item, shown)| Asking { item, shown, armed: false, answering: answering(item) });
             if self.asking.is_some() {
                 self.arm(app);
             }
             if after != before {
-                for request in before.into_iter().chain(after) {
-                    self.draw(app, request);
+                for item in before.into_iter().chain(after) {
+                    self.draw(app, item);
                 }
             }
         }
         self.draw_panel(app);
     }
 
-    /// Starts the answer keys' moment over: they act on the request that asks once it has been on screen with them
-    /// for [`ARM_AFTER`].
+    /// Starts the answer keys' moment over: they act on what asks once it has been on screen with them for
+    /// [`ARM_AFTER`].
     fn arm(&mut self, app: &App) {
         if let Some(asking) = &mut self.asking {
             asking.armed = false;
@@ -414,47 +454,80 @@ impl Conversation {
         });
     }
 
-    /// The request that asks, and where its keys stand.
+    /// What asks, and where its keys stand.
     fn asking_item(&self) -> Option<(&Asking, &Item)> {
-        self.asking.as_ref().and_then(|asking| Some((asking, item(&self.thread, asking.request)?)))
+        self.asking.as_ref().and_then(|asking| Some((asking, item(&self.thread, asking.item)?)))
     }
 
-    /// Shows the request that asks in the panel, each part in the rows given it, or else hides the panel.
+    /// Shows what asks in the panel, each part in the rows given it, or else hides the panel: a request's line, a
+    /// glance at its input, and its keys; or the line of the question shown, its choices, and the keys that choose.
     fn draw_panel(&self, app: &App) {
         let (panel, theme, rows) = (&self.panel, &self.theme, self.given);
-        let Some((asking, request)) = self.asking_item().filter(|_| rows.line > 0) else {
+        let Some((asking, item)) = self.asking_item().filter(|_| rows.line > 0) else {
             panel.view.visible(false);
             return;
         };
         let room = panel_room(app);
-        let line = wrapped_within(app, &request_line(request), room, usize::from(rows.line)).join("\n");
+        // Until the keys act their rows are kept, so that nothing moves as they come.
+        let named = |hints, acts| {
+            let named = hint_rows(hints, room);
+            if acts { named.join("\n") } else { vec![" "; named.len()].join("\n") }
+        };
+        let (line, attachments, keys) = match &asking.answering {
+            Answering::Request { ready } => {
+                let deliberate = item.request.is_some_and(|request| request.deliberate);
+                let keys = vec![named(hints(deliberate, *ready), asking.armed).into()];
+                (request_line(item), &item.attachments[..], keys)
+            }
+            Answering::Questions { replies, mark, picked } => {
+                let Some((at, asked)) = shown_question(item, replies) else {
+                    panel.view.visible(false);
+                    return;
+                };
+                // Once each question has its reply, they have been sent.
+                let acts = asking.armed && replies.len() < asked.len();
+                let mark = acts.then_some(*mark);
+                let mut keys = choices_shown(app, room, &asked[at], mark, picked, &self.typed, theme);
+                keys.extend(["\n".into(), named(QUESTION_HINTS, acts).into()]);
+                (question_line(asked, at), &[][..], keys)
+            }
+        };
+        let line = wrapped_within(app, &line, room, usize::from(rows.line)).join("\n");
         let rest = line.strip_prefix('?').unwrap_or(&line).to_owned();
         panel.lines.line.set_text(vec!["?".fg(theme.warning).bold(), rest.into()]).height(rows.line);
-        panel.lines.glance(app, room, &request.attachments, theme.muted);
+        panel.lines.glance(app, room, attachments, theme.muted);
         panel.lines.under.height(rows.glance).visible(rows.glance > 0);
-        let deliberate = request.request.is_some_and(|request| request.deliberate);
-        let named = hint_rows(hints(deliberate, asking.ready), room);
-        // Until the keys act their rows are kept, so that nothing moves as they come.
-        let keys = if asking.armed { named.join("\n") } else { vec![" "; named.len()].join("\n") };
         panel.keys.set_text(keys).height(rows.keys).visible(rows.keys > 0);
         panel.view.visible(true);
     }
 
-    /// Acts on `key` before the message box sees it, and says what it did. The keys that answer the request that
-    /// asks are never text, so the message box keeps every other key; enter allows a request ctrl+y was pressed for,
-    /// and any other key cancels that.
+    /// Acts on `key` before the message box sees it, and says what it did. The keys that answer what asks are never
+    /// text, so the message box keeps every other key; enter allows a request ctrl+y was pressed for, and any other
+    /// key cancels that.
     pub fn key(&mut self, app: &App, key: &KeyEvent) -> Key {
-        let thread = self.thread.id;
         if key.matches("escape")
             && let Some(turn) = self.interruptible()
         {
             self.cancel(app);
-            return Key::Sends(ClientMessage::Interrupt { thread, turn });
+            return Key::Sends(ClientMessage::Interrupt { thread: self.thread.id, turn });
         }
+        match self.asking.as_ref().filter(|_| self.reachable).map(|asking| &asking.answering) {
+            Some(Answering::Request { .. }) => self.request_key(app, key),
+            Some(Answering::Questions { .. }) => self.questions_key(app, key),
+            None if key.matches("ctrl+y") || key.matches("ctrl+n") => Key::Taken,
+            None => Key::Passed,
+        }
+    }
+
+    /// Acts on `key` for the request that asks: ctrl+y allows it, or for one to be allowed deliberately readies enter
+    /// to, and ctrl+n denies it.
+    fn request_key(&mut self, app: &App, key: &KeyEvent) -> Key {
         let (allow, deny) = (key.matches("ctrl+y"), key.matches("ctrl+n"));
-        let Some(&Asking { request, armed, ready, .. }) = self.asking.as_ref().filter(|_| self.reachable) else {
-            return if allow || deny { Key::Taken } else { Key::Passed };
+        let Some(&Asking { item: request, armed, answering: Answering::Request { ready }, .. }) = self.asking.as_ref()
+        else {
+            return Key::Passed;
         };
+        let thread = self.thread.id;
         let answer = |answer| Key::Sends(ClientMessage::Answer { thread, item: request, answer });
         if ready && key.matches("enter") {
             return answer(Answer::Allow);
@@ -479,8 +552,8 @@ impl Conversation {
             (true, _) => answer(Answer::Deny),
             (false, false) => answer(Answer::Allow),
             (false, true) => {
-                if let Some(asking) = &mut self.asking {
-                    asking.ready = true;
+                if let Some(Asking { answering: Answering::Request { ready }, .. }) = &mut self.asking {
+                    *ready = true;
                 }
                 self.draw_panel(app);
                 Key::Taken
@@ -488,10 +561,78 @@ impl Conversation {
         }
     }
 
+    /// Acts on `key` for the questions that ask, one shown at a time: tab and shift+tab move the mark down and up
+    /// the rows of the question shown, and ctrl+y chooses the row marked. Choosing a choice replies with it, or picks
+    /// it or lets it go where the question takes several, which done replies with; choosing the user's own words
+    /// replies with what the message box holds, if anything. Each reply shows the next question, and the last sends
+    /// them all. Enter is never taken, and always sends what the message box holds as a message.
+    fn questions_key(&mut self, app: &App, key: &KeyEvent) -> Key {
+        let (forward, back, choose) = (key.matches("tab"), key.matches("shift+tab"), key.matches("ctrl+y"));
+        if !(forward || back || choose) {
+            return if key.matches("ctrl+n") { Key::Taken } else { Key::Passed };
+        }
+        if !self.asking.as_ref().is_some_and(|asking| asking.armed) {
+            self.arm(app);
+            self.draw_panel(app);
+            return Key::Taken;
+        }
+        if key.kind == KeyEventKind::Repeat {
+            return Key::Taken;
+        }
+        let Self { thread, asking: Some(asking), typed, .. } = self else { return Key::Taken };
+        let Answering::Questions { replies, mark, picked } = &mut asking.answering else { return Key::Taken };
+        let Some(asked) = item(thread, asking.item).and_then(|item| item.questions.as_ref()).map(|asked| &asked.asked)
+        else {
+            return Key::Taken;
+        };
+        let Some(question) = asked.get(replies.len()) else { return Key::Taken };
+        let rows = choice_rows(question);
+        let reply = match rows[*mark] {
+            _ if !choose => {
+                *mark = if back { (*mark + rows.len() - 1) % rows.len() } else { (*mark + 1) % rows.len() };
+                None
+            }
+            Row::Choice(choice) if question.several => {
+                match picked.binary_search(&choice) {
+                    Ok(at) => _ = picked.remove(at),
+                    Err(at) => picked.insert(at, choice),
+                }
+                None
+            }
+            Row::Choice(choice) => Some(Reply::Chose(vec![choice])),
+            Row::Words if typed.trim().is_empty() => None,
+            Row::Words => Some(Reply::Wrote(typed.clone())),
+            Row::Done if picked.is_empty() => None,
+            Row::Done => Some(Reply::Chose(std::mem::take(picked))),
+        };
+        let Some(reply) = reply else {
+            self.draw_panel(app);
+            return Key::Taken;
+        };
+        let words = matches!(reply, Reply::Wrote(_));
+        replies.push(reply);
+        *mark = 0;
+        let sends = (replies.len() == asked.len()).then(|| ClientMessage::Reply {
+            thread: thread.id,
+            item: asking.item,
+            replies: replies.clone(),
+        });
+        // The next question, or the last once it is replied to, which no key acts on any more.
+        self.arm(app);
+        self.draw_panel(app);
+        match (words, sends) {
+            (true, sends) => Key::TakesWords(sends),
+            (false, Some(sends)) => Key::Sends(sends),
+            (false, None) => Key::Taken,
+        }
+    }
+
     /// Cancels an allow begun, if one was.
     pub fn cancel(&mut self, app: &App) {
-        if let Some(asking) = self.asking.as_mut().filter(|asking| asking.ready) {
-            asking.ready = false;
+        if let Some(Asking { answering: Answering::Request { ready }, .. }) = &mut self.asking
+            && *ready
+        {
+            *ready = false;
             self.draw_panel(app);
         }
     }
@@ -503,8 +644,8 @@ impl Conversation {
     }
 }
 
-/// Draws the rows of `item`, as `body` shows it, if it shows as a call or a request, cut to `room`: `open` is the
-/// oldest request still open about it, and `asking` the request that asks, if one does.
+/// Draws the rows of `item`, as `body` shows it, if it shows as a call, a request, or questions, cut to `room`:
+/// `open` is the oldest request still open about it, and `asking` what asks, if anything does.
 fn draw_rows(
     body: &Body,
     app: &App,
@@ -533,24 +674,167 @@ fn draw_rows(
             line.border_color(if asks { theme.warning } else { theme.muted });
             lines.show_request(app, room.saturating_sub(QUOTED), item, asks, theme);
         }
+        Body::Question { line, rows } => {
+            let asks = asking == Some(item.id);
+            line.border_color(if asks { theme.warning } else { theme.muted });
+            rows.set_text(questions_shown(app, room.saturating_sub(QUOTED), item, asks, theme));
+        }
         Body::Plain(_) | Body::Note(_) | Body::Failure(_) | Body::Markdown(..) => {}
     }
 }
 
-/// The permission request that asks, and where the keys that answer it stand.
+/// The permission request or the questions that ask, and where the keys that answer them stand.
 struct Asking {
-    request: ItemId,
-    /// The request's line and how many attachments it has, as the panel shows them. A change to either starts the
-    /// answer keys' moment over.
+    item: ItemId,
+    /// The item's text and how many attachments it has, as the panel shows them. A change to either starts the answer
+    /// keys' moment over.
     shown: (String, usize),
     /// Whether the answer keys act on it: once it has asked, unchanged, for [`ARM_AFTER`] with no answer key pressed.
     armed: bool,
-    /// Whether ctrl+y has been pressed for it, a request to be allowed deliberately, so that enter allows it.
-    ready: bool,
+    answering: Answering,
 }
 
-/// Above the message box, while a request asks, whatever the conversation is scrolled to: the request's line, a
-/// glance at the input it would run with, and the keys that answer it, once they act.
+/// How far the user has come in answering what asks.
+enum Answering {
+    /// A permission request, and whether ctrl+y has been pressed for it, one to be allowed deliberately, so that enter
+    /// allows it.
+    Request { ready: bool },
+    /// Questions: the replies chosen, one to each question before the one shown; the row of the one shown that is
+    /// marked; and the choices picked of it, in order, where it takes several.
+    Questions { replies: Vec<Reply>, mark: usize, picked: Vec<u32> },
+}
+
+/// A row of a question in the panel, which the user marks and chooses: one of its choices, the user's own words, or,
+/// where it takes several choices, the row that replies with those picked.
+#[derive(Clone, Copy)]
+enum Row {
+    Choice(u32),
+    Words,
+    Done,
+}
+
+/// The rows of `question` in the panel, in order.
+fn choice_rows(question: &Question) -> Vec<Row> {
+    let choices = (0..question.choices.len()).filter_map(|choice| u32::try_from(choice).ok()).map(Row::Choice);
+    choices.chain([Row::Words]).chain(question.several.then_some(Row::Done)).collect()
+}
+
+/// The questions of `item`, and of them the one shown: the first without a reply in `replies`, or the last once each
+/// has one.
+fn shown_question<'a>(item: &'a Item, replies: &[Reply]) -> Option<(usize, &'a [Question])> {
+    let asked = &item.questions.as_ref()?.asked;
+    Some((replies.len().min(asked.len().checked_sub(1)?), asked))
+}
+
+/// The line of the question `at` of `asked` in the panel, which says what it asks, and which of them it is if it is
+/// one of several.
+fn question_line(asked: &[Question], at: usize) -> String {
+    let text = printable(&asked[at].text);
+    match asked.len() {
+        1 => format!("? {text}"),
+        count => format!("? {} of {count} · {text}", at + 1),
+    }
+}
+
+/// The rows of `question` in the panel, in rows of `room` columns: `mark`ed, if the keys act, the row they choose;
+/// each choice with its description, and where the question takes several whether it is `picked`; the user's own
+/// words, as `typed` in the message box; and, where it takes several, the row that replies with those picked. Each
+/// row is its mark, then what it chooses and after that what says more of it, from outside, cut at the row's end, so
+/// that what says more gives way first.
+fn choices_shown(
+    app: &App,
+    room: usize,
+    question: &Question,
+    mark: Option<usize>,
+    picked: &[u32],
+    typed: &str,
+    theme: &Theme,
+) -> Vec<Span<'static>> {
+    let mut shown = Vec::new();
+    for (at, kind) in choice_rows(question).into_iter().enumerate() {
+        let marked = mark == Some(at);
+        let pointer = if marked { "›" } else { " " };
+        let (mark, what, more) = match kind {
+            Row::Choice(index) => {
+                let Some(choice) = question.choices.get(index as usize) else { continue };
+                let mark = match (question.several, picked.contains(&index)) {
+                    (false, _) => pointer.to_owned(),
+                    (true, true) => format!("{pointer} ●"),
+                    (true, false) => format!("{pointer} ○"),
+                };
+                (mark, one_line(app, &choice.label), one_line(app, &choice.description))
+            }
+            Row::Words if typed.trim().is_empty() => {
+                (pointer.to_owned(), WORDS.to_owned(), "type them in the message box".to_owned())
+            }
+            Row::Words => (pointer.to_owned(), WORDS.to_owned(), one_line(app, typed)),
+            Row::Done => (pointer.to_owned(), "Done".to_owned(), format!("{} chosen", picked.len())),
+        };
+        let mark = cut_end(app, &mark, room);
+        let words = [what, more].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+        let rest = match room.saturating_sub(columns(app, &mark) + 1) {
+            0 => String::new(),
+            left => format!(" {}", cut_end(app, &words, left)),
+        };
+        if !shown.is_empty() {
+            shown.push("\n".into());
+        }
+        let color = if marked { theme.foreground } else { theme.muted };
+        shown.extend([if marked { mark.fg(theme.warning).bold() } else { mark.fg(color) }, rest.fg(color)]);
+    }
+    shown
+}
+
+/// The row of a question that replies with the user's own words.
+const WORDS: &str = "In your own words";
+
+/// The keys that choose among a question's rows.
+const QUESTION_HINTS: &[&str] = &["tab next", "shift+tab back", "ctrl+y choose"];
+
+/// The questions of `item` in the conversation, in rows of `room` columns: a row for each, asking if `asking`, else
+/// waiting its turn while it is open; and once replied to, each under its question; or, once it has ended
+/// without, that it was not answered.
+fn questions_shown(app: &App, room: usize, item: &Item, asking: bool, theme: &Theme) -> Vec<Span<'static>> {
+    let Some(questions) = &item.questions else { return Vec::new() };
+    let line = |mark: Span<'static>, text: &str, note: &str, muted: bool| {
+        let (mark_shown, rest) = row(app, room, &mark.content, text, note);
+        vec![Span { content: mark_shown.into(), ..mark }, if muted { rest.fg(theme.muted) } else { rest.into() }]
+    };
+    let indent = " ".repeat(GLANCE_INDENT.into());
+    let mut rows = Vec::new();
+    for (at, question) in questions.asked.iter().enumerate() {
+        let reply = questions.replies.as_ref().and_then(|replies| replies.get(at));
+        match (item.state, reply) {
+            (ItemState::Open, _) if asking => {
+                rows.push(line("?".fg(theme.warning).bold(), &question.text, "asking", false));
+            }
+            (ItemState::Open, _) => rows.push(line("?".fg(theme.muted), &question.text, "waits its turn", true)),
+            (_, Some(reply)) => {
+                rows.push(line("Answered:".fg(theme.muted), &question.text, "", true));
+                let words = cut_end(app, &reply_words(app, question, reply), room.saturating_sub(indent.len()));
+                rows.push(vec![format!("{indent}{words}").fg(theme.muted)]);
+            }
+            (_, None) => rows.push(line("Not answered:".fg(theme.muted), &question.text, "", true)),
+        }
+    }
+    let parted: Span<'static> = "\n".into();
+    rows.join(&parted)
+}
+
+/// How `reply` answered `question`, in words: the labels of the choices it chose, or the user's own words.
+fn reply_words(app: &App, question: &Question, reply: &Reply) -> String {
+    match reply {
+        Reply::Chose(chosen) => {
+            let labels = chosen.iter().filter_map(|&choice| question.choices.get(choice as usize));
+            labels.map(|choice| one_line(app, &choice.label)).collect::<Vec<_>>().join(", ")
+        }
+        Reply::Wrote(words) => one_line(app, words),
+    }
+}
+
+/// Above the message box, while a request or questions ask, whatever the conversation is scrolled to: the request's
+/// line, a glance at the input it would run with, and the keys that answer it, once they act; or the line of the
+/// question shown, its choices, and the keys that choose among them.
 struct Panel {
     view: View,
     lines: Lines,
@@ -630,8 +914,8 @@ enum Shown {
 
 /// What a person typed, shown exactly as typed; the turn's own words, why the agent started it by itself or the
 /// daemon's account of an interruption; why a turn failed; agent text and thinking, shown as Markdown, with how much
-/// of the item's text it holds; a tool call; and a permission request about no call the screen shows, set off by a
-/// line that draws the eye while it asks.
+/// of the item's text it holds; a tool call; a permission request about no call the screen shows; and questions to the
+/// user, a row or two each; the last two set off by a line that draws the eye while they ask.
 enum Body {
     Plain(Text),
     Note(Text),
@@ -639,6 +923,7 @@ enum Body {
     Markdown(Markdown, usize),
     Tool(Lines),
     Request { line: View, lines: Lines },
+    Question { line: View, rows: Text },
 }
 
 /// How many lines of each thing a tool returned show under its call, each on one row.
@@ -808,10 +1093,10 @@ fn item(thread: &Thread, id: ItemId) -> Option<&Item> {
     thread.items.iter().rev().find(|item| item.id == id)
 }
 
-/// The permission request of `thread` that asks: the oldest still open, which the keys answer. The others that are
-/// open wait their turn.
+/// The permission request or the questions of `thread` that ask: the oldest of them still open, which the keys
+/// answer. The others that are open wait their turn.
 fn asking(thread: &Thread) -> Option<&Item> {
-    thread.items.iter().find(|item| item.kind == ItemKind::PermissionRequest && item.state == ItemState::Open)
+    thread.items.iter().find(|item| item.kind.asks_the_user() && item.state == ItemState::Open)
 }
 
 /// The oldest permission request of `thread` still open about the call `call`.
@@ -829,13 +1114,15 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::AttachmentAdded { item, .. }
         | ThreadEvent::ItemCompleted { item }
         | ThreadEvent::ItemFailed { item }
-        | ThreadEvent::Answered { item, .. } => Some(*item),
+        | ThreadEvent::Answered { item, .. }
+        | ThreadEvent::Replied { item, .. } => Some(*item),
         ThreadEvent::MessageWaiting { .. }
         | ThreadEvent::TurnStarted { .. }
         | ThreadEvent::Woke { .. }
         | ThreadEvent::TurnCompleted
         | ThreadEvent::ItemStarted { .. }
-        | ThreadEvent::Asked { .. } => None,
+        | ThreadEvent::Asked { .. }
+        | ThreadEvent::Questioned { .. } => None,
     }
 }
 
@@ -1364,10 +1651,278 @@ mod tests {
         }
     }
 
+    fn reply(item: u64, replies: Vec<Reply>) -> ClientMessage {
+        ClientMessage::Reply { thread: THREAD, item: ItemId(item), replies }
+    }
+
+    const CHOOSE: &str = "tab next · shift+tab back · ctrl+y choose";
+
+    /// A question is pinned above the message box: its line, a row for each choice with what it says of it, a row
+    /// for the user's own words, and the keys that choose, the first choice marked. In the conversation it is marked
+    /// as asking, and the keys under the message box are the ones they always are.
+    #[test]
+    fn a_question_is_pinned_above_the_message_box_with_its_choices_and_the_keys_that_choose() {
+        for width in [100, 60] {
+            let (app, _) = questioned(width, 24, vec![library()]);
+
+            let frame = settled(&app);
+
+            let shown = [
+                "? Which library?",
+                "› date-fns · Small and modular",
+                "Luxon · Time zones built in",
+                "In your own words · type them in the message box",
+                CHOOSE,
+            ];
+            assert_eq!(panel(&frame), shown, "{frame}");
+            assert!(frame.contains("? Which library? · asking"), "the question is not marked as asking:\n{frame}");
+            assert!(keys(&frame).starts_with("esc interrupt · ctrl+t threads · enter send"), "{frame}");
+        }
+    }
+
+    /// The keys that choose act only once the question has asked for a moment, and the mark and the keys show only
+    /// then, so that a key meant for something else, pressed as a question comes, chooses nothing; its choices show
+    /// at once, and nothing moves as the keys come.
+    #[test]
+    fn the_keys_that_choose_act_and_show_only_once_the_question_has_asked_for_a_moment() {
+        let (app, sent) = questioned_unarmed(80, 24, vec![library()]);
+        let coming = settled(&app);
+        for key in ["tab", "ctrl+y"] {
+            app.press(key);
+        }
+        let sent_coming = sent.borrow().clone();
+        app.advance(ARM_AFTER);
+        let asking = settled(&app);
+        app.press("tab");
+        app.press("ctrl+y");
+
+        let choices = ["date-fns · Small and modular", "Luxon · Time zones built in"];
+        assert_eq!(panel(&coming), ["? Which library?", choices[0], choices[1], &panel(&asking)[3], ""], "{coming}");
+        assert!(sent_coming.is_empty(), "a key chose for a question that had only just come: {sent_coming:?}");
+        assert_eq!(panel(&asking)[1..3], [format!("› {}", choices[0]), choices[1].to_owned()], "{asking}");
+        assert_eq!(*sent.borrow(), [reply(3, vec![Reply::Chose(vec![1])])]);
+    }
+
+    /// Where a question takes several choices, ctrl+y picks the choice marked, or lets it go, and choosing done
+    /// replies with those picked, in the question's order whatever order they were picked in, once one is.
+    #[test]
+    fn a_question_that_takes_several_picks_each_by_ctrl_y_and_done_replies_with_those_picked() {
+        let (app, sent) = questioned(80, 24, vec![features()]);
+        for key in ["shift+tab", "ctrl+y"] {
+            app.press(key);
+        }
+        let nothing_picked = sent.borrow().clone();
+        // Sync, then Export picked and let go, then Dark mode.
+        for key in ["tab", "tab", "tab", "ctrl+y", "shift+tab", "ctrl+y", "ctrl+y", "shift+tab", "ctrl+y"] {
+            app.press(key);
+        }
+        let picked = settled(&app);
+        for key in ["shift+tab", "ctrl+y"] {
+            app.press(key);
+        }
+
+        assert!(nothing_picked.is_empty(), "done replied with nothing picked: {nothing_picked:?}");
+        let shown = [
+            "? Which features?",
+            "› ● Dark mode · Follows the system",
+            "○ Export · To CSV",
+            "● Sync · Across devices",
+            "In your own words · type them in the message box",
+            "Done · 2 chosen",
+            CHOOSE,
+        ];
+        assert_eq!(panel(&picked), shown, "{picked}");
+        assert_eq!(*sent.borrow(), [reply(3, vec![Reply::Chose(vec![0, 2])])]);
+    }
+
+    /// The user's own words are typed in the message box, which keeps the keyboard, and show in their row as they
+    /// are typed: ctrl+y on that row replies with them and empties the box, while enter sends them as a message, as
+    /// it always does. With nothing typed the row replies with nothing.
+    #[test]
+    fn own_words_typed_in_the_message_box_reply_by_ctrl_y_on_their_row_and_enter_still_sends_a_message() {
+        let (app, sent) = questioned(80, 24, vec![library()]);
+        for key in ["shift+tab", "ctrl+y"] {
+            app.press(key);
+        }
+        let nothing_typed = sent.borrow().clone();
+        app.type_text("Neither, try Temporal");
+        let typed = settled(&app);
+        app.press("ctrl+y");
+        let replied = settled(&app);
+
+        assert!(nothing_typed.is_empty(), "own words replied with nothing typed: {nothing_typed:?}");
+        assert_eq!(panel(&typed)[3], "› In your own words · Neither, try Temporal", "{typed}");
+        assert!(typed.contains("│ Neither, try Temporal"), "the typing did not reach the message box:\n{typed}");
+        assert_eq!(*sent.borrow(), [reply(3, vec![Reply::Wrote("Neither, try Temporal".to_owned())])]);
+        assert!(replied.contains("│ Message the agent"), "the message box still holds the words:\n{replied}");
+
+        let (app, sent) = questioned(80, 24, vec![library()]);
+        app.type_text("Neither");
+        app.press("shift+tab");
+        app.press("enter");
+        assert_eq!(*sent.borrow(), [send("Neither")]);
+    }
+
+    /// Several questions asked together show one at a time, each saying which of them it is. Each reply shows the
+    /// next, whose keys act only once it has shown for a moment, and the last sends the replies to them all; until
+    /// the daemon says they were replied to, the last shows on, and no key acts on it.
+    #[test]
+    fn several_questions_ask_one_at_a_time_and_the_last_reply_sends_them_all() {
+        let (app, sent) = questioned(80, 30, vec![features(), library()]);
+        let first = settled(&app);
+        for key in ["ctrl+y", "shift+tab", "ctrl+y"] {
+            app.press(key);
+        }
+        let second = settled(&app);
+        app.press("ctrl+y");
+        let sent_early = sent.borrow().clone();
+        app.advance(ARM_AFTER);
+        settled(&app);
+        for key in ["tab", "ctrl+y"] {
+            app.press(key);
+        }
+        app.advance(ARM_AFTER);
+        let after = settled(&app);
+        app.press("ctrl+y");
+
+        assert_eq!(panel(&first)[0], "? 1 of 2 · Which features?", "{first}");
+        assert_eq!(panel(&second)[0], "? 2 of 2 · Which library?", "{second}");
+        let acts = |frame: &str| panel(frame).iter().any(|row| row.starts_with('›') || row == CHOOSE);
+        assert!(!acts(&second), "the keys act on the next question at once:\n{second}");
+        assert!(sent_early.is_empty(), "a key chose for the next question at once: {sent_early:?}");
+        assert_eq!(*sent.borrow(), [reply(3, vec![Reply::Chose(vec![0]), Reply::Chose(vec![1])])]);
+        assert_eq!(panel(&after)[0], "? 2 of 2 · Which library?", "{after}");
+        assert!(!acts(&after), "the keys still act on questions replied to:\n{after}");
+    }
+
+    /// Once questions are replied to, the conversation shows each with how it was answered under it, the choices
+    /// chosen or the user's own words; questions that ended without, as the turn's end or an interrupt ends them,
+    /// say that they were not answered; and the panel goes.
+    #[test]
+    fn questions_once_ended_show_how_they_were_answered_or_that_they_were_not() {
+        let (app, _) = questioned(80, 30, vec![features(), library()]);
+        let replies = vec![Reply::Chose(vec![0, 2]), Reply::Wrote("Neither, try\nTemporal".to_owned())];
+        for message in [
+            event(ThreadEvent::Replied { item: ItemId(3), replies }),
+            event(ThreadEvent::Questioned { item: ItemId(4), questions: vec![library()] }),
+            event(ThreadEvent::ItemFailed { item: ItemId(4) }),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+        let frame = settled(&app);
+
+        let order = [
+            "Answered: Which features?",
+            "  Dark mode, Sync",
+            "Answered: Which library?",
+            "  Neither, try Temporal",
+            "Not answered: Which library?",
+        ];
+        assert!(in_order(&frame, &order), "{frame}");
+        assert!(panel(&frame).is_empty(), "the panel still shows:\n{frame}");
+    }
+
+    /// Questions that come while a request asks wait their turn behind it, and ask once it is answered.
+    #[test]
+    fn questions_behind_a_request_wait_their_turn_and_ask_once_it_is_answered() {
+        let (app, sent) = asked();
+        app.proxy().send(event(ThreadEvent::Questioned { item: ItemId(5), questions: vec![library()] })).unwrap();
+        let waits = settled(&app);
+        app.press("ctrl+y");
+        app.proxy().send(event(ThreadEvent::Answered { item: ItemId(4), answer: Answer::Allow })).unwrap();
+        app.advance(ARM_AFTER);
+        let asks = settled(&app);
+        app.press("ctrl+y");
+
+        assert!(waits.contains("? Which library? · waits its turn"), "{waits}");
+        assert_eq!(panel(&waits).last().map(String::as_str), Some(ALLOW), "{waits}");
+        assert_eq!(panel(&asks)[0], "? Which library?", "{asks}");
+        assert_eq!(*sent.borrow(), [answer(4, Answer::Allow), reply(5, vec![Reply::Chose(vec![0])])]);
+    }
+
+    /// Once the daemon cannot be reached, the question still shows, but nothing offers to reply to it, and no key
+    /// does.
+    #[test]
+    fn once_the_daemon_is_gone_a_question_shows_but_no_key_replies_to_it() {
+        let (app, sent) = questioned(80, 24, vec![library()]);
+        app.proxy().send(Disconnected("the daemon closed the connection".to_owned())).unwrap();
+
+        let frame = settled(&app);
+        for key in ["tab", "ctrl+y", "shift+tab", "ctrl+y"] {
+            app.press(key);
+        }
+
+        assert_eq!(panel(&frame), ["? Which library?"], "{frame}");
+        assert!(sent.borrow().is_empty(), "sent {:?} with the daemon gone", sent.borrow());
+    }
+
+    /// On a short terminal a question's choices and the keys that choose among them show whole, or not at all, so
+    /// that no key chooses among choices that do not show.
+    #[test]
+    fn on_a_short_terminal_a_questions_choices_and_keys_show_whole_or_not_at_all() {
+        let (app, _) = questioned(80, 11, vec![features()]);
+        let whole = settled(&app);
+        app.resize(80, 10);
+        let none = settled(&app);
+
+        assert_eq!(panel(&whole).len(), 7, "{whole}");
+        assert_eq!(panel(&none), ["? Which features?"], "{none}");
+    }
+
+    /// On a narrow terminal a question's line wraps, and each row of the panel fits its room, a choice's description
+    /// giving way before its label; and the keys wrap, none lost.
+    #[test]
+    fn on_a_narrow_terminal_each_row_of_a_question_fits_and_a_choice_keeps_its_label() {
+        let (app, _) = questioned(30, 30, vec![features(), library()]);
+
+        let frame = settled(&app);
+
+        let shown = [
+            "? 1 of 2 · Which",
+            "features?",
+            "› ○ Dark mode · Follows…",
+            "○ Export · To CSV",
+            "○ Sync · Across devices",
+            "In your own words · ty…",
+            "Done · 0 chosen",
+            "tab next · shift+tab back",
+            "ctrl+y choose",
+        ];
+        assert_eq!(panel(&frame), shown, "{frame}");
+        assert!(frame.contains("? Which featur… · asking"), "{frame}");
+    }
+
+    /// A question's text, its choices, and the replies, which come from outside, show as a terminal would leave them
+    /// to read, in the panel and in the conversation, as they ask and once they are answered.
+    #[test]
+    fn a_questions_text_and_choices_show_without_the_terminals_codes_wherever_they_show() {
+        let dirty = question(
+            "Which \x1b[31mlibrary\x1b[0m?",
+            &[("date\x1b[1m-fns\x07", "Small\nand \x1b]8;;http://x\x07modular"), ("Luxon", "Zones")],
+            false,
+        );
+        let (app, sent) = questioned(80, 24, vec![dirty]);
+        let asking = settled(&app);
+        app.press("ctrl+y");
+        let replies = match sent.borrow().first() {
+            Some(ClientMessage::Reply { replies, .. }) => replies.clone(),
+            other => panic!("sent {other:?}"),
+        };
+        app.proxy().send(event(ThreadEvent::Replied { item: ItemId(3), replies })).unwrap();
+        let answered = settled(&app);
+
+        assert_eq!(panel(&asking)[..2], ["? Which library?", "› date-fns · Small and modular"], "{asking}");
+        assert!(asking.contains("? Which library? · asking"), "{asking}");
+        assert!(in_order(&answered, &["Answered: Which library?", "  date-fns"]), "{answered}");
+        for frame in [asking, answered] {
+            assert!(!frame.contains(['\x1b', '\x07']), "{frame:?}");
+        }
+    }
+
     /// A client that opens the thread late draws exactly what one that watched every event come draws, a moment after
     /// every event, once the answer keys act for each: whatever became of each request, allowed, denied, withdrawn, or
     /// ended by an interrupt, whether it asked through its call or by itself, deliberate or not, while others wait
-    /// their turn behind it.
+    /// their turn behind it; and of questions, replied to or ended without, asking before requests and behind them.
     #[test]
     fn a_late_client_draws_what_a_watching_client_draws_after_every_event() {
         let item = ItemId;
@@ -1412,12 +1967,18 @@ mod tests {
             ThreadEvent::TextAppended { item: item(13), text: text(" with **notes**.") },
             input(13, "exit 0"),
             ThreadEvent::ItemCompleted { item: item(13) },
+            ThreadEvent::Questioned { item: item(21), questions: vec![features(), library()] },
+            ThreadEvent::Replied { item: item(21), replies: vec![Reply::Chose(vec![0, 2]), Reply::Wrote(text("No"))] },
+            ThreadEvent::Questioned { item: item(22), questions: vec![library()] },
             ThreadEvent::ItemStarted { item: item(14), kind: ItemKind::ToolCall, text: text("Bash sleep 60") },
             asked(15, "Run sleep 60", Some(item(14)), false),
             asked(16, "Write c.txt", None, true),
             input(16, "file_path: c.txt"),
+            ThreadEvent::Questioned { item: item(23), questions: vec![features()] },
+            ThreadEvent::ItemFailed { item: item(22) },
             ThreadEvent::ItemFailed { item: item(15) },
             ThreadEvent::ItemFailed { item: item(16) },
+            ThreadEvent::ItemFailed { item: item(23) },
             ThreadEvent::ItemFailed { item: item(14) },
             ThreadEvent::ItemStarted { item: item(17), kind: ItemKind::Interruption, text: text("You interrupted.") },
             ThreadEvent::ItemCompleted { item: item(17) },
