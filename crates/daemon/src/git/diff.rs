@@ -72,6 +72,11 @@ const SAID: usize = 1024 * 1024;
 /// `git` seven times and reads files besides.
 const DIFF_LIMIT: Duration = Duration::from_secs(10);
 
+/// What is said, after what Git said, of a diff Git could not tell in a repository that may lack what a partial clone
+/// has yet to fetch, which may or may not be why.
+const MAY_LACK: &str = "; the repository is a partial clone, or borrows objects from one, so it may lack what the \
+                        comparison needs, and the daemon fetches nothing for a diff";
+
 /// How much of a file Git looks at, as the daemon does for one Git does not track, to tell whether it is binary: by
 /// whether it holds a zero byte.
 const SNIFFED: usize = 8000;
@@ -328,12 +333,9 @@ impl<'a> Reader<'a> {
         command.envs(numbered(0, &unset_filters(&filters)));
         let tracked = self.run(command, LONGEST).await?;
         if tracked.code != Some(0) && !tracked.cut {
-            return Err(match self.is_partial().await {
-                true => "the repository is a partial clone, or borrows objects from one, and lacks content the \
-                         comparison needs; Null Code fetches nothing for a diff"
-                    .to_owned(),
-                false => refused(&tracked.stderr, "Git cannot tell what changed"),
-            });
+            // Git's words alone do not tell a missing object a clone was promised from one that is lost.
+            let partial = if self.is_partial().await { MAY_LACK } else { "" };
+            return Err(refused(&tracked.stderr, "Git cannot tell what changed") + partial);
         }
         if !self.filters().await?.is_subset(&filters) {
             return Err("the Git settings named a new filter while the daemon read what changed, which Git may have \
