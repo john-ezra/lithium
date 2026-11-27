@@ -750,19 +750,26 @@ const SAME_LABEL: &str = "Two choices of one of these questions have the same la
 const UNREADABLE_REQUEST: &str = "Null Code could not read this request, so it was not put to the user.";
 
 /// The questions the question tool's input asks, as the SDK declares them, or what Claude is told if they cannot be
-/// put to the user: if the input is not of that shape, holds too few or too many of them or of a question's choices,
-/// or names two questions, or two choices of one, alike, which the replies could then not tell apart.
+/// put to the user: if the input is not of that shape, or a question's text or a choice's label is blank, if it holds
+/// too few or too many of them or of a question's choices, or if it names two questions, or two choices of one, by
+/// the same words, which the user could then not tell apart.
 fn asked_questions(input: &serde_json::Value) -> Result<Vec<Question>, &'static str> {
     let QuestionsInput { questions } = QuestionsInput::deserialize(input).map_err(|_| UNREADABLE_QUESTIONS)?;
+    let labels = |asked: &AskedQuestion| asked.options.iter().map(|option| words(&option.label)).collect::<Vec<_>>();
+    let texts: Vec<_> = questions.iter().map(|asked| words(&asked.question)).collect();
+    let blank = |words: &String| words.is_empty();
+    if texts.iter().any(blank) || questions.iter().any(|asked| labels(asked).iter().any(blank)) {
+        return Err(UNREADABLE_QUESTIONS);
+    }
     let within = QUESTIONS_AT_ONCE.contains(&questions.len())
         && questions.iter().all(|asked| CHOICES_OF_EACH.contains(&asked.options.len()));
     if !within {
         return Err(QUESTIONS_OUT_OF_BOUNDS);
     }
-    if !distinct(questions.iter().map(|asked| &asked.question)) {
+    if !distinct(&texts) {
         return Err(SAME_TEXT);
     }
-    if !questions.iter().all(|asked| distinct(asked.options.iter().map(|option| &option.label))) {
+    if !questions.iter().all(|asked| distinct(&labels(asked))) {
         return Err(SAME_LABEL);
     }
     let question = |asked: AskedQuestion| Question {
@@ -778,10 +785,16 @@ fn asked_questions(input: &serde_json::Value) -> Result<Vec<Question>, &'static 
     Ok(questions.into_iter().map(question).collect())
 }
 
+/// The words `text` shows, with the white space around it gone and each run of it within one space, by which two
+/// texts show alike and a blank one shows nothing.
+fn words(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Whether no two of `names` are the same.
-fn distinct<'a>(mut names: impl Iterator<Item = &'a String>) -> bool {
+fn distinct(names: &[String]) -> bool {
     let mut seen = HashSet::new();
-    names.all(|name| seen.insert(name))
+    names.iter().all(|name| seen.insert(name))
 }
 
 /// The refusal of `line`, if it is a permission request that names its id but cannot otherwise be read, so that
@@ -1604,6 +1617,28 @@ mod tests {
         let alike_elsewhere = json!({"questions": [asked("Which?", ["A", "B"]), asked("And?", ["A", "B"])]});
         let steps = read_all(&[asks_questions(3, &alike_elsewhere)]);
         assert!(matches!(steps[..], [Step::Questions { .. }]), "labels alike across questions: {steps:?}");
+    }
+
+    /// Texts and labels are judged by the words they show: two that differ only in white space are alike, as they
+    /// show the same, and a blank one shows nothing to tell its question or choice by, so it cannot be read.
+    #[test]
+    fn texts_and_labels_are_alike_by_their_words_and_blank_ones_cannot_be_read() {
+        let asked = |text: &str, labels: [&str; 2]| json!({"question": text, "options": labels.map(|label| json!({"label": label, "description": "Said"}))});
+        let cases = [
+            (vec![asked("Which?", ["Alpha", "Alpha "])], SAME_LABEL),
+            (vec![asked("Which?", ["New  York", "New\tYork"])], SAME_LABEL),
+            (vec![asked("Which?", ["A", "B"]), asked(" Which?\n", ["A", "B"])], SAME_TEXT),
+            (vec![asked("Which?", ["A", ""])], UNREADABLE_QUESTIONS),
+            (vec![asked("Which?", ["A", " \t "])], UNREADABLE_QUESTIONS),
+            (vec![asked("  ", ["A", "B"])], UNREADABLE_QUESTIONS),
+        ];
+
+        for (questions, why) in cases {
+            let input = json!({ "questions": questions });
+            let steps = read_all(&[asks_questions(3, &input)]);
+
+            assert_eq!(steps, [Step::Refuse { request: 3, why }], "{input}");
+        }
     }
 
     /// A permission request the daemon can name by its id but cannot otherwise read is refused, saying so, so that
