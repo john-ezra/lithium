@@ -141,7 +141,6 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
         let gone = |message: &DaemonMessage| matches!(message, DaemonMessage::Gone { thread } if *thread == running.id);
         let unlisted =
             |message: &DaemonMessage| matches!(message, DaemonMessage::Unlisted { thread } if *thread == running.id);
-        let deleter_read = [deleter_read, read_until(&mut deleter, &[&gone]).await].concat();
         let watcher_read = read_until(&mut watcher, &[&gone, &unlisted]).await;
         // Each asks what it may of the thread once it is gone, as a client that has yet to be told would.
         for client in [&mut deleter, &mut watcher] {
@@ -172,6 +171,49 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
         assert!(matches!(opened, Some(DaemonMessage::Refused { .. })), "the deleted thread was opened: {opened:?}");
     }
     assert_eq!(listed, Vec::<ThreadSummary>::new(), "the deleted thread is still listed");
+}
+
+/// Whether `message` is about `thread`, as anything of a thread's own, or its place in the list, is.
+fn about(message: &DaemonMessage, thread: ThreadId) -> bool {
+    match message {
+        DaemonMessage::Opened { thread: whole } | DaemonMessage::Snapshot { thread: whole } => whole.id == thread,
+        DaemonMessage::Event { thread: id, .. }
+        | DaemonMessage::Unlisted { thread: id }
+        | DaemonMessage::Deleted { thread: id, .. }
+        | DaemonMessage::Gone { thread: id } => *id == thread,
+        DaemonMessage::Listed { thread: summary } => summary.id == thread,
+        DaemonMessage::List { threads, .. } => threads.iter().any(|summary| summary.id == thread),
+        DaemonMessage::Refused { .. } => false,
+    }
+}
+
+/// On the connection that asked, the answer to a deletion comes after everything of the thread, its last event and
+/// its leaving the list, however much of them was waiting to be written, and nothing of the thread comes after it.
+#[test]
+fn nothing_of_a_thread_follows_the_answer_to_its_deletion() {
+    let path = SocketPath::new();
+    let run = Run::start(&path, agents());
+    let (id, read) = run.block_on(async {
+        let (mut client, thread) = Client::with_thread(&path.0, "running", &temp_folder()).await;
+        client.list().await;
+        // Nothing is read until the deletion is answered, so that the turn's events and summaries wait to be written.
+        client.send(ClientMessage::Send { thread: thread.id, text: "Run it".to_owned() }).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut read = delete(&mut client, thread.id).await;
+        while let Ok(message) = tokio::time::timeout(Duration::from_millis(300), client.message()).await {
+            read.push(message.expect("the connection is kept"));
+        }
+        (thread.id, read)
+    });
+    run.stop();
+
+    let deleted = read.iter().position(|message| matches!(message, DaemonMessage::Deleted { .. }));
+    let deleted = deleted.unwrap_or_else(|| panic!("the deletion was not answered: {read:?}"));
+    let after: Vec<_> = read[deleted + 1..].iter().filter(|message| about(message, id)).collect();
+    assert!(after.is_empty(), "the thread was spoken of after its deletion was answered: {after:?}\nin {read:?}");
+    let before = &read[..deleted];
+    assert!(before.contains(&DaemonMessage::Gone { thread: id }), "the thread's end did not come first: {read:?}");
+    assert!(before.contains(&DaemonMessage::Unlisted { thread: id }), "its leaving the list did not: {read:?}");
 }
 
 /// A thread whose agent left something that is not known to have ended is deleted all the same, being off the disk by

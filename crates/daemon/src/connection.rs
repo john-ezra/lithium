@@ -39,12 +39,17 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
     // Dropped with the connection, which stops following its threads.
     let mut followed = JoinSet::new();
     let mut following = HashSet::new();
-    let mut listing = false;
+    // Hands answers to the follower of the list, once the connection follows it, to be passed on after every change
+    // to the list made before them.
+    let mut listing: Option<mpsc::UnboundedSender<DaemonMessage>> = None;
     let mut number = 1;
     // A start under way, which runs on its own, so that a client that leaves cuts nothing short. While one is, the
     // client's next lines wait, so that every answer still comes in the order asked, and what it follows still
     // reaches it.
     let mut starting: Option<JoinHandle<Result<Arc<Thread>, String>>> = None;
+    // A deletion, which runs on its own as a start does, and holds the client's next lines as one does, until its
+    // answer is written.
+    let mut deleting: Option<Deleting> = None;
     loop {
         tokio::select! {
             started = async { starting.as_mut().expect("polled only while a start is under way").await },
@@ -55,7 +60,23 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                 let answer = opened_answer(opened, &mut following, &mut followed, &outbox);
                 writer.write_all(&encode(&answer)).await?;
             }
-            line = lines.next_line(), if starting.is_none() => {
+            deleted = async { deleting.as_mut().and_then(Deleting::under_way).expect("polled while one is").await },
+                if deleting.as_mut().and_then(Deleting::under_way).is_some() =>
+            {
+                match deleted.unwrap_or_else(|_| Err("the daemon failed in deleting the thread".to_owned())) {
+                    Ok(ended) => {
+                        if let Some(asked) = deleting.as_mut() {
+                            asked.stage = Stage::Carried { ended };
+                        }
+                        hand_on(&mut deleting, &following, listing.as_ref(), &mut followed, &outbox);
+                    }
+                    Err(reason) => {
+                        deleting = None;
+                        writer.write_all(&encode(&DaemonMessage::Refused { reason })).await?;
+                    }
+                }
+            }
+            line = lines.next_line(), if starting.is_none() && deleting.is_none() => {
                 let Some(line) = line? else {
                     return Ok(());
                 };
@@ -72,12 +93,13 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                         daemon.open_thread(id).ok_or_else(|| format!("this daemon has no thread {}", id.0))
                     }
                     ClientMessage::List => {
-                        let answer = if listing {
+                        let answer = if listing.is_some() {
                             DaemonMessage::Refused { reason: "this connection already follows the list".to_owned() }
                         } else {
-                            listing = true;
+                            let (passing, passed) = mpsc::unbounded_channel();
+                            listing = Some(passing);
                             let (threads, changes) = daemon.list();
-                            followed.spawn(follow_list(daemon.clone(), changes, outbox.clone()));
+                            followed.spawn(follow_list(daemon.clone(), changes, passed, outbox.clone()));
                             daemon.read_heads();
                             DaemonMessage::List { agents: daemon.agents(), threads }
                         };
@@ -104,11 +126,9 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                         continue;
                     }
                     ClientMessage::Delete { thread } => {
-                        let answer = match daemon.delete(thread).await {
-                            Ok(ended) => DaemonMessage::Deleted { thread, ended },
-                            Err(reason) => DaemonMessage::Refused { reason },
-                        };
-                        writer.write_all(&encode(&answer)).await?;
+                        let daemon = daemon.clone();
+                        let deletion = tokio::spawn(async move { daemon.delete(thread).await });
+                        deleting = Some(Deleting { thread, stage: Stage::UnderWay(deletion) });
                         continue;
                     }
                     ClientMessage::Look { thread: id } => {
@@ -125,13 +145,81 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                 let answer = opened_answer(opened, &mut following, &mut followed, &outbox);
                 writer.write_all(&encode(&answer)).await?;
             }
-            Some(message) = queue.recv() => writer.write_all(&encode(&message)).await?,
+            Some(message) = queue.recv() => {
+                writer.write_all(&encode(&message)).await?;
+                if deleting.as_ref().is_some_and(|deleting| deleting.answered_by(&message)) {
+                    deleting = None;
+                }
+            }
             Some(done) = followed.join_next(), if !followed.is_empty() => {
                 if let Ok(Some(gone)) = done {
                     following.remove(&gone);
+                    hand_on(&mut deleting, &following, listing.as_ref(), &mut followed, &outbox);
                 }
             }
         }
+    }
+}
+
+/// A deletion the client asked for, until its answer is written.
+struct Deleting {
+    thread: ThreadId,
+    stage: Stage,
+}
+
+enum Stage {
+    UnderWay(JoinHandle<Result<bool, String>>),
+    /// Carried out, with whether everything of the thread is known to have ended, and waiting for the thread's end to
+    /// be in the outbox, if the connection follows the thread.
+    Carried {
+        ended: bool,
+    },
+    /// Its answer handed on, and yet to be written.
+    HandedOn,
+}
+
+impl Deleting {
+    fn under_way(&mut self) -> Option<&mut JoinHandle<Result<bool, String>>> {
+        match &mut self.stage {
+            Stage::UnderWay(deletion) => Some(deletion),
+            _ => None,
+        }
+    }
+
+    /// Whether `message`, just written, is the answer to this deletion.
+    fn answered_by(&self, message: &DaemonMessage) -> bool {
+        matches!(
+            (&self.stage, message),
+            (Stage::HandedOn, DaemonMessage::Deleted { thread, .. }) if *thread == self.thread
+        )
+    }
+}
+
+/// Hands on the answer to a deletion carried out once the thread's end is in the outbox, if the connection follows
+/// the thread, so that nothing of the thread is written after the answer: to the follower of the list, if the
+/// connection follows it, which passes it on after the thread's leaving the list, or else to the outbox.
+fn hand_on(
+    deleting: &mut Option<Deleting>,
+    following: &HashSet<ThreadId>,
+    listing: Option<&mpsc::UnboundedSender<DaemonMessage>>,
+    followed: &mut JoinSet<Option<ThreadId>>,
+    outbox: &mpsc::Sender<DaemonMessage>,
+) {
+    let Some(Deleting { thread, stage }) = deleting else { return };
+    let (Stage::Carried { ended }, false) = (&*stage, following.contains(thread)) else { return };
+    let answer = DaemonMessage::Deleted { thread: *thread, ended: *ended };
+    *stage = Stage::HandedOn;
+    // The follower of the list ends only with the daemon's list, after which no change to it can come.
+    let unpassed = match listing {
+        Some(passing) => passing.send(answer).err().map(|unpassed| unpassed.0),
+        None => Some(answer),
+    };
+    if let Some(answer) = unpassed {
+        let outbox = outbox.clone();
+        followed.spawn(async move {
+            let _ = outbox.send(answer).await;
+            None
+        });
     }
 }
 
@@ -198,22 +286,28 @@ async fn follow(
 }
 
 /// Hands each change to the daemon's list to the connection's `outbox`, and the whole list instead of the changes the
-/// connection fell too far behind to receive.
+/// connection fell too far behind to receive, and each answer `passed` to it, after every change made before it was.
 async fn follow_list(
     daemon: Arc<Daemon>,
     mut changes: broadcast::Receiver<ListChange>,
+    mut passed: mpsc::UnboundedReceiver<DaemonMessage>,
     outbox: mpsc::Sender<DaemonMessage>,
 ) -> Option<ThreadId> {
     loop {
-        let message = match changes.recv().await {
-            Ok(ListChange::Listed(thread)) => DaemonMessage::Listed { thread },
-            Ok(ListChange::Unlisted(thread)) => DaemonMessage::Unlisted { thread },
-            Err(RecvError::Lagged(_)) => {
-                let threads;
-                (threads, changes) = daemon.list();
-                DaemonMessage::List { agents: daemon.agents(), threads }
-            }
-            Err(RecvError::Closed) => return None,
+        let message = tokio::select! {
+            // A change made before an answer was passed is ready to be received by then, and so goes first.
+            biased;
+            change = changes.recv() => match change {
+                Ok(ListChange::Listed(thread)) => DaemonMessage::Listed { thread },
+                Ok(ListChange::Unlisted(thread)) => DaemonMessage::Unlisted { thread },
+                Err(RecvError::Lagged(_)) => {
+                    let threads;
+                    (threads, changes) = daemon.list();
+                    DaemonMessage::List { agents: daemon.agents(), threads }
+                }
+                Err(RecvError::Closed) => return None,
+            },
+            Some(answer) = passed.recv() => answer,
         };
         if outbox.send(message).await.is_err() {
             return None;

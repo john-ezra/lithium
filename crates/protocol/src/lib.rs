@@ -31,10 +31,11 @@
 //! Once the thread is gone the daemon answers with [`DaemonMessage::Deleted`], saying whether everything its agent
 //! started is known to have ended, ends the thread for each connection that follows it with [`DaemonMessage::Gone`],
 //! after its last event, and takes it out of the list for each that follows the list with [`DaemonMessage::Unlisted`],
-//! after its last summary. A daemon never gives a deleted thread's id to another thread of the same state, so a client
-//! that still holds it is never shown another conversation under it by that daemon, or by one that comes back on that
-//! state. A daemon on other state numbers its threads by its own count, so an id names a thread only within one
-//! daemon's state.
+//! after its last summary. On the connection that asked, the answer comes after both, where that connection follows the
+//! thread or the list, so nothing of the thread follows it. A daemon never gives a deleted thread's id to another
+//! thread of the same state, so a client that still holds it is never shown another conversation under it by that
+//! daemon, or by one that comes back on that state. A daemon on other state numbers its threads by its own count, so an
+//! id names a thread only within one daemon's state.
 //!
 //! Nothing here opens a socket, so any transport that carries lines can carry the protocol.
 //!
