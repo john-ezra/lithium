@@ -390,8 +390,13 @@ impl ClaudeAgent {
                             continue;
                         }
                         Taking::Another if turn.woke_first() => {
-                            let set_aside = begun.into_iter().flatten().chain([line]);
-                            kept.held = set_aside.chain(std::mem::take(&mut kept.held)).collect();
+                            let set_aside: Vec<String> = begun.into_iter().flatten().chain([line]).collect();
+                            // A notice held with the turn begun is why Claude began it, as one before would be.
+                            kept.notified.extend(set_aside.iter().filter_map(|line| match translate::between(line) {
+                                Between::Notified(why) => Some(why),
+                                _ => None,
+                            }));
+                            kept.held = set_aside.into_iter().chain(std::mem::take(&mut kept.held)).collect();
                             (self.kept, self.handed) = (Some(kept), taking);
                             return Ok(());
                         }
