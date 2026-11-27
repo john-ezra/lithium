@@ -215,7 +215,7 @@ async fn answer(
             next = next(&record, &mut waits) => match next {
                 Some(Next::Message(message)) => Opening::Message(message),
                 Some(Next::Offer) => {
-                    record.offered(agent::offer(agent.as_mut()).await);
+                    record.offered(agent::offer(agent.as_mut(), record.id()).await);
                     continue;
                 }
                 Some(Next::Choose(part, choice)) => {
@@ -344,7 +344,7 @@ struct State {
     handed: Option<ItemId>,
     /// Whether a client has asked what the user may choose, and the agent has yet to be asked.
     offer_wanted: bool,
-    /// Whether the agent has been handed the pick of the model, and of the mode, that waits. A pick waits for the
+    /// Whether the agent has been handed the thread's pick of the model, and of the mode. A pick waits for the
     /// program's word only once it has been; one made while a turn runs waits for the turn to end first.
     picks_handed: [bool; 2],
 }
@@ -669,7 +669,6 @@ impl Record {
     fn restand(state: &mut State, part: Part, now: impl Fn(&Stands) -> bool, stands: Stands) {
         let Some(pick) = state.thread.chosen.of(part).filter(|pick| now(&pick.stands)) else { return };
         let pick = Pick { choice: pick.choice.clone(), stands };
-        state.picks_handed[slot(part)] = false;
         Self::publish_locked(state, ThreadEvent::Picked { part, pick });
     }
 
@@ -708,7 +707,8 @@ impl Record {
     }
 
     /// What is to be asked of the agent, or handed to it, before the next message: the offer a client asked for, and
-    /// then each pick that waits and has yet to be handed over, which is handed over now.
+    /// then each pick that waits, or was taken by an agent before this one, and has yet to be handed to this one, which
+    /// is handed over now.
     fn next_request(&self) -> Option<Next> {
         let mut state = self.lock();
         if std::mem::take(&mut state.offer_wanted) {
@@ -716,7 +716,8 @@ impl Record {
         }
         let waiting = |part: &Part| {
             let pick = state.thread.chosen.of(*part);
-            pick.is_some_and(|pick| pick.stands == Stands::Waiting) && !state.picks_handed[slot(*part)]
+            let holds = |pick: &Pick| matches!(pick.stands, Stands::Waiting | Stands::Taken);
+            pick.is_some_and(holds) && !state.picks_handed[slot(*part)]
         };
         let part = PARTS.into_iter().find(waiting)?;
         let choice = state.thread.chosen.of(part)?.choice.clone();
@@ -737,7 +738,7 @@ impl Record {
     /// Records that a pick that skips permission checks no longer holds, as a program the agent ran has stopped, or,
     /// if `loading`, as the daemon has: one taken, or one handed to the agent, which the program that stopped may have
     /// been started for; and as the daemon loads, one that waits too.
-    fn lapse(&self, loading: bool) {
+    pub(crate) fn lapse(&self, loading: bool) {
         let mut state = self.lock();
         for part in PARTS {
             let handed = loading || state.picks_handed[slot(part)];
@@ -2117,7 +2118,7 @@ mod tests {
             })
         }
 
-        fn offer(&mut self) -> crate::agent::OfferFuture<'_> {
+        fn offer(&mut self, _thread: ThreadId) -> crate::agent::OfferFuture<'_> {
             self.log.lock().unwrap().push("offer".to_owned());
             Box::pin(std::future::ready(choices()))
         }
@@ -2312,6 +2313,31 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), ["choose two"]);
         let file = String::from_utf8(std::fs::read(directory.thread_file(id.0)).unwrap()).unwrap();
         assert_eq!(file.matches(r#""type":"lapsed""#).count(), 1, "{file}");
+    }
+
+    /// A choice taken before the daemon stopped is handed to the agent the thread is loaded with, once, for the next
+    /// program to start on, and still stands as taken; one that waited and skipped checks has lapsed, and is not.
+    #[tokio::test]
+    async fn a_thread_loaded_again_hands_over_once_what_was_taken() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let record = Record::open(store.create("test", "/", None).unwrap(), unlisted());
+        record.publish(picked(Part::Model, choosable("one", false), Stands::Taken));
+        record.publish(picked(Part::Mode, choosable("skips", true), Stands::Waiting));
+        let id = record.id();
+        drop(record);
+
+        let (thread, gate, _stops, log) = choosing(&store, store.resume(store.load(id).unwrap()), None);
+        let mut events = thread.events().unwrap();
+        thread.send("After".to_owned());
+        gate.notify_one();
+        let ended = async { while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {} };
+        tokio::time::timeout(Duration::from_secs(5), ended).await.expect("the turn never ended");
+
+        assert_eq!(*log.lock().unwrap(), ["choose one", r#"turn Message("After")"#]);
+        let chosen = thread.subscribe().unwrap().0.chosen;
+        assert_eq!(chosen.model.map(|pick| pick.stands), Some(Stands::Taken));
+        assert_eq!(chosen.mode.map(|pick| pick.stands), Some(Stands::Lapsed));
     }
 
     /// An agent that offers nothing to choose says so, as Codex and Antigravity do for now.

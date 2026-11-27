@@ -47,9 +47,9 @@ pub trait Agent: Send + 'static {
         Box::pin(std::future::pending())
     }
 
-    /// What the user may choose for the agent to run on now, as its provider's program lists it, asked between turns
-    /// because a client asked. By default an agent offers nothing.
-    fn offer(&mut self) -> OfferFuture<'_> {
+    /// What the user may choose for the agent of `thread` to run on now, as its provider's program lists it, asked
+    /// between turns because a client asked. By default an agent offers nothing.
+    fn offer(&mut self, _thread: ThreadId) -> OfferFuture<'_> {
         Box::pin(std::future::ready(Offer::Unavailable { reason: NOT_OFFERED.to_owned() }))
     }
 
@@ -58,9 +58,10 @@ pub trait Agent: Send + 'static {
     /// come; until then the choice waits. A program that refuses it says why through `settling`. A choice that
     /// [skips permission checks](Choosable::skips_checks) must last no longer than the program that takes it, which
     /// nothing but such a choice may start in it, and the agent must say when that program stops, by
-    /// [`Self::wake`]. It is called again, with no program running, for each choice that still waits as the daemon
-    /// loads the thread, but for one that skips checks, which has lapsed then; the agent must ask its provider nothing
-    /// then, as the daemon asks nothing as it starts.
+    /// [`Self::wake`], or by [`Turn::program_stopped`] if a turn finds it stopped first. It is called again, with no
+    /// program running, for each choice that waits or was taken as the daemon loads the thread, but for one that skips
+    /// checks, which has lapsed then; the agent must ask its provider nothing then, as the daemon asks nothing as it
+    /// starts.
     fn choose<'a>(&'a mut self, _part: Part, _choice: &'a Choosable, settling: &'a mut Settling) -> ChooseFuture<'a> {
         settling.refuse(NOT_OFFERED.to_owned());
         Box::pin(std::future::ready(()))
@@ -147,8 +148,8 @@ pub(crate) async fn wake(agent: &mut dyn Agent) -> Option<Woke> {
 }
 
 /// What `agent` offers, or why it offers nothing, as when it panicked.
-pub(crate) async fn offer(agent: &mut dyn Agent) -> Offer {
-    caught(move || agent.offer()).await.unwrap_or_else(|panic| Offer::Unavailable { reason: panicked(panic).0 })
+pub(crate) async fn offer(agent: &mut dyn Agent, thread: ThreadId) -> Offer {
+    caught(move || agent.offer(thread)).await.unwrap_or_else(|panic| Offer::Unavailable { reason: panicked(panic).0 })
 }
 
 /// Hands `choice` of the `part` to `agent`, refusing it if the agent panics.
@@ -210,6 +211,11 @@ impl Settling {
     /// Keeps `kept` for the thread's agent, as [`Turn::keep`] does.
     pub fn keep(&mut self, kept: &str) {
         self.record.keep(kept);
+    }
+
+    /// The thread the choice is of.
+    pub fn thread(&self) -> ThreadId {
+        self.record.id()
     }
 
     /// Why the agent's program refused the choice, if it did.
@@ -417,6 +423,12 @@ impl Turn {
     /// hands the last value kept to the agent's constructor.
     pub fn keep(&mut self, kept: &str) {
         self.record.keep(kept);
+    }
+
+    /// A program the agent ran before this turn has stopped, as the turn found, before the thread heard of it from
+    /// [`Agent::wake`]: what that program alone held has gone with it, as [`Woke::Ended`] says.
+    pub fn program_stopped(&mut self) {
+        self.record.lapse(false);
     }
 
     /// The agent's program says what the agent runs on now, in the thread's words: the thread keeps each setting it

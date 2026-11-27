@@ -2,7 +2,7 @@
 //! changes to a turn they stand for. It depends on nothing but the lines, so a recorded session replays exactly.
 
 use nullcode_protocol::{
-    Choice, DecodeError, ItemKind, Limit, Models, Question, Reply, Setting, Settings, Used, Window, decode,
+    Choice, Choosable, DecodeError, ItemKind, Limit, Models, Question, Reply, Setting, Settings, Used, Window, decode,
 };
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
@@ -68,8 +68,12 @@ pub enum Step {
     },
     /// The session's identifier, by which a later adapter resumes it.
     Session(String),
-    /// What Claude Code says the turn runs on, as far as it says it.
-    Settings(Settings),
+    /// What Claude Code says the turn runs on, as far as it says it, in the thread's words, and the permission mode as
+    /// Claude Code names it, by which a later adapter is started in it.
+    Settings {
+        said: Settings,
+        mode: Option<String>,
+    },
     /// What Claude Code says, unasked, of the user's usage limits on the account, a window at a time.
     Limits(Vec<Limit>),
     /// Claude ended the turn, successfully or with the reason it failed, in words for the user. The adapter is
@@ -157,6 +161,9 @@ const NOTHING: &[&str] = &[
     "command_lifecycle",
     "active_goal",
     "autocompact_state",
+    // The adapter's answers to the daemon's calls, which the call reads, and which are otherwise late.
+    "call_result",
+    "call_error",
 ];
 
 /// The subtypes of the SDK's system messages that change nothing in the conversation. A task's start, progress,
@@ -475,6 +482,22 @@ impl Shown {
     }
 }
 
+/// The adapter's answer to the daemon's call `id`, if `line` is one: what the call came to, or what the SDK said
+/// as it refused it.
+pub fn answer(line: &str, id: u64) -> Option<Result<serde_json::Value, String>> {
+    #[derive(Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum Answer {
+        CallResult { id: u64, result: serde_json::Value },
+        CallError { id: u64, message: String },
+    }
+    match serde_json::from_str(line).ok()? {
+        Answer::CallResult { id: answered, result } if answered == id => Some(Ok(result)),
+        Answer::CallError { id: answered, message } if answered == id => Some(Err(message)),
+        _ => None,
+    }
+}
+
 /// Whether `line` is the adapter's report of its own failure, whatever turn it falls in.
 pub fn reports_failure(line: &str) -> bool {
     matches!(decode(line), Ok(Message::AdapterError { .. }))
@@ -536,12 +559,13 @@ impl Translator {
                 if let Some(session) = session_id {
                     steps.push(Step::Session(session));
                 }
-                let settings = Settings {
+                let said = Settings {
                     model: model.and_then(Setting::new),
-                    mode: permission_mode.map(mode_words).and_then(Setting::new),
+                    mode: permission_mode.clone().map(mode_words).and_then(Setting::new),
                 };
-                if settings != Settings::default() {
-                    steps.push(Step::Settings(settings));
+                if said != Settings::default() {
+                    let mode = said.mode.as_ref().and(permission_mode);
+                    steps.push(Step::Settings { said, mode });
                 }
                 if let Err(why) = followed(claude_code_version.as_deref()) {
                     steps.push(Step::Unfollowable(why));
@@ -549,8 +573,9 @@ impl Translator {
             }
             // As when Claude leaves plan mode in the middle of a turn.
             Message::System { subtype, permission_mode: Some(mode), .. } if subtype == "status" => {
-                if let Some(mode) = Setting::new(mode_words(mode)) {
-                    steps.push(Step::Settings(Settings { model: None, mode: Some(mode) }));
+                if let Some(words) = Setting::new(mode_words(mode.clone())) {
+                    let said = Settings { model: None, mode: Some(words) };
+                    steps.push(Step::Settings { said, mode: Some(mode) });
                 }
             }
             Message::StreamEvent { event, parent_tool_use_id: None } => self.stream(event, &mut steps),
@@ -966,7 +991,7 @@ fn asked_questions(input: &serde_json::Value) -> Result<Vec<Question>, &'static 
 
 /// The words `text` shows, with the white space around it gone and each run of it within one space, by which two
 /// texts show alike and a blank one shows nothing.
-fn words(text: &str) -> String {
+pub(crate) fn words(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -1085,18 +1110,71 @@ impl RateLimitInfo {
     }
 }
 
+/// The permission modes the Agent SDK declares, in the order it declares them: as Claude Code names each, in words for
+/// the user, and as the SDK describes it.
+const MODES: [(&str, &str, &str); 6] = [
+    ("default", "default", "Standard permission behavior, prompts for dangerous operations"),
+    ("acceptEdits", "accept edits", "Auto-accept file edit operations"),
+    ("bypassPermissions", "bypass permissions", "Bypass all permission checks"),
+    ("plan", "plan", "Planning mode, no execution of tools"),
+    ("dontAsk", "don't ask", "Don't prompt for permissions, deny if not pre-approved"),
+    ("auto", "auto", "A model classifier approves or denies each call, prompting when it cannot decide"),
+];
+
+/// The permission mode that skips Claude Code's permission checks, which a query starts in only with leave to.
+pub const SKIPPING: &str = "bypassPermissions";
+
 /// A permission mode Claude Code names, in words for the user. One the SDK does not declare is shown as named.
-fn mode_words(mode: String) -> String {
-    let words = match mode.as_str() {
-        "default" => "default",
-        "acceptEdits" => "accept edits",
-        "bypassPermissions" => "bypass permissions",
-        "plan" => "plan",
-        "dontAsk" => "don't ask",
-        "auto" => "auto",
-        _ => return mode,
+pub(crate) fn mode_words(mode: String) -> String {
+    match MODES.iter().find(|(named, ..)| *named == mode) {
+        Some((_, words, _)) => (*words).to_owned(),
+        None => mode,
+    }
+}
+
+/// The permission modes the user may choose, every one the SDK declares, since it lists none.
+pub fn modes() -> Vec<Choosable> {
+    let mode = |(id, words, description): &(&str, &str, &str)| Choosable {
+        id: (*id).to_owned(),
+        name: (*words).to_owned(),
+        description: (*description).to_owned(),
+        skips_checks: *id == SKIPPING,
+        said_as: None,
     };
-    words.to_owned()
+    MODES.iter().map(mode).collect()
+}
+
+/// The fields of each model the SDK lists that the daemon reads, which are all the adapter passes on.
+pub const MODEL_FIELDS: [&str; 4] = ["value", "displayName", "description", "resolvedModel"];
+
+/// The models the SDK listed, as `listed`, the adapter's answer, holds them, under their names, each to be chosen by
+/// the name the SDK sets it by, or `None` if it holds no list. One the SDK gives no name to is passed over.
+pub fn models(listed: serde_json::Value) -> Option<Vec<Choosable>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Listed {
+        #[serde(default, deserialize_with = "lenient")]
+        value: Option<String>,
+        #[serde(default, deserialize_with = "lenient")]
+        display_name: Option<String>,
+        #[serde(default, deserialize_with = "lenient")]
+        description: Option<String>,
+        #[serde(default, deserialize_with = "lenient")]
+        resolved_model: Option<String>,
+    }
+    let listed: Vec<Listed> = serde_json::from_value(listed).ok()?;
+    let model = |model: Listed| {
+        let id = model.value.filter(|value| !value.trim().is_empty())?;
+        let name = model.display_name.map(|name| words(&name)).filter(|name| !name.is_empty());
+        Some(Choosable {
+            name: name.unwrap_or_else(|| id.clone()),
+            description: model.description.map(|description| words(&description)).unwrap_or_default(),
+            skips_checks: false,
+            said_as: model.resolved_model.filter(|model| !model.trim().is_empty()),
+            id,
+        })
+    };
+    Some(listed.into_iter().filter_map(model).collect())
 }
 
 /// A value of the shape `T`, or else `None`, as for a value that is missing.
@@ -1440,6 +1518,35 @@ mod tests {
         );
     }
 
+    /// Each model the SDK lists is offered under its name, with its words cleaned, and chosen by the value the SDK
+    /// sets it by: one with no value is passed over, one with no name is named by its value, and a field of the wrong
+    /// shape is as one missing. An answer that is no list offers nothing.
+    #[test]
+    fn the_models_the_sdk_lists_are_offered_under_their_names_and_chosen_by_their_values() {
+        let listed = json!([
+            {"value": "default", "displayName": " Default\n(recommended) ", "description": "Opus 5", "resolvedModel": "claude-opus-5"},
+            {"value": " ", "displayName": "No value"},
+            {"displayName": "Missing value"},
+            {"value": "haiku", "displayName": "", "description": 7, "resolvedModel": ""},
+        ]);
+
+        let model = |id: &str, name: &str, description: &str, said_as: Option<&str>| Choosable {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            description: description.to_owned(),
+            skips_checks: false,
+            said_as: said_as.map(str::to_owned),
+        };
+        assert_eq!(
+            models(listed),
+            Some(vec![
+                model("default", "Default (recommended)", "Opus 5", Some("claude-opus-5")),
+                model("haiku", "haiku", "", None),
+            ])
+        );
+        assert_eq!(models(json!({"value": "default"})), None);
+    }
+
     /// The mode is said in words for the user, and one the SDK does not declare as Claude Code names it; `init` that
     /// says neither model nor mode says nothing of them; and `status` says the mode when it changes.
     #[test]
@@ -1459,19 +1566,20 @@ mod tests {
             json!({"type": "system", "subtype": "status", "status": "requesting", "permissionMode": ""}),
         ]);
 
-        let said = |model: Option<&str>, mode: Option<&str>| {
-            Step::Settings(Settings { model: model.and_then(Setting::new), mode: mode.and_then(Setting::new) })
+        let said = |model: Option<&str>, (mode, named): (Option<&str>, Option<&str>)| Step::Settings {
+            said: Settings { model: model.and_then(Setting::new), mode: mode.and_then(Setting::new) },
+            mode: named.map(str::to_owned),
         };
         assert_eq!(
             steps,
             [
-                said(Some("model one"), Some("accept edits")),
-                said(None, Some("bypass permissions")),
-                said(Some("model two"), Some("don't ask")),
-                said(Some("model two"), Some("somethingNew")),
-                said(Some("model three"), None),
-                said(None, Some("plan")),
-                said(None, Some("plan")),
+                said(Some("model one"), (Some("accept edits"), Some("acceptEdits"))),
+                said(None, (Some("bypass permissions"), Some("bypassPermissions"))),
+                said(Some("model two"), (Some("don't ask"), Some("dontAsk"))),
+                said(Some("model two"), (Some("somethingNew"), Some("somethingNew"))),
+                said(Some("model three"), (None, None)),
+                said(None, (Some("plan"), Some("plan"))),
+                said(None, (Some("plan"), Some("plan"))),
             ]
         );
     }

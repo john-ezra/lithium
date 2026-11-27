@@ -5,8 +5,8 @@
 // {"type":"set_model","id":...,"model":...,"fields":...}, or {"type":"set_permission_mode","id":...,"mode":...,
 // "fields":...}, which the adapter answers with {"type":"call_result","id":...,"result":...}, holding only the fields
 // named of what the SDK answered, or with {"type":"call_error","id":...,"message":...}; or else a user message for its
-// prompt. Every message the SDK yields goes
-// to stdout whole, one line each, and when the query ends, the adapter exits. Each time the SDK asks permission, the
+// prompt. Every message the SDK yields goes to stdout whole, one line each, and when the query ends, the adapter
+// exits. Each time the SDK asks permission, the
 // adapter writes {"type":"permission_request","id":...,"tool_name":...,"input":...,"options":...}, with what the
 // callback was given but its signal, and returns the result the daemon answers with; if the SDK withdraws the
 // request first, the adapter writes {"type":"permission_withdrawn","id":...}. A failure of the
