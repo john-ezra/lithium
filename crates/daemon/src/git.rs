@@ -81,7 +81,8 @@ const FOLDER_NAME_LIMIT: usize = 64;
 /// how to find a repository (`GIT_CEILING_DIRECTORIES`, `GIT_DISCOVERY_ACROSS_FILESYSTEM`), how to read objects
 /// (`GIT_NO_REPLACE_OBJECTS`, `GIT_REPLACE_REF_BASE`), how to make a new repository, which the daemon never does,
 /// and settings given in the environment (`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`), which the daemon's own
-/// outrank as they do his file's; but for those [`PATHSPEC_VARIABLES`] names, and those the daemon replaces.
+/// outrank as they do his file's; but for those the daemon takes out besides, which [`PATHSPEC_VARIABLES`],
+/// [`WORKINGS`], and [`ASKS_WITH`] name, and those it replaces.
 const REPOSITORY_VARIABLES: [&str; 14] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -669,7 +670,8 @@ impl Git {
     }
 
     /// `git`, to run in `folder` for `purpose` with `args`, in the daemon's environment but for the variables that
-    /// name a repository or say how to read a pathspec, and as this module says Git may run for Null Code.
+    /// name a repository, say how to read a pathspec, turn on a trace, or name a program to ask with, and as this
+    /// module says Git may run for Null Code.
     fn command(&self, folder: &Path, purpose: Purpose, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Command {
         self.command_given(folder, purpose, &[], args)
     }
