@@ -129,9 +129,9 @@ impl Conversation {
         }
     }
 
-    /// Takes it that the daemon cannot be reached any more.
-    pub fn lose_daemon(&mut self, app: &App) {
-        self.reachable = false;
+    /// Takes it that the daemon can be asked about the thread, or that it cannot.
+    pub fn set_reachable(&mut self, app: &App, reachable: bool) {
+        self.reachable = reachable;
         self.cancel(app);
         self.draw_panel(app);
     }
@@ -1126,7 +1126,6 @@ fn quote(app: &App, color: Color, child: &impl Widget) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::link::Disconnected;
     use crate::testing::*;
     use nullcode_protocol::{ContentHash, DaemonMessage};
 
@@ -1584,7 +1583,7 @@ mod tests {
     #[test]
     fn once_the_daemon_is_gone_the_keys_offer_no_send_interrupt_or_answer() {
         let (app, sent) = asked();
-        app.proxy().send(Disconnected("the daemon closed the connection".to_owned())).unwrap();
+        app.proxy().send(dropped()).unwrap();
 
         let frame = settled(&app);
         for key in ["ctrl+y", "ctrl+n", "escape"] {
@@ -2014,7 +2013,7 @@ mod tests {
     #[test]
     fn once_the_daemon_is_gone_a_question_shows_but_no_key_replies_to_it() {
         let (app, sent) = questioned(80, 24, vec![library()]);
-        app.proxy().send(Disconnected("the daemon closed the connection".to_owned())).unwrap();
+        app.proxy().send(dropped()).unwrap();
 
         let frame = settled(&app);
         for key in ["tab", "ctrl+y", "shift+tab", "ctrl+y"] {
