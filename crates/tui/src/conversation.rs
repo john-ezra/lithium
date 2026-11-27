@@ -327,7 +327,7 @@ impl Conversation {
                 Body::Request { line, lines }
             }
             ItemKind::Question => {
-                // Each row cut to fit before it is shown.
+                // Broken into rows that fit before it is shown.
                 let rows = Text::new(app, "").wrap(WrapMode::None);
                 let line = quote(app, theme.warning, &rows);
                 column.add(&line);
@@ -394,6 +394,8 @@ impl Conversation {
             }
             *attached = item.attachments.len();
         }
+        // The conversation's gap parts only the items that show, so one with nothing to show must take no place.
+        column.visible(body.shows(item));
     }
 
     /// Follows what asks as it changes: draws what stopped asking and what started, and the panel, and whenever what
@@ -780,34 +782,55 @@ const WORDS: &str = "In your own words";
 /// The keys that choose among a question's rows.
 const QUESTION_HINTS: &[&str] = &["tab next", "shift+tab back", "ctrl+y choose"];
 
-/// The questions of `item` in the conversation, in rows of `room` columns: each replied to with its reply under it,
-/// and while they are open, the others asking if `asking`, else waiting their turn; or, once they ended without a
-/// reply to each, that none was answered, since the agent then had none of the replies.
+/// The questions of `item` in the conversation, in rows of `room` columns, each whole, since it is something the
+/// user reads: its mark, then its text, as [`one_line`] makes it, broken into rows as [`wrapped`] breaks them, and
+/// [`noted`] with where it stands. Each replied to says so, its reply under it, every row of that indented, so that it
+/// reads apart from the question's own rows; while they are open, the others are asking if `asking`, else waiting
+/// their turn; and once they ended without a reply to each, each says it was not answered, since the agent then had
+/// none of the replies.
 fn questions_shown(app: &App, room: usize, item: &Item, asking: bool, theme: &Theme) -> Vec<Span<'static>> {
     let Some(questions) = &item.questions else { return Vec::new() };
-    let line = |mark: Span<'static>, text: &str, note: &str, muted: bool| {
-        let (mark_shown, rest) = row(app, room, &mark.content, text, note);
-        vec![Span { content: mark_shown.into(), ..mark }, if muted { rest.fg(theme.muted) } else { rest.into() }]
-    };
     let indent = " ".repeat(GLANCE_INDENT.into());
-    let mut rows = Vec::new();
+    let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
     for (at, question) in questions.asked.iter().enumerate() {
         let reply = questions.replies.get(at).filter(|_| item.state != ItemState::Failed);
-        match (item.state, reply) {
-            (_, Some(reply)) => {
-                rows.push(line("Answered:".fg(theme.muted), &question.text, "", true));
-                let words = cut_end(app, &reply_words(app, question, reply), room.saturating_sub(indent.len()));
-                rows.push(vec![format!("{indent}{words}").fg(theme.muted)]);
-            }
-            (ItemState::Open, None) if asking => {
-                rows.push(line("?".fg(theme.warning).bold(), &question.text, "asking", false));
-            }
-            (ItemState::Open, None) => rows.push(line("?".fg(theme.muted), &question.text, "waits its turn", true)),
-            (_, None) => rows.push(line("Not answered:".fg(theme.muted), &question.text, "", true)),
+        let (mark, note, muted) = match (item.state, reply) {
+            (_, Some(_)) => ("Answered:".fg(theme.muted), "", true),
+            (ItemState::Open, None) if asking => ("?".fg(theme.warning).bold(), "asking", false),
+            (ItemState::Open, None) => ("?".fg(theme.muted), "waits its turn", true),
+            (_, None) => ("Not answered:".fg(theme.muted), "", true),
+        };
+        let paint = |text: String| if muted { text.fg(theme.muted) } else { text.into() };
+        let text = format!("{} {}", mark.content, one_line(app, &question.text));
+        let mut lines = noted(app, wrapped(app, &text, room), note, room).into_iter();
+        // A mark too long for the room is broken as the text is, and then shows in the text's colour, which it has
+        // in every state but asking, whose mark is one column wide.
+        rows.extend(lines.next().map(|first| match first.strip_prefix(mark.content.as_ref()) {
+            Some(rest) => vec![mark.clone(), paint(rest.to_owned())],
+            None => vec![paint(first)],
+        }));
+        rows.extend(lines.map(|line| vec![paint(line)]));
+        if let Some(reply) = reply {
+            let words = wrapped(app, &reply_words(app, question, reply), room.saturating_sub(indent.len()));
+            rows.extend(words.into_iter().map(|line| vec![format!("{indent}{line}").fg(theme.muted)]));
         }
     }
     let parted: Span<'static> = "\n".into();
     rows.join(&parted)
+}
+
+/// `lines`, in rows of `room` columns, with `note`, words of the screen's own, after the last of them, set off by
+/// ` · `, if it fits there, else in a row of its own, cut at its end if even that is too short for it, so that the
+/// note is never broken across rows.
+fn noted(app: &App, mut lines: Vec<String>, note: &str, room: usize) -> Vec<String> {
+    let Some(last) = lines.last_mut().filter(|_| !note.is_empty()) else { return lines };
+    let after = format!("{last} · {note}");
+    if columns(app, &after) <= room {
+        *last = after;
+    } else {
+        lines.push(cut_end(app, &format!("· {note}"), room));
+    }
+    lines
 }
 
 /// How `reply` answered `question`, in words: the labels of the choices it chose, or the user's own words.
@@ -904,7 +927,7 @@ enum Shown {
 /// What a person typed, shown exactly as typed; the turn's own words, why the agent started it by itself or the
 /// daemon's account of an interruption; why a turn failed; agent text and thinking, shown as Markdown, with how much
 /// of the item's text it holds; a tool call; a permission request about no call the screen shows; and questions to the
-/// user, a row or two each; the last two set off by a line that draws the eye while they ask.
+/// user, each whole with its reply under it; the last two set off by a line that draws the eye while they ask.
 enum Body {
     Plain(Text),
     Note(Text),
@@ -913,6 +936,23 @@ enum Body {
     Tool(Lines),
     Request { line: View, lines: Lines },
     Question { line: View, rows: Text },
+}
+
+impl Body {
+    /// Whether `item`, shown this way, shows anything: agent text or thinking shows nothing until some of its text
+    /// that is not white space, which Markdown draws as nothing, or an attachment comes, which it may never, as when
+    /// its turn fails first; every other way of showing an item draws at least a row of its own.
+    fn shows(&self, item: &Item) -> bool {
+        match self {
+            Body::Markdown(..) => !item.text.trim().is_empty() || !item.attachments.is_empty(),
+            Body::Plain(_)
+            | Body::Note(_)
+            | Body::Failure(_)
+            | Body::Tool(_)
+            | Body::Request { .. }
+            | Body::Question { .. } => true,
+        }
+    }
 }
 
 /// How many lines of each thing a tool returned show under its call, each on one row.
@@ -1913,7 +1953,8 @@ mod tests {
             "ctrl+y choose",
         ];
         assert_eq!(panel(&narrow), shown, "{narrow}");
-        assert!(narrow.contains("? Which featur… · asking"), "{narrow}");
+        let whole = ["┃ ? Which features?", "┃ · asking"];
+        assert!(rows(&narrow).windows(2).any(|pair| pair == whole), "{narrow}");
         assert_eq!(panel(&wide)[2], "› ● Export · To CSV", "{wide}");
         assert_eq!(panel(&wide)[4], "In your own words · type them in the message box", "{wide}");
         assert_eq!(*sent.borrow(), [reply(3, 0, Reply::Chose(vec![1]))]);
@@ -1991,6 +2032,64 @@ mod tests {
         assert!(panel(&frame).is_empty(), "the panel still shows:\n{frame}");
     }
 
+    const LONG_QUESTION: &str = "Which of these two colors do you prefer for the header of the settings page, given that \
+                                 the background is dark and the accent is already blue?";
+
+    const LONG_WORDS: &str = "Neither of them, to be honest: keep the header the same grey as the sidebar, so that the \
+                              page reads as one surface and the accent is left for the buttons alone.";
+
+    fn long_question() -> Question {
+        question(LONG_QUESTION, &[("Blue", "Matches the accent"), ("Grey", "Matches the sidebar")], false)
+    }
+
+    /// The words the conversation shows, above the panel and the message box: its rows without the line down a
+    /// quote's left side, each parted from the next by a space, as they read.
+    fn conversation_words(frame: &str) -> String {
+        let rows: Vec<&str> = frame.lines().collect();
+        let top = rows.iter().rposition(|row| row.trim_start().starts_with('╭')).expect(frame);
+        let above = &rows[..top - panel(frame).len()];
+        let words = above.iter().flat_map(|row| row.trim_start().trim_start_matches('┃').split_whitespace());
+        words.collect::<Vec<_>>().join(" ")
+    }
+
+    /// A question is something the user reads, so in the conversation its whole text shows, wrapped to the width,
+    /// as it asks, as it waits its turn, once answered, and once ended without an answer, its state still at either
+    /// end of it; and a reply under it, the user's own words among them, shows whole in the same way.
+    #[test]
+    fn a_long_question_and_its_reply_show_whole_in_the_conversation_in_each_state() {
+        for width in [100, 60] {
+            let (app, _) = questioned(width, 40, vec![long_question()]);
+            let asking = settled(&app);
+            app.proxy().send(replied(3, Reply::Chose(vec![1]))).unwrap();
+            let chose = settled(&app);
+
+            let (app, _) = questioned(width, 40, vec![long_question()]);
+            app.proxy().send(replied(3, Reply::Wrote(LONG_WORDS.to_owned()))).unwrap();
+            let wrote = settled(&app);
+
+            let (app, _) = questioned(width, 40, vec![long_question()]);
+            app.proxy().send(event(ThreadEvent::ItemFailed { item: ItemId(3) })).unwrap();
+            let ended = settled(&app);
+
+            let (app, _) = questioned(width, 40, vec![library()]);
+            let behind = ThreadEvent::Questioned { item: ItemId(4), questions: vec![long_question()] };
+            app.proxy().send(event(behind)).unwrap();
+            let waits = settled(&app);
+
+            for (frame, shown) in [
+                (asking, format!("? {LONG_QUESTION} · asking")),
+                (chose, format!("Answered: {LONG_QUESTION} Grey")),
+                (wrote, format!("Answered: {LONG_QUESTION} {LONG_WORDS}")),
+                (ended, format!("Not answered: {LONG_QUESTION}")),
+                (waits, format!("? {LONG_QUESTION} · waits its turn")),
+            ] {
+                let words = conversation_words(&frame);
+                assert!(words.contains(&shown), "at {width} columns, not {shown:?}:\n{frame}");
+                assert!(!words.contains('…'), "at {width} columns, cut:\n{frame}");
+            }
+        }
+    }
+
     /// Questions that come while a request asks wait their turn behind it, and ask once it is answered.
     #[test]
     fn questions_behind_a_request_wait_their_turn_and_ask_once_it_is_answered() {
@@ -2039,7 +2138,8 @@ mod tests {
     }
 
     /// On a narrow terminal a question's line wraps, and each row of the panel fits its room, a choice's description
-    /// giving way before its label; and the keys wrap, none lost.
+    /// giving way before its label; and the keys wrap, none lost. In the conversation the question shows whole, and
+    /// where it stands takes a row of its own once there is no room for it after the question's last word.
     #[test]
     fn on_a_narrow_terminal_each_row_of_a_question_fits_and_a_choice_keeps_its_label() {
         let (app, _) = questioned(30, 30, vec![features(), library()]);
@@ -2058,7 +2158,8 @@ mod tests {
             "ctrl+y choose",
         ];
         assert_eq!(panel(&frame), shown, "{frame}");
-        assert!(frame.contains("? Which featur… · asking"), "{frame}");
+        let whole = ["┃ ? Which features?", "┃ · asking"];
+        assert!(rows(&frame).windows(2).any(|pair| pair == whole), "{frame}");
     }
 
     /// A question's text, its choices, and the replies, which come from outside, show as a terminal would leave them
@@ -2293,6 +2394,44 @@ mod tests {
         assert!(frame.contains("Turn failed: The agent's program stopped before the turn finished."), "{frame}");
         assert!(frame.lines().next().unwrap().ends_with("failed"), "the thread looks busy:\n{frame}");
         assert_eq!(*sent.borrow(), [ClientMessage::Send { thread: THREAD, text: "Ping again".to_owned() }]);
+    }
+
+    /// An item with nothing to show, as a reply that failed before any of its text was written, or wrote only white
+    /// space, takes no rows, so that what comes before it and what comes after it are parted by the one blank row
+    /// that parts any two items, at every width, whether the screen watched it fail or opened the thread after.
+    #[test]
+    fn a_reply_that_failed_before_any_text_takes_no_rows_and_leaves_one_gap() {
+        for (text, width) in ["", "\n \n"].into_iter().flat_map(|text| [100, 60, 30].map(|width| (text, width))) {
+            let events = [
+                ThreadEvent::MessageWaiting { item: ItemId(2), text: "Ping".to_owned() },
+                ThreadEvent::TurnStarted { message: ItemId(2) },
+                ThreadEvent::ItemStarted { item: ItemId(3), kind: ItemKind::AssistantText, text: text.to_owned() },
+                ThreadEvent::ItemFailed { item: ItemId(3) },
+                ThreadEvent::ItemStarted {
+                    item: ItemId(4),
+                    kind: ItemKind::Failure,
+                    text: "The agent's program stopped before the turn finished.".to_owned(),
+                },
+                ThreadEvent::ItemCompleted { item: ItemId(4) },
+                ThreadEvent::TurnCompleted,
+            ];
+            let mut thread = earlier();
+            for event in &events {
+                thread.apply(event);
+            }
+            let (watched, _) = showing(width, 30, earlier());
+            for event in &events {
+                watched.proxy().send(self::event(event.clone())).unwrap();
+            }
+            let (late, _) = showing(width, 30, thread);
+
+            for frame in [settled(&watched), settled(&late)] {
+                let lines: Vec<&str> = frame.lines().collect();
+                let at = |text: &str| lines.iter().position(|line| line.contains(text)).expect(&frame);
+                assert_eq!(at("Ping") - at("Earlier answer"), 2, "{text:?} at {width} columns:\n{frame}");
+                assert_eq!(at("Turn failed") - at("Ping"), 2, "{text:?} at {width} columns:\n{frame}");
+            }
+        }
     }
 
     /// What a tool returned is a glance under the call, not the whole of it, and never the terminal's own codes.
