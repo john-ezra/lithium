@@ -13,14 +13,14 @@ mod translate;
 use crate::agent::{Agent, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
 use crate::claude::Adapter;
 use crate::claude::group::Groups;
-use ask::{Asked, Question, Unasked};
+use ask::{Asked, Question};
 use nullcode_protocol::DecodeError;
 use nullcode_protocol::{Answer, ThreadId};
 use protocol::{
-    AccountReadParams, AccountResponse, AskForApproval, ClientInfo, ClientRequest, INVALID_PARAMS, Incoming,
-    InitializeParams, InitializeResponse, METHOD_NOT_FOUND, Notification, PROTOCOL_ERRORS, RequestId, RpcError,
-    SCHEMA_OF, ServerRequest, ThreadResponse, ThreadResumeParams, ThreadStartParams, TurnInterruptParams,
-    TurnStartParams, TurnStartResponse, Unreadable, UserInput,
+    About, AccountReadParams, AccountResponse, AskForApproval, Asking, ClientInfo, ClientRequest, INVALID_PARAMS,
+    Incoming, InitializeParams, InitializeResponse, METHOD_NOT_FOUND, PROTOCOL_ERRORS, Place, RequestId, RpcError,
+    SCHEMA_OF, Telling, ThreadResponse, ThreadResumeParams, ThreadStartParams, TurnInterruptParams, TurnStartParams,
+    TurnStartResponse, Unread, UserInput,
 };
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
@@ -155,10 +155,10 @@ fn versions(met: Option<&str>) -> String {
     }
 }
 
-/// Answers Codex's request `id`, `request`, as denied, or refuses it if Null Code does not answer it.
-fn turn_away(adapter: &mut Adapter, id: &RequestId, request: &ServerRequest) {
-    match Asked::of(request) {
-        Some(asked) => adapter.send(&protocol::answer(id, &asked.result(Answer::Deny))),
+/// Answers Codex's request `id`, of the kind `kind`, as denied, or refuses it if Null Code does not answer its kind.
+fn turn_away(adapter: &mut Adapter, id: &RequestId, kind: Option<Asking>) {
+    match kind {
+        Some(kind) => adapter.send(&protocol::answer(id, &ask::denial(kind))),
         None => {
             eprintln!("nullcoded: refused a request of Codex's that Null Code does not answer");
             adapter.send(&protocol::refusal(id, METHOD_NOT_FOUND, UNANSWERABLE));
@@ -200,14 +200,10 @@ async fn call<T: DeserializeOwned>(adapter: &mut Adapter, id: i64, request: Clie
                     Err(error) => Err(Unanswered::Refused(error)),
                 };
             }
-            Ok(Incoming::Request { id, request }) => turn_away(adapter, &id, &request),
+            Ok(Incoming::Request { id, kind, .. }) => turn_away(adapter, &id, Some(kind)),
+            Ok(Incoming::Unanswered { id }) => turn_away(adapter, &id, None),
             Ok(_) => {}
-            Err(Unreadable::Request { id, error }) => refuse_unreadable(adapter, &id, &error),
-            Err(Unreadable::Line(error)) => eprintln!("nullcoded: skipped a line from Codex, which is {error}"),
-            Err(Unreadable::Message(error)) => {
-                eprintln!("nullcoded: Codex wrote a message Null Code cannot follow, which is {error}");
-                return Err(Unanswered::Unreadable);
-            }
+            Err(error) => eprintln!("nullcoded: skipped a line from Codex, which is {error}"),
         }
     }
 }
@@ -348,20 +344,33 @@ impl CodexAgent {
     }
 }
 
+/// The most of what Codex writes of a turn before naming it that is held, in bytes: over a thousand times the most
+/// Codex wrote between being sent `turn/start` and answering it in any recording, 2,974 bytes, none of which was of a
+/// kind that is held.
+const HELD_AT_MOST: usize = 4 << 20;
+
+const HELD_TOO_MUCH: &str =
+    "Codex wrote more of this turn before saying it took the message than Null Code holds, so this turn was stopped.";
+
 /// A turn being followed: its app-server, which is the turn's alone until Codex ends the turn, so that dropping the
 /// turn ends it, and what Codex has said of the turn so far.
 ///
-/// Codex names the turn in its answer to `turn/start`, or in `turn/started`, whichever comes first. Until it has,
-/// nothing Codex writes is known to be of this turn, so all of it is held, in order, and judged once the turn is
-/// named. Then what names this turn's conversation and this turn is the turn's; anything else is passed over, and a
-/// request declined, so that nothing of Codex's waits on it.
+/// Whose a message is is judged first, by Codex's ids in it alone, before anything else in it is read. Only Codex's
+/// answer to `turn/start` names the turn, since it answers this call and so cannot be another turn's. What is of
+/// another conversation, or, once the turn is named, of another turn, is passed over whatever else it holds, and a
+/// request declined, so that nothing of Codex's waits on it. What is of this conversation before the turn is named
+/// may be of this turn or of another, so it is held, in order, up to [`HELD_AT_MOST`], and judged once the turn is
+/// named. Only kinds of message that are of a turn are held: any other is dealt with as it comes, and a request of
+/// a kind Null Code does not answer is refused at once.
 struct Following<'t> {
     server: Server,
     turn: &'t mut Turn,
     /// The id of the request that started the turn.
     started: RequestId,
-    /// What Codex wrote before it named the turn, in order, not yet judged.
+    /// What Codex wrote of the conversation before it named the turn, in order, not yet judged.
     held: VecDeque<Incoming>,
+    /// How much of Codex's lines is held, in bytes.
+    held_size: usize,
     /// The translation of the turn, once Codex has named it.
     translator: Option<Translator>,
     items: HashMap<String, OpenItem>,
@@ -435,17 +444,9 @@ impl Following<'_> {
         };
         match Incoming::read(&line) {
             Ok(incoming) => Ok(Some(incoming)),
-            Err(Unreadable::Line(error)) => {
+            Err(error) => {
                 eprintln!("nullcoded: skipped a line from Codex, which is {error}");
                 Ok(None)
-            }
-            Err(Unreadable::Request { id, error }) => {
-                refuse_unreadable(&mut self.server.adapter, &id, &error);
-                Ok(None)
-            }
-            Err(Unreadable::Message(error)) => {
-                eprintln!("nullcoded: Codex wrote a message Null Code cannot follow, which is {error}");
-                Err(self.unfollowable())
             }
         }
     }
@@ -462,31 +463,87 @@ impl Following<'_> {
     /// Judges what Codex wrote, returning how the turn ended if it did.
     async fn judge(&mut self, incoming: Incoming, conversation: &mut Option<String>) -> Option<Ending> {
         match incoming {
-            Incoming::Response { id, outcome } if id == self.started => return self.answered(outcome, conversation),
+            Incoming::Response { id, outcome } if id == self.started => self.answered(outcome, conversation),
             Incoming::Response { id, outcome: Err(_) } if Some(&id) == self.interrupt.as_ref() => {
                 eprintln!("nullcoded: Codex refused to interrupt a turn");
+                None
             }
-            Incoming::Notification(Notification::TurnStarted(started))
-                if self.translator.is_none() && started.thread_id == self.server.conversation =>
-            {
-                self.name(started.turn.id, conversation);
+            Incoming::Response { .. } | Incoming::Other => None,
+            Incoming::Unanswered { id } => {
+                turn_away(&mut self.server.adapter, &id, None);
+                None
             }
-            incoming => {
-                let Some(translator) = &mut self.translator else {
-                    self.held.push_back(incoming);
-                    return None;
-                };
-                match incoming {
-                    Incoming::Notification(notification) => {
-                        for step in translator.read(notification) {
-                            if let Some(outcome) = self.take(step).await {
-                                return Some(Ending { well: true, outcome });
-                            }
-                        }
-                    }
-                    Incoming::Request { id, request } => self.ask(id, request).await,
-                    Incoming::Response { .. } => {}
+            Incoming::Request { id, kind, message } => match self.whose(&message.about, Place::TurnId) {
+                Whose::Ours => {
+                    self.ask(id, kind, &message).await;
+                    None
                 }
+                Whose::Unnamed => {
+                    let size = message.size();
+                    self.hold(Incoming::Request { id, kind, message }, size)
+                }
+                Whose::Another => {
+                    eprintln!("nullcoded: denied a request of Codex's about another turn or conversation");
+                    turn_away(&mut self.server.adapter, &id, Some(kind));
+                    None
+                }
+            },
+            Incoming::Notification { kind, message } => match self.whose(&message.about, kind.place()) {
+                Whose::Ours => self.tell(kind, &message).await,
+                Whose::Unnamed => {
+                    let size = message.size();
+                    self.hold(Incoming::Notification { kind, message }, size)
+                }
+                Whose::Another => {
+                    eprintln!("nullcoded: passed over what Codex wrote of another turn or conversation");
+                    None
+                }
+            },
+        }
+    }
+
+    /// Whose a message is that Codex says is `about` what it names, naming its turn at `place`.
+    fn whose(&self, about: &About, place: Place) -> Whose {
+        if about.conversation.as_deref() != Some(self.server.conversation.as_str()) {
+            return Whose::Another;
+        }
+        let Some(translator) = &self.translator else { return Whose::Unnamed };
+        match (place, about.turn.as_deref()) {
+            (Place::Conversation, _) => Whose::Ours,
+            (_, Some(turn)) if turn == translator.turn() => Whose::Ours,
+            _ => Whose::Another,
+        }
+    }
+
+    /// Holds `incoming`, `size` bytes of Codex's, until the turn is named, returning how the turn ended if holding it
+    /// would hold more than Null Code holds.
+    fn hold(&mut self, incoming: Incoming, size: usize) -> Option<Ending> {
+        self.held_size += size;
+        if self.held_size > HELD_AT_MOST {
+            eprintln!("nullcoded: Codex wrote more before naming its turn than Null Code holds");
+            return Some(Ending {
+                well: false,
+                outcome: Err(Unfinished::Failed(TurnFailed(HELD_TOO_MUCH.to_owned()))),
+            });
+        }
+        self.held.push_back(incoming);
+        None
+    }
+
+    /// Reads the whole of `message`, a notification of this turn of the kind `kind`, and takes what it tells,
+    /// returning how the turn ended if it did.
+    async fn tell(&mut self, kind: Telling, message: &Unread) -> Option<Ending> {
+        let notification = match kind.read(message) {
+            Ok(notification) => notification,
+            Err(error) => {
+                eprintln!("nullcoded: Codex wrote a message Null Code cannot follow, which is {error}");
+                return Some(self.unfollowable());
+            }
+        };
+        let steps = self.translator.as_mut()?.read(notification);
+        for step in steps {
+            if let Some(outcome) = self.take(step).await {
+                return Some(Ending { well: true, outcome });
             }
         }
         None
@@ -510,14 +567,7 @@ impl Following<'_> {
             }
         };
         let Ok(started) = started else { return Some(self.unfollowable()) };
-        match &self.translator {
-            None => self.name(started.turn.id, conversation),
-            Some(translator) if translator.turn() == started.turn.id => {}
-            Some(_) => {
-                eprintln!("nullcoded: Codex named one turn by two ids");
-                return Some(self.unfollowable());
-            }
-        }
+        self.name(started.turn.id, conversation);
         None
     }
 
@@ -532,14 +582,14 @@ impl Following<'_> {
         if self.interrupted {
             self.interrupt = Some(self.server.interrupt(&turn));
         }
-        self.translator = Some(Translator::new(self.server.conversation.clone(), turn));
+        self.translator = Some(Translator::new(turn));
     }
 
     /// Answers every request still open, held or put to the user, as denied, so that nothing of Codex's waits on one.
     fn close(&mut self) {
         for incoming in self.held.drain(..) {
-            if let Incoming::Request { id, request } = incoming {
-                turn_away(&mut self.server.adapter, &id, &request);
+            if let Incoming::Request { id, kind, .. } = incoming {
+                turn_away(&mut self.server.adapter, &id, Some(kind));
             }
         }
         for (id, (_, asked)) in self.asked.drain() {
@@ -615,23 +665,23 @@ impl Following<'_> {
         None
     }
 
-    /// Puts Codex's request `id` to the user, or turns it away: one Null Code does not answer or cannot show, one of
-    /// another turn or conversation, and any once the user has interrupted the turn.
-    async fn ask(&mut self, id: RequestId, request: ServerRequest) {
-        let translator = match (request.scope(), &self.translator) {
-            (Some((conversation, turn)), Some(translator)) if translator.ours(conversation, Some(turn)) => translator,
-            (None, _) => return turn_away(&mut self.server.adapter, &id, &request),
-            _ => {
-                eprintln!("nullcoded: denied a request of Codex's about another turn or conversation");
-                return turn_away(&mut self.server.adapter, &id, &request);
-            }
+    /// Reads the whole of Codex's request `id`, `message`, a request of this turn of the kind `kind`, and puts it to
+    /// the user, or turns it away: one Null Code cannot read, refused, and one it cannot show, or any once the user has
+    /// interrupted the turn, declined.
+    async fn ask(&mut self, id: RequestId, kind: Asking, message: &Unread) {
+        let request = match kind.read(message) {
+            Ok(request) => request,
+            Err(error) => return refuse_unreadable(&mut self.server.adapter, &id, &error),
+        };
+        let Some(translator) = &self.translator else {
+            return turn_away(&mut self.server.adapter, &id, Some(kind));
         };
         let question = match ask::question(translator, &request) {
             Ok(question) if !self.interrupted => question,
-            Ok(_) | Err(Unasked::Unanswered) => return turn_away(&mut self.server.adapter, &id, &request),
-            Err(Unasked::Unshown(why)) => {
+            Ok(_) => return turn_away(&mut self.server.adapter, &id, Some(kind)),
+            Err(why) => {
                 eprintln!("nullcoded: declined a request of Codex's that Null Code cannot show, as {why}");
-                return turn_away(&mut self.server.adapter, &id, &request);
+                return turn_away(&mut self.server.adapter, &id, Some(kind));
             }
         };
         let Question { call, text, detail, deliberate, asked } = question;
@@ -639,6 +689,27 @@ impl Following<'_> {
         let call = self.items.get(&call);
         let item = self.turn.ask(&text, call, deliberate, (!detail.is_empty()).then_some(detail.as_str())).await;
         self.asked.insert(id, (item, asked));
+    }
+}
+
+/// Whose a message is.
+enum Whose {
+    /// This turn's.
+    Ours,
+    /// Of this conversation, before Codex has named the turn, so that it may be this turn's or another's.
+    Unnamed,
+    /// Another turn's or another conversation's.
+    Another,
+}
+
+/// What `waiting` comes to, or `None` if the user interrupts the turn first, which ends the wait there, `waiting`
+/// being dropped with whatever it holds. Nothing has been put to the user yet, so nothing else comes from the user.
+async fn until_interrupted<T>(turn: &mut Turn, waiting: impl Future<Output = T>) -> Option<T> {
+    let interrupted = async { while turn.from_user().await != FromUser::Interrupt {} };
+    tokio::select! {
+        biased;
+        () = interrupted => None,
+        done = waiting => Some(done),
     }
 }
 
@@ -657,12 +728,19 @@ impl Agent for CodexAgent {
             let Start::Message(text) = start else {
                 return Ok(());
             };
-            let (server, started, kept) = self.deliver(turn.thread(), text).await?;
+            // Until the message is sent, an interrupt ends the turn there, sending nothing more, and lets go of an
+            // app-server still being started.
+            let thread = turn.thread();
+            let Some(delivered) = until_interrupted(turn, self.deliver(thread, text)).await else {
+                return Ok(());
+            };
+            let (server, started, kept) = delivered?;
             let following = Following {
                 server,
                 turn,
                 started,
                 held: VecDeque::new(),
+                held_size: 0,
                 translator: None,
                 items: HashMap::new(),
                 asked: HashMap::new(),
@@ -691,21 +769,19 @@ impl Agent for CodexAgent {
                     }
                 };
                 match Incoming::read(&line) {
-                    Ok(Incoming::Request { id, request }) => {
+                    Ok(Incoming::Request { id, kind, .. }) => {
                         eprintln!("nullcoded: turned away a request Codex made while no turn ran");
-                        turn_away(&mut server.adapter, &id, &request);
+                        turn_away(&mut server.adapter, &id, Some(kind));
                     }
-                    Ok(Incoming::Notification(Notification::TurnStarted(_))) => {
+                    Ok(Incoming::Unanswered { id }) => {
+                        eprintln!("nullcoded: turned away a request Codex made while no turn ran");
+                        turn_away(&mut server.adapter, &id, None);
+                    }
+                    Ok(Incoming::Notification { kind: Telling::TurnStarted, .. }) => {
                         eprintln!("nullcoded: passed over a turn Codex started by itself");
                     }
                     Ok(_) => {}
-                    Err(Unreadable::Request { id, error }) => refuse_unreadable(&mut server.adapter, &id, &error),
-                    Err(Unreadable::Line(error)) => {
-                        eprintln!("nullcoded: skipped a line from Codex between turns, which is {error}");
-                    }
-                    Err(Unreadable::Message(error)) => {
-                        eprintln!("nullcoded: skipped a message from Codex between turns, which is {error}");
-                    }
+                    Err(error) => eprintln!("nullcoded: skipped a line from Codex between turns, which is {error}"),
                 }
             }
         })

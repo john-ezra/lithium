@@ -4,9 +4,9 @@
 //! shown as something it may not be is worse than none.
 
 use super::protocol::{
-    Access, CommandApprovalParams, CommandKind, Decision, DecisionResponse, FileChangeApprovalParams, FileSystemPath,
-    NetworkContext, NetworkProtocol, PermissionProfile, PermissionsApprovalParams, PermissionsResponse, Scope,
-    ServerRequest, SpecialPath,
+    ACTION_DESCRIBED, Access, ActionKind, Asking, CommandApprovalParams, CommandKind, Decision, DecisionResponse,
+    FileChangeApprovalParams, FileSystemPath, NetworkContext, NetworkProtocol, PermissionProfile,
+    PermissionsApprovalParams, PermissionsResponse, Scope, ServerRequest, SpecialPath,
 };
 use super::translate::{Translator, first_line};
 use nullcode_protocol::Answer;
@@ -34,15 +34,6 @@ pub enum Asked {
 }
 
 impl Asked {
-    /// What `request` asks, or `None` if Null Code does not answer it.
-    pub fn of(request: &ServerRequest) -> Option<Self> {
-        match request {
-            ServerRequest::CommandApproval(_) | ServerRequest::FileChangeApproval(_) => Some(Self::Decision),
-            ServerRequest::PermissionsApproval(asked) => Some(Self::Permissions(asked.permissions.clone())),
-            ServerRequest::Other => None,
-        }
-    }
-
     /// The result that answers the request as `answer` says. Allowed, a decision is taken once, which is the
     /// narrowest allowing Codex gives, and access is granted for the turn alone; denied, Codex does without, and a
     /// request for access is granted none.
@@ -58,53 +49,74 @@ impl Asked {
     }
 }
 
-/// Why a request is not put to the user.
-pub enum Unasked {
-    /// Null Code does not answer requests of its kind.
-    Unanswered,
-    /// It holds what Null Code cannot show, or nothing to show, as these fixed words say.
-    Unshown(&'static str),
+/// The result that answers a request of the kind `kind` as denied, which needs nothing else of the request.
+pub fn denial(kind: Asking) -> Value {
+    let asked = match kind {
+        Asking::Command | Asking::FileChange => Asked::Decision,
+        Asking::Permissions => Asked::Permissions(Value::Null),
+    };
+    asked.result(Answer::Deny)
 }
 
-/// What the user is asked of `request`, a request of the turn `translator` translates.
-pub fn question(translator: &Translator, request: &ServerRequest) -> Result<Question, Unasked> {
+/// What the user is asked of `request`, a request of the turn `translator` translates, or why it is not shown, in
+/// fixed words.
+pub fn question(translator: &Translator, request: &ServerRequest) -> Result<Question, Unshown> {
     match request {
-        ServerRequest::CommandApproval(asked) => command(translator, asked),
-        ServerRequest::FileChangeApproval(asked) => file_change(translator, asked),
-        ServerRequest::PermissionsApproval(asked) => permissions(asked),
-        ServerRequest::Other => return Err(Unasked::Unanswered),
+        ServerRequest::Command(asked) => command(translator, asked),
+        ServerRequest::FileChange(asked) => file_change(translator, asked),
+        ServerRequest::Permissions(asked) => permissions(asked),
     }
-    .map_err(Unasked::Unshown)
 }
 
 /// Why a request of a kind Null Code answers is not shown, in fixed words.
-type Unshown = &'static str;
+pub type Unshown = &'static str;
 
 const UNKNOWN_MEMBER: Unshown = "it has a member Null Code does not know";
 
-/// The members of a request to run a command that change nothing allowing it grants: when it was asked, the answers
-/// Codex would take, and offers that only answers Null Code never gives would take up.
-const COMMAND_PASSED_OVER: &[&str] =
-    &["startedAtMs", "availableDecisions", "proposedExecpolicyAmendment", "proposedNetworkPolicyAmendments"];
+/// The members of every request that change nothing allowing it grants: Codex's ids for the conversation and the
+/// turn, by which whose it is was judged before it was read, and when it was asked.
+const PASSED_OVER: &[&str] = &["threadId", "turnId", "startedAtMs"];
+
+/// The members of a request to run a command that change nothing allowing it grants: those of [`PASSED_OVER`], the
+/// answers Codex would take, and offers that only answers Null Code never gives would take up.
+const COMMAND_PASSED_OVER: &[&str] = &[
+    "threadId",
+    "turnId",
+    "startedAtMs",
+    "availableDecisions",
+    "proposedExecpolicyAmendment",
+    "proposedNetworkPolicyAmendments",
+];
 
 /// A request to run a command, or to send input to one running, shown by the command it names itself, and by the
 /// host it would reach. Only a request about the call's own command, which names neither, is shown by the call's.
+/// Its title is cut from what would run, and its detail holds the whole of it.
 fn command(translator: &Translator, asked: &CommandApprovalParams) -> Result<Question, Unshown> {
     if asked.others.any_but(COMMAND_PASSED_OVER) {
         return Err(UNKNOWN_MEMBER);
     }
-    let reach = asked.network_approval_context.as_ref().map(reach).transpose()?;
-    let own = match asked.command_actions.as_deref() {
-        Some([action]) => first_line(&action.command),
-        _ => None,
+    let actions = asked.command_actions.as_deref().unwrap_or_default();
+    if actions.iter().any(|action| action.kind == ActionKind::Other || action.others.any_but(&ACTION_DESCRIBED)) {
+        return Err(UNKNOWN_MEMBER);
     }
-    .or_else(|| asked.command.as_deref().and_then(first_line));
+    let reach = asked.network_approval_context.as_ref().map(reach).transpose()?;
+    let action = match actions {
+        [action] => Some(action.command.as_str()),
+        _ => None,
+    };
+    let own = action.and_then(first_line).or_else(|| asked.command.as_deref().and_then(first_line));
+    // What would run, whole, as the request gives it: its command, or else the one command Codex parsed out of it.
+    let mut whole: Vec<String> =
+        asked.command.as_deref().or(action).map(|command| format!("command: {command}")).into_iter().collect();
     let what = match asked.kind {
         CommandKind::WriteStdin => Some("Send input to a running command".to_owned()),
         CommandKind::Command => match own {
             Some(command) => Some(format!("Run {command}")),
             None if asked.approval_id.is_none() && reach.is_none() => {
-                translator.call(&asked.item_id).map(|(title, _)| title.to_owned())
+                translator.call(&asked.item_id).map(|(title, call)| {
+                    whole = call.to_vec();
+                    title.to_owned()
+                })
             }
             None => None,
         },
@@ -116,18 +128,21 @@ fn command(translator: &Translator, asked: &CommandApprovalParams) -> Result<Que
         (None, Some(reach)) => format!("Reach {reach}"),
         (None, None) => return Err("it does not say what it would run"),
     };
-    let mut detail = lines(&[
-        ("command", asked.command.as_deref()),
+    let mut detail = whole;
+    detail.extend(lines(&[
         ("cwd", asked.cwd.as_deref()),
         ("environment", asked.environment_id.as_deref()),
         ("network", reach.as_deref()),
-    ]);
+    ]));
     detail.extend(because(asked.reason.as_deref()));
     Ok(Question { call: asked.item_id.clone(), text, detail, deliberate: false, asked: Asked::Decision })
 }
 
 /// The host a command would reach and how, in words.
 fn reach(context: &NetworkContext) -> Result<String, Unshown> {
+    if context.others.any_but(&[]) {
+        return Err(UNKNOWN_MEMBER);
+    }
     let protocol = match context.protocol {
         NetworkProtocol::Http => "HTTP",
         NetworkProtocol::Https => "HTTPS",
@@ -142,7 +157,7 @@ fn reach(context: &NetworkContext) -> Result<String, Unshown> {
 /// A request to edit files, shown by the call that makes the edit, and by the folder it asks to write anything under
 /// for the rest of the session, which grants more than the edit and so must be allowed deliberately.
 fn file_change(translator: &Translator, asked: &FileChangeApprovalParams) -> Result<Question, Unshown> {
-    if asked.others.any_but(&["startedAtMs"]) {
+    if asked.others.any_but(PASSED_OVER) {
         return Err(UNKNOWN_MEMBER);
     }
     let root = asked.grant_root.as_deref().map(shown).transpose()?;
@@ -166,7 +181,7 @@ fn file_change(translator: &Translator, asked: &FileChangeApprovalParams) -> Res
 /// A request for more access, shown as each thing it lets Codex do, for this turn; since that is more than one
 /// action, it must be allowed deliberately.
 fn permissions(asked: &PermissionsApprovalParams) -> Result<Question, Unshown> {
-    if asked.others.any_but(&["startedAtMs"]) {
+    if asked.others.any_but(PASSED_OVER) {
         return Err(UNKNOWN_MEMBER);
     }
     let unshown = "it asks for access Null Code does not know how to show";

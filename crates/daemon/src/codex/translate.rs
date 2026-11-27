@@ -37,13 +37,13 @@ pub enum Step {
     Ended(Result<(), String>),
 }
 
-/// The translation of one turn's notifications, once Codex has named the turn.
+/// The translation of one turn's notifications, once Codex has named the turn, each known to be the turn's.
 pub struct Translator {
-    /// Codex's ids for the conversation and for the turn.
-    conversation: String,
+    /// Codex's id for the turn.
     turn: String,
     texts: HashMap<String, Text>,
-    /// The tool calls started and not yet ended, each with the title it was started with and what it held then.
+    /// The tool calls started and not yet ended, each with the title it was started with and the whole of what it
+    /// does, as [`whole`] gives it.
     calls: HashMap<String, (String, Vec<String>)>,
     /// What Codex last said of a failure it is not trying again, why the turn fails if Codex gives no reason of its
     /// own.
@@ -98,30 +98,17 @@ impl Text {
 const PARTS: &str = "\n\n";
 
 impl Translator {
-    /// The translation of the turn Codex named `turn` in the conversation it calls `conversation`.
-    pub fn new(conversation: String, turn: String) -> Self {
-        Self { conversation, turn, texts: HashMap::new(), calls: HashMap::new(), error: None }
+    /// The translation of the turn Codex named `turn`.
+    pub fn new(turn: String) -> Self {
+        Self { turn, texts: HashMap::new(), calls: HashMap::new(), error: None }
     }
 
     pub fn turn(&self) -> &str {
         &self.turn
     }
 
-    /// Whether what Codex wrote of the conversation `conversation`, and of the turn `turn` if it is of a turn, is of
-    /// this turn. Codex names both in everything it writes of a turn, and a turn's id alone is not known to be
-    /// Codex's for one turn of all its conversations.
-    pub fn ours(&self, conversation: &str, turn: Option<&str>) -> bool {
-        conversation == self.conversation && turn.is_none_or(|turn| turn == self.turn)
-    }
-
     pub fn read(&mut self, notification: Notification) -> Vec<Step> {
         let mut steps = Vec::new();
-        if let Some((conversation, turn)) = notification.scope()
-            && !self.ours(conversation, turn)
-        {
-            eprintln!("nullcoded: passed over what Codex wrote of another turn or conversation");
-            return steps;
-        }
         match notification {
             Notification::ItemStarted(ItemNotification { item, .. }) => self.started(item, &mut steps),
             Notification::ItemCompleted(ItemNotification { item, .. }) => self.completed(item, &mut steps),
@@ -160,7 +147,7 @@ impl Translator {
             }
             item => {
                 if let Some((id, title)) = call(&item) {
-                    self.start_call(id, title, contents(&item), steps);
+                    self.start_call(id, title, whole(&item), steps);
                 }
             }
         }
@@ -180,7 +167,7 @@ impl Translator {
             item => {
                 let Some((id, title)) = call(item) else { return };
                 // A call Codex ends without having said it started is shown whole as it ends.
-                self.start_call(id, title, Vec::new(), steps);
+                self.start_call(id, title, whole(item), steps);
                 self.calls.remove(id);
                 let key = id.to_owned();
                 for content in contents(item) {
@@ -197,8 +184,8 @@ impl Translator {
         text.settle(id, &whole, steps);
     }
 
-    /// The title of the tool call `id`, if the turn has started it and it has not ended, and what it held as it
-    /// started, such as the changes an edit makes.
+    /// The title of the tool call `id`, if the turn has started it and it has not ended, and the whole of what it
+    /// does, which its title may be cut from.
     pub fn call(&self, id: &str) -> Option<(&str, &[String])> {
         self.calls.get(id).map(|(title, held)| (title.as_str(), held.as_slice()))
     }
@@ -265,6 +252,16 @@ pub fn first_line(text: &str) -> Option<&str> {
     text.lines().map(str::trim).find(|line| !line.is_empty())
 }
 
+/// The whole of what the tool call `item` does, in lines, for a request about it to show: every line of the command
+/// it runs, or each change it makes.
+fn whole(item: &ThreadItem) -> Vec<String> {
+    match item {
+        ThreadItem::CommandExecution { command, .. } => vec![format!("command: {command}")],
+        ThreadItem::FileChange { changes, .. } => changes_text(changes),
+        _ => Vec::new(),
+    }
+}
+
 fn status(item: &ThreadItem) -> Option<ToolStatus> {
     match item {
         ThreadItem::CommandExecution { status, .. }
@@ -299,7 +296,7 @@ mod tests {
     fn notification(method: &str, params: Value) -> Notification {
         let line = json!({"method": method, "params": params}).to_string();
         match Incoming::read(&line) {
-            Ok(Incoming::Notification(notification)) => notification,
+            Ok(Incoming::Notification { kind, message }) => kind.read(&message).unwrap(),
             other => panic!("{other:?}"),
         }
     }
@@ -325,7 +322,7 @@ mod tests {
     }
 
     fn named() -> Translator {
-        Translator::new("thread".to_owned(), "turn".to_owned())
+        Translator::new("turn".to_owned())
     }
 
     fn read_all(translator: &mut Translator, notifications: Vec<Notification>) -> Vec<Step> {
@@ -551,23 +548,20 @@ mod tests {
         );
     }
 
-    /// Only the end of the turn Codex named, in this turn's conversation, ends this turn.
+    /// The end of the turn ends it, and its reason says why it failed.
     #[test]
-    fn only_the_turn_codex_named_ends_this_one_and_its_reason_says_why_it_failed() {
-        let ending = |thread: &str, id: &str, status: &str, error: Value| {
+    fn the_end_of_the_turn_ends_it_and_its_reason_says_why_it_failed() {
+        let completed = |status: &str, error: Value| {
             notification(
                 "turn/completed",
-                json!({"threadId": thread, "turn": {"id": id, "items": [], "status": status, "error": error}}),
+                json!({"threadId": "thread", "turn": {"id": "turn", "items": [], "status": status, "error": error}}),
             )
         };
-        let completed = |id: &str, status: &str, error: Value| ending("thread", id, status, error);
         let mut translator = named();
 
-        assert_eq!(translator.read(completed("other", "completed", Value::Null)), []);
-        assert_eq!(translator.read(ending("elsewhere", "turn", "completed", Value::Null)), []);
-        assert_eq!(translator.read(completed("turn", "completed", Value::Null)), [Step::Ended(Ok(()))]);
+        assert_eq!(translator.read(completed("completed", Value::Null)), [Step::Ended(Ok(()))]);
         assert_eq!(
-            translator.read(completed("turn", "failed", json!({"message": "The model is overloaded."}))),
+            translator.read(completed("failed", json!({"message": "The model is overloaded."}))),
             [Step::Ended(Err("The model is overloaded.".to_owned()))]
         );
         let error = |retrying: bool, message: &str| {
@@ -580,28 +574,12 @@ mod tests {
         assert_eq!(translator.read(error(false, "Stream disconnected.")), []);
         assert_eq!(translator.read(error(true, "Reconnecting.")), []);
         assert_eq!(
-            translator.read(completed("turn", "failed", Value::Null)),
+            translator.read(completed("failed", Value::Null)),
             [Step::Ended(Err("Stream disconnected.".to_owned()))]
         );
         assert_eq!(
-            translator.read(completed("turn", "interrupted", Value::Null)),
+            translator.read(completed("interrupted", Value::Null)),
             [Step::Ended(Err("Codex interrupted this turn.".to_owned()))]
         );
-    }
-
-    #[test]
-    fn what_is_of_another_turn_or_conversation_is_passed_over() {
-        let mut translator = named();
-        let of = |thread: &str, turn: &str| {
-            notification(
-                "item/started",
-                json!({"threadId": thread, "turnId": turn, "item": command("inProgress", None)}),
-            )
-        };
-        let resolved = notification("serverRequest/resolved", json!({"threadId": "elsewhere", "requestId": 0}));
-
-        assert_eq!(translator.read(of("thread", "other")), []);
-        assert_eq!(translator.read(of("elsewhere", "turn")), []);
-        assert_eq!(translator.read(resolved), []);
     }
 }

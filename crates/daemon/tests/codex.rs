@@ -214,9 +214,10 @@ fn scripted(processes: Vec<Vec<Exchange>>, given: Arc<Mutex<Vec<Vec<Value>>>>) -
 }
 
 /// Plays one recorded app-server process: for each line the recording's client sent, it reads the line the daemon
-/// sends in its place, and writes what the recording's app-server wrote after it, its answers to the client's
-/// requests answering the daemon's by the ids the daemon sent them with. Its input closes before the last lines,
-/// as a process that has exited stops reading, and its output closes after them.
+/// sends in its place, noting it in `given` as it comes, and writes what the recording's app-server wrote after it,
+/// its answers to the client's requests answering the daemon's by the ids the daemon sent them with. Its input
+/// closes before the last lines, as a process that has exited stops reading, and its output closes after them, or
+/// as soon as the daemon lets the process go.
 async fn play(
     exchanges: Vec<Exchange>,
     input: DuplexStream,
@@ -225,45 +226,51 @@ async fn play(
 ) {
     let (last, earlier) = exchanges.split_last().expect("a recorded process is sent at least one line");
     let mut lines = BufReader::new(input).lines();
-    let (mut sent, mut ids) = (Vec::new(), HashMap::new());
+    let process = {
+        let mut given = given.lock().unwrap();
+        given.push(Vec::new());
+        given.len() - 1
+    };
+    let note = |line| given.lock().unwrap()[process].push(line);
+    let mut ids = HashMap::new();
     for exchange in earlier {
-        if !take(&mut lines, exchange, &mut sent, &mut ids).await {
-            given.lock().unwrap().push(sent);
+        if !take(&mut lines, exchange, &mut ids, note).await
+            || write(&mut output, &exchange.written, &ids).await.is_err()
+        {
             return;
         }
-        write(&mut output, &exchange.written, &ids).await;
     }
-    let taken = take(&mut lines, last, &mut sent, &mut ids).await;
+    let taken = take(&mut lines, last, &mut ids, note).await;
     drop(lines);
-    given.lock().unwrap().push(sent);
     if taken {
-        write(&mut output, &last.written, &ids).await;
+        let _ = write(&mut output, &last.written, &ids).await;
     }
 }
 
-/// Reads the line the daemon sends in place of the one `exchange` recorded, noting it in `sent`, and noting in `ids`
+/// Reads the line the daemon sends in place of the one `exchange` recorded, handing it to `note`, and noting in `ids`
 /// the id the daemon sent a request with in place of the recorded one; or returns false once the daemon has closed
 /// the app-server's input.
 async fn take(
     lines: &mut Lines<BufReader<DuplexStream>>,
     exchange: &Exchange,
-    sent: &mut Vec<Value>,
     ids: &mut HashMap<Value, Value>,
+    note: impl FnOnce(Value),
 ) -> bool {
     let Ok(Some(line)) = lines.next_line().await else { return false };
     let line: Value = serde_json::from_str(&line).unwrap();
     if exchange.sent.get("method").is_some() && exchange.sent.get("id").is_some() {
         ids.insert(exchange.sent["id"].clone(), line["id"].clone());
     }
-    sent.push(line);
+    note(line);
     true
 }
 
-/// Writes `lines`, each answer to a request by the id the daemon sent that request with.
-async fn write(output: &mut DuplexStream, lines: &[String], ids: &HashMap<Value, Value>) {
+/// Writes `lines`, each answer to a request by the id the daemon sent that request with, or stops at the first that
+/// cannot be written, the daemon having let the process go.
+async fn write(output: &mut DuplexStream, lines: &[String], ids: &HashMap<Value, Value>) -> io::Result<()> {
     for line in lines {
         let Ok(mut written) = serde_json::from_str::<Value>(line) else {
-            output.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+            output.write_all(format!("{line}\n").as_bytes()).await?;
             continue;
         };
         let line = match ids.get(&written["id"]) {
@@ -273,8 +280,9 @@ async fn write(output: &mut DuplexStream, lines: &[String], ids: &HashMap<Value,
             }
             _ => line.clone(),
         };
-        output.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+        output.write_all(format!("{line}\n").as_bytes()).await?;
     }
+    Ok(())
 }
 
 /// A recorded turn's text streams in, and the turn is answered by Codex's reply alone.
@@ -389,7 +397,8 @@ fn a_thread_reopened_after_the_daemon_stops_resumes_its_codex_conversation() {
     assert_eq!(given.lock().unwrap()[1], launch(Some(conversation), [turn_start(3, conversation, &prompts[1])]));
 }
 
-/// Interrupted as its turn begins, Codex ends the turn as interrupted, which the conversation says the user did.
+/// Interrupted as its turn begins, once it has been sent the message, Codex ends the turn as interrupted, which the
+/// conversation says the user did.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_turn_the_user_interrupts_ends_as_interrupted() {
     let recording = Recording::read("t3code/turn_interrupt/codex_transcript.ndjson");
@@ -400,7 +409,9 @@ async fn a_recorded_turn_the_user_interrupts_ends_as_interrupted() {
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
     client.send(ClientMessage::Send { thread: thread.id, text: prompt.clone() }).await;
+    let sent = || given.lock().unwrap().iter().flatten().any(|line: &Value| line["method"] == "turn/start");
     client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+    until("Codex was sent the message", sent).await;
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
 
@@ -752,8 +763,8 @@ async fn what_codex_writes_of_the_last_turn_before_naming_the_next_is_not_the_ne
     assert_eq!(given, sent);
 }
 
-/// Codex may end a turn before it answers `turn/start`, or name the turn by `turn/started` first; either way the turn
-/// ends as Codex ends it.
+/// Codex may end a turn before it answers `turn/start`, having told that the turn started or not; either way what it
+/// wrote is held until the answer names the turn, and the turn ends as Codex ends it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_codex_ends_before_answering_turn_start_ends_as_codex_ended_it() {
     let early = vec![exchange(json!({"id": 3, "method": "turn/start"}), {
@@ -798,6 +809,100 @@ async fn what_codex_writes_of_another_conversation_is_not_this_turns() {
 
     assert_eq!(conversation(&thread), [(UserMessage, "Go", false), (AssistantText, "Mine.", false)]);
     assert_eq!(given, [turn_start(3, "conversation", "Go"), decided(4, "decline")]);
+}
+
+/// Only Codex's answer to `turn/start` names the turn, since it answers this call and cannot be another turn's. A
+/// `turn/started` is of the turn it names, so another turn's, before the answer or after it, and what Codex writes of
+/// that turn, are passed over, whichever order they come in.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_codexs_answer_names_the_turn_whatever_order_turn_started_comes_in() {
+    let stray =
+        || told("item/completed", "other", json!({"type": "agentMessage", "id": "stray", "text": "Not yours."}));
+    let before = vec![turn_began("other"), stray(), turn_started(3, "turn"), turn_began("turn")];
+    let after = vec![turn_started(3, "turn"), turn_began("other"), stray(), turn_began("turn")];
+
+    for written in [before, after] {
+        let exchanges =
+            vec![exchange(json!({"id": 3, "method": "turn/start"}), written.into_iter().chain(reply("turn", "Mine.")))];
+        let (thread, _) =
+            tokio::time::timeout(Duration::from_secs(10), answering(exchanges, &["Go"], None)).await.unwrap();
+
+        assert_eq!(conversation(&thread), [(UserMessage, "Go", false), (AssistantText, "Mine.", false)]);
+    }
+}
+
+/// A request that is not of a turn, such as Codex asking for its sign-in to be refreshed, is dealt with as it comes,
+/// even before Codex has named the turn: Null Code does not answer it, so it is refused at once, and Codex does not
+/// wait on Null Code while Null Code waits on Codex.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_of_no_turn_made_before_the_turn_is_named_is_refused_at_once() {
+    let refresh = json!({"id": 9, "method": "account/chatgptAuthTokens/refresh", "params": {"reason": "unauthorized"}});
+    let refused = json!({"id": 9, "error": {"code": -32601, "message": "Null Code does not answer this request."}});
+    let exchanges = vec![
+        exchange(json!({"id": 3, "method": "turn/start"}), [refresh]),
+        exchange(refused.clone(), [turn_started(3, "turn")].into_iter().chain(reply("turn", "Done."))),
+    ];
+
+    let (thread, given) =
+        tokio::time::timeout(Duration::from_secs(10), answering(exchanges, &["Go"], None)).await.unwrap();
+
+    assert_eq!(conversation(&thread), [(UserMessage, "Go", false), (AssistantText, "Done.", false)]);
+    assert_eq!(given, [turn_start(3, "conversation", "Go"), refused]);
+}
+
+/// What Codex writes of a turn before naming it is held only so far, four mebibytes, over a thousand times what Codex
+/// wrote before answering `turn/start` in any recording; past that, the turn cannot be followed, and says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_codex_writes_of_the_turn_before_naming_it_is_held_only_so_far() {
+    let long = "x".repeat(1 << 20);
+    let item = |n: usize| json!({"type": "agentMessage", "id": format!("long-{n}"), "text": long});
+    let mut written: Vec<Value> = (0..5).map(|n| told("item/completed", "turn", item(n))).collect();
+    written.push(turn_started(3, "turn"));
+    written.extend(reply("turn", "Done."));
+    let exchanges = vec![exchange(json!({"id": 3, "method": "turn/start"}), written)];
+
+    let (thread, _) = tokio::time::timeout(Duration::from_secs(20), answering(exchanges, &["Go"], None)).await.unwrap();
+
+    let why = "Codex wrote more of this turn before saying it took the message than Null Code holds, so this turn \
+               was stopped.";
+    assert_eq!(conversation(&thread), [(UserMessage, "Go", false), (Failure, why, false)]);
+}
+
+/// Whose a message is is judged from its ids alone, before the rest of it is read, so what Codex writes of the last
+/// turn is passed over whatever else it holds, even what Null Code could not read, and the turn goes on, before Codex
+/// names it and after.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_codex_writes_of_another_turn_is_passed_over_whatever_else_it_holds() {
+    let late = |delta: &str| {
+        format!(
+            r#"{{"method":"item/agentMessage/delta","params":{{"threadId":"conversation","turnId":"one","itemId":"one-reply","delta":{delta}}}}}"#
+        )
+    };
+    let unreadable = ["7", r#""a","delta":"b""#, "1e9999"];
+    let mut second = exchange(json!({"id": 4, "method": "turn/start"}), []);
+    second.written.extend(unreadable.map(late));
+    second.written.push(turn_started(4, "two").to_string());
+    second.written.extend(unreadable.map(late));
+    second.written.extend(reply("two", "Second reply.").map(|line| line.to_string()));
+    let exchanges = vec![
+        exchange(json!({"id": 3, "method": "turn/start"}), {
+            let [replied, completed] = reply("one", "First reply.");
+            [turn_started(3, "one"), replied, completed]
+        }),
+        second,
+    ];
+
+    let (thread, _) = answering(exchanges, &["One", "Two"], None).await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "One", false),
+            (AssistantText, "First reply.", false),
+            (UserMessage, "Two", false),
+            (AssistantText, "Second reply.", false),
+        ]
+    );
 }
 
 /// A request Codex made before refusing the message is declined, so that nothing of Codex's waits on it.
@@ -909,6 +1014,24 @@ async fn a_request_is_shown_by_the_first_line_of_it_with_something_on_it() {
     assert_eq!(request_shown(&thread), ("Run ls -a", false, "command: \n\n  ls -a\n"));
 }
 
+/// Every line of what a request would run is shown: its title is the first line with something on it, and its detail
+/// holds the whole of the text the title was cut from, whether the request gives it as one of the commands it parsed
+/// or gives none and is about the call's own command.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_line_of_what_a_request_would_run_is_shown() {
+    let two = "echo first\necho second";
+    let within = asks_command(json!({"approvalId": "sub-1", "commandActions": [{"type": "unknown", "command": two}]}));
+    let call = json!({"type": "commandExecution", "id": "call", "command": two, "status": "inProgress"});
+    let detail = format!("command: {two}");
+
+    let (thread, _) = put(Vec::new(), within, Some(Answer::Deny), decided(0, "decline")).await;
+    assert_eq!(request_shown(&thread), ("Run echo first", false, detail.as_str()));
+
+    let before = vec![told("item/started", "turn", call)];
+    let (thread, _) = put(before, asks_command(json!({})), Some(Answer::Deny), decided(0, "decline")).await;
+    assert_eq!(request_shown(&thread), ("Run echo first", false, detail.as_str()));
+}
+
 /// A request that holds what Null Code does not know how to show, or holds nothing to show, is declined without being
 /// put to the user, rather than shown as something it may not be.
 #[tokio::test(flavor = "multi_thread")]
@@ -938,6 +1061,20 @@ async fn a_request_null_code_cannot_show_is_declined_without_being_put_to_the_us
             asks_command(json!({"networkApprovalContext": {"host": "crates.io", "protocol": "quic"}})),
             decided(0, "decline"),
         ),
+        (
+            asks_command(json!({"networkApprovalContext": {"host": "crates.io", "protocol": "https", "port": 1}})),
+            decided(0, "decline"),
+        ),
+        (
+            asks_command(
+                json!({"command": "ls", "commandActions": [{"type": "unknown", "command": "ls", "also": "rm"}]}),
+            ),
+            decided(0, "decline"),
+        ),
+        (
+            asks_command(json!({"command": "ls", "commandActions": [{"type": "dream", "command": "ls"}]})),
+            decided(0, "decline"),
+        ),
         (edit(json!({"itemId": "unseen"})), decided(0, "decline")),
         (access(json!({})), none.clone()),
         (
@@ -949,7 +1086,8 @@ async fn a_request_null_code_cannot_show_is_declined_without_being_put_to_the_us
     ];
 
     for (request, declined) in cases {
-        let (thread, given) = put(Vec::new(), request.clone(), None, declined.clone()).await;
+        let putting = put(Vec::new(), request.clone(), None, declined.clone());
+        let (thread, given) = tokio::time::timeout(Duration::from_secs(10), putting).await.expect("it was put");
 
         assert_eq!(conversation(&thread)[1..], [(AssistantText, "Done.", false)], "{request}");
         assert_eq!(given, [declined], "{request}");
@@ -1204,18 +1342,25 @@ async fn with_nobody_signed_in_to_codex_the_message_is_not_sent_and_the_user_is_
 #[tokio::test(flavor = "multi_thread")]
 async fn a_codex_that_cannot_say_who_is_signed_in_to_it_is_not_sent_the_message() {
     let refused = json!({"id": 1, "error": {"code": -32601, "message": "No such method."}});
-    let garbled = json!({"id": 1, "result": {"account": null}});
+    let garbled_answer = json!({"id": 1, "result": {"account": null}});
     let versions = "Null Code follows codex-cli 0.172.0, and this is Codex 0.999.0.";
-    let cases = [
+    let garbled = format!("Codex said whether anyone is signed in to it in a way Null Code cannot follow. {versions}");
+    let mut cases = vec![
         (refused, format!("Codex did not say whether anyone is signed in to it: No such method. {versions}")),
-        (garbled, format!("Codex said whether anyone is signed in to it in a way Null Code cannot follow. {versions}")),
+        (garbled_answer, garbled.clone()),
     ];
+    // Each is not an account of any kind the schema gives, so it says nothing of whether anyone is signed in.
+    let accounts = [json!(false), json!({}), json!(""), json!(0), json!({"type": "dream"}), json!({"type": "chatgpt"})];
+    for account in accounts {
+        let answer = json!({"id": 1, "result": {"account": account, "requiresOpenaiAuth": true}});
+        cases.push((answer, garbled.clone()));
+    }
 
     for (answer, why) in cases {
-        let (thread, given) = sent_one(asked_who(answer)).await;
+        let (thread, given) = sent_one(asked_who(answer.clone())).await;
 
         let why = format!("This message did not reach Codex. {why}");
-        assert_eq!(conversation(&thread)[1..], [(Failure, why.as_str(), false)]);
+        assert_eq!(conversation(&thread)[1..], [(Failure, why.as_str(), false)], "{answer}");
         assert_eq!(given.len(), 3, "{given:?}");
     }
 }
@@ -1266,17 +1411,18 @@ async fn answering_recorded(recording: Recording, answer: Answer) -> (Thread, Ve
 }
 
 /// A shell script that stands in for `codex app-server`. Each launch notes itself in the file named by its first
-/// argument, writes each line it is sent to that file's name with `.` and the launch's number after it, and answers
-/// as Codex 0.999.0 would: each conversation it starts or resumes is `conversation-1`, and each message's turn
-/// replies "Partial reply", streamed. Its first launch does as its second argument says, in its first turn where that is what it is about: `dies` exits partway through
-/// the reply, saying why on its stderr; `exits` exits once it has replied, having already stopped reading; `swallows`
-/// takes the message and exits without a word; `refuses` exits as it starts, as a `codex` without the app-server
-/// does; `unwelcoming` refuses to begin a session; `garbles` writes a line that is no JSON-RPC before its reply;
-/// `misshapes` writes the start of an item in a shape Codex does not write it in; `waits` stops partway through the
-/// reply until it is interrupted; `slow` answers the message only a second after it is sent, and then waits as
-/// `waits` does; and `ignores` starts a process, writes its own id, which is its group's, and that process's to the
-/// file named by the first argument with `.child` after it, and stops partway through the reply, ignoring both the
-/// interrupt and the request to end, as its process does.
+/// argument, writes each line it is sent to that file's name with `.` and the launch's number after it, and answers as
+/// Codex 0.999.0 would: each conversation it starts or resumes is `conversation-1`, and each message's turn replies
+/// "Partial reply", streamed. Its first launch does as its second argument says, in its first turn where that is what
+/// it is about: `dies` exits partway through the reply, saying why on its stderr; `exits` exits once it has replied,
+/// having already stopped reading; `swallows` takes the message and exits without a word; `refuses` exits as it starts,
+/// as a `codex` without the app-server does; `mute` never says who is signed in to it, and `late` says only a second
+/// after it is asked; `unwelcoming` refuses to begin a session; `garbles` writes a line that is no JSON-RPC before its
+/// reply; `misshapes` writes the start of an item of the turn in a shape Codex does not write it in; `waits` stops
+/// partway through the reply until it is interrupted; `slow` answers the message only a second after it is sent, and
+/// then waits as `waits` does; and `ignores` starts a process, writes its own id, which is its group's, and that
+/// process's to the file named by the first argument with `.child` after it, and stops partway through the reply,
+/// ignoring both the interrupt and the request to end, as its process does.
 /// It is POSIX sh, for macOS as for Linux.
 const STAND_IN: &str = r#"
 LAUNCHES=$1 FIRST=$2
@@ -1300,6 +1446,8 @@ while read -r line; do
             printf '{"id":%s,"result":{"userAgent":"nullcode/0.999.0 (stand-in)","codexHome":"/codex"}}\n' "$id"
         fi ;;
     *'"method":"account/read"'*)
+        if first mute; then continue; fi
+        if first late; then sleep 1; fi
         printf '{"id":%s,"result":{"account":{"type":"apiKey"},"requiresOpenaiAuth":true}}\n' "$id" ;;
     *'"method":"thread/start"'* | *'"method":"thread/resume"'*)
         printf '{"id":%s,"result":{"thread":{"id":"conversation-1"}}}\n' "$id" ;;
@@ -1310,7 +1458,7 @@ while read -r line; do
         if this slow; then sleep 1; fi
         printf '{"id":%s,"result":{"turn":{"id":"%s","items":[],"status":"inProgress","error":null}}}\n' "$id" "$turn"
         if this garbles; then echo 'Codex says hello'; fi
-        if this misshapes; then printf '%s\n' '{"method":"item/started","params":{"item":7}}'; continue; fi
+        if this misshapes; then tell item/started '"item":7'; continue; fi
         if this slow; then continue; fi
         if this ignores; then
             trap '' TERM
@@ -1344,6 +1492,16 @@ fn stand_in(launches: &Path, first: &str) -> Codex {
         command
     };
     Codex::spawning(command, [("PATH".into(), std::env::var_os("PATH").unwrap())])
+}
+
+/// Waits, for ten seconds at most, until `done`, which is `what` the test waits on.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    let waited = tokio::time::timeout(Duration::from_secs(10), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    waited.await.unwrap_or_else(|_| panic!("{what}"));
 }
 
 /// The lines launch `number` of a [`STAND_IN`] noting its launches in `launches` was sent.
@@ -1493,6 +1651,33 @@ async fn a_codex_that_will_not_begin_a_session_fails_the_turn_with_its_reason_an
     );
 }
 
+/// From the moment the user interrupts, nothing more of the turn is sent: an interrupt while Codex has yet to say who
+/// is signed in to it ends the turn at once, as interrupted, and lets the app-server go, whether Codex would have
+/// answered a moment later or never.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_while_codex_is_being_started_ends_the_turn_at_once_and_nothing_more_is_sent() {
+    for first in ["late", "mute"] {
+        let path = SocketPath::new();
+        let launches = path.0.with_file_name("launches");
+        start_daemon(&path, stand_in(&launches, first));
+        let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
+
+        client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+        client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+        until("Codex was asked who is signed in to it", || sent_to(&launches, 1).len() == 3).await;
+        let interrupted = std::time::Instant::now();
+        client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+        client.settle(&mut thread).await;
+        let ended = interrupted.elapsed();
+        // Long enough for a Codex that answers late to have been sent anything more.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        assert_eq!(conversation(&thread)[1..], [(Interruption, "You interrupted this turn.", false)], "{first}");
+        assert!(ended < Duration::from_secs(3), "{first}: the turn ended {ended:?} after the interrupt");
+        assert_eq!(sent_to(&launches, 1), handshake(None)[..3], "{first}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_daemon_with_no_codex_says_so_and_that_the_message_did_not_reach_codex() {
     let path = SocketPath::new();
@@ -1581,6 +1766,7 @@ async fn an_interrupt_before_codex_names_the_turn_reaches_codex_once_it_does() {
 
     client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
     client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+    until("Codex was sent the message", || sent_to(&launches, 1).len() == 5).await;
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
 
