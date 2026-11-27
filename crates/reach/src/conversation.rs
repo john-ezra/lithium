@@ -309,7 +309,9 @@ fn converse_with_the_test_agent(
         terminal.wait_for(&word, WAIT)?;
     }
     terminal.type_keys(CONTROL_T).map_err(|error| format!("cannot type into the interface: {error}"))?;
-    terminal.wait_for("d delete", WAIT)?;
+    // The thread's row, chosen, which shows only once the daemon has listed its threads, as it may after the thread
+    // has opened, the list being asked for after the thread is.
+    terminal.wait_for("› idle", WAIT)?;
     terminal.type_keys(b"d").map_err(|error| format!("cannot type into the interface: {error}"))?;
     // Drawn only once the key that confirms acts.
     terminal.wait_for("ctrl+y delete", WAIT)?;
