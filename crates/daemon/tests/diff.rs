@@ -498,11 +498,12 @@ async fn reading_what_changed_runs_nothing_the_repository_sets_up_and_writes_not
     assert!(!project.join(".git/index.lock").exists());
 }
 
-/// A filter the settings name only once the daemon has listed the filters to give no command, which Git may have run
-/// with the command it was given, has the daemon show nothing Git said. Here the settings name it while Git compares
-/// the files, which Git holds up to read the attributes of the repository's top, a pipe the test answers.
+/// A filter the settings name only once the daemon has listed the filters to give no command, and the attributes give
+/// every file, never runs, since Git can start nothing while it compares: the file compares as it is on the disk. Here
+/// both are named while Git compares the files, which Git holds up to read the attributes of the repository's top, a
+/// pipe the test answers.
 #[tokio::test]
-async fn a_filter_named_in_the_settings_while_git_read_them_has_nothing_shown() {
+async fn a_filter_named_in_the_settings_while_git_read_them_never_runs() {
     use std::os::unix::fs::OpenOptionsExt;
     let path = SocketPath::new();
     start_daemon(&path, agents());
@@ -513,9 +514,10 @@ async fn a_filter_named_in_the_settings_while_git_read_them_has_nothing_shown() 
     let attributes = std::ffi::CString::new(project.join(".gitattributes").as_os_str().as_bytes()).unwrap();
     // SAFETY: the path is a C string.
     assert_eq!(unsafe { libc::mkfifo(attributes.as_ptr(), 0o600) }, 0);
+    let mark = project.parent().unwrap().join("mark");
     let answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let answering = {
-        let (project, answered) = (project.clone(), answered.clone());
+        let (project, answered, mark) = (project.clone(), answered.clone(), mark.clone());
         std::thread::spawn(move || {
             let mut named = false;
             while !answered.load(std::sync::atomic::Ordering::Relaxed) {
@@ -524,8 +526,9 @@ async fn a_filter_named_in_the_settings_while_git_read_them_has_nothing_shown() 
                     .custom_flags(libc::O_NONBLOCK)
                     .open(project.join(".gitattributes"));
                 match opened {
-                    Ok(_held) if !named => {
-                        git(&project, &["config", "filter.late.clean", "cat"]);
+                    Ok(mut held) if !named => {
+                        git(&project, &["config", "filter.late.clean", &format!("touch '{}'; cat", mark.display())]);
+                        std::io::Write::write_all(&mut held, b"* filter=late\n").unwrap();
                         named = true;
                     }
                     Ok(_) => {}
@@ -540,12 +543,9 @@ async fn a_filter_named_in_the_settings_while_git_read_them_has_nothing_shown() 
     answered.store(true, std::sync::atomic::Ordering::Relaxed);
 
     assert!(answering.join().unwrap(), "Git never read the attributes");
-    assert_eq!(
-        said,
-        Err("the Git settings named a new filter while the daemon read what changed, which Git may have run, so \
-             nothing Git said is shown"
-            .to_owned())
-    );
+    let changed: Vec<String> = said.unwrap().files.into_iter().map(|file| file.path).collect();
+    assert_eq!(changed, ["README.md"]);
+    assert!(!mark.exists(), "the filter ran");
 }
 
 /// A file is told by its own name whatever it holds: a quote, a tab, a line break, or bytes that are not UTF-8, which

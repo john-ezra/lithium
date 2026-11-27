@@ -26,9 +26,10 @@
 //! - Reading where a folder stands, which the daemon does by itself, runs nothing: no hook, no pager, no fsmonitor,
 //!   and no filter, since neither command it runs converts a file's contents; it takes no lock it can do without, so
 //!   it never writes the index; and a read that does not end in [`READ_LIMIT`] is ended.
-//! - Reading what changed in a folder, which the daemon does when the user asks, is a read as that is, which also
-//!   runs no filter, no program of the user's for diffs, and nothing in a submodule, and is bounded in time and in
-//!   what it reads, as [`diff`] says.
+//! - Reading what changed in a folder, which the daemon does when the user asks, is a read as that is, in which Git
+//!   besides can start no program at all, nor on Linux a thread, so runs no filter, no program of the user's for
+//!   diffs, and nothing in a submodule, and is bounded in time and in what it reads, as [`diff`] says.
+//! - Git speaks untranslated, whatever the user's language, as the daemon reads some of what it says.
 
 mod diff;
 
@@ -101,7 +102,7 @@ const READ_LIMIT: Duration = Duration::from_secs(5);
 const NAMED: &str = "a git the daemon ran";
 
 /// What every `git` the daemon runs is given in its environment, besides the daemon's.
-const ENVIRONMENT: [(&str, &str); 3] = [
+const ENVIRONMENT: [(&str, &str); 4] = [
     // No transport at all, and so no remote, no `ssh`, and no credential helper: an empty list of those allowed, which
     // replaces any the daemon was given and outranks every setting.
     ("GIT_ALLOW_PROTOCOL", ""),
@@ -110,6 +111,9 @@ const ENVIRONMENT: [(&str, &str); 3] = [
     ("GIT_NO_LAZY_FETCH", "1"),
     // Not to ask for a user name or a password, which it would only need for a remote.
     ("GIT_TERMINAL_PROMPT", "0"),
+    // Its words, and the system's it quotes, untranslated, as the daemon reads some of them: the marks [`refused`]
+    // takes away, and what [`diff`] tells a refused thread by. Only the language of messages: never how text is read.
+    ("LANGUAGE", "C"),
 ];
 
 /// What a `git` command is run for.
@@ -567,6 +571,7 @@ impl Git {
     ) -> Result<Printed, String> {
         let groups = if purpose == Purpose::Undo { &self.undoing } else { &self.groups };
         let cannot = |error: io::Error| match error.kind() {
+            _ if error.raw_os_error() == Some(diff::UNBOUND) => diff::UNBOUND_SAID.to_owned(),
             io::ErrorKind::NotFound if !folder.is_dir() => format!("{} is not there", folder.display()),
             io::ErrorKind::NotFound => "git is not installed, or not on the daemon's PATH".to_owned(),
             _ => format!("git cannot be run: {error}"),
@@ -912,7 +917,8 @@ mod tests {
         let read = [&["--no-pager"][..], &all, &["-c", "core.hooksPath=/dev/null", "status"]].concat();
         let make = [&all[..], &["status"]].concat();
         let undo = [&all[..], &["-c", "core.hooksPath=/dev/null", "status"]].concat();
-        let set = [("GIT_ALLOW_PROTOCOL", ""), ("GIT_NO_LAZY_FETCH", "1"), ("GIT_TERMINAL_PROMPT", "0")];
+        let set =
+            [("GIT_ALLOW_PROTOCOL", ""), ("GIT_NO_LAZY_FETCH", "1"), ("GIT_TERMINAL_PROMPT", "0"), ("LANGUAGE", "C")];
         let read_set = [&set[..], &[("GIT_OPTIONAL_LOCKS", "0")]].concat();
         let purposes =
             [(Purpose::Read, read, read_set), (Purpose::Make, make, set.to_vec()), (Purpose::Undo, undo, set.to_vec())];

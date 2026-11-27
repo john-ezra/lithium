@@ -4,12 +4,20 @@
 //! It is read as where a folder stands is, running nothing the user or the repository set up, writing nothing, and
 //! reaching no remote, and besides:
 //!
-//! - No filter: each filter the settings name is given no command and is not required, so Git compares a file as it
-//!   is on the disk. Git reads a filter's command from the settings as it starts, and nothing tells it to run none
-//!   whatever they say, so the daemon asks which filters they name before Git compares and again once it has ended,
-//!   and refuses the diff if they then name one they did not, which Git may have run. What that leaves possible: a
-//!   filter named after the first asking and taken away again before the second, while Git read the settings, runs
-//!   unseen, and the diff shows what it made of a file; and a filter that has the diff refused has run.
+//! - Nothing started: no `git` of a diff can start a program, whatever any setting says, and on Linux it can start no
+//!   thread. This, and not what Git is told, is what keeps every program of the user's or the repository's from
+//!   running as it compares. Each `git` starts with the limit on how many processes its user may have at none, set in
+//!   its own process alone, as [`start_nothing`] sets it, which every process it starts would inherit. Git is told to
+//!   do with one thread what it would start more for where a setting turns them off, [`SINGLE_THREADED`]. Before it
+//!   starts, its process tries to start one, and where that is not refused, as for root, Git does not start, and the
+//!   diff says the daemon cannot keep Git from starting programs. Where Git needs a thread that no setting turns off,
+//!   as on Linux to list the files it does not track in a large repository whose settings tell names apart by case
+//!   alone, it stops, and the diff is refused, saying so in the daemon's words and then Git's.
+//! - No filter: each filter the settings name as the daemon lists them, before Git compares, is given no command and
+//!   is not required, so Git compares a file as it is on the disk. A filter the settings name only after that has a
+//!   command Git cannot start: Git compares that file as it is on the disk all the same, or, if they also make it
+//!   required, stops, and the diff is refused. That is all a change of the settings between the listing and Git's
+//!   reading of them can change.
 //! - No program turns a file into text, no program of the user's shows the diff, and no file orders it.
 //! - Every path is from the top of the repository, with the prefixes Git gives by default, and in the bytes Git has
 //!   for it, whatever the user's settings for diffs.
@@ -69,7 +77,7 @@ const UNTRACKED_LISTED: usize = 256 * 1024;
 const SAID: usize = 1024 * 1024;
 
 /// The longest reading a diff may take: twice what any one read of where a folder stands may, for a read that runs
-/// `git` seven times and reads files besides.
+/// `git` six times and reads files besides.
 const DIFF_LIMIT: Duration = Duration::from_secs(10);
 
 /// What is said, after what Git said, of a diff Git could not tell in a repository that may lack what a partial clone
@@ -278,6 +286,8 @@ struct Reader<'a> {
     git: &'a Git,
     top: Top,
     deadline: Deadline,
+    /// How each `git` it runs tries, before it starts, to start a process, as [`start_nothing`] has it.
+    tries: Try,
 }
 
 /// The files Git does not track and does not ignore, as Git listed them.
@@ -299,7 +309,13 @@ struct Top {
 impl<'a> Reader<'a> {
     /// What reads a diff of the repository `folder` is in, in its top, which it finds and holds.
     async fn new(git: &'a Git, folder: &Path, deadline: Deadline) -> Result<Self, String> {
-        let command = git.command(folder, Purpose::Read, ["rev-parse", "--show-toplevel"]);
+        Self::trying(git, folder, deadline, try_a_start).await
+    }
+
+    /// What [`Self::new`] makes, with each `git` it runs trying to start a process by `tries`.
+    async fn trying(git: &'a Git, folder: &Path, deadline: Deadline, tries: Try) -> Result<Self, String> {
+        let mut command = limited(git, ["rev-parse", "--show-toplevel"], tries);
+        command.current_dir(folder);
         let bounds = Bounds { deadline: Some(deadline), printed: SAID };
         let top = git.run_within(folder, Purpose::Read, command, bounds).await?;
         if top.code != Some(0) || top.cut {
@@ -307,7 +323,7 @@ impl<'a> Reader<'a> {
         }
         let path = PathBuf::from(OsStr::from_bytes(top.stdout.strip_suffix(b"\n").unwrap_or(&top.stdout)));
         let held = hold(&path).map_err(|error| format!("the daemon cannot open the top of the repository: {error}"))?;
-        Ok(Self { git, top: Top { path, held }, deadline })
+        Ok(Self { git, top: Top { path, held }, deadline, tries })
     }
 
     /// The commit to tell what changed from, by its full id, and as the diff says it: `started_at`, if the thread
@@ -329,32 +345,33 @@ impl<'a> Reader<'a> {
             Some(1) => {
                 return Err("the repository has no commit yet, so there is nothing to tell what changed from".into());
             }
-            _ => return Err(refused(&at.stderr, "Git cannot tell which commit to tell what changed from")),
+            _ => return Err(cannot(&at.stderr, "tell which commit to tell what changed from")),
         };
         let short = self.read(&["rev-parse", "--short", &commit], SAID).await?;
         if short.code != Some(0) || short.cut {
-            return Err(refused(&short.stderr, "Git cannot tell which commit to tell what changed from"));
+            return Err(cannot(&short.stderr, "tell which commit to tell what changed from"));
         }
         let short = String::from_utf8_lossy(&short.stdout).trim_end().to_owned();
         Ok((commit, if started_at.is_some() { Since::Started(short) } else { Since::Now(short) }))
     }
 
-    /// What Git prints of what differs from `commit` in the files it tracks, as [`diff_args`] has it, with no filter
-    /// the settings name before it starts nor once it has ended.
+    /// What Git prints of what differs from `commit` in the files it tracks, as [`diff_args`] has it, with each filter
+    /// the settings name as it starts given no command.
     async fn tracked(&self, commit: &str) -> Result<Printed, String> {
         let filters = self.filters().await?;
+        self.compared(commit, &filters).await
+    }
+
+    /// What Git prints of what differs from `commit` in the files it tracks, as [`diff_args`] has it, with each of
+    /// `filters` given no command.
+    async fn compared(&self, commit: &str, filters: &BTreeSet<Vec<u8>>) -> Result<Printed, String> {
         let mut command = self.command(diff_args(commit));
-        command.envs(numbered(0, &unset_filters(&filters)));
+        command.envs(numbered(0, &unset_filters(filters)));
         let tracked = self.run(command, LONGEST).await?;
         if tracked.code != Some(0) && !tracked.cut {
             // Git's words alone do not tell a missing object a clone was promised from one that is lost.
-            let partial = if self.is_partial().await { MAY_LACK } else { "" };
-            return Err(refused(&tracked.stderr, "Git cannot tell what changed") + partial);
-        }
-        if !self.filters().await?.is_subset(&filters) {
-            return Err("the Git settings named a new filter while the daemon read what changed, which Git may have \
-                        run, so nothing Git said is shown"
-                .to_owned());
+            let partial = !wanted_to_start(&tracked.stderr) && self.is_partial().await;
+            return Err(cannot(&tracked.stderr, "tell what changed") + if partial { MAY_LACK } else { "" });
         }
         Ok(tracked)
     }
@@ -376,7 +393,7 @@ impl<'a> Reader<'a> {
         let listed = self.read(&listing, SAID).await?;
         // Git says 1 where no setting is named so.
         if !matches!(listed.code, Some(0 | 1)) || listed.cut {
-            return Err(refused(&listed.stderr, "Git cannot read the repository's settings"));
+            return Err(cannot(&listed.stderr, "read the repository's settings"));
         }
         Ok(filter_names(&listed.stdout))
     }
@@ -386,7 +403,7 @@ impl<'a> Reader<'a> {
         let listing = ["ls-files", "-z", "--others", "--exclude-standard", "--full-name"];
         let listed = self.read(&listing, UNTRACKED_LISTED).await?;
         if listed.code != Some(0) && !listed.cut {
-            return Err(refused(&listed.stderr, "Git cannot list the files it does not track"));
+            return Err(cannot(&listed.stderr, "list the files it does not track"));
         }
         let mut paths: Vec<Vec<u8>> = listed.stdout.split(|byte| *byte == 0).map(<[u8]>::to_vec).collect();
         // What follows the last NUL is the start of a path Git was ended in the middle of, or nothing.
@@ -410,7 +427,7 @@ impl<'a> Reader<'a> {
     /// `git`, to read, with `args`, started in the top as it is held. Started there, rather than told of it, as Git
     /// also looks at the folder it was started in; and at the top Git looks no further, so never goes by its path.
     fn command(&self, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Command {
-        let mut command = self.git.command_unplaced(Purpose::Read, args);
+        let mut command = limited(self.git, args, self.tries);
         let top = self.top.held.as_raw_fd();
         // SAFETY: the closure runs in the forked child, where fchdir is safe to call, and the top is held open as long
         // as the reader, which runs every command it makes.
@@ -419,6 +436,111 @@ impl<'a> Reader<'a> {
         }
         command
     }
+}
+
+/// `git`, to read for a diff, with `args`, which can start no process, nor on Linux any thread, as [`start_nothing`]
+/// makes it, trying to by `tries`.
+fn limited(git: &Git, args: impl IntoIterator<Item = impl AsRef<OsStr>>, tries: Try) -> Command {
+    let threads = SINGLE_THREADED.iter().map(OsString::from);
+    let mut command =
+        git.command_unplaced(Purpose::Read, threads.chain(args.into_iter().map(|arg| arg.as_ref().to_owned())));
+    // SAFETY: the closure runs in the forked child, where it makes system calls alone, as `start_nothing` says.
+    unsafe {
+        command.pre_exec(move || start_nothing(tries));
+    }
+    command
+}
+
+/// The settings that have Git do with one thread what it would start more for where a setting turns them off: compare
+/// the files of a large index, and read an index written so that threads can.
+const SINGLE_THREADED: [&str; 4] = ["-c", "core.preloadIndex=false", "-c", "index.threads=1"];
+
+/// How a child tries to start a process: [`try_a_start`], but in a test.
+type Try = fn() -> io::Result<Tried>;
+
+/// What came of a try to start a process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tried {
+    /// The system refused it, as a process may start no more.
+    Refused,
+    /// It started, and ended at once.
+    Started,
+}
+
+/// The error with which a `git` of a diff does not start, where the limit on its user's processes does not bind it:
+/// one no other step of starting a program gives.
+pub(super) const UNBOUND: i32 = libc::ENOTRECOVERABLE;
+
+/// What a diff says where [`UNBOUND`] keeps its `git` from starting.
+pub(super) const UNBOUND_SAID: &str =
+    "the daemon cannot keep Git from starting programs where it runs, so it does not compare what changed";
+
+/// Done in the child of the daemon that is to run a diff's `git`, before it does: sets the limit on how many
+/// processes its user may have, for it and all it starts, to none, so that Git can start no program, and on Linux,
+/// where a thread counts as one, no thread; then `tries` to start a process, which must be refused, or else the limit
+/// does not bind here, as it does not for root, and the error is [`UNBOUND`]. Every step is a system call, which takes
+/// no lock and allocates nothing, as a child of a program with threads may do alone before it starts another.
+fn start_nothing(tries: Try) -> io::Result<()> {
+    let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: setrlimit reads the limit it is given.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &none) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    match tries()? {
+        Tried::Refused => Ok(()),
+        Tried::Started => Err(io::Error::from_raw_os_error(UNBOUND)),
+    }
+}
+
+/// Tries to start a process, which, if it starts, exits at once doing nothing, and is reaped. Any failure but the
+/// system's refusal for want of a process is the error.
+fn try_a_start() -> io::Result<Tried> {
+    // By the system call alone on Linux, so that no handler the C library runs at a fork takes a lock.
+    #[cfg(target_os = "linux")]
+    // SAFETY: the new process has a copy of this one's memory and only exits; no argument is a pointer.
+    let started = unsafe { libc::syscall(libc::SYS_clone, libc::c_long::from(libc::SIGCHLD), 0, 0, 0, 0) };
+    // In a child with one thread, whose handlers take only locks no other thread can hold.
+    #[cfg(not(target_os = "linux"))]
+    // SAFETY: the new process only exits.
+    let started = libc::c_long::from(unsafe { libc::fork() });
+    match started {
+        // SAFETY: _exit ends the process at once, running nothing.
+        0 => unsafe { libc::_exit(0) },
+        -1 => match io::Error::last_os_error() {
+            refused if refused.raw_os_error() == Some(libc::EAGAIN) => Ok(Tried::Refused),
+            error => Err(error),
+        },
+        child => {
+            let child = child as libc::pid_t;
+            // SAFETY: waitpid writes no status where it is given none.
+            while unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) } == -1
+                && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+            {}
+            Ok(Tried::Started)
+        }
+    }
+}
+
+/// What the system says, in the words Git is made to quote it in, of a thread or a process it refuses for want of
+/// one, which Git says after what it could not start.
+const REFUSED_A_START: &str = "Resource temporarily unavailable";
+
+/// Whether a `git` that failed with `stderr` wanted a thread or a process, which [`start_nothing`] keeps it from.
+fn wanted_to_start(stderr: &str) -> bool {
+    stderr.contains(REFUSED_A_START)
+}
+
+/// Why a `git` of a diff that failed with `stderr` could not do what it was run to, `doing`, for the user, as
+/// [`refused`] says it: for want of a thread or a process, the daemon's own words for that, else that Git cannot.
+fn cannot(stderr: &str, doing: &str) -> String {
+    let context = match wanted_to_start(stderr) {
+        true => format!(
+            "the daemon lets Git start no thread and no program while it compares, and this repository's settings \
+             make Git need one to {doing}"
+        ),
+        false => format!("Git cannot {doing}"),
+    };
+    refused(stderr, &context)
 }
 
 /// The folder at `path`, opened as a folder, through no link at its last part, and without waiting, as for a pipe.
@@ -980,6 +1102,125 @@ mod tests {
             assert_eq!(files, unread);
             assert!(reached == Reached::Failed);
         }
+    }
+
+    /// A repository at `top` whose one commit holds `README.md`, which is changed since, and whose settings name a filter
+    /// for every file, `mark`, whose command would make the file `mark` beside it.
+    fn marked(top: &Path) -> PathBuf {
+        repository(top);
+        let mark = top.parent().unwrap().join("mark");
+        run_git(top, &["config", "filter.mark.clean", &format!("touch '{}'; cat", mark.display())]);
+        std::fs::write(top.join(".gitattributes"), "* filter=mark\n").unwrap();
+        std::fs::write(top.join("README.md"), "A project, changed\n").unwrap();
+        mark
+    }
+
+    /// A filter the settings name that the listing of filters did not see, and so gives a command, is never run: Git
+    /// compares the file as it is on the disk.
+    #[tokio::test]
+    async fn a_filter_the_listing_did_not_see_never_runs() {
+        let directory = TestDirectory::new();
+        std::fs::create_dir_all(&directory.0).unwrap();
+        let top = std::fs::canonicalize(&directory.0).unwrap().join("project");
+        let mark = marked(&top);
+        let git = Git::with_settings("/dev/null");
+
+        let reader = Reader::new(&git, &top, Deadline::after(DIFF_LIMIT)).await.unwrap();
+        let (commit, _) = reader.since(None).await.unwrap();
+        let compared = reader.compared(&commit, &BTreeSet::new()).await.unwrap();
+
+        let (files, _) = shown(tracked_files(&compared.stdout, compared.cut));
+        let changed: Vec<_> = files.iter().map(|file| (file.path.as_str(), &file.contents)).collect();
+        let hunks = Contents::Hunks("@@ -1 +1 @@\n-A project\n+A project, changed\n".to_owned());
+        assert_eq!(changed, [("README.md", &hunks)]);
+        assert!(!mark.exists(), "the filter ran");
+    }
+
+    /// A repository in a folder of the test's own whose one commit holds `README.md` and `files` more files, and the
+    /// folder, which is the repository's top.
+    fn holding(directory: &TestDirectory, files: usize) -> PathBuf {
+        std::fs::create_dir_all(&directory.0).unwrap();
+        let top = std::fs::canonicalize(&directory.0).unwrap().join("project");
+        std::fs::create_dir_all(top.join("many")).unwrap();
+        for file in 0..files {
+            std::fs::write(top.join(format!("many/{file}")), format!("{file}\n")).unwrap();
+        }
+        repository(&top);
+        top
+    }
+
+    /// Git compares with a thread for each part of a large index, and reads the index with threads where it is written
+    /// so that it can be and the settings ask: neither, since Git can start no thread, keeps it from telling what
+    /// changed.
+    #[tokio::test]
+    async fn a_diff_is_told_though_git_would_compare_or_read_the_index_with_threads() {
+        let large = TestDirectory::new();
+        let large = (holding(&large, 2000), large);
+        let threaded = TestDirectory::new();
+        let threaded = (holding(&threaded, 0), threaded);
+        run_git(&threaded.0, &["config", "index.threads", "4"]);
+        run_git(&threaded.0, &["-c", "index.recordEndOfIndexEntries=true", "update-index", "--force-write-index"]);
+        let git = Git::with_settings("/dev/null");
+
+        for (top, _) in [large, threaded] {
+            std::fs::write(top.join("README.md"), "A project, changed\n").unwrap();
+            let diff = git.diff(&top, None).await.unwrap();
+            let changed: Vec<&str> = diff.files.iter().map(|file| file.path.as_str()).collect();
+            assert_eq!(changed, ["README.md"], "in {}", top.display());
+        }
+    }
+
+    /// A repository whose settings say its files' names are told apart by case alone, as on a filesystem that does
+    /// not, has Git on Linux list the files it does not track, past a few thousand in the index, with threads no setting
+    /// turns off: the diff is refused, saying why, and never shown without them.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_diff_git_needs_a_thread_for_is_refused_saying_why() {
+        let directory = TestDirectory::new();
+        let top = holding(&directory, 4100);
+        run_git(&top, &["config", "core.ignorecase", "true"]);
+        std::fs::write(top.join("new.txt"), "new\n").unwrap();
+        let git = Git::with_settings("/dev/null");
+
+        let reason = git.diff(&top, None).await.unwrap_err();
+
+        let said = "the daemon lets Git start no thread and no program while it compares, and this repository's \
+                    settings make Git need one to list the files it does not track: unable to create lazy_dir thread: \
+                    Resource temporarily unavailable";
+        assert_eq!(reason, said);
+    }
+
+    /// The limit on processes is set in each `git`'s own process alone: the daemon's is as it was.
+    #[tokio::test]
+    async fn a_diff_leaves_the_daemons_own_limit_on_processes_as_it_was() {
+        let limit = || {
+            let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            // SAFETY: getrlimit writes the limit where it is given.
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut limit) }, 0);
+            (limit.rlim_cur, limit.rlim_max)
+        };
+        let directory = TestDirectory::new();
+        let top = holding(&directory, 0);
+        let before = limit();
+
+        Git::with_settings("/dev/null").diff(&top, None).await.unwrap();
+
+        assert_eq!(limit(), before);
+        assert_ne!(before, (0, 0));
+    }
+
+    /// Where a `git`'s try to start a process is not refused, as where the limit on processes does not bind, no `git`
+    /// of the diff runs, and the diff says why in the daemon's own words. Nothing this test can run as is unbound, so
+    /// the try is made to start one.
+    #[tokio::test]
+    async fn a_diff_where_git_could_start_a_program_is_refused() {
+        let directory = TestDirectory::new();
+        let top = holding(&directory, 0);
+        let git = Git::with_settings("/dev/null");
+
+        let refused = Reader::trying(&git, &top, Deadline::after(DIFF_LIMIT), || Ok(Tried::Started)).await;
+
+        assert_eq!(refused.err().as_deref(), Some(UNBOUND_SAID));
     }
 
     /// A top is held only as a folder: a link put at its path is not followed, and a pipe is not waited on.

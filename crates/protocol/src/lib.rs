@@ -21,10 +21,11 @@
 //! refers to content the daemon keeps once, by the content's hash. The daemon may send a fresh
 //! [`DaemonMessage::Snapshot`] of a thread at any time, which replaces the client's copy.
 //!
-//! A [`ClientMessage::Diff`] asks what differs in the repository of a thread's folder from the commit the folder was
-//! at when the thread started, which the daemon reads from Git each time it is asked and keeps nowhere, and answers
-//! with a [`DaemonMessage::Diff`], or a [`DaemonMessage::NoDiff`] that says why there is none, each naming the request
-//! it answers. One request at a time is read for a connection: a new one ends any it had not answered, which goes
+//! A [`ClientMessage::Diff`] asks what differs in the repository of a thread's folder from the commit the folder was at
+//! when the thread started, which the daemon reads from Git each time it is asked, with a Git that can start no
+//! program, so that nothing of the user's or the repository's runs for it, and keeps nowhere, and answers with a
+//! [`DaemonMessage::Diff`], or a [`DaemonMessage::NoDiff`] that says why there is none, each naming the request it
+//! answers. One request at a time is read for a connection: a new one ends any it had not answered, which goes
 //! unanswered.
 //!
 //! A [`ClientMessage::List`] asks for every thread the daemon has, each as a [`ThreadSummary`]: what it is about, where
@@ -142,8 +143,9 @@ pub enum ClientMessage {
     Look { thread: ThreadId },
     /// Asks what differs in the repository of the folder of `thread` from the commit the folder was at when the
     /// thread started, or, for a thread with no record of that, from the commit it is at now. The daemon reads it
-    /// from Git now, and answers once Git has said, with a [`DaemonMessage::Diff`] or a [`DaemonMessage::NoDiff`],
-    /// which may come after the answers to what was sent after it. `request` is the client's number for the request,
+    /// from Git now, with a Git that can start no program, so that nothing of the user's or the repository's runs for
+    /// it and every file compares as it is on the disk, and answers once Git has said, with a [`DaemonMessage::Diff`]
+    /// or a [`DaemonMessage::NoDiff`], which may come after the answers to what was sent after it. `request` is the client's number for the request,
     /// which the answer names. It ends any `Diff` the connection sent before that has not been answered, which then
     /// is not; a thread the daemon does not have is answered with a `NoDiff`.
     Diff { thread: ThreadId, request: u64 },
