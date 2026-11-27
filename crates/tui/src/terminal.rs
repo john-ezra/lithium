@@ -79,19 +79,17 @@ impl TerminalPage {
         self.shown.as_ref().map(|shown| shown.thread)
     }
 
-    /// Shows the terminal of `thread`, and returns what asks the daemon for it, which starts one if none runs.
+    /// Takes up the terminal of `thread`, and returns what asks the daemon for it, which starts one if none runs.
     pub fn open(&mut self, app: &App, thread: ThreadId) -> ClientMessage {
         let room = room(app);
         self.shown = Some(Shown { thread, emulator: None, stage: Stage::Opening, room });
         self.area.clear();
         self.area.add(&self.said);
-        self.view.visible(true);
         ClientMessage::OpenTerminal { thread, size: room }
     }
 
-    /// Hides the page, and returns what tells the daemon the interface no longer follows the terminal, which goes on.
+    /// Lets the terminal go, and returns what tells the daemon the interface no longer follows it, which goes on.
     pub fn close(&mut self) -> Option<ClientMessage> {
-        self.view.visible(false);
         self.area.clear();
         let shown = self.shown.take()?;
         Some(ClientMessage::LeaveTerminal { thread: shown.thread })
@@ -394,6 +392,30 @@ mod tests {
         assert!(
             rows(&resized).iter().any(|row| row == "012345678901234567890123456789012345678901234567890123456789"),
             "{resized}"
+        );
+    }
+
+    /// A room that changes while the daemon has yet to send the terminal is asked for once it has, as the terminal
+    /// then has the room it was opened at.
+    #[test]
+    fn a_room_that_changes_while_the_terminal_opens_is_asked_for_once_it_has() {
+        let (app, sent) = showing(100, 30, earlier());
+
+        app.press("ctrl+]");
+        app.resize(60, 20);
+        settled(&app);
+        terminal(
+            &app,
+            TerminalEvent::Screen { size: TerminalSize { cols: 100, rows: 29 }, screen: Bytes::from(LISTED) },
+        );
+        settled(&app);
+
+        assert_eq!(
+            *sent.borrow(),
+            [
+                ClientMessage::OpenTerminal { thread: THREAD, size: TerminalSize { cols: 100, rows: 29 } },
+                ClientMessage::ResizeTerminal { thread: THREAD, size: TerminalSize { cols: 60, rows: 19 } },
+            ]
         );
     }
 
