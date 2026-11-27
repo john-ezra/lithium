@@ -257,6 +257,11 @@ pub struct Git {
     /// Held by each reading of the files Git does not track for a diff until it ends, which may be long after the diff
     /// gave up on it, for a filesystem that does not answer.
     reading_files: Arc<tokio::sync::Semaphore>,
+    /// How long a read of where a folder stands, a diff, and a taking away of what a start made may each take:
+    /// [`READ_LIMIT`], [`diff::DIFF_LIMIT`], and [`UNDO_LIMIT`], but for a test given [`Self::with_limit`].
+    read_limit: Duration,
+    diff_limit: Duration,
+    undo_limit: Duration,
 }
 
 impl Default for Git {
@@ -269,6 +274,9 @@ impl Default for Git {
             starts: Arc::default(),
             reading: Arc::new(tokio::sync::Semaphore::new(READS_AT_ONCE)),
             reading_files: Arc::new(tokio::sync::Semaphore::new(READS_AT_ONCE)),
+            read_limit: READ_LIMIT,
+            diff_limit: diff::DIFF_LIMIT,
+            undo_limit: UNDO_LIMIT,
         }
     }
 }
@@ -373,6 +381,14 @@ impl Git {
         environment.push(("GIT_CONFIG_NOSYSTEM".into(), "1".into()));
         environment.extend(std::env::var_os("PATH").map(|path| ("PATH".into(), path)));
         Self { environment: Some(environment), ..Self::default() }
+    }
+
+    /// This, with `limit` in place of the daemon's own limit on each read of where a folder stands, each diff, and
+    /// each taking away of what a start made, for a test of what they do rather than of how long they may take: limits
+    /// short enough for the user to wait out are short enough for a slow machine to pass, failing the test for that
+    /// alone. A start's limit on making its worktree is long enough already.
+    pub fn with_limit(self, limit: Duration) -> Self {
+        Self { read_limit: limit, diff_limit: limit, undo_limit: limit, ..self }
     }
 
     /// This, with `variables` in the environment every `git` starts from besides, as though the daemon had been
@@ -525,7 +541,7 @@ impl Git {
     /// of, or the branch of, a worktree that is gone. A `git` of it not done by [`UNDO_LIMIT`] from when it began is ended then, and what it
     /// was to take away is said to be left.
     async fn take_away(&self, made: &Making, why: String) -> String {
-        let until = Instant::now() + UNDO_LIMIT;
+        let until = Instant::now() + self.undo_limit;
         let directory = made.directory.display();
         let record = record_of(&made.repository, &made.directory, &made.records);
         let mut left = Vec::new();
@@ -692,7 +708,7 @@ impl Git {
         };
         let overran = || match purpose {
             Purpose::Read => {
-                format!("Git did not answer within {} seconds, so the daemon ended it", READ_LIMIT.as_secs())
+                format!("Git did not answer within {} seconds, so the daemon ended it", self.read_limit.as_secs())
             }
             Purpose::Compare(comparing) => {
                 format!(
@@ -701,7 +717,7 @@ impl Git {
                 )
             }
             Purpose::Undo(_) => {
-                format!("Git had not taken away what the start made after {} seconds", UNDO_LIMIT.as_secs())
+                format!("Git had not taken away what the start made after {} seconds", self.undo_limit.as_secs())
             }
             // True whether a `git` was ended at the deadline or none was running.
             Purpose::Find(_) | Purpose::Make(_) => format!(
@@ -710,7 +726,7 @@ impl Git {
             ),
         };
         let deadline = match purpose {
-            Purpose::Read => Instant::now() + READ_LIMIT,
+            Purpose::Read => Instant::now() + self.read_limit,
             Purpose::Find(until) | Purpose::Make(until) | Purpose::Undo(until) => until,
             Purpose::Compare(comparing) => comparing.deadline.at,
         };
@@ -1350,7 +1366,7 @@ mod tests {
     }
 
     /// Longer than anything a test waits for takes on a loaded machine, so that only a hang reaches it.
-    const HUNG: Duration = Duration::from_secs(60);
+    pub(super) const HUNG: Duration = Duration::from_secs(60);
 
     /// Returns once `done`, checked every few milliseconds, or panics, saying `what` never came, after [`HUNG`].
     async fn until(what: &str, done: impl Fn() -> bool) {

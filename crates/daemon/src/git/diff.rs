@@ -90,7 +90,7 @@ const UNTRACKED_LISTED: usize = 256 * 1024;
 
 /// The longest reading a diff may take: twice what any one read of where a folder stands may, for a read that runs
 /// `git` six times and reads files besides.
-const DIFF_LIMIT: Duration = Duration::from_secs(10);
+pub(super) const DIFF_LIMIT: Duration = Duration::from_secs(10);
 
 /// What is said, after what Git said, of a diff Git could not tell in a repository that may lack what a partial clone
 /// has yet to fetch, which may or may not be why.
@@ -150,11 +150,7 @@ impl Git {
     /// files Git does not track and does not ignore. The error says, for the user, why that cannot be told, in Git's
     /// own words where Git refused.
     pub(crate) async fn diff(&self, folder: &Path, started_at: Option<&str>) -> Result<Diff, String> {
-        self.diff_within(folder, started_at, DIFF_LIMIT).await
-    }
-
-    /// What [`Self::diff`] tells, within `limit` rather than [`DIFF_LIMIT`].
-    async fn diff_within(&self, folder: &Path, started_at: Option<&str>, limit: Duration) -> Result<Diff, String> {
+        let limit = self.diff_limit;
         let deadline = Deadline::after(limit);
         let (since, tracked, listed) = {
             // Held only while a `git` runs, as reads of where a folder stands wait for the same places; and waited for
@@ -1175,12 +1171,22 @@ fn open_at(within: &OwnedFd, name: &[u8], flags: libc::c_int) -> io::Result<Owne
 pub(super) mod tests {
     use super::*;
     use crate::git::READS_AT_ONCE;
-    use crate::git::tests::git as run_git;
+    use crate::git::tests::{HUNG, git as run_git};
     use crate::store::tests::TestDirectory;
 
     /// How a diff's `git` starts before the daemon holds the top of its repository.
     pub(in crate::git) fn comparing() -> Comparing {
         Comparing { deadline: Deadline::after(DIFF_LIMIT), within: None, binding: BINDING }
+    }
+
+    /// A `git` for a test of what a diff tells rather than of its limit, which no slow machine reaches.
+    fn patient() -> Git {
+        Git::with_settings("/dev/null").with_limit(HUNG)
+    }
+
+    /// A reader of the repository `folder` is in, given as long as `git` gives a diff.
+    async fn reader<'a>(git: &'a Git, folder: &Path) -> Result<Reader<'a>, String> {
+        Reader::new(git, folder, Deadline::after(git.diff_limit)).await
     }
 
     /// `named`, the files of a diff as they are read, as they are shown, with whether they were cut.
@@ -1212,9 +1218,9 @@ pub(super) mod tests {
         let inner = outer.join("inner");
         run_git(&outer, &["clone", "--quiet", outer.to_str().unwrap(), inner.to_str().unwrap()]);
         std::fs::write(inner.join("README.md"), "A project, changed within\n").unwrap();
-        let git = Git::with_settings("/dev/null");
+        let git = patient();
 
-        let reader = Reader::new(&git, &inner, Deadline::after(DIFF_LIMIT)).await.unwrap();
+        let reader = reader(&git, &inner).await.unwrap();
         std::fs::rename(inner.join(".git"), directory.0.join("aside")).unwrap();
         let since = reader.since(None).await;
 
@@ -1238,7 +1244,7 @@ pub(super) mod tests {
         for other in [&sharing, &apart] {
             std::fs::write(other.join("README.md"), "Another repository's change\n").unwrap();
         }
-        let git = Git::with_settings("/dev/null");
+        let git = patient();
 
         let mut said = Vec::new();
         for (other, started_at) in [(&sharing, Some(shared.trim())), (&apart, None)] {
@@ -1269,7 +1275,7 @@ pub(super) mod tests {
         for top in [&main, &linked, &linking] {
             std::fs::write(top.join("README.md"), "A project, changed\n").unwrap();
         }
-        let git = Git::with_settings("/dev/null");
+        let git = patient();
 
         for folder in [main.join("below"), linked, linking] {
             let diff = git.diff(&folder, None).await.unwrap_or_else(|error| panic!("{}: {error}", folder.display()));
@@ -1284,8 +1290,8 @@ pub(super) mod tests {
     async fn a_diff_whose_time_ran_out_before_a_git_began_says_so() {
         let directory = TestDirectory::new();
         let top = holding(&directory, 0);
-        let git = Git::with_settings("/dev/null");
-        let mut reader = Reader::new(&git, &top, Deadline::after(DIFF_LIMIT)).await.unwrap();
+        let git = patient();
+        let mut reader = reader(&git, &top).await.unwrap();
 
         reader.comparing.deadline = Deadline { at: Instant::now(), limit: DIFF_LIMIT };
         let since = reader.since(None).await;
@@ -1303,9 +1309,9 @@ pub(super) mod tests {
         let top = std::fs::canonicalize(&directory.0).unwrap().join("project");
         repository(&top);
         std::fs::write(top.join("new.txt"), "listed\n").unwrap();
-        let git = Git::with_settings("/dev/null");
+        let git = patient();
 
-        let reader = Reader::new(&git, &top, Deadline::after(DIFF_LIMIT)).await.unwrap();
+        let reader = reader(&git, &top).await.unwrap();
         std::fs::rename(&top, directory.0.join("aside")).unwrap();
         std::fs::create_dir(&top).unwrap();
         std::fs::write(top.join("another.txt"), "put in its place\n").unwrap();
@@ -1348,7 +1354,7 @@ pub(super) mod tests {
         let attributes = CString::new(directory.0.join(".gitattributes").as_os_str().as_bytes()).unwrap();
         // SAFETY: the path is a C string.
         assert_eq!(unsafe { libc::mkfifo(attributes.as_ptr(), 0o600) }, 0);
-        let git = Arc::new(Git::with_settings("/dev/null"));
+        let git = Arc::new(patient());
         let files = Arc::clone(&git.reading_files).acquire_many_owned(READS_AT_ONCE as u32).await.unwrap();
         let _all_but_one = Arc::clone(&git.reading).acquire_many_owned(READS_AT_ONCE as u32 - 1).await.unwrap();
         let (comparing, compared) = tokio::sync::oneshot::channel();
@@ -1394,11 +1400,10 @@ pub(super) mod tests {
     async fn a_diff_with_no_place_to_run_git_by_its_limit_is_refused_saying_why() {
         let directory = TestDirectory::new();
         repository(&directory.0);
-        let git = Git::with_settings("/dev/null");
+        let git = Git::with_settings("/dev/null").with_limit(Duration::from_secs(2));
         let _all = Arc::clone(&git.reading).acquire_many_owned(READS_AT_ONCE as u32).await.unwrap();
 
-        let diff =
-            tokio::time::timeout(Duration::from_secs(5), git.diff_within(&directory.0, None, Duration::from_secs(2)));
+        let diff = tokio::time::timeout(Duration::from_secs(5), git.diff(&directory.0, None));
         let refused = diff.await.expect("the diff waited past its limit");
 
         let said = "the daemon was busy running Git for other reads for all of the 2 seconds a diff is given, so it did \
@@ -1442,7 +1447,7 @@ pub(super) mod tests {
             contents,
         };
         let unread = [added("new.txt", Contents::Unread), added("within/", Contents::Repository)];
-        let deadline = Deadline::after(Duration::from_secs(10));
+        let deadline = Deadline::after(HUNG);
         let place = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.unwrap();
         // Unwound without the panic hook, which would print it among the tests' output.
         let panicked = detached(place, |_| std::panic::resume_unwind(Box::new(())));
@@ -1475,9 +1480,9 @@ pub(super) mod tests {
         std::fs::create_dir_all(&directory.0).unwrap();
         let top = std::fs::canonicalize(&directory.0).unwrap().join("project");
         let mark = marked(&top);
-        let git = Git::with_settings("/dev/null");
+        let git = patient();
 
-        let reader = Reader::new(&git, &top, Deadline::after(DIFF_LIMIT)).await.unwrap();
+        let reader = reader(&git, &top).await.unwrap();
         let (commit, _) = reader.since(None).await.unwrap();
         let compared = reader.compared(&commit, &BTreeSet::new()).await.unwrap();
 
@@ -1512,7 +1517,7 @@ pub(super) mod tests {
         let threaded = (holding(&threaded, 0), threaded);
         run_git(&threaded.0, &["config", "index.threads", "4"]);
         run_git(&threaded.0, &["-c", "index.recordEndOfIndexEntries=true", "update-index", "--force-write-index"]);
-        let git = Git::with_settings("/dev/null");
+        let git = patient();
 
         for (top, _) in [large, threaded] {
             std::fs::write(top.join("README.md"), "A project, changed\n").unwrap();
@@ -1532,7 +1537,7 @@ pub(super) mod tests {
         let top = holding(&directory, 4100);
         run_git(&top, &["config", "core.ignorecase", "true"]);
         std::fs::write(top.join("new.txt"), "new\n").unwrap();
-        let git = Git::with_settings("/dev/null");
+        let git = patient();
 
         let reason = git.diff(&top, None).await.unwrap_err();
 
@@ -1555,7 +1560,7 @@ pub(super) mod tests {
         let top = holding(&directory, 0);
         let before = limit();
 
-        Git::with_settings("/dev/null").diff(&top, None).await.unwrap();
+        patient().diff(&top, None).await.unwrap();
 
         assert_eq!(limit(), before);
         assert_ne!(before, (0, 0));
@@ -1569,8 +1574,9 @@ pub(super) mod tests {
     async fn git_runs_only_where_the_system_says_the_limit_binds_and_a_try_to_start_is_refused() {
         let directory = TestDirectory::new();
         let top = holding(&directory, 0);
-        let git = Git::with_settings("/dev/null");
-        let reader = |exempt, tries| Reader::bound(&git, &top, Deadline::after(DIFF_LIMIT), Binding { exempt, tries });
+        let git = patient();
+        let reader =
+            |exempt, tries| Reader::bound(&git, &top, Deadline::after(git.diff_limit), Binding { exempt, tries });
         let refused = || Ok(Tried::Refused);
 
         let exempt = reader(|| true, refused).await;
@@ -1661,7 +1667,7 @@ pub(super) mod tests {
         drop(answer);
         given_up.send(()).unwrap();
 
-        assert_eq!(reading.recv_timeout(Duration::from_secs(5)), Ok(1));
+        assert_eq!(reading.recv_timeout(HUNG), Ok(1));
     }
 
     /// A file below a pipe put in a folder's place is left out at once, never waited on.
@@ -1679,7 +1685,7 @@ pub(super) mod tests {
             read.send(read_untracked(&top, vec![b"folder/file".to_vec()], LONGEST, &|| true).0.len())
         });
 
-        assert_eq!(reading.recv_timeout(Duration::from_secs(5)), Ok(0));
+        assert_eq!(reading.recv_timeout(HUNG), Ok(0));
     }
 
     /// Each read is counted before it is made, so one past what is left is never made: told of a link longer than is
@@ -1748,12 +1754,13 @@ pub(super) mod tests {
             drop(runtime);
             stopped.send(()).unwrap();
         });
-        let stopped_at_once = stopping.recv_timeout(Duration::from_secs(2)).is_ok();
+        let stopped_at_once = stopping.recv_timeout(HUNG).is_ok();
         release.send(()).unwrap();
-        let given_back = (0..200).any(|_| {
+        let hung = std::time::Instant::now() + HUNG;
+        while places.available_permits() == 0 && std::time::Instant::now() < hung {
             std::thread::sleep(Duration::from_millis(10));
-            places.available_permits() == 1
-        });
+        }
+        let given_back = places.available_permits() == 1;
 
         assert!(held, "another took the place of a reading that had not ended");
         assert!(stopped_at_once, "the runtime waited, as it stopped, for a reading that had not ended");

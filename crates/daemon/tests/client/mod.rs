@@ -53,7 +53,12 @@ impl Drop for SocketPath {
 
 /// Serves a daemon on `agents` at `path`, keeping its state beside the socket, until `path` is dropped.
 pub fn start_daemon(path: &SocketPath, agents: Agents) {
-    let run = Run::start(path, agents);
+    start_daemon_with(path, agents, isolated_git());
+}
+
+/// Serves a daemon as [`start_daemon`] does, running `git` as `git` says.
+pub fn start_daemon_with(path: &SocketPath, agents: Agents, git: Git) {
+    let run = Run::start_with(path, agents, git);
     path.1.lock().unwrap().push(run);
 }
 
@@ -66,9 +71,16 @@ pub fn isolated_terminals(path: &SocketPath) -> Terminals {
     Terminals::with_shell(["/usr/bin/env", &home, "ENV=", "HISTFILE=/dev/null", "PS1=$ ", "/bin/sh"])
 }
 
-/// The `git` a test's daemon runs, which reads no one's settings and is given nothing of the test's environment but
-/// its `PATH`, so that no test reads or depends on the user's settings, nor on what the shell that runs it sets.
+/// The `git` a test's daemon runs, as [`limited_git`] runs it but given as long as a hung test is for each read,
+/// diff, and taking away of what a start made, so that no test fails only because the machine is slow.
 pub fn isolated_git() -> Git {
+    limited_git().with_limit(HUNG)
+}
+
+/// The `git` for a test of the daemon's own limits on Git, which reads no one's settings and is given nothing of the
+/// test's environment but its `PATH`, so that no test reads or depends on the user's settings, nor on what the shell
+/// that runs it sets.
+pub fn limited_git() -> Git {
     Git::with_settings("/dev/null")
 }
 
@@ -84,13 +96,18 @@ pub struct Run {
 
 impl Run {
     pub fn start(path: &SocketPath, agents: Agents) -> Self {
+        Self::start_with(path, agents, isolated_git())
+    }
+
+    /// Starts a daemon as [`Self::start`] does, running `git` as `git` says.
+    pub fn start_with(path: &SocketPath, agents: Agents, git: Git) -> Self {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let store = Store::open(&path.state()).expect("open the state");
         let socket = {
             let _entered = runtime.enter();
             LocalSocket::bind(&path.0).expect("bind the socket")
         };
-        let (git, terminals) = (isolated_git(), isolated_terminals(path));
+        let terminals = isolated_terminals(path);
         let serving = runtime.spawn(serve(socket, store.clone(), agents, git.clone(), terminals.clone()));
         Self { runtime, store, git, terminals, serving }
     }
