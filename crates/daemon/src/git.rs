@@ -1,9 +1,10 @@
 //! The user's own `git`, which the daemon runs to learn where a thread's folder stands and to make a worktree for a
 //! thread. It is found on the daemon's `PATH` and runs as the user's own tool would: in the daemon's environment, but
-//! for the variables that would name another repository than the folder's, with its arguments passed as a list and
-//! never through a shell. Settings given to Git in that environment are the user's own, as his settings file is, and
-//! are kept, whatever a `git` is run for. What `git` prints is content: it reaches the user in a refusal and nowhere
-//! else, never the daemon's log.
+//! for the variables that would name another repository than the folder's or have Git write a trace of its workings,
+//! with its arguments passed as a list and never through a shell. Settings given to Git in that environment are the
+//! user's own, as his settings file is, and are kept, whatever a `git` is run for. What `git` prints is content: it
+//! reaches the user in a refusal, without the password of any address in it, and nowhere else, never the daemon's
+//! log.
 //!
 //! What Git may do for Null Code:
 //!
@@ -98,6 +99,15 @@ const REPOSITORY_VARIABLES: [&str; 14] = [
 const PATHSPEC_VARIABLES: [&str; 4] =
     ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"];
 
+/// The variables that have Git, or a program of Git's, write an account of its own workings, which goes to its stderr
+/// or to a file: every one whose name begins with [`TRACES`], and these. Each is taken out of the environment of every
+/// `git` the daemon runs, since the daemon reads what Git writes to stderr as words for the user, and a trace is not
+/// that: it can hold whatever Git handled, an address's password among it.
+const WORKINGS: [&str; 3] = ["GIT_CURL_VERBOSE", "GIT_TRANSPORT_HELPER_DEBUG", "GIT_TRANSLOOP_DEBUG"];
+
+/// How the name of each of Git's traces begins.
+const TRACES: &str = "GIT_TRACE";
+
 /// Settings every `git` the daemon runs is given on its command line, where they outrank the repository's and the
 /// user's, those given in the environment among them, and which reach every `git` it starts in turn, as a hook's.
 const SETTINGS: [&str; 3] = [
@@ -128,9 +138,10 @@ const MAKING_LIMIT: Duration = Duration::from_secs(10 * 60);
 const NAMED: &str = "a git the daemon ran";
 
 /// What every `git` the daemon runs is given in its environment, in place of what the daemon's says of the same, so
-/// that it never asks anything, by any route, and so never waits on an answer no one is there to give. What the
-/// user's own settings answer with, without asking, as a credential helper or an agent holding his keys, still works.
-const ENVIRONMENT: [(&str, &str); 3] = [
+/// that it never asks anything, by any route, and so never waits on an answer no one is there to give, and writes no
+/// trace. What the user's own settings answer with, without asking, as a credential helper or an agent holding his
+/// keys, still works.
+const ENVIRONMENT: [(&str, &str); 6] = [
     // Not to ask for a user name or a password at a terminal, which it has none of.
     ("GIT_TERMINAL_PROMPT", "0"),
     // Nor to run a program to ask with, which could put a window on the screen of a machine no one is at. Set empty,
@@ -138,6 +149,11 @@ const ENVIRONMENT: [(&str, &str); 3] = [
     ("GIT_ASKPASS", ""),
     // Nor to have `ssh` run one, for a passphrase, a password, or a host it does not know, since OpenSSH 8.4.
     ("SSH_ASKPASS_REQUIRE", "never"),
+    // Nor to write any of the three traces the user's system or global settings may also turn on, which these
+    // outrank, as [`WORKINGS`] says.
+    ("GIT_TRACE2", "0"),
+    ("GIT_TRACE2_PERF", "0"),
+    ("GIT_TRACE2_EVENT", "0"),
 ];
 
 /// What every `git` the daemon runs of its own doing is given besides, in place of what the daemon's environment says
@@ -655,8 +671,15 @@ impl Git {
         }
         command.args(args);
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        for variable in REPOSITORY_VARIABLES.iter().chain(&PATHSPEC_VARIABLES) {
+        for variable in REPOSITORY_VARIABLES.iter().chain(&PATHSPEC_VARIABLES).chain(&WORKINGS) {
             command.env_remove(variable);
+        }
+        let inherited: Vec<OsString> = match &self.environment {
+            Some(environment) => environment.iter().map(|(name, _)| name.clone()).collect(),
+            None => std::env::vars_os().map(|(name, _)| name).collect(),
+        };
+        for trace in inherited.iter().filter(|name| name.as_encoded_bytes().starts_with(TRACES.as_bytes())) {
+            command.env_remove(trace);
         }
         command.envs(ENVIRONMENT);
         if !purpose.asked() {
@@ -678,29 +701,46 @@ impl Ran {
     }
 
     /// Why the command failed, for the user: `context`, then what Git said, without the words that mark how
-    /// serious it is and without the hints, which name commands the user is not running. Each line Git wrote is a
-    /// statement of its own, set off from the next by a semicolon, but for one Git ended itself, as a line that
-    /// introduces a list does with a colon.
+    /// serious it is, without the hints, which name commands the user is not running, and without the name and
+    /// password of any address that has a password, whatever printed it. Each line Git wrote is a statement of its
+    /// own, set off from the next by a semicolon, but for one Git ended itself, as a line that introduces a list does
+    /// with a colon.
     fn refused(&self, context: &str) -> String {
-        let said: Vec<&str> = self
-            .stderr
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with("hint:"))
-            .map(|line| {
-                ["fatal: ", "error: ", "warning: "].iter().find_map(|mark| line.strip_prefix(mark)).unwrap_or(line)
-            })
-            .collect();
+        let said =
+            self.stderr.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with("hint:")).map(
+                |line| {
+                    ["fatal: ", "error: ", "warning: "].iter().find_map(|mark| line.strip_prefix(mark)).unwrap_or(line)
+                },
+            );
         let mut joined = String::new();
         for line in said {
             if !joined.is_empty() {
                 joined += if joined.ends_with(['.', ':', ';', '!', '?']) { " " } else { "; " };
             }
-            joined += line;
+            without_passwords(line, &mut joined);
         }
         match joined.is_empty() {
             true => context.to_owned(),
             false => format!("{context}: {joined}"),
+        }
+    }
+}
+
+/// Appends `line` to `into` without the name and password of any address in it that has a password: of each run of
+/// it between spaces and slashes that, but for the quotes or brackets it opens with, holds an `@` with a host after
+/// it and a colon before it, all before its last `@`. That is the part before the host of an address, with or without
+/// a scheme, written as Git and curl write one, and a name without a password, as `git@` in an address of `ssh`'s, is
+/// left as it is.
+fn without_passwords(line: &str, into: &mut String) {
+    for word in line.split_inclusive(|char: char| char.is_whitespace() || char == '/') {
+        let opened = word.len() - word.trim_start_matches(['\'', '"', '`', '(', '<', '[']).len();
+        let (opening, address) = word.split_at(opened);
+        match address.rsplit_once('@') {
+            Some((before, host)) if before.contains(':') && !host.trim_end_matches(['/', ' ']).is_empty() => {
+                into.push_str(opening);
+                into.push_str(host);
+            }
+            _ => into.push_str(word),
         }
     }
 }
@@ -939,51 +979,62 @@ mod tests {
         }
     }
 
-    /// Every `git` the daemon runs is told never to ask anything and to start nothing in the background. One of the
-    /// daemon's own doing, a read of where a folder stands or the taking away of what a start made, is told besides
-    /// to reach no remote, in place of what the daemon's environment says of it; one on the way to making the worktree
-    /// the user asked for is told nothing of what it may reach, which is the user's to say. A read, and finding what a
-    /// worktree is to be made from, are also told to run no hook and no pager and to take no optional lock, and taking
-    /// away what a start made to run no hook. Of the daemon's environment each is given all but the variables that
-    /// name a repository or say how to read a pathspec: nothing else is taken out, so the user's own settings for Git,
-    /// such as who they are, the transports they allow it, settings given in the environment, or a trace, are kept,
-    /// but for those the daemon replaces.
+    /// Every `git` the daemon runs is told never to ask anything, to write no trace, and to start nothing in the
+    /// background. One of the daemon's own doing, a read of where a folder stands or the taking away of what a start
+    /// made, is told besides to reach no remote, in place of what the daemon's environment says of it; one on the way
+    /// to making the worktree the user asked for is told nothing of what it may reach, which is the user's to say. A
+    /// read, and finding what a worktree is to be made from, are also told to run no hook and no pager and to take no
+    /// optional lock, and taking away what a start made to run no hook. Of the daemon's environment each is given all
+    /// but the variables that name a repository, say how to read a pathspec, or turn on a trace: nothing else is taken
+    /// out, so the user's own settings for Git, such as who they are, the transports they allow it, or settings given
+    /// in the environment, are kept, but for those the daemon replaces.
     #[test]
     fn git_never_asks_or_starts_anything_a_read_runs_nothing_and_only_a_making_may_reach_a_remote() {
         let all = ["-c", "core.fsmonitor=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0"];
         let read = [&["--no-pager"][..], &all, &["-c", "core.hooksPath=/dev/null", "status"]].concat();
         let make = [&all[..], &["status"]].concat();
         let undo = [&all[..], &["-c", "core.hooksPath=/dev/null", "status"]].concat();
-        let asks = [("GIT_TERMINAL_PROMPT", "0"), ("GIT_ASKPASS", ""), ("SSH_ASKPASS_REQUIRE", "never")];
+        let traces = ["GIT_TRACE", "GIT_TRACE_PACKET", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE_SOMETHING_NEW"];
+        let users = [("GIT_AUTHOR_NAME", "Someone"), ("GIT_ALLOW_PROTOCOL", "file"), ("GIT_CONFIG_COUNT", "0")];
+        let taken = REPOSITORY_VARIABLES.iter().chain(&PATHSPEC_VARIABLES).chain(&WORKINGS).chain(&traces);
+        let daemons: Vec<(OsString, OsString)> = taken
+            .map(|name| (name.into(), "set".into()))
+            .chain(users.iter().map(|(name, value)| (name.into(), value.into())))
+            .collect();
+        let asks = [
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("GIT_ASKPASS", ""),
+            ("SSH_ASKPASS_REQUIRE", "never"),
+            ("GIT_TRACE2", "0"),
+            ("GIT_TRACE2_PERF", "0"),
+            ("GIT_TRACE2_EVENT", "0"),
+            users[0],
+            users[2],
+        ];
         let reaches = [("GIT_ALLOW_PROTOCOL", ""), ("GIT_NO_LAZY_FETCH", "1")];
         let locks = [("GIT_OPTIONAL_LOCKS", "0")];
         let until = Instant::now();
         let purposes = [
             (Purpose::Read, read.clone(), [&asks[..], &reaches, &locks].concat()),
-            (Purpose::Find(until), read, [&asks[..], &locks].concat()),
-            (Purpose::Make(until), make, asks.to_vec()),
+            (Purpose::Find(until), read, [&asks[..], &locks, &users[1..2]].concat()),
+            (Purpose::Make(until), make, [&asks[..], &users[1..2]].concat()),
             (Purpose::Undo, undo, [&asks[..], &reaches].concat()),
         ];
         for (purpose, args, set) in purposes {
-            let command = Git::installed().command(Path::new("/"), purpose, ["status"]);
+            let git_runs = Git { environment: Some(daemons.clone()), ..Git::default() };
+            let command = git_runs.command(Path::new("/"), purpose, ["status"]);
             let command = command.as_std();
 
             let given: Vec<&OsStr> = command.get_args().collect();
-            let mut taken: Vec<&OsStr> =
-                command.get_envs().filter(|(_, value)| value.is_none()).map(|(name, _)| name).collect();
-            let mut changed: Vec<(&OsStr, &OsStr)> =
+            // From an environment of its own, all it is given is all it has.
+            let mut has: Vec<(&OsStr, &OsStr)> =
                 command.get_envs().filter_map(|(name, value)| Some((name, value?))).collect();
-            let mut local: Vec<&OsStr> =
-                REPOSITORY_VARIABLES.iter().chain(&PATHSPEC_VARIABLES).map(OsStr::new).collect();
             let mut set: Vec<(&OsStr, &OsStr)> =
                 set.iter().map(|(name, value)| (OsStr::new(*name), OsStr::new(*value))).collect();
-            taken.sort();
-            local.sort();
-            changed.sort();
+            has.sort();
             set.sort();
             assert_eq!(given, args.iter().map(OsStr::new).collect::<Vec<_>>(), "{purpose:?}");
-            assert_eq!(taken, local, "{purpose:?}");
-            assert_eq!(changed, set, "{purpose:?}");
+            assert_eq!(has, set, "{purpose:?}");
         }
     }
 
@@ -1483,6 +1534,71 @@ mod tests {
         names.sort();
         taken.sort();
         assert_eq!(names, taken, "a variable taken out is not tried here");
+    }
+
+    /// A refusal carries no address's password, whatever printed it, Git or a program Git ran, and in whichever form
+    /// an address takes; and changes nothing else, an address with a name and no password, and an `@` that is in no
+    /// address, among them.
+    #[test]
+    fn a_refusal_carries_no_password_in_an_address_and_changes_nothing_else() {
+        let cases = [
+            (
+                "fatal: Invalid proxy URL 'bogus://pu:PMARK@127.0.0.1:9': unsupported proxy scheme 'bogus'",
+                "Invalid proxy URL 'bogus://127.0.0.1:9': unsupported proxy scheme 'bogus'",
+            ),
+            (
+                "fatal: unable to look up someone:MARKER@127.0.0.1:9 (port 9418) (Name or service not known)",
+                "unable to look up 127.0.0.1:9 (port 9418) (Name or service not known)",
+            ),
+            (
+                "22:17:34.659648 run-command.c:673       trace: run_command: git remote-http \
+                 http://someone:MARKER@127.0.0.1:9/x.git http://someone:MARKER@127.0.0.1:9/x.git",
+                "22:17:34.659648 run-command.c:673       trace: run_command: git remote-http http://127.0.0.1:9/x.git \
+                 http://127.0.0.1:9/x.git",
+            ),
+            (
+                "fatal: unable to access 'https://name:pa:s@s@[::1]:8080/x.git/'",
+                "unable to access 'https://[::1]:8080/x.git/'",
+            ),
+            (
+                "fatal: unable to access 'http://someone@127.0.0.1/x.git/'",
+                "unable to access 'http://someone@127.0.0.1/x.git/'",
+            ),
+            (
+                "fatal: 'git@example.com:project.git' does not appear to be a git repository",
+                "'git@example.com:project.git' does not appear to be a git repository",
+            ),
+            ("error: HEAD@{1} is not test@example.com: a:b@", "HEAD@{1} is not test@example.com: a:b@"),
+        ];
+        for (said, read) in cases {
+            let ran = Ran { code: Some(128), stdout: String::new(), stderr: format!("{said}\n") };
+
+            assert_eq!(ran.refused("Git would not"), format!("Git would not: {read}"));
+        }
+    }
+
+    /// A refusal holds Git's words for the user and none of Git's account of its own workings, wherever the daemon's
+    /// environment or the user's settings turn one on: it reads as it would with none.
+    #[tokio::test]
+    async fn a_refusal_holds_no_trace_of_gits_wherever_one_is_turned_on() {
+        let directory = TestDirectory::new();
+        let (folder, worktrees, traced) =
+            (directory.0.join("no repository"), directory.0.join("worktrees"), directory.0.join("traced"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&traced, "[trace2]\n\tnormalTarget = true\n\tperfTarget = true\n\teventTarget = true\n")
+            .unwrap();
+        let untraced = Git::with_settings("/dev/null").make_worktree(&folder, None, &worktrees).await.err();
+        let turned_on = ["GIT_TRACE", "GIT_TRACE_SETUP", "GIT_TRACE_PERFORMANCE", "GIT_TRACE2", "GIT_TRACE2_PERF"]
+            .map(|variable| Git::with_settings("/dev/null").given(&[(variable, OsStr::new("1"))]))
+            .into_iter()
+            .chain([Git::with_settings(&traced)]);
+
+        for git_runs in turned_on {
+            let refused = git_runs.make_worktree(&folder, None, &worktrees).await.err();
+
+            assert_eq!(refused, untraced);
+        }
+        assert!(untraced.is_some_and(|refused| refused.starts_with("Git cannot find the folder's repository: ")));
     }
 
     /// No `git` of a making is started once the making's deadline has passed: not even looked for.
