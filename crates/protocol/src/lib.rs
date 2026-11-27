@@ -1,8 +1,9 @@
 //! The messages the Null Code daemon and its clients exchange, and how they are framed.
 //!
-//! A connection carries one JSON message per line in each direction ([`encode`], [`decode`]). Each side's first
-//! line is a [`Hello`] naming its protocol version, and a side that cannot speak the other's version closes the
-//! connection. After that the client sends [`ClientMessage`]s. A [`ClientMessage::Start`] asks for a new thread, in
+//! A connection carries one JSON message per line in each direction ([`encode`], [`decode`]). The daemon reads a
+//! client's line only once its newline has come, so one the client never ended, as by going away part way through
+//! writing it, asks nothing. Each side's first line is a [`Hello`] naming its protocol version, and a side that cannot
+//! speak the other's version closes the connection. After that the client sends [`ClientMessage`]s. A [`ClientMessage::Start`] asks for a new thread, in
 //! its folder or in a new Git worktree the daemon makes for it, and a [`ClientMessage::Open`] for one the daemon
 //! already has, and the daemon answers either with the thread as [`DaemonMessage::Opened`], then a
 //! [`DaemonMessage::Event`] for each change to it; applying those events in order with [`Thread::apply`] keeps a

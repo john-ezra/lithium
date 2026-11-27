@@ -27,7 +27,7 @@ pub async fn serve(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) ->
 
 async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> io::Result<()> {
     let (reader, mut writer) = tokio::io::split(stream);
-    let mut lines = BufReader::new(reader).lines();
+    let mut lines = Lines::new(reader);
 
     writer.write_all(&encode(&Hello::current())).await?;
     let Some(line) = lines.next_line().await? else {
@@ -47,7 +47,6 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
     // Hands answers to the follower of the list, once the connection follows it, to be passed on after every change
     // to the list made before them.
     let mut listing: Option<mpsc::UnboundedSender<DaemonMessage>> = None;
-    let mut number = 1;
     // A start under way, which runs on its own, so that a client that leaves cuts nothing short. While one is, the
     // client's next lines wait, so that every answer still comes in the order asked, and what it follows still
     // reaches it.
@@ -95,8 +94,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                 let Some(line) = line? else {
                     return Ok(());
                 };
-                number += 1;
-                let opened = match decode(&line).map_err(|error| unreadable(number, error))? {
+                let opened = match decode(&line).map_err(|error| unreadable(lines.number, error))? {
                     ClientMessage::Start { agent, folder, worktree, send_id } => {
                         starting = Some(Starting::carried_out(daemon, Start { agent, folder, worktree, send_id }));
                         continue;
@@ -357,6 +355,45 @@ fn answers_again(message: &DaemonMessage, thread: ThreadId) -> bool {
     matches!(message, DaemonMessage::Opened { thread: whole } if whole.id == thread)
 }
 
+/// What a client writes, read a line at a time, each line a request only once its newline has come.
+struct Lines<R> {
+    reader: BufReader<R>,
+    /// The line being read, as much of it as has been taken from `reader`.
+    partial: Vec<u8>,
+    /// How many lines have been read, counting the client's hello as the first.
+    number: u64,
+}
+
+impl<R: AsyncRead + Unpin> Lines<R> {
+    fn new(reader: R) -> Self {
+        Self { reader: BufReader::new(reader), partial: Vec::new(), number: 0 }
+    }
+
+    /// The next line, without its line ending, or `None` once the client's input has ended. A line the input ends
+    /// part way through was cut short, as by the client going away as it wrote it, and is never read, so that a
+    /// client can know that a line it did not write whole asked nothing. Dropped before it returns, it has lost
+    /// nothing.
+    async fn next_line(&mut self) -> io::Result<Option<String>> {
+        self.reader.read_until(b'\n', &mut self.partial).await?;
+        if self.partial.last() != Some(&b'\n') {
+            if self.partial.is_empty() {
+                return Ok(None);
+            }
+            let cut = format!("the client went away part way through its line {}", self.number + 1);
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, cut));
+        }
+        self.number += 1;
+        let mut line = std::mem::take(&mut self.partial);
+        line.pop();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        let unreadable =
+            || io::Error::new(io::ErrorKind::InvalidData, format!("the client's line {} is not UTF-8", self.number));
+        String::from_utf8(line).map(Some).map_err(|_| unreadable())
+    }
+}
+
 /// The failure of the client's line `number`, counting its hello as the first, which says where and how it failed
 /// but not what it held, since the failure goes to the daemon's log.
 fn unreadable(number: u64, error: DecodeError) -> io::Error {
@@ -476,6 +513,38 @@ mod tests {
         assert_eq!(handed, [DaemonMessage::Gone { thread: thread.id() }]);
         let came_back = returned.try_recv().map(|start| start.send_id);
         assert_eq!(came_back, Ok(send_id), "the start sent again was neither answered nor given back");
+    }
+
+    /// A request is a line ended with its newline. A client that goes away part way through writing one, its newline
+    /// included, has asked nothing by it, so a client that cannot tell how much of a line it wrote can tell whether it
+    /// was a request.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_line_the_client_never_ends_is_never_a_request() {
+        for ended in [true, false] {
+            let directory = TestDirectory::new();
+            let git = crate::git::Git::with_settings("/dev/null");
+            let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::default()));
+            let daemon = Arc::new(Daemon::open(Store::open(&directory.0).unwrap(), agents, git).unwrap());
+            let folder = directory.0.to_str().unwrap().to_owned();
+            let start = ClientMessage::Start { agent: None, folder, worktree: None, send_id: SendId::new().unwrap() };
+            let mut written = [encode(&Hello::current()), encode(&start)].concat();
+            if !ended {
+                assert_eq!(written.pop(), Some(b'\n'));
+            }
+            let (client, served) = tokio::io::duplex(1 << 16);
+            let (mut reader, mut writer) = tokio::io::split(client);
+            writer.write_all(&written).await.unwrap();
+            writer.shutdown().await.unwrap();
+            let mut read = Vec::new();
+            let (served, copied) = tokio::join!(serve(served, &daemon), tokio::io::copy(&mut reader, &mut read));
+            copied.unwrap();
+
+            let answers = String::from_utf8(read).unwrap().lines().count() - 1;
+            assert_eq!((daemon.list().0.len(), answers), (usize::from(ended), usize::from(ended)), "ended: {ended}");
+            let cut = served.map_err(|error| error.to_string());
+            let said = if ended { Ok(()) } else { Err("the client went away part way through its line 2".to_owned()) };
+            assert_eq!(cut, said, "the connection ended otherwise");
+        }
     }
 
     /// What a connection fails with goes to the daemon's log, which holds no conversation content, so it says what
