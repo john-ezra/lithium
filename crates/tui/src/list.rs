@@ -104,6 +104,10 @@ struct Showing {
 const DELETES: &str = "Null Code removes its record from disk, for good. The provider's own transcript of it, if it \
                        keeps one, is left alone.";
 
+/// What the list says where the question of a deletion cannot show whole at the terminal's size, short so that it
+/// fits a narrow one as well as it can.
+const TOO_SMALL: &str = "Terminal too small to ask about deleting.";
+
 /// The keys while a deletion asks to be confirmed, once the confirming key acts.
 const CONFIRM_KEYS: &[&str] = &["ctrl+y delete", "any other key keeps it"];
 
@@ -364,6 +368,8 @@ impl List {
         {
             if self.deleting.contains_key(&thread.id) {
                 self.tell("It is being deleted already: the daemon has yet to answer.".to_owned());
+            } else if self.whole(app, thread.id).is_none() {
+                self.tell(TOO_SMALL.to_owned());
             } else {
                 self.confirming = Some(Confirmation { thread: thread.id, showing: None });
             }
@@ -468,6 +474,14 @@ impl List {
         Some([vec![naming], wrapped(app, DELETES, inside)].concat())
     }
 
+    /// The confirmation of the deletion of `thread` as it shows whole at the page's size, every line of it between the
+    /// bar and the keys, with the confirming key named under it; or None where it cannot.
+    fn whole(&self, app: &App, thread: ThreadId) -> Option<Vec<String>> {
+        let (width, height) = app.size();
+        let named = fitted(app, CONFIRM_KEYS, usize::from(width)).contains(CONFIRM_KEYS[0]);
+        self.confirmation(app, thread).filter(|lines| named && lines.len() + 2 <= usize::from(height))
+    }
+
     /// Draws the list as it stands, from the row that keeps the cursor in view, with the word for the link to the
     /// daemon while it is `down`.
     pub fn draw(&mut self, app: &App, down: Option<&str>) {
@@ -553,22 +567,24 @@ impl List {
     }
 
     /// Draws the notice, what the list says or the confirmation of a deletion, and the keys under it. A confirmation
-    /// whose showing whole has changed, or begun, shows anew, its key acting after [`ARM_AFTER`] again. One the thread
-    /// is gone from, that cannot reach the daemon, or whose thread the daemon has yet to list on the connection the
-    /// link is on, ends saying why.
+    /// whose showing has changed, or begun, shows anew, its key acting after [`ARM_AFTER`] again. One the thread is
+    /// gone from, that cannot reach the daemon, whose thread the daemon has yet to list on the connection the link is
+    /// on, or that no longer shows whole, ends saying why.
     fn draw_notice(&mut self, app: &App, down: bool) {
-        let (width, height) = (app.size().0, usize::from(app.size().1));
+        let width = app.size().0;
         let ended = match &self.confirming {
             Some(_) if down => Some("Not deleted, as the daemon could not be reached."),
             Some(_) if !self.listed => Some("Not deleted, as the daemon had yet to list its threads again."),
             Some(confirming) if !self.threads.contains_key(&confirming.thread) => Some("That thread has been deleted."),
+            Some(confirming) if self.whole(app, confirming.thread).is_none() => Some(TOO_SMALL),
             _ => None,
         };
         if let Some(ended) = ended {
             self.confirming = None;
             self.tell(ended.to_owned());
         }
-        let Some(thread) = self.confirming.as_ref().map(|confirming| confirming.thread) else {
+        let whole = self.confirming.as_ref().and_then(|confirming| self.whole(app, confirming.thread));
+        let Some(lines) = whole else {
             let (said, refusing) = self.said.as_ref().map_or(("", true), |said| (said.text.as_str(), said.refusing));
             let said = wrapped_within(app, said, inside(width), self.notice_rows(app));
             self.notice.fg(if refusing { self.theme.error } else { self.theme.muted }).visible(!said.is_empty());
@@ -576,23 +592,17 @@ impl List {
             self.keys.set_text(fitted(app, KEYS, usize::from(width)));
             return;
         };
-        let lines = self.confirmation(app, thread);
         let keys = fitted(app, CONFIRM_KEYS, usize::from(width));
-        // Whole means every line of it, between the bar and the keys, and the confirming key named under it.
-        let whole = lines.clone().filter(|lines| lines.len() + 2 <= height && keys.contains(CONFIRM_KEYS[0]));
+        self.notice.fg(self.theme.warning).visible(true);
+        self.notice.set_text(lines.join("\n"));
         let confirming = self.confirming.as_mut().expect("a confirmation is asked");
-        if confirming.showing.as_ref().map(|showing| &showing.lines) != whole.as_ref() {
-            confirming.showing = whole.map(|lines| Showing { lines, armed: Rc::default() });
-            if let Some(showing) = &self.confirming.as_ref().expect("a confirmation is asked").showing {
-                self.arm(app, showing);
-            }
+        if confirming.showing.as_ref().map(|showing| &showing.lines) != Some(&lines) {
+            let showing = Showing { lines, armed: Rc::default() };
+            self.arm(app, &showing);
+            self.confirming.as_mut().expect("a confirmation is asked").showing = Some(showing);
         }
         let armed = self.confirming.as_ref().and_then(|confirming| confirming.showing.as_ref());
         let armed = armed.is_some_and(|showing| showing.armed.get());
-        let shown = lines.unwrap_or_default();
-        let rows = self.notice_rows(app);
-        self.notice.fg(self.theme.warning).visible(rows > 0);
-        self.notice.set_text(shown.into_iter().take(rows).collect::<Vec<_>>().join("\n"));
         // Until the key acts its row is kept, so that nothing moves as it comes.
         self.keys.set_text(if armed { keys } else { " ".to_owned() });
     }
@@ -928,8 +938,8 @@ mod tests {
         assert_eq!(deletes(&sent), [4]);
     }
 
-    /// A confirmation that cannot show whole, on a page too short or too narrow for it, never confirms: its key
-    /// keeps the thread. Asked again once the page is large enough, it confirms after the half second.
+    /// On a page too short or too narrow for the confirmation to show whole, nothing is confirmed: Ctrl+Y deletes
+    /// nothing. Asked again once the page is large enough, the confirmation confirms after the half second.
     #[test]
     fn a_confirmation_that_cannot_show_whole_never_confirms() {
         for (width, height) in [(80, 4), (12, 24), (60, 5)] {
@@ -946,6 +956,34 @@ mod tests {
             assert!(!frame.contains("ctrl+y"), "{width}x{height}:\n{frame}");
             assert!(sent_small.is_empty(), "{width}x{height}: deleted though the confirmation was not whole");
             assert_eq!(deletes(&sent), [4], "{width}x{height}");
+        }
+    }
+
+    /// Where the question cannot show whole at the terminal's size, D asks nothing and the list says the terminal is
+    /// too small to ask, and a question that stops fitting as the terminal shrinks ends saying the same; Ctrl+Y then
+    /// deletes nothing and says nothing of the half second.
+    #[test]
+    fn a_question_that_cannot_show_whole_is_not_asked_and_the_list_says_the_terminal_is_too_small() {
+        let small = [(60, 5), (20, 12)];
+        let mut frames = Vec::new();
+        for (width, height) in small {
+            let (app, sent) = confirming(width, height);
+            frames.push((format!("{width}x{height}"), settled(&app), sent, app));
+        }
+        let (app, sent) = confirming(80, 24);
+        app.advance(ARM_AFTER);
+        app.resize(60, 5);
+        frames.push(("80x24 shrunk to 60x5".to_owned(), settled(&app), sent, app));
+
+        for (size, frame, sent, app) in frames {
+            app.advance(ARM_AFTER * 2);
+            app.press("ctrl+y");
+            let after = rows(&settled(&app)).join(" ");
+            let said = rows(&frame).join(" ");
+            assert!(said.contains(TOO_SMALL), "{size}: the list did not say why it asked nothing:\n{frame}");
+            assert!(!said.contains("Delete") && !said.contains("removes its record"), "{size}: it asked:\n{frame}");
+            assert!(!after.contains("Kept") && !after.contains("half a second"), "{size}: {after}");
+            assert_eq!(deletes(&sent), Vec::<u64>::new(), "{size}");
         }
     }
 
