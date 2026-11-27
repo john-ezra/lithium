@@ -61,6 +61,8 @@ pub enum Place {
     Turn,
     /// It is of the conversation, and names no turn.
     Conversation,
+    /// It is of the account Codex runs under, and names no conversation.
+    Account,
 }
 
 impl About {
@@ -91,7 +93,7 @@ impl About {
                 .turn
                 .and_then(|turn| serde_json::from_str::<TurnIds>(turn.get()).ok())
                 .and_then(|turn| text(turn.id)),
-            Place::Conversation => None,
+            Place::Conversation | Place::Account => None,
         };
         Self { conversation: text(ids.thread_id), turn }
     }
@@ -356,11 +358,73 @@ impl AccountResponse {
     }
 }
 
-/// Definitions `v2/ThreadStartResponse` and `v2/ThreadResumeResponse`, which agree in what Null Code reads.
+/// Definitions `v2/ThreadStartResponse` and `v2/ThreadResumeResponse`, which agree in what Null Code reads. What
+/// they say the conversation runs on is read only to be shown, so it is read leniently: one Null Code cannot read is
+/// none, and the conversation is loaded all the same.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
 pub struct ThreadResponse {
     pub thread: ThreadRef,
+    #[serde(default, deserialize_with = "lenient")]
+    pub model: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub approval_policy: Option<Approval>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub sandbox: Option<Sandbox>,
+}
+
+/// Definition `v2/AskForApproval`, as Codex says which is in force.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(untagged)]
+pub enum Approval {
+    Named(ApprovalName),
+    /// Codex's granular policy, which says for each kind of request whether it asks, and is shown by its kind alone.
+    Granular {
+        #[serde(rename = "granular")]
+        _granular: Value,
+    },
+}
+
+/// The policies of definition `v2/AskForApproval` that have a name.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub enum ApprovalName {
+    #[serde(rename = "untrusted")]
+    Untrusted,
+    #[serde(rename = "on-request")]
+    OnRequest,
+    #[serde(rename = "never")]
+    Never,
+    #[serde(other)]
+    Other,
+}
+
+/// Definition `v2/SandboxPolicy`, as far as its kind.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct Sandbox {
+    #[serde(rename = "type")]
+    pub kind: SandboxKind,
+}
+
+/// The kinds of definition `v2/SandboxPolicy`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub enum SandboxKind {
+    ReadOnly,
+    WorkspaceWrite,
+    DangerFullAccess,
+    ExternalSandbox,
+    #[serde(other)]
+    Other,
+}
+
+/// A value of the shape `T`, or else `None`, as for a value that is missing.
+fn lenient<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(given: D) -> Result<Option<T>, D::Error> {
+    Ok(Option::<Value>::deserialize(given)?.and_then(|value| T::deserialize(value).ok()))
 }
 
 /// Definition `v2/Thread`.
@@ -692,6 +756,7 @@ pub enum Telling {
     ReasoningSummaryPartAdded,
     Error,
     ServerRequestResolved,
+    RateLimitsUpdated,
 }
 
 impl Telling {
@@ -707,6 +772,7 @@ impl Telling {
             "item/reasoning/summaryPartAdded" => Self::ReasoningSummaryPartAdded,
             "error" => Self::Error,
             "serverRequest/resolved" => Self::ServerRequestResolved,
+            "account/rateLimits/updated" => Self::RateLimitsUpdated,
             _ => return None,
         })
     }
@@ -716,6 +782,7 @@ impl Telling {
         match self {
             Self::TurnStarted | Self::TurnCompleted => Place::Turn,
             Self::ServerRequestResolved => Place::Conversation,
+            Self::RateLimitsUpdated => Place::Account,
             _ => Place::TurnId,
         }
     }
@@ -732,6 +799,7 @@ impl Telling {
             Self::ReasoningSummaryPartAdded => Notification::ReasoningSummaryPartAdded(message.read()?),
             Self::Error => Notification::Error(message.read()?),
             Self::ServerRequestResolved => Notification::ServerRequestResolved(message.read()?),
+            Self::RateLimitsUpdated => Notification::RateLimitsUpdated(message.read()?),
         })
     }
 }
@@ -761,6 +829,9 @@ pub enum Notification {
     Error(ErrorNotification),
     #[cfg_attr(test, serde(rename = "serverRequest/resolved"))]
     ServerRequestResolved(ResolvedNotification),
+    /// What Codex says, unasked, of the limits on the account it runs under, which is no conversation's.
+    #[cfg_attr(test, serde(rename = "account/rateLimits/updated"))]
+    RateLimitsUpdated(RateLimitsNotification),
 }
 
 /// Definition `v2/TurnCompletedNotification`.
@@ -929,6 +1000,44 @@ pub struct ErrorNotification {
     pub error: TurnError,
     /// Whether Codex is trying again, so that the turn goes on.
     pub will_retry: bool,
+}
+
+/// Definition `v2/AccountRateLimitsUpdatedNotification`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitsNotification {
+    pub rate_limits: RateLimitSnapshot,
+}
+
+/// Definition `v2/RateLimitSnapshot`, as far as its windows and which limit they are of. What it says of the plan,
+/// its credits, and its spending is the account's, and is not read.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitSnapshot {
+    #[serde(default)]
+    pub limit_id: Option<String>,
+    #[serde(default)]
+    pub limit_name: Option<String>,
+    #[serde(default)]
+    pub primary: Option<RateLimitWindow>,
+    #[serde(default)]
+    pub secondary: Option<RateLimitWindow>,
+}
+
+/// Definition `v2/RateLimitWindow`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitWindow {
+    pub used_percent: i64,
+    #[serde(default)]
+    pub window_duration_mins: Option<i64>,
+    /// In seconds since the Unix epoch: the schema does not say, and Codex 0.172.0 was seen to send a time two days
+    /// off for its seven-day window.
+    #[serde(default)]
+    pub resets_at: Option<i64>,
 }
 
 /// Definition `v2/ServerRequestResolvedNotification`.
@@ -1193,6 +1302,9 @@ mod tests {
             Ok(other) => return Err(format!("read as {other:?}")),
             Err(error) => return Err(error.to_string()),
         };
+        if place == Place::Account {
+            return Ok(read);
+        }
         let conversation = about.conversation.ok_or("it does not say its conversation")?;
         let turn = match place {
             Place::Conversation => None,
@@ -1204,6 +1316,9 @@ mod tests {
     /// `line`, a request or notification without Codex's ids for the conversation and turn it is of, with them, at
     /// `place`.
     fn with_ids(mut line: Value, conversation: &str, turn: Option<&str>, place: Place) -> Value {
+        if place == Place::Account {
+            return line;
+        }
         let params = &mut line["params"];
         params["threadId"] = json!(conversation);
         match (place, turn) {
@@ -1291,9 +1406,29 @@ mod tests {
             let answer = AccountResponse { account: Some(account), requires_openai_auth: true };
             read.push(("v2/GetAccountResponse", value(answer), typed::<AccountResponse>));
         }
-        for name in ["v2/ThreadStartResponse", "v2/ThreadResumeResponse"] {
-            let response = ThreadResponse { thread: ThreadRef { id: "thread".to_owned() } };
-            read.push((name, value(response), typed::<ThreadResponse>));
+        let granular = json!({"mcp_elicitations": true, "rules": false, "sandbox_approval": true});
+        let policies = [
+            Approval::Named(ApprovalName::Untrusted),
+            Approval::Named(ApprovalName::OnRequest),
+            Approval::Named(ApprovalName::Never),
+            Approval::Granular { _granular: granular },
+        ];
+        let sandboxes = [
+            SandboxKind::ReadOnly,
+            SandboxKind::WorkspaceWrite,
+            SandboxKind::DangerFullAccess,
+            SandboxKind::ExternalSandbox,
+        ];
+        for (policy, kind) in policies.into_iter().zip(sandboxes) {
+            for name in ["v2/ThreadStartResponse", "v2/ThreadResumeResponse"] {
+                let response = ThreadResponse {
+                    thread: ThreadRef { id: "thread".to_owned() },
+                    model: Some("gpt-6.2-sol".to_owned()),
+                    approval_policy: Some(serde_json::from_value(value(&policy)).unwrap()),
+                    sandbox: Some(Sandbox { kind: serde_json::from_value(value(&kind)).unwrap() }),
+                };
+                read.push((name, value(response), typed::<ThreadResponse>));
+            }
         }
         let (reason, some) = (|| Some("Codex's reason".to_owned()), |text: &str| Some(text.to_owned()));
         let protocols =
@@ -1422,6 +1557,19 @@ mod tests {
         for request_id in [RequestId::Number(0), RequestId::Text("zero".to_owned())] {
             notifications.push(value(Notification::ServerRequestResolved(ResolvedNotification { request_id })));
         }
+        let window = |minutes| RateLimitWindow {
+            used_percent: 2,
+            window_duration_mins: Some(minutes),
+            resets_at: Some(1_795_915_348),
+        };
+        notifications.push(value(Notification::RateLimitsUpdated(RateLimitsNotification {
+            rate_limits: RateLimitSnapshot {
+                limit_id: some("codex"),
+                limit_name: some("Codex"),
+                primary: Some(window(300)),
+                secondary: Some(window(10080)),
+            },
+        })));
         read.extend(
             notifications
                 .into_iter()

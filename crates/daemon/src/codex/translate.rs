@@ -2,10 +2,10 @@
 //! items. Nothing here reads or writes the pipes, so a session's notifications can be checked in order, alone.
 
 use super::protocol::{
-    CommandAction, FileChange, ItemNotification, McpResult, Notification, RequestId, ThreadItem, ToolStatus, Turn,
-    TurnStatus,
+    Approval, ApprovalName, CommandAction, FileChange, ItemNotification, McpResult, Notification, RateLimitSnapshot,
+    RateLimitWindow, RequestId, SandboxKind, ThreadItem, ThreadResponse, ToolStatus, Turn, TurnStatus,
 };
-use nullcode_protocol::ItemKind;
+use nullcode_protocol::{ItemKind, Limit, Settings};
 use std::collections::HashMap;
 
 /// What the agent does to the turn.
@@ -35,6 +35,61 @@ pub enum Step {
     Resolved(RequestId),
     /// Codex ended the turn: completed, or not, for the reason given in words for the user.
     Ended(Result<(), String>),
+}
+
+/// What Codex, as it loaded the conversation, said it runs on, in the thread's words: the model, and as its mode the
+/// approval policy and the sandbox, each as far as Codex said it in a way Null Code knows.
+pub fn settings(loaded: &ThreadResponse) -> Settings {
+    let policy = loaded.approval_policy.as_ref().and_then(|policy| match policy {
+        Approval::Named(ApprovalName::Untrusted) => Some("untrusted"),
+        Approval::Named(ApprovalName::OnRequest) => Some("on request"),
+        Approval::Named(ApprovalName::Never) => Some("never"),
+        Approval::Named(ApprovalName::Other) => None,
+        Approval::Granular { .. } => Some("granular"),
+    });
+    let sandbox = loaded.sandbox.as_ref().and_then(|sandbox| match sandbox.kind {
+        SandboxKind::ReadOnly => Some("read-only"),
+        SandboxKind::WorkspaceWrite => Some("workspace write"),
+        SandboxKind::DangerFullAccess => Some("full access"),
+        SandboxKind::ExternalSandbox => Some("external sandbox"),
+        SandboxKind::Other => None,
+    });
+    let mode: Vec<&str> = policy.into_iter().chain(sandbox).collect();
+    Settings { model: loaded.model.clone(), mode: (!mode.is_empty()).then(|| mode.join(", ")) }
+}
+
+/// The id Codex gives the limit of its own use, which every plan has: its windows are named by their length alone.
+const CODEX_LIMIT: &str = "codex";
+
+/// The windows `snapshot` tells of, in the thread's words, each named by its length, and by its limit's name too if
+/// it is of a limit other than Codex's own. A window whose length Codex does not say, or of another limit Codex does
+/// not name, could not be told from the others, and is left out.
+pub fn limits(snapshot: RateLimitSnapshot) -> Vec<Limit> {
+    let RateLimitSnapshot { limit_id, limit_name, primary, secondary } = snapshot;
+    let of = match (limit_id.as_deref(), limit_name) {
+        (None | Some(CODEX_LIMIT), _) => None,
+        (Some(_), Some(name)) => Some(name),
+        (Some(_), None) => return Vec::new(),
+    };
+    let named = |window: RateLimitWindow| {
+        let length = window_length(window.window_duration_mins?)?;
+        Some(Limit {
+            window: of.as_ref().map_or_else(|| length.clone(), |of| format!("{of} {length}")),
+            used: Some(window.used_percent.clamp(0, 100) as u8),
+            resets: window.resets_at.and_then(|resets| u64::try_from(resets).ok()),
+        })
+    };
+    primary.into_iter().chain(secondary).filter_map(named).collect()
+}
+
+/// A window `minutes` long, in the fewest words: in days, hours, or minutes, whichever it is whole in.
+fn window_length(minutes: i64) -> Option<String> {
+    Some(match minutes {
+        ..=0 => return None,
+        minutes if minutes % (24 * 60) == 0 => format!("{}d", minutes / (24 * 60)),
+        minutes if minutes % 60 == 0 => format!("{}h", minutes / 60),
+        minutes => format!("{minutes}m"),
+    })
 }
 
 /// The translation of one turn's notifications, once Codex has named the turn, each known to be the turn's.
@@ -292,6 +347,67 @@ mod tests {
     use super::*;
     use crate::codex::protocol::{Incoming, Notification};
     use serde_json::{Value, json};
+
+    /// The mode joins the approval policy and the sandbox in words for the user, leaving out either Codex said in a
+    /// way Null Code does not know; a conversation loaded saying neither has no mode.
+    #[test]
+    fn the_mode_codex_loads_a_conversation_in_is_its_approval_policy_and_its_sandbox() {
+        let mode = |answer: Value| {
+            let mut answer = answer;
+            answer["thread"] = json!({"id": "conversation"});
+            settings(&serde_json::from_value::<ThreadResponse>(answer).unwrap())
+        };
+        let said = |model: Option<&str>, mode: Option<&str>| Settings {
+            model: model.map(str::to_owned),
+            mode: mode.map(str::to_owned),
+        };
+
+        let modes = [
+            mode(json!({"model": "model one", "approvalPolicy": "untrusted", "sandbox": {"type": "readOnly"}})),
+            mode(json!({"approvalPolicy": "on-request", "sandbox": {"type": "workspaceWrite", "networkAccess": true}})),
+            mode(json!({"approvalPolicy": "never", "sandbox": {"type": "dangerFullAccess"}})),
+            mode(json!({"approvalPolicy": {"granular": {}}, "sandbox": {"type": "externalSandbox"}})),
+            mode(json!({"approvalPolicy": "sometimes", "sandbox": {"type": "readOnly"}})),
+            mode(json!({"approvalPolicy": "never", "sandbox": {"type": "somewhere"}})),
+            mode(json!({"model": "model two", "approvalPolicy": 7, "sandbox": "open"})),
+        ];
+
+        assert_eq!(
+            modes,
+            [
+                said(Some("model one"), Some("untrusted, read-only")),
+                said(None, Some("on request, workspace write")),
+                said(None, Some("never, full access")),
+                said(None, Some("granular, external sandbox")),
+                said(None, Some("read-only")),
+                said(None, Some("never")),
+                said(Some("model two"), None),
+            ]
+        );
+    }
+
+    /// A window is named by its length in the fewest words, and one Codex gives no length is left out.
+    #[test]
+    fn a_window_of_codexs_limit_is_named_by_its_length() {
+        let snapshot = |minutes: Option<i64>| RateLimitSnapshot {
+            limit_id: Some(CODEX_LIMIT.to_owned()),
+            limit_name: None,
+            primary: Some(RateLimitWindow { used_percent: -3, window_duration_mins: minutes, resets_at: Some(-1) }),
+            secondary: None,
+        };
+        let named: Vec<_> = [Some(10080), Some(300), Some(90), Some(0), None]
+            .into_iter()
+            .map(|minutes| {
+                limits(snapshot(minutes))
+                    .into_iter()
+                    .map(|limit| (limit.window, limit.used, limit.resets))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+
+        let window = |name: &str| vec![(name.to_owned(), Some(0), None)];
+        assert_eq!(named, [window("7d"), window("5h"), window("90m"), vec![], vec![]]);
+    }
 
     fn notification(method: &str, params: Value) -> Notification {
         let line = json!({"method": method, "params": params}).to_string();

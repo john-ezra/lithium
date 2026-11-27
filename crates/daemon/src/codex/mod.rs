@@ -15,12 +15,12 @@ use crate::child::Adapter;
 use crate::child::group::Groups;
 use ask::{Asked, Question};
 use nullcode_protocol::DecodeError;
-use nullcode_protocol::{Answer, ThreadId};
+use nullcode_protocol::{Answer, Settings, ThreadId};
 use protocol::{
     About, AccountReadParams, AccountResponse, AskForApproval, Asking, ClientInfo, ClientRequest, INVALID_PARAMS,
-    Incoming, InitializeParams, InitializeResponse, METHOD_NOT_FOUND, PROTOCOL_ERRORS, Place, RequestId, RpcError,
-    SCHEMA_OF, Telling, ThreadResponse, ThreadResumeParams, ThreadStartParams, TurnInterruptParams, TurnStartParams,
-    TurnStartResponse, Unread, UserInput,
+    Incoming, InitializeParams, InitializeResponse, METHOD_NOT_FOUND, Notification, PROTOCOL_ERRORS, Place, RequestId,
+    RpcError, SCHEMA_OF, Telling, ThreadResponse, ThreadResumeParams, ThreadStartParams, TurnInterruptParams,
+    TurnStartParams, TurnStartResponse, Unread, UserInput,
 };
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
@@ -246,8 +246,13 @@ impl Unfinished {
 
 impl Codex {
     /// A new app-server for `thread`, with the thread's conversation loaded: `conversation` resumed, if Codex has
-    /// one, or else one started in `folder`.
-    async fn connect(&self, thread: ThreadId, folder: &Path, conversation: Option<&str>) -> Result<Server, TurnFailed> {
+    /// one, or else one started in `folder`; and what Codex says the conversation runs on.
+    async fn connect(
+        &self,
+        thread: ThreadId,
+        folder: &Path,
+        conversation: Option<&str>,
+    ) -> Result<(Server, Settings), TurnFailed> {
         let mut adapter = (self.launch)(thread, folder.to_owned()).await.map_err(|error| match error.kind() {
             // Starting in a folder that is not there fails as a program that is not there does.
             io::ErrorKind::NotFound if !folder.is_dir() => unsent(format!(
@@ -314,7 +319,8 @@ impl Codex {
                 Unanswered::Stopped(why) => why,
             })
         })?;
-        Ok(Server { adapter, conversation: loaded.thread.id, version, next: 3 })
+        let settings = translate::settings(&loaded);
+        Ok((Server { adapter, conversation: loaded.thread.id, version, next: 3 }, settings))
     }
 }
 
@@ -346,10 +352,11 @@ impl CodexAgent {
             }
         }
         let connecting = self.codex.connect(turn.thread(), &self.folder, self.conversation.as_deref());
-        let Some(server) = until_interrupted(turn, connecting).await else {
+        let Some(connected) = until_interrupted(turn, connecting).await else {
             return Ok(None);
         };
-        let mut server = server?;
+        let (mut server, settings) = connected?;
+        turn.settings(settings);
         let id = start(&mut server, turn)?;
         match server.adapter.write_out().await {
             Ok(()) => Ok(Some((server, id, false))),
@@ -502,6 +509,11 @@ impl Following<'_> {
                     None
                 }
             },
+            // The account's, which is no conversation's, and tells nothing of the turn.
+            Incoming::Notification { kind, message } if kind.place() == Place::Account => {
+                self.hear(kind, &message);
+                None
+            }
             Incoming::Notification { kind, message } => match self.whose(&message.about, kind.place()) {
                 Whose::Ours => self.tell(kind, &message).await,
                 Whose::Unnamed => {
@@ -561,6 +573,16 @@ impl Following<'_> {
             }
         }
         None
+    }
+
+    /// Reads the whole of `message`, a notification of the kind `kind` about the account Codex runs under, and passes
+    /// on what it says of the account's limits. One Null Code cannot read tells nothing, and the turn goes on.
+    fn hear(&mut self, kind: Telling, message: &Unread) {
+        match kind.read(message) {
+            Ok(Notification::RateLimitsUpdated(updated)) => self.turn.limits(translate::limits(updated.rate_limits)),
+            Ok(_) => {}
+            Err(error) => eprintln!("nullcoded: skipped what Codex said of its account, which is {error}"),
+        }
     }
 
     /// Takes Codex's answer to `turn/start`, returning how the turn ended if it did.
@@ -739,6 +761,11 @@ async fn attach(turn: &mut Turn, item: &OpenItem, content: String) {
 }
 
 impl Agent for CodexAgent {
+    /// Codex tells of its account's limits in the turns it runs, after each call to the model.
+    fn hears_limits(&self) -> bool {
+        true
+    }
+
     fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             // Codex never starts a turn by itself here, since Null Code gives it no goal and queues nothing.
