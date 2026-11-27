@@ -25,7 +25,7 @@ pub(crate) use journal::Journal;
 
 use content::{Content, sync_directory};
 use journal::{FileId, Removal, ThreadFile};
-use nullcode_protocol::{Attachment, Thread, ThreadEvent, ThreadId, decode, encode};
+use nullcode_protocol::{Attachment, ItemId, Thread, ThreadEvent, ThreadId, decode, encode};
 use open_files::OpenFiles;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -43,7 +43,7 @@ const FORMAT: &str = "nullcode-thread";
 /// change to how the protocol writes a `ThreadEvent`, which is how the file writes each change clients see. A member
 /// of the header that a reader of the same version can do without, as a worktree's, raises nothing: such a reader
 /// passes over what it does not know of a header.
-const VERSION: u32 = 4;
+pub const VERSION: u32 = 4;
 
 /// The largest id a thread or an item may have, and so the largest a file may name. It is the largest integer a
 /// JavaScript number holds exactly, so a web client reads every id right, and counting on from it cannot reach the
@@ -117,6 +117,9 @@ pub(crate) struct LoadedThread {
     pub next_item: u64,
     /// What the thread's agent last kept, if it has kept anything.
     pub kept: Option<String>,
+    /// The waiting message last handed to the thread's agent, if it still waits: the daemon stopped after handing it
+    /// over and before the agent took it up.
+    pub handed: Option<ItemId>,
     file: ThreadFile,
 }
 
@@ -127,6 +130,9 @@ pub(crate) struct StoredThread {
     pub next_item: u64,
     /// What the thread's agent last kept, if it has kept anything.
     pub kept: Option<String>,
+    /// The waiting message last handed to the thread's agent, if it still waits: the daemon stopped after handing it
+    /// over and before the agent took it up.
+    pub handed: Option<ItemId>,
     pub journal: Journal,
 }
 
@@ -184,6 +190,7 @@ pub(crate) enum Change {
     /// A change clients see too.
     Thread(ThreadEvent),
     Kept(Kept),
+    HandedOver(HandedOver),
 }
 
 /// What the thread's agent asked to keep, such as a provider's session, which replaces what it kept before. Only
@@ -192,6 +199,15 @@ pub(crate) enum Change {
 #[serde(tag = "type", rename = "agent_kept")]
 pub(crate) struct Kept {
     pub kept: String,
+}
+
+/// That the daemon is handing the waiting message `message` to the thread's agent, recorded before the agent is given
+/// it, so that a daemon that stops before the agent takes it up never gives it again. The message's turn opens in the
+/// conversation, with a change clients see, once the agent takes it up. Only the daemon reads it.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename = "handed_over")]
+pub(crate) struct HandedOver {
+    pub message: ItemId,
 }
 
 impl Store {
@@ -308,7 +324,7 @@ impl Store {
             let referred = read.as_ref().map(|(_, _, bytes)| content::mentions(bytes)).unwrap_or_default();
             self.0.content.note(Some(id), referred);
             each(match read {
-                Ok((file, metadata, bytes)) => Self::replay(id, path, file, &metadata, bytes),
+                Ok((file, metadata, bytes)) => Self::loaded(id, path, file, &metadata, bytes),
                 Err(error) => {
                     unread.add(Some(&path), &error);
                     Err(LoadError { path, reason: error.to_string() })
@@ -371,6 +387,7 @@ impl Store {
                 thread: Thread { worktree: worktree.is_some(), ..Thread::new(id, agent, folder) },
                 next_item: 0,
                 kept: None,
+                handed: None,
                 journal: self.journal(&open, file),
             });
         }
@@ -382,7 +399,7 @@ impl Store {
     pub(crate) fn load(&self, id: ThreadId) -> Result<LoadedThread, LoadError> {
         let path = self.thread_path(id);
         match self.read(&path) {
-            Ok((file, metadata, bytes)) => Self::replay(id, path, file, &metadata, bytes),
+            Ok((file, metadata, bytes)) => Self::loaded(id, path, file, &metadata, bytes),
             Err(error) => Err(LoadError { path, reason: error.to_string() }),
         }
     }
@@ -399,10 +416,10 @@ impl Store {
         Ok((file, metadata, contents))
     }
 
-    /// The thread `id` as `contents`, all that its `file` at `path` held, say, by replaying its changes. A last line
+    /// The thread `id` as `contents`, all that its `file` at `path` held, say, as [`replay`] reads them. A last line
     /// cut short, by a crash in the middle of writing it, is passed over, and cut away once the thread is resumed and
     /// records a change.
-    fn replay(
+    fn loaded(
         id: ThreadId,
         path: PathBuf,
         file: File,
@@ -414,65 +431,24 @@ impl Store {
             return Err(refuse(format!("its id is above the largest a thread may have, {MAX_ID}")));
         }
         let file_id = FileId::of(metadata);
-        let whole = contents.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
-        let text = std::str::from_utf8(&contents[..whole]).map_err(|_| refuse("it is not UTF-8 text".to_owned()))?;
-        let mut lines = text.lines();
-
-        let first = lines.next().ok_or_else(|| refuse("it has no header".to_owned()))?;
-        let identity: Identity = decode(first).map_err(|error| refuse(format!("its header, line 1, is {error}")))?;
-        if identity.format != FORMAT {
-            return Err(refuse("its header, line 1, names a format other than a Null Code thread's".to_owned()));
-        }
-        if identity.version != VERSION {
-            return Err(refuse(format!(
-                "it is written in thread format version {}, and this nullcoded reads only version {VERSION}",
-                identity.version
-            )));
-        }
-        let header: Header = decode(first).map_err(|error| refuse(format!("its header, line 1, is {error}")))?;
-        if header.id != id {
-            return Err(refuse(format!("its header names thread {}", header.id.0)));
-        }
-
-        let worktree = header.worktree.is_some();
-        let mut thread = Thread { worktree, ..Thread::new(id, header.agent, header.folder) };
-        let mut kept = None;
-        for (number, line) in (2..).zip(lines) {
-            let change: Change = decode(line).map_err(|error| refuse(format!("line {number} is {error}")))?;
-            match change {
-                Change::Thread(
-                    ThreadEvent::ItemStarted { item, .. }
-                    | ThreadEvent::Asked { item, .. }
-                    | ThreadEvent::Questioned { item, .. }
-                    | ThreadEvent::Woke { item, .. }
-                    | ThreadEvent::MessageWaiting { item, .. },
-                ) if item.0 > MAX_ID => {
-                    return Err(refuse(format!(
-                        "line {number} starts item {}, above the largest id an item may have, {MAX_ID}",
-                        item.0
-                    )));
-                }
-                Change::Thread(event) => thread.apply(&event),
-                Change::Kept(Kept { kept: value }) => kept = Some(value),
-            }
-        }
+        let Replayed { thread, kept, handed, whole } = replay(id, &contents).map_err(refuse)?;
         let ids = thread.items.iter().map(|item| item.id).chain(thread.waiting.iter().map(|message| message.id));
         let next_item = ids.map(|id| id.0 + 1).max().unwrap_or(0);
         let (length, whole) = (contents.len() as u64, whole as u64);
         let file = ThreadFile { path, file: Arc::new(file), file_id, length, whole };
-        Ok(LoadedThread { thread, next_item, kept, file })
+        Ok(LoadedThread { thread, next_item, kept, handed, file })
     }
 
     /// Goes on recording the thread `loaded` in the file it was read from. Only a thread that will be served is
     /// resumed, so that the store holds no file open that nothing can write to. Once the store has closed, the
     /// thread records nothing, as any thread then does.
     pub(crate) fn resume(&self, loaded: LoadedThread) -> StoredThread {
-        let LoadedThread { thread, next_item, kept, file } = loaded;
+        let LoadedThread { thread, next_item, kept, handed, file } = loaded;
         let open = self.0.open.read().expect("the store's state is consistent");
         if file.length > file.whole && *open {
             eprintln!("nullcoded: {} ends in a line cut short, which is dropped", file.path.display());
         }
-        StoredThread { thread, next_item, kept, journal: self.journal(&open, file) }
+        StoredThread { thread, next_item, kept, handed, journal: self.journal(&open, file) }
     }
 
     /// Keeps `bytes`, whose media type is `media_type`, for an item to refer to. Text of up to
@@ -713,6 +689,72 @@ fn thread_id(name: &std::ffi::OsStr) -> Option<ThreadId> {
     stem.parse::<u64>().ok().filter(|id| id.to_string() == stem).map(ThreadId)
 }
 
+/// The thread `id` as its file's `contents` hold them, read as the daemon reads the file back, or why they hold no
+/// thread, for a tool that follows a thread the daemon is writing. A last line the daemon has yet to finish is passed
+/// over.
+pub fn read_thread(id: ThreadId, contents: &[u8]) -> Result<Thread, String> {
+    replay(id, contents).map(|replayed| replayed.thread)
+}
+
+/// What a thread file holds.
+struct Replayed {
+    thread: Thread,
+    kept: Option<String>,
+    handed: Option<ItemId>,
+    /// The length of the file's whole lines, all that was read.
+    whole: usize,
+}
+
+/// Reads the thread `id` back from its file's `contents` by replaying its changes, passing over a last line cut
+/// short, or says why they hold no thread.
+fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
+    let whole = contents.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
+    let text = std::str::from_utf8(&contents[..whole]).map_err(|_| "it is not UTF-8 text".to_owned())?;
+    let mut lines = text.lines();
+
+    let first = lines.next().ok_or_else(|| "it has no header".to_owned())?;
+    let identity: Identity = decode(first).map_err(|error| format!("its header, line 1, is {error}"))?;
+    if identity.format != FORMAT {
+        return Err("its header, line 1, names a format other than a Null Code thread's".to_owned());
+    }
+    if identity.version != VERSION {
+        return Err(format!(
+            "it is written in thread format version {}, and this nullcoded reads only version {VERSION}",
+            identity.version
+        ));
+    }
+    let header: Header = decode(first).map_err(|error| format!("its header, line 1, is {error}"))?;
+    if header.id != id {
+        return Err(format!("its header names thread {}", header.id.0));
+    }
+
+    let worktree = header.worktree.is_some();
+    let mut thread = Thread { worktree, ..Thread::new(id, header.agent, header.folder) };
+    let (mut kept, mut handed) = (None, None);
+    for (number, line) in (2..).zip(lines) {
+        let change: Change = decode(line).map_err(|error| format!("line {number} is {error}"))?;
+        match change {
+            Change::Thread(
+                ThreadEvent::ItemStarted { item, .. }
+                | ThreadEvent::Asked { item, .. }
+                | ThreadEvent::Questioned { item, .. }
+                | ThreadEvent::Woke { item, .. }
+                | ThreadEvent::MessageWaiting { item, .. },
+            ) if item.0 > MAX_ID => {
+                return Err(format!(
+                    "line {number} starts item {}, above the largest id an item may have, {MAX_ID}",
+                    item.0
+                ));
+            }
+            Change::Thread(event) => thread.apply(&event),
+            Change::Kept(Kept { kept: value }) => kept = Some(value),
+            Change::HandedOver(HandedOver { message }) => handed = Some(message),
+        }
+    }
+    let handed = handed.filter(|handed| thread.waiting.iter().any(|message| message.id == *handed));
+    Ok(Replayed { thread, kept, handed, whole })
+}
+
 /// The ids of the thread files in `threads`, in increasing order, each named as [`thread_id`] says.
 fn thread_ids(threads: &Path) -> io::Result<Vec<ThreadId>> {
     let mut ids = Vec::new();
@@ -725,6 +767,7 @@ fn thread_ids(threads: &Path) -> io::Result<Vec<ThreadId>> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    pub(crate) use super::journal::tests::{Fault, Faults, failing_thread};
     use super::*;
     use nullcode_protocol::{Item, ItemId, ItemKind, ItemState};
 

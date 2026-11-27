@@ -30,6 +30,10 @@ pub(crate) enum ListChange {
 /// How long an interrupted agent has to stop before the daemon ends its turn without it.
 pub(crate) const STOP_WITHIN: Duration = Duration::from_secs(5);
 
+/// How the turn of a message ends that a daemon handed to the agent and stopped before the agent took it up.
+const HANDED_BEFORE_STOPPING: &str = "The daemon stopped after handing this message to the agent, so it does not know whether the agent took it, and \
+     has not sent it again.";
+
 /// A thread the daemon serves, answered by one agent that runs one turn at a time, and may start one by itself.
 pub struct Thread {
     id: ThreadId,
@@ -43,15 +47,22 @@ pub struct Thread {
 
 impl Thread {
     /// Starts answering the stored thread's messages with `agent`, first failing any turn the daemon was stopped in
-    /// the middle of, and then answering the messages that wait. The thread's summary goes to `list` now and again
-    /// whenever it changes. Must be called inside a Tokio runtime; the agent runs until the thread is dropped.
+    /// the middle of, and the turn of a message it had handed to the agent, which is never given again, and then
+    /// answering the messages that wait. The thread's summary goes to `list` now and again whenever it changes. Must
+    /// be called inside a Tokio runtime; the agent runs until the thread is dropped.
     pub fn start(stored: StoredThread, store: Store, agent: Box<dyn Agent>, list: Listing) -> Self {
-        let id = stored.thread.id;
+        let (id, handed) = (stored.thread.id, stored.handed);
         let record = Arc::new(Record::open(stored, list));
         if let Some(turn) = Turn::left_running(record.clone(), store.clone()) {
             turn.finish(Ending::Failed(TurnFailed(
                 "The daemon stopped during this turn, so it ended here.".to_owned(),
             )));
+        }
+        let handed = record.first_waiting().filter(|message| Some(message.id) == handed);
+        if let Some((turn, _)) =
+            handed.and_then(|message| Turn::begin(record.clone(), store.clone(), &Opening::Message(message)))
+        {
+            turn.finish(Ending::Failed(TurnFailed(HANDED_BEFORE_STOPPING.to_owned())));
         }
         let (waiting, waits) = mpsc::unbounded_channel();
         let ended = agent.ended(id);
@@ -103,8 +114,9 @@ impl Thread {
     }
 
     /// Interrupts the turn that the item `turn` opened, the message it answers or the agent's reason for starting it,
-    /// if that turn is running now: an interrupt of a turn that has ended, or has yet to start, changes nothing, then
-    /// or later.
+    /// if that turn is running now, which for a message's turn includes while the message is being handed to the
+    /// agent and has yet to be taken up: an interrupt of a turn that has ended, or has yet to start, changes nothing,
+    /// then or later.
     pub fn interrupt(&self, turn: ItemId) {
         self.record.interrupt(turn);
     }
@@ -166,23 +178,16 @@ async fn answer(record: Arc<Record>, store: Store, mut agent: Box<dyn Agent>, mu
         let Some((mut turn, interrupted)) = Turn::begin(record.clone(), store.clone(), &opening) else {
             return;
         };
-        // Beginning the turn tried the file again, so a message is refused only while writing it still fails. A turn
-        // the agent started is its own already, and runs whether or not the file can be written or its folder is
-        // there.
-        let gone = matches!(opening.start(), Start::Message(_)) && !Path::new(&folder).is_dir();
-        let ending = match (opening.start(), record.unsaved()) {
-            (Start::Message(_), Some(reason)) => Ending::Failed(TurnFailed(format!(
-                "This conversation cannot be saved, so the message was not sent to the agent: {reason}. Messages \
-                 are answered again once it can be saved."
-            ))),
-            (Start::Message(_), None) if gone => Ending::Failed(TurnFailed(format!(
-                "The folder this thread works in, {folder}, is not there, so the message was not sent to the agent. \
-                 Messages are answered again once it is back."
-            ))),
+        // A turn the agent started is its own already, and runs whether or not the file can be written or its folder
+        // is there.
+        let ending = match (opening.start(), record.refusal(&folder)) {
+            (Start::Message(_), Some(why)) => Ending::Failed(why),
             (start, _) => run(agent::run_turn(agent.as_mut(), start, &mut turn), interrupted).await,
         };
-        turn.finish(ending);
         listening = true;
+        if !turn.is_set_aside() {
+            turn.finish(ending);
+        }
     }
 }
 
@@ -264,6 +269,10 @@ struct State {
     list: Listing,
     /// The turn that is running, if one is that this daemon started.
     turn: Option<Running>,
+    /// The waiting message the agent has been handed and has yet to take up, which is the agent's already, through
+    /// any turn set aside before the agent takes it. The file records the handing once, however many adapters the
+    /// agent writes the message to.
+    handed: Option<ItemId>,
 }
 
 /// A running turn, as the record hands it what the user does. What the record takes in, it hands over under the same
@@ -272,6 +281,8 @@ struct Running {
     to_agent: mpsc::UnboundedSender<FromUser>,
     /// Fired as the user interrupts the turn, and `None` once the user has.
     interrupt: Option<oneshot::Sender<()>>,
+    /// The waiting message the turn answers, until the agent takes it up, when the turn opens in the conversation.
+    pending: Option<ItemId>,
 }
 
 impl State {
@@ -289,7 +300,9 @@ impl Record {
         let summary = thread.summary();
         // No one following the list is not a failure.
         let _ = list.send(ListChange::Listed(summary.clone()));
-        Self { state: Mutex::new(State { thread, next_item, journal, events, summary, list, turn: None }) }
+        Self {
+            state: Mutex::new(State { thread, next_item, journal, events, summary, list, turn: None, handed: None }),
+        }
     }
 
     pub(crate) fn id(&self) -> ThreadId {
@@ -311,23 +324,68 @@ impl Record {
         Self::publish_locked(&mut self.lock(), event)
     }
 
-    /// Starts the turn `opening` opens, if the file can still be told, and returns what the user does for the agent
-    /// to act on, and the moment the user interrupts the turn.
+    /// Starts the turn `opening` opens, if the file can still be told, and returns the item that opened it, what the
+    /// user does for the agent to act on, and the moment the user interrupts the turn. A turn the agent started opens
+    /// in the conversation at once; a message's, once the agent takes the message up.
     pub(crate) fn begin_turn(
         &self,
         opening: &Opening,
-    ) -> Option<(mpsc::UnboundedReceiver<FromUser>, oneshot::Receiver<()>)> {
+    ) -> Option<(ItemId, mpsc::UnboundedReceiver<FromUser>, oneshot::Receiver<()>)> {
         let mut state = self.lock();
-        let started = match opening {
-            Opening::Message(message) => ThreadEvent::TurnStarted { message: message.id },
-            Opening::Woke(text) => ThreadEvent::Woke { item: state.next_id(), text: text.clone() },
+        let (item, pending) = match opening {
+            Opening::Message(_) if state.journal.closed() => return None,
+            Opening::Message(message) => (message.id, Some(message.id)),
+            Opening::Woke(text) => {
+                let item = state.next_id();
+                if !Self::publish_locked(&mut state, ThreadEvent::Woke { item, text: text.clone() }) {
+                    return None;
+                }
+                (item, None)
+            }
         };
-        if !Self::publish_locked(&mut state, started) {
-            return None;
-        }
         let ((to_agent, from_user), (interrupt, interrupted)) = (mpsc::unbounded_channel(), oneshot::channel());
-        state.turn = Some(Running { to_agent, interrupt: Some(interrupt) });
-        Some((from_user, interrupted))
+        state.turn = Some(Running { to_agent, interrupt: Some(interrupt), pending });
+        Some((item, from_user, interrupted))
+    }
+
+    /// Opens the running turn in the conversation, if the agent has yet to take up the message it answers, which no
+    /// longer waits then, whether the agent took it or its turn ended first.
+    pub(crate) fn take_up(&self) {
+        let mut state = self.lock();
+        if let Some(message) = state.turn.as_mut().and_then(|turn| turn.pending.take()) {
+            state.handed = state.handed.filter(|handed| *handed != message);
+            Self::publish_locked(&mut state, ThreadEvent::TurnStarted { message });
+        }
+    }
+
+    /// Whether the agent has been handed the waiting message the running turn answers.
+    fn handed(state: &State) -> bool {
+        state.turn.as_ref().is_some_and(|turn| turn.pending.is_some() && turn.pending == state.handed)
+    }
+
+    /// Records that the message the running turn answers is being handed to the agent, if the turn has yet to take it
+    /// up and the agent has not been handed it already, or else says why the file does not have that.
+    pub(crate) fn hand_over(&self) -> Result<(), String> {
+        let mut state = self.lock();
+        let Some(message) = state.turn.as_ref().and_then(|turn| turn.pending) else {
+            return Ok(());
+        };
+        if !Self::handed(&state) {
+            state.journal.hand_over(message)?;
+            state.handed = Some(message);
+        }
+        Ok(())
+    }
+
+    /// Ends the running turn without a trace, if it has yet to take up its message and the user has not interrupted
+    /// it, and says whether it did. The message still waits, the agent's still if it was handed it.
+    pub(crate) fn set_aside(&self) -> bool {
+        let mut state = self.lock();
+        let untouched = state.turn.as_ref().is_some_and(|turn| turn.pending.is_some() && turn.interrupt.is_some());
+        if untouched {
+            state.turn = None;
+        }
+        untouched
     }
 
     /// Ends the running turn, after which nothing the user does reaches its agent.
@@ -378,11 +436,13 @@ impl Record {
         state.thread.items.iter().rev().find(open).filter(|_| !Self::interrupted(state))
     }
 
-    /// Records that the user interrupted the turn that the item `turn` opened, if that turn is running and has not
-    /// been interrupted already, and tells its agent. The requests and questions still open end unanswered then.
+    /// Records that the user interrupted the turn that the item `turn` opened, if that turn is running, taken up or
+    /// not, and has not been interrupted already, and tells its agent. The requests and questions still open end
+    /// unanswered then.
     fn interrupt(&self, turn: ItemId) {
         let mut state = self.lock();
-        if state.thread.running_turn != Some(turn) {
+        let pending = state.turn.as_ref().and_then(|running| running.pending);
+        if state.thread.running_turn != Some(turn) && pending != Some(turn) {
             return;
         }
         let Some(interrupt) = state.turn.as_mut().and_then(|running| running.interrupt.take()) else {
@@ -463,9 +523,25 @@ impl Record {
         }
     }
 
-    /// Why changes to the thread are missing from its file, if they are.
-    fn unsaved(&self) -> Option<String> {
-        self.lock().journal.behind()
+    /// Why the running turn's message may not be given to the agent, in words for the user, unless the agent was
+    /// handed it already, as before a turn the agent woke for: changes to the thread missing from its file, if they
+    /// still are once it has been tried again, or the thread's `folder` not being there. An agent that never hands a
+    /// message to a program of its own says nothing first.
+    fn refusal(&self, folder: &str) -> Option<TurnFailed> {
+        let state = self.lock();
+        if Self::handed(&state) {
+            return None;
+        }
+        if let Some(reason) = state.journal.behind_now() {
+            return Some(agent::unsaved(&reason));
+        }
+        drop(state);
+        (!Path::new(folder).is_dir()).then(|| {
+            TurnFailed(format!(
+                "The folder this thread works in, {folder}, is not there, so the message was not sent to the agent. \
+                 Messages are answered again once it is back."
+            ))
+        })
     }
 
     /// Records `kept` for the thread's agent alone: no client is sent it, and the thread does not hold it.
@@ -544,8 +620,8 @@ impl Record {
 mod tests {
     use super::*;
     use crate::agent::TurnFuture;
-    use crate::store::Store;
     use crate::store::tests::TestDirectory;
+    use crate::store::{Store, Worktree};
 
     /// A listing no one follows.
     fn unlisted() -> Listing {
@@ -651,6 +727,7 @@ mod tests {
                 prompts.len() == 1
             };
             Box::pin(async move {
+                turn.taken_up();
                 if first {
                     self.gate.notified().await;
                 }
@@ -736,6 +813,7 @@ mod tests {
                 opened.len() == 1
             };
             Box::pin(async move {
+                turn.taken_up();
                 if first {
                     self.gate.notified().await;
                 }
@@ -765,6 +843,48 @@ mod tests {
             [gate, bell],
             opened,
         )
+    }
+
+    /// A message is refused only while the file cannot be written: one whose turn comes just after a write failed, as
+    /// the turn before ended, is answered if the file can be written again by then, and the file has it all.
+    #[tokio::test]
+    async fn a_message_is_answered_once_the_file_can_be_written_again_though_the_last_write_failed() {
+        use crate::store::tests::{Fault, Faults, failing_thread};
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let faults = Faults::default();
+        let (gate, prompts) = (Arc::new(tokio::sync::Notify::new()), Arc::new(Mutex::new(Vec::new())));
+        let agent = Gated { gate: gate.clone(), prompts: prompts.clone() };
+        let thread = Thread::start(
+            failing_thread(&directory, &store, 1, faults.clone()),
+            store.clone(),
+            Box::new(agent),
+            unlisted(),
+        );
+        let (_, mut events) = thread.subscribe().unwrap();
+        thread.send("First".to_owned());
+        while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnStarted { .. }) {}
+        thread.send("Second".to_owned());
+        waits(&mut events, "Second").await;
+
+        // The reply's start and end are written, and the end of the turn is not.
+        faults.lock().unwrap().extend([Fault::Succeeds, Fault::Succeeds, Fault::Refused]);
+        gate.notify_one();
+        let mut completed = 0;
+        while completed < 2 {
+            completed += usize::from(events.recv().await.unwrap() == ThreadEvent::TurnCompleted);
+        }
+
+        let answered = |text: &str| (ItemKind::AssistantText, text.to_owned());
+        let user = |text: &str| (ItemKind::UserMessage, text.to_owned());
+        let conversation = [user("First"), answered("Answered"), user("Second"), answered("Answered")];
+        assert_eq!(shown(&thread), conversation);
+        assert_eq!(*prompts.lock().unwrap(), [r#"Message("First")"#, r#"Message("Second")"#]);
+        assert_eq!(
+            store.load(thread.id()).unwrap().thread,
+            thread.subscribe().unwrap().0,
+            "the file lacks part of the thread"
+        );
     }
 
     /// The agent woke while a message waited, both behind the same turn. What the agent has started already comes
@@ -1105,7 +1225,8 @@ mod tests {
     }
 
     /// The user can only mean the turn that was running when the interrupt came. One that names a message still
-    /// waiting changes nothing, then or once that message's turn starts, however the turns before it end.
+    /// waiting for the turns before it changes nothing, then or once that message's turn starts, however the turns
+    /// before it end.
     #[tokio::test]
     async fn an_interrupt_naming_a_message_that_waits_never_stops_its_turn() {
         // The turn before ends as the interrupt comes, so whether it would carry forward is down to which the
@@ -1198,5 +1319,266 @@ mod tests {
         thread.set_head(Some(Head::Branch("main".to_owned())));
 
         assert_eq!(listed.try_recv(), Err(broadcast::error::TryRecvError::Empty), "the list heard of a deleted thread");
+    }
+
+    /// An agent whose program, handed the first message, begins a turn by itself before taking the message up, once
+    /// `gate` lets it; that turn and every later one answer at once. It notes what opened each turn it takes in
+    /// `opened`, once it has handed the first message over.
+    struct Overtaken {
+        gate: Arc<tokio::sync::Notify>,
+        opened: Opened,
+        /// Whether its program has begun a turn by itself that the thread has yet to be told of.
+        began: bool,
+    }
+
+    impl Agent for Overtaken {
+        fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+            Box::pin(async move {
+                let first = self.opened.lock().unwrap().is_empty();
+                if first {
+                    turn.handing_over()?;
+                }
+                self.opened.lock().unwrap().push(format!("{start:?}"));
+                if first {
+                    self.gate.notified().await;
+                    if turn.woke_first() {
+                        self.began = true;
+                        return Ok(());
+                    }
+                }
+                let reply = turn.start_item(ItemKind::AssistantText, "Answered");
+                turn.complete(reply);
+                Ok(())
+            })
+        }
+
+        fn wake(&mut self) -> crate::agent::WakeFuture<'_> {
+            Box::pin(async {
+                if !std::mem::take(&mut self.began) {
+                    std::future::pending::<()>().await;
+                }
+                "Began".to_owned()
+            })
+        }
+    }
+
+    /// A thread on an [`Overtaken`] agent working in `folder`, in `worktree` if the daemon made one, its gate, and what opened each turn it took, with the
+    /// first message sent and handed over, and the thread's events from before that message.
+    async fn overtaken(
+        store: &Store,
+        folder: &str,
+        worktree: Option<&Worktree>,
+    ) -> (Thread, Arc<tokio::sync::Notify>, Opened, broadcast::Receiver<ThreadEvent>) {
+        let (gate, opened) = (Arc::<tokio::sync::Notify>::default(), Opened::default());
+        let agent = Overtaken { gate: Arc::clone(&gate), opened: Arc::clone(&opened), began: false };
+        let thread =
+            Thread::start(store.create("test", folder, worktree).unwrap(), store.clone(), Box::new(agent), unlisted());
+        let (_, events) = thread.subscribe().unwrap();
+        thread.send("First".to_owned());
+        while opened.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        (thread, gate, opened, events)
+    }
+
+    /// A thread deleted once its message has been handed to the agent, before the agent took it up, is deleted as any
+    /// other: the agent is stopped, and the file that records the hand-over goes, so that a daemon that comes back
+    /// has nothing of it to load.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_thread_deleted_between_a_hand_over_and_its_take_up_leaves_nothing_to_load() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (thread, _gate, _, mut events) = overtaken(&store, "/", None).await;
+        let file = std::fs::read_to_string(directory.thread_file(thread.id().0)).unwrap();
+
+        thread.delete(store.clone()).await.unwrap();
+        let ended = thread.stop().await;
+        let closed = store.close();
+        drop((thread, store));
+        let mut loaded = Vec::new();
+        Store::open(&directory.0).unwrap().load_threads(|thread| loaded.push(thread.is_ok())).unwrap();
+
+        assert!(file.contains("handed_over"), "the hand-over was not recorded before the deletion: {file}");
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, ThreadEvent::TurnStarted { .. }), "a turn opened for the message handed over");
+        }
+        assert!(ended && closed);
+        assert_eq!(loaded, Vec::<bool>::new(), "a thread was left to load");
+    }
+
+    /// The kinds and texts of the thread's items.
+    fn shown(thread: &Thread) -> Vec<(ItemKind, String)> {
+        thread.subscribe().unwrap().0.items.into_iter().map(|item| (item.kind, item.text)).collect()
+    }
+
+    /// A message's turn opens only once the agent takes the message up. An agent whose program began a turn by itself
+    /// first sets the message's turn aside without a trace: the turn the program began shows as its own, and the
+    /// message is answered after it, by a turn that opens then.
+    #[tokio::test]
+    async fn a_turn_set_aside_as_the_agent_woke_first_leaves_no_trace_and_its_message_is_answered_after() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (thread, gate, opened, mut events) = overtaken(&store, "/", None).await;
+
+        let waiting = thread.subscribe().unwrap().0.waiting;
+        gate.notify_one();
+        let mut completed = 0;
+        while completed < 2 {
+            completed += usize::from(events.recv().await.unwrap() == ThreadEvent::TurnCompleted);
+        }
+
+        assert_eq!(waiting.iter().map(|message| message.text.as_str()).collect::<Vec<_>>(), ["First"]);
+        assert_eq!(*opened.lock().unwrap(), [r#"Message("First")"#, "Woke", r#"Message("First")"#]);
+        let answered = |text: &str| (ItemKind::AssistantText, text.to_owned());
+        assert_eq!(
+            shown(&thread),
+            [
+                (ItemKind::Wake, "Began".to_owned()),
+                answered("Answered"),
+                (ItemKind::UserMessage, "First".to_owned()),
+                answered("Answered")
+            ]
+        );
+    }
+
+    /// The user may interrupt a message's turn while the message is being handed over, which the message still waiting
+    /// shows; the turn is then no longer set aside, and ends as interrupted.
+    #[tokio::test]
+    async fn a_message_being_handed_over_can_be_interrupted_and_its_turn_is_then_not_set_aside() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (thread, gate, opened, mut events) = overtaken(&store, "/", None).await;
+
+        thread.interrupt(ItemId(0));
+        gate.notify_one();
+        while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+
+        assert_eq!(*opened.lock().unwrap(), [r#"Message("First")"#]);
+        assert_eq!(
+            shown(&thread),
+            [
+                (ItemKind::UserMessage, "First".to_owned()),
+                (ItemKind::AssistantText, "Answered".to_owned()),
+                (ItemKind::Interruption, "You interrupted this turn.".to_owned()),
+            ]
+        );
+    }
+
+    /// A message handed over is the agent's from then on, so a turn set aside as the agent woke first comes back to
+    /// the agent however the file fares meanwhile: it is never refused as a message not sent, and what the agent
+    /// writes of it is answered in its turn.
+    #[tokio::test]
+    async fn a_message_handed_over_before_the_agent_woke_is_answered_though_the_file_cannot_be_written_meanwhile() {
+        use crate::store::tests::{Fault, Faults, failing_thread};
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let faults = Faults::default();
+        let (gate, opened) = (Arc::<tokio::sync::Notify>::default(), Opened::default());
+        let agent = Overtaken { gate: Arc::clone(&gate), opened: Arc::clone(&opened), began: false };
+        let stored = failing_thread(&directory, &store, 1, faults.clone());
+        let thread = Thread::start(stored, store.clone(), Box::new(agent), unlisted());
+        let (_, mut events) = thread.subscribe().unwrap();
+        thread.send("First".to_owned());
+        while opened.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+
+        // Every write from here fails for a while, through the agent's own turn and as the message's comes back.
+        faults.lock().unwrap().extend([Fault::Refused; 20]);
+        gate.notify_one();
+        let mut completed = 0;
+        while completed < 2 {
+            completed += usize::from(events.recv().await.unwrap() == ThreadEvent::TurnCompleted);
+        }
+
+        assert_eq!(*opened.lock().unwrap(), [r#"Message("First")"#, "Woke", r#"Message("First")"#]);
+        let answered = |text: &str| (ItemKind::AssistantText, text.to_owned());
+        let conversation = [
+            (ItemKind::Wake, "Began".to_owned()),
+            answered("Answered"),
+            (ItemKind::UserMessage, "First".to_owned()),
+            answered("Answered"),
+        ];
+        assert_eq!(shown(&thread), conversation);
+    }
+
+    /// A message handed over is the agent's from then on, so a turn set aside as the agent woke first comes back to
+    /// the agent though the thread's folder has gone meanwhile: it is never refused as a message not sent.
+    #[tokio::test]
+    async fn a_message_handed_over_before_the_agent_woke_is_answered_though_its_folder_goes_meanwhile() {
+        let (directory, folder) = (TestDirectory::new(), TestDirectory::new());
+        std::fs::create_dir_all(&folder.0).unwrap();
+        let store = Store::open(&directory.0).unwrap();
+        let (thread, gate, opened, mut events) = overtaken(&store, folder.0.to_str().unwrap(), None).await;
+
+        std::fs::remove_dir(&folder.0).unwrap();
+        gate.notify_one();
+        let mut completed = 0;
+        while completed < 2 {
+            completed += usize::from(events.recv().await.unwrap() == ThreadEvent::TurnCompleted);
+        }
+
+        assert_eq!(*opened.lock().unwrap(), [r#"Message("First")"#, "Woke", r#"Message("First")"#]);
+        let answered = |text: &str| (ItemKind::AssistantText, text.to_owned());
+        let conversation = [
+            (ItemKind::Wake, "Began".to_owned()),
+            answered("Answered"),
+            (ItemKind::UserMessage, "First".to_owned()),
+            answered("Answered"),
+        ];
+        assert_eq!(shown(&thread), conversation);
+    }
+
+    /// A message handed to the agent by a daemon that then stopped, before the agent took it up, may or may not have
+    /// reached the agent, so a daemon that comes back never gives it again, and its turn says so; the next message is
+    /// answered as usual. So it is for a thread in a worktree the daemon made, whose file records both, and which a
+    /// tool reading the file sees as the daemon does.
+    // Closing the store waits for its writes, which need a thread of their own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_handed_over_as_the_daemon_stopped_is_never_given_again_and_says_so() {
+        let made = Worktree { path: "/".to_owned(), branch: "nullcode-1".to_owned(), repository: "/.git".to_owned() };
+        for worktree in [None, Some(&made)] {
+            let directory = TestDirectory::new();
+            let store = Store::open(&directory.0).unwrap();
+            let (thread, gate, _, _) = overtaken(&store, "/", worktree).await;
+            let id = thread.id();
+            thread.send("Second".to_owned());
+            store.close();
+            // Lets the agent's turn end, and with it the thread's hold on the store.
+            gate.notify_one();
+            drop((thread, store));
+
+            let reopening = async {
+                loop {
+                    match Store::open(&directory.0) {
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => tokio::task::yield_now().await,
+                        reopened => break reopened.unwrap(),
+                    }
+                }
+            };
+            let store = tokio::time::timeout(Duration::from_secs(5), reopening).await.expect("the state was kept");
+            let loaded = store.load(id).unwrap();
+            let read = crate::store::read_thread(id, &std::fs::read(directory.thread_file(id.0)).unwrap()).unwrap();
+            assert_eq!((read.worktree, &read), (worktree.is_some(), &loaded.thread), "in a worktree: {worktree:?}");
+            assert!(loaded.handed.is_some(), "the hand-over was not read back, in a worktree: {worktree:?}");
+            let stored = store.resume(loaded);
+            let (gate, opened) = (Arc::<tokio::sync::Notify>::default(), Opened::default());
+            let agent = Ringing { gate: Arc::clone(&gate), bell: Arc::default(), opened: Arc::clone(&opened) };
+            let reopened = Thread::start(stored, store.clone(), Box::new(agent), unlisted());
+            let (_, mut events) = reopened.subscribe().unwrap();
+            gate.notify_one();
+            while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+
+            assert_eq!(*opened.lock().unwrap(), [r#"Message("Second")"#], "the message handed over was given again");
+            assert_eq!(
+                shown(&reopened),
+                [
+                    (ItemKind::UserMessage, "First".to_owned()),
+                    (ItemKind::Failure, HANDED_BEFORE_STOPPING.to_owned()),
+                    (ItemKind::UserMessage, "Second".to_owned()),
+                    (ItemKind::AssistantText, "Answered".to_owned()),
+                ]
+            );
+        }
     }
 }

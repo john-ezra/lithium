@@ -419,7 +419,7 @@ async fn a_recorded_turn_the_user_interrupts_ends_as_interrupted() {
 
     client.send(ClientMessage::Send { thread: thread.id, text: prompt.clone() }).await;
     let sent = || given.lock().unwrap().iter().flatten().any(|line: &Value| line["method"] == "turn/start");
-    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+    client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
     until("Codex was sent the message", sent).await;
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
@@ -787,7 +787,7 @@ async fn interrupted_after_losing_the_answer(lost: &str) -> (Thread, Vec<Value>)
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
     client.send(ClientMessage::Send { thread: thread.id, text: "One".to_owned() }).await;
-    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+    client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
     let declined = || given.lock().unwrap().iter().flatten().any(|line| *line == decided(0, "decline"));
     until("the daemon never declined what the app-server asked", declined).await;
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
@@ -796,8 +796,8 @@ async fn interrupted_after_losing_the_answer(lost: &str) -> (Thread, Vec<Value>)
 }
 
 /// A turn whose answer to `turn/start` is lost, in a line that is not UTF-8 or one that is not JSON, is never named,
-/// so what Codex writes of it is held and the interrupt has no turn to name; the user's interrupt still ends it, once
-/// Codex has had its time to stop, and the conversation says so.
+/// so what Codex writes of it is held, the message is never taken up, and the interrupt has no turn to name; the
+/// user's interrupt still ends it, once Codex has had its time to stop, and the conversation says so.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_whose_answer_is_lost_in_a_line_that_is_not_utf8_is_ended_by_the_users_interrupt() {
     let (thread, given) = interrupted_after_losing_the_answer(NOT_UTF8).await;
@@ -1766,7 +1766,7 @@ async fn an_interrupt_while_codex_is_being_started_ends_the_turn_at_once_and_not
         let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
         client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
-        client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+        client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
         until("Codex was asked who is signed in to it", || sent_to(&launches, 1).len() == 3).await;
         let interrupted = std::time::Instant::now();
         client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
@@ -1868,7 +1868,7 @@ async fn an_interrupt_before_codex_names_the_turn_reaches_codex_once_it_does() {
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
     client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
-    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+    client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
     until("Codex was sent the message", || sent_to(&launches, 1).len() == 5).await;
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;

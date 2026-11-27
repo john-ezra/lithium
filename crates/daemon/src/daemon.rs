@@ -245,7 +245,7 @@ mod tests {
     use crate::agent::{Start, Turn, TurnFuture};
     use crate::store::tests::TestDirectory;
     use crate::test_agent::TestAgent;
-    use nullcode_protocol::{Attachment, ThreadState};
+    use nullcode_protocol::{Attachment, ItemId, ItemKind, ThreadEvent, ThreadState};
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -473,5 +473,42 @@ mod tests {
 
         assert!(daemon.thread(ThreadId(1)).is_some(), "the thread put in place was not loaded");
         assert!(image.exists(), "content the loaded thread refers to was swept");
+    }
+
+    /// A thread file that holds a message handed to the agent as the daemon stopped, before the agent took it up, is
+    /// read once at start as any other: the thread loads, its message's turn saying it was handed over, and the
+    /// content the file refers to is kept.
+    #[test]
+    fn a_thread_file_holding_a_hand_over_loads_and_what_it_refers_to_is_kept() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let image = {
+            let store = Store::open(&directory.0).unwrap();
+            let thread = store.create("test", "/", None).unwrap();
+            let Attachment::Stored { sha256, .. } = store.keep(thread.thread.id, "image/png", vec![7; 1000]).unwrap()
+            else {
+                panic!("the image was not stored")
+            };
+            store.close();
+            drop(thread);
+            directory.0.join("content").join(sha256.to_string())
+        };
+        let waiting = ThreadEvent::MessageWaiting { item: ItemId(0), text: "First".to_owned() };
+        let lines = [
+            String::from_utf8(nullcode_protocol::encode(&waiting)).unwrap(),
+            "{\"type\":\"handed_over\",\"message\":0}\n".to_owned(),
+            format!("{{\"type\":\"agent_kept\",\"kept\":\"{}\"}}\n", image.file_name().unwrap().display()),
+        ];
+        let mut file = std::fs::OpenOptions::new().append(true).open(directory.thread_file(1)).unwrap();
+        std::io::Write::write_all(&mut file, lines.concat().as_bytes()).unwrap();
+
+        let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
+        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated()).unwrap();
+
+        let thread = daemon.thread(ThreadId(1)).expect("the thread was not loaded").subscribe().unwrap().0;
+        let kinds: Vec<_> = thread.items.iter().map(|item| item.kind).collect();
+        assert_eq!(kinds, [ItemKind::UserMessage, ItemKind::Failure], "the handed message's turn: {thread:?}");
+        assert!(image.exists(), "content the thread refers to was swept");
     }
 }

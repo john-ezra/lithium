@@ -620,10 +620,16 @@ impl Conversation {
         }
     }
 
-    /// The item that opened the running turn, which the user can interrupt by, if a turn runs and the daemon can be
-    /// reached.
+    /// What the user can interrupt the turn that runs by, if the daemon can be reached: the item that opened it, or,
+    /// while no turn shows as running, the message that waits first, which the daemon may be giving the agent.
     fn interruptible(&self) -> Option<ItemId> {
-        self.thread.running_turn.filter(|_| self.reachable)
+        let first = self.thread.waiting.first().map(|message| message.id);
+        self.thread.running_turn.or(first).filter(|_| self.reachable)
+    }
+
+    /// Whether escape interrupts a turn now.
+    pub fn interrupts(&self) -> bool {
+        self.interruptible().is_some()
     }
 }
 
@@ -1263,6 +1269,8 @@ mod tests {
     }
 
     /// Escape stops the running turn, and only then does it do anything, so the keys offer it only while a turn runs.
+    /// A message's turn runs from the moment the daemon begins to give the message to the agent, while the message
+    /// still waits, so escape interrupts a message that waits while no turn shows as running, by naming it.
     #[test]
     fn escape_interrupts_the_running_turn_and_the_keys_offer_it_only_while_a_turn_runs() {
         let (app, sent) = screen();
@@ -1270,16 +1278,19 @@ mod tests {
         app.press("escape");
         let sent_while_idle = sent.borrow().clone();
 
-        for message in [waiting(2, "Ping"), event(ThreadEvent::TurnStarted { message: ItemId(2) })] {
-            app.proxy().send(message).unwrap();
-        }
+        app.proxy().send(waiting(2, "Ping")).unwrap();
+        let being_given = app.render().text();
+        app.press("escape");
+        app.proxy().send(event(ThreadEvent::TurnStarted { message: ItemId(2) })).unwrap();
         let running = app.render().text();
         app.press("escape");
 
         assert!(!keys(&idle).contains("esc"), "offered with no turn running:\n{idle}");
         assert!(sent_while_idle.is_empty(), "escape sent {sent_while_idle:?} with no turn running");
+        assert!(keys(&being_given).contains("esc interrupt"), "not offered as the message is given:\n{being_given}");
         assert!(keys(&running).contains("esc interrupt"), "not offered while a turn runs:\n{running}");
-        assert_eq!(*sent.borrow(), [ClientMessage::Interrupt { thread: THREAD, turn: ItemId(2) }]);
+        let interrupt = ClientMessage::Interrupt { thread: THREAD, turn: ItemId(2) };
+        assert_eq!(*sent.borrow(), [interrupt.clone(), interrupt]);
     }
 
     /// A turn the agent starts by itself answers no message, so its reason stands where a message would, setting the

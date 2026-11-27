@@ -319,26 +319,40 @@ impl Codex {
 }
 
 impl CodexAgent {
-    /// An app-server that has been sent `text` to start a turn with, the id of the request that sent it, and whether
-    /// the app-server was kept from the last turn: that one, unless it is known to have ended, or else a new one.
-    /// The message is written whole once, whichever it is.
-    async fn deliver(&mut self, thread: ThreadId, text: &str) -> Result<(Server, RequestId, bool), TurnFailed> {
-        let start = |server: &mut Server| {
+    /// An app-server that has been sent `text`, the message `turn` answers, to start a turn with, the id of the
+    /// request that sent it, and whether the app-server was kept from the last turn: that one, unless it is known to
+    /// have ended, or else a new one; or `None` if the user interrupts the turn while a new one is being started,
+    /// which ends the wait there, sending nothing more and letting go of the app-server. The message is written whole
+    /// once, whichever it is.
+    async fn deliver(&mut self, turn: &mut Turn, text: &str) -> Result<Option<(Server, RequestId, bool)>, TurnFailed> {
+        let start = |server: &mut Server, turn: &mut Turn| {
+            turn.handing_over()?;
             let input = vec![UserInput::Text { text: text.to_owned() }];
-            server.send(ClientRequest::TurnStart(TurnStartParams { thread_id: server.conversation.clone(), input }))
+            let params = TurnStartParams { thread_id: server.conversation.clone(), input };
+            Ok::<_, TurnFailed>(server.send(ClientRequest::TurnStart(params)))
         };
         if let Some(mut server) = self.server.take()
             && server.adapter.written().await.is_some()
         {
-            let id = start(&mut server);
+            let id = match start(&mut server, turn) {
+                Ok(id) => id,
+                Err(failed) => {
+                    self.server = Some(server);
+                    return Err(failed);
+                }
+            };
             if server.adapter.write_out().await.is_ok() {
-                return Ok((server, id, true));
+                return Ok(Some((server, id, true)));
             }
         }
-        let mut server = self.codex.connect(thread, &self.folder, self.conversation.as_deref()).await?;
-        let id = start(&mut server);
+        let connecting = self.codex.connect(turn.thread(), &self.folder, self.conversation.as_deref());
+        let Some(server) = until_interrupted(turn, connecting).await else {
+            return Ok(None);
+        };
+        let mut server = server?;
+        let id = start(&mut server, turn)?;
         match server.adapter.write_out().await {
-            Ok(()) => Ok((server, id, false)),
+            Ok(()) => Ok(Some((server, id, false))),
             Err(_) => Err(unsent(server.adapter.stopped(Some("Codex stopped as it started.".to_owned())).await)),
         }
     }
@@ -571,9 +585,10 @@ impl Following<'_> {
         None
     }
 
-    /// The turn is the one Codex named `turn`, so Codex has taken the message: the conversation is kept, an
-    /// interrupt the user already asked for is sent, and what was held is judged next.
+    /// The turn is the one Codex named `turn`, so Codex has taken the message up: the turn opens, the conversation is
+    /// kept, an interrupt the user already asked for is sent, and what was held is judged next.
     fn name(&mut self, turn: String, conversation: &mut Option<String>) {
+        self.turn.taken_up();
         // Not before: Codex cannot resume a conversation that has no turn yet.
         if conversation.as_ref() != Some(&self.server.conversation) {
             self.turn.keep(&self.server.conversation);
@@ -735,13 +750,9 @@ impl Agent for CodexAgent {
             let Start::Message(text) = start else {
                 return Ok(());
             };
-            // Until the message is sent, an interrupt ends the turn there, sending nothing more, and lets go of an
-            // app-server still being started.
-            let thread = turn.thread();
-            let Some(delivered) = until_interrupted(turn, self.deliver(thread, text)).await else {
+            let Some((server, started, kept)) = self.deliver(turn, text).await? else {
                 return Ok(());
             };
-            let (server, started, kept) = delivered?;
             let following = Following {
                 server,
                 turn,
