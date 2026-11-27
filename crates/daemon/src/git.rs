@@ -6,9 +6,12 @@
 //!
 //! What Git may do for Null Code:
 //!
-//! - It never contacts a remote. Every transport is refused it, whatever its version, and it is told not to fetch
-//!   what a partial clone lacks, so a worktree that needs what the repository has not fetched is refused instead.
-//!   A new branch starts from the commit the folder is at.
+//! - It reaches no remote. It is told it may use no transport at all, which Git since 2.6.1 holds to above every
+//!   setting, the user's, the repository's, and one on a command line, and so is every `git` it starts in turn, as a
+//!   hook's, which inherits it. A hook is the user's own program, which could undo that, or reach a remote by other
+//!   means, as under the user's own `git`. Git is also told not to fetch what a partial clone lacks, so that a
+//!   worktree that needs what the repository has not fetched is refused at once. A new branch starts from the commit
+//!   the folder is at.
 //! - It never asks the user anything: it is told not to, has nothing to read on its input, and has no terminal, as
 //!   the leader of a session of its own.
 //! - It starts nothing to go on in the background: no fsmonitor and no maintenance. Whatever is left in its session
@@ -16,9 +19,13 @@
 //!   daemon stops, which then takes away whatever a start it cut off had made.
 //! - Making a worktree is a checkout, which runs the hooks and filters the user or the repository set up for one, as
 //!   the user's own `git worktree add` does; only that does.
+//! - A start that does not finish takes away what it made, and only that, as it knew it before Git ran: the folder
+//!   it made, known by its device and inode; Git's record of the worktree, found among the repository's records by
+//!   the folder it names; and the branch, which no branch had before, only while it points where the start put it.
+//!   Nothing in the worktree is followed to find any of them, and no hook runs as they are taken away.
 //! - Reading where a folder stands, which the daemon does by itself, runs nothing: no hook, no pager, no fsmonitor,
-//!   and no filter, since neither command it runs converts a file's contents; and it takes no lock it can do without,
-//!   so it never writes the index.
+//!   and no filter, since neither command it runs converts a file's contents; it takes no lock it can do without, so
+//!   it never writes the index; and a read that does not end in [`READ_LIMIT`] is ended.
 
 use crate::child::group::Groups;
 use crate::store::Worktree;
@@ -26,9 +33,12 @@ use nullcode_protocol::Head;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::watch;
@@ -64,9 +74,7 @@ const LOCAL_VARIABLES: [&str; 15] = [
 
 /// Settings every `git` the daemon runs is given on its command line, where they outrank the user's and the
 /// repository's, and which reach every `git` it starts in turn, as a hook's.
-const SETTINGS: [&str; 4] = [
-    // No transport at all, which any Git since 2.12 honors, and so no remote, no `ssh`, and no credential helper.
-    "protocol.allow=never",
+const SETTINGS: [&str; 3] = [
     // Git's fsmonitor, a command or a daemon of Git's own, which would go on watching the worktree.
     "core.fsmonitor=false",
     // Maintenance and garbage collection, which Git runs by itself after some commands, in the background.
@@ -79,13 +87,21 @@ const SETTINGS: [&str; 4] = [
 /// descriptors are kept within what the daemon may open.
 const READS_AT_ONCE: usize = 4;
 
+/// The longest a `git` run to read may take before it is ended: far longer than any read the daemon makes takes in a
+/// repository on a working disk, and short enough that a read that would never end, as of a `HEAD` no one writes,
+/// holds one of the [`READS_AT_ONCE`] only for a moment.
+const READ_LIMIT: Duration = Duration::from_secs(5);
+
 /// Each `git` as the log names it, should its group outlive being ended.
 const NAMED: &str = "a git the daemon ran";
 
 /// What every `git` the daemon runs is given in its environment, besides the daemon's.
-const ENVIRONMENT: [(&str, &str); 2] = [
-    // Not to fetch what a partial clone lacks, which Git honors since 2.45, and an older Git is refused by the
-    // transports it is refused, so that a checkout that needs it fails, rather than wait on a remote.
+const ENVIRONMENT: [(&str, &str); 3] = [
+    // No transport at all, and so no remote, no `ssh`, and no credential helper: an empty list of those allowed, which
+    // replaces any the daemon was given and outranks every setting.
+    ("GIT_ALLOW_PROTOCOL", ""),
+    // Not to fetch what a partial clone lacks, which Git honors since 2.45 by starting no fetch at all, where an older
+    // Git starts one that is refused its transport.
     ("GIT_NO_LAZY_FETCH", "1"),
     // Not to ask for a user name or a password, which it would only need for a remote.
     ("GIT_TERMINAL_PROMPT", "0"),
@@ -94,11 +110,13 @@ const ENVIRONMENT: [(&str, &str); 2] = [
 /// What a `git` command is run for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Purpose {
-    /// To read what Git says, which runs nothing the user or the repository set up and changes nothing.
+    /// To read what Git says, which runs nothing the user or the repository set up, changes nothing, and is ended
+    /// after [`READ_LIMIT`].
     Read,
     /// To make a worktree or a branch, as the user asked.
     Make,
-    /// To take away what a start made, which goes on while the daemon stops, until every start it cut off has.
+    /// To take away what a start made, which runs nothing the user or the repository set up and goes on while the
+    /// daemon stops, until every start it cut off has.
     Undo,
 }
 
@@ -155,8 +173,22 @@ pub(crate) struct Made {
     /// its repository.
     pub folder: String,
     pub worktree: Worktree,
+    made: Making,
     /// Held until the start is done with the worktree.
     _starting: Starting,
+}
+
+/// What a start makes of a worktree, as it knows it before Git makes any of it, which is all it may take away.
+struct Making {
+    /// The repository's Git directory, its links resolved, among whose records Git keeps one of the worktree.
+    repository: PathBuf,
+    /// The folder the start made for the worktree, and its device and inode, by which a folder there is known to be
+    /// that one.
+    directory: PathBuf,
+    identity: (u64, u64),
+    /// The branch, which no branch had before, and the commit the start puts it at.
+    branch: String,
+    commit: String,
 }
 
 /// Where a folder that a worktree is made from stands in its repository.
@@ -250,75 +282,108 @@ impl Git {
             None => unused_branch(&branches),
         };
 
-        let parent = worktrees.join(folder_name(&repository_name(&repository), "repository"));
-        let directory = reserve(&parent, &folder_name(&branch, "worktree"))?;
-        let path = directory.to_str().ok_or("the daemon's state directory has a name that is not UTF-8")?.to_owned();
-        // Made before the worktree, so that a worktree Git fails to make leaves a branch known to be the daemon's.
-        let made = self.run(folder, Purpose::Make, ["branch", branch.as_str(), commit.as_str()]).await;
-        if let Err(refused) = made.and_then(|made| made.succeeded("Git would not make the branch")) {
-            let _ = std::fs::remove_dir(&directory);
-            return Err(refused);
-        }
-        let worktree = Worktree { path, branch, repository };
-        let added = ["worktree", "add", "--quiet", worktree.path.as_str(), worktree.branch.as_str()];
-        let refused = match self.run(folder, Purpose::Make, added).await {
-            Err(refused) => Some(refused),
-            Ok(added) if added.code == Some(0) => None,
-            Ok(added) => Some(added.refused("Git would not make the worktree") + &self.partial(folder).await),
+        let cannot = |error: io::Error| format!("the daemon cannot find the repository's Git directory: {error}");
+        let real = std::fs::canonicalize(&repository).map_err(cannot)?;
+        let (directory, identity) = reserve(
+            worktrees,
+            &folder_name(&repository_name(&repository), "repository"),
+            &folder_name(&branch, "worktree"),
+        )?;
+        let made = Making { repository: real, directory, identity, branch, commit };
+        let Some(path) = made.directory.to_str().map(str::to_owned) else {
+            let why = "the daemon's state directory has a name that is not UTF-8".to_owned();
+            return Err(self.take_away(&made, why).await);
         };
-        let working = if prefix.is_empty() { directory.clone() } else { directory.join(&prefix) };
-        let refused = refused.or_else(|| {
-            let within =
-                std::fs::canonicalize(&working).is_ok_and(|real| real.starts_with(&directory) && real.is_dir());
-            (!within).then(|| format!("{prefix} is no folder of the worktree once it is made"))
-        });
-        if let Some(refused) = refused {
-            return Err(self.undone(folder, &worktree, refused).await);
+        let worktree = Worktree { path, branch: made.branch.clone(), repository };
+        let working = if prefix.is_empty() { made.directory.clone() } else { made.directory.join(&prefix) };
+        if let Err(refused) = self.make(folder, &worktree, &made, &prefix, &working).await {
+            return Err(self.take_away(&made, refused).await);
         }
         let folder =
             working.to_str().expect("a folder in a UTF-8 folder, named in UTF-8, is named in UTF-8").to_owned();
-        Ok(Made { folder, worktree, _starting: starting })
+        Ok(Made { folder, worktree, made, _starting: starting })
     }
 
-    /// `why` a start failed, once the worktree `made` from `folder` is taken away, and what is left if it cannot be.
-    pub(crate) async fn undone(&self, folder: &Path, made: &Worktree, why: String) -> String {
-        match self.unmake(folder, made).await {
-            Ok(()) => why,
-            Err(left) => format!("{why}, and {left}"),
+    /// Makes the branch `made` names, at its commit, and then `worktree` of the repository `folder` is in, checked out
+    /// on it, and checks that the folder a thread started from `prefix` would work in, `working`, is one of the
+    /// worktree's. The error says, for the user, why not.
+    async fn make(
+        &self,
+        folder: &Path,
+        worktree: &Worktree,
+        made: &Making,
+        prefix: &str,
+        working: &Path,
+    ) -> Result<(), String> {
+        let branched = self.run(folder, Purpose::Make, ["branch", made.branch.as_str(), made.commit.as_str()]).await;
+        branched?.succeeded("Git would not make the branch")?;
+        let added = ["worktree", "add", "--quiet", worktree.path.as_str(), worktree.branch.as_str()];
+        let added = self.run(folder, Purpose::Make, added).await?;
+        if added.code != Some(0) {
+            return Err(added.refused("Git would not make the worktree") + &self.partial(folder).await);
+        }
+        let within =
+            std::fs::canonicalize(working).is_ok_and(|real| real.starts_with(&made.directory) && real.is_dir());
+        if within { Ok(()) } else { Err(format!("{prefix} is no folder of the worktree once it is made")) }
+    }
+
+    /// `why` a start failed, once the worktree it `made` is taken away, and what is left if not all of it can be.
+    pub(crate) async fn undone(&self, made: &Made, why: String) -> String {
+        self.take_away(&made.made, why).await
+    }
+
+    /// `why` a start failed, once what it `made` is taken away, with what is left of it, each named whole, if not all
+    /// of it can be: the worktree's folder, if it is still the one the start made; then Git's record of the worktree;
+    /// then the branch, if it still points where the start put it. Each goes only once all before it has, so that
+    /// nothing left is Git's record of, or the branch of, a worktree that is gone.
+    async fn take_away(&self, made: &Making, why: String) -> String {
+        let directory = made.directory.display();
+        let record = record_of(&made.repository, &made.directory);
+        let mut left = Vec::new();
+        match std::fs::symlink_metadata(&made.directory) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(found) if !found.is_dir() || (found.dev(), found.ino()) != made.identity => {
+                left.push(format!("the worktree at {directory}, which is no longer the folder the daemon made"));
+            }
+            Ok(_) if std::fs::remove_dir_all(&made.directory).is_ok() => {}
+            _ => left.push(format!("the worktree at {directory}")),
+        }
+        let records = made.repository.join("worktrees");
+        match record {
+            Ok(None) => {}
+            Ok(Some(record)) if left.is_empty() && std::fs::remove_dir_all(&record).is_ok() => {}
+            Ok(Some(record)) => left.push(format!("Git's record of the worktree at {}", record.display())),
+            Err(()) => left.push(format!("whatever Git keeps of the worktree in {}", records.display())),
+        }
+        if let Some(branch) = self.take_branch(made, left.is_empty()).await {
+            left.push(branch);
+        }
+        match &left[..] {
+            [] => why,
+            [one] => format!("{why}, and {one} is left"),
+            [first, second] => format!("{why}, and {first} and {second} are left"),
+            [all @ .., last] => format!("{why}, and {}, and {last} are left", all.join(", ")),
         }
     }
 
-    /// Takes away the worktree `made` from `folder`, the folder it was made from, and its branch, when what was to
-    /// use them failed to start: the worktree's folder and all in it, then Git's record of it, and then the branch,
-    /// which Git deletes only once no worktree has it. Only the start that made them has used them, so all of them
-    /// are the start's to take away, whatever its checkout put in the worktree. The error says, for the user, what is
-    /// left, and where.
-    async fn unmake(&self, folder: &Path, made: &Worktree) -> Result<(), String> {
-        let all =
-            || format!("the worktree at {}, Git's record of it, and the branch {} are left", made.path, made.branch);
-        let path = Path::new(&made.path);
-        let record = record_of(path, Path::new(&made.repository)).map_err(|()| all())?;
-        match std::fs::remove_dir_all(path) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(all()),
-            _ => {}
-        }
-        if let Some(record) = record {
-            match std::fs::remove_dir_all(&record) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                    return Err(format!(
-                        "Git's record of the worktree, at {}, and the branch {} are left",
-                        record.display(),
-                        made.branch
-                    ));
-                }
-                _ => {}
+    /// Takes away the branch a start `made`, if `may` and it still points at the commit the start put it at, with no
+    /// hook to say otherwise; and says what is left of it, if anything, for the user.
+    async fn take_branch(&self, made: &Making, may: bool) -> Option<String> {
+        let (reference, repository) = (format!("refs/heads/{}", made.branch), made.repository.as_path());
+        if may {
+            let deleted = self.run(repository, Purpose::Undo, ["update-ref", "-d", &reference, &made.commit]).await;
+            if deleted.is_ok_and(|deleted| deleted.code == Some(0)) {
+                return None;
             }
         }
-        let deleted = self.run(folder, Purpose::Undo, ["branch", "-D", made.branch.as_str()]).await;
-        if !deleted.is_ok_and(|deleted| deleted.code == Some(0)) {
-            return Err(format!("the branch {} is left", made.branch));
+        match self.run(repository, Purpose::Undo, ["rev-parse", "--verify", "--quiet", &reference]).await {
+            // No such branch: Git never made it.
+            Ok(at) if at.code == Some(1) => None,
+            Ok(at) if at.code == Some(0) && at.value() != made.commit => {
+                Some(format!("the branch {}, which points at another commit than the daemon made it at", made.branch))
+            }
+            _ => Some(format!("the branch {}", made.branch)),
         }
-        Ok(())
     }
 
     /// Where `folder` stands in its repository, for a worktree to be made from it. The error says, for the user, why
@@ -328,6 +393,10 @@ impl Git {
         let repository = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
         let repository = self.run(folder, Purpose::Read, repository).await?;
         let repository = repository.succeeded("Git cannot find the folder's repository")?.value().to_owned();
+        // A Git before 2.31, which knows no `--path-format`, says it back rather than a path.
+        if !Path::new(&repository).is_absolute() {
+            return Err("the daemon needs Git 2.31 or later to make a worktree".to_owned());
+        }
         let prefix = self.run(folder, Purpose::Read, ["rev-parse", "--show-prefix"]).await?;
         let prefix =
             prefix.succeeded("Git cannot find the folder's repository")?.value().trim_end_matches('/').to_owned();
@@ -342,26 +411,42 @@ impl Git {
         if !prefix.is_empty() {
             let kind = self.run(folder, Purpose::Read, ["cat-file", "-t", &format!("{commit}:{prefix}")]).await?;
             if kind.code != Some(0) || kind.value() != "tree" {
-                return Err(format!(
-                    "{prefix} is not a folder in the commit the worktree would start from, so it would not have it"
-                ));
+                let partial = if kind.code == Some(0) { String::new() } else { self.partial(folder).await };
+                return Err(match partial.is_empty() {
+                    true => format!(
+                        "{prefix} is not a folder in the commit the worktree would start from, so it would not have it"
+                    ),
+                    false => format!("{prefix} cannot be read in the commit the worktree would start from{partial}"),
+                });
             }
         }
         Ok(Found { repository, prefix, commit })
     }
 
-    /// What to say of a worktree of the repository `folder` is in that Git would not make, if the repository is a
-    /// partial clone, which may lack what a checkout needs: one that names a remote it may fetch from as a
-    /// promisor, as Git marks one since 2.21, or that names such a remote for the whole repository, as before.
+    /// What to say of a worktree of the repository `folder` is in that Git would not make, or of a folder it could not
+    /// read for one, if what Git lacks may be what a partial clone has yet to fetch: if the repository, or one it
+    /// borrows objects from, holds objects a remote promised the rest of, as Git marks a partial clone's. A store of
+    /// objects whose name Git quotes, for a quote, a backslash, or a control character in it, is passed over.
     async fn partial(&self, folder: &Path) -> String {
-        let promisors = ["config", "--type=bool", "--get-regexp", r"^remote\..*\.promisor$"];
-        let promisors = self.run(folder, Purpose::Read, promisors).await;
-        let promises = promisors.is_ok_and(|promisors| promisors.stdout.lines().any(|line| line.ends_with(" true")));
-        let named = self.run(folder, Purpose::Read, ["config", "--get", "extensions.partialClone"]).await;
-        if promises || named.is_ok_and(|named| named.code == Some(0)) {
-            "; the repository is a partial clone, so fetch what the worktree needs with Git first".to_owned()
-        } else {
-            String::new()
+        let own = ["rev-parse", "--path-format=absolute", "--git-path", "objects"];
+        let own = self.run(folder, Purpose::Read, own).await.ok().filter(|own| own.code == Some(0));
+        let borrowed = self.run(folder, Purpose::Read, ["-c", "core.quotePath=false", "count-objects", "-v"]).await;
+        let borrowed = borrowed.ok().filter(|borrowed| borrowed.code == Some(0));
+        let mut stores: Vec<&str> = own.as_ref().map(Ran::value).into_iter().collect();
+        if let Some(borrowed) = &borrowed {
+            let alternates = borrowed.stdout.lines().filter_map(|line| line.strip_prefix("alternate: "));
+            stores.extend(alternates.filter(|store| !store.starts_with('"')));
+        }
+        let promised = |store: &&str| {
+            std::fs::read_dir(Path::new(store).join("pack")).is_ok_and(|packs| {
+                packs.flatten().any(|pack| pack.file_name().as_encoded_bytes().ends_with(b".promisor"))
+            })
+        };
+        match stores.iter().any(promised) {
+            true => "; the repository is a partial clone, or borrows objects from one, so fetch what the worktree \
+                     needs with Git first"
+                .to_owned(),
+            false => String::new(),
         }
     }
 
@@ -400,7 +485,18 @@ impl Git {
         let (mut out, mut err) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let read = async { tokio::try_join!(out.read_to_end(&mut stdout), err.read_to_end(&mut stderr)) };
-        let (read, status) = tokio::join!(read, groups.clone().end_when(child, std::future::pending::<()>()));
+        let overran = AtomicBool::new(false);
+        let limit = async {
+            match purpose {
+                Purpose::Read => tokio::time::sleep(READ_LIMIT).await,
+                Purpose::Make | Purpose::Undo => std::future::pending().await,
+            }
+            overran.store(true, Ordering::Relaxed);
+        };
+        let (read, status) = tokio::join!(read, groups.clone().end_when(child, limit));
+        if overran.load(Ordering::Relaxed) {
+            return Err(format!("Git did not answer within {} seconds, so the daemon ended it", READ_LIMIT.as_secs()));
+        }
         let status = read.and(status).map_err(cannot)?;
         let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
         Ok(Ran { code: status.code(), stdout: text(stdout), stderr: text(stderr) })
@@ -418,9 +514,11 @@ impl Git {
         for setting in SETTINGS {
             command.arg("-c").arg(setting);
         }
-        if purpose == Purpose::Read {
+        if purpose != Purpose::Make {
             // No folder is named so, so no hook is found to run.
             command.arg("-c").arg("core.hooksPath=/dev/null");
+        }
+        if purpose == Purpose::Read {
             command.env("GIT_OPTIONAL_LOCKS", "0");
         }
         command.args(args);
@@ -510,38 +608,77 @@ fn folder_name(name: &str, otherwise: &str) -> String {
     }
 }
 
-/// Git's record of the worktree at `path` of the repository whose Git directory is `repository`, as the worktree's
-/// `.git` file names it and as the record names the worktree back, or `None` for a worktree with no `.git` file, of
-/// which Git has kept no record. Either may name the other by a path relative to itself. The error is a record that
-/// cannot be told to be this worktree's, which is then left alone.
-fn record_of(path: &Path, repository: &Path) -> Result<Option<PathBuf>, ()> {
-    let named = match std::fs::read_to_string(path.join(".git")) {
-        Ok(named) => named,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+/// Git's record of the worktree whose folder is `directory`, among the records of the repository whose Git directory
+/// is `repository`, both with their links resolved: the one whose `gitdir` names the worktree's `.git`, by a path of
+/// its own or one from the record, as Git writes either. Nothing in the worktree is read. The error is a repository
+/// whose records cannot be read.
+fn record_of(repository: &Path, directory: &Path) -> Result<Option<PathBuf>, ()> {
+    let records = match std::fs::read_dir(repository.join("worktrees")) {
+        Ok(records) => records,
+        // Where Git keeps no records, as when something else is there, it has none of this worktree.
+        Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
         Err(_) => return Err(()),
     };
-    let line = |text: &str| text.strip_suffix('\n').unwrap_or(text).to_owned();
-    let record = path.join(line(named.strip_prefix("gitdir: ").ok_or(())?));
-    let back = line(&std::fs::read_to_string(record.join("gitdir")).map_err(drop)?);
-    let real = |path: PathBuf| std::fs::canonicalize(path).map_err(drop);
-    let (record, records) = (real(record)?, real(repository.join("worktrees"))?);
-    let names_back = real(record.join(back))? == real(path.join(".git"))?;
-    if record.parent() == Some(records.as_path()) && names_back { Ok(Some(record)) } else { Err(()) }
+    let named = directory.join(".git");
+    for record in records {
+        let record = record.map_err(drop)?.path();
+        let Ok(names) = std::fs::read_to_string(record.join("gitdir")) else { continue };
+        if lexically(&record.join(names.strip_suffix('\n').unwrap_or(&names))) == named {
+            return Ok(Some(record));
+        }
+    }
+    Ok(None)
 }
 
-/// A new, empty folder in `parent`, made with it if need be, named `name`, or `name` and the lowest number from 2
-/// that no folder there has, as an absolute path with every link resolved.
-fn reserve(parent: &Path, name: &str) -> Result<PathBuf, String> {
+/// `path` with each `.` taken out and each `..` taking out the name before it, as the kernel reads them in a path
+/// that holds no link.
+fn lexically(path: &Path) -> PathBuf {
+    let mut read = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => drop(read.pop()),
+            component => read.push(component),
+        }
+    }
+    read
+}
+
+/// A new, empty folder for a worktree in the folder `repository` of `worktrees`, made if need be, named `name`, or
+/// `name` and the lowest number from 2 that no folder there has; named with every link resolved, and with its device
+/// and inode. Each folder in `worktrees` is made here and reached through no link, so the worktree's folder is in
+/// `worktrees` whatever has been put there.
+fn reserve(worktrees: &Path, repository: &str, name: &str) -> Result<(PathBuf, (u64, u64)), String> {
     let cannot = |error: io::Error| format!("the daemon cannot make a folder for the worktree: {error}");
-    std::fs::create_dir_all(parent).map_err(cannot)?;
-    let parent = std::fs::canonicalize(parent).map_err(cannot)?;
+    std::fs::create_dir_all(worktrees).map_err(cannot)?;
+    let parent = std::fs::canonicalize(worktrees).map_err(cannot)?.join(repository);
+    match std::fs::create_dir(&parent) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(cannot(error)),
+        _ => {}
+    }
+    if std::fs::symlink_metadata(&parent).map_err(cannot)?.file_type().is_symlink() {
+        return Err(format!(
+            "{} is a link, and the daemon makes a worktree only in a folder of its own",
+            parent.display()
+        ));
+    }
     for number in 1.. {
         let path = match number {
             1 => parent.join(name),
             number => parent.join(format!("{name}-{number}")),
         };
         match std::fs::create_dir(&path) {
-            Ok(()) => return Ok(path),
+            Ok(()) => {
+                return match std::fs::symlink_metadata(&path) {
+                    Ok(made) => Ok((path, (made.dev(), made.ino()))),
+                    Err(error) => {
+                        let _ = std::fs::remove_dir(&path);
+                        Err(cannot(error))
+                    }
+                };
+            }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(cannot(error)),
         }
@@ -590,18 +727,20 @@ mod tests {
     }
 
     /// Every `git` the daemon runs is told never to contact a remote, never to ask anything, and to start nothing in
-    /// the background, and a read of where a folder stands is also told to run no hook and no pager and to take no
-    /// optional lock. Of the daemon's environment it is given all but the variables local to a repository: nothing
+    /// the background; a read of where a folder stands is also told to run no hook and no pager and to take no
+    /// optional lock, and taking away what a start made to run no hook. Of the daemon's environment it is given all but the variables local to a repository: nothing
     /// else is taken out, so the user's own settings for Git, such as who they are, or a trace, are kept.
     #[test]
     fn git_is_told_never_to_fetch_ask_or_start_anything_and_a_read_besides_to_run_nothing() {
-        let both = ["-c", "protocol.allow=never", "-c", "core.fsmonitor=false", "-c", "maintenance.auto=false"];
-        let both = [&both[..], &["-c", "gc.auto=0"]].concat();
-        let read = [&["--no-pager"][..], &both, &["-c", "core.hooksPath=/dev/null", "status"]].concat();
-        let make = [&both[..], &["status"]].concat();
-        let set = [("GIT_NO_LAZY_FETCH", "1"), ("GIT_TERMINAL_PROMPT", "0")];
+        let all = ["-c", "core.fsmonitor=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0"];
+        let read = [&["--no-pager"][..], &all, &["-c", "core.hooksPath=/dev/null", "status"]].concat();
+        let make = [&all[..], &["status"]].concat();
+        let undo = [&all[..], &["-c", "core.hooksPath=/dev/null", "status"]].concat();
+        let set = [("GIT_ALLOW_PROTOCOL", ""), ("GIT_NO_LAZY_FETCH", "1"), ("GIT_TERMINAL_PROMPT", "0")];
         let read_set = [&set[..], &[("GIT_OPTIONAL_LOCKS", "0")]].concat();
-        for (purpose, args, set) in [(Purpose::Read, read, read_set), (Purpose::Make, make, set.to_vec())] {
+        let purposes =
+            [(Purpose::Read, read, read_set), (Purpose::Make, make, set.to_vec()), (Purpose::Undo, undo, set.to_vec())];
+        for (purpose, args, set) in purposes {
             let command = Git::installed().command(Path::new("/"), purpose, ["status"]);
             let command = command.as_std();
 

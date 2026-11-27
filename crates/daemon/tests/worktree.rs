@@ -529,7 +529,8 @@ async fn a_worktree_of_a_partial_clone_that_needs_what_it_lacks_is_refused_and_i
     let reason = refused(&mut client, &partial, Some("feat/login")).await;
 
     assert!(reason.starts_with("Git would not make the worktree: "), "{reason}");
-    let ends = "; the repository is a partial clone, so fetch what the worktree needs with Git first";
+    let ends = "; the repository is a partial clone, or borrows objects from one, so fetch what the worktree needs \
+                with Git first";
     assert!(reason.ends_with(ends), "{reason}");
     assert_eq!(ran(&path), Vec::<String>::new(), "the remote was asked");
     assert_eq!(kept(&path), (Vec::new(), Vec::new()));
@@ -676,8 +677,12 @@ async fn a_start_that_cannot_take_away_what_it_made_says_what_is_left_and_where(
     let worktree = worktrees(&path, "project").join("feat-login");
     let locked = worktree.join("locked");
     let _ = std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o700));
-    let left =
-        format!(", and the worktree at {}, Git's record of it, and the branch feat/login are left", text(&worktree));
+    let record = project.join(".git/worktrees/feat-login");
+    let left = format!(
+        ", and the worktree at {}, Git's record of the worktree at {}, and the branch feat/login are left",
+        text(&worktree),
+        text(&record)
+    );
     assert!(reason.starts_with("Git would not make the worktree") && reason.ends_with(&left), "{reason}");
 }
 
@@ -947,4 +952,246 @@ fn git_has_no_terminal_to_ask_on_even_when_the_daemon_runs_in_one() {
     daemon.wait().unwrap();
     assert!(matches!(answer, DaemonMessage::Opened { .. }), "the daemon did not start the thread: {answer:?}");
     assert_eq!(std::fs::read_to_string(&asked).unwrap(), "none\n", "the hook could open the daemon's terminal");
+}
+
+/// A clone, beside the daemon's socket, of a repository with one commit, whole and checked out, whose remote marks
+/// being asked for anything, as `remote`.
+fn clone_of_a_remote(path: &SocketPath, name: &str) -> PathBuf {
+    let origin = folder_beside(path, &format!("{name}-origin"));
+    git(&origin, &["init", "--quiet", "--initial-branch=main"]);
+    git(
+        &origin,
+        &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "--allow-empty", "-m", "First"],
+    );
+    let beside = path.0.parent().unwrap();
+    git(beside, &["clone", "--quiet", "--no-local", &format!("file://{}", origin.display()), name]);
+    let clone = std::fs::canonicalize(beside.join(name)).unwrap();
+    let remote = script(path, "remote", r#"exec git-upload-pack "$@""#);
+    git(&clone, &["config", "remote.origin.uploadpack", text(&remote)]);
+    clone
+}
+
+/// Git never contacts a remote for Null Code, whatever the repository's settings or a hook's own allow: a remote the
+/// repository allows Git by name, and one a checkout hook's own `git` is told it may reach, are never asked, though
+/// the hook asks Git to fetch from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_the_repository_or_a_hook_allows_by_name_is_never_reached() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let allowed = clone_of_a_remote(&path, "allowed");
+    git(&allowed, &["config", "protocol.file.allow", "always"]);
+    hook(&path, &allowed, "post-checkout", "git fetch -q origin 2>/dev/null; exit 0");
+    let hooked = clone_of_a_remote(&path, "hooked");
+    hook(&path, &hooked, "post-checkout", "git -c protocol.file.allow=always fetch -q origin 2>/dev/null; exit 0");
+    let mut client = Client::join(&path.0).await;
+
+    start_in_worktree(&mut client, &allowed, None).await;
+    start_in_worktree(&mut client, &hooked, None).await;
+
+    assert_eq!(ran(&path), ["post-checkout", "post-checkout"], "a remote was asked");
+}
+
+/// A daemon started where Git is told it may reach a remote, as from a shell that allows Git every transport, still
+/// has Git reach none: what the daemon's environment says of it is replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_started_where_git_may_reach_a_remote_still_has_git_reach_none() {
+    let path = SocketPath::new();
+    let clone = clone_of_a_remote(&path, "clone");
+    hook(&path, &clone, "post-checkout", "git fetch -q origin 2>/dev/null; exit 0");
+    let _daemon = Daemon::start(&path, &[("GIT_ALLOW_PROTOCOL", Path::new("file"))]);
+    let mut client = Client::join(&path.0).await;
+
+    let worktree = Some(NewWorktree { branch: None });
+    let folder = text(&clone).to_owned();
+    client.send(ClientMessage::Start { agent: Some("test".to_owned()), folder, worktree }).await;
+    let answer = client.message().await;
+
+    assert!(matches!(answer, Some(DaemonMessage::Opened { .. })), "the daemon did not start the thread: {answer:?}");
+    assert_eq!(ran(&path), ["post-checkout"], "the remote was asked");
+}
+
+/// The branch a start made is taken away with the rest when the start does not finish, however Git ended, even
+/// killed once it had written the branch, and whatever a hook says of taking it away, as no hook runs for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_takes_away_the_branch_it_made_however_git_ended_and_whatever_a_hook_says() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let killed = repository(&path, "killed");
+    hook(&path, &killed, "reference-transaction", r#"if [ "$1" = committed ]; then kill -9 $PPID; fi"#);
+    let guarded = repository(&path, "guarded");
+    let deleting = r#"if [ "$1" = prepared ] && grep -q ' 0\{40\} refs/heads/'; then exit 1; fi"#;
+    hook(&path, &guarded, "reference-transaction", deleting);
+    hook(&path, &guarded, "post-checkout", "exit 1");
+    let mut client = Client::join(&path.0).await;
+
+    let reasons = [refused(&mut client, &killed, None).await, refused(&mut client, &guarded, None).await];
+
+    assert_eq!(reasons[0], "Git would not make the branch");
+    assert_eq!(reasons[1], "Git would not make the worktree");
+    assert_eq!(kept(&path), (Vec::new(), Vec::new()), "a start left its worktree's folder");
+    for repository in [&killed, &guarded] {
+        assert_eq!(git(repository, &["for-each-ref", "--format=%(refname)"]), "refs/heads/main", "a branch is left");
+        assert_eq!(git(repository, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
+    }
+}
+
+/// A start finds what Git keeps of the worktree it made from the repository's side, never from what is in the
+/// worktree, so it takes away its own, whatever the worktree's `.git` file has become: gone, or a link to another
+/// thread's worktree, which stays as it was; and finds it as well where Git names the worktree by a relative path.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_takes_away_its_own_worktree_found_from_the_repository_whatever_its_git_file_says() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let missing = repository(&path, "missing");
+    hook(&path, &missing, "post-checkout", "rm .git; exit 1");
+    let relative = repository(&path, "relative");
+    git(&relative, &["config", "worktree.useRelativePaths", "true"]);
+    hook(&path, &relative, "post-checkout", "exit 1");
+    let linked = repository(&path, "linked");
+    let other = path.0.parent().unwrap().join("other");
+    let relinks =
+        format!("if [ -e '{0}' ]; then rm .git && ln -s \"$(cat '{0}')/.git\" .git; exit 1; fi", other.display());
+    hook(&path, &linked, "post-checkout", &relinks);
+    let mut client = Client::join(&path.0).await;
+    let first = start_in_worktree(&mut client, &linked, None).await;
+    std::fs::write(&other, &first.folder).unwrap();
+
+    let reasons = [
+        refused(&mut client, &missing, None).await,
+        refused(&mut client, &linked, None).await,
+        refused(&mut client, &relative, None).await,
+    ];
+
+    assert_eq!(reasons, ["Git would not make the worktree"; 3]);
+    assert_eq!(kept(&path).1, ["linked/nullcode-1"], "a start left its worktree's folder, or took another's");
+    let records = |repository: &Path| std::fs::read_dir(repository.join(".git/worktrees")).map_or(0, Iterator::count);
+    assert_eq!(records(&missing) + records(&relative), 0, "Git's record of the worktree is left");
+    assert_eq!(records(&linked), 1, "Git's record of the worktree is left, or another's is gone");
+    assert_eq!(git(Path::new(&first.folder), &["symbolic-ref", "--short", "HEAD"]), "nullcode-1");
+    assert_eq!(git(&missing, &["for-each-ref", "--format=%(refname)"]), "refs/heads/main");
+    assert_eq!(git(&linked, &["for-each-ref", "--format=%(refname)"]), "refs/heads/main\nrefs/heads/nullcode-1");
+}
+
+/// A folder put in place of the one a start made is not the start's to take away: it is left as it is, and so are
+/// Git's record of the worktree and its branch, which the worktree moved aside still has, and the start says so,
+/// naming each whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_put_in_place_of_the_one_a_start_made_is_left_alone_and_said() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    let replaces = r#"mv "$PWD" "$PWD.aside" && mkdir "$PWD" && echo theirs > "$PWD/theirs"; exit 1"#;
+    hook(&path, &project, "post-checkout", replaces);
+    let mut client = Client::join(&path.0).await;
+
+    let reason = refused(&mut client, &project, Some("feat/login")).await;
+
+    let worktree = worktrees(&path, "project").join("feat-login");
+    let record = project.join(".git/worktrees/feat-login");
+    let left = format!(
+        "Git would not make the worktree, and the worktree at {}, which is no longer the folder the daemon made, Git's \
+         record of the worktree at {}, and the branch feat/login are left",
+        text(&worktree),
+        text(&record)
+    );
+    assert_eq!(reason, left);
+    assert_eq!(std::fs::read_to_string(worktree.join("theirs")).unwrap(), "theirs\n");
+    assert!(worktrees(&path, "project").join("feat-login.aside/README.md").is_file());
+    assert!(record.is_dir());
+    assert_eq!(git(&project, &["for-each-ref", "--format=%(refname)"]), "refs/heads/feat/login\nrefs/heads/main");
+}
+
+/// Nothing under the daemon's folder for worktrees is reached through a link: where the folder for a repository's
+/// worktrees is a link, the start is refused, saying so, and nothing is made where the link leads.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_in_the_daemons_folder_for_worktrees_is_refused_and_nothing_is_made_where_it_leads() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    let elsewhere = folder_beside(&path, "elsewhere");
+    let all = std::fs::canonicalize(path.state()).unwrap().join("worktrees");
+    std::fs::create_dir_all(&all).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, all.join("project")).unwrap();
+    let mut client = Client::join(&path.0).await;
+
+    let reason = refused(&mut client, &project, None).await;
+
+    let said = format!(
+        "{} is a link, and the daemon makes a worktree only in a folder of its own",
+        text(&all.join("project"))
+    );
+    assert_eq!(reason, said);
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0, "something was made where the link leads");
+    assert_eq!(git(&project, &["for-each-ref", "--format=%(refname)"]), "refs/heads/main");
+}
+
+/// A read of where a folder stands that never ends, as of a repository whose `HEAD` is a pipe no one writes, is given
+/// up after a while, its Git ended, and its thread shows no branch; so however many there are, every other thread's
+/// read is done all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_that_never_end_hold_up_no_other_threads_branch_and_their_git_is_ended() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let stuck = repository(&path, "stuck");
+    let head = std::ffi::CString::new(text(&stuck.join(".git/HEAD"))).unwrap();
+    std::fs::remove_file(stuck.join(".git/HEAD")).unwrap();
+    // SAFETY: the name is a string ending in a nul, which mkfifo only reads.
+    assert_eq!(unsafe { libc::mkfifo(head.as_ptr(), 0o600) }, 0, "{}", std::io::Error::last_os_error());
+    let project = repository(&path, "project");
+    let mut client = Client::join(&path.0).await;
+    for _ in 0..6 {
+        client.start("where", text(&stuck)).await;
+    }
+    let mut thread = client.start("where", text(&project)).await;
+
+    let read = tokio::time::timeout(Duration::from_secs(60), until_on(&mut client, &mut thread, branch("main"))).await;
+
+    assert!(read.is_ok(), "the reads that never end held up another thread's");
+    #[cfg(target_os = "linux")]
+    {
+        let in_stuck = || {
+            std::fs::read_dir("/proc")
+                .unwrap()
+                .filter_map(|entry| std::fs::read_link(entry.ok()?.path().join("cwd")).ok())
+                .filter(|cwd| cwd == &stuck)
+                .count()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while in_stuck() > 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(in_stuck(), 0, "a git given up on is still running");
+    }
+}
+
+/// A worktree that needs what Git does not have, because the repository is a partial clone or borrows its objects
+/// from one, is refused saying so, from a folder below the top as from the top.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worktree_that_needs_what_a_partial_clone_lacks_says_so_from_below_the_top_or_through_borrowed_objects() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let origin = repository(&path, "origin");
+    git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+    let beside = path.0.parent().unwrap();
+    let url = format!("file://{}", origin.display());
+    git(beside, &["clone", "--quiet", "--filter=tree:0", "--no-checkout", &url, "treeless"]);
+    let treeless = std::fs::canonicalize(beside.join("treeless")).unwrap();
+    std::fs::create_dir_all(treeless.join("crates/daemon")).unwrap();
+    git(beside, &["clone", "--quiet", "--no-checkout", "--reference", text(&treeless), &url, "borrower"]);
+    let borrower = std::fs::canonicalize(beside.join("borrower")).unwrap();
+    let remote = script(&path, "remote", r#"exec git-upload-pack "$@""#);
+    for clone in [&treeless, &borrower] {
+        git(clone, &["config", "remote.origin.uploadpack", text(&remote)]);
+    }
+    let mut client = Client::join(&path.0).await;
+
+    let below = refused(&mut client, &treeless.join("crates/daemon"), None).await;
+    let borrowing = refused(&mut client, &borrower, None).await;
+
+    let ends = "; the repository is a partial clone, or borrows objects from one, so fetch what the worktree needs \
+                with Git first";
+    assert_eq!(below, format!("crates/daemon cannot be read in the commit the worktree would start from{ends}"));
+    assert!(borrowing.starts_with("Git would not make the worktree: ") && borrowing.ends_with(ends), "{borrowing}");
+    assert_eq!(ran(&path), Vec::<String>::new(), "a remote was asked");
+    assert_eq!(kept(&path), (Vec::new(), Vec::new()));
 }

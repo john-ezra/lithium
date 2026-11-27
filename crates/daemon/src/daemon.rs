@@ -136,7 +136,7 @@ impl Daemon {
             Err(error) => {
                 let why = format!("the daemon cannot keep a new thread: {error}");
                 return Err(match &made {
-                    Some(made) => self.git.undone(Path::new(&folder), &made.worktree, why).await,
+                    Some(made) => self.git.undone(made, why).await,
                     None => why,
                 });
             }
