@@ -868,13 +868,14 @@ async fn bypassing_permissions_lapses_with_a_claude_that_did_not_stop_when_inter
         choose(&mut client, &mut thread, Part::Mode, "bypassPermissions", |stands| *stands == Stands::Waiting).await;
         client.send(ClientMessage::Send { thread: thread.id, text: text.to_owned() }).await;
         adapters(&mut client, &mut thread, &stand, 2).await;
-        let running = stands(&thread, Part::Mode).cloned();
+        // What Claude says as it starts comes in its own time, after the adapter has started.
+        let stood = |thread: &Thread| stands(thread, Part::Mode) == said.as_ref();
+        until(&mut client, &mut thread, "the pick standing as Claude said", stood).await;
 
         interrupt_unheeded(&mut client, &mut thread, text).await;
         let after = (mode(&thread).map(str::to_owned), stands(&thread, Part::Mode).cloned());
         exchange(&mut client, &mut thread, "After").await;
 
-        assert_eq!(running, said, "when the message is {text:?}");
         assert_eq!(after, (None, Some(Stands::Lapsed)), "when the message is {text:?}");
         assert_eq!(started_in(&stand)[2], (json!("default"), Value::Null), "when the message is {text:?}");
         assert_eq!(mode(&thread), Some("default"));
