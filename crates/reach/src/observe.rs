@@ -1194,6 +1194,15 @@ mod tests {
         }
     }
 
+    /// A wait the kernel resumes once a signal, or the observer's own stop, has interrupted it, is a call of its own,
+    /// which reaches nothing whatever its registers hold, since it takes no arguments.
+    #[test]
+    fn a_wait_the_kernel_resumes_after_a_stop_reaches_nothing() {
+        for args in [[0; 6], [u64::MAX; 6]] {
+            assert_eq!(judged(0, libc::SYS_restart_syscall, args), [], "{args:?}");
+        }
+    }
+
     /// A status as `waitpid` reports a thread stopped by `signal`.
     fn stopped(signal: c_int) -> c_int {
         (signal << 8) | 0x7f
