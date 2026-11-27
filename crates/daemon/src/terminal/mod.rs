@@ -175,6 +175,13 @@ impl Terminal {
         matches!(state.stage, Stage::Ended).then_some(state.outlived)
     }
 
+    /// How many things hold the terminal but the daemon: each following of it, each feed, and, until each has
+    /// returned, its relay and what waits on its session.
+    #[cfg(test)]
+    pub(crate) fn holders(&self) -> usize {
+        Arc::strong_count(&self.shared) - 1
+    }
+
     /// Opens the terminal from a client whose room for it is `size`, which drives it from now on. The follower types
     /// into it and resizes it; the feed hands on the terminal as it stands, then each change to it.
     pub(crate) fn open(&self, size: TerminalSize) -> (Following, Feed) {

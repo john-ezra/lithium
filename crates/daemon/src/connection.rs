@@ -4,9 +4,11 @@ use crate::thread::{ListChange, Thread};
 use nullcode_protocol::{
     ClientMessage, DaemonMessage, DecodeError, Hello, TerminalEvent, ThreadEvent, ThreadId, decode, encode,
 };
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::mpsc;
@@ -17,20 +19,37 @@ use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 /// there and is sent a fresh snapshot, or the whole list.
 const MESSAGES_IN_FLIGHT: usize = 16;
 
-/// Serves one client over `stream`, whatever carries it, until the client leaves, abruptly or not. A client whose
-/// hello names another protocol gets the daemon's hello and nothing more.
+/// How long a client may take none of what the daemon writes to it before the daemon lets it go, and with it all it
+/// holds for the client, which a client that follows a terminal brings to a few megabytes: the messages in its outbox,
+/// the tasks that feed it, and what they hold, as a terminal's output the client has yet to be handed and its last
+/// screen. A client on the daemon's machine that takes nothing for so long has stopped, as one suspended or stuck has,
+/// rather than slowed, since one that reads at all takes some of what waits for it far sooner; and one let go that
+/// comes back is sent everything it follows as it stands.
+const STALLED_AFTER: Duration = Duration::from_secs(30);
+
+/// Why a client was let go, having taken nothing for [`STALLED_AFTER`].
+const STALLED: &str = "the client took nothing written to it for too long";
+
+/// Serves one client over `stream`, whatever carries it, until the client leaves, abruptly or not, or stops taking
+/// what is written to it. A client whose hello names another protocol gets the daemon's hello and nothing more.
 pub async fn serve(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> io::Result<()> {
-    match exchange(stream, daemon).await {
+    match exchange(stream, daemon, STALLED_AFTER).await {
         Err(error) if matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) => Ok(()),
         result => result,
     }
 }
 
-async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> io::Result<()> {
-    let (reader, mut writer) = tokio::io::split(stream);
+/// Serves a client as [`serve`] does, letting it go once it has taken nothing written to it for `stalled_after`.
+async fn exchange(
+    stream: impl AsyncRead + AsyncWrite,
+    daemon: &Arc<Daemon>,
+    stalled_after: Duration,
+) -> io::Result<()> {
+    let (reader, writer) = tokio::io::split(stream);
     let mut lines = BufReader::new(reader).lines();
+    let mut writer = Writer { half: writer, stalled_after };
 
-    writer.write_all(&encode(&Hello::current())).await?;
+    writer.send(&Hello::current()).await?;
     let Some(line) = lines.next_line().await? else {
         return Ok(());
     };
@@ -63,7 +82,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                 starting = None;
                 let opened = started.unwrap_or_else(|_| Err("the daemon failed in starting the thread".to_owned()));
                 let answer = opened_answer(opened, &mut following, &mut followed, &outbox);
-                writer.write_all(&encode(&answer)).await?;
+                writer.send(&answer).await?;
             }
             deleted = async { deleting.as_mut().and_then(Deleting::under_way).expect("polled while one is").await },
                 if deleting.as_mut().and_then(Deleting::under_way).is_some() =>
@@ -77,7 +96,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                     }
                     Err(reason) => {
                         deleting = None;
-                        writer.write_all(&encode(&DaemonMessage::Refused { reason })).await?;
+                        writer.send(&DaemonMessage::Refused { reason }).await?;
                     }
                 }
             }
@@ -108,7 +127,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                             daemon.read_heads();
                             DaemonMessage::List { agents: daemon.agents(), threads }
                         };
-                        writer.write_all(&encode(&answer)).await?;
+                        writer.send(&answer).await?;
                         continue;
                     }
                     // A client may name a thread another has just deleted, which it has yet to be told of.
@@ -152,7 +171,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                         }
                         let opened = daemon.open_terminal(id, size);
                         if let Some(answer) = take_terminal(id, following, opened, &mut terminals, &mut followed, &outbox) {
-                            writer.write_all(&encode(&answer)).await?;
+                            writer.send(&answer).await?;
                         }
                         continue;
                     }
@@ -162,7 +181,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                         }
                         let opened = daemon.follow_terminal(id, terminal, size);
                         if let Some(answer) = take_terminal(id, following, opened, &mut terminals, &mut followed, &outbox) {
-                            writer.write_all(&encode(&answer)).await?;
+                            writer.send(&answer).await?;
                         }
                         continue;
                     }
@@ -188,10 +207,10 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                     }
                 };
                 let answer = opened_answer(opened, &mut following, &mut followed, &outbox);
-                writer.write_all(&encode(&answer)).await?;
+                writer.send(&answer).await?;
             }
             Some(message) = queue.recv() => {
-                writer.write_all(&encode(&message)).await?;
+                writer.send(&message).await?;
                 if deleting.as_ref().is_some_and(|deleting| deleting.answered_by(&message)) {
                     deleting = None;
                 }
@@ -203,6 +222,31 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                 }
             }
         }
+    }
+}
+
+/// What writes to the client.
+struct Writer<W> {
+    half: W,
+    /// How long the client may take none of a line before it is let go.
+    stalled_after: Duration,
+}
+
+impl<W: AsyncWrite + Unpin> Writer<W> {
+    /// Writes `message` to the client as a line, failing once the client has taken none of what is left of it for
+    /// the writer's `stalled_after`. A client that takes any of it in time has as long again for the rest, so however
+    /// long a line is, and however slowly a client reads, one that goes on reading is never let go.
+    async fn send(&mut self, message: &impl Serialize) -> io::Result<()> {
+        let line = encode(message);
+        let mut rest = &line[..];
+        while !rest.is_empty() {
+            let taken = tokio::time::timeout(self.stalled_after, self.half.write(rest)).await;
+            match taken.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, STALLED))?? {
+                0 => return Err(io::ErrorKind::WriteZero.into()),
+                count => rest = &rest[count..],
+            }
+        }
+        Ok(())
     }
 }
 
@@ -407,6 +451,8 @@ mod tests {
     use crate::daemon::Agents;
     use crate::store::Store;
     use crate::store::tests::TestDirectory;
+    use nullcode_protocol::TerminalSize;
+    use tokio::io::AsyncReadExt;
 
     /// What a connection fails with goes to the daemon's log, which holds no conversation content, so it says what
     /// kind of line could not be read and where, never what the line held.
@@ -440,5 +486,125 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "these quote the line or do not say where:\n{}", wrong.join("\n"));
+    }
+
+    /// A daemon whose threads' terminals run `script` in `sh`, with a thread whose terminal runs it.
+    async fn terminal_running(directory: &TestDirectory, script: &str) -> (Arc<Daemon>, ThreadId) {
+        let agents = Agents::new().register("test", |_, _| -> Box<dyn crate::agent::Agent> {
+            Box::new(crate::test_agent::TestAgent::default())
+        });
+        let git = crate::git::Git::with_settings("/dev/null");
+        let terminals = crate::Terminals::with_shell(["/bin/sh", "-c", script]);
+        let daemon = Arc::new(Daemon::open(Store::open(&directory.0).unwrap(), agents, git, terminals).unwrap());
+        let thread = daemon.start(None, directory.0.to_str().unwrap(), None).await.unwrap().id();
+        (daemon, thread)
+    }
+
+    /// The client's hello, and its asking to open the terminal of `thread` at `size`.
+    fn opening(thread: ThreadId, size: TerminalSize) -> Vec<u8> {
+        let open = ClientMessage::OpenTerminal { thread, size, following: 1 };
+        [encode(&Hello::current()), encode(&open)].concat()
+    }
+
+    /// Enter, typed into the terminal of `thread`.
+    fn enter(thread: ThreadId) -> Vec<u8> {
+        encode(&ClientMessage::TerminalInput {
+            thread,
+            bytes: nullcode_protocol::Bytes::from(&b"\r"[..]),
+            reply: false,
+        })
+    }
+
+    /// What the daemon sent of the terminal, by the line.
+    fn of_terminal(line: &str) -> Option<TerminalEvent> {
+        match decode(line).unwrap() {
+            DaemonMessage::Terminal { event, .. } => Some(event),
+            _ => None,
+        }
+    }
+
+    /// A client that stops taking what is written to it, while the daemon holds for it what its terminal's shell
+    /// wrote as it exited, is let go once it has taken nothing for the time given, with a reason that says only that;
+    /// and then nothing holds anything of the terminal for it: no following, no feed, and so no screen or output, and
+    /// the outbox and the messages in it went with the connection.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_that_takes_nothing_written_to_it_is_let_go_with_everything_held_for_it() {
+        let directory = TestDirectory::new();
+        let (daemon, thread) = terminal_running(&directory, "read line; printf '%s\\n' MARK-7Q; exit 0").await;
+        // Less room than any message of the terminal takes, so that the daemon holds the mark once the client stops.
+        let (client, served) = tokio::io::duplex(64);
+        let serving = tokio::spawn({
+            let daemon = daemon.clone();
+            async move { exchange(served, &daemon, Duration::from_millis(300)).await }
+        });
+        let (reader, mut writer) = tokio::io::split(client);
+        let mut lines = BufReader::new(reader).lines();
+
+        lines.next_line().await.unwrap().unwrap();
+        writer.write_all(&opening(thread, TerminalSize { cols: 80, rows: 24 })).await.unwrap();
+        while !matches!(of_terminal(&lines.next_line().await.unwrap().unwrap()), Some(TerminalEvent::Screen { .. })) {}
+        writer.write_all(&enter(thread)).await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(10), serving).await;
+
+        let error = ended.expect("the client was never let go").unwrap().expect_err("the connection ended well");
+        assert_eq!((error.kind(), error.to_string()), (io::ErrorKind::TimedOut, STALLED.to_owned()));
+        let mut held = None;
+        for _ in 0..1000 {
+            held = daemon.terminal_held(thread);
+            if held == Some((true, 0)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(held, Some((true, 0)), "whether the terminal ended, and what holds it");
+        drop(lines);
+    }
+
+    /// A client that reads slowly, taking a little at a time with a pause between, is never let go, though a line it
+    /// is sent, the terminal's whole screen, takes it far longer to take than the time given; it is sent everything.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_that_reads_slowly_is_never_let_go() {
+        let directory = TestDirectory::new();
+        // Fills the screen, so that the last screen sent is a long line.
+        let script =
+            "read line; i=0; while [ $i -lt 60 ]; do printf '%0200d' 0; i=$((i+1)); done; printf MARK-7Q; exit 0";
+        let (daemon, thread) = terminal_running(&directory, script).await;
+        let (client, served) = tokio::io::duplex(128);
+        let serving = tokio::spawn({
+            let daemon = daemon.clone();
+            async move { exchange(served, &daemon, Duration::from_millis(500)).await }
+        });
+        let (mut reader, mut writer) = tokio::io::split(client);
+        let mut lines = BufReader::new(&mut reader).lines();
+
+        lines.next_line().await.unwrap().unwrap();
+        writer.write_all(&opening(thread, TerminalSize { cols: 200, rows: 60 })).await.unwrap();
+        while !matches!(of_terminal(&lines.next_line().await.unwrap().unwrap()), Some(TerminalEvent::Screen { .. })) {}
+        drop(lines);
+        writer.write_all(&enter(thread)).await.unwrap();
+        let (mut taken, mut longest, mut chunk) = (Vec::new(), 0, [0; 128]);
+        let mut events = Vec::new();
+        while !matches!(events.last(), Some(TerminalEvent::Ended { .. })) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let count = reader.read(&mut chunk).await.unwrap();
+            assert_ne!(count, 0, "the client was let go");
+            taken.extend_from_slice(&chunk[..count]);
+            while let Some(end) = taken.iter().position(|&byte| byte == b'\n') {
+                let line: Vec<u8> = taken.drain(..=end).collect();
+                longest = longest.max(line.len());
+                events.extend(of_terminal(std::str::from_utf8(&line).unwrap()));
+            }
+        }
+
+        assert!(!serving.is_finished(), "{:?}", serving.await);
+        // At 128 bytes each 10 milliseconds, beyond 6,400 bytes a line takes longer than the time given to take.
+        assert!(longest > 12_800, "the longest line was {longest} bytes");
+        let shown = events.iter().any(|event| match event {
+            TerminalEvent::Output { bytes } | TerminalEvent::Screen { screen: bytes, .. } => {
+                bytes.0.windows(7).any(|window| window == b"MARK-7Q")
+            }
+            _ => false,
+        });
+        assert!(shown, "the mark was not sent");
     }
 }
