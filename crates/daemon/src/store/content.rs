@@ -265,7 +265,8 @@ pub(super) mod tests {
         /// Each directory this thread has synced, as it was listed once synced.
         pub(in crate::store) static SYNCED: std::cell::RefCell<Vec<(PathBuf, Vec<String>)>> = Default::default();
         /// The directory whose syncs on this thread fail, if one does.
-        pub(in crate::store) static FAILING: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+        pub(in crate::store) static FAILING: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     /// Whether syncing `directory` is to fail on this thread.
