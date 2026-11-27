@@ -9,7 +9,7 @@ mod translate;
 
 use crate::agent::{Agent, EndedFuture, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
 use crate::child::group::Groups;
-use crate::child::{ANSWER_WITHIN, Adapter, Awaited};
+use crate::child::{ANSWER_WITHIN, Adapter, Awaited, Ungiven};
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
     CancelNotification, ContentBlock, ErrorCode, InitializeRequest, LoadSessionRequest, NewSessionRequest,
@@ -176,6 +176,8 @@ enum Unanswered {
     Unfollowable,
     /// No answer came within [`ANSWER_WITHIN`] of the call.
     Late,
+    /// `agy` had not read all of the call within [`ANSWER_WITHIN`] of its being made.
+    Untaken,
 }
 
 impl Connection {
@@ -203,6 +205,7 @@ impl Connection {
                 Awaited::Unreadable => return Err(Unanswered::Unfollowable),
                 Awaited::Ended => return Err(Unanswered::Stopped),
                 Awaited::Late => return Err(Unanswered::Late),
+                Awaited::Untaken => return Err(Unanswered::Untaken),
             };
             match self.calls.read(&line) {
                 Ok(Incoming::Answer { id: answered, outcome, .. }) if answered == id => {
@@ -265,12 +268,33 @@ impl Connection {
         Ok(true)
     }
 
-    /// Sends `text` as a prompt in the session, and returns the call's id. It is written as `agy` is read.
-    fn prompt(&mut self, text: &str) -> i64 {
+    /// Sends `text` as a prompt in the session, writes it whole, and returns the call's id; or `None` if `agy`
+    /// ends first, so that the prompt did not reach it. The prompt's answer is the model's work, which may take as
+    /// long as the work does, but `agy` reads what it is sent as it comes, so a prompt it has not read all of within
+    /// [`ANSWER_WITHIN`] fails the turn, as does the user's interrupt, which needs no more than that `agy` is let go.
+    async fn prompt(&mut self, text: &str, turn: &mut Turn) -> Result<Option<i64>, TurnFailed> {
         let prompt = PromptRequest::new(self.session.clone(), vec![ContentBlock::Text(TextContent::new(text))]);
         let (id, line) = self.calls.call("session/prompt", prompt);
-        self.adapter.send(&line);
-        id
+        let handed = self.adapter.hand(&line);
+        loop {
+            let given = tokio::select! {
+                given = self.adapter.give(&handed) => given,
+                action = turn.from_user() => match action {
+                    FromUser::Interrupt => return Err(TurnFailed(INTERRUPTED.to_owned())),
+                    // The turn has asked nothing yet, so no answer or reply comes; were one to, the wait goes on.
+                    FromUser::Answer { .. } | FromUser::Reply { .. } => continue,
+                },
+            };
+            return match given {
+                Ok(()) => Ok(Some(id)),
+                Err(Ungiven::Ended) => Ok(None),
+                Err(Ungiven::Late) => Err(TurnFailed(format!(
+                    "Antigravity had not read all of this message {} seconds after it was sent, so Null Code stopped \
+                     it, and the message did not reach Antigravity.",
+                    ANSWER_WITHIN.as_secs()
+                ))),
+            };
+        }
     }
 }
 
@@ -300,9 +324,9 @@ struct Open {
 }
 
 impl AntigravityAgent {
-    /// A connection that has been written the prompt `text`, the prompt's id, and whether the connection was kept
-    /// from the last turn: that one, unless it has ended since, or else a new one, which resumes the session if there
-    /// is one. The prompt is written once, whichever it is.
+    /// A connection that has been written the prompt `text` whole, the prompt's id, and whether the connection was
+    /// kept from the last turn: that one, unless it is found to have ended, or else a new one, which resumes the
+    /// session if there is one. The prompt is written whole once, whichever it is.
     async fn deliver(&mut self, text: &str, turn: &mut Turn) -> Result<(Connection, i64, bool), TurnFailed> {
         if let Some(mut connection) = self.connection.take()
             && connection.finish_between(turn).await?
@@ -311,17 +335,15 @@ impl AntigravityAgent {
                 self.connection = Some(connection);
                 return Err(failed);
             }
-            let prompt = connection.prompt(text);
-            if connection.adapter.write_out().await.is_ok() {
+            if let Some(prompt) = connection.prompt(text, turn).await? {
                 return Ok((connection, prompt, true));
             }
         }
         let mut connection = self.connect(turn).await?;
         turn.handing_over()?;
-        let prompt = connection.prompt(text);
-        match connection.adapter.write_out().await {
-            Ok(()) => Ok((connection, prompt, false)),
-            Err(_) => Err(TurnFailed(connection.adapter.stopped(Some(NOT_SENT.to_owned())).await)),
+        match connection.prompt(text, turn).await? {
+            Some(prompt) => Ok((connection, prompt, false)),
+            None => Err(TurnFailed(connection.adapter.stopped(Some(NOT_SENT.to_owned())).await)),
         }
     }
 
@@ -399,6 +421,11 @@ impl AntigravityAgent {
             Unanswered::Late => format!(
                 "Antigravity did not answer for {} seconds as it started, so Null Code stopped it, and this message \
                  was not sent.",
+                ANSWER_WITHIN.as_secs()
+            ),
+            Unanswered::Untaken => format!(
+                "Antigravity did not read what it was sent for {} seconds as it started, so Null Code stopped it, and \
+                 this message was not sent.",
                 ANSWER_WITHIN.as_secs()
             ),
         })
@@ -625,9 +652,9 @@ impl Agent for AntigravityAgent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::tests::answered_within;
-    use crate::child::tests::{Script, playing};
-    use nullcode_protocol::ItemKind::{self, Failure, UserMessage};
+    use crate::agent::tests::{Started, answered_within, conversed, ended, items, started};
+    use crate::child::tests::{LONGER_THAN_THE_PIPE, Script, deaf_after, playing};
+    use nullcode_protocol::ItemKind::{self, Failure, Interruption, UserMessage};
     use serde_json::{Value, json};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -684,6 +711,65 @@ mod tests {
             }
         };
         tokio::time::timeout(Duration::from_secs(1), counted).await.expect("agy was not let go");
+    }
+
+    /// An Antigravity whose `agy` answers its first calls with `writes` and then reads nothing more, as [`deaf_after`]
+    /// says, counting in `let_go` each the daemon lets go.
+    fn deaf(writes: Vec<Vec<u8>>, let_go: &Arc<AtomicUsize>) -> AntigravityAgent {
+        let launch = deaf_after("Antigravity's agy", writes, Arc::clone(let_go));
+        Antigravity::new(move |_| launch()).agent(Path::new("/"), None)
+    }
+
+    /// Returns once `let_go` counts one, or fails the test if it has not within a second.
+    async fn let_go_of(let_go: &AtomicUsize) {
+        let counted = async {
+            while let_go.load(Ordering::SeqCst) < 1 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(1), counted).await.expect("agy was not let go");
+    }
+
+    /// What `agy` is sent it owes it to read within a minute, whether that is a call as it starts, whose answer is due
+    /// then too, or the prompt, so an `agy` that stops reading ends the turn then: as it starts, or partway through a
+    /// message longer than its input holds. Either way the message did not reach it, and the turn says so, and `agy`
+    /// is let go.
+    #[tokio::test(start_paused = true)]
+    async fn what_agy_does_not_read_whole_ends_the_turn_a_minute_after_it_was_sent() {
+        let unstarted = "Antigravity did not read what it was sent for 60 seconds as it started, so Null Code stopped \
+                         it, and this message was not sent.";
+        let unread = "Antigravity had not read all of this message 60 seconds after it was sent, so Null Code stopped \
+                      it, and the message did not reach Antigravity.";
+        for (writes, why) in [(vec![INITIALIZED.to_vec(), OPENED.to_vec()], unread), (Vec::new(), unstarted)] {
+            let let_go = Arc::default();
+            let agent = deaf(writes, &let_go);
+
+            let conversation = conversed(Box::new(agent), &[&[LONGER_THAN_THE_PIPE]], ANSWER_WITHIN * 2).await;
+
+            let (items, took) = conversation.expect("the turn never ended");
+            let expected = [(UserMessage, LONGER_THAN_THE_PIPE.to_owned()), (Failure, why.to_owned())];
+            assert_eq!((items, took), (expected.to_vec(), ANSWER_WITHIN), "{why}");
+            let_go_of(&let_go).await;
+        }
+    }
+
+    /// The user can interrupt a turn while its message is still being written to `agy`, and the turn ends at once:
+    /// `agy` has not read all of the message, so it has no turn to cancel, and it is let go.
+    #[tokio::test(start_paused = true)]
+    async fn an_interrupt_while_the_message_is_written_ends_the_turn_at_once() {
+        let let_go = Arc::default();
+        let agent = deaf(vec![INITIALIZED.to_vec(), OPENED.to_vec()], &let_go);
+        let Started { _directory, thread, mut events, .. } = started(Box::new(agent));
+
+        thread.send(LONGER_THAN_THE_PIPE.to_owned());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        thread.interrupt(nullcode_protocol::ItemId(0));
+        let in_time = tokio::time::timeout(Duration::from_secs(1), ended(&mut events)).await;
+
+        assert!(in_time.is_ok(), "the interrupt did not end the turn");
+        let_go_of(&let_go).await;
+        let expected = [(UserMessage, LONGER_THAN_THE_PIPE), (Interruption, "You interrupted this turn.")];
+        assert_eq!(items(&thread), expected.map(|(kind, text)| (kind, text.to_owned())));
     }
 
     /// What `agy` had begun to write before it was sent a call cannot be the call's answer, however it ends: a line it

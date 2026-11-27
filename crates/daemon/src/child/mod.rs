@@ -29,21 +29,58 @@ const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// The most of the end of an adapter's stderr the daemon keeps, to say why the adapter failed.
 const STDERR_KEPT: usize = 2048;
 
-/// How long a program has to give an answer it owes the daemon at once, such as to a request that begins a session
-/// with it or hands it a message, before the daemon gives up on the answer and stops the program. Such an answer comes
+/// How long a program has to read whole what it is sent, and to give an answer it owes the daemon at once, such as to
+/// a request that begins a session with it or hands it a message, before the daemon gives up and stops the program.
+/// Each is due that long after the request was sent, however the time went, in writing the request or in waiting for
+/// the answer; a program reads what it is sent as it comes, whatever else it is doing. Such an answer comes
 /// before any of the model's work: Codex gives each within tens of milliseconds in its recordings, and does not wait
 /// for the user's MCP servers to give it, reporting one as starting before it answers `thread/start` or
 /// `thread/resume` and as ready only after it has answered `turn/start`.
 pub(crate) const ANSWER_WITHIN: Duration = Duration::from_secs(60);
 
-/// An answer a program owes the daemon at once, to a request [`Adapter::ask`] sent it.
-pub(crate) struct Owed {
-    /// When the answer is due, after which it will not come.
+/// A request [`Adapter::hand`] sent a program, which the program owes it to read whole within [`ANSWER_WITHIN`].
+pub(crate) struct Handed {
+    /// When the request is due to have been read whole, and any answer owed to it to have come.
     due: Instant,
     /// How much of the output had arrived, in bytes from its start, when the request's last byte was written to the
     /// program, set by the writer then. No program can answer a request it has not been given whole, so a line that
     /// began before then is not the answer, and while this is unset, no line read so far is.
     given: Arc<OnceLock<u64>>,
+}
+
+impl Handed {
+    /// Whether the request has been written whole.
+    fn is_given(&self) -> bool {
+        self.given.get().is_some()
+    }
+
+    /// What `waiting` comes to, or `None` if the request falls due first.
+    async fn by_due<T>(&self, waiting: impl Future<Output = T>) -> Option<T> {
+        // A read is ready at once for as long as the adapter writes faster than it is read, so the time is not left
+        // to the read to check.
+        if Instant::now() >= self.due {
+            return None;
+        }
+        tokio::time::timeout_at(self.due, waiting).await.ok()
+    }
+}
+
+/// An answer a program owes the daemon at once, to a request [`Adapter::ask`] sent it, due when the request is.
+pub(crate) struct Owed(Handed);
+
+impl Owed {
+    /// The request the answer is owed to.
+    pub(crate) fn handed(&self) -> &Handed {
+        &self.0
+    }
+}
+
+/// Why a request was not written whole, as [`Adapter::give`] says.
+pub(crate) enum Ungiven {
+    /// The adapter stopped reading, closed its output, or exited first.
+    Ended,
+    /// The request fell due first, the program not having read all of it.
+    Late,
 }
 
 /// What an adapter wrote next, as [`Adapter::awaiting`] reads it.
@@ -57,6 +94,8 @@ pub(crate) enum Awaited {
     Ended,
     /// The answer owed was due, and did not come by then.
     Late,
+    /// The answer owed was due, and by then the program had not read all of the request, so it did not reach it.
+    Untaken,
 }
 
 /// What an adapter writes, read a line at a time.
@@ -376,9 +415,27 @@ impl Adapter {
     /// [`line`](Self::line) still returns, and passing over a line that is not UTF-8. It fails if the adapter stops
     /// reading, closes its output, or exits first. Whatever is still to be flushed is flushed as the adapter is read.
     pub(crate) async fn write_out(&mut self) -> io::Result<()> {
+        self.written_until(|input| input.unsent.is_empty()).await
+    }
+
+    /// Returns once `handed` has been written whole, as [`write_out`](Self::write_out) writes what was sent, or fails,
+    /// as [`Ungiven`] says, if the adapter ends first or the request falls due first.
+    pub(crate) async fn give(&mut self, handed: &Handed) -> Result<(), Ungiven> {
+        if handed.is_given() {
+            return Ok(());
+        }
+        match handed.by_due(self.written_until(|_| handed.is_given())).await {
+            Some(Ok(())) => Ok(()),
+            Some(Err(_)) => Err(Ungiven::Ended),
+            None => Err(Ungiven::Late),
+        }
+    }
+
+    /// Returns once `written` says enough of what was sent has been written, as [`write_out`](Self::write_out) says.
+    async fn written_until(&mut self, written: impl Fn(&Input) -> bool) -> io::Result<()> {
         loop {
             // Written whole, it may have been taken, whatever becomes of the adapter now.
-            if self.input.unsent.is_empty() {
+            if written(&self.input) {
                 return Ok(());
             }
             if self.input.broken || self.process.as_ref().is_some_and(Process::has_exited) {
@@ -459,14 +516,20 @@ impl Adapter {
     pub(crate) async fn ask(&mut self, request: &Value) -> Owed {
         // Whatever has arrived is taken in first, so that it is known to have come before the request.
         let _ = self.written().await;
-        self.send(request);
-        Owed { due: Instant::now() + ANSWER_WITHIN, given: self.input.mark() }
+        Owed(self.hand(request))
     }
 
-    /// The next line the adapter writes. While it owes the daemon an answer, `owed`, a line that is not UTF-8 may
-    /// have held the answer, and so is [`Awaited::Unreadable`], unless the adapter had begun it before it was given
-    /// the request whole,
-    /// and nothing by the time the answer is due is [`Awaited::Late`]; otherwise such a line is passed over, as
+    /// Sends `request`, which the program owes it to read whole within [`ANSWER_WITHIN`], as [`give`](Self::give)
+    /// waits for, and returns it as handed.
+    pub(crate) fn hand(&mut self, request: &Value) -> Handed {
+        self.send(request);
+        Handed { due: Instant::now() + ANSWER_WITHIN, given: self.input.mark() }
+    }
+
+    /// The next line the adapter writes, writing meanwhile what was sent. While it owes the daemon an answer, `owed`,
+    /// a line that is not UTF-8 may have held the answer, and so is [`Awaited::Unreadable`], unless the adapter had
+    /// begun it before it was given the request whole, and nothing by the time the answer is due is [`Awaited::Late`],
+    /// or [`Awaited::Untaken`] if the request was not given whole by then; otherwise such a line is passed over, as
     /// [`line`](Self::line) passes it. Dropped before it returns, it has lost nothing.
     pub(crate) async fn awaiting(&mut self, owed: Option<&mut Owed>) -> Awaited {
         let Some(owed) = owed else {
@@ -475,18 +538,14 @@ impl Adapter {
                 Ok(None) | Err(_) => Awaited::Ended,
             };
         };
+        let handed = owed.handed();
         loop {
-            // A read is ready at once for as long as the adapter writes faster than it is read, so the time is not
-            // left to the read to check.
-            if Instant::now() >= owed.due {
-                return Awaited::Late;
-            }
-            let Ok(cut) = tokio::time::timeout_at(owed.due, self.cut()).await else {
-                return Awaited::Late;
+            let Some(cut) = handed.by_due(self.cut()).await else {
+                return if handed.is_given() { Awaited::Late } else { Awaited::Untaken };
             };
             match cut {
                 Ok(Some(Cut { at, text })) => {
-                    let may_answer = owed.given.get().is_some_and(|&given| at >= given);
+                    let may_answer = handed.given.get().is_some_and(|&given| at >= given);
                     match text {
                         Some(line) => return Awaited::Line { line, may_answer },
                         None if may_answer => return Awaited::Unreadable,
@@ -674,6 +733,65 @@ pub(crate) mod tests {
                 let_go.fetch_add(1, Ordering::SeqCst);
             });
             Ok(Adapter::from_pipes(daemon_input, daemon_output, named))
+        }
+    }
+
+    /// A message longer than the pipe [`deaf_after`] reads through holds.
+    pub(crate) const LONGER_THAN_THE_PIPE: &str =
+        "A message longer than the sixty-four bytes the pipe to the program holds, so it goes out a part at a time.";
+
+    /// Starts stand-in programs named as `named`, each read through a pipe that holds 64 bytes, that answer each
+    /// request they read, a line with an id and a method, with the next of `writes`, and once they have none left, read
+    /// nothing more, though they hold their pipes open; `let_go` counts each the daemon has let go, by dropping it.
+    pub(crate) fn deaf_after(
+        named: &'static str,
+        writes: Vec<Vec<u8>>,
+        let_go: Arc<AtomicUsize>,
+    ) -> impl Fn() -> io::Result<Adapter> + Send + Sync + 'static {
+        move || {
+            let (daemon_input, input) = tokio::io::duplex(64);
+            let (mut output, daemon_output) = tokio::io::duplex(1 << 16);
+            let writes = writes.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(input).lines();
+                for written in writes {
+                    loop {
+                        let Ok(Some(line)) = lines.next_line().await else {
+                            return;
+                        };
+                        if line.contains(r#""id":"#) && line.contains(r#""method":"#) {
+                            break;
+                        }
+                    }
+                    let _ = output.write_all(&written).await;
+                }
+                let _held = (lines, output);
+                std::future::pending::<()>().await;
+            });
+            Ok(Adapter::from_pipes(LetGo(daemon_input, Arc::clone(&let_go)), daemon_output, named))
+        }
+    }
+
+    /// An input that counts in its counter that it was dropped.
+    struct LetGo<W>(W, Arc<AtomicUsize>);
+
+    impl<W> Drop for LetGo<W> {
+        fn drop(&mut self) {
+            self.1.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl<W: AsyncWrite + Unpin> AsyncWrite for LetGo<W> {
+        fn poll_write(mut self: Pin<&mut Self>, context: &mut Context<'_>, written: &[u8]) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(context, written)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(context)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(context)
         }
     }
 

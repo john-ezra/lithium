@@ -12,7 +12,7 @@ mod translate;
 
 use crate::agent::{Agent, EndedFuture, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
 use crate::child::group::Groups;
-use crate::child::{ANSWER_WITHIN, Adapter, Awaited, Owed};
+use crate::child::{ANSWER_WITHIN, Adapter, Awaited, Owed, Ungiven};
 use ask::{Asked, Question};
 use nullcode_protocol::DecodeError;
 use nullcode_protocol::{Answer, Settings, ThreadId};
@@ -212,6 +212,12 @@ async fn call<T: DeserializeOwned>(adapter: &mut Adapter, id: i64, request: Clie
                     "Codex did not answer for {secs} seconds as it started, so Null Code stopped it."
                 )));
             }
+            Awaited::Untaken => {
+                let secs = ANSWER_WITHIN.as_secs();
+                return Err(Unanswered::Stopped(format!(
+                    "Codex did not read what it was sent for {secs} seconds as it started, so Null Code stopped it."
+                )));
+            }
             Awaited::Ended => {
                 let why = adapter.stopped(Some("Codex stopped as it started.".to_owned())).await;
                 return Err(Unanswered::Stopped(why));
@@ -243,6 +249,13 @@ const NOBODY_SIGNED_IN: &str =
 /// How a turn fails whose message did not reach Codex, as `why` says.
 fn unsent(why: impl std::fmt::Display) -> TurnFailed {
     TurnFailed(format!("This message did not reach Codex. {why}"))
+}
+
+/// How a turn fails whose message Codex had not read all of when the answer to it was due, which it then cannot have
+/// taken.
+fn unread() -> TurnFailed {
+    let secs = ANSWER_WITHIN.as_secs();
+    unsent(format!("Codex had not read all of it {secs} seconds after it was sent, so Null Code stopped Codex."))
 }
 
 /// How a turn fails when the app-server stopped after it was sent the message and before Codex said it took it.
@@ -364,10 +377,11 @@ struct Delivered {
 }
 
 impl CodexAgent {
-    /// An app-server that has been sent `text`, the message `turn` answers, to start a turn with: the one kept from
-    /// the last turn, unless it is known to have ended, or else a new one; or `None` if the user interrupts the turn
-    /// while a new one is being started, which ends the wait there, sending nothing more and letting go of the
-    /// app-server. The message is written whole once, whichever it is.
+    /// An app-server that has been written `text`, the message `turn` answers, whole, to start a turn with: the one
+    /// kept from the last turn, unless it is known or found to have ended, or else a new one; or `None` if the user
+    /// interrupts the turn before then, which ends the wait there, sending nothing more and letting go of the
+    /// app-server, which has not read all of the message. The message is written whole once, whichever it is, and
+    /// writing it is part of the time Codex has to answer it.
     async fn deliver(&mut self, turn: &mut Turn, text: &str) -> Result<Option<Delivered>, TurnFailed> {
         if let Some(mut server) = self.server.take()
             && server.adapter.written().await.is_some()
@@ -379,8 +393,13 @@ impl CodexAgent {
                     return Err(failed);
                 }
             };
-            if server.adapter.write_out().await.is_ok() {
-                return Ok(Some(Delivered { server, started, owed, kept: true }));
+            let Some(given) = until_interrupted(turn, server.adapter.give(owed.handed())).await else {
+                return Ok(None);
+            };
+            match given {
+                Ok(()) => return Ok(Some(Delivered { server, started, owed, kept: true })),
+                Err(Ungiven::Late) => return Err(unread()),
+                Err(Ungiven::Ended) => {}
             }
         }
         let connecting = self.codex.connect(turn.thread(), &self.folder, self.conversation.as_deref());
@@ -390,9 +409,15 @@ impl CodexAgent {
         let (mut server, settings) = connected?;
         turn.settings(settings);
         let (started, owed) = server.start(turn, text).await?;
-        match server.adapter.write_out().await {
+        let Some(given) = until_interrupted(turn, server.adapter.give(owed.handed())).await else {
+            return Ok(None);
+        };
+        match given {
             Ok(()) => Ok(Some(Delivered { server, started, owed, kept: false })),
-            Err(_) => Err(unsent(server.adapter.stopped(Some("Codex stopped as it started.".to_owned())).await)),
+            Err(Ungiven::Late) => Err(unread()),
+            Err(Ungiven::Ended) => {
+                Err(unsent(server.adapter.stopped(Some("Codex stopped as it started.".to_owned())).await))
+            }
         }
     }
 }
@@ -499,6 +524,7 @@ impl Following<'_> {
                 let why = format!("Codex had not said whether it took this message {secs} seconds after it was sent");
                 return Err(Self::unanswered(&why));
             }
+            Awaited::Untaken => return Err(Ending { well: false, outcome: Err(Unfinished::Failed(unread())) }),
             Awaited::Ended => {
                 let taken = self.translator.is_some();
                 let words = match taken {
@@ -899,8 +925,8 @@ impl Agent for CodexAgent {
 mod tests {
     use super::*;
     use crate::agent::tests::{Started, answered_within, conversed, ended, items, started};
-    use crate::child::tests::{Script, playing};
-    use nullcode_protocol::ItemKind::{Failure, UserMessage};
+    use crate::child::tests::{LONGER_THAN_THE_PIPE, Script, deaf_after, playing};
+    use nullcode_protocol::ItemKind::{Failure, Interruption, UserMessage};
     use nullcode_protocol::ThreadEvent;
     use serde_json::{Value, json};
     use std::sync::Mutex;
@@ -1165,6 +1191,54 @@ mod tests {
         assert!(!heard.iter().any(|event| matches!(event, ThreadEvent::TurnCompleted)), "{heard:?}");
         assert!(thread.subscribe().is_none(), "the thread came back");
         assert!(store.load(thread.id()).is_err(), "the thread's file came back");
+    }
+
+    /// A Codex whose app-servers answer the first requests with `writes` and then read nothing more, as
+    /// [`deaf_after`] says, counting in `let_go` each the daemon lets go.
+    fn deaf(writes: Vec<Vec<u8>>, let_go: &Arc<AtomicUsize>) -> CodexAgent {
+        let launch = deaf_after("Codex's app-server", writes, Arc::clone(let_go));
+        Codex::new(launch).agent(Path::new("/"), None)
+    }
+
+    /// The answer to a request is due a minute after it was sent, whether the time goes on writing it or on waiting
+    /// for the answer, so a Codex that stops reading what it is sent ends the turn then: as it starts, or partway
+    /// through a message longer than its input holds. Either way the message did not reach it, since Codex cannot
+    /// have read all of it, and the turn says so, and the app-server is let go.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_codex_does_not_read_whole_ends_the_turn_when_its_answer_is_due() {
+        let unstarted = "This message did not reach Codex. Codex did not read what it was sent for 60 seconds as it \
+                         started, so Null Code stopped it.";
+        let unread = "This message did not reach Codex. Codex had not read all of it 60 seconds after it was sent, so \
+                      Null Code stopped Codex.";
+        for (answered, why) in [(3, unread), (0, unstarted)] {
+            let let_go = Arc::default();
+            let agent = deaf(answers(answered), &let_go);
+
+            let conversation = conversed(Box::new(agent), &[&[LONGER_THAN_THE_PIPE]], ANSWER_WITHIN * 2).await;
+
+            let (items, took) = conversation.expect("the turn never ended");
+            let expected = [(UserMessage, LONGER_THAN_THE_PIPE.to_owned()), (Failure, why.to_owned())];
+            assert_eq!((items, took), (expected.to_vec(), ANSWER_WITHIN), "{answered}");
+            let_go_of(&let_go, 1).await;
+        }
+    }
+
+    /// The user can interrupt a turn while its message is still being written to Codex, and the turn ends at once:
+    /// Codex has not read all of the message, so it has no turn to stop, and the app-server is let go.
+    #[tokio::test(start_paused = true)]
+    async fn an_interrupt_while_the_message_is_written_ends_the_turn_at_once() {
+        let let_go = Arc::default();
+        let Started { _directory, thread, mut events, .. } = started(Box::new(deaf(answers(3), &let_go)));
+
+        thread.send(LONGER_THAN_THE_PIPE.to_owned());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        thread.interrupt(nullcode_protocol::ItemId(0));
+        let in_time = tokio::time::timeout(Duration::from_secs(1), ended(&mut events)).await;
+
+        assert!(in_time.is_ok(), "the interrupt did not end the turn");
+        let_go_of(&let_go, 1).await;
+        let expected = [(UserMessage, LONGER_THAN_THE_PIPE), (Interruption, "You interrupted this turn.")];
+        assert_eq!(items(&thread), expected.map(|(kind, text)| (kind, text.to_owned())));
     }
 
     /// The answer Codex owes is due when it is due however much else Codex writes meanwhile: an app-server that writes
