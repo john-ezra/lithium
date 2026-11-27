@@ -8,7 +8,8 @@ use ItemKind::{
 };
 use client::{Client, Run, SocketPath, temp_folder};
 use nullcode_protocol::{
-    Answer, Attachment, ClientMessage, Item, ItemId, ItemKind, ItemState, Reply, Request, Thread, ThreadEvent,
+    Answer, Attachment, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Reply, Request, Thread,
+    ThreadEvent,
 };
 use nullcoded::{Adapter, Agents, Claude};
 use serde::Deserialize;
@@ -765,6 +766,48 @@ async fn an_adapter_that_will_not_end_when_asked_is_made_to() {
 
     assert!(gone(child).await, "the process the adapter started outlived it");
     assert!(emptied(group).await, "the adapter's group was left with a process in it");
+}
+
+/// The processes in the process group `group` that are still running, which a process that has exited and waits to
+/// be reaped is not, as `ps` lists them.
+fn running_in(group: libc::pid_t) -> Vec<String> {
+    let listed = std::process::Command::new("ps").args(["-A", "-o", "pid=,pgid=,stat="]).output().unwrap();
+    let listed = String::from_utf8(listed.stdout).unwrap();
+    listed
+        .lines()
+        .filter(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            fields.get(1) == Some(&group.to_string().as_str())
+                && !fields.get(2).is_some_and(|stat| stat.starts_with('Z'))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A conversation deleted is answered only once nothing of it runs: its adapter, which here will not end when
+/// asked, and what the adapter started have ended by the time the daemon says the thread is deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_deleted_as_its_adapter_runs_is_answered_only_once_the_adapter_and_what_it_started_have_ended() {
+    let path = SocketPath::new();
+    let launches: PathBuf = path.0.with_file_name("launches");
+    start_daemon(&path, stand_in(&launches, "ignores"));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
+    let started = started_by(&launches);
+
+    client.send(ClientMessage::Delete { thread: thread.id }).await;
+    loop {
+        match client.message().await {
+            Some(DaemonMessage::Deleted { .. }) => break,
+            Some(DaemonMessage::Refused { reason }) => panic!("the deletion was refused: {reason}"),
+            None => panic!("the daemon closed the connection"),
+            Some(_) => {}
+        }
+    }
+
+    let running = running_in(started.group);
+    assert!(running.is_empty(), "deleted while these of its adapter's group still ran: {running:?}");
 }
 
 /// An adapter that stops by itself is gone, and so is whatever it left running.

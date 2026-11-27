@@ -115,17 +115,18 @@ impl Daemon {
         self.lock().get(&id).cloned()
     }
 
-    /// Deletes the thread `id`, as [`Thread::delete`] says, and once it is gone from disk takes it out of the list.
-    /// The error says, for the user, why it was not deleted.
+    /// Deletes the thread `id`, as [`Thread::delete`] says, and once it is gone from disk takes it out of the list,
+    /// and returns once nothing its agent started still runs. The error says, for the user, why it was not deleted.
     pub(crate) async fn delete(&self, id: ThreadId) -> Result<(), String> {
         let thread = self.thread(id).ok_or_else(|| format!("this daemon has no thread {}", id.0))?;
-        let (store, deleting) = (self.store.clone(), thread.clone());
-        let deleted = tokio::task::spawn_blocking(move || deleting.delete(&store)).await;
-        deleted.map_err(io::Error::other).flatten().map_err(|error| error.to_string())?;
-        let mut threads = self.lock();
-        threads.remove(&id);
-        // Under the lock, so that a list taken holds the thread only if it is told of its leaving.
-        let _ = self.list.send(ListChange::Unlisted(id));
+        thread.delete(self.store.clone()).await.map_err(|error| error.to_string())?;
+        {
+            let mut threads = self.lock();
+            threads.remove(&id);
+            // Under the lock, so that a list taken holds the thread only if it is told of its leaving.
+            let _ = self.list.send(ListChange::Unlisted(id));
+        }
+        thread.stop().await;
         Ok(())
     }
 

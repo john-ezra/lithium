@@ -147,6 +147,15 @@ impl Groups {
         }
     }
 
+    /// Ends the group of every adapter `thread` has had, and returns once each has ended.
+    pub(crate) async fn end_all_of(&self, thread: ThreadId) {
+        let leaders: Vec<_> =
+            self.lock().groups.iter().filter(|(_, group)| group.thread == thread).map(|(&leader, _)| leader).collect();
+        for leader in leaders {
+            self.end(leader).await;
+        }
+    }
+
     /// Takes the group of `leader` as ended, and wakes whoever waits for it.
     fn ended(&self, leader: libc::pid_t) {
         if let Some(group) = self.lock().groups.get_mut(&leader) {

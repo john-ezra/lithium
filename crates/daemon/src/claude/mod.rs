@@ -4,7 +4,7 @@
 
 mod translate;
 
-use crate::agent::{Agent, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
+use crate::agent::{Agent, EndedFuture, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
 use crate::child::Adapter;
 use crate::child::group::Groups;
 use nullcode_protocol::{Answer, ItemId, ThreadId};
@@ -457,6 +457,11 @@ impl Unfinished {
 }
 
 impl Agent for ClaudeAgent {
+    fn ended(&self, thread: ThreadId) -> EndedFuture {
+        let groups = self.claude.groups.clone();
+        Box::pin(async move { groups.end_all_of(thread).await })
+    }
+
     fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             // What Claude said of its tasks before a turn is about that turn alone.

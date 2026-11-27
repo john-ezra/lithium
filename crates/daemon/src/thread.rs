@@ -1,4 +1,4 @@
-use crate::agent::{self, Agent, Ending, FromUser, Opening, Start, Turn, TurnFailed};
+use crate::agent::{self, Agent, EndedFuture, Ending, FromUser, Opening, Start, Turn, TurnFailed};
 use crate::store::{Journal, Store, StoredThread};
 use nullcode_protocol::{
     Answer, Attachment, Item, ItemId, ItemKind, ItemState, Question, Reply, Thread as Snapshot, ThreadEvent, ThreadId,
@@ -35,8 +35,9 @@ pub struct Thread {
     record: Arc<Record>,
     /// Tells the task that answers the thread's messages that a message waits.
     waiting: mpsc::UnboundedSender<()>,
-    /// Ends the task that answers the thread's messages, and with it the agent and any turn it is in.
-    answering: tokio::task::AbortHandle,
+    /// The task that answers the thread's messages, which holds the agent and any turn it is in, and what returns
+    /// once nothing the agent started still runs, until the thread is deleted and they are ended.
+    ending: Mutex<Option<(tokio::task::JoinHandle<()>, EndedFuture)>>,
 }
 
 impl Thread {
@@ -52,8 +53,9 @@ impl Thread {
             )));
         }
         let (waiting, waits) = mpsc::unbounded_channel();
-        let answering = tokio::spawn(answer(record.clone(), store, agent, waits)).abort_handle();
-        Self { id, record, waiting, answering }
+        let ended = agent.ended(id);
+        let answering = tokio::spawn(answer(record.clone(), store, agent, waits));
+        Self { id, record, waiting, ending: Mutex::new(Some((answering, ended))) }
     }
 
     pub fn id(&self) -> ThreadId {
@@ -91,14 +93,24 @@ impl Thread {
         self.record.answer(item, answer);
     }
 
-    /// Deletes the thread from `store`, as [`Store::delete`] says, once a change being made to it has been made, and
-    /// ends it: nothing more changes it, its events end, and its agent is dropped, in the middle of a turn or not,
-    /// which ends the agent's program. The error says why nothing was deleted, and the thread goes on as it was.
-    /// Blocks on the disk.
-    pub fn delete(&self, store: &Store) -> io::Result<()> {
-        self.record.delete(store)?;
-        self.answering.abort();
-        Ok(())
+    /// Deletes the thread from `store`, as [`Store::delete`] says, once a change being made to it has been made:
+    /// nothing more changes it, and its events end. The error says why nothing was deleted, and the thread goes on
+    /// as it was. [`Self::stop`] then ends its agent.
+    pub async fn delete(&self, store: Store) -> io::Result<()> {
+        let record = self.record.clone();
+        tokio::task::spawn_blocking(move || record.delete(&store)).await.map_err(io::Error::other)?
+    }
+
+    /// Drops the agent of the thread, deleted, in the middle of a turn or not, and returns once nothing the agent
+    /// started still runs.
+    pub async fn stop(&self) {
+        let ending = self.ending.lock().expect("the thread's ending is taken once").take();
+        if let Some((answering, ended)) = ending {
+            answering.abort();
+            // Once the task has ended, the agent has been dropped, and starts nothing more.
+            let _ = answering.await;
+            ended.await;
+        }
     }
 
     /// Replies to the question `question` that `item` asks, if the item is open now, its turn has not been
@@ -1099,9 +1111,9 @@ mod tests {
         }
     }
 
-    /// A thread deleted as its turn runs leaves no agent's program running for it, and nothing of the turn reaches
-    /// the file or a client after: the agent is dropped, the turn's changes end, the file is gone, and the thread can
-    /// be neither opened nor deleted again.
+    /// A thread deleted as its turn runs leaves no agent running for it, and nothing of the turn reaches the file or a
+    /// client after: the agent has been dropped by the time it is stopped, the turn's changes end, the file is
+    /// gone, and the thread can be neither opened nor deleted again.
     #[tokio::test]
     async fn a_thread_deleted_as_its_turn_runs_stops_its_agent_and_takes_no_more_changes() {
         let directory = TestDirectory::new();
@@ -1113,17 +1125,19 @@ mod tests {
         thread.send("First".to_owned());
         while !matches!(events.recv().await.unwrap(), ThreadEvent::ItemStarted { kind: ItemKind::ToolCall, .. }) {}
 
-        thread.delete(&store).unwrap();
-        let agent_dropped = tokio::time::timeout(Duration::from_secs(5), is_dropped).await.is_ok();
+        thread.delete(store.clone()).await.unwrap();
+        thread.stop().await;
+        let mut is_dropped = is_dropped;
+        let agent_dropped = is_dropped.try_recv().is_ok();
         thread.send("After".to_owned());
         thread.interrupt(ItemId(0));
         let after = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
 
-        assert!(agent_dropped, "the deleted thread's agent was not dropped");
+        assert!(agent_dropped, "the deleted thread's agent was not dropped by the time it was stopped");
         assert_eq!(after, Ok(Err(broadcast::error::RecvError::Closed)), "the deleted thread's changes did not end");
         assert!(!directory.thread_file(1).exists(), "the thread's file is still there");
         assert!(thread.subscribe().is_none(), "the deleted thread can be opened");
-        assert!(thread.delete(&store).is_err(), "the thread was deleted twice");
+        assert!(thread.delete(store.clone()).await.is_err(), "the thread was deleted twice");
         assert!(store.close(), "the store does not say the disk has every change");
     }
 }
