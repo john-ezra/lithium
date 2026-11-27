@@ -19,6 +19,7 @@ use nullcode_protocol::{ClientMessage, DaemonMessage, Reply, Thread, ThreadEvent
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
+use opentui::style::Span;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -122,6 +123,7 @@ pub fn build(
         session,
         settings,
         limits,
+        session_said: RefCell::default(),
         now: Box::new(now),
         message_box,
         message: message.clone(),
@@ -138,7 +140,7 @@ pub fn build(
         let screen = Rc::downgrade(&screen);
         move |cx| {
             if let Some(screen) = screen.upgrade() {
-                screen.borrow().refresh(cx.app());
+                screen.borrow().age(cx.app());
             }
         }
     });
@@ -370,6 +372,8 @@ struct Screen {
     session: View,
     settings: Text,
     limits: Text,
+    /// What the session row was last given to say.
+    session_said: RefCell<SessionSaid>,
     /// The time, in seconds since the Unix epoch.
     now: Box<dyn Fn() -> u64>,
     /// Whose lower border names the keys that work now, but for those that answer a request.
@@ -443,6 +447,9 @@ fn with_folder(app: &App, title: &str, folder: &str, room: usize) -> Option<Stri
 /// The columns between what the session row says on its left and its right.
 const SESSION_GAP: usize = 2;
 
+/// What the session row says: the model and the mode on its left, and the limits on its right.
+type SessionSaid = (String, Vec<Span<'static>>);
+
 /// How often the session row says again how long ago the limits were heard, and how long until they reset.
 const AGES_EVERY: Duration = Duration::from_secs(30);
 
@@ -468,6 +475,11 @@ fn session<'a>(app: &App, model: &str, mode: &str, said: &'a Said, room: usize) 
     };
     let (left, form) = candidates.find(fits).unwrap_or(("", None));
     (left.to_owned(), form)
+}
+
+/// Whether the session row would say anything in saying `said`.
+fn says_anything((left, right): &SessionSaid) -> bool {
+    !left.is_empty() || !right.is_empty()
 }
 
 /// The word for the link to the daemon while it is down, which the bar and the list show in place of where the thread
@@ -614,7 +626,18 @@ impl Screen {
     /// Has the session row say what the thread shown runs on and its limits, in a terminal `width` columns wide, and
     /// says whether it has anything to say.
     fn say_session(&self, app: &App, width: usize) -> bool {
-        let Shown::Thread(conversation) = &self.shown else { return false };
+        let said = self.session_says(app, width).unwrap_or_default();
+        let says = says_anything(&said);
+        let (left, right) = said.clone();
+        self.settings.set_text(left);
+        self.limits.visible(!right.is_empty()).set_text(right);
+        *self.session_said.borrow_mut() = said;
+        says
+    }
+
+    /// What the session row would say now of the thread shown, if a thread is, in a terminal `width` columns wide.
+    fn session_says(&self, app: &App, width: usize) -> Option<SessionSaid> {
+        let Shown::Thread(conversation) = &self.shown else { return None };
         let conversation = conversation.borrow();
         let thread = conversation.thread();
         let shown = |part: &Option<String>| {
@@ -624,10 +647,27 @@ impl Screen {
         let said = limits::said(&thread.limits, (self.now)(), &self.theme);
         // The row's margins.
         let (left, right) = session(app, &model, &mode, &said, width.saturating_sub(2));
-        let says = !left.is_empty() || right.is_some();
-        self.settings.set_text(left);
-        self.limits.visible(right.is_some()).set_text(right.map(|form| form.0.clone()).unwrap_or_default());
-        says
+        Some((left, right.map(|form| form.0.clone()).unwrap_or_default()))
+    }
+
+    /// Has the session row say again what it says of the limits, as time has aged it, if the row shows and what it
+    /// would say has changed: the rest of the page is left as it is, unless the row comes to say something where it
+    /// said nothing, or the other way round, which changes the rows the page shares out.
+    fn age(&self, app: &App) {
+        if self.list.view.is_visible() {
+            return;
+        }
+        let width = usize::from(app.size().0);
+        let Some(said) = self.session_says(app, width) else { return };
+        let before = self.session_said.borrow().clone();
+        if said == before {
+            return;
+        }
+        if says_anything(&said) != says_anything(&before) {
+            self.refresh(app);
+        } else if self.session.is_visible() {
+            self.say_session(app, width);
+        }
     }
 
     /// What the page says of the daemon, under the bar: why the link to it is down, and else that it does not yet
@@ -3056,6 +3096,40 @@ mod tests {
             rows,
             ["us.anthropic.claude-opu… · on-request, workspace-w… 5h 12%, resets in 2h · 7d 77%, resets in 5d"]
         );
+    }
+
+    /// The clock that ages what the session row says of the limits paints nothing while nothing it shows can change:
+    /// on a page with no thread, under the list, and on a row whose words do not age, or have not aged; once they
+    /// have, it says them again.
+    #[test]
+    fn the_clock_repaints_only_a_session_row_whose_words_have_aged() {
+        let idle = |app: &TestApp, later: u64| {
+            settled(app);
+            set_now(EPOCH + later);
+            let frames = app.idle(AGES_EVERY * 4).frames;
+            set_now(EPOCH);
+            frames
+        };
+        let new = starting(100, 10, Start::New { agent: None, folder: "/home/someone".to_owned() }).0;
+        let (listed, _) = showing(100, 10, in_session(claude_settings(), two_windows()));
+        listed.press("ctrl+t");
+        let unaging = showing(100, 10, in_session(claude_settings(), Limits::NoSource)).0;
+        let unaged = showing(100, 10, in_session(claude_settings(), two_windows())).0;
+        let aging = showing(100, 10, in_session(claude_settings(), two_windows())).0;
+
+        let painted = [idle(&new, 3600), idle(&listed, 3600), idle(&unaging, 3600), idle(&unaged, 0)];
+        assert_eq!(
+            painted,
+            [0, 0, 0, 0],
+            "the page with no thread, the list, a row that cannot age, and one not yet aged"
+        );
+        assert!(idle(&aging, 3600) > 0, "a row whose words aged was not painted");
+        set_now(EPOCH + 3600);
+        assert_eq!(
+            rows(&settled(&aging))[1],
+            "claude-fable-5-2 · accept edits 5h 12%, resets in 75m · 7d 77%, resets in 5d (61m ago)"
+        );
+        set_now(EPOCH);
     }
 
     /// The session row is the thread's, so the list covers it with the rest of the page; and on a terminal too short
