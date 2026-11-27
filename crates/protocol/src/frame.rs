@@ -10,6 +10,18 @@ pub fn encode(message: &impl Serialize) -> Vec<u8> {
     line
 }
 
+/// How many bytes `text` takes as [`encode`] writes it in a message, but for the quotes around it: a quote or a
+/// backslash takes two, a control character two or six, as JSON has it, and every other character its UTF-8.
+pub fn written(text: &str) -> usize {
+    text.bytes()
+        .map(|byte| match byte {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        })
+        .sum()
+}
+
 /// Decodes one line, with or without its newline.
 pub fn decode<T: DeserializeOwned>(line: &str) -> Result<T, DecodeError> {
     serde_json::from_str(line).map_err(|error| DecodeError {
@@ -60,5 +72,19 @@ impl std::error::Error for DecodeError {}
 impl From<DecodeError> for std::io::Error {
     fn from(error: DecodeError) -> Self {
         std::io::Error::new(std::io::ErrorKind::InvalidData, format!("a line is {error}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What [`written`] counts of each character is what [`encode`] writes of it.
+    #[test]
+    fn what_is_counted_of_a_text_is_what_is_written_of_it() {
+        let every: String = (0..=0x7f).map(char::from).chain(['é', '→', '\u{fffd}', '😀']).collect();
+        for text in every.chars().map(String::from).chain([every.clone()]) {
+            assert_eq!(written(&text), encode(&text).len() - 3, "{text:?}");
+        }
     }
 }

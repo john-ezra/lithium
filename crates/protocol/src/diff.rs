@@ -71,8 +71,8 @@ pub enum Contents {
     Hunks(String),
     /// Git takes it as binary, so its contents are not shown.
     Binary,
-    /// Its change is longer than the daemon sends of one file, or the file, of one Git does not track, longer than it
-    /// reads of one, so its contents are not shown.
+    /// Its change is longer than the daemon sends of one file, as this message writes it, or the file, of one Git does
+    /// not track, longer than it reads of one, so its contents are not shown.
     TooLarge,
     /// A folder Git does not track that is a repository of its own, whose contents are not shown.
     Repository,
@@ -86,8 +86,9 @@ pub enum Contents {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "bound", rename_all = "snake_case")]
 pub enum Cut {
-    /// The diff is longer than the `bytes` the daemon reads or sends of one: the files it had not reached show as
-    /// [`Contents::Unread`], and unless `every_file` the list itself was cut, so some files Git tracks are not in it.
+    /// The diff is longer than the `bytes` the daemon reads of one, or sends of its files' changes as this message
+    /// writes them: the files it had not reached show as [`Contents::Unread`], and unless `every_file` the list itself
+    /// was cut, so some files Git tracks are not in it.
     Long { bytes: u64, every_file: bool },
     /// More files that Git does not track differ than the daemon lists: only the first `listed` are.
     Untracked { listed: u64 },

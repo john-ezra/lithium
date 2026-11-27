@@ -67,7 +67,7 @@ mod log;
 
 pub use attachment::{Attachment, ContentHash};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
-pub use frame::{DecodeError, decode, encode};
+pub use frame::{DecodeError, decode, encode, written};
 pub use local::{LocalUser, local_socket_path};
 pub use log::log_panics_by_place_only;
 
