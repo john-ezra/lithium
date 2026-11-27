@@ -1,11 +1,14 @@
 //! Turns the lines Claude's adapter writes, the Agent SDK's messages and the adapter's own failure, into the
 //! changes to a turn they stand for. It depends on nothing but the lines, so a recorded session replays exactly.
 
-use nullcode_protocol::{Choice, DecodeError, ItemKind, Question, Reply, decode};
+use nullcode_protocol::{
+    Choice, DecodeError, ItemKind, Limit, Models, Question, Reply, Setting, Settings, Used, Window, decode,
+};
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::num::NonZeroU32;
 use std::ops::RangeInclusive;
 
 /// Names an item of the turn being translated.
@@ -65,6 +68,10 @@ pub enum Step {
     },
     /// The session's identifier, by which a later adapter resumes it.
     Session(String),
+    /// What Claude Code says the turn runs on, as far as it says it.
+    Settings(Settings),
+    /// What Claude Code says, unasked, of the user's usage limits on the account, a window at a time.
+    Limits(Vec<Limit>),
     /// Claude ended the turn, successfully or with the reason it failed, in words for the user. The adapter is
     /// ready for the next message.
     TurnEnded(Result<(), String>),
@@ -523,12 +530,27 @@ impl Translator {
             }
         };
         match message {
-            Message::System { subtype, session_id, claude_code_version } if subtype == "init" => {
+            Message::System { subtype, session_id, claude_code_version, model, permission_mode }
+                if subtype == "init" =>
+            {
                 if let Some(session) = session_id {
                     steps.push(Step::Session(session));
                 }
+                let settings = Settings {
+                    model: model.and_then(Setting::new),
+                    mode: permission_mode.map(mode_words).and_then(Setting::new),
+                };
+                if settings != Settings::default() {
+                    steps.push(Step::Settings(settings));
+                }
                 if let Err(why) = followed(claude_code_version.as_deref()) {
                     steps.push(Step::Unfollowable(why));
+                }
+            }
+            // As when Claude leaves plan mode in the middle of a turn.
+            Message::System { subtype, permission_mode: Some(mode), .. } if subtype == "status" => {
+                if let Some(mode) = Setting::new(mode_words(mode)) {
+                    steps.push(Step::Settings(Settings { model: None, mode: Some(mode) }));
                 }
             }
             Message::StreamEvent { event, parent_tool_use_id: None } => self.stream(event, &mut steps),
@@ -605,6 +627,11 @@ impl Translator {
             }
             Message::AdapterError { message } => {
                 steps.push(Step::AdapterFailed(format!("Claude's adapter failed: {message}")));
+            }
+            Message::RateLimitEvent { rate_limit_info: Some(info) } => {
+                if let Some(limit) = info.limit() {
+                    steps.push(Step::Limits(vec![limit]));
+                }
             }
             // A subagent's messages, and everything that changes nothing in the conversation.
             _ => {}
@@ -744,6 +771,17 @@ enum Message {
         session_id: Option<String>,
         #[serde(default, deserialize_with = "lenient")]
         claude_code_version: Option<String>,
+        /// The model the turn runs on, which `init` gives.
+        #[serde(default, deserialize_with = "lenient")]
+        model: Option<String>,
+        /// The permission mode the turn runs in, which `init` gives, and `status` once it changes.
+        #[serde(default, rename = "permissionMode", deserialize_with = "lenient")]
+        permission_mode: Option<String>,
+    },
+    /// Claude Code's word, which it sends as the limits on a claude.ai plan change, of one of their windows.
+    RateLimitEvent {
+        #[serde(default, deserialize_with = "lenient")]
+        rate_limit_info: Option<RateLimitInfo>,
     },
     StreamEvent {
         event: StreamEvent,
@@ -1010,6 +1048,55 @@ struct RequestOptions {
     title: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     default_to_no: Option<bool>,
+}
+
+/// What Claude Code says of one window of the limits on a claude.ai plan, as far as Null Code reads it: the window,
+/// how much of it is used, and when it resets. What it says of the plan beside, such as whether extra usage may be
+/// bought, is the account's, and is not read.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RateLimitInfo {
+    #[serde(default, deserialize_with = "lenient")]
+    rate_limit_type: Option<String>,
+    /// How much of the window is used, as a fraction of it: the SDK's types do not say, and Claude Code 2.1.332 was
+    /// seen to send 0.77 of a window it warned had passed its threshold of 0.75.
+    #[serde(default, deserialize_with = "lenient")]
+    utilization: Option<f64>,
+    /// When the window resets, in seconds since the Unix epoch: the SDK's types do not say, and Claude Code 2.1.332
+    /// was seen to send, for its seven-day window, a time on the hour five days after it sent it.
+    #[serde(default, deserialize_with = "lenient")]
+    resets_at: Option<u64>,
+}
+
+impl RateLimitInfo {
+    /// The window this tells of, if it names one of the windows the SDK declares and says how much of it is used or
+    /// when it resets: an overage window's meaning the SDK does not say, so it is not shown.
+    fn limit(self) -> Option<Limit> {
+        const DAY: u32 = 24 * 60;
+        let (minutes, models) = match self.rate_limit_type.as_deref()? {
+            "five_hour" => (5 * 60, None),
+            "seven_day" => (7 * DAY, None),
+            "seven_day_opus" => (7 * DAY, Some(Models::Opus)),
+            "seven_day_sonnet" => (7 * DAY, Some(Models::Sonnet)),
+            _ => return None,
+        };
+        let window = Window { minutes: NonZeroU32::new(minutes)?, models };
+        Limit::new(window, self.utilization.and_then(|fraction| Used::of_percent(fraction * 100.0)), self.resets_at)
+    }
+}
+
+/// A permission mode Claude Code names, in words for the user. One the SDK does not declare is shown as named.
+fn mode_words(mode: String) -> String {
+    let words = match mode.as_str() {
+        "default" => "default",
+        "acceptEdits" => "accept edits",
+        "bypassPermissions" => "bypass permissions",
+        "plan" => "plan",
+        "dontAsk" => "don't ask",
+        "auto" => "auto",
+        _ => return mode,
+    };
+    words.to_owned()
 }
 
 /// A value of the shape `T`, or else `None`, as for a value that is missing.
@@ -1312,6 +1399,81 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, ["Bash cargo test", "Bash", "Write /notes.txt"]);
+    }
+
+    fn rate_limit(info: serde_json::Value) -> serde_json::Value {
+        json!({"type": "rate_limit_event", "rate_limit_info": info})
+    }
+
+    fn window(minutes: u32, models: Option<Models>, used: Option<u8>, resets: Option<u64>) -> Step {
+        let window = Window { minutes: NonZeroU32::new(minutes).unwrap(), models };
+        Step::Limits(vec![Limit::new(window, used.map(|used| Used::try_from(used).unwrap()), resets).unwrap()])
+    }
+
+    /// A window is known by its length, and by the models it alone counts where the SDK's type says so, and its use
+    /// given in whole percent, never 100 before all of it is used; what Claude Code leaves out, or gives in a shape
+    /// not expected, is not shown; and a window whose meaning the SDK does not say, a word that names none, or one
+    /// that says neither a use nor a reset that can be shown, is not shown at all.
+    #[test]
+    fn a_rate_limit_event_tells_of_its_window_only_as_far_as_claude_code_says_it() {
+        let steps = read_all(&[
+            rate_limit(json!({"status": "allowed", "rateLimitType": "five_hour", "utilization": 0.123, "resetsAt": 1})),
+            rate_limit(json!({"rateLimitType": "seven_day", "utilization": 0.999, "resetsAt": "soon"})),
+            rate_limit(json!({"rateLimitType": "seven_day_opus", "utilization": 1.0})),
+            rate_limit(json!({"rateLimitType": "seven_day_sonnet", "utilization": -0.5, "resetsAt": 2})),
+            rate_limit(json!({"rateLimitType": "overage", "utilization": 0.5, "resetsAt": 3})),
+            rate_limit(json!({"status": "allowed"})),
+            rate_limit(json!({"rateLimitType": "seven_day"})),
+            rate_limit(json!({"rateLimitType": "seven_day", "utilization": -0.2, "resetsAt": -1})),
+            json!({"type": "rate_limit_event"}),
+        ]);
+
+        let week = 7 * 24 * 60;
+        assert_eq!(
+            steps,
+            [
+                window(300, None, Some(12), Some(1)),
+                window(week, None, Some(99), None),
+                window(week, Some(Models::Opus), Some(100), None),
+                window(week, Some(Models::Sonnet), None, Some(2)),
+            ]
+        );
+    }
+
+    /// The mode is said in words for the user, and one the SDK does not declare as Claude Code names it; `init` that
+    /// says neither model nor mode says nothing of them; and `status` says the mode when it changes.
+    #[test]
+    fn init_and_status_say_the_model_and_the_permission_mode_in_words_for_the_user() {
+        let init = |model: Option<&str>, mode: Option<&str>| json!({"type": "system", "subtype": "init", "claude_code_version": "2.1.332", "model": model, "permissionMode": mode});
+        let steps = read_all(&[
+            init(Some("model one"), Some("acceptEdits")),
+            init(None, Some("bypassPermissions")),
+            init(Some("model two"), Some("dontAsk")),
+            init(Some("model two"), Some("somethingNew")),
+            init(Some("model three"), None),
+            init(None, None),
+            init(Some(""), Some(" \n")),
+            init(Some("\t"), Some("plan")),
+            json!({"type": "system", "subtype": "status", "status": "requesting", "permissionMode": "plan"}),
+            json!({"type": "system", "subtype": "status", "status": "requesting"}),
+            json!({"type": "system", "subtype": "status", "status": "requesting", "permissionMode": ""}),
+        ]);
+
+        let said = |model: Option<&str>, mode: Option<&str>| {
+            Step::Settings(Settings { model: model.and_then(Setting::new), mode: mode.and_then(Setting::new) })
+        };
+        assert_eq!(
+            steps,
+            [
+                said(Some("model one"), Some("accept edits")),
+                said(None, Some("bypass permissions")),
+                said(Some("model two"), Some("don't ask")),
+                said(Some("model two"), Some("somethingNew")),
+                said(Some("model three"), None),
+                said(None, Some("plan")),
+                said(None, Some("plan")),
+            ]
+        );
     }
 
     fn tool_result(id: &str, is_error: bool, content: serde_json::Value) -> serde_json::Value {

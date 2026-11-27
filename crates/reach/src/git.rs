@@ -6,6 +6,11 @@
 //! its own in place of the user's and the system's, so that what it reaches does not depend on them; the user's own
 //! `git`, with the user's own settings, reaches those besides. The `git` the check runs is whatever `git` is first on
 //! its `PATH`, and its rules are those of the program found there.
+//!
+//! The check's repository has no remote, so these rules let `git` start only itself again, and reach no remote. A
+//! `git` making a worktree the user asked for in a repository with a remote may also start Git's own programs for
+//! the remote's transport, and through them reach the remote, as the user's own `git worktree add` would; the check
+//! does not exercise that.
 
 use crate::allowed::{Allowed, Covers, Program, Rule, Start, Verdict, libraries_of, on_the_way_to};
 use crate::calls::Held;

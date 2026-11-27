@@ -7,19 +7,23 @@ use crate::client::SocketPath;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// `git`, to run in `folder`, reading no one's settings, and acting on the repository `folder` is in whatever the
-/// environment that runs the tests names, as the daemon's own does.
+/// `program`, to run in the environment every program a test starts has, whatever the shell that runs the tests
+/// sets: its `PATH`, and no one's settings for Git, not even a file a system's Git keeps of its own beside the one
+/// `GIT_CONFIG_SYSTEM` names, as Apple's does. Its one setting, read after every file, empties the list of credential
+/// helpers whatever a file named, so that no Git a test starts can reach a keychain; a test that gives settings in
+/// the environment of its own gives this one again if it needs it.
+pub fn known(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    command.env_clear().envs(std::env::var_os("PATH").map(|path| ("PATH", path)));
+    command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+    command.env("GIT_CONFIG_COUNT", "1").env("GIT_CONFIG_KEY_0", "credential.helper").env("GIT_CONFIG_VALUE_0", "");
+    command
+}
+
+/// `git`, to run in `folder`, as [`known`] runs it.
 pub fn git_in(folder: &Path) -> Command {
-    static LOCAL: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let local = LOCAL.get_or_init(|| {
-        let listed = Command::new("git").args(["rev-parse", "--local-env-vars"]).output().expect("git runs");
-        String::from_utf8(listed.stdout).unwrap().lines().map(str::to_owned).collect()
-    });
-    let mut command = Command::new("git");
-    command.arg("-C").arg(folder).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null");
-    for variable in local {
-        command.env_remove(variable);
-    }
+    let mut command = known("git");
+    command.arg("-C").arg(folder);
     command
 }
 

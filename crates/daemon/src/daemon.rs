@@ -1,3 +1,4 @@
+use crate::account::Account;
 use crate::agent::{Agent, Constructor};
 use crate::git::Git;
 use crate::head::Heads;
@@ -56,6 +57,21 @@ pub(crate) struct Daemon {
     /// of every thread, as it stands or as it joins.
     threads: Mutex<HashMap<ThreadId, Served>>,
     list: Listing,
+    /// The account each agent's threads run under, by the agent's name, once a thread of it has started.
+    accounts: Accounts,
+}
+
+/// The account each agent's threads run under, by the agent's name.
+#[derive(Default)]
+struct Accounts(Mutex<HashMap<String, Account>>);
+
+impl Accounts {
+    /// The account of the agent registered as `name`, of which `agent` is one, made as `agent` says its provider
+    /// tells of limits if no thread of it has started before.
+    fn of(&self, name: &str, agent: &dyn Agent) -> Account {
+        let mut accounts = self.0.lock().expect("the accounts are consistent");
+        accounts.entry(name.to_owned()).or_insert_with(|| Account::new(agent.hears_limits())).clone()
+    }
 }
 
 /// A thread the daemon serves, what reads where its folder stands in Git, and the commit the folder was at when the
@@ -81,6 +97,7 @@ impl Daemon {
     pub(crate) fn open(store: Store, agents: Agents, git: Git) -> io::Result<Self> {
         let mut threads = HashMap::new();
         let (list, _) = broadcast::channel(LIST_BACKLOG);
+        let accounts = Accounts::default();
         let unknown = store.load_threads(|loaded| {
             let loaded = match loaded {
                 Ok(loaded) => loaded,
@@ -100,7 +117,8 @@ impl Daemon {
             let mut stored = store.resume(loaded);
             let (agent, started_at) =
                 (constructor(Path::new(&stored.thread.folder), stored.kept.take()), stored.started_at.take());
-            let thread = Thread::start(stored, store.clone(), agent, list.clone());
+            let account = accounts.of(&stored.thread.agent, agent.as_ref());
+            let thread = Thread::start(stored, store.clone(), agent, list.clone(), account);
             threads.insert(id, Served::new(thread, started_at, &git));
         })?;
         if let Some(why) = unknown {
@@ -109,7 +127,7 @@ impl Daemon {
                  content is removed until the daemon starts again: {why}"
             );
         }
-        Ok(Self { agents, store, git, threads: Mutex::new(threads), list })
+        Ok(Self { agents, store, git, threads: Mutex::new(threads), list, accounts })
     }
 
     /// Starts a thread on the agent registered as `agent`, or on the first registered if `agent` is `None`, working
@@ -157,8 +175,9 @@ impl Daemon {
             }
         };
         let (id, agent, started_at) = (stored.thread.id, constructor(Path::new(&path), None), stored.started_at.take());
+        let account = self.accounts.of(&stored.thread.agent, agent.as_ref());
         let mut threads = self.lock();
-        let thread = Thread::start(stored, self.store.clone(), agent, self.list.clone());
+        let thread = Thread::start(stored, self.store.clone(), agent, self.list.clone(), account);
         let served = Served::new(thread, started_at, &self.git);
         served.head.read();
         let thread = served.thread.clone();
@@ -201,18 +220,13 @@ impl Daemon {
         self.lock().values().for_each(|served| served.head.read());
     }
 
-    /// Deletes the thread `id`, as [`Thread::delete`] says, and once it is gone from disk takes it out of the list,
+    /// Deletes the thread `id`, as [`Thread::delete`] says, and once it is gone from disk takes it out of the table,
     /// and returns once nothing its agent started still runs, with whether that is known, as [`Thread::stop`] says.
     /// The error says, for the user, why it was not deleted.
     pub(crate) async fn delete(&self, id: ThreadId) -> Result<bool, String> {
         let thread = self.thread(id).ok_or_else(|| format!("this daemon has no thread {}", id.0))?;
         thread.delete(self.store.clone()).await.map_err(|error| error.to_string())?;
-        {
-            let mut threads = self.lock();
-            threads.remove(&id);
-            // Under the lock, so that a list taken holds the thread only if it is told of its leaving.
-            let _ = self.list.send(ListChange::Unlisted(id));
-        }
+        self.lock().remove(&id);
         Ok(thread.stop().await)
     }
 
@@ -228,8 +242,9 @@ impl Daemon {
     pub(crate) fn list(&self) -> (Vec<ThreadSummary>, broadcast::Receiver<ListChange>) {
         let threads = self.lock();
         // Each summary is held as the list is followed, so that each change is either in the summary read or among
-        // those that follow it, never both.
-        let held: Vec<HeldSummary> = threads.values().map(|served| served.thread.hold_summary()).collect();
+        // those that follow it, never both. A thread deleted stays in the table a moment after the list is told it
+        // left, and is left out.
+        let held: Vec<HeldSummary> = threads.values().filter_map(|served| served.thread.hold_summary()).collect();
         let changes = self.list.subscribe();
         let mut summaries: Vec<ThreadSummary> = held.iter().map(|held| held.summary().clone()).collect();
         drop(held);
@@ -383,7 +398,7 @@ mod tests {
                 listing.wait();
                 thread.send(format!("message {turn}"));
                 let ended = Instant::now() + Duration::from_secs(10);
-                while thread.hold_summary().summary().state != ThreadState::Idle {
+                while thread.hold_summary().unwrap().summary().state != ThreadState::Idle {
                     assert!(Instant::now() < ended, "turn {turn} did not end within ten seconds");
                     std::thread::yield_now();
                 }
@@ -391,7 +406,7 @@ mod tests {
                 listers.into_iter().flat_map(|lister| lister.join().unwrap()).collect()
             });
 
-            let now = thread.hold_summary().summary().clone();
+            let now = thread.hold_summary().unwrap().summary().clone();
             for (threads, mut changes) in taken {
                 let mut last = threads.into_iter().next_back();
                 while let Ok(ListChange::Listed(change)) = changes.try_recv() {
@@ -434,7 +449,7 @@ mod tests {
                 listing.wait();
                 thread.send(title.clone());
                 let ended = Instant::now() + Duration::from_secs(10);
-                while thread.hold_summary().summary().state != ThreadState::Idle {
+                while thread.hold_summary().unwrap().summary().state != ThreadState::Idle {
                     assert!(Instant::now() < ended, "round {round}: the turn did not end within ten seconds");
                     std::thread::yield_now();
                 }

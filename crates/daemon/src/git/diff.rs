@@ -42,18 +42,20 @@
 //! daemon reads it, as any file may while it is read; what is read is then what is at that path below the top, never
 //! anything outside it, and it may be a file Git ignores.
 
-use super::{Bounds, COUNTED_OBJECTS, Deadline, Git, OWN_OBJECTS, Printed, Purpose, promised, refused};
+use super::{Git, PRINTED, Purpose, refused};
+use crate::child::group::Written;
 use nullcode_protocol::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{CString, OsStr};
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::process::Command;
+use tokio::time::Instant;
 
 /// Of one diff, the most the daemon reads of what changed, what Git prints of the files it tracks and what it reads
 /// itself of the files Git does not track together, and the most of the changes of its files it sends: far more than
@@ -73,9 +75,6 @@ const MOST_UNTRACKED: usize = 1000;
 /// length are well within.
 const UNTRACKED_LISTED: usize = 256 * 1024;
 
-/// The most the daemon reads of what Git prints of one commit or of the names of the filters, far more than it does.
-const SAID: usize = 1024 * 1024;
-
 /// The longest reading a diff may take: twice what any one read of where a folder stands may, for a read that runs
 /// `git` six times and reads files besides.
 const DIFF_LIMIT: Duration = Duration::from_secs(10);
@@ -88,6 +87,48 @@ const MAY_LACK: &str = "; the repository is a partial clone, or borrows objects 
 /// How much of a file Git looks at, as the daemon does for one Git does not track, to tell whether it is binary: by
 /// whether it holds a zero byte.
 const SNIFFED: usize = 8000;
+
+/// When a diff is ended, as a limit that began earlier, and that limit, which is what the user is told of.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Deadline {
+    pub(super) at: Instant,
+    pub(super) limit: Duration,
+}
+
+impl Deadline {
+    fn after(limit: Duration) -> Self {
+        Self { at: Instant::now() + limit, limit }
+    }
+}
+
+/// How a `git` of a diff starts, as [`Purpose::Compare`] has each start: with the settings [`SINGLE_THREADED`] names,
+/// in the top of the repository as the daemon holds it, once it does, and as [`start_nothing`] has it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Comparing {
+    /// When it is ended.
+    pub(super) deadline: Deadline,
+    /// The top of the repository, held open, which it starts in, if the daemon holds it yet; else it starts in the
+    /// folder it is run in.
+    pub(super) within: Option<RawFd>,
+    /// How it tries, before it starts, to start a process.
+    tries: Try,
+}
+
+impl Comparing {
+    /// Done in the child of the daemon that is to run the `git`, before it does: starts it in the top, if it is held,
+    /// and then as [`start_nothing`] says. Every step is a system call, which takes no lock and allocates nothing, as a
+    /// child of a program with threads may do alone before it starts another.
+    pub(super) fn set_up(self) -> io::Result<()> {
+        // SAFETY: fchdir changes only the process's folder; the top is held open as long as the reader that runs the
+        // `git`.
+        if let Some(top) = self.within
+            && unsafe { libc::fchdir(top) } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        start_nothing(self.tries)
+    }
+}
 
 impl Git {
     /// What differs in the repository `folder` is in from the commit `started_at`, if the thread has one, or else
@@ -281,13 +322,11 @@ fn detached<T: Send + 'static>(
     Ok(answered)
 }
 
-/// What reads one diff, in the top of a repository, with every `git` it runs ended at `deadline`.
+/// What reads one diff, in the top of a repository, with every `git` it runs started as `comparing` says.
 struct Reader<'a> {
     git: &'a Git,
     top: Top,
-    deadline: Deadline,
-    /// How each `git` it runs tries, before it starts, to start a process, as [`start_nothing`] has it.
-    tries: Try,
+    comparing: Comparing,
 }
 
 /// The files Git does not track and does not ignore, as Git listed them.
@@ -314,16 +353,16 @@ impl<'a> Reader<'a> {
 
     /// What [`Self::new`] makes, with each `git` it runs trying to start a process by `tries`.
     async fn trying(git: &'a Git, folder: &Path, deadline: Deadline, tries: Try) -> Result<Self, String> {
-        let mut command = limited(git, ["rev-parse", "--show-toplevel"], tries);
-        command.current_dir(folder);
-        let bounds = Bounds { deadline: Some(deadline), printed: SAID };
-        let top = git.run_within(folder, Purpose::Read, command, bounds).await?;
-        if top.code != Some(0) || top.cut {
-            return Err(refused(&top.stderr, "Git finds no repository for the thread's folder"));
+        let comparing = Comparing { deadline, within: None, tries };
+        let top = ["rev-parse", "--show-toplevel"];
+        let top = git.output(folder, Purpose::Compare(comparing), PRINTED, &[], top).await?;
+        if top.status.code() != Some(0) || top.cut {
+            return Err(refused(&said(&top), "Git finds no repository for the thread's folder"));
         }
         let path = PathBuf::from(OsStr::from_bytes(top.stdout.strip_suffix(b"\n").unwrap_or(&top.stdout)));
         let held = hold(&path).map_err(|error| format!("the daemon cannot open the top of the repository: {error}"))?;
-        Ok(Self { git, top: Top { path, held }, deadline, tries })
+        let comparing = Comparing { within: Some(held.as_raw_fd()), ..comparing };
+        Ok(Self { git, top: Top { path, held }, comparing })
     }
 
     /// The commit to tell what changed from, by its full id, and as the diff says it: `started_at`, if the thread
@@ -338,18 +377,18 @@ impl<'a> Reader<'a> {
             Some(commit) => format!("{commit}^{{commit}}"),
             None => "HEAD^{commit}".to_owned(),
         };
-        let at = self.read(&["rev-parse", "--verify", "--quiet", &asked], SAID).await?;
-        let commit = match at.code {
+        let at = self.read(&["rev-parse", "--verify", "--quiet", &asked], PRINTED).await?;
+        let commit = match at.status.code() {
             Some(0) if !at.cut => String::from_utf8_lossy(&at.stdout).trim_end().to_owned(),
             Some(1) if started_at.is_some() => return Err(GONE.to_owned()),
             Some(1) => {
                 return Err("the repository has no commit yet, so there is nothing to tell what changed from".into());
             }
-            _ => return Err(cannot(&at.stderr, "tell which commit to tell what changed from")),
+            _ => return Err(cannot(&said(&at), "tell which commit to tell what changed from")),
         };
-        let short = self.read(&["rev-parse", "--short", &commit], SAID).await?;
-        if short.code != Some(0) || short.cut {
-            return Err(cannot(&short.stderr, "tell which commit to tell what changed from"));
+        let short = self.read(&["rev-parse", "--short", &commit], PRINTED).await?;
+        if short.status.code() != Some(0) || short.cut {
+            return Err(cannot(&said(&short), "tell which commit to tell what changed from"));
         }
         let short = String::from_utf8_lossy(&short.stdout).trim_end().to_owned();
         Ok((commit, if started_at.is_some() { Since::Started(short) } else { Since::Now(short) }))
@@ -357,43 +396,46 @@ impl<'a> Reader<'a> {
 
     /// What Git prints of what differs from `commit` in the files it tracks, as [`diff_args`] has it, with each filter
     /// the settings name as it starts given no command.
-    async fn tracked(&self, commit: &str) -> Result<Printed, String> {
+    async fn tracked(&self, commit: &str) -> Result<Written, String> {
         let filters = self.filters().await?;
         self.compared(commit, &filters).await
     }
 
     /// What Git prints of what differs from `commit` in the files it tracks, as [`diff_args`] has it, with each of
     /// `filters` given no command.
-    async fn compared(&self, commit: &str, filters: &BTreeSet<Vec<u8>>) -> Result<Printed, String> {
-        let mut command = self.command(diff_args(commit));
-        command.envs(numbered(0, &unset_filters(filters)));
-        let tracked = self.run(command, LONGEST).await?;
-        if tracked.code != Some(0) && !tracked.cut {
+    async fn compared(&self, commit: &str, filters: &BTreeSet<Vec<u8>>) -> Result<Written, String> {
+        let unset = unset_filters(filters);
+        let settings: Vec<(&OsStr, &OsStr)> =
+            unset.iter().map(|(name, value)| (OsStr::from_bytes(name), OsStr::new(value))).collect();
+        let tracked = self.output(LONGEST, &settings, &diff_args(commit)).await?;
+        if tracked.status.code() != Some(0) && !tracked.cut {
+            let said = said(&tracked);
             // Git's words alone do not tell a missing object a clone was promised from one that is lost.
-            let partial = !wanted_to_start(&tracked.stderr) && self.is_partial().await;
-            return Err(cannot(&tracked.stderr, "tell what changed") + if partial { MAY_LACK } else { "" });
+            let partial = !wanted_to_start(&said) && self.is_partial().await;
+            return Err(cannot(&said, "tell what changed") + if partial { MAY_LACK } else { "" });
         }
         Ok(tracked)
     }
 
     /// Whether the repository may lack what a partial clone has yet to fetch, as [`promised`] tells.
     async fn is_partial(&self) -> bool {
-        let said = |printed: Printed| {
-            let said = String::from_utf8_lossy(&printed.stdout);
-            (printed.code == Some(0) && !printed.cut).then(|| said.strip_suffix('\n').unwrap_or(&said).to_owned())
+        let printed = |written: Written| {
+            let printed = String::from_utf8_lossy(&written.stdout);
+            let value = printed.strip_suffix('\n').unwrap_or(&printed).to_owned();
+            (written.status.code() == Some(0) && !written.cut).then_some(value)
         };
-        let own = self.read(&OWN_OBJECTS, SAID).await.ok().and_then(said);
-        let counted = self.read(&COUNTED_OBJECTS, SAID).await.ok().and_then(said);
+        let own = self.read(&OWN_OBJECTS, PRINTED).await.ok().and_then(printed);
+        let counted = self.read(&COUNTED_OBJECTS, PRINTED).await.ok().and_then(printed);
         promised(own.as_deref(), counted.as_deref())
     }
 
     /// The names of the filters the settings name.
     async fn filters(&self) -> Result<BTreeSet<Vec<u8>>, String> {
         let listing = ["config", "-z", "--name-only", "--get-regexp", r"^filter\."];
-        let listed = self.read(&listing, SAID).await?;
+        let listed = self.read(&listing, PRINTED).await?;
         // Git says 1 where no setting is named so.
-        if !matches!(listed.code, Some(0 | 1)) || listed.cut {
-            return Err(cannot(&listed.stderr, "read the repository's settings"));
+        if !matches!(listed.status.code(), Some(0 | 1)) || listed.cut {
+            return Err(cannot(&said(&listed), "read the repository's settings"));
         }
         Ok(filter_names(&listed.stdout))
     }
@@ -402,8 +444,8 @@ impl<'a> Reader<'a> {
     async fn untracked(self) -> Result<Listed, String> {
         let listing = ["ls-files", "-z", "--others", "--exclude-standard", "--full-name"];
         let listed = self.read(&listing, UNTRACKED_LISTED).await?;
-        if listed.code != Some(0) && !listed.cut {
-            return Err(cannot(&listed.stderr, "list the files it does not track"));
+        if listed.status.code() != Some(0) && !listed.cut {
+            return Err(cannot(&said(&listed), "list the files it does not track"));
         }
         let mut paths: Vec<Vec<u8>> = listed.stdout.split(|byte| *byte == 0).map(<[u8]>::to_vec).collect();
         // What follows the last NUL is the start of a path Git was ended in the middle of, or nothing.
@@ -414,46 +456,21 @@ impl<'a> Reader<'a> {
     }
 
     /// Runs `git` with `args` in the top, to read, keeping no more than `printed` of what it prints.
-    async fn read(&self, args: &[&str], printed: usize) -> Result<Printed, String> {
-        self.run(self.command(args), printed).await
+    async fn read(&self, args: &[&str], printed: usize) -> Result<Written, String> {
+        self.output(printed, &[], args).await
     }
 
-    /// Runs `command`, one of [`Self::command`]'s, keeping no more than `printed` of what it prints.
-    async fn run(&self, command: Command, printed: usize) -> Result<Printed, String> {
-        let bounds = Bounds { deadline: Some(self.deadline), printed };
-        self.git.run_within(&self.top.path, Purpose::Read, command, bounds).await
+    /// Runs `git` with `args` in the top, given `settings`, keeping no more than `printed` of what it prints. It starts
+    /// there, rather than being told of it, as Git also looks at the folder it was started in; and at the top Git looks
+    /// no further, so never goes by its path.
+    async fn output(&self, printed: usize, settings: &[(&OsStr, &OsStr)], args: &[&str]) -> Result<Written, String> {
+        self.git.output(&self.top.path, Purpose::Compare(self.comparing), printed, settings, args).await
     }
-
-    /// `git`, to read, with `args`, started in the top as it is held. Started there, rather than told of it, as Git
-    /// also looks at the folder it was started in; and at the top Git looks no further, so never goes by its path.
-    fn command(&self, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Command {
-        let mut command = limited(self.git, args, self.tries);
-        let top = self.top.held.as_raw_fd();
-        // SAFETY: the closure runs in the forked child, where fchdir is safe to call, and the top is held open as long
-        // as the reader, which runs every command it makes.
-        unsafe {
-            command.pre_exec(move || if libc::fchdir(top) == 0 { Ok(()) } else { Err(io::Error::last_os_error()) });
-        }
-        command
-    }
-}
-
-/// `git`, to read for a diff, with `args`, which can start no process, nor on Linux any thread, as [`start_nothing`]
-/// makes it, trying to by `tries`.
-fn limited(git: &Git, args: impl IntoIterator<Item = impl AsRef<OsStr>>, tries: Try) -> Command {
-    let threads = SINGLE_THREADED.iter().map(OsString::from);
-    let mut command =
-        git.command_unplaced(Purpose::Read, threads.chain(args.into_iter().map(|arg| arg.as_ref().to_owned())));
-    // SAFETY: the closure runs in the forked child, where it makes system calls alone, as `start_nothing` says.
-    unsafe {
-        command.pre_exec(move || start_nothing(tries));
-    }
-    command
 }
 
 /// The settings that have Git do with one thread what it would start more for where a setting turns them off: compare
 /// the files of a large index, and read an index written so that threads can.
-const SINGLE_THREADED: [&str; 4] = ["-c", "core.preloadIndex=false", "-c", "index.threads=1"];
+pub(super) const SINGLE_THREADED: [&str; 2] = ["core.preloadIndex=false", "index.threads=1"];
 
 /// How a child tries to start a process: [`try_a_start`], but in a test.
 type Try = fn() -> io::Result<Tried>;
@@ -478,8 +495,7 @@ pub(super) const UNBOUND_SAID: &str =
 /// Done in the child of the daemon that is to run a diff's `git`, before it does: sets the limit on how many
 /// processes its user may have, for it and all it starts, to none, so that Git can start no program, and on Linux,
 /// where a thread counts as one, no thread; then `tries` to start a process, which must be refused, or else the limit
-/// does not bind here, as it does not for root, and the error is [`UNBOUND`]. Every step is a system call, which takes
-/// no lock and allocates nothing, as a child of a program with threads may do alone before it starts another.
+/// does not bind here, as it does not for root, and the error is [`UNBOUND`].
 fn start_nothing(tries: Try) -> io::Result<()> {
     let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     // SAFETY: setrlimit reads the limit it is given.
@@ -541,6 +557,30 @@ fn cannot(stderr: &str, doing: &str) -> String {
         false => format!("Git cannot {doing}"),
     };
     refused(stderr, &context)
+}
+
+/// What a `git` said of its failures, as text.
+fn said(written: &Written) -> Cow<'_, str> {
+    String::from_utf8_lossy(&written.stderr)
+}
+
+/// What `git` is given to print where the repository keeps its objects.
+const OWN_OBJECTS: [&str; 4] = ["rev-parse", "--path-format=absolute", "--git-path", "objects"];
+
+/// What `git` is given to print, among other counts, where the stores of objects a repository borrows from are.
+const COUNTED_OBJECTS: [&str; 4] = ["-c", "core.quotePath=false", "count-objects", "-v"];
+
+/// Whether a repository may lack what a partial clone has yet to fetch: whether its own store of objects, at `own`,
+/// as [`OWN_OBJECTS`] prints it, or a store it borrows from, as [`COUNTED_OBJECTS`] prints them in `counted`, holds
+/// objects a remote promised the rest of, as Git marks a partial clone's. A store whose name Git quotes, for a quote,
+/// a backslash, or a control character in it, is passed over.
+fn promised(own: Option<&str>, counted: Option<&str>) -> bool {
+    let borrowed = counted.into_iter().flat_map(str::lines).filter_map(|line| line.strip_prefix("alternate: "));
+    let mut stores = own.into_iter().chain(borrowed.filter(|store| !store.starts_with('"')));
+    stores.any(|store| {
+        std::fs::read_dir(Path::new(store).join("pack"))
+            .is_ok_and(|packs| packs.flatten().any(|pack| pack.file_name().as_encoded_bytes().ends_with(b".promisor")))
+    })
 }
 
 /// The folder at `path`, opened as a folder, through no link at its last part, and without waiting, as for a pipe.
@@ -605,18 +645,6 @@ fn unset_filters(filters: &BTreeSet<Vec<u8>>) -> Vec<(Vec<u8>, &'static str)> {
         }
     }
     unset
-}
-
-/// The variables of Git's environment that give it `settings`, numbered after the `after` the environment gives it
-/// already, so that each of these outranks any of those, as Git takes the last it reads of a setting. A setting's name
-/// may hold any character, so it goes to Git there rather than as `-c` would read it.
-fn numbered(after: usize, settings: &[(Vec<u8>, &str)]) -> Vec<(OsString, OsString)> {
-    let mut variables = vec![("GIT_CONFIG_COUNT".into(), (after + settings.len()).to_string().into())];
-    for (number, (key, value)) in (after..).zip(settings) {
-        variables.push((format!("GIT_CONFIG_KEY_{number}").into(), OsStr::from_bytes(key).to_owned()));
-        variables.push((format!("GIT_CONFIG_VALUE_{number}").into(), value.into()));
-    }
-    variables
 }
 
 /// One file in what Git printed, as it is read.
@@ -965,26 +993,20 @@ fn open_at(within: &OwnedFd, name: &[u8], flags: libc::c_int) -> io::Result<Owne
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::git::READS_AT_ONCE;
+    use crate::git::tests::git as run_git;
     use crate::store::tests::TestDirectory;
+
+    /// How a diff's `git` starts before the daemon holds the top of its repository.
+    pub(in crate::git) fn comparing() -> Comparing {
+        Comparing { deadline: Deadline::after(DIFF_LIMIT), within: None, tries: try_a_start }
+    }
 
     /// `named`, the files of a diff as they are read, as they are shown, with whether they were cut.
     fn shown((named, cut): (Vec<Named>, bool)) -> (Vec<FileDiff>, bool) {
         (named.into_iter().map(|named| named.file).collect(), cut)
-    }
-
-    /// Runs `git` in `folder` with `args`, reading no one's settings, as a test sets up a repository. It must succeed.
-    fn run_git(folder: &Path, args: &[&str]) {
-        let mut command = std::process::Command::new("git");
-        command.arg("-C").arg(folder).args(args);
-        command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null");
-        for variable in super::super::LOCAL_VARIABLES {
-            command.env_remove(variable);
-        }
-        let output = command.output().unwrap();
-        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
     }
 
     /// A repository at `top`, whose one commit holds `README.md`.
@@ -1348,26 +1370,5 @@ mod tests {
             })
             .collect();
         assert_eq!(unset, expected);
-    }
-
-    /// The settings the daemon gives Git in its environment are numbered after those the environment gives already.
-    #[test]
-    fn the_settings_given_are_numbered_after_those_given_already() {
-        let settings = [(b"filter.lfs.clean".to_vec(), ""), (b"filter.lfs.required".to_vec(), "false")];
-
-        let variables: Vec<(String, String)> = numbered(2, &settings)
-            .into_iter()
-            .map(|(name, value)| (name.into_string().unwrap(), value.into_string().unwrap()))
-            .collect();
-
-        let expected = [
-            ("GIT_CONFIG_COUNT", "4"),
-            ("GIT_CONFIG_KEY_2", "filter.lfs.clean"),
-            ("GIT_CONFIG_VALUE_2", ""),
-            ("GIT_CONFIG_KEY_3", "filter.lfs.required"),
-            ("GIT_CONFIG_VALUE_3", "false"),
-        ]
-        .map(|(name, value)| (name.to_owned(), value.to_owned()));
-        assert_eq!(variables, expected);
     }
 }

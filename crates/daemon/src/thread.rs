@@ -1,8 +1,9 @@
+use crate::account::{Account, Following};
 use crate::agent::{self, Agent, EndedFuture, Ending, FromUser, Opening, Start, Turn, TurnFailed};
 use crate::store::{Journal, Store, StoredThread};
 use nullcode_protocol::{
-    Answer, Attachment, Head, Item, ItemId, ItemKind, ItemState, Question, Reply, Thread as Snapshot, ThreadEvent,
-    ThreadId, ThreadSummary, WaitingMessage,
+    Answer, Attachment, Head, Item, ItemId, ItemKind, ItemState, Limits, Question, Reply, Settings, Thread as Snapshot,
+    ThreadEvent, ThreadId, ThreadSummary, WaitingMessage,
 };
 use std::io;
 use std::path::Path;
@@ -15,7 +16,8 @@ use tokio::time::Instant;
 /// The most events a client may fall behind by before it is sent a fresh snapshot instead.
 const EVENT_BACKLOG: usize = 1024;
 
-/// Where threads send their summaries, and the daemon each thread deleted, to every client that follows its list.
+/// Where each thread sends its summaries, and its deletion, to every client that follows the daemon's list, each
+/// before the thread's own clients hear of it.
 pub(crate) type Listing = broadcast::Sender<ListChange>;
 
 /// A change to the daemon's list of threads.
@@ -43,31 +45,41 @@ pub struct Thread {
     /// The task that answers the thread's messages, which holds the agent and any turn it is in, and what returns
     /// once nothing the agent started still runs, until the thread is deleted and they are ended.
     ending: Mutex<Option<(tokio::task::JoinHandle<()>, EndedFuture)>>,
+    /// The thread's place among those that show its account's limits, which it gives up as it is deleted.
+    limits: Mutex<Option<Following>>,
 }
 
 impl Thread {
     /// Starts answering the stored thread's messages with `agent`, first failing any turn the daemon was stopped in
     /// the middle of, and the turn of a message it had handed to the agent, which is never given again, and then
-    /// answering the messages that wait. The thread's summary goes to `list` now and again whenever it changes. Must
-    /// be called inside a Tokio runtime; the agent runs until the thread is dropped.
-    pub fn start(stored: StoredThread, store: Store, agent: Box<dyn Agent>, list: Listing) -> Self {
+    /// answering the messages that wait. The thread's summary goes to `list` now and again whenever it changes, and it
+    /// shows the limits of `account`, the account its agent runs under, which its agent's turns tell of. Must be called
+    /// inside a Tokio runtime; the agent runs until the thread is dropped.
+    pub(crate) fn start(
+        stored: StoredThread,
+        store: Store,
+        agent: Box<dyn Agent>,
+        list: Listing,
+        account: Account,
+    ) -> Self {
         let (id, handed) = (stored.thread.id, stored.handed);
         let record = Arc::new(Record::open(stored, list));
-        if let Some(turn) = Turn::left_running(record.clone(), store.clone()) {
+        let limits = account.follow(&record);
+        if let Some(turn) = Turn::left_running(record.clone(), store.clone(), account.clone()) {
             turn.finish(Ending::Failed(TurnFailed(
                 "The daemon stopped during this turn, so it ended here.".to_owned(),
             )));
         }
         let handed = record.first_waiting().filter(|message| Some(message.id) == handed);
-        if let Some((turn, _)) =
-            handed.and_then(|message| Turn::begin(record.clone(), store.clone(), &Opening::Message(message)))
+        if let Some((turn, _)) = handed
+            .and_then(|message| Turn::begin(record.clone(), store.clone(), account.clone(), &Opening::Message(message)))
         {
             turn.finish(Ending::Failed(TurnFailed(HANDED_BEFORE_STOPPING.to_owned())));
         }
         let (waiting, waits) = mpsc::unbounded_channel();
         let ended = agent.ended(id);
-        let answering = tokio::spawn(answer(record.clone(), store, agent, waits));
-        Self { id, record, waiting, ending: Mutex::new(Some((answering, ended))) }
+        let answering = tokio::spawn(answer(record.clone(), store, account, agent, waits));
+        Self { id, record, waiting, ending: Mutex::new(Some((answering, ended))), limits: Mutex::new(Some(limits)) }
     }
 
     pub fn id(&self) -> ThreadId {
@@ -101,9 +113,10 @@ impl Thread {
     }
 
     /// The thread as a list shows it now, held so: no change to it is made, and so none sent to the list, until
-    /// the hold is let go.
-    pub fn hold_summary(&self) -> HeldSummary<'_> {
-        HeldSummary(self.record.lock())
+    /// the hold is let go; or `None` once the thread is deleted, when the list has been told it left.
+    pub fn hold_summary(&self) -> Option<HeldSummary<'_>> {
+        let state = self.record.lock();
+        state.events.is_some().then_some(HeldSummary(state))
     }
 
     /// Adds the user's message to the thread, where it waits until the turns before it complete.
@@ -127,11 +140,13 @@ impl Thread {
     }
 
     /// Deletes the thread from `store`, as [`Store::delete`] says, once a change being made to it has been made:
-    /// nothing more changes it, and its events end. The error says why nothing was deleted, and the thread goes on
-    /// as it was. [`Self::stop`] then ends its agent.
+    /// nothing more changes it, it leaves the list, its events end, and its account holds nothing of it. The error
+    /// says why nothing was deleted, and the thread goes on as it was. [`Self::stop`] then ends its agent.
     pub async fn delete(&self, store: Store) -> io::Result<()> {
         let record = self.record.clone();
-        tokio::task::spawn_blocking(move || record.delete(&store)).await.map_err(io::Error::other)?
+        tokio::task::spawn_blocking(move || record.delete(&store)).await.map_err(io::Error::other)??;
+        self.limits.lock().expect("the thread's place is taken once").take();
+        Ok(())
     }
 
     /// Drops the agent of the thread, deleted, in the middle of a turn or not, and returns once nothing the agent
@@ -154,7 +169,13 @@ impl Thread {
 
 /// Answers each message that waits in `record`, oldest first, one turn at a time, and between them runs each turn
 /// the agent starts by itself.
-async fn answer(record: Arc<Record>, store: Store, mut agent: Box<dyn Agent>, mut waits: mpsc::UnboundedReceiver<()>) {
+async fn answer(
+    record: Arc<Record>,
+    store: Store,
+    account: Account,
+    mut agent: Box<dyn Agent>,
+    mut waits: mpsc::UnboundedReceiver<()>,
+) {
     let folder = record.lock().thread.folder.clone();
     // An agent that panicked as it waited to wake is not asked again until it has taken a turn.
     let mut listening = true;
@@ -175,7 +196,8 @@ async fn answer(record: Arc<Record>, store: Store, mut agent: Box<dyn Agent>, mu
                 None => return,
             },
         };
-        let Some((mut turn, interrupted)) = Turn::begin(record.clone(), store.clone(), &opening) else {
+        let Some((mut turn, interrupted)) = Turn::begin(record.clone(), store.clone(), account.clone(), &opening)
+        else {
             return;
         };
         // A turn the agent started is its own already, and runs whether or not the file can be written or its folder
@@ -549,6 +571,29 @@ impl Record {
         self.lock().journal.keep(kept);
     }
 
+    /// Records that the agent runs as `said` says, each setting it says in place of what the thread held, if that
+    /// changes any, so that each change is written once however often the provider says the same.
+    pub(crate) fn settle(&self, said: Settings) {
+        let mut state = self.lock();
+        let held = &state.thread.settings;
+        let settings = Settings {
+            model: said.model.or_else(|| held.model.clone()),
+            mode: said.mode.or_else(|| held.mode.clone()),
+        };
+        if settings != *held {
+            Self::publish_locked(&mut state, ThreadEvent::SettingsChanged { settings });
+        }
+    }
+
+    /// Tells the thread's clients that its agent's account has `limits` now, if it had others before. They are the
+    /// account's, which the daemon does not keep, so they are not recorded in the thread's file.
+    pub(crate) fn show_limits(&self, limits: &Limits) {
+        let mut state = self.lock();
+        if state.thread.limits != *limits {
+            Self::tell_locked(&mut state, ThreadEvent::LimitsChanged { limits: limits.clone() });
+        }
+    }
+
     /// Publishes the event `starting` makes of the id it gives a new item.
     pub(crate) fn start(&self, starting: impl FnOnce(ItemId) -> ThreadEvent) -> ItemId {
         let mut state = self.lock();
@@ -574,13 +619,16 @@ impl Record {
         Some((state.thread.clone(), state.events.as_ref()?.subscribe()))
     }
 
-    /// Deletes the thread from `store`, after which no change is made to it, and ends its events and its turn.
+    /// Deletes the thread from `store`, after which no change is made to it, takes it out of the list, and ends its
+    /// events and its turn.
     fn delete(&self, store: &Store) -> io::Result<()> {
         let mut state = self.lock();
         if state.events.is_none() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "it has been deleted already"));
         }
         store.delete(state.thread.id, &state.journal)?;
+        // Before its events end, as a change is told to the list before the thread's clients.
+        let _ = state.list.send(ListChange::Unlisted(state.thread.id));
         state.events = None;
         state.turn = None;
         Ok(())
@@ -596,13 +644,11 @@ impl Record {
         true
     }
 
-    /// Applies `event` to the thread, held as `state`, and tells its clients, and the list if its summary changes.
+    /// Applies `event` to the thread, held as `state`, and tells the list if its summary changes, and then its clients.
     fn tell_locked(state: &mut State, event: ThreadEvent) {
         // A thread deleted has told its clients and the list its last.
         let Some(events) = &state.events else { return };
         state.thread.apply(&event);
-        // No subscribers is not a failure: the record still holds the change.
-        let _ = events.send(event);
         // Most changes, such as appended text, leave the summary as it was, and are told apart from those that do
         // without building one.
         let summary = &state.summary;
@@ -611,8 +657,11 @@ impl Record {
             || state.thread.head != summary.head
         {
             state.summary = state.thread.summary();
+            // Before the thread's clients, any of whom may change another thread the moment they hear of this.
             let _ = state.list.send(ListChange::Listed(state.summary.clone()));
         }
+        // No subscribers is not a failure: the record still holds the change.
+        let _ = events.send(event);
     }
 }
 
@@ -622,6 +671,7 @@ mod tests {
     use crate::agent::TurnFuture;
     use crate::store::tests::TestDirectory;
     use crate::store::{Origin, Store, Worktree};
+    use nullcode_protocol::{Limit, Setting, ThreadState, Used, Window};
 
     /// A listing no one follows.
     fn unlisted() -> Listing {
@@ -657,8 +707,13 @@ mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let agent = Box::new(Stuck { turns: 0 });
-        let thread =
-            Thread::start(store.create("test", "/", &Origin::default()).unwrap(), store.clone(), agent, unlisted());
+        let thread = Thread::start(
+            store.create("test", "/", &Origin::default()).unwrap(),
+            store.clone(),
+            agent,
+            unlisted(),
+            Account::new(false),
+        );
         let (_, mut events) = thread.subscribe().unwrap();
         thread.send("First".to_owned());
         thread.send("Second".to_owned());
@@ -748,6 +803,7 @@ mod tests {
                 store.clone(),
                 Box::new(agent),
                 unlisted(),
+                Account::new(false),
             ),
             gate,
             prompts,
@@ -850,6 +906,7 @@ mod tests {
                 store.clone(),
                 Box::new(agent),
                 unlisted(),
+                Account::new(false),
             ),
             [gate, bell],
             opened,
@@ -871,6 +928,7 @@ mod tests {
             store.clone(),
             Box::new(agent),
             unlisted(),
+            Account::new(false),
         );
         let (_, mut events) = thread.subscribe().unwrap();
         thread.send("First".to_owned());
@@ -891,11 +949,9 @@ mod tests {
         let conversation = [user("First"), answered("Answered"), user("Second"), answered("Answered")];
         assert_eq!(shown(&thread), conversation);
         assert_eq!(*prompts.lock().unwrap(), [r#"Message("First")"#, r#"Message("Second")"#]);
-        assert_eq!(
-            store.load(thread.id()).unwrap().thread,
-            thread.subscribe().unwrap().0,
-            "the file lacks part of the thread"
-        );
+        // The file keeps no limits, which are the account's.
+        let held = Snapshot { limits: Limits::NotYetKnown, ..thread.subscribe().unwrap().0 };
+        assert_eq!(store.load(thread.id()).unwrap().thread, held, "the file lacks part of the thread");
     }
 
     /// The agent woke while a message waited, both behind the same turn. What the agent has started already comes
@@ -998,6 +1054,7 @@ mod tests {
             store.clone(),
             Box::new(agent),
             unlisted(),
+            Account::new(false),
         );
         let (_, mut events) = thread.subscribe().unwrap();
         let asked_at_least = |times| {
@@ -1057,6 +1114,7 @@ mod tests {
             store.clone(),
             Box::new(Flooding),
             unlisted(),
+            Account::new(false),
         );
         let (_, mut events) = thread.subscribe().unwrap();
         // Long enough for the thread to be waiting for a message as the agent reads.
@@ -1114,7 +1172,7 @@ mod tests {
         let heard = Arc::new(Mutex::new(Vec::new()));
         let agent = Listening { heard: heard.clone(), fails_when_interrupted };
         let stored = store.create("test", "/", &Origin::default()).unwrap();
-        let thread = Arc::new(Thread::start(stored, store.clone(), Box::new(agent), unlisted()));
+        let thread = Arc::new(Thread::start(stored, store.clone(), Box::new(agent), unlisted(), Account::new(false)));
         let (_, mut events) = thread.subscribe().unwrap();
 
         // The two meet in a window of a few instructions, which enough rounds are all but certain to hit.
@@ -1197,8 +1255,13 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let heard = Arc::new(Mutex::new(Vec::new()));
         let agent = Box::new(Questioning { heard: heard.clone() });
-        let thread =
-            Thread::start(store.create("test", "/", &Origin::default()).unwrap(), store.clone(), agent, unlisted());
+        let thread = Thread::start(
+            store.create("test", "/", &Origin::default()).unwrap(),
+            store.clone(),
+            agent,
+            unlisted(),
+            Account::new(false),
+        );
         let (_, mut events) = thread.subscribe().unwrap();
         let asked = async |events: &mut broadcast::Receiver<ThreadEvent>| {
             while !matches!(events.recv().await.unwrap(), ThreadEvent::Questioned { .. }) {}
@@ -1303,8 +1366,13 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let (dropped, is_dropped) = oneshot::channel();
         let agent = Box::new(Running { dropped: Some(dropped) });
-        let thread =
-            Thread::start(store.create("test", "/", &Origin::default()).unwrap(), store.clone(), agent, unlisted());
+        let thread = Thread::start(
+            store.create("test", "/", &Origin::default()).unwrap(),
+            store.clone(),
+            agent,
+            unlisted(),
+            Account::new(false),
+        );
         let (_, mut events) = thread.subscribe().unwrap();
         thread.send("First".to_owned());
         while !matches!(events.recv().await.unwrap(), ThreadEvent::ItemStarted { kind: ItemKind::ToolCall, .. }) {}
@@ -1337,6 +1405,7 @@ mod tests {
             store.clone(),
             Box::new(Flooding),
             list,
+            Account::new(false),
         );
         thread.delete(store.clone()).await.unwrap();
         thread.stop().await;
@@ -1397,8 +1466,13 @@ mod tests {
     ) -> (Thread, Arc<tokio::sync::Notify>, Opened, broadcast::Receiver<ThreadEvent>) {
         let (gate, opened) = (Arc::<tokio::sync::Notify>::default(), Opened::default());
         let agent = Overtaken { gate: Arc::clone(&gate), opened: Arc::clone(&opened), began: false };
-        let thread =
-            Thread::start(store.create("test", folder, origin).unwrap(), store.clone(), Box::new(agent), unlisted());
+        let thread = Thread::start(
+            store.create("test", folder, origin).unwrap(),
+            store.clone(),
+            Box::new(agent),
+            unlisted(),
+            Account::new(false),
+        );
         let (_, events) = thread.subscribe().unwrap();
         thread.send("First".to_owned());
         while opened.lock().unwrap().is_empty() {
@@ -1502,7 +1576,7 @@ mod tests {
         let (gate, opened) = (Arc::<tokio::sync::Notify>::default(), Opened::default());
         let agent = Overtaken { gate: Arc::clone(&gate), opened: Arc::clone(&opened), began: false };
         let stored = failing_thread(&directory, &store, 1, faults.clone());
-        let thread = Thread::start(stored, store.clone(), Box::new(agent), unlisted());
+        let thread = Thread::start(stored, store.clone(), Box::new(agent), unlisted(), Account::new(false));
         let (_, mut events) = thread.subscribe().unwrap();
         thread.send("First".to_owned());
         while opened.lock().unwrap().is_empty() {
@@ -1594,7 +1668,7 @@ mod tests {
             let stored = store.resume(loaded);
             let (gate, opened) = (Arc::<tokio::sync::Notify>::default(), Opened::default());
             let agent = Ringing { gate: Arc::clone(&gate), bell: Arc::default(), opened: Arc::clone(&opened) };
-            let reopened = Thread::start(stored, store.clone(), Box::new(agent), unlisted());
+            let reopened = Thread::start(stored, store.clone(), Box::new(agent), unlisted(), Account::new(false));
             let (_, mut events) = reopened.subscribe().unwrap();
             gate.notify_one();
             while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
@@ -1610,5 +1684,216 @@ mod tests {
                 ]
             );
         }
+    }
+
+    /// An agent whose every turn says what the next of `said` says the session runs on and the account's limits
+    /// stand at, and then replies.
+    struct Saying {
+        said: std::collections::VecDeque<(Settings, Vec<Limit>)>,
+    }
+
+    impl Agent for Saying {
+        fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+            let (settings, limits) = self.said.pop_front().unwrap_or_default();
+            Box::pin(async move {
+                turn.settings(settings);
+                turn.limits(limits);
+                let reply = turn.start_item(ItemKind::AssistantText, "Answered");
+                turn.complete(reply);
+                Ok(())
+            })
+        }
+    }
+
+    fn saying(store: &Store, account: &Account, said: Vec<(Settings, Vec<Limit>)>) -> Thread {
+        let agent = Saying { said: said.into() };
+        Thread::start(
+            store.create("test", "/", &Origin::default()).unwrap(),
+            store.clone(),
+            Box::new(agent),
+            unlisted(),
+            account.clone(),
+        )
+    }
+
+    /// Sends `text` and waits for its turn to end.
+    async fn exchange(thread: &Thread, text: &str) {
+        let mut events = thread.events().unwrap();
+        thread.send(text.to_owned());
+        while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+    }
+
+    fn settings(model: &str, mode: &str) -> Settings {
+        Settings { model: Setting::new(model), mode: Setting::new(mode) }
+    }
+
+    fn window(minutes: u32) -> Window {
+        Window { minutes: std::num::NonZeroU32::new(minutes).unwrap(), models: None }
+    }
+
+    fn limit(minutes: u32, used: Option<u8>) -> Limit {
+        let used = used.map(|used| Used::try_from(used).unwrap());
+        Limit::new(window(minutes), used, Some(1_800_000_000)).unwrap()
+    }
+
+    /// A provider says what the session runs on at every turn, so the file would grow by a line a turn if each were
+    /// written; it may say one setting alone, which leaves the other as it was; and a thread opened after a restart
+    /// says what it last ran on, before any turn says it again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_thread_runs_on_is_recorded_once_for_each_change_and_is_there_when_it_is_opened_again() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let said = vec![
+            (settings("model one", "default"), Vec::new()),
+            (settings("model one", "default"), Vec::new()),
+            (Settings { model: None, mode: Setting::new("plan") }, Vec::new()),
+            (Settings::default(), Vec::new()),
+        ];
+        let thread = saying(&store, &Account::new(false), said);
+        assert_eq!(thread.subscribe().unwrap().0.settings, Settings::default(), "the thread knew settings no one said");
+        for text in ["First", "Second", "Third", "Fourth"] {
+            exchange(&thread, text).await;
+        }
+
+        assert_eq!(
+            thread.subscribe().unwrap().0.settings,
+            settings("model one", "plan"),
+            "settings that say nothing replaced some"
+        );
+        let file = String::from_utf8(std::fs::read(directory.thread_file(thread.id().0)).unwrap()).unwrap();
+        assert_eq!(file.matches("settings_changed").count(), 2, "not once a change:\n{file}");
+        assert_eq!(store.load(thread.id()).unwrap().thread.settings, settings("model one", "plan"));
+    }
+
+    /// Limits are the account's, so what one thread's turn hears is shown in every thread of that account, each
+    /// window in place of what was heard of it before, whole, and the others kept; of two windows of one name in one
+    /// report the more used is kept; and the daemon keeps them in memory alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn limits_heard_in_a_turn_are_shown_in_every_thread_of_the_account_and_are_never_recorded() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let account = Account::new(true);
+        let said = vec![
+            (Settings::default(), vec![limit(300, Some(12)), limit(10_080, Some(40))]),
+            (Settings::default(), vec![limit(10_080, Some(41)), limit(300, None)]),
+            (Settings::default(), vec![limit(1440, Some(30)), limit(1440, Some(20))]),
+            (Settings::default(), Vec::new()),
+        ];
+        let heard = saying(&store, &account, said);
+        let other = saying(&store, &account, Vec::new());
+        assert_eq!(other.subscribe().unwrap().0.limits, Limits::NotYetKnown);
+        let before = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        for text in ["First", "Second", "Third", "Fourth"] {
+            exchange(&heard, text).await;
+        }
+
+        let Limits::Heard { windows } = other.subscribe().unwrap().0.limits else {
+            panic!("the other thread heard nothing")
+        };
+        let shown: Vec<_> = windows.iter().map(|window| window.limit.clone()).collect();
+        let expected = [limit(300, None), limit(10_080, Some(41)), limit(1440, Some(30))];
+        assert_eq!(shown, expected, "not merged by window in the order first heard");
+        assert!(windows.iter().all(|window| window.heard >= before), "not stamped when heard: {windows:?}");
+        assert_eq!(heard.subscribe().unwrap().0.limits, other.subscribe().unwrap().0.limits);
+        let later = saying(&store, &account, Vec::new());
+        assert_eq!(
+            later.subscribe().unwrap().0.limits,
+            other.subscribe().unwrap().0.limits,
+            "a thread started later shows none"
+        );
+        let file = String::from_utf8(std::fs::read(directory.thread_file(heard.id().0)).unwrap()).unwrap();
+        assert!(!file.contains("limits"), "the limits were recorded:\n{file}");
+        assert_eq!(store.load(heard.id()).unwrap().thread.limits, Limits::NotYetKnown);
+    }
+
+    /// A thread that goes, dropped or deleted, stops showing its account's limits as it goes, and the account holds
+    /// on to nothing of it, even while something still holds the thread deleted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_thread_that_goes_gives_up_its_place_among_those_that_show_its_accounts_limits() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let account = Account::new(true);
+        let threads = [(); 3].map(|()| saying(&store, &account, Vec::new()));
+        let [kept, dropped, deleted] = threads;
+        let record = Arc::downgrade(&dropped.record);
+
+        drop(dropped);
+        deleted.delete(store.clone()).await.unwrap();
+
+        assert_eq!(account.followers(), 1, "the account still holds a thread that went");
+        let started = std::time::Instant::now();
+        while record.upgrade().is_some() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "something still holds the thread");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        drop(kept);
+        assert_eq!(account.followers(), 0);
+    }
+
+    /// What a follower of the list has been told at the moment a follower of the thread is woken to hear of a change.
+    struct Woken {
+        list: Mutex<broadcast::Receiver<ListChange>>,
+        told: Mutex<Option<Result<ListChange, broadcast::error::TryRecvError>>>,
+    }
+
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            let mut told = self.told.lock().unwrap();
+            if told.is_none() {
+                *told = Some(self.list.lock().unwrap().try_recv());
+            }
+        }
+    }
+
+    /// What the list holds once `change` is made to the thread of `record`, whose list `listed` follows, at the very
+    /// moment the change wakes a follower of the thread: a broadcast wakes those waiting on it inside its send.
+    fn listed_as_the_thread_is_heard(
+        record: &Record,
+        listed: broadcast::Receiver<ListChange>,
+        change: impl FnOnce(),
+    ) -> Result<ListChange, broadcast::error::TryRecvError> {
+        let (_, mut events) = record.subscribe().unwrap();
+        let woken = Arc::new(Woken { list: Mutex::new(listed), told: Mutex::new(None) });
+        let waker = std::task::Waker::from(woken.clone());
+        let mut hearing = pin!(events.recv());
+        assert!(hearing.as_mut().poll(&mut std::task::Context::from_waker(&waker)).is_pending());
+
+        change();
+
+        woken.told.lock().unwrap().take().expect("the thread's follower was not woken")
+    }
+
+    /// The list is told of a change to a thread before anyone who follows the thread can hear of it, so a change made
+    /// in answer to it, to another thread, never comes before it in the list.
+    #[test]
+    fn the_list_is_told_of_a_change_before_the_threads_followers_hear_of_it() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (list, mut listed) = broadcast::channel(16);
+        let record = Record::open(store.create("test", "/", &Origin::default()).unwrap(), list);
+        while listed.try_recv().is_ok() {}
+
+        let told = listed_as_the_thread_is_heard(&record, listed, || record.wait("Hello".to_owned()));
+
+        let Ok(ListChange::Listed(summary)) = told else { panic!("the list had not been told: {told:?}") };
+        assert_eq!((summary.title.as_str(), summary.state), ("Hello", ThreadState::Working));
+    }
+
+    /// The list is told that a thread was deleted before anyone who follows the thread hears that it is gone.
+    #[test]
+    fn the_list_is_told_of_a_deletion_before_the_threads_followers_hear_of_it() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (list, mut listed) = broadcast::channel(16);
+        let record = Record::open(store.create("test", "/", &Origin::default()).unwrap(), list);
+        while listed.try_recv().is_ok() {}
+
+        let told = listed_as_the_thread_is_heard(&record, listed, || record.delete(&store).unwrap());
+
+        assert_eq!(told, Ok(ListChange::Unlisted(record.id())));
     }
 }

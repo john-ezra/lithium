@@ -6,7 +6,7 @@
 //! version Null Code was built with would fail to read whole. So they are read here with types of this module's own,
 //! which read only what Null Code uses and pass over the rest, a part at a time.
 
-use nullcode_protocol::ItemKind;
+use nullcode_protocol::{ItemKind, Setting, Settings};
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
@@ -329,6 +329,30 @@ pub(crate) fn opened(result: &RawValue) -> Option<String> {
     Some(serde_json::from_str::<NewSessionAnswer>(result.get()).ok()?.session_id).filter(|id| !id.is_empty())
 }
 
+/// What the result of `session/new`, `session/resume`, or `session/load` says the session runs on, in the thread's
+/// words: the model, as the value of the option of the model's category, and the mode, by the name Antigravity gives
+/// it, or else, if it gives none or a blank one, its id. Each is there only if Antigravity says it in a way Null Code
+/// can read.
+pub(crate) fn settings(result: &RawValue) -> Settings {
+    let Ok(answer) = serde_json::from_str::<SessionAnswer>(result.get()) else { return Settings::default() };
+    let model = answer.config_options.into_iter().flat_map(|options| options.0).find_map(|option| match option {
+        Maybe::Expected(ConfigOption { category: Some(category), current_value: Some(value) })
+            if category == "model" =>
+        {
+            Some(value)
+        }
+        _ => None,
+    });
+    let mode = answer.modes.and_then(|ModeState { current_mode_id, available_modes }| {
+        let current = available_modes.into_iter().flat_map(|modes| modes.0).find_map(|mode| match mode {
+            Maybe::Expected(ModeInfo { id, name }) if id == current_mode_id => Some(name),
+            _ => None,
+        });
+        current.flatten().and_then(|name| Setting::new(name.to_lowercase())).or_else(|| Setting::new(current_mode_id))
+    });
+    Settings { model: model.and_then(Setting::new), mode }
+}
+
 /// Why a turn ended, when Antigravity gives a reason Null Code does not know, or none.
 pub(crate) const UNKNOWN_REASON: &str = "Antigravity ended the turn for a reason Null Code does not know.";
 
@@ -377,6 +401,40 @@ struct SessionCapabilities {
 #[serde(rename_all = "camelCase")]
 struct NewSessionAnswer {
     session_id: String,
+}
+
+/// The parts of a session's answer that say what it runs on.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionAnswer {
+    #[serde(default, deserialize_with = "lenient")]
+    modes: Option<ModeState>,
+    #[serde(default, deserialize_with = "lenient")]
+    config_options: Option<Each<ConfigOption>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModeState {
+    current_mode_id: String,
+    #[serde(default, deserialize_with = "lenient")]
+    available_modes: Option<Each<ModeInfo>>,
+}
+
+#[derive(Deserialize)]
+struct ModeInfo {
+    id: String,
+    #[serde(default, deserialize_with = "lenient")]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfigOption {
+    #[serde(default, deserialize_with = "lenient")]
+    category: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    current_value: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -585,6 +643,50 @@ mod tests {
 
     fn raw(value: &Value) -> Box<RawValue> {
         RawValue::from_string(value.to_string()).unwrap()
+    }
+
+    /// The model is the current value of the option of the model's category, whatever its id, and the mode is named
+    /// as Antigravity names it, or by its id where Antigravity gives it no name; what is not there, or not of the shape
+    /// expected, is not said, and leaves the rest as said.
+    #[test]
+    fn a_sessions_answer_says_its_model_by_the_models_option_and_its_mode_by_name() {
+        let mode = |id: &str| {
+            json!({"currentModeId": id, "availableModes": [
+                {"id": "default", "name": "Default"}, {"id": "accept-edits", "name": "Accept edits"}, {"id": "plan"}, 7,
+                {"id": "blank", "name": " "}
+            ]})
+        };
+        let model = |value: Value| json!([{"category": "mode", "currentValue": "plan"}, {"id": "chosen", "category": "model", "currentValue": value}]);
+        let answers = [
+            json!({"modes": mode("accept-edits"), "configOptions": model(json!("model one"))}),
+            json!({"modes": mode("plan"), "configOptions": model(json!(3))}),
+            json!({"modes": mode("blank")}),
+            json!({"modes": mode("unlisted")}),
+            json!({"modes": {"availableModes": []}, "configOptions": model(json!("model two"))}),
+            json!({"modes": {"currentModeId": " ", "availableModes": []}, "configOptions": model(json!("\n"))}),
+            json!({"sessionId": "only"}),
+            json!("no answer"),
+        ];
+
+        let settings: Vec<_> = answers.iter().map(|answer| settings(&raw(answer))).collect();
+
+        let said = |model: Option<&str>, mode: Option<&str>| Settings {
+            model: model.and_then(Setting::new),
+            mode: mode.and_then(Setting::new),
+        };
+        assert_eq!(
+            settings,
+            [
+                said(Some("model one"), Some("accept edits")),
+                said(None, Some("plan")),
+                said(None, Some("blank")),
+                said(None, Some("unlisted")),
+                said(Some("model two"), None),
+                said(None, None),
+                said(None, None),
+                said(None, None),
+            ]
+        );
     }
 
     fn update(update: Value) -> Box<RawValue> {

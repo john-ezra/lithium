@@ -82,8 +82,8 @@ mod tests {
     /// Whoever is accepted is sent the thread, so only this user's own account may be.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_client_of_another_account_is_closed_unread_and_the_next_rightful_client_is_accepted() {
-        let directory = std::env::temp_dir().join(format!("nullcoded-socket-test-{}", std::process::id()));
-        let path = directory.join("nullcoded.sock");
+        let directory = crate::store::tests::TestDirectory::new();
+        let path = directory.beside("nullcoded.sock");
         let socket = LocalSocket::bind(&path).unwrap();
         // Expecting another account makes this process, which runs the client, the stranger.
         let expected = LocalUser(LocalUser::current().0.wrapping_add(1));
@@ -100,7 +100,6 @@ mod tests {
         let mut rightful = UnixStream::connect(&path).await.unwrap();
         let accepted = tokio::time::timeout(Duration::from_secs(5), socket.accept()).await;
         drop(socket);
-        let _ = std::fs::remove_dir_all(&directory);
 
         assert!(matches!(outcome, Ok(Ok(Ok(_)))), "the stranger was accepted, or not closed: {outcome:?}");
         assert!(received.is_empty(), "the stranger was sent {:?}", String::from_utf8_lossy(&received));

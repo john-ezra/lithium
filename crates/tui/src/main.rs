@@ -2,6 +2,7 @@ mod catch_up;
 mod changes;
 mod conversation;
 mod fit;
+mod limits;
 mod link;
 mod list;
 mod page;
@@ -19,6 +20,7 @@ use screen::Start;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "\
 usage: nullcode [--agent <name>] [<folder>]
@@ -132,7 +134,12 @@ fn run(request: Request) -> Result<(), Box<dyn std::error::Error>> {
 fn show(app: &App, link: Link, path: PathBuf, start: Start, home: Option<String>) {
     let outbox = link.carry(path, app.proxy());
     outbox.send(ClientMessage::List);
-    screen::build(app, start, home, move |message| outbox.send(message));
+    screen::build(app, start, home, unix_now, move |message| outbox.send(message));
+}
+
+/// The time, in seconds since the Unix epoch, by the machine's clock.
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
 }
 
 #[cfg(test)]
