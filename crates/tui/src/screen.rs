@@ -3202,6 +3202,24 @@ mod tests {
         set_now(EPOCH);
     }
 
+    /// A new thread's page, before its first message is sent, has no thread for the session row to speak of, so the
+    /// row under the bar says nothing until the thread the message starts is opened.
+    #[test]
+    fn a_new_threads_page_says_nothing_under_the_bar_until_its_thread_is_opened() {
+        let under_bar = |frame: &str| frame.lines().nth(1).unwrap_or_default().trim().to_owned();
+        let (app, _) = new_thread(Some("test"), PROJECT);
+        let new = settled(&app);
+        app.type_text("Hello");
+        app.press("enter");
+        let sent = settled(&app);
+        app.proxy().send(DaemonMessage::Opened { thread: Thread::new(THREAD, "test", PROJECT) }).unwrap();
+        let opened = settled(&app);
+
+        assert_eq!(under_bar(&new), "", "{new}");
+        assert_eq!(under_bar(&sent), "", "{sent}");
+        assert_eq!(under_bar(&opened), "limits: not yet known", "{opened}");
+    }
+
     /// A row the page has no room for wakes nothing as its words age, though they come to say something where they
     /// said nothing; where it has room, the row then takes it.
     #[test]
