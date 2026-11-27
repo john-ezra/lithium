@@ -79,6 +79,8 @@ struct Stand {
     /// Whether, in the turn of its own it begins as [`OVERTAKEN`] reaches it, it says it has left the mode it was in for
     /// the default one.
     lowers_in_its_own_turn: bool,
+    /// Whether no adapter starts, as where `node` cannot be found.
+    fails_to_start: bool,
     gate: Arc<Notify>,
     sent: Arc<Mutex<Vec<Vec<Value>>>>,
 }
@@ -87,6 +89,9 @@ impl Stand {
     fn claude(&self) -> Claude {
         let stand = self.clone();
         let launch = move || {
+            if stand.fails_to_start {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
             let (daemon_input, input) = tokio::io::duplex(1 << 16);
             let (output, daemon_output) = tokio::io::duplex(1 << 16);
             let index = {
@@ -347,6 +352,23 @@ async fn claude_is_asked_what_it_offers_only_once_a_client_asks_and_its_adapter_
     let fields = json!(["value", "displayName", "description", "resolvedModel"]);
     assert_eq!(sent[0][1], json!({"type": "supported_models", "id": sent[0][1]["id"], "fields": fields}));
     assert_eq!((model(&thread), mode(&thread)), (Some("claude-opus-5"), Some("default")));
+}
+
+/// A thread says it runs on something only once a program has started and said so: where Claude's adapter cannot
+/// start, the thread says it runs on nothing, and its file records nothing it ran on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_whose_adapter_cannot_start_says_it_runs_on_nothing() {
+    let (path, stand) = (SocketPath::new(), Stand { fails_to_start: true, ..Stand::default() });
+    client::start_daemon(&path, stand.agents());
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    client.send(ClientMessage::Choices { thread: thread.id }).await;
+    until(&mut client, &mut thread, "no offer", |thread| matches!(thread.offer, Offer::Unavailable { .. })).await;
+
+    assert_eq!((model(&thread), mode(&thread)), (None, None));
+    let file = path.state().join("threads").join(format!("{}.jsonl", thread.id.0));
+    let file = std::fs::read_to_string(file).unwrap();
+    assert!(!file.contains("runs_on"), "the file says the thread ran on something: {file}");
 }
 
 /// A model chosen between turns is set on the Claude that runs, and the next turn runs on it, which is what the
@@ -833,8 +855,9 @@ async fn interrupt_unheeded(client: &mut Client, thread: &mut Thread, text: &str
 }
 
 /// Bypassing permissions lasts as long as the Claude that took it however that Claude ends, as one the daemon stops
-/// waiting for after an interrupt does, whether it had said it runs in the mode or not: the mode has lapsed, the
-/// thread says what the next Claude starts in, and that starts so, without leave to skip the checks.
+/// waiting for after an interrupt does, whether it had said it runs in the mode or not: the mode has lapsed, and the
+/// next Claude starts in the default mode, without leave to skip the checks. No Claude has said it ran in any other
+/// mode, so the thread says nothing of the mode until that one does.
 #[tokio::test(flavor = "multi_thread")]
 async fn bypassing_permissions_lapses_with_a_claude_that_did_not_stop_when_interrupted() {
     for (text, said) in [(UNSTOPPABLE, Some(Stands::Taken)), (STUCK, Some(Stands::Waiting))] {
@@ -852,7 +875,7 @@ async fn bypassing_permissions_lapses_with_a_claude_that_did_not_stop_when_inter
         exchange(&mut client, &mut thread, "After").await;
 
         assert_eq!(running, said, "when the message is {text:?}");
-        assert_eq!(after, (Some("default".to_owned()), Some(Stands::Lapsed)), "when the message is {text:?}");
+        assert_eq!(after, (None, Some(Stands::Lapsed)), "when the message is {text:?}");
         assert_eq!(started_in(&stand)[2], (json!("default"), Value::Null), "when the message is {text:?}");
         assert_eq!(mode(&thread), Some("default"));
     }

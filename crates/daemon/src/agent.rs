@@ -487,7 +487,8 @@ impl Turn {
 
     /// Starts following a program the agent is about to start, which is to start on what this returns: for each
     /// part, the choice the user made that the program before did not say it took, or else what the thread last ran
-    /// on, or else what `defaults` hold, which the thread then runs on until it runs on another choice. A choice that
+    /// on, or else what `defaults` hold. The thread runs on what the program starts on only once the program says it
+    /// does, so a program that fails to start leaves the thread as it was. A choice that
     /// [skips permission checks](Agent::skips_checks) the program starts on lasts only as long as the program.
     pub fn start_program(&mut self, defaults: RunsOn) -> (Program, RunsOn) {
         Program::start(&self.record, defaults)

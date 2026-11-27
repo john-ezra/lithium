@@ -784,37 +784,26 @@ impl Record {
 
     /// Starts following a program the agent is about to start, in place of any the thread followed, and returns its id
     /// and what it is to start on: of each part, the pick that waits, which the program takes in starting, or else
-    /// what the thread last ran on, `defaults` standing for what the thread has never run on a choice of, which the
-    /// thread then runs on. The thread says the program runs on what it starts on, where it knows the words for it, and
-    /// on nothing yet of a part it starts on a pick of, which the pick says is the next turn's.
+    /// what the thread last ran on, or else what `defaults` hold, standing for what the thread has never run on a
+    /// choice of. The program may yet fail to start, so the thread says nothing of it here: it goes on saying what
+    /// [`Self::next_start`] says, and runs on what the program starts on only once the program says so.
     pub(crate) fn start_program(&self, defaults: RunsOn) -> (u64, RunsOn) {
         let mut state = self.lock();
         if let Some(before) = state.program() {
             Self::end_program(&mut state, before);
         }
         let id = state.next_handing();
-        let (mut on, mut settings) = (RunsOn::default(), state.thread.settings.clone());
+        let mut on = RunsOn::default();
         for part in PARTS {
-            if let (None, Some(default)) = (state.runs_on.of(part), defaults.of(part)) {
-                Self::run_on(&mut state, part, default.clone());
-            }
             let starting = match Self::waiting_pick(&state, part) {
                 Some(picked) => {
                     state.handing[slot(part)] = Some(Handing::Took { program: id });
-                    *setting(&mut settings, part) = None;
                     Some(picked)
                 }
-                None => {
-                    let ran = state.runs_on.of(part).cloned();
-                    if let Some(ran) = &ran {
-                        *setting(&mut settings, part) = said_of(ran);
-                    }
-                    ran
-                }
+                None => state.runs_on.of(part).or(defaults.of(part)).cloned(),
             };
             on.set(part, starting);
         }
-        Self::show_settings(&mut state, settings);
         state.program = Some(Followed { id, on: on.clone(), said: [false; 2] });
         (id, on)
     }
