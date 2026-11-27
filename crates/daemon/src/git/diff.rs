@@ -8,9 +8,12 @@
 //!   thread. This, and not what Git is told, is what keeps every program of the user's or the repository's from
 //!   running as it compares. Each `git` starts with the limit on how many processes its user may have at none, set in
 //!   its own process alone, as [`start_nothing`] sets it, which every process it starts would inherit. Git is told to
-//!   do with one thread what it would start more for where a setting turns them off, [`SINGLE_THREADED`]. Before it
-//!   starts, its process tries to start one, and where that is not refused, as for root, Git does not start, and the
-//!   diff says the daemon cannot keep Git from starting programs. Where Git needs a thread that no setting turns off,
+//!   do with one thread what it would start more for where a setting turns them off, [`SINGLE_THREADED`]. The limit
+//!   binds only where the system does not exempt the process, so Git does not start, and the diff says the daemon
+//!   cannot keep Git from starting programs, where the system says it is exempt, or cannot say, and where, though the
+//!   daemon believes it binds, a try to start a process before Git starts is not refused. Nor does a `git` gain rights
+//!   as it starts, as one installed to run as root would, which would exempt it, where the system can say so: on
+//!   Linux. Where Git needs a thread that no setting turns off,
 //!   as on Linux to list the files it does not track in a large repository whose settings tell names apart by case
 //!   alone, it stops, and the diff is refused, saying so in the daemon's words and then Git's.
 //! - No filter: each filter the settings name as the daemon lists them, before Git compares, is given no command and
@@ -114,15 +117,15 @@ pub(super) struct Comparing {
     /// The top of the repository, held open, which it starts in, if the daemon holds it yet; else it starts in the
     /// folder it is run in.
     pub(super) within: Option<RawFd>,
-    /// How it tries, before it starts, to start a process.
-    tries: Try,
+    /// How it learns, before it starts, whether the limit on processes binds it.
+    binding: Binding,
 }
 
 impl Comparing {
     /// Done in the child of the daemon that is to run the `git`, before it does: starts it in the top, if it is held,
     /// and then as [`start_nothing`] says. Nothing it does allocates, and every step but the try on macOS is a system
-    /// call alone, which takes no lock, as a child of a program with threads may do before it starts another; that try
-    /// is safe as [`try_a_start`] says.
+    /// call alone, or the C library's plain wrapper of one, which takes no lock, as a child of a program with threads
+    /// may do before it starts another; that try is safe as [`try_a_start`] says.
     pub(super) fn set_up(self) -> io::Result<()> {
         // SAFETY: fchdir changes only the process's folder; the top is held open as long as the reader that runs the
         // `git`.
@@ -131,7 +134,7 @@ impl Comparing {
         {
             return Err(io::Error::last_os_error());
         }
-        start_nothing(self.tries)
+        start_nothing(self.binding)
     }
 }
 
@@ -364,12 +367,12 @@ struct Top {
 impl<'a> Reader<'a> {
     /// What reads a diff of the repository `folder` is in, in its top, which it finds and holds.
     async fn new(git: &'a Git, folder: &Path, deadline: Deadline) -> Result<Self, String> {
-        Self::trying(git, folder, deadline, try_a_start).await
+        Self::bound(git, folder, deadline, BINDING).await
     }
 
-    /// What [`Self::new`] makes, with each `git` it runs trying to start a process by `tries`.
-    async fn trying(git: &'a Git, folder: &Path, deadline: Deadline, tries: Try) -> Result<Self, String> {
-        let comparing = Comparing { deadline, within: None, tries };
+    /// What [`Self::new`] makes, with each `git` it runs learning by `binding` whether the limit on processes binds it.
+    async fn bound(git: &'a Git, folder: &Path, deadline: Deadline, binding: Binding) -> Result<Self, String> {
+        let comparing = Comparing { deadline, within: None, binding };
         let top = ["rev-parse", "--show-toplevel"];
         let top = git.output(folder, Purpose::Compare(comparing), PRINTED, &[], top).await?;
         if top.status.code() != Some(0) || top.cut {
@@ -494,6 +497,17 @@ pub(super) const SINGLE_THREADED: [&str; 2] = ["core.preloadIndex=false", "index
 /// would find the repository around the top, should the top's own `.git` go away; with it, Git refuses.
 pub(super) const HELD_REPOSITORY: [(&str, &str); 2] = [("GIT_DIR", ".git"), ("GIT_WORK_TREE", ".")];
 
+/// How a child learns whether the limit on processes binds it: whether the system says it is `exempt`, and what came of
+/// its `tries` to start a process. [`BINDING`], but in a test.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Binding {
+    exempt: fn() -> bool,
+    tries: Try,
+}
+
+/// How a child of the daemon learns whether the limit on processes binds it.
+const BINDING: Binding = Binding { exempt: exempt_from_the_limit, tries: try_a_start };
+
 /// How a child tries to start a process: [`try_a_start`], but in a test.
 type Try = fn() -> io::Result<Tried>;
 
@@ -514,20 +528,87 @@ pub(super) const UNBOUND: i32 = libc::ENOTRECOVERABLE;
 pub(super) const UNBOUND_SAID: &str =
     "the daemon cannot keep Git from starting programs where it runs, so it does not compare what changed";
 
-/// Done in the child of the daemon that is to run a diff's `git`, before it does: sets the limit on how many
-/// processes its user may have, for it and all it starts, to none, so that Git can start no program, and on Linux,
-/// where a thread counts as one, no thread; then `tries` to start a process, which must be refused, or else the limit
-/// does not bind here, as it does not for root, and the error is [`UNBOUND`].
-fn start_nothing(tries: Try) -> io::Result<()> {
+/// Done in the child of the daemon that is to run a diff's `git`, before it does: gives up gaining rights as it starts
+/// a program, as [`gain_no_rights`] says; stops with [`UNBOUND`] where `binding` says the system exempts it from the
+/// limit on how many processes its user may have; sets that limit, for it and all it starts, to none, so that Git can
+/// start no program, and on Linux, where a thread counts as one, no thread; then tries to start a process, which must
+/// be refused, or else the limit does not bind here after all, and the error is [`UNBOUND`] too.
+fn start_nothing(binding: Binding) -> io::Result<()> {
+    gain_no_rights()?;
+    if (binding.exempt)() {
+        return Err(io::Error::from_raw_os_error(UNBOUND));
+    }
     let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     // SAFETY: setrlimit reads the limit it is given.
     if unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &none) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    match tries()? {
+    match (binding.tries)()? {
         Tried::Refused => Ok(()),
         Tried::Started => Err(io::Error::from_raw_os_error(UNBOUND)),
     }
+}
+
+/// Has this process and every program it starts, and every one they start, never run with more rights than it has,
+/// as a program installed to run as root or with capabilities would, which would exempt Git from the limit. On Linux
+/// alone: macOS has nothing like it, though it exempts a process by its real user, which such a program does not
+/// change by starting.
+fn gain_no_rights() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let (on, none): (libc::c_ulong, libc::c_ulong) = (1, 0);
+        // SAFETY: prctl sets a flag of this process's own, given each argument as wide as the call takes it.
+        if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, on, none, none, none) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Whether the system exempts this process from the limit on its user's processes, or may: as Linux exempts root, by
+/// its real user, and a process that holds `CAP_SYS_RESOURCE` or `CAP_SYS_ADMIN`, and macOS a real user of root. Root
+/// by its effective user is taken as exempt too, as is any root, in a user namespace or not: refusing more than needed
+/// is the safe side.
+fn exempt_from_the_limit() -> bool {
+    // SAFETY: each only reads which user the process runs as.
+    let root = unsafe { libc::getuid() == 0 || libc::geteuid() == 0 };
+    root || may_hold_an_exempting_capability()
+}
+
+/// Whether this process may hold a capability that exempts it from the limit on processes, by its permitted ones, which
+/// hold every one it has in effect or could take up; and so where they cannot be read, since not knowing that the limit
+/// binds is not knowing that it does.
+#[cfg(target_os = "linux")]
+fn may_hold_an_exempting_capability() -> bool {
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: libc::c_int,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Data {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    // The third version of the call, of 64 capabilities in two words, and the numbers of the two that exempt.
+    const VERSION: u32 = 0x2008_0522;
+    const SYS_ADMIN: u32 = 21;
+    const SYS_RESOURCE: u32 = 24;
+    let mut header = Header { version: VERSION, pid: 0 };
+    let mut data = [Data { effective: 0, permitted: 0, inheritable: 0 }; 2];
+    // SAFETY: capget reads the header, of this process by its id of 0, and writes the two words it has room for.
+    if unsafe { libc::syscall(libc::SYS_capget, &mut header, data.as_mut_ptr()) } != 0 {
+        return true;
+    }
+    data[0].permitted & (1 << SYS_ADMIN | 1 << SYS_RESOURCE) != 0
+}
+
+/// None, as macOS exempts by user alone.
+#[cfg(not(target_os = "linux"))]
+fn may_hold_an_exempting_capability() -> bool {
+    false
 }
 
 /// Tries to start a process, which, if it starts, exits at once doing nothing, and is reaped. Any failure but the
@@ -1042,7 +1123,7 @@ pub(super) mod tests {
 
     /// How a diff's `git` starts before the daemon holds the top of its repository.
     pub(in crate::git) fn comparing() -> Comparing {
-        Comparing { deadline: Deadline::after(DIFF_LIMIT), within: None, tries: try_a_start }
+        Comparing { deadline: Deadline::after(DIFF_LIMIT), within: None, binding: BINDING }
     }
 
     /// `named`, the files of a diff as they are read, as they are shown, with whether they were cut.
@@ -1350,18 +1431,43 @@ pub(super) mod tests {
         assert_ne!(before, (0, 0));
     }
 
-    /// Where a `git`'s try to start a process is not refused, as where the limit on processes does not bind, no `git`
-    /// of the diff runs, and the diff says why in the daemon's own words. Nothing this test can run as is unbound, so
-    /// the try is made to start one.
+    /// No `git` of a diff runs where the system says the limit on processes does not bind it, though a try to start a
+    /// process is refused, as by a control group at its own limit, nor where the daemon believes it binds and the try
+    /// is not refused; where it believes it binds and the try is refused, Git runs. A refusal says why in the daemon's
+    /// own words. Nothing this test can run as is exempt or unbound, so both are stood in for.
     #[tokio::test]
-    async fn a_diff_where_git_could_start_a_program_is_refused() {
+    async fn git_runs_only_where_the_system_says_the_limit_binds_and_a_try_to_start_is_refused() {
         let directory = TestDirectory::new();
         let top = holding(&directory, 0);
         let git = Git::with_settings("/dev/null");
+        let reader = |exempt, tries| Reader::bound(&git, &top, Deadline::after(DIFF_LIMIT), Binding { exempt, tries });
+        let refused = || Ok(Tried::Refused);
 
-        let refused = Reader::trying(&git, &top, Deadline::after(DIFF_LIMIT), || Ok(Tried::Started)).await;
+        let exempt = reader(|| true, refused).await;
+        let bound = reader(|| false, refused).await;
+        let unbound = reader(|| false, || Ok(Tried::Started)).await;
 
-        assert_eq!(refused.err().as_deref(), Some(UNBOUND_SAID));
+        assert_eq!(exempt.err().as_deref(), Some(UNBOUND_SAID));
+        assert!(bound.is_ok(), "{:?}", bound.err());
+        assert_eq!(unbound.err().as_deref(), Some(UNBOUND_SAID));
+    }
+
+    /// A `git` of a diff starts unable to gain rights as it starts a program, as is every program it could start, which
+    /// inherits that; on Linux, which can say so. A program that reads its own status stands in for Git, which can
+    /// start none to read it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_diffs_git_starts_unable_to_gain_rights() {
+        let binding = Binding { exempt: || false, tries: || Ok(Tried::Refused) };
+        let comparing = Comparing { binding, ..comparing() };
+        let mut reading = std::process::Command::new("cat");
+        reading.arg("/proc/self/status");
+        // SAFETY: the set-up is as for a `git` of a diff.
+        unsafe { std::os::unix::process::CommandExt::pre_exec(&mut reading, move || comparing.set_up()) };
+
+        let status = String::from_utf8(reading.output().unwrap().stdout).unwrap();
+
+        assert!(status.lines().any(|line| line.split_whitespace().eq(["NoNewPrivs:", "1"])), "{status}");
     }
 
     /// A top is held only as a folder: a link put at its path is not followed, and a pipe is not waited on.
