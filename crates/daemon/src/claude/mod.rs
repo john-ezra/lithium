@@ -242,11 +242,11 @@ impl Kept {
         Self { adapter, program, skipping, left_skipping: false, held: VecDeque::new(), notified: Vec::new() }
     }
 
-    /// Takes it that the change the program has just taken holds for all it writes from now on, and so not for what
-    /// it wrote before, which it may not yet have taken.
-    fn changed(&mut self) {
+    /// Takes it that the change of the `part` the program has just taken holds for all it writes from now on, and so
+    /// not for what it wrote before, which it may not yet have taken.
+    fn changed(&mut self, part: Part) {
         for line in &mut self.held {
-            *line = translate::unsaid(line);
+            *line = translate::unsaid(line, part);
         }
     }
 
@@ -815,7 +815,7 @@ impl Agent for ClaudeAgent {
                 None => return,
             };
             let Some(kept) = &mut self.kept else { return };
-            kept.changed();
+            kept.changed(part);
             // As the SDK says, the mode in force may not be the mode asked for.
             if let Some(mode) = answer["mode"].as_str().filter(|_| part == Part::Mode) {
                 let said = Settings { model: None, mode: Setting::new(translate::mode_words(mode.to_owned())) };

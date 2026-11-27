@@ -67,6 +67,9 @@ struct Stand {
     in_force: Option<&'static str>,
     /// Whether it writes, beside each model, what it says of the account it is signed in to.
     marked: bool,
+    /// Whether, asked to set a model, it first runs a turn of its own, in which it says it has left the mode it was
+    /// in for the default one, as Claude does when it leaves a mode by itself, and only then answers.
+    wakes_as_a_model_is_set: bool,
     gate: Arc<Notify>,
     sent: Arc<Mutex<Vec<Vec<Value>>>>,
 }
@@ -152,6 +155,16 @@ impl Stand {
                     };
                     if once {
                         self.gate.notified().await;
+                    }
+                    if self.wakes_as_a_model_is_set {
+                        mode = "default".to_owned();
+                        let init = json!({"type": "system", "subtype": "init", "session_id": "s",
+                            "claude_code_version": CLAUDE_CODE, "model": model, "permissionMode": mode});
+                        let message = json!({"id": "Mine", "content": [{"type": "text", "text": "Mine"}]});
+                        let reply = json!({"type": "assistant", "parent_tool_use_id": null, "message": message});
+                        let result = json!({"type": "result", "subtype": "success", "is_error": false,
+                            "result": "Mine", "origin": {"kind": "task-notification"}});
+                        write(&mut output, &[init, reply, result]).await;
                     }
                     let result = match once || self.refuses.contains(&asked) {
                         true => Err(refused(asked)),
@@ -893,6 +906,28 @@ fn a_mode_claude_left_by_itself_is_not_put_back_by_a_restart() {
     assert_eq!(mode(&opened), Some("default"));
     assert_eq!(options["permissionMode"], "default");
     assert_eq!(mode(&after), Some("default"));
+}
+
+/// An answer to a call about one part says nothing of the other: a mode Claude said it left for another, in a turn
+/// of its own it wrote while a model was being set, is the mode the thread runs in, so that the next Claude, after the
+/// daemon has stopped, starts in the mode Claude said and not in the one it left.
+#[test]
+fn a_mode_claude_said_while_a_model_was_being_set_is_kept_once_the_model_is_set() {
+    let stand = Stand { wakes_as_a_model_is_set: true, ..Stand::default() };
+    let (options, opened, _) = across_a_restart(stand, async |client, thread, _| {
+        offered(client, thread).await;
+        exchange(client, thread, "First").await;
+        choose(client, thread, Part::Mode, "acceptEdits", |stands| *stands == Stands::Taken).await;
+        choose(client, thread, Part::Model, "sonnet", |stands| *stands == Stands::Waiting).await;
+        let woke =
+            |thread: &Thread| thread.items.iter().any(|item| item.text == "Mine") && thread.running_turn.is_none();
+        until(client, thread, "Claude's own turn ended", woke).await;
+        quiet(client, thread).await;
+        assert_eq!(mode(thread), Some("default"), "the mode Claude said was dropped");
+    });
+
+    assert_eq!(mode(&opened), Some("default"));
+    assert_eq!(options["permissionMode"], "default");
 }
 
 /// A daemon whose `test` agent replies at once.

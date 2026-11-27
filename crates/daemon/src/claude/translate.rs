@@ -2,7 +2,8 @@
 //! changes to a turn they stand for. It depends on nothing but the lines, so a recorded session replays exactly.
 
 use nullcode_protocol::{
-    Choice, Choosable, DecodeError, ItemKind, Limit, Models, Question, Reply, Setting, Settings, Used, Window, decode,
+    Choice, Choosable, DecodeError, ItemKind, Limit, Models, Part, Question, Reply, Setting, Settings, Used, Window,
+    decode,
 };
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
@@ -506,20 +507,24 @@ pub fn answer(line: &str, id: u64) -> Option<Answered> {
     }
 }
 
-/// `line` with nothing of what it says Claude runs on, if it is a line that says that: what a turn Claude began
-/// before a change was taken says of the model and the mode is no longer so once the change is.
-pub fn unsaid(line: &str) -> String {
+/// `line` with nothing of what it says Claude runs on for the `part`, if it is a line that says that: what a turn
+/// Claude began before a change of the part was taken says of it is no longer so once the change is, while what it
+/// says of the other part still is.
+pub fn unsaid(line: &str, part: Part) -> String {
     let Ok(serde_json::Value::Object(mut message)) = serde_json::from_str(line) else {
         return line.to_owned();
     };
     if message.get("type").and_then(serde_json::Value::as_str) != Some("system") {
         return line.to_owned();
     }
-    let said = [message.remove("model"), message.remove("permissionMode")];
-    if said.iter().all(Option::is_none) {
-        return line.to_owned();
+    let field = match part {
+        Part::Model => "model",
+        Part::Mode => "permissionMode",
+    };
+    match message.remove(field) {
+        Some(_) => serde_json::Value::Object(message).to_string(),
+        None => line.to_owned(),
     }
-    serde_json::Value::Object(message).to_string()
 }
 
 /// Whether `line` is the adapter's report of its own failure, whatever turn it falls in.
