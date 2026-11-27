@@ -19,19 +19,24 @@ use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 /// there and is sent a fresh snapshot, or the whole list.
 const MESSAGES_IN_FLIGHT: usize = 16;
 
-/// How long a client may take none of what the daemon writes to it before the daemon lets it go, and with it all it
-/// holds for the client, which a client that follows a terminal brings to a few megabytes: the messages in its outbox,
-/// the tasks that feed it, and what they hold, as a terminal's output the client has yet to be handed and its last
-/// screen. A client on the daemon's machine that takes nothing for so long has stopped, as one suspended or stuck has,
-/// rather than slowed, since one that reads at all takes some of what waits for it far sooner; and one let go that
-/// comes back is sent everything it follows as it stands.
+/// How long the daemon may be unable to write any of a line to a client before it lets the client go, and with it all
+/// it holds for the client, which a client that follows a terminal brings to a few megabytes: the messages in its
+/// outbox, the tasks that feed it, and what they hold, as a terminal's output the client has yet to be handed and its
+/// last screen. The client's socket takes more of what is written only once the client has read most of what waits in
+/// it: on Linux, some 180 KB of the 210 KB or so that a full one holds by default, as measured. So this bounds how long a client may go without reading that much, not how long it may go without reading at all,
+/// and one that reads on but takes only a little at a time may be let go. A client that takes all that waits each
+/// time it reads, as the interface does, is let go only once it has stopped, as one suspended or stuck has; one let go
+/// that comes back is sent everything it follows as it stands. What the client's socket has taken is the system's to
+/// hold, not the daemon's: a stopped client owed no more than its socket holds, as an ended terminal's last screen may
+/// be, is never waited on, so it stays connected, and that waits in its socket, for as long as it stays.
 const STALLED_AFTER: Duration = Duration::from_secs(30);
 
-/// Why a client was let go, having taken nothing for [`STALLED_AFTER`].
-const STALLED: &str = "the client took nothing written to it for too long";
+/// Why a client was let go, having made no room for what was written to it for [`STALLED_AFTER`].
+const STALLED: &str = "the client made no room for what was written to it for too long";
 
-/// Serves one client over `stream`, whatever carries it, until the client leaves, abruptly or not, or stops taking
-/// what is written to it. A client whose hello names another protocol gets the daemon's hello and nothing more.
+/// Serves one client over `stream`, whatever carries it, until the client leaves, abruptly or not, or stops making
+/// room for what is written to it. A client whose hello names another protocol gets the daemon's hello and nothing
+/// more.
 pub async fn serve(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> io::Result<()> {
     match exchange(stream, daemon, STALLED_AFTER).await {
         Err(error) if matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) => Ok(()),
@@ -39,7 +44,8 @@ pub async fn serve(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) ->
     }
 }
 
-/// Serves a client as [`serve`] does, letting it go once it has taken nothing written to it for `stalled_after`.
+/// Serves a client as [`serve`] does, letting it go once it has made no room for what is written to it for
+/// `stalled_after`.
 async fn exchange(
     stream: impl AsyncRead + AsyncWrite,
     daemon: &Arc<Daemon>,
@@ -228,14 +234,15 @@ async fn exchange(
 /// What writes to the client.
 struct Writer<W> {
     half: W,
-    /// How long the client may take none of a line before it is let go.
+    /// How long the client may make no room for any of a line before it is let go.
     stalled_after: Duration,
 }
 
 impl<W: AsyncWrite + Unpin> Writer<W> {
-    /// Writes `message` to the client as a line, failing once the client has taken none of what is left of it for
-    /// the writer's `stalled_after`. A client that takes any of it in time has as long again for the rest, so however
-    /// long a line is, and however slowly a client reads, one that goes on reading is never let go.
+    /// Writes `message` to the client as a line, failing once the client's socket has taken none of what is left of
+    /// it for the writer's `stalled_after`. The socket takes more only as the client makes room in it, as
+    /// [`STALLED_AFTER`] says, so however long a line is, a client that makes room in time has as long again for the
+    /// rest.
     async fn send(&mut self, message: &impl Serialize) -> io::Result<()> {
         let line = encode(message);
         let mut rest = &line[..];
@@ -452,7 +459,6 @@ mod tests {
     use crate::store::Store;
     use crate::store::tests::TestDirectory;
     use nullcode_protocol::TerminalSize;
-    use tokio::io::AsyncReadExt;
 
     /// What a connection fails with goes to the daemon's log, which holds no conversation content, so it says what
     /// kind of line could not be read and where, never what the line held.
@@ -560,51 +566,67 @@ mod tests {
         drop(lines);
     }
 
-    /// A client that reads slowly, taking a little at a time with a pause between, is never let go, though a line it
-    /// is sent, the terminal's whole screen, takes it far longer to take than the time given; it is sent everything.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_client_that_reads_slowly_is_never_let_go() {
-        let directory = TestDirectory::new();
-        // Fills the screen, so that the last screen sent is a long line.
-        let script =
-            "read line; i=0; while [ $i -lt 60 ]; do printf '%0200d' 0; i=$((i+1)); done; printf MARK-7Q; exit 0";
-        let (daemon, thread) = terminal_running(&directory, script).await;
-        let (client, served) = tokio::io::duplex(128);
-        let serving = tokio::spawn({
-            let daemon = daemon.clone();
-            async move { exchange(served, &daemon, Duration::from_millis(500)).await }
-        });
-        let (mut reader, mut writer) = tokio::io::split(client);
-        let mut lines = BufReader::new(&mut reader).lines();
+    /// A writer to one end of a Unix socket pair, which lets a client go once its socket has taken none of a line for
+    /// `stalled_after`; the client's end; and a line far longer than the socket holds.
+    fn socket(stalled_after: Duration) -> (Writer<tokio::net::unix::OwnedWriteHalf>, tokio::net::UnixStream, String) {
+        use std::os::fd::AsRawFd;
+        let (served, client) = tokio::net::UnixStream::pair().unwrap();
+        let (mut held, mut room) = (0, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+        // SAFETY: getsockopt writes at most `room` bytes into `held`, which lives across the call.
+        let read = unsafe {
+            libc::getsockopt(served.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, (&raw mut held).cast(), &mut room)
+        };
+        assert_eq!(read, 0, "{}", io::Error::last_os_error());
+        let line = "x".repeat((16 * usize::try_from(held).unwrap()).max(1 << 20));
+        (Writer { half: served.into_split().1, stalled_after }, client, line)
+    }
 
-        lines.next_line().await.unwrap().unwrap();
-        writer.write_all(&opening(thread, TerminalSize { cols: 200, rows: 60 })).await.unwrap();
-        while !matches!(of_terminal(&lines.next_line().await.unwrap().unwrap()), Some(TerminalEvent::Screen { .. })) {}
-        drop(lines);
-        writer.write_all(&enter(thread)).await.unwrap();
-        let (mut taken, mut longest, mut chunk) = (Vec::new(), 0, [0; 128]);
-        let mut events = Vec::new();
-        while !matches!(events.last(), Some(TerminalEvent::Ended { .. })) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            let count = reader.read(&mut chunk).await.unwrap();
-            assert_ne!(count, 0, "the client was let go");
-            taken.extend_from_slice(&chunk[..count]);
-            while let Some(end) = taken.iter().position(|&byte| byte == b'\n') {
-                let line: Vec<u8> = taken.drain(..=end).collect();
-                longest = longest.max(line.len());
-                events.extend(of_terminal(std::str::from_utf8(&line).unwrap()));
+    /// A client that takes whatever waits for it each time it reads, with a pause between that is shorter than the
+    /// time given, is never let go, though a line takes it far longer than that to take; it is sent all of it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_that_takes_all_that_waits_whenever_it_reads_is_never_let_go() {
+        let (mut writer, client, line) = socket(Duration::from_secs(1));
+        let length = line.len();
+        let sending = tokio::spawn(async move { writer.send(&line).await });
+        let (mut taken, mut chunk, started) = (0, vec![0; 1 << 16], tokio::time::Instant::now());
+
+        // Until the writer is done with the line, and gone.
+        'reading: loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            loop {
+                match client.try_read(&mut chunk) {
+                    Ok(0) => break 'reading,
+                    Ok(count) => taken += count,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) => panic!("{error}"),
+                }
             }
         }
 
-        assert!(!serving.is_finished(), "{:?}", serving.await);
-        // At 128 bytes each 10 milliseconds, beyond 6,400 bytes a line takes longer than the time given to take.
-        assert!(longest > 12_800, "the longest line was {longest} bytes");
-        let shown = events.iter().any(|event| match event {
-            TerminalEvent::Output { bytes } | TerminalEvent::Screen { screen: bytes, .. } => {
-                bytes.0.windows(7).any(|window| window == b"MARK-7Q")
+        sending.await.unwrap().expect("the client was let go");
+        // The line as a JSON string, and its end.
+        assert_eq!(taken, length + 3);
+        assert!(started.elapsed() > Duration::from_secs(1), "the line took {:?} to take", started.elapsed());
+    }
+
+    /// A client that goes on reading but takes too little at a time is let go all the same, as the socket takes more
+    /// of a line only once the client has read most of what waits in it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_that_reads_on_but_too_little_to_make_room_is_let_go() {
+        let (mut writer, client, line) = socket(Duration::from_secs(1));
+        let sending = tokio::spawn(async move { writer.send(&line).await });
+        let mut chunk = [0; 1024];
+
+        while !sending.is_finished() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            match client.try_read(&mut chunk) {
+                Ok(count) => assert_ne!(count, 0, "the client was let go before it was told why"),
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}"),
             }
-            _ => false,
-        });
-        assert!(shown, "the mark was not sent");
+        }
+
+        let error = sending.await.unwrap().expect_err("the client was kept");
+        assert_eq!((error.kind(), error.to_string()), (io::ErrorKind::TimedOut, STALLED.to_owned()));
     }
 }
