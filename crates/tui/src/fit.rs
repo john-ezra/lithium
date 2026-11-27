@@ -92,15 +92,30 @@ fn as_left(line: &str) -> String {
     shown.into_iter().collect()
 }
 
+/// `text`, from outside, as one printable line wherever it is written: as [`printable`] leaves it, in its words,
+/// each parted from the next by one space, whatever white space or line breaks parted them, with nothing before the
+/// first or after the last.
+pub fn printable_line(text: &str) -> String {
+    printable(text).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// `text`, from outside, as one printable line, for what shows a name or a title in a row of its own: as
-/// [`printable`] leaves it, in its words, each parted from the next by one space, whatever white space or line
-/// breaks parted them, with nothing before the first or after the last. A word starts with a character that takes a
-/// column of its own: what comes before that, such as a combining mark or a variation selector, has nothing of its
-/// own to attach to, and would attach to whatever shows before the word, which it can make wider than it measures.
+/// [`printable_line`] leaves it, each word starting with a character that takes a column of its own: what comes
+/// before that, such as a combining mark or a variation selector, has nothing of its own to attach to, and would
+/// attach to whatever shows before the word, which it can make wider than it measures.
 pub fn one_line(app: &App, text: &str) -> String {
-    let printable = printable(text);
-    let words = printable.split_whitespace().map(|word| word.trim_start_matches(|char| !own_column(app, char)));
+    let line = printable_line(text);
+    let words = line.split(' ').map(|word| word.trim_start_matches(|char| !own_column(app, char)));
     words.filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// `reason`, a reason from outside put in the interface's own words, as [`one_line`] leaves it, or, if nothing of it
+/// shows, words that say so, so that the words around it still say something true.
+pub fn shown_reason(app: &App, reason: &str) -> String {
+    match one_line(app, reason) {
+        reason if reason.is_empty() => "the reason given shows as nothing".to_owned(),
+        reason => reason,
+    }
 }
 
 /// `folder` as the user knows it: the home directory, `home`, as `~`.
@@ -114,14 +129,15 @@ pub fn folder_as_shown(folder: &str, home: Option<&str>) -> String {
     }
 }
 
-/// `text` in lines of at most `room` columns: broken where it breaks, and else between words or after a slash in
-/// one, as a path reads best, a piece too long for a line in pieces that fill it.
+/// `text` in lines of at most `room` columns: as [`printable`] leaves it, so that it is measured as it shows, broken
+/// where it breaks, and else between words or after a slash in one, as a path reads best, a piece too long for a line
+/// in pieces that fill it.
 pub fn wrapped(app: &App, text: &str, room: usize) -> Vec<String> {
     if room == 0 {
         return Vec::new();
     }
     let mut lines = Vec::new();
-    for paragraph in text.split('\n') {
+    for paragraph in printable(text).split('\n') {
         let mut line = String::new();
         for word in paragraph.split(' ').filter(|word| !word.is_empty()) {
             let mut space = if line.is_empty() { "" } else { " " };
@@ -293,6 +309,7 @@ mod tests {
         assert_eq!(wrapped(&app, request, 25), ["? Write /home/someone/", "project/notes.txt"]);
         assert_eq!(wrapped(&app, "abcdefghij", 4), ["abcd", "efgh", "ij"]);
         assert_eq!(wrapped(&app, "修复套接字", 4), ["修复", "套接", "字"]);
+        assert_eq!(wrapped(&app, "a\tb \x1b]0;payload\x07c\r\nd", 20), ["a b c", "d"]);
         assert_eq!(wrapped_within(&app, reason, 28, 1), ["Cannot open it: this daemon…"]);
         assert_eq!(wrapped_within(&app, reason, 28, 5), wrapped(&app, reason, 28));
         assert!(wrapped_within(&app, reason, 28, 0).is_empty());

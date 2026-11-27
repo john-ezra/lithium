@@ -7,7 +7,9 @@
 //! confirmation has been on screen, unchanged and whole, for [`ARM_AFTER`], as a request's answer keys are.
 
 use crate::conversation::ARM_AFTER;
-use crate::fit::{columns, cut_end, cut_start, fitted, folder_as_shown, one_line, wrapped, wrapped_within};
+use crate::fit::{
+    columns, cut_end, cut_start, fitted, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
+};
 use nullcode_protocol::{ThreadId, ThreadState, ThreadSummary};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -45,6 +47,9 @@ pub struct List {
     notice: Text,
     keys: Text,
     threads: HashMap<ThreadId, ThreadSummary>,
+    /// Whether the daemon has listed its threads on the connection the link is on. A number held from an earlier
+    /// connection may name another conversation on a daemon that came back on other state, so none is deleted by it.
+    listed: bool,
     /// The thread chosen, which enter opens.
     cursor: Option<ThreadId>,
     /// The first of the list's rows shown.
@@ -130,7 +135,7 @@ impl List {
         let view = View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&notice).child(&keys);
         view.visible(false);
         let threads = HashMap::new();
-        let (refusal, confirming, arming) = (None, None, Arming::default());
+        let (refusal, confirming, arming, listed) = (None, None, Arming::default(), false);
         Self {
             view,
             title,
@@ -142,6 +147,7 @@ impl List {
             notice,
             keys,
             threads,
+            listed,
             cursor: None,
             top: 0,
             home,
@@ -149,9 +155,16 @@ impl List {
         }
     }
 
-    /// Replaces every summary with `threads`.
+    /// Replaces every summary with `threads`, as the daemon lists them on the connection the link is on.
     pub fn replace(&mut self, threads: Vec<ThreadSummary>) {
         self.threads = threads.into_iter().map(|thread| (thread.id, thread)).collect();
+        self.listed = true;
+    }
+
+    /// Takes it that the connection the threads were listed on has ended, so that until the next lists them their
+    /// numbers may name other conversations.
+    pub fn unlist(&mut self) {
+        self.listed = false;
     }
 
     /// Takes `thread`'s summary in place of any the list holds.
@@ -193,9 +206,10 @@ impl List {
         self.confirming = None;
     }
 
-    /// Says, until the next key, why the daemon would not open the thread chosen.
-    pub fn refuse(&mut self, reason: &str) {
-        self.tell(format!("Cannot open it: {reason}"));
+    /// Says, until the next key, why the daemon would not open the thread chosen: `reason`, from outside, as
+    /// [`shown_reason`] shows it, so that nothing in it reaches past it.
+    pub fn refuse(&mut self, app: &App, reason: &str) {
+        self.tell(format!("Cannot open it: {}", shown_reason(app, reason)));
     }
 
     /// Says `said` where a refusal shows, until the next key.
@@ -338,20 +352,21 @@ impl List {
         Some([vec![naming], wrapped(app, DELETES, inside)].concat())
     }
 
-    /// Draws the list as it stands, from the row that keeps the cursor in view.
-    pub fn draw(&mut self, app: &App, disconnected: bool) {
+    /// Draws the list as it stands, from the row that keeps the cursor in view, with the word for the link to the
+    /// daemon while it is `down`.
+    pub fn draw(&mut self, app: &App, down: Option<&str>) {
         if self.cursor.is_none_or(|cursor| !self.threads.contains_key(&cursor)) {
             self.cursor = None;
             self.step(0);
         }
-        self.draw_notice(app, disconnected);
+        self.draw_notice(app, down.is_some());
         let (width, theme) = (app.size().0, &self.theme);
         let inside = inside(width);
         let asking = self.asking_besides(None);
-        let status = match (disconnected, asking) {
-            (true, _) => "disconnected".to_owned(),
-            (false, 0) => String::new(),
-            (false, asking) => format!("{asking} asking"),
+        let status = match (down, asking) {
+            (Some(down), _) => down.to_owned(),
+            (None, 0) => String::new(),
+            (None, asking) => format!("{asking} asking"),
         };
         let title = cut_end(app, "Threads", inside);
         // The status shows whole, a column clear of the title, or not at all.
@@ -409,11 +424,13 @@ impl List {
 
     /// Draws the notice, a refusal or the confirmation of a deletion, and the keys under it, and starts the confirming
     /// key's moment over if what the confirmation shows has changed, or it no longer shows whole. A confirmation the
-    /// thread is gone from, or that cannot reach the daemon, ends saying why.
-    fn draw_notice(&mut self, app: &App, disconnected: bool) {
+    /// thread is gone from, that cannot reach the daemon, or whose thread the daemon has yet to list on the connection
+    /// the link is on, ends saying why.
+    fn draw_notice(&mut self, app: &App, down: bool) {
         let (width, height) = (app.size().0, usize::from(app.size().1));
         let ended = match &self.confirming {
-            Some(_) if disconnected => Some("Cannot delete it: the daemon cannot be reached"),
+            Some(_) if down => Some("Cannot delete it: the daemon cannot be reached"),
+            Some(_) if !self.listed => Some("Cannot delete it yet: the daemon has yet to list its threads again."),
             Some(confirming) if !self.threads.contains_key(&confirming.thread) => Some("That thread has been deleted."),
             _ => None,
         };
@@ -473,7 +490,6 @@ fn rows(threads: &HashMap<ThreadId, ThreadSummary>) -> Vec<Row<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::link::Disconnected;
     use crate::testing::rows;
     use crate::testing::*;
     use nullcode_protocol::{ClientMessage, DaemonMessage};
@@ -808,7 +824,7 @@ mod tests {
         app.proxy().send(DaemonMessage::Unlisted { thread: ThreadId(1) }).unwrap();
         let before = settled(&app);
         app.press("d");
-        app.proxy().send(Disconnected("the daemon closed the connection".to_owned())).unwrap();
+        app.proxy().send(dropped()).unwrap();
         let disconnected = settled(&app);
         app.press("d");
         let pressed_disconnected = settled(&app);
@@ -827,26 +843,18 @@ mod tests {
         assert!(sent.borrow().is_empty(), "sent {:?}", sent.borrow());
     }
 
-    /// The daemon answers a deletion it refuses with why, which the list says; one the daemon could not answer before
-    /// the connection ended may or may not have happened, and the list says that.
+    /// The daemon answers a deletion it refuses with why, which the list says, as it shows anything from outside.
     #[test]
-    fn a_deletion_the_daemon_refuses_or_never_answers_says_so() {
+    fn a_deletion_the_daemon_refuses_says_why() {
         let (app, _) = confirming(80, 24);
         app.advance(ARM_AFTER);
         app.press("ctrl+y");
         let refused = "its file has been replaced by another, which is left as it is".to_owned();
         app.proxy().send(DaemonMessage::Refused { reason: refused }).unwrap();
         let refused = settled(&app);
-        app.press("d");
-        app.advance(ARM_AFTER);
-        app.press("ctrl+y");
-        app.proxy().send(Disconnected("the daemon closed the connection".to_owned())).unwrap();
-        let unanswered = settled(&app);
 
         let said = "Cannot delete it: its file has been replaced by another, which is left as it is";
         assert!(rows(&refused).join(" ").contains(said), "{refused}");
         assert!(refused.contains("› asking   Write the notes"), "{refused}");
-        let said = "Cannot tell whether it was deleted: the daemon cannot be reached";
-        assert!(rows(&unanswered).iter().any(|row| row == said), "{unanswered}");
     }
 }
