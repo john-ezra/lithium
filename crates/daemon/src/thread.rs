@@ -1,4 +1,4 @@
-use crate::account::Account;
+use crate::account::{Account, Following};
 use crate::agent::{self, Agent, Ending, FromUser, Opening, Start, Turn, TurnFailed};
 use crate::store::{Journal, Store, StoredThread};
 use nullcode_protocol::{
@@ -31,6 +31,8 @@ pub struct Thread {
     record: Arc<Record>,
     /// Tells the task that answers the thread's messages that a message waits.
     waiting: mpsc::UnboundedSender<()>,
+    /// The thread's place among those that show its account's limits, which it gives up as it goes.
+    _limits: Following,
 }
 
 impl Thread {
@@ -48,7 +50,7 @@ impl Thread {
     ) -> Self {
         let (id, handed) = (stored.thread.id, stored.handed);
         let record = Arc::new(Record::open(stored, list));
-        account.follow(&record);
+        let limits = account.follow(&record);
         if let Some(turn) = Turn::left_running(record.clone(), store.clone(), account.clone()) {
             turn.finish(Ending::Failed(TurnFailed(
                 "The daemon stopped during this turn, so it ended here.".to_owned(),
@@ -62,7 +64,7 @@ impl Thread {
         }
         let (waiting, waits) = mpsc::unbounded_channel();
         tokio::spawn(answer(record.clone(), store, account, agent, waits));
-        Self { id, record, waiting }
+        Self { id, record, waiting, _limits: limits }
     }
 
     pub fn id(&self) -> ThreadId {
@@ -612,7 +614,7 @@ mod tests {
     use crate::agent::TurnFuture;
     use crate::store::tests::TestDirectory;
     use crate::store::{Store, Worktree};
-    use nullcode_protocol::Limit;
+    use nullcode_protocol::{Limit, Used, Window};
 
     /// A listing no one follows.
     fn unlisted() -> Listing {
@@ -1559,8 +1561,13 @@ mod tests {
         Settings { model: Some(model.to_owned()), mode: Some(mode.to_owned()) }
     }
 
-    fn limit(window: &str, used: u8) -> Limit {
-        Limit { window: window.to_owned(), used: Some(used), resets: Some(1_800_000_000) }
+    fn window(minutes: u32) -> Window {
+        Window { minutes: std::num::NonZeroU32::new(minutes).unwrap(), models: None }
+    }
+
+    fn limit(minutes: u32, used: Option<u8>) -> Limit {
+        let used = used.map(|used| Used::try_from(used).unwrap());
+        Limit::new(window(minutes), used, Some(1_800_000_000)).unwrap()
     }
 
     /// A provider says what the session runs on at every turn, so the file would grow by a line a turn if each were
@@ -1593,28 +1600,31 @@ mod tests {
     }
 
     /// Limits are the account's, so what one thread's turn hears is shown in every thread of that account, each
-    /// window in place of what was heard of it before and the others kept; and the daemon keeps them in memory alone.
+    /// window in place of what was heard of it before, whole, and the others kept; of two windows of one name in one
+    /// report the more used is kept; and the daemon keeps them in memory alone.
     #[tokio::test(flavor = "multi_thread")]
     async fn limits_heard_in_a_turn_are_shown_in_every_thread_of_the_account_and_are_never_recorded() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let account = Account::new(true);
         let said = vec![
-            (Settings::default(), vec![limit("5h", 12), limit("7d", 40)]),
-            (Settings::default(), vec![limit("7d", 41)]),
+            (Settings::default(), vec![limit(300, Some(12)), limit(10_080, Some(40))]),
+            (Settings::default(), vec![limit(10_080, Some(41)), limit(300, None)]),
+            (Settings::default(), vec![limit(1440, Some(30)), limit(1440, Some(20))]),
             (Settings::default(), Vec::new()),
         ];
         let heard = saying(&store, &account, said);
         let other = saying(&store, &account, Vec::new());
         assert_eq!(other.subscribe().0.limits, Limits::NotYetKnown);
         let before = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        for text in ["First", "Second", "Third"] {
+        for text in ["First", "Second", "Third", "Fourth"] {
             exchange(&heard, text).await;
         }
 
         let Limits::Heard { windows } = other.subscribe().0.limits else { panic!("the other thread heard nothing") };
         let shown: Vec<_> = windows.iter().map(|window| window.limit.clone()).collect();
-        assert_eq!(shown, [limit("5h", 12), limit("7d", 41)], "not merged by window in the order first heard");
+        let expected = [limit(300, None), limit(10_080, Some(41)), limit(1440, Some(30))];
+        assert_eq!(shown, expected, "not merged by window in the order first heard");
         assert!(windows.iter().all(|window| window.heard >= before), "not stamped when heard: {windows:?}");
         assert_eq!(heard.subscribe().0.limits, other.subscribe().0.limits);
         let later = saying(&store, &account, Vec::new());
@@ -1622,5 +1632,26 @@ mod tests {
         let file = String::from_utf8(std::fs::read(directory.thread_file(heard.id().0)).unwrap()).unwrap();
         assert!(!file.contains("limits"), "the limits were recorded:\n{file}");
         assert_eq!(store.load(heard.id()).unwrap().thread.limits, Limits::NotYetKnown);
+    }
+
+    /// A thread that goes stops showing its account's limits as it goes, and the account holds on to nothing of it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_thread_that_goes_gives_up_its_place_among_those_that_show_its_accounts_limits() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let account = Account::new(true);
+        let (kept, gone) = (saying(&store, &account, Vec::new()), saying(&store, &account, Vec::new()));
+        let record = Arc::downgrade(&gone.record);
+
+        drop(gone);
+
+        assert_eq!(account.followers(), 1, "the account still holds the thread that went");
+        let started = std::time::Instant::now();
+        while record.upgrade().is_some() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "something still holds the thread");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        drop(kept);
+        assert_eq!(account.followers(), 0);
     }
 }

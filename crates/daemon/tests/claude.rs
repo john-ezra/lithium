@@ -9,7 +9,7 @@ use ItemKind::{
 use client::{Client, Run, SocketPath, temp_folder};
 use nullcode_protocol::{
     Answer, Attachment, ClientMessage, Heard, Item, ItemId, ItemKind, ItemState, Limit, Limits, Reply, Request,
-    Settings, Thread, ThreadEvent,
+    Settings, Thread, ThreadEvent, Used, Window,
 };
 use nullcoded::{Adapter, Agents, Claude};
 use serde::Deserialize;
@@ -2400,7 +2400,8 @@ async fn a_recorded_turn_says_what_claude_runs_on_and_how_much_of_the_plan_is_us
     let settings = Settings { model: Some("claude-fable-5-2".to_owned()), mode: Some("default".to_owned()) };
     assert_eq!(thread.settings, settings);
     let Limits::Heard { windows } = &thread.limits else { panic!("no limits heard: {:?}", thread.limits) };
-    let weekly = Limit { window: "7d".to_owned(), used: Some(77), resets: Some(1_767_744_000) };
+    let week = Window { minutes: std::num::NonZeroU32::new(7 * 24 * 60).unwrap(), models: None };
+    let weekly = Limit::new(week, Used::of_percent(77.0), Some(1_767_744_000)).unwrap();
     assert_eq!(windows.iter().map(|Heard { limit, .. }| limit).collect::<Vec<_>>(), [&weekly]);
 }
 

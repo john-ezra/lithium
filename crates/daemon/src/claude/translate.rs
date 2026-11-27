@@ -1,11 +1,14 @@
 //! Turns the lines Claude's adapter writes, the Agent SDK's messages and the adapter's own failure, into the
 //! changes to a turn they stand for. It depends on nothing but the lines, so a recorded session replays exactly.
 
-use nullcode_protocol::{Choice, DecodeError, ItemKind, Limit, Question, Reply, Settings, decode};
+use nullcode_protocol::{
+    Choice, DecodeError, ItemKind, Limit, Models, Question, Reply, Settings, Used, Window, decode,
+};
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::num::NonZeroU32;
 use std::ops::RangeInclusive;
 
 /// Names an item of the turn being translated.
@@ -1060,28 +1063,20 @@ struct RateLimitInfo {
 }
 
 impl RateLimitInfo {
-    /// The window this tells of, in the thread's words, if it names one Null Code knows a name for: an overage
-    /// window's meaning the SDK does not say, so it is not shown.
+    /// The window this tells of, if it names one of the windows the SDK declares and says how much of it is used or
+    /// when it resets: an overage window's meaning the SDK does not say, so it is not shown.
     fn limit(self) -> Option<Limit> {
-        let window = match self.rate_limit_type.as_deref()? {
-            "five_hour" => "5h",
-            "seven_day" => "7d",
-            "seven_day_opus" => "7d Opus",
-            "seven_day_sonnet" => "7d Sonnet",
+        const DAY: u32 = 24 * 60;
+        let (minutes, models) = match self.rate_limit_type.as_deref()? {
+            "five_hour" => (5 * 60, None),
+            "seven_day" => (7 * DAY, None),
+            "seven_day_opus" => (7 * DAY, Some(Models::Opus)),
+            "seven_day_sonnet" => (7 * DAY, Some(Models::Sonnet)),
             _ => return None,
         };
-        let used = self.utilization.and_then(whole_percent);
-        Some(Limit { window: window.to_owned(), used, resets: self.resets_at })
+        let window = Window { minutes: NonZeroU32::new(minutes)?, models };
+        Limit::new(window, self.utilization.and_then(|fraction| Used::of_percent(fraction * 100.0)), self.resets_at)
     }
-}
-
-/// `fraction`, of a window used, as a whole percentage, which is 100 only once all of it is.
-fn whole_percent(fraction: f64) -> Option<u8> {
-    if !fraction.is_finite() || fraction < 0.0 {
-        return None;
-    }
-    let percent = (fraction * 100.0).round().min(100.0) as u8;
-    Some(if percent == 100 && fraction < 1.0 { 99 } else { percent })
 }
 
 /// A permission mode Claude Code names, in words for the user. One the SDK does not declare is shown as named.
@@ -1404,13 +1399,15 @@ mod tests {
         json!({"type": "rate_limit_event", "rate_limit_info": info})
     }
 
-    fn window(window: &str, used: Option<u8>, resets: Option<u64>) -> Step {
-        Step::Limits(vec![Limit { window: window.to_owned(), used, resets }])
+    fn window(minutes: u32, models: Option<Models>, used: Option<u8>, resets: Option<u64>) -> Step {
+        let window = Window { minutes: NonZeroU32::new(minutes).unwrap(), models };
+        Step::Limits(vec![Limit::new(window, used.map(|used| Used::try_from(used).unwrap()), resets).unwrap()])
     }
 
-    /// A window is named as the user knows it and its use given in whole percent, never 100 before all of it is
-    /// used; what Claude Code leaves out, or gives in a shape not expected, is not shown; and a window whose meaning
-    /// the SDK does not say, or a word that names none, is not shown at all.
+    /// A window is known by its length, and by the models it alone counts where the SDK's type says so, and its use
+    /// given in whole percent, never 100 before all of it is used; what Claude Code leaves out, or gives in a shape
+    /// not expected, is not shown; and a window whose meaning the SDK does not say, a word that names none, or one
+    /// that says neither a use nor a reset that can be shown, is not shown at all.
     #[test]
     fn a_rate_limit_event_tells_of_its_window_only_as_far_as_claude_code_says_it() {
         let steps = read_all(&[
@@ -1420,16 +1417,19 @@ mod tests {
             rate_limit(json!({"rateLimitType": "seven_day_sonnet", "utilization": -0.5, "resetsAt": 2})),
             rate_limit(json!({"rateLimitType": "overage", "utilization": 0.5, "resetsAt": 3})),
             rate_limit(json!({"status": "allowed"})),
+            rate_limit(json!({"rateLimitType": "seven_day"})),
+            rate_limit(json!({"rateLimitType": "seven_day", "utilization": -0.2, "resetsAt": -1})),
             json!({"type": "rate_limit_event"}),
         ]);
 
+        let week = 7 * 24 * 60;
         assert_eq!(
             steps,
             [
-                window("5h", Some(12), Some(1)),
-                window("7d", Some(99), None),
-                window("7d Opus", Some(100), None),
-                window("7d Sonnet", None, Some(2)),
+                window(300, None, Some(12), Some(1)),
+                window(week, None, Some(99), None),
+                window(week, Some(Models::Opus), Some(100), None),
+                window(week, Some(Models::Sonnet), None, Some(2)),
             ]
         );
     }

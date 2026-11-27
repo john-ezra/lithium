@@ -48,6 +48,7 @@ pub use log::log_panics_by_place_only;
 
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::num::NonZeroU32;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
 pub const PROTOCOL_VERSION: u32 = 11;
@@ -362,15 +363,99 @@ pub enum Limits {
 }
 
 /// One window of a usage limit: how much of the plan's use may be spent in a stretch of time, and how much of it is.
+/// It says at least one of how much is used and when it resets, since a window said with neither tells nothing, and
+/// so it is made only by [`Limit::new`] and read only when it says one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "LimitSaid")]
 pub struct Limit {
-    /// The stretch of time, in the words the user would know it by, such as `5h` or `7d`, which names the window.
-    pub window: String,
-    /// How much of it is used, as a whole percentage from 0 to 100, which is 100 only once all of it is, if the
-    /// provider said.
-    pub used: Option<u8>,
-    /// When it next starts over, in seconds since the Unix epoch, if the provider said.
-    pub resets: Option<u64>,
+    window: Window,
+    used: Option<Used>,
+    resets: Option<u64>,
+}
+
+impl Limit {
+    /// The `window`, with how much of it is `used` and when it `resets`, in seconds since the Unix epoch, each if the
+    /// provider said; `None` if it said neither.
+    pub fn new(window: Window, used: Option<Used>, resets: Option<u64>) -> Option<Self> {
+        (used.is_some() || resets.is_some()).then_some(Self { window, used, resets })
+    }
+
+    pub fn window(&self) -> Window {
+        self.window
+    }
+
+    pub fn used(&self) -> Option<Used> {
+        self.used
+    }
+
+    pub fn resets(&self) -> Option<u64> {
+        self.resets
+    }
+}
+
+/// A [`Limit`] as a line gives it, before it is known to say anything.
+#[derive(Deserialize)]
+struct LimitSaid {
+    window: Window,
+    #[serde(default)]
+    used: Option<Used>,
+    #[serde(default)]
+    resets: Option<u64>,
+}
+
+impl TryFrom<LimitSaid> for Limit {
+    type Error = &'static str;
+
+    fn try_from(LimitSaid { window, used, resets }: LimitSaid) -> Result<Self, Self::Error> {
+        Self::new(window, used, resets).ok_or("a limit says neither how much is used nor when it resets")
+    }
+}
+
+/// Which window of a limit a [`Limit`] is, in values of Null Code's own, so that nothing a provider's program wrote
+/// can name it: what a provider calls a limit may name the account, its workspace, or its plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Window {
+    /// The stretch of time it spans.
+    pub minutes: NonZeroU32,
+    /// The family of models it counts the use of alone, if it is not of every model's use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<Models>,
+}
+
+/// A family of models a window can count the use of alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Models {
+    Opus,
+    Sonnet,
+}
+
+/// How much of a window is used, as a whole percentage from 0 to 100, which is 100 only once all of it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u8")]
+pub struct Used(u8);
+
+impl Used {
+    /// `percent` of a window used, rounded, but to 100 only once it is all used: a use past all of it is all of it,
+    /// and a number below none, or one that is not a number, is no use of the window, and is not said.
+    pub fn of_percent(percent: f64) -> Option<Self> {
+        if percent.is_nan() || percent < 0.0 {
+            return None;
+        }
+        Some(Self(if percent >= 100.0 { 100 } else { percent.round().min(99.0) as u8 }))
+    }
+
+    pub fn percent(self) -> u8 {
+        self.0
+    }
+}
+
+impl TryFrom<u8> for Used {
+    type Error = &'static str;
+
+    fn try_from(percent: u8) -> Result<Self, Self::Error> {
+        if percent <= 100 { Ok(Self(percent)) } else { Err("a use is a percentage from 0 to 100") }
+    }
 }
 
 /// A [`Limit`] as the daemon heard it, and when.

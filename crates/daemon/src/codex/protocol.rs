@@ -1010,33 +1010,45 @@ pub struct RateLimitsNotification {
     pub rate_limits: RateLimitSnapshot,
 }
 
-/// Definition `v2/RateLimitSnapshot`, as far as its windows and which limit they are of. What it says of the plan,
-/// its credits, and its spending is the account's, and is not read.
+/// Definition `v2/RateLimitSnapshot`, as far as its windows and whether they are of Codex's own limit. What it says
+/// of the plan, its credits, and its spending is the account's, and is not read; nor is what it calls the limit,
+/// which may name the account's workspace or plan. Each window is read by itself, so one Null Code cannot read costs
+/// only itself.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct RateLimitSnapshot {
-    #[serde(default)]
-    pub limit_id: Option<String>,
-    #[serde(default)]
-    pub limit_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
+    pub limit_id: Option<LimitId>,
+    #[serde(default, deserialize_with = "lenient")]
     pub primary: Option<RateLimitWindow>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub secondary: Option<RateLimitWindow>,
 }
 
-/// Definition `v2/RateLimitWindow`.
+/// The id of a snapshot's limit, as far as whether it is Codex's own, which every plan has: an id is otherwise kept
+/// by no one, since it is the provider's word for something of the account.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub enum LimitId {
+    #[serde(rename = "codex")]
+    Codex,
+    #[serde(other)]
+    Other,
+}
+
+/// Definition `v2/RateLimitWindow`. Each member is read by itself, so one Null Code cannot read costs only itself.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct RateLimitWindow {
-    pub used_percent: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
+    pub used_percent: Option<i64>,
+    #[serde(default, deserialize_with = "lenient")]
     pub window_duration_mins: Option<i64>,
     /// In seconds since the Unix epoch: the schema does not say, and Codex 0.172.0 was seen to send a time two days
     /// off for its seven-day window.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub resets_at: Option<i64>,
 }
 
@@ -1558,14 +1570,13 @@ mod tests {
             notifications.push(value(Notification::ServerRequestResolved(ResolvedNotification { request_id })));
         }
         let window = |minutes| RateLimitWindow {
-            used_percent: 2,
+            used_percent: Some(2),
             window_duration_mins: Some(minutes),
             resets_at: Some(1_795_915_348),
         };
         notifications.push(value(Notification::RateLimitsUpdated(RateLimitsNotification {
             rate_limits: RateLimitSnapshot {
-                limit_id: some("codex"),
-                limit_name: some("Codex"),
+                limit_id: Some(LimitId::Codex),
                 primary: Some(window(300)),
                 secondary: Some(window(10080)),
             },

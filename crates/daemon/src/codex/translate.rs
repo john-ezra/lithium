@@ -2,11 +2,13 @@
 //! items. Nothing here reads or writes the pipes, so a session's notifications can be checked in order, alone.
 
 use super::protocol::{
-    Approval, ApprovalName, CommandAction, FileChange, ItemNotification, McpResult, Notification, RateLimitSnapshot,
-    RateLimitWindow, RequestId, SandboxKind, ThreadItem, ThreadResponse, ToolStatus, Turn, TurnStatus,
+    Approval, ApprovalName, CommandAction, FileChange, ItemNotification, LimitId, McpResult, Notification,
+    RateLimitSnapshot, RateLimitWindow, RequestId, SandboxKind, ThreadItem, ThreadResponse, ToolStatus, Turn,
+    TurnStatus,
 };
-use nullcode_protocol::{ItemKind, Limit, Settings};
+use nullcode_protocol::{ItemKind, Limit, Settings, Used, Window};
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 
 /// What the agent does to the turn.
 #[derive(Debug, PartialEq, Eq)]
@@ -58,38 +60,22 @@ pub fn settings(loaded: &ThreadResponse) -> Settings {
     Settings { model: loaded.model.clone(), mode: (!mode.is_empty()).then(|| mode.join(", ")) }
 }
 
-/// The id Codex gives the limit of its own use, which every plan has: its windows are named by their length alone.
-const CODEX_LIMIT: &str = "codex";
-
-/// The windows `snapshot` tells of, in the thread's words, each named by its length, and by its limit's name too if
-/// it is of a limit other than Codex's own. A window whose length Codex does not say, or of another limit Codex does
-/// not name, could not be told from the others, and is left out.
+/// The windows `snapshot` tells of, each by its length, if they are of Codex's own limit. Those of the other limits a
+/// plan may have are not shown, since nothing but the name Codex gives such a limit, which Null Code does not take,
+/// would tell their windows from its own. A window whose length Codex does not say could not be told from the
+/// others either, and is left out, as is one that says nothing that can be shown.
 pub fn limits(snapshot: RateLimitSnapshot) -> Vec<Limit> {
-    let RateLimitSnapshot { limit_id, limit_name, primary, secondary } = snapshot;
-    let of = match (limit_id.as_deref(), limit_name) {
-        (None | Some(CODEX_LIMIT), _) => None,
-        (Some(_), Some(name)) => Some(name),
-        (Some(_), None) => return Vec::new(),
+    let RateLimitSnapshot { limit_id, primary, secondary } = snapshot;
+    if limit_id.is_some_and(|id| id != LimitId::Codex) {
+        return Vec::new();
+    }
+    let said = |window: RateLimitWindow| {
+        let minutes = NonZeroU32::try_from(u32::try_from(window.window_duration_mins?).ok()?).ok()?;
+        let used = window.used_percent.and_then(|used| Used::of_percent(used as f64));
+        let resets = window.resets_at.and_then(|resets| u64::try_from(resets).ok());
+        Limit::new(Window { minutes, models: None }, used, resets)
     };
-    let named = |window: RateLimitWindow| {
-        let length = window_length(window.window_duration_mins?)?;
-        Some(Limit {
-            window: of.as_ref().map_or_else(|| length.clone(), |of| format!("{of} {length}")),
-            used: Some(window.used_percent.clamp(0, 100) as u8),
-            resets: window.resets_at.and_then(|resets| u64::try_from(resets).ok()),
-        })
-    };
-    primary.into_iter().chain(secondary).filter_map(named).collect()
-}
-
-/// A window `minutes` long, in the fewest words: in days, hours, or minutes, whichever it is whole in.
-fn window_length(minutes: i64) -> Option<String> {
-    Some(match minutes {
-        ..=0 => return None,
-        minutes if minutes % (24 * 60) == 0 => format!("{}d", minutes / (24 * 60)),
-        minutes if minutes % 60 == 0 => format!("{}h", minutes / 60),
-        minutes => format!("{minutes}m"),
-    })
+    primary.into_iter().chain(secondary).filter_map(said).collect()
 }
 
 /// The translation of one turn's notifications, once Codex has named the turn, each known to be the turn's.
@@ -386,27 +372,47 @@ mod tests {
         );
     }
 
-    /// A window is named by its length in the fewest words, and one Codex gives no length is left out.
+    /// A window of Codex's own limit is known by its length, and one Codex gives no length is left out; a use below
+    /// none and a reset before the epoch are not said, and a window left with nothing to say is not shown; and a
+    /// window of another limit is never shown, whatever Codex calls it.
     #[test]
-    fn a_window_of_codexs_limit_is_named_by_its_length() {
-        let snapshot = |minutes: Option<i64>| RateLimitSnapshot {
-            limit_id: Some(CODEX_LIMIT.to_owned()),
-            limit_name: None,
-            primary: Some(RateLimitWindow { used_percent: -3, window_duration_mins: minutes, resets_at: Some(-1) }),
-            secondary: None,
+    fn only_a_window_of_codexs_own_limit_is_shown_by_its_length_and_what_it_says() {
+        let window = |used: i64, minutes: Option<i64>, resets: i64| RateLimitWindow {
+            used_percent: Some(used),
+            window_duration_mins: minutes,
+            resets_at: Some(resets),
         };
-        let named: Vec<_> = [Some(10080), Some(300), Some(90), Some(0), None]
-            .into_iter()
-            .map(|minutes| {
-                limits(snapshot(minutes))
-                    .into_iter()
-                    .map(|limit| (limit.window, limit.used, limit.resets))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        let snapshot = |limit_id, primary| RateLimitSnapshot { limit_id, primary: Some(primary), secondary: None };
+        let own = |primary| snapshot(Some(LimitId::Codex), primary);
+        type Said = (u32, Option<u8>, Option<u64>);
+        let shown: Vec<Vec<Said>> = [
+            own(window(40, Some(10_080), 1_800_000_000)),
+            snapshot(None, window(40, Some(300), -1)),
+            own(window(-3, Some(90), 1_800_000_000)),
+            own(window(-3, Some(90), -1)),
+            own(window(40, Some(0), 1_800_000_000)),
+            own(window(40, None, 1_800_000_000)),
+            snapshot(Some(LimitId::Other), window(40, Some(300), 1_800_000_000)),
+        ]
+        .into_iter()
+        .map(|snapshot| {
+            let said = |limit: Limit| (limit.window().minutes.get(), limit.used().map(Used::percent), limit.resets());
+            limits(snapshot).into_iter().map(said).collect()
+        })
+        .collect();
 
-        let window = |name: &str| vec![(name.to_owned(), Some(0), None)];
-        assert_eq!(named, [window("7d"), window("5h"), window("90m"), vec![], vec![]]);
+        assert_eq!(
+            shown,
+            [
+                vec![(10_080, Some(40), Some(1_800_000_000))],
+                vec![(300, Some(40), None)],
+                vec![(90, None, Some(1_800_000_000))],
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+            ]
+        );
     }
 
     fn notification(method: &str, params: Value) -> Notification {

@@ -446,31 +446,27 @@ const SESSION_GAP: usize = 2;
 /// How often the session row says again how long ago the limits were heard, and how long until they reset.
 const AGES_EVERY: Duration = Duration::from_secs(30);
 
+/// The columns a model's name or a mode is cut to, so that the beginning of a long one, as a cloud provider's model
+/// identifier is, shows where the row has room for it.
+const SETTING_MOST: usize = 24;
+
 /// What the session row says, in `room` columns: on its left the `model` and the `mode`, and on its right the limits,
-/// as many as fit of the ways `said` to say them. Limits heard give way first by their reset times, then by every
-/// window but the most used, and then the model and then the mode give way, and then the report's age, so that the
-/// most used window is the last to go; words that say nothing is known of the limits give way before the model and
-/// the mode.
+/// as much as fits of what `said` says of them, in one order at every width, so that a narrower row never shows what a
+/// wider one did not: first the limits `said` has give way before the model, down to the first of those it keeps;
+/// then the model; then the mode; and then the rest of those kept, one by one.
 fn session<'a>(app: &App, model: &str, mode: &str, said: &'a Said, room: usize) -> (String, Option<&'a Form>) {
     let both = [model, mode].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
     let lefts = [both.as_str(), mode, ""];
-    let candidates: Vec<(&str, Option<&Form>)> = match said.forms.as_slice() {
-        [fuller @ .., aged, least] if said.heard => {
-            let fuller = fuller.iter().map(|form| (lefts[0], Some(form)));
-            let aged = lefts.iter().map(|left| (*left, Some(aged)));
-            fuller.chain(aged).chain([("", Some(least))]).collect()
-        }
-        _ => {
-            let forms: Vec<Option<&Form>> = said.forms.iter().map(Some).chain([None]).collect();
-            lefts.iter().flat_map(|left| forms.iter().map(move |form| (*left, *form))).collect()
-        }
-    };
+    let (kept, rest) = said.kept.split_first().map_or((None, &[][..]), |(kept, rest)| (Some(kept), rest));
+    let candidates = said.fuller.iter().map(|form| (lefts[0], Some(form)));
+    let candidates = candidates.chain(lefts.iter().map(|left| (*left, kept)));
+    let mut candidates = candidates.chain(rest.iter().map(|form| ("", Some(form))));
     let fits = |(left, form): &(&str, Option<&Form>)| {
         let right = form.map_or(0, |form| form.columns(app));
         let gap = if left.is_empty() || right == 0 { 0 } else { SESSION_GAP };
         columns(app, left) + gap + right <= room
     };
-    let (left, form) = candidates.into_iter().find(fits).unwrap_or(("", None));
+    let (left, form) = candidates.find(fits).unwrap_or(("", None));
     (left.to_owned(), form)
 }
 
@@ -621,9 +617,11 @@ impl Screen {
         let Shown::Thread(conversation) = &self.shown else { return false };
         let conversation = conversation.borrow();
         let thread = conversation.thread();
-        let shown = |part: &Option<String>| part.as_deref().map(|part| one_line(app, part)).unwrap_or_default();
+        let shown = |part: &Option<String>| {
+            part.as_deref().map(|part| cut_end(app, &one_line(app, part), SETTING_MOST)).unwrap_or_default()
+        };
         let (model, mode) = (shown(&thread.settings.model), shown(&thread.settings.mode));
-        let said = limits::said(app, &thread.limits, (self.now)(), &self.theme);
+        let said = limits::said(&thread.limits, (self.now)(), &self.theme);
         // The row's margins.
         let (left, right) = session(app, &model, &mode, &said, width.saturating_sub(2));
         let says = !left.is_empty() || right.is_some();
@@ -1136,10 +1134,12 @@ mod tests {
     use crate::conversation::ARM_AFTER;
     use crate::testing::*;
     use nullcode_protocol::{
-        Answer, Head, Heard, ItemId, ItemKind, Limit, Limits, NewWorktree, Question, Reply, Settings, ThreadEvent,
-        ThreadState,
+        Answer, Head, Heard, ItemId, ItemKind, Limit, Limits, Models, NewWorktree, Question, Reply, Settings,
+        ThreadEvent, ThreadState, Used, Window,
     };
     use opentui::testing::TestApp;
+    use std::collections::HashMap;
+    use std::num::NonZeroU32;
     use std::time::Duration;
 
     #[test]
@@ -2870,14 +2870,22 @@ mod tests {
         Settings { model: Some("claude-fable-5-2".to_owned()), mode: Some("accept edits".to_owned()) }
     }
 
-    /// A window heard a minute before [`EPOCH`], resetting `resets` seconds after it.
-    fn heard(window: &str, used: u8, resets: u64) -> Heard {
-        let limit = Limit { window: window.to_owned(), used: Some(used), resets: Some(EPOCH + resets) };
-        Heard { limit, heard: EPOCH - 60 }
+    const WEEK: u32 = 7 * 24 * 60;
+
+    /// A window `minutes` long, of the use of `models` alone if any, heard a minute before [`EPOCH`], resetting
+    /// `resets` seconds after it.
+    fn heard_of(minutes: u32, models: Option<Models>, used: Option<u8>, resets: Option<u64>) -> Heard {
+        let window = Window { minutes: NonZeroU32::new(minutes).unwrap(), models };
+        let used = used.map(|used| Used::try_from(used).unwrap());
+        Heard { limit: Limit::new(window, used, resets.map(|resets| EPOCH + resets)).unwrap(), heard: EPOCH - 60 }
+    }
+
+    fn heard(minutes: u32, used: u8, resets: u64) -> Heard {
+        heard_of(minutes, None, Some(used), Some(resets))
     }
 
     fn two_windows() -> Limits {
-        Limits::Heard { windows: vec![heard("5h", 12, 2 * 3600 + 900), heard("7d", 77, 5 * 86_400 + 3 * 3600)] }
+        Limits::Heard { windows: vec![heard(300, 12, 2 * 3600 + 900), heard(WEEK, 77, 5 * 86_400 + 3 * 3600)] }
     }
 
     /// The session row of `thread` at each of `widths`, or what shows under the bar where it gives way.
@@ -2923,15 +2931,11 @@ mod tests {
         let no_source = in_session(claude_settings(), Limits::NoSource);
         let unsaid = in_session(Settings::default(), Limits::NotYetKnown);
 
-        let expected = [
-            "claude-fable-5-2 · accept edits limits: not yet known",
-            "claude-fable-5-2 · accept edits limits: unknown",
-            "claude-fable-5-2 · accept edits",
-        ];
-        assert_eq!(session_rows(&unknown, &[60, 50, 40]), expected);
-        let no_source_rows = ["claude-fable-5-2 · accept edits limits: no source", expected[2]];
+        let expected = ["claude-fable-5-2 · accept edits limits: not yet known", "claude-fable-5-2 · accept edits"];
+        assert_eq!(session_rows(&unknown, &[60, 50]), expected);
+        let no_source_rows = ["claude-fable-5-2 · accept edits limits: no source", expected[1]];
         assert_eq!(session_rows(&no_source, &[60, 50]), no_source_rows);
-        assert_eq!(session_rows(&unsaid, &[60, 22]), ["limits: not yet known", "limits: unknown"]);
+        assert_eq!(session_rows(&unsaid, &[60, 23]), ["limits: not yet known", "limits: not yet known"]);
         let (app, _) = showing(60, 10, unsaid);
         let row = settled(&app).lines().nth(1).unwrap().to_owned();
         // The row's margin.
@@ -2942,7 +2946,7 @@ mod tests {
     /// reset, what was heard of it no longer holds, and it says so.
     #[test]
     fn a_limit_says_how_old_it_is_once_that_matters_and_its_reset_draws_nearer_as_time_passes() {
-        let limits = Limits::Heard { windows: vec![heard("5h", 12, 2 * 3600 + 900)] };
+        let limits = Limits::Heard { windows: vec![heard(300, 12, 2 * 3600 + 900)] };
         let (app, _) = showing(100, 10, in_session(claude_settings(), limits));
         let mut shown = Vec::new();
         for later in [0, 20 * 60, 2 * 3600 + 900] {
@@ -2964,7 +2968,7 @@ mod tests {
     /// age would seem to hold now, and gives way only before the most used window itself would.
     #[test]
     fn a_limits_age_gives_way_after_the_model_and_the_mode_and_before_the_window() {
-        let thread = in_session(claude_settings(), Limits::Heard { windows: vec![heard("5h", 12, 2 * 3600 + 900)] });
+        let thread = in_session(claude_settings(), Limits::Heard { windows: vec![heard(300, 12, 2 * 3600 + 900)] });
         set_now(EPOCH + 20 * 60);
 
         let shown = session_rows(&thread, &[60, 40, 20, 10]);
@@ -2977,6 +2981,81 @@ mod tests {
             "5h 12%",
         ];
         assert_eq!(shown, expected);
+    }
+
+    /// The words of a session row, each as often as it shows, as the row's separators and commas aside.
+    fn words(row: &str) -> HashMap<String, usize> {
+        let mut words = HashMap::new();
+        for word in row.split_whitespace().map(|word| word.trim_end_matches(',')).filter(|word| *word != "·") {
+            *words.entry(word.to_owned()).or_insert(0) += 1;
+        }
+        words
+    }
+
+    /// A narrower row never shows anything a wider one did not, in any state of what is known, from a terminal wider
+    /// than it needs to one column: each part of it gives way once, and never comes back; and a model's name or a
+    /// mode too long for the row is cut, so its beginning shows where there is room for it.
+    #[test]
+    fn the_session_row_gives_way_in_one_order_and_nothing_it_gave_up_comes_back() {
+        let long = Settings {
+            model: Some("us.anthropic.claude-opus-4-5-20251101-v1:0".to_owned()),
+            mode: Some("on-request, workspace-write, network".to_owned()),
+        };
+        let mode_only = Settings { model: None, mode: Some("accept edits".to_owned()) };
+        let three = || {
+            let windows = vec![
+                heard(300, 40, 2 * 3600),
+                heard_of(WEEK, None, None, Some(5 * 86_400)),
+                heard_of(WEEK, Some(Models::Opus), Some(80), Some(3 * 86_400)),
+            ];
+            Limits::Heard { windows }
+        };
+        let reset_only = Limits::Heard { windows: vec![heard_of(300, None, None, Some(3 * 3600))] };
+        let passed = Limits::Heard { windows: vec![heard(300, 90, 0), heard(WEEK, 30, 4 * 86_400)] };
+        let states = [
+            (claude_settings(), two_windows(), 0),
+            (claude_settings(), two_windows(), 20 * 60),
+            (claude_settings(), three(), 0),
+            (Settings::default(), three(), 0),
+            (mode_only, reset_only.clone(), 0),
+            (claude_settings(), passed, 60),
+            (long.clone(), two_windows(), 0),
+            (long.clone(), Limits::NotYetKnown, 0),
+            (claude_settings(), Limits::NotYetKnown, 0),
+            (claude_settings(), Limits::NoSource, 0),
+            (Settings::default(), Limits::NoSource, 0),
+            (Settings::default(), reset_only, 0),
+        ];
+        for (settings, limits, later) in states {
+            // With nothing in the conversation, the row under the bar is blank once the session row gives way whole.
+            let thread =
+                Thread { settings: settings.clone(), limits: limits.clone(), ..Thread::new(THREAD, "claude", "/") };
+            let (app, _) = showing(120, 10, thread);
+            set_now(EPOCH + later);
+            let mut wider: Option<(u16, String)> = None;
+            for width in (1..=120).rev() {
+                app.resize(width, 10);
+                let row = settled(&app).lines().nth(1).unwrap_or_default().to_owned();
+                if let Some((was, wider)) = &wider {
+                    let (now, before) = (words(&row), words(wider));
+                    let back: Vec<_> = now.iter().filter(|(word, count)| before.get(*word) < Some(count)).collect();
+                    assert!(
+                        back.is_empty(),
+                        "{settings:?} {limits:?}: {back:?} came back at {width} columns: {row:?}, at {was}: {wider:?}"
+                    );
+                }
+                wider = Some((width, row));
+            }
+            set_now(EPOCH);
+        }
+
+        let rows = session_rows(&in_session(Settings::default(), three()), &[25]);
+        assert_eq!(rows, ["5h 40% · 7d Opus 80%"], "a window that says only when it resets held the uses back");
+        let rows = session_rows(&in_session(long, two_windows()), &[100]);
+        assert_eq!(
+            rows,
+            ["us.anthropic.claude-opu… · on-request, workspace-w… 5h 12%, resets in 2h · 7d 77%, resets in 5d"]
+        );
     }
 
     /// The session row is the thread's, so the list covers it with the rest of the page; and on a terminal too short
