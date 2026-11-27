@@ -1,7 +1,8 @@
 //! The user's own `git`, which the daemon runs to learn where a thread's folder stands and to make a worktree for a
 //! thread. It is found on the daemon's `PATH` and runs as the user's own tool would: in the daemon's environment, but
 //! for the variables that would name another repository than the folder's, with its arguments passed as a list and
-//! never through a shell. What `git` prints is content: it reaches the user in a refusal and nowhere else, never the
+//! never through a shell. Settings given to Git in that environment are the user's own, as his settings file is, and
+//! are kept, whatever a `git` is run for. What `git` prints is content: it reaches the user in a refusal and nowhere else, never the
 //! daemon's log.
 //!
 //! What Git may do for Null Code:
@@ -63,15 +64,16 @@ const BRANCHES: &str = "nullcode-";
 /// The longest, in bytes, of a name the daemon gives a folder it makes for a worktree, well within any system's.
 const FOLDER_NAME_LIMIT: usize = 64;
 
-/// The variables of Git's environment that are local to a repository, as `git rev-parse --local-env-vars` lists
-/// them: which repository Git acts on and how it reads it. Each is taken out of the environment of every `git` the
-/// daemon runs, so that the repository is always the one the thread's folder is in, even for a daemon started where
-/// they are set, as inside a Git hook. The user's own settings for Git are kept.
-const LOCAL_VARIABLES: [&str; 15] = [
+/// Of the variables `git rev-parse --local-env-vars` lists as local to a repository, those that say which repository
+/// Git acts on and how it reads it. Each is taken out of the environment of every `git` the daemon runs, so that the
+/// repository is always the one the thread's folder is in, even for a daemon started where they are set, as inside a
+/// Git hook. The two others it lists, `GIT_CONFIG_COUNT` and `GIT_CONFIG_PARAMETERS`, hold settings given in the
+/// environment, as `-c` does and as a shell the daemon was started in may: the user's own, as his settings file is,
+/// and so kept for every `git`, whatever it is run for, the daemon's own settings outranking them as they do his
+/// file's.
+const REPOSITORY_VARIABLES: [&str; 13] = [
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_CONFIG",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
     "GIT_OBJECT_DIRECTORY",
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -85,8 +87,8 @@ const LOCAL_VARIABLES: [&str; 15] = [
     "GIT_COMMON_DIR",
 ];
 
-/// Settings every `git` the daemon runs is given on its command line, where they outrank the user's and the
-/// repository's, and which reach every `git` it starts in turn, as a hook's.
+/// Settings every `git` the daemon runs is given on its command line, where they outrank the repository's and the
+/// user's, those given in the environment among them, and which reach every `git` it starts in turn, as a hook's.
 const SETTINGS: [&str; 3] = [
     // Git's fsmonitor, a command or a daemon of Git's own, which would go on watching the worktree.
     "core.fsmonitor=false",
@@ -577,9 +579,25 @@ impl Git {
         Ok(Ran { code: output.status.code(), stdout: text(output.stdout), stderr: text(output.stderr) })
     }
 
-    /// `git`, to run in `folder` for `purpose` with `args`, in the daemon's environment but for the variables local
-    /// to a repository, and as this module says Git may run for Null Code.
+    /// `git`, to run in `folder` for `purpose` with `args`, in the daemon's environment but for the variables that
+    /// name a repository, and as this module says Git may run for Null Code.
     fn command(&self, folder: &Path, purpose: Purpose, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Command {
+        self.command_given(folder, purpose, &[], args)
+    }
+
+    /// `git`, as [`command`](Self::command) makes it, given `settings` of the caller's own besides, each a name and a
+    /// value, which outrank every other of the same name but the daemon's own [`SETTINGS`], and leave all others as
+    /// they are, the user's given in the environment among them. Each is given on the command line, which is read
+    /// after every other way Git takes settings, with its value in the environment, so that its name may hold `=`, as
+    /// a filter's may. A caller that sets `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS` itself drops the user's
+    /// settings given there, and is outranked by those it does not drop.
+    fn command_given(
+        &self,
+        folder: &Path,
+        purpose: Purpose,
+        settings: &[(&OsStr, &OsStr)],
+        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    ) -> Command {
         let reads = matches!(purpose, Purpose::Read | Purpose::Find(_));
         let mut command = Command::new("git");
         if let Some(environment) = &self.environment {
@@ -589,6 +607,12 @@ impl Git {
         command.current_dir(folder);
         if reads {
             command.arg("--no-pager");
+        }
+        for (number, (name, value)) in settings.iter().enumerate() {
+            let variable = format!("NULLCODE_GIT_SETTING_{number}");
+            let mut given = OsString::from("--config-env=");
+            given.extend([name, OsStr::new("="), OsStr::new(&variable)]);
+            command.arg(given).env(variable, value);
         }
         for setting in SETTINGS {
             command.arg("-c").arg(setting);
@@ -602,7 +626,7 @@ impl Git {
         }
         command.args(args);
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        for variable in LOCAL_VARIABLES {
+        for variable in REPOSITORY_VARIABLES {
             command.env_remove(variable);
         }
         command.envs(ENVIRONMENT);
@@ -827,10 +851,11 @@ mod tests {
         assert_eq!(repository_name("/.git"), "repository");
     }
 
-    /// The variables taken out of `git`'s environment are the ones Git itself lists as local to a repository, so a
-    /// Git that lists another fails this, rather than the daemon's leaving it in.
+    /// The variables Git itself lists as local to a repository are each either taken out of `git`'s environment or
+    /// kept as the user's settings, so a Git that lists another fails this, rather than the daemon's leaving it in
+    /// unweighed.
     #[tokio::test]
-    async fn the_variables_taken_out_of_gits_environment_are_those_git_lists_as_local_to_a_repository() {
+    async fn each_variable_git_lists_as_local_to_a_repository_is_taken_out_or_kept_as_the_users_settings() {
         let directory = TestDirectory::new();
         std::fs::create_dir_all(&directory.0).unwrap();
 
@@ -838,10 +863,14 @@ mod tests {
             Git::with_settings("/dev/null").run(&directory.0, Purpose::Read, ["rev-parse", "--local-env-vars"]).await;
 
         let mut listed: Vec<String> = listed.unwrap().stdout.lines().map(str::to_owned).collect();
-        let mut taken = LOCAL_VARIABLES.map(str::to_owned).to_vec();
+        let mut weighed: Vec<String> = REPOSITORY_VARIABLES
+            .iter()
+            .chain(&["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"])
+            .map(|&name| name.into())
+            .collect();
         listed.sort();
-        taken.sort();
-        assert_eq!(taken, listed);
+        weighed.sort();
+        assert_eq!(weighed, listed);
     }
 
     /// Every `git` the daemon runs is told never to ask anything and to start nothing in the background. One of the
@@ -849,9 +878,10 @@ mod tests {
     /// to reach no remote, in place of what the daemon's environment says of it; one on the way to making the worktree
     /// the user asked for is told nothing of what it may reach, which is the user's to say. A read, and finding what a
     /// worktree is to be made from, are also told to run no hook and no pager and to take no optional lock, and taking
-    /// away what a start made to run no hook. Of the daemon's environment each is given all but the variables local
-    /// to a repository: nothing else is taken out, so the user's own settings for Git, such as who they are, the
-    /// transports they allow it, or a trace, are kept, but for those the daemon replaces.
+    /// away what a start made to run no hook. Of the daemon's environment each is given all but the variables that
+    /// name a repository: nothing else is taken out, so the user's own settings for Git, such as who they are, the
+    /// transports they allow it, settings given in the environment, or a trace, are kept, but for those the daemon
+    /// replaces.
     #[test]
     fn git_never_asks_or_starts_anything_a_read_runs_nothing_and_only_a_making_may_reach_a_remote() {
         let all = ["-c", "core.fsmonitor=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0"];
@@ -877,7 +907,7 @@ mod tests {
                 command.get_envs().filter(|(_, value)| value.is_none()).map(|(name, _)| name).collect();
             let mut changed: Vec<(&OsStr, &OsStr)> =
                 command.get_envs().filter_map(|(name, value)| Some((name, value?))).collect();
-            let mut local: Vec<&OsStr> = LOCAL_VARIABLES.iter().map(OsStr::new).collect();
+            let mut local: Vec<&OsStr> = REPOSITORY_VARIABLES.iter().map(OsStr::new).collect();
             let mut set: Vec<(&OsStr, &OsStr)> =
                 set.iter().map(|(name, value)| (OsStr::new(*name), OsStr::new(*value))).collect();
             taken.sort();
@@ -1148,6 +1178,115 @@ mod tests {
         assert!(reason.contains("terminal prompts disabled"), "{reason}");
         assert_eq!(std::fs::read_to_string(&asked).ok(), None, "a program was run to ask");
         nothing_left(&partial, &worktrees);
+    }
+
+    /// A clone named `name` in `beside` of `origin`, made without the contents of any file and with none checked out,
+    /// so that a checkout has Git fetch them, from a remote that marks in `asked` that it was asked and then answers.
+    fn partial_clone(beside: &Path, origin: &Path, name: &str, asked: &Path) -> PathBuf {
+        let url = format!("file://{}", origin.display());
+        git(beside, &["clone", "--quiet", "--filter=blob:none", "--no-checkout", &url, name]);
+        let clone = beside.join(name);
+        let answers = beside.join(format!("{name}-answers.sh"));
+        let script = format!("#!/bin/sh\necho {name} >> '{}'\nexec git-upload-pack \"$@\"\n", asked.display());
+        std::fs::write(&answers, script).unwrap();
+        std::fs::set_permissions(&answers, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        git(&clone, &["config", "remote.origin.uploadpack", answers.to_str().unwrap()]);
+        clone
+    }
+
+    /// The settings the user gives Git in the environment, in either of the two ways Git reads them, are the user's
+    /// own, as his settings file is: a making the user asked for honours them, as his own `git worktree add` would,
+    /// so where they forbid the transport a partial clone's remote is reached by, it gets no worktree, in Git's words,
+    /// and the remote is never asked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_making_honours_the_settings_the_user_gives_git_in_the_environment() {
+        let directory = TestDirectory::new();
+        let beside = &directory.0;
+        let (origin, asked) = (origin(beside, "origin"), beside.join("asked"));
+        let forbidding = [
+            [("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "protocol.file.allow"), ("GIT_CONFIG_VALUE_0", "never")]
+                .to_vec(),
+            [("GIT_CONFIG_PARAMETERS", "'protocol.file.allow'='never'")].to_vec(),
+        ];
+        for (number, given) in forbidding.iter().enumerate() {
+            let partial = partial_clone(beside, &origin, &format!("partial-{number}"), &asked);
+            let given: Vec<(&str, &OsStr)> = given.iter().map(|(name, value)| (*name, OsStr::new(value))).collect();
+            let worktrees = beside.join("worktrees");
+
+            let made = Git::with_settings("/dev/null").given(&given).make_worktree(&partial, None, &worktrees).await;
+
+            let reason = made.err().expect("the worktree was made");
+            assert!(reason.starts_with("Git would not make the worktree: "), "{reason}");
+            assert!(reason.contains("transport 'file' not allowed"), "{reason}");
+            nothing_left(&partial, &worktrees);
+        }
+        assert_eq!(std::fs::read_to_string(&asked).ok(), None, "a remote was asked");
+    }
+
+    /// The daemon's own settings for a `git` of its own doing outrank the user's given in the environment, in either
+    /// of the two ways Git reads them, as they do his settings file: one that takes away a branch runs no hook the
+    /// user's settings name, and one that reads where a folder stands reaches no remote, whatever transports they
+    /// allow.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_daemons_own_settings_outrank_the_users_given_in_the_environment() {
+        let directory = TestDirectory::new();
+        let beside = &directory.0;
+        let (asked, ran) = (beside.join("asked"), beside.join("ran"));
+        let partial = partial_clone(beside, &origin(beside, "origin"), "partial", &asked);
+        git(&partial, &["branch", "taken"]);
+        let hooks = beside.join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("reference-transaction");
+        std::fs::write(&hook, format!("#!/bin/sh\necho hook >> '{}'\n", ran.display())).unwrap();
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let hooks = hooks.to_str().unwrap();
+        let counted = [
+            ("GIT_CONFIG_COUNT", "2"),
+            ("GIT_CONFIG_KEY_0", "core.hooksPath"),
+            ("GIT_CONFIG_VALUE_0", hooks),
+            ("GIT_CONFIG_KEY_1", "protocol.allow"),
+            ("GIT_CONFIG_VALUE_1", "always"),
+        ];
+        let listed = format!("'core.hooksPath'='{hooks}' 'protocol.allow'='always'");
+        for given in [counted.to_vec(), [("GIT_CONFIG_PARAMETERS", listed.as_str())].to_vec()] {
+            let given: Vec<(&str, &OsStr)> = given.iter().map(|(name, value)| (*name, OsStr::new(value))).collect();
+            let git_runs = Git::with_settings("/dev/null").given(&given);
+
+            let read = git_runs.run(&partial, Purpose::Read, ["cat-file", "-p", "HEAD:README.md"]).await.unwrap();
+            let taken = git_runs.run(&partial, Purpose::Undo, ["update-ref", "-d", "refs/heads/taken"]).await;
+            git(&partial, &["branch", "taken"]);
+
+            assert_ne!(read.code, Some(0), "the read had what the clone lacks");
+            assert_eq!(taken.unwrap().code, Some(0));
+        }
+        assert_eq!(std::fs::read_to_string(&asked).ok(), None, "the remote was asked");
+        assert_eq!(std::fs::read_to_string(&ran).ok(), None, "a hook ran");
+    }
+
+    /// A caller's own settings outrank the user's of the same name given in the environment, in either way Git reads
+    /// them, and drop none of his others, though a name holds `=`, as a filter's may.
+    #[tokio::test]
+    async fn a_callers_own_settings_outrank_the_users_given_in_the_environment_and_drop_none_of_his_others() {
+        let directory = TestDirectory::new();
+        let repository = origin(&directory.0, "project");
+        let given = [
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "user.counted"),
+            ("GIT_CONFIG_VALUE_0", "kept"),
+            ("GIT_CONFIG_PARAMETERS", "'filter.a=b.clean'='theirs' 'user.listed'='kept'"),
+        ];
+        let given: Vec<(&str, &OsStr)> = given.iter().map(|(name, value)| (*name, OsStr::new(value))).collect();
+        let git_runs = Git::with_settings("/dev/null").given(&given);
+        let own = [(OsStr::new("filter.a=b.clean"), OsStr::new("ours"))];
+
+        let mut values = Vec::new();
+        for name in ["filter.a=b.clean", "user.counted", "user.listed"] {
+            let mut command = git_runs.command_given(&repository, Purpose::Read, &own, ["config", "--get", name]);
+            let read = command.output().await.unwrap();
+            values.push(String::from_utf8(read.stdout).unwrap());
+        }
+
+        assert_eq!(values, ["ours\n", "kept\n", "kept\n"]);
     }
 
     /// No `git` of a making is started once the making's deadline has passed: not even looked for.
