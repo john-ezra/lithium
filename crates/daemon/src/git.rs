@@ -32,7 +32,8 @@
 //!   when it ends, as of a hook's, is ended as an adapter's process group is, and so is everything in it when the
 //!   daemon stops, which then takes away whatever a start it cut off had made. A `git` is done once its session has
 //!   ended, or been given up on, with what it wrote by then, whatever still holds its output open, as a program it
-//!   started that left the session, or one that outlived being killed.
+//!   started that left the session, or one that outlived being killed. Of what it prints the daemon reads only so
+//!   much, as [`PRINTED`] says, and ends it past that; of what it says, it keeps the last [`SAID`].
 //! - Making a worktree is a checkout, which runs the hooks and filters the user or the repository set up for one, as
 //!   the user's own `git worktree add` does; only that does.
 //! - A start that does not finish takes away what it made, within [`UNDO_LIMIT`], and only that, as it knew it before
@@ -46,7 +47,7 @@
 //!   and no filter, since neither command it runs converts a file's contents; it takes no lock it can do without, so
 //!   it never writes the index; and a read that does not end in [`READ_LIMIT`] is ended.
 
-use crate::child::group::Groups;
+use crate::child::group::{Groups, Kept};
 use crate::store::Worktree;
 use nullcode_protocol::Head;
 use std::collections::HashMap;
@@ -147,6 +148,19 @@ const MAKING_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// lock on the repository's packed branches included, and short enough that a taking away cut off by the daemon's
 /// stopping ends well within the time the daemon has to stop.
 const UNDO_LIMIT: Duration = Duration::from_secs(3);
+
+/// The most the daemon reads of what a `git` prints, but for the list of a repository's branches: a value, as a path,
+/// a branch's name, or a commit, or a folder's one entry in a commit, or nothing, which each is far shorter than. A
+/// `git` that prints more, as a hook may in a checkout, is ended and refused.
+const PRINTED: usize = 64 * 1024;
+
+/// The most the daemon reads of the list of a repository's branches: some ten times the list of twenty-five thousand,
+/// which is a megabyte and a half.
+const BRANCHES_PRINTED: usize = 16 * 1024 * 1024;
+
+/// The most the daemon keeps of what a `git` says, its last lines, which are what it failed with: far more than Git
+/// says of any failure, and little enough that a hook that says much more holds only that much of the daemon.
+const SAID: usize = 64 * 1024;
 
 /// Each `git` as the log names it, should its group outlive being ended.
 const NAMED: &str = "a git the daemon ran";
@@ -356,12 +370,12 @@ impl Git {
     /// repository, or when `git` cannot say, as when it is not installed or its settings cannot be read.
     pub(crate) async fn head(&self, folder: &Path) -> Option<Head> {
         let _reading = self.reading.acquire().await.expect("the reads are never closed");
-        let on = self.run(folder, Purpose::Read, ["symbolic-ref", "--quiet", "--short", "HEAD"]).await.ok()?;
+        let on = self.run(folder, Purpose::Read, PRINTED, ["symbolic-ref", "--quiet", "--short", "HEAD"]).await.ok()?;
         match on.code {
             Some(0) => Some(Head::Branch(on.value().to_owned())),
             // Not a branch: a commit.
             Some(1) => {
-                let at = self.run(folder, Purpose::Read, ["rev-parse", "--short", "HEAD"]).await.ok()?;
+                let at = self.run(folder, Purpose::Read, PRINTED, ["rev-parse", "--short", "HEAD"]).await.ok()?;
                 (at.code == Some(0)).then(|| Head::Detached(at.value().to_owned()))
             }
             _ => None,
@@ -398,7 +412,7 @@ impl Git {
             ));
         };
         let branches = ["for-each-ref", "--format=%(refname)", "refs/heads/"];
-        let branches = self.run(folder, Purpose::Find(until), branches).await?;
+        let branches = self.run(folder, Purpose::Find(until), BRANCHES_PRINTED, branches).await?;
         let branches = branches.succeeded("Git cannot list the repository's branches")?;
         // A branch's name holds no line break, which Git refuses in one.
         let branches: Vec<&str> = branches.stdout.lines().filter_map(|line| line.strip_prefix("refs/heads/")).collect();
@@ -448,9 +462,9 @@ impl Git {
         until: Instant,
     ) -> Result<(), String> {
         let branched = ["branch", made.branch.as_str(), made.commit.as_str()];
-        self.run(folder, Purpose::Make(until), branched).await?.succeeded("Git would not make the branch")?;
+        self.run(folder, Purpose::Make(until), PRINTED, branched).await?.succeeded("Git would not make the branch")?;
         let added = ["worktree", "add", "--quiet", worktree.path.as_str(), worktree.branch.as_str()];
-        self.run(folder, Purpose::Make(until), added).await?.succeeded("Git would not make the worktree")?;
+        self.run(folder, Purpose::Make(until), PRINTED, added).await?.succeeded("Git would not make the worktree")?;
         let within =
             std::fs::canonicalize(working).is_ok_and(|real| real.starts_with(&made.directory) && real.is_dir());
         if within { Ok(()) } else { Err(format!("{prefix} is no folder of the worktree once it is made")) }
@@ -521,13 +535,17 @@ impl Git {
     async fn take_branch(&self, made: &Making, may: bool, until: Instant) -> Option<String> {
         let (reference, repository) = (format!("refs/heads/{}", made.branch), made.repository.as_path());
         if may {
-            let deleted =
-                self.run(repository, Purpose::Undo(until), ["update-ref", "-d", &reference, &made.commit]).await;
+            let deleted = self
+                .run(repository, Purpose::Undo(until), PRINTED, ["update-ref", "-d", &reference, &made.commit])
+                .await;
             if deleted.is_ok_and(|deleted| deleted.code == Some(0)) {
                 return None;
             }
         }
-        match self.run(repository, Purpose::Undo(until), ["rev-parse", "--verify", "--quiet", &reference]).await {
+        match self
+            .run(repository, Purpose::Undo(until), PRINTED, ["rev-parse", "--verify", "--quiet", &reference])
+            .await
+        {
             // No such branch: Git never made it.
             Ok(at) if at.code == Some(1) => None,
             Ok(at) if at.code == Some(0) && at.value() != made.commit => {
@@ -543,16 +561,16 @@ impl Git {
         let finding = Purpose::Find(until);
         // Each asked on its own, so that a path with a line break in it is read whole.
         let repository = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
-        let repository = self.run(folder, finding, repository).await?;
+        let repository = self.run(folder, finding, PRINTED, repository).await?;
         let repository = repository.succeeded("Git cannot find the folder's repository")?.value().to_owned();
         // A Git before 2.31, which knows no `--path-format`, says it back rather than a path.
         if !Path::new(&repository).is_absolute() {
             return Err("the daemon needs Git 2.31 or later to make a worktree".to_owned());
         }
-        let prefix = self.run(folder, finding, ["rev-parse", "--show-prefix"]).await?;
+        let prefix = self.run(folder, finding, PRINTED, ["rev-parse", "--show-prefix"]).await?;
         let prefix =
             prefix.succeeded("Git cannot find the folder's repository")?.value().trim_end_matches('/').to_owned();
-        let commit = self.run(folder, finding, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).await?;
+        let commit = self.run(folder, finding, PRINTED, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).await?;
         let commit = match commit.code {
             Some(0) => commit.value().to_owned(),
             Some(1) => {
@@ -564,7 +582,7 @@ impl Git {
             // The folder's entry in the commit, named from the top and taken as written, which says nothing of a
             // folder the commit does not have and fails only where Git cannot read the commit's folders.
             let listed = ["ls-tree", "--full-tree", "-z", &commit, "--", &format!(":(literal){prefix}")];
-            let listed = self.run(folder, finding, listed).await?;
+            let listed = self.run(folder, finding, PRINTED, listed).await?;
             let cannot = format!("{prefix} cannot be read in the commit the worktree would start from");
             let listed = listed.succeeded(&cannot)?;
             // Each entry is its mode, type, and object, then a tab and its path, and ends in a nul.
@@ -584,7 +602,7 @@ impl Git {
         if branch == "@" {
             return Err("Git reads @ as the commit the folder is at, so it cannot name a branch".to_owned());
         }
-        let named = self.run(folder, Purpose::Find(until), ["check-ref-format", "--branch", branch]).await?;
+        let named = self.run(folder, Purpose::Find(until), PRINTED, ["check-ref-format", "--branch", branch]).await?;
         let named = named.succeeded(&format!("Git would not name a branch {branch}"))?;
         // Git reads a name such as `@{-1}` as another branch's.
         if named.value() != branch {
@@ -597,11 +615,13 @@ impl Git {
     }
 
     /// Runs `git` in `folder` for `purpose` with `args`, in a session of its own, to its end and the end of its
-    /// session, with what it wrote by then. The error says, for the user, why it could not run.
+    /// session, with what it wrote by then, of which it reads no more than `printed` bytes of what it prints and the
+    /// last [`SAID`] of what it says. The error says, for the user, why it could not run, or why it was ended.
     async fn run(
         &self,
         folder: &Path,
         purpose: Purpose,
+        printed: usize,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     ) -> Result<Ran, String> {
         let groups = if matches!(purpose, Purpose::Undo(_)) { &self.undoing } else { &self.groups };
@@ -624,29 +644,28 @@ impl Git {
             ),
         };
         let deadline = match purpose {
-            Purpose::Read => Some(Instant::now() + READ_LIMIT),
-            Purpose::Find(until) | Purpose::Make(until) => Some(until),
-            Purpose::Undo(until) => Some(until),
+            Purpose::Read => Instant::now() + READ_LIMIT,
+            Purpose::Find(until) | Purpose::Make(until) | Purpose::Undo(until) => until,
         };
-        if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+        if deadline <= Instant::now() {
             return Err(overran());
         }
         let child = groups.start_session(NAMED, &mut self.command(folder, purpose, args)).map_err(cannot)?;
         let ended = AtomicBool::new(false);
         let limit = async {
-            match deadline {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
-                None => std::future::pending().await,
-            }
+            tokio::time::sleep_until(deadline).await;
             ended.store(true, Ordering::Relaxed);
         };
-        let output = groups.clone().output_when(child, limit).await;
+        let written = groups.clone().output_when(child, limit, Kept { stdout: printed, stderr: SAID }).await;
         if ended.load(Ordering::Relaxed) {
             return Err(overran());
         }
-        let output = output.map_err(cannot)?;
+        let written = written.map_err(cannot)?;
+        if written.cut {
+            return Err("Git printed more than the daemon reads of it, so the daemon ended it".to_owned());
+        }
         let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
-        Ok(Ran { code: output.status.code(), stdout: text(output.stdout), stderr: text(output.stderr) })
+        Ok(Ran { code: written.status.code(), stdout: text(written.stdout), stderr: text(written.stderr) })
     }
 
     /// `git`, to run in `folder` for `purpose` with `args`, in the daemon's environment but for the variables that
@@ -967,8 +986,9 @@ mod tests {
         std::fs::create_dir_all(&directory.0).unwrap();
         let users = ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE"];
 
-        let listed =
-            Git::with_settings("/dev/null").run(&directory.0, Purpose::Read, ["rev-parse", "--local-env-vars"]).await;
+        let listed = Git::with_settings("/dev/null")
+            .run(&directory.0, Purpose::Read, PRINTED, ["rev-parse", "--local-env-vars"])
+            .await;
 
         let listed = listed.unwrap();
         let unweighed: Vec<&str> = listed
@@ -1134,7 +1154,7 @@ mod tests {
         let alias = format!("alias.hold=!{}", holds.display());
         let git_runs = Git::with_settings("/dev/null");
 
-        let ran = git_runs.run(&folder, Purpose::Read, ["-c", &alias, "hold"]);
+        let ran = git_runs.run(&folder, Purpose::Read, PRINTED, ["-c", &alias, "hold"]);
         let ran = tokio::time::timeout(Duration::from_secs(60), ran).await;
 
         let left: libc::pid_t = std::fs::read_to_string(&held).unwrap().parse().unwrap();
@@ -1403,9 +1423,10 @@ mod tests {
             let given: Vec<(&str, &OsStr)> = given.iter().map(|(name, value)| (*name, OsStr::new(value))).collect();
             let git_runs = Git::with_settings("/dev/null").given(&given);
 
-            let read = git_runs.run(&partial, Purpose::Read, ["cat-file", "-p", "HEAD:README.md"]).await.unwrap();
+            let read =
+                git_runs.run(&partial, Purpose::Read, PRINTED, ["cat-file", "-p", "HEAD:README.md"]).await.unwrap();
             let undoing = Purpose::Undo(Instant::now() + UNDO_LIMIT);
-            let taken = git_runs.run(&partial, undoing, ["update-ref", "-d", "refs/heads/taken"]).await;
+            let taken = git_runs.run(&partial, undoing, PRINTED, ["update-ref", "-d", "refs/heads/taken"]).await;
             git(&partial, &["branch", "taken"]);
 
             assert_ne!(read.code, Some(0), "the read had what the clone lacks");
@@ -1633,6 +1654,21 @@ mod tests {
         assert!(untraced.is_some_and(|refused| refused.starts_with("Git cannot find the folder's repository: ")));
     }
 
+    /// A `git` that prints more than the daemon reads of its answer is ended and refused, saying so, rather than
+    /// answering with what it printed first, which would read as a whole answer.
+    #[tokio::test]
+    async fn a_git_that_prints_more_than_the_daemon_reads_is_ended_and_refused() {
+        let directory = TestDirectory::new();
+        std::fs::create_dir_all(&directory.0).unwrap();
+        let prints = format!("alias.prints=!head -c {} /dev/zero", 4 * 1024 * 1024);
+
+        let ran =
+            Git::with_settings("/dev/null").run(&directory.0, Purpose::Read, PRINTED, ["-c", &prints, "prints"]).await;
+
+        let said = "Git printed more than the daemon reads of it, so the daemon ended it";
+        assert_eq!(ran.err().as_deref(), Some(said));
+    }
+
     /// Taking away what a start made is held to a limit of its own: a `git` of it that waits, as on settings the user
     /// keeps in a named pipe no one writes to, is ended at the limit, and the start says what is left of what it made.
     #[tokio::test]
@@ -1689,7 +1725,7 @@ mod tests {
         let passed = Instant::now();
 
         for purpose in [Purpose::Find(passed), Purpose::Make(passed)] {
-            let ran = git_runs.run(&directory.0.join("not there"), purpose, ["status"]).await;
+            let ran = git_runs.run(&directory.0.join("not there"), purpose, PRINTED, ["status"]).await;
 
             let said = "Git had not made the worktree after 10 minutes, so the daemon stopped making it";
             assert_eq!(ran.err().as_deref(), Some(said), "{purpose:?}");

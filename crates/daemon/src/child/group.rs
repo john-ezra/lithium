@@ -11,14 +11,15 @@
 //!
 //! A program run to its end, as each `git` is, has what it writes read until its group's ending returns, and then
 //! only what is in its pipes at that moment, which is all its group wrote. Its pipes are never waited on to close: a
-//! process that left the group, or one that outlived being killed, may hold them open for ever.
+//! process that left the group, or one that outlived being killed, may hold them open for ever. Of what it writes no
+//! more is kept than its caller says, so that a program that writes without end holds only that much of the daemon.
 
 use nullcode_protocol::ThreadId;
 use std::collections::HashMap;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::pin::pin;
-use std::process::{ExitStatus, Output};
+use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -37,6 +38,24 @@ const KILLED_WITHIN: Duration = Duration::from_secs(2);
 /// The most a pipe holds unread, of any a program can make without the system's leave: all a group wrote that is
 /// still to be read once it has ended fits in it, and whatever more there is, something still running wrote.
 const PIPE_HOLDS: usize = 1 << 20;
+
+/// How much of what a program run to its end writes is kept: the first `stdout` bytes of what it prints, past which
+/// its group is ended, as what is read of it then is not all of it; and the last `stderr` bytes of what it says, from
+/// the start of a line, however much it says before, since what it says last is what it failed with.
+#[derive(Clone, Copy)]
+pub(crate) struct Kept {
+    pub(crate) stdout: usize,
+    pub(crate) stderr: usize,
+}
+
+/// What a program run to its end wrote, as much of it as was [`Kept`].
+pub(crate) struct Written {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    /// Whether it printed more than was kept, and so had its group ended, `stdout` being only the first of it.
+    pub(crate) cut: bool,
+    pub(crate) stderr: Vec<u8>,
+}
 
 /// The process groups of one provider's adapters.
 #[derive(Clone, Default)]
@@ -245,15 +264,25 @@ impl Groups {
     }
 
     /// Holds `child`, a program this started with its stdout and stderr piped, as [`end_when`](Self::end_when) does,
-    /// reading what it writes meanwhile, and returns how it exited and what its group wrote once that ending has
-    /// returned, whether the group was left empty or given up on, without waiting for its pipes to close.
-    pub(crate) async fn output_when(self, mut child: Child, asked: impl Future) -> io::Result<Output> {
+    /// until `asked` is ready or it has printed more than is `kept`, reading what it writes meanwhile, and returns how
+    /// it exited and what is kept of what its group wrote once that ending has returned, whether the group was left
+    /// empty or given up on, without waiting for its pipes to close.
+    pub(crate) async fn output_when(self, mut child: Child, asked: impl Future, kept: Kept) -> io::Result<Written> {
         let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
             unreachable!("both were asked to be piped");
         };
-        let (status, written) = written_until(self.end_when(child, asked), &mut stdout, &mut stderr).await;
-        let (stdout, stderr) = written?;
-        Ok(Output { status: status?, stdout, stderr })
+        let full = Notify::new();
+        let asked = async {
+            tokio::select! {
+                _ = asked => {}
+                () = full.notified() => {}
+            }
+        };
+        let (mut out, mut err) = (Stream::new(Keeping::First(kept.stdout)), Stream::new(Keeping::Last(kept.stderr)));
+        let ending = self.end_when(child, asked);
+        let (status, read) = written_until(ending, (&mut stdout, &mut out), (&mut stderr, &mut err), &full).await;
+        read?;
+        Ok(Written { status: status?, cut: out.cut, stdout: out.kept(), stderr: err.kept() })
     }
 
     /// Kills every process in the group of every adapter not yet reaped, at once, for a daemon that cannot wait any
@@ -347,18 +376,84 @@ impl Drop for Reaping {
     }
 }
 
-/// What is written to `stdout` and `stderr` until `ending` returns, and what it returned: each is read as it is
-/// written, and once `ending` has returned, only what is in it then is read, without waiting for more.
+/// How much of a stream is kept as it is read.
+#[derive(Clone, Copy)]
+enum Keeping {
+    /// Its first so many bytes, past which no more is read.
+    First(usize),
+    /// Its last so many bytes, from the start of a line, all of it being read.
+    Last(usize),
+}
+
+/// What is kept of one stream of a program's as it is read.
+struct Stream {
+    keeping: Keeping,
+    kept: Vec<u8>,
+    /// Whether it held more than its first so many bytes.
+    cut: bool,
+}
+
+impl Stream {
+    fn new(keeping: Keeping) -> Self {
+        Self { keeping, kept: Vec::new(), cut: false }
+    }
+
+    /// Keeps what is to be kept of `read`, the next of the stream, and says whether to read on.
+    fn take(&mut self, read: &[u8]) -> bool {
+        match self.keeping {
+            Keeping::First(most) => {
+                let room = most - self.kept.len();
+                self.kept.extend_from_slice(&read[..read.len().min(room)]);
+                self.cut |= read.len() > room;
+                !self.cut
+            }
+            Keeping::Last(most) => {
+                self.kept.extend_from_slice(read);
+                // Cut back only once it holds twice what it keeps, so that each byte is moved but once or so.
+                if self.kept.len() > most.saturating_mul(2) {
+                    self.keep_last(most);
+                }
+                true
+            }
+        }
+    }
+
+    /// Of what it holds, only the last `most` bytes, from the first line that starts within them, if one does.
+    fn keep_last(&mut self, most: usize) {
+        let Some(from) = self.kept.len().checked_sub(most) else { return };
+        let line = self.kept[from..].iter().position(|&byte| byte == b'\n').map_or(from, |end| from + end + 1);
+        self.kept.drain(..line);
+    }
+
+    /// What is kept of the whole stream.
+    fn kept(mut self) -> Vec<u8> {
+        if let Keeping::Last(most) = self.keeping {
+            self.keep_last(most);
+        }
+        self.kept
+    }
+}
+
+/// Reads `stdout` and `stderr`, each into its stream, until `ending` returns, and what it returned: each is read as
+/// it is written, and once `ending` has returned, only what is in it then is read, without waiting for more. Once
+/// `stdout` holds more than is kept of it, it is read no further, and `full` is told.
 async fn written_until<T>(
     ending: impl Future<Output = T>,
-    stdout: &mut (impl AsyncRead + AsRawFd + Unpin),
-    stderr: &mut (impl AsyncRead + AsRawFd + Unpin),
-) -> (T, io::Result<(Vec<u8>, Vec<u8>)>) {
-    let (mut out, mut err) = (Vec::new(), Vec::new());
+    (stdout, out): (&mut (impl AsyncRead + AsRawFd + Unpin), &mut Stream),
+    (stderr, err): (&mut (impl AsyncRead + AsRawFd + Unpin), &mut Stream),
+    full: &Notify,
+) -> (T, io::Result<()>) {
     let mut ending = pin!(ending);
     let mut read = Ok(());
     let ended = {
-        let reading = async { tokio::try_join!(read_into(stdout, &mut out), read_into(stderr, &mut err)) };
+        let printed = async {
+            read_into(stdout, out).await?;
+            if out.cut {
+                full.notify_one();
+            }
+            Ok(())
+        };
+        let reading = async { tokio::try_join!(printed, read_into(stderr, err)) };
         tokio::select! {
             ended = &mut ending => Some(ended),
             all = reading => {
@@ -371,30 +466,41 @@ async fn written_until<T>(
         Some(ended) => ended,
         None => ending.await,
     };
-    let read = read.and_then(|()| take_waiting(stdout, &mut out)).and_then(|()| take_waiting(stderr, &mut err));
-    (ended, read.map(|()| (out, err)))
+    let read = read.and_then(|()| take_waiting(stdout, out)).and_then(|()| take_waiting(stderr, err));
+    (ended, read)
 }
 
-/// Appends what `pipe` gives to `into`, until it ends. Dropped before it returns, it has lost nothing it read.
-async fn read_into(pipe: &mut (impl AsyncRead + Unpin), into: &mut Vec<u8>) -> io::Result<()> {
-    while pipe.read_buf(into).await? != 0 {}
-    Ok(())
+/// How much is read of a pipe at once.
+const CHUNK: usize = 64 * 1024;
+
+/// Reads `pipe` into `into`, until it ends or `into` has all it keeps. Dropped before it returns, it has lost
+/// nothing it read.
+async fn read_into(pipe: &mut (impl AsyncRead + Unpin), into: &mut Stream) -> io::Result<()> {
+    let mut chunk = vec![0_u8; CHUNK];
+    loop {
+        let read = pipe.read(&mut chunk).await?;
+        if read == 0 || !into.take(&chunk[..read]) {
+            return Ok(());
+        }
+    }
 }
 
-/// Appends to `into` what is in `pipe` now, up to [`PIPE_HOLDS`], without waiting for more. The runtime's own reading
-/// cannot say: it may not yet have heard that the pipe holds more.
-fn take_waiting(pipe: &impl AsRawFd, into: &mut Vec<u8>) -> io::Result<()> {
-    let mut chunk = vec![0_u8; 64 * 1024];
+/// Reads into `into` what is in `pipe` now, up to [`PIPE_HOLDS`] and while `into` keeps more, without waiting for
+/// more. The runtime's own reading cannot say: it may not yet have heard that the pipe holds more.
+fn take_waiting(pipe: &impl AsRawFd, into: &mut Stream) -> io::Result<()> {
+    let mut chunk = vec![0_u8; CHUNK];
     let mut taken = 0;
-    while taken < PIPE_HOLDS {
+    while taken < PIPE_HOLDS && !into.cut {
         // SAFETY: the chunk is writable for its whole length, and read writes no more than that. The pipe is one the
         // runtime set to give what it holds without waiting.
         let read = unsafe { libc::read(pipe.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len()) };
         match usize::try_from(read) {
             Ok(0) => break,
             Ok(read) => {
-                into.extend_from_slice(&chunk[..read]);
                 taken += read;
+                if !into.take(&chunk[..read]) {
+                    break;
+                }
             }
             Err(_) => match io::Error::last_os_error() {
                 error if error.kind() == io::ErrorKind::WouldBlock => break,
@@ -621,14 +727,59 @@ mod tests {
             Err::<ExitStatus, _>(io::Error::other("it outlived being killed"))
         };
 
-        let read = tokio::time::timeout(Duration::from_secs(50), written_until(gives_up, &mut stdout, &mut stderr));
-        let read = read.await;
+        let (mut out, mut err) = (Stream::new(Keeping::First(1024)), Stream::new(Keeping::Last(1024)));
+        let full = Notify::new();
+        let reading = written_until(gives_up, (&mut stdout, &mut out), (&mut stderr, &mut err), &full);
+        let read = tokio::time::timeout(Duration::from_secs(50), reading).await;
 
         child.kill().await.unwrap();
         let _ = std::fs::remove_file(&written);
         let (ended, read) = read.expect("the pipes were waited on to close");
         assert_eq!(ended.unwrap_err().to_string(), "it outlived being killed");
-        assert_eq!(read.unwrap(), (b"out\n".to_vec(), b"err\n".to_vec()));
+        read.unwrap();
+        assert_eq!((out.kept(), err.kept()), (b"out\n".to_vec(), b"err\n".to_vec()));
+    }
+
+    /// Runs `script` with `sh` to its end, as a program in a session of its own, keeping what `kept` says.
+    async fn written(script: &str, kept: Kept) -> Written {
+        let groups = Groups::default();
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(script).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let child = groups.start_session("a test's command", &mut command).unwrap();
+        let ran = groups.output_when(child, std::future::pending::<()>(), kept);
+        tokio::time::timeout(Duration::from_secs(50), ran).await.expect("the program was never ended").unwrap()
+    }
+
+    /// What a program prints is kept up to what its caller says it reads, and a caller can tell all of it from the
+    /// first of more: one that prints exactly that much has all it printed, and one that prints more, even without
+    /// end, has its group ended and only the first of it kept, marked as cut.
+    #[tokio::test]
+    async fn what_a_program_prints_is_kept_to_a_bound_and_told_whole_or_cut() {
+        let kept = Kept { stdout: 10, stderr: 1024 };
+
+        let whole = written("printf 0123456789", kept).await;
+        let more = written("printf 0123456789a", kept).await;
+        let endless = written("yes", kept).await;
+
+        assert_eq!((whole.stdout.as_slice(), whole.cut, whole.status.success()), (&b"0123456789"[..], false, true));
+        assert_eq!((more.stdout.as_slice(), more.cut), (&b"0123456789"[..], true));
+        assert_eq!((endless.stdout.as_slice(), endless.cut), (&b"y\ny\ny\ny\ny\n"[..], true));
+        assert!(!endless.status.success(), "a program that printed without end was not ended");
+    }
+
+    /// Of what a program says, however much, only the last of it that its caller keeps is kept, from the start of a
+    /// line, and the program is not ended for it.
+    #[tokio::test]
+    async fn only_the_last_lines_a_program_says_are_kept_of_however_many() {
+        let kept = Kept { stdout: 10, stderr: 64 };
+
+        let said = written("seq 1 100000 >&2; echo done", kept).await;
+
+        let all: Vec<u8> = (1..=100_000).flat_map(|number| format!("{number}\n").into_bytes()).collect();
+        assert!(said.stderr.len() <= 64 && all.ends_with(&said.stderr), "{:?}", String::from_utf8_lossy(&said.stderr));
+        assert_eq!(all[all.len() - said.stderr.len() - 1], b'\n', "the first line kept is not whole");
+        assert!(said.stderr.len() > 50, "less was kept than there was room for");
+        assert_eq!((said.stdout.as_slice(), said.cut, said.status.success()), (&b"done\n"[..], false, true));
     }
 
     /// A program whose group someone else ends, as the daemon's stopping does, is let go once that ending returns,
