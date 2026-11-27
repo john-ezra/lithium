@@ -395,9 +395,36 @@ async fn a_terminal_whose_session_may_not_have_emptied_says_so_as_it_ends() {
     assert_eq!(terminal.ended(), Some(TerminalSession::GivenUp));
 }
 
+/// What a terminal tells as it ends, that it no longer runs, it tells holding nothing of the terminal, so that what is
+/// told may take what it likes, the thread's record as the daemon's telling does, and whatever holds that while it
+/// reaches for the terminal never waits on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_tells_it_has_ended_holding_nothing_of_itself() {
+    let scratch = Scratch::new();
+    let shared = Arc::new(std::sync::OnceLock::<Arc<Shared>>::new());
+    let (telling, told) = mpsc::channel();
+    let tell = {
+        let shared = shared.clone();
+        move |running: bool| {
+            if !running {
+                let free = shared.get().map(|shared| shared.state.try_lock().is_ok());
+                telling.send(free).unwrap();
+            }
+        }
+    };
+    let terminal = scratch.terminals(&[]).start(THREAD, &scratch.folder, SIZE, tell).unwrap();
+    shared.set(terminal.shared.clone()).unwrap_or_else(|_| unreachable!());
+    let (following, _feed) = terminal.open(SIZE);
+
+    following.type_in(b"exit\r", false);
+
+    assert_eq!(told.recv_timeout(HUNG), Ok(Some(true)), "the terminal told it ended holding its own state");
+}
+
 /// Ending a thread's terminals, as deleting the thread does, returns once each terminal's relay has returned and
 /// closed the terminal, not as soon as every process in its session has ended; and says that they are not known to
-/// have ended if a relay has not returned by the bound, which is as long as ending a group may take.
+/// have ended if a relay has not returned by the bound, which is as long as ending a group may take. The terminal is
+/// dropped, as deleting its thread drops it, once its shell has exited and its relay is telling so.
 #[tokio::test(flavor = "multi_thread")]
 async fn ending_a_threads_terminals_waits_for_each_relay_to_close_the_terminal_up_to_a_bound() {
     // A relay released is given longer than any test waits, and one held past the bound is given this.
@@ -407,21 +434,26 @@ async fn ending_a_threads_terminals_waits_for_each_relay_to_close_the_terminal_u
         let terminals = scratch.terminals(&["-c", "exit 0"]);
         let (holding, held) = mpsc::channel();
         let (release, releases) = mpsc::channel::<()>();
-        // The relay is told the terminal has ended once its session has, and closes the terminal after.
+        // The relay tells the terminal has ended once its session has, and closes the terminal after.
         let told = move |running: bool| {
             if !running {
                 holding.send(()).unwrap();
                 let _ = releases.recv();
             }
         };
-        drop(terminals.start(THREAD, &scratch.folder, SIZE, told).unwrap());
+        let terminal = terminals.start(THREAD, &scratch.folder, SIZE, told).unwrap();
+        held.recv_timeout(HUNG).expect("the terminal's session never ended");
+        let dropping = tokio::task::spawn_blocking(move || drop(terminal));
+        tokio::time::timeout(HUNG, dropping)
+            .await
+            .expect("the terminal could not be dropped as its relay told")
+            .unwrap();
         let (started, bound) = (Instant::now(), if released { HUNG } else { HELD_PAST });
         let ending = tokio::spawn({
             let terminals = terminals.clone();
             async move { terminals.end_all_within(THREAD, bound).await }
         });
 
-        held.recv_timeout(HUNG).expect("the terminal's session never ended");
         if released {
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert!(!ending.is_finished(), "the ending returned with the relay held");
