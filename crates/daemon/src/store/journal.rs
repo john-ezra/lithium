@@ -205,16 +205,24 @@ impl Journal {
 
     /// Records that the daemon is handing the waiting message `message` to the thread's agent, in its place among the
     /// changes, and returns whether the file has it: false, recording nothing, once the store has closed, and false
-    /// too if writing the file fails. Must be called inside a Tokio runtime.
+    /// too if writing the file fails, which leaves nothing of the hand-over to be written later. Must be called inside
+    /// a Tokio runtime.
     pub(crate) fn hand_over(&self, message: ItemId) -> bool {
         let mut open = lock(&self.0);
         if open.closed {
             return false;
         }
         open.end_run();
-        open.pending.extend(encode(&Change::HandedOver(HandedOver { message })));
+        let line = encode(&Change::HandedOver(HandedOver { message }));
+        open.pending.extend(&line);
         catch_up(&Arc::downgrade(&self.0), &mut open);
-        open.pending.is_empty()
+        if open.pending.is_empty() {
+            return true;
+        }
+        // Still whole in what is pending, as only lines that landed whole leave it, and last.
+        let unwritten = open.pending.len() - line.len();
+        open.pending.truncate(unwritten);
+        false
     }
 
     /// Whether the store has closed, after which nothing is recorded.
@@ -429,7 +437,9 @@ mod tests {
     use std::time::Duration;
 
     /// How one write to a [`Failing`] file goes wrong.
+    #[derive(Clone, Copy)]
     enum Fault {
+        Succeeds,
         Refused,
         /// The first so many bytes land, and the rest do not.
         CutShort(usize),
@@ -452,7 +462,7 @@ mod tests {
             let full = || io::Error::other("no space left");
             let fault = self.faults.lock().unwrap().pop_front();
             match fault {
-                None => self.file.append(bytes),
+                None | Some(Fault::Succeeds) => self.file.append(bytes),
                 Some(Fault::Refused) => Err(Unwritten { landed: 0, error: full() }),
                 Some(Fault::CutShort(landed)) => {
                     let landed = landed.min(bytes.len());
@@ -570,6 +580,36 @@ mod tests {
 
         // Read as a crash would leave the file, without closing the journal.
         assert_eq!(store.load(ThreadId(1)).unwrap().thread, replayed(&events[..1]));
+    }
+
+    /// A hand-over the file could not take is one the daemon never made, as the agent is never sent the message, so
+    /// nothing of it may reach the file later: not by the next change, nor as the store closes. Part of it that landed
+    /// is cut away before the next write, and, if none follows, is a torn last line, which loading passes over.
+    #[tokio::test]
+    async fn a_hand_over_the_file_could_not_take_never_reaches_it() {
+        for fault in [Fault::Refused, Fault::CutShort(10)] {
+            for changed_after in [false, true] {
+                let directory = TestDirectory::new();
+                let store = Store::open(&directory.0).unwrap();
+                let (journal, _) = failing_journal(&directory, &store, 1, vec![Fault::Succeeds, fault]);
+                let waiting = ThreadEvent::MessageWaiting { item: ItemId(0), text: "One".to_owned() };
+                journal.record(&waiting);
+
+                let handed = journal.hand_over(ItemId(0));
+                if changed_after {
+                    journal.record(&ThreadEvent::MessageWaiting { item: ItemId(1), text: "Two".to_owned() });
+                }
+                store.close();
+                drop(store);
+
+                assert!(!handed, "the hand-over was taken as written");
+                let stored = Store::open(&directory.0).unwrap().load(ThreadId(1)).unwrap();
+                assert_eq!(stored.handed, None, "a hand-over the file refused was read back");
+                let file = std::fs::read_to_string(directory.thread_file(1)).unwrap();
+                let whole = &file[..file.rfind('\n').map_or(0, |end| end + 1)];
+                assert!(!whole.contains("handed_over"), "the hand-over was written whole");
+            }
+        }
     }
 
     /// The end of a turn is the last write before a thread sits idle, perhaps for hours, so a failure there must not
