@@ -78,6 +78,7 @@ async fn read<F: Future<Output = Option<Head>>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::account::Account;
     use crate::store::Store;
     use crate::store::tests::TestDirectory;
     use crate::test_agent::TestAgent;
@@ -99,6 +100,7 @@ mod tests {
             store.clone(),
             agent,
             list,
+            Account::new(false),
         ));
         let (reads, gate) = (Arc::new(AtomicUsize::new(0)), Arc::new(Semaphore::new(0)));
         let counted = (reads.clone(), gate.clone());

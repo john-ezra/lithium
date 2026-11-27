@@ -918,6 +918,8 @@ pub(crate) mod tests {
             running_turn: None,
             head: None,
             worktree: false,
+            settings: Default::default(),
+            limits: nullcode_protocol::Limits::NotYetKnown,
         };
         (lines.map(|line| format!("{line}\n")).concat(), thread)
     }

@@ -6,13 +6,17 @@ mod client;
 
 use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Thinking, ToolCall, UserMessage};
 use client::{Client, Run, SocketPath, temp_folder};
-use nullcode_protocol::{Answer, Attachment, ClientMessage, ItemId, ItemKind, ItemState, Request, SendId, Thread};
+use nullcode_protocol::{
+    Answer, Attachment, ClientMessage, Heard, ItemId, ItemKind, ItemState, Limit, Limits, Request, SendId, Setting,
+    Settings, Thread, Used, Window,
+};
 use nullcoded::{Adapter, Agents, Codex};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -706,6 +710,58 @@ async fn a_request_null_code_does_not_answer_is_refused_and_the_turn_goes_on() {
     assert_eq!(given, [turn_start(3, "conversation", "Go"), refused]);
 }
 
+fn rate_limits(snapshot: Value) -> Value {
+    json!({"method": "account/rateLimits/updated", "params": {"rateLimits": snapshot}})
+}
+
+fn rate_window(used: Value, minutes: i64, resets: i64) -> Value {
+    json!({"usedPercent": used, "windowDurationMins": minutes, "resetsAt": resets})
+}
+
+/// Codex tells of the account's limits whenever it likes, naming no turn, and a later word may tell of only some of
+/// the windows. Each window shown is the last Codex said of it, read by itself, so one Codex says something unreadable
+/// of costs only that; a use below none is not said; of two windows of one length the more used is shown; only Codex's
+/// own limit is shown, and nothing Codex calls a limit reaches the thread; and the turn goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_codex_says_of_the_accounts_limits_is_shown_window_by_window_and_never_stops_the_turn() {
+    let codex = |primary: Value, secondary: Value| {
+        rate_limits(
+            json!({"limitId": "codex", "limitName": "Acme workspace", "primary": primary, "secondary": secondary}),
+        )
+    };
+    let both = codex(rate_window(json!(12), 300, 1_800_000_000), rate_window(json!(40), 10080, 1_800_500_000));
+    let unreadable =
+        codex(rate_window(json!("lots"), 300, 1_800_000_100), rate_window(json!(41), 10080, 1_800_500_000));
+    let negative = codex(rate_window(json!(-5), 1440, 1_800_200_000), Value::Null);
+    let one_length = codex(rate_window(json!(20), 60, 1_800_000_200), rate_window(json!(60), 60, 1_800_000_300));
+    let other =
+        rate_limits(json!({"limitId": "spark", "limitName": "Spark", "primary": rate_window(json!(90), 300, 1)}));
+    let blank = rate_limits(json!({"limitId": "x", "limitName": "", "primary": rate_window(json!(90), 300, 1)}));
+    let mut written = vec![both, turn_started(3, "turn"), unreadable, negative, one_length, other, blank];
+    written.extend(reply("turn", "Done."));
+    let exchanges = vec![exchange(json!({"id": 3, "method": "turn/start"}), written)];
+
+    let (thread, _) = answering(exchanges, &["Go"], None).await;
+
+    assert_eq!(conversation(&thread)[1..], [(AssistantText, "Done.", false)]);
+    let Limits::Heard { windows } = &thread.limits else { panic!("no limits heard: {:?}", thread.limits) };
+    let window = |minutes: u32, used: Option<u8>, resets: u64| {
+        let window = Window { minutes: NonZeroU32::new(minutes).unwrap(), models: None };
+        Limit::new(window, used.map(|used| Used::try_from(used).unwrap()), Some(resets)).unwrap()
+    };
+    assert_eq!(
+        windows.iter().map(|Heard { limit, .. }| limit.clone()).collect::<Vec<_>>(),
+        [
+            window(300, None, 1_800_000_100),
+            window(10_080, Some(41), 1_800_500_000),
+            window(1440, None, 1_800_200_000),
+            window(60, Some(60), 1_800_000_300)
+        ]
+    );
+    let sent = serde_json::to_string(&thread).unwrap();
+    assert!(!sent.contains("Acme") && !sent.contains("Spark"), "a name Codex gave a limit reached the thread: {sent}");
+}
+
 /// A message Codex will not take fails its turn with Codex's reason, and the app-server, which is well, takes the next.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_codex_will_not_take_fails_with_its_reason_and_the_next_goes_to_the_same_app_server() {
@@ -1309,7 +1365,9 @@ async fn a_recorded_edit_the_user_allows_shows_the_change_and_is_made() {
 /// the ids of the requests Codex made of OpenAI are each replaced with a neutral stand-in. In a sandbox Codex was
 /// told is read-only, it asks to run a command that writes a file, which the user allows; asked next to delete the
 /// file, it declines by itself without asking. The daemon then stops, and the thread, reopened in the next, resumes
-/// the conversation in a new app-server, where Codex still knows the file it made.
+/// the conversation in a new app-server, where Codex still knows the file it made. Codex says what the conversation
+/// runs on as it starts and resumes it, which the thread keeps across the restart, and tells, unasked, of the
+/// account's limits during each turn, which the daemon that stopped took with it.
 #[test]
 fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_the_daemon_restarts() {
     let recording = Recording::read("nullcode/allowed_refused_resumed.ndjson");
@@ -1335,6 +1393,7 @@ fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_th
     let after = running.block_on(async {
         let mut client = Client::join(&path.0).await;
         let mut thread = client.open(before.id).await;
+        assert_eq!((&thread.settings, &thread.limits), (&before.settings, &Limits::NotYetKnown), "after the restart");
         client.exchange(&mut thread, &prompts[2]).await;
         thread
     });
@@ -1355,6 +1414,14 @@ fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_th
             (AssistantText, "note.txt", false),
         ]
     );
+    let settings = Settings { model: Setting::new("gpt-6.2-sol"), mode: Setting::new("untrusted, read-only") };
+    assert_eq!((&before.settings, &after.settings), (&settings, &settings));
+    let week = Window { minutes: NonZeroU32::new(7 * 24 * 60).unwrap(), models: None };
+    let weekly = Limit::new(week, Used::of_percent(0.0), Some(1_767_830_400)).unwrap();
+    for thread in [&before, &after] {
+        let Limits::Heard { windows } = &thread.limits else { panic!("no limits heard: {:?}", thread.limits) };
+        assert_eq!(windows.iter().map(|Heard { limit, .. }| limit).collect::<Vec<_>>(), [&weekly]);
+    }
     let request = after.items.iter().find(|item| item.kind == PermissionRequest).unwrap();
     let [Attachment::Inline { text, .. }] = &request.attachments[..] else { panic!("{request:#?}") };
     assert_eq!(
