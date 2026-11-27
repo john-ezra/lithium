@@ -518,6 +518,7 @@ pub(crate) mod tests {
             running_turn: None,
             head: None,
             worktree: false,
+            terminal: false,
         };
         (lines.map(|line| format!("{line}\n")).concat(), thread)
     }

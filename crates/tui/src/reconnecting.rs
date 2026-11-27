@@ -8,7 +8,7 @@ use crate::testing::{TestDirectory, rows, settled};
 use nullcode_protocol::{
     ClientMessage, DaemonMessage, Hello, ItemKind, PROTOCOL_VERSION, Thread, ThreadEvent, ThreadId, decode, encode,
 };
-use nullcoded::{Agent, Agents, FromUser, Git, LocalSocket, Store, TestAgent, Turn, TurnFuture, serve};
+use nullcoded::{Agent, Agents, FromUser, Git, LocalSocket, Store, Terminals, TestAgent, Turn, TurnFuture, serve};
 use opentui::testing::TestApp;
 use std::convert::Infallible;
 use std::io;
@@ -53,6 +53,15 @@ impl Places {
         self.directory.0.join("state")
     }
 
+    /// The terminals the daemon opens, whose shell is `sh` at home here, so that it reads no one's start-up files and
+    /// keeps any history here.
+    fn terminals(&self) -> Terminals {
+        let home = self.directory.0.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let home = format!("HOME={}", home.display());
+        Terminals::with_shell(["/usr/bin/env", &home, "ENV=", "HISTFILE=/dev/null", "PS1=$ ", "/bin/sh"])
+    }
+
     /// The folder the threads work in, as the daemon names it, with every link in its path resolved.
     fn folder(&self) -> String {
         let folder = std::fs::canonicalize(self.directory.0.join("folder")).unwrap();
@@ -81,6 +90,7 @@ struct Daemon {
     runtime: Runtime,
     store: Store,
     git: Git,
+    terminals: Terminals,
     serving: JoinHandle<io::Result<Infallible>>,
 }
 
@@ -97,18 +107,19 @@ impl Daemon {
         let agents = Agents::new().register("test", move |_, _| agent());
         // Git with no settings of the user's, as the daemon's tests run it.
         let git = Git::with_settings("/dev/null");
-        let serving = runtime.spawn(serve(socket, store.clone(), agents, git.clone()));
-        Self { runtime, store, git, serving }
+        let terminals = places.terminals();
+        let serving = runtime.spawn(serve(socket, store.clone(), agents, git.clone(), terminals.clone()));
+        Self { runtime, store, git, terminals, serving }
     }
 
     /// Stops the daemon as a signal does: it stops serving, which removes its socket, closes its store, so the disk
-    /// has what it held, and ends what it runs of Git; then everything it started ends with its runtime, its
-    /// connections among them.
+    /// has what it held, and ends what it runs of Git and its terminals; then everything it started ends with its
+    /// runtime, its connections among them.
     fn stop(self) {
         self.serving.abort();
         let _ = self.runtime.block_on(self.serving);
         self.store.close();
-        self.runtime.block_on(self.git.stop());
+        self.runtime.block_on(async { tokio::join!(self.git.stop(), self.terminals.stop()) });
     }
 }
 
@@ -445,4 +456,45 @@ fn a_daemon_of_another_protocol_met_on_reconnecting_is_reported_and_not_tried_ag
     assert!(said.contains(&speaks), "{lost}");
     assert_eq!((at_once, accepted.load(Ordering::Relaxed)), (1, 1), "the interface tried again");
     assert!(later.contains("│ Anyone there?"), "{later}");
+}
+
+/// A thread's terminal runs on the daemon, in the thread's folder, so it outlives the interface: an interface that
+/// comes back to the thread finds it says its terminal is open, and ctrl+] shows what the shell wrote while no
+/// interface showed it, the shell still running.
+#[test]
+fn a_threads_terminal_outlives_the_interface_and_shows_again_once_it_is_back() {
+    let places = Places::new();
+    let daemon = Daemon::start(&places);
+    let interface = Interface::new_thread(&places);
+    interface.send("First question");
+    interface.stands("idle", 1);
+    interface.app.press("ctrl+]");
+    interface.once("the shell's prompt", |frame| rows(frame).get(1).is_some_and(|row| row == "$"));
+    interface.app.type_text("echo \"in $(pwd).\"; sleep 1; echo later.");
+    interface.app.press("enter");
+    let ran = format!("in {}.", places.folder());
+    interface.once("the command's output", |frame| rows(frame).contains(&ran));
+    let thread = ThreadId(1);
+    drop(interface);
+    std::thread::sleep(Duration::from_millis(1500));
+
+    let interface = Interface::thread(places.socket(), thread);
+    let back =
+        interface.once("the thread", |frame| rows(frame).first().is_some_and(|bar| bar.ends_with("terminal open")));
+    interface.app.press("ctrl+]");
+    let shown = interface.once("the terminal", |frame| rows(frame).iter().any(|row| row == "later."));
+    interface.app.type_text("exit");
+    interface.app.press("enter");
+    let ended = interface.once("the shell exited", |frame| rows(frame)[0].contains("shell exited"));
+    interface.app.press("ctrl+]");
+    let after = interface.once("the thread", |frame| says(frame, "idle"));
+    daemon.stop();
+
+    assert!(rows(&back)[0].starts_with("First question · "), "{back}");
+    assert!(rows(&shown).contains(&ran), "what the shell wrote before is gone:\n{shown}");
+    assert!(rows(&ended).iter().any(|row| row == "$ exit"), "{ended}");
+    assert!(
+        !rows(&after)[0].contains("terminal"),
+        "the thread says its terminal is open once its shell exited:\n{after}"
+    );
 }

@@ -1152,7 +1152,8 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::ItemStarted { .. }
         | ThreadEvent::Asked { .. }
         | ThreadEvent::Questioned { .. }
-        | ThreadEvent::HeadChanged { .. } => None,
+        | ThreadEvent::HeadChanged { .. }
+        | ThreadEvent::Terminal { .. } => None,
     }
 }
 

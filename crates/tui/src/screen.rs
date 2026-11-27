@@ -1,4 +1,5 @@
-//! The screen: a thread, or the list of the daemon's threads, which ctrl+t shows in its place.
+//! The screen: a thread, or what shows in its place: the list of the daemon's threads, which ctrl+t shows, or the
+//! thread's terminal, which ctrl+] shows.
 //!
 //! A thread shows as a bar, its conversation, and a message box. The screen decides which shows, and keeps what the
 //! connection follows: a thread opened once stays followed, so going back to it shows it at once, as it stands, and
@@ -12,6 +13,7 @@ use crate::fit::{
 use crate::link::{Disconnected, Reconnected};
 use crate::list::{Chosen, List, branch_shown, state_word};
 use crate::page;
+use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
 use nullcode_protocol::{ClientMessage, DaemonMessage, Reply, Thread, ThreadEvent, ThreadId};
 use opentui::input::{KeyEvent, KeyEventKind};
@@ -72,7 +74,8 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
         .child(&choice.view)
         .child(&message_box);
     let list = List::new(app, home.clone());
-    app.root().add(&page).add(&list.view);
+    let terminal = TerminalPage::new(app);
+    app.root().add(&page).add(&list.view).add(&terminal.view);
     let mut following = HashSet::new();
     let shown = match start {
         Start::Thread(thread) => {
@@ -97,6 +100,7 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
         kept: Vec::new(),
         first_agent: None,
         list,
+        terminal,
         home,
         disconnected: None,
         theme,
@@ -159,6 +163,21 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
                     screen.list.update(thread.clone());
                     screen.list_changed(app);
                 }
+                DaemonMessage::Terminal { thread, event } if screen.terminal.thread() == Some(*thread) => {
+                    screen.terminal.take(app, event);
+                    screen.refresh(app);
+                }
+                DaemonMessage::Terminal { .. } => {}
+            }
+        }
+    });
+    app.on_message({
+        let screen = screen.clone();
+        move |_, typed: &Typed| {
+            let mut screen = screen.borrow_mut();
+            // What is typed while the link is down, or once the terminal no longer shows, goes nowhere.
+            if screen.reachable() && screen.terminal.thread() == Some(typed.thread) {
+                (screen.send)(typed.into());
             }
         }
     });
@@ -172,7 +191,13 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
     });
     app.on_resize({
         let screen = screen.clone();
-        move |cx, _, _| screen.borrow_mut().list_changed(cx.app())
+        move |cx, _, _| {
+            let mut screen = screen.borrow_mut();
+            if let Some(resize) = screen.terminal.resized(cx.app()).filter(|_| screen.reachable()) {
+                (screen.send)(resize);
+            }
+            screen.list_changed(cx.app());
+        }
     });
     app.on_key_capture({
         let screen = screen.clone();
@@ -258,6 +283,8 @@ enum Stage {
 enum Cover {
     /// The list of the daemon's threads.
     List,
+    /// The terminal of the thread shown, which takes every key but ctrl+], which goes back to the thread.
+    Terminal,
 }
 
 /// What was typed for a page that no longer holds it and was not sent, which the screen keeps until the user puts it
@@ -337,6 +364,7 @@ struct Screen {
     /// The agent a thread whose start names none starts on, once the daemon has said.
     first_agent: Option<String>,
     list: List,
+    terminal: TerminalPage,
     /// The home directory, which folders show from as `~`.
     home: Option<String>,
     /// Why the link to the daemon is down, while it is.
@@ -444,7 +472,20 @@ impl Screen {
         if let Some(cover) = self.cover {
             return match cover {
                 Cover::List => self.list_key(app, key),
+                Cover::Terminal if key.matches("ctrl+]") => {
+                    self.reveal(app);
+                    true
+                }
+                Cover::Terminal => false,
             };
+        }
+        if key.matches("ctrl+]") {
+            if let Some(thread) = self.shown_id().filter(|_| self.reachable()) {
+                let open = self.terminal.open(app, thread);
+                (self.send)(open);
+                self.cover(app, Cover::Terminal);
+            }
+            return true;
         }
         if key.matches("ctrl+t") {
             if !self.starting() {
@@ -507,9 +548,14 @@ impl Screen {
                 (String::new(), folder.clone(), String::new(), agent, state, false, false)
             }
         };
-        let status = self.disconnected.as_ref().map_or(state, down_word);
+        let terminal = matches!(&self.shown, Shown::Thread(conversation) if conversation.borrow().thread().terminal);
+        let status = match &self.disconnected {
+            Some(disconnected) => down_word(disconnected).to_owned(),
+            None if terminal => format!("{state} · terminal open"),
+            None => state.to_owned(),
+        };
         // The bar's margins.
-        let status = cut_end(app, status, width.saturating_sub(2));
+        let status = cut_end(app, &status, width.saturating_sub(2));
         let (title, agent) = (one_line(app, &title), one_line(app, &agent));
         let title = if title.is_empty() { "new thread" } else { &title };
         let folder = one_line(app, &folder_as_shown(&folder, self.home.as_deref()));
@@ -535,6 +581,7 @@ impl Screen {
             choosing.then_some(if worktree { "ctrl+g no worktree" } else { "ctrl+g worktree" }),
             Some("ctrl+c quit"),
             (!naming).then_some("shift+enter new line"),
+            (reachable && self.shown_id().is_some()).then_some("ctrl+] terminal"),
         ];
         let hints: Vec<&str> = hints.into_iter().flatten().collect();
         // The border's two corners, and a stretch of it on each side of the title.
@@ -554,6 +601,14 @@ impl Screen {
         let notice = said.is_some();
         self.others.set_text(said.unwrap_or_default());
         self.lay_out(app, about.as_deref(), notice);
+        if self.cover == Some(Cover::Terminal)
+            && let Shown::Thread(conversation) = &self.shown
+        {
+            let thread = conversation.borrow();
+            let folder = one_line(app, &folder_as_shown(&thread.thread().folder, self.home.as_deref()));
+            let down = self.disconnected.as_ref().map(down_word);
+            self.terminal.draw(app, &folder, thread.thread().state(), down);
+        }
     }
 
     /// What the page says of the daemon, under the bar: why the link to it is down, and else that it does not yet
@@ -717,6 +772,7 @@ impl Screen {
                 self.list.view.visible(true);
                 self.list.draw(app, self.disconnected.as_ref().map(down_word));
             }
+            Cover::Terminal => self.refresh(app),
         }
     }
 
@@ -726,6 +782,11 @@ impl Screen {
         match cover {
             Cover::List => {
                 self.list.view.visible(false);
+            }
+            Cover::Terminal => {
+                if let Some(leave) = self.terminal.close().filter(|_| self.disconnected.is_none()) {
+                    (self.send)(leave);
+                }
             }
         }
     }
@@ -1050,6 +1111,9 @@ impl Screen {
         for id in self.shown_id().into_iter().chain(others) {
             self.opening.push_back(Opening::Again(id));
             (self.send)(ClientMessage::Open { thread: id });
+        }
+        if let Some(open) = self.terminal.reopen(app).filter(|_| self.cover == Some(Cover::Terminal)) {
+            (self.send)(open);
         }
         self.list_changed(app);
     }

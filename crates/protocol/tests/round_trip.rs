@@ -1,7 +1,7 @@
 use nullcode_protocol::{
-    Answer, Attachment, Choice, ClientMessage, ContentHash, DaemonMessage, Head, Hello, Item, ItemId, ItemKind,
-    ItemState, NewWorktree, Question, Questions, Reply, Request, Thread, ThreadEvent, ThreadId, ThreadState,
-    ThreadSummary, WaitingMessage, decode, encode,
+    Answer, Attachment, Bytes, Choice, ClientMessage, ContentHash, DaemonMessage, Head, Hello, Item, ItemId, ItemKind,
+    ItemState, NewWorktree, Question, Questions, Reply, Request, TerminalEvent, TerminalSize, Thread, ThreadEvent,
+    ThreadId, ThreadState, ThreadSummary, WaitingMessage, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -78,6 +78,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         running_turn: Some(ItemId(0)),
         head: Some(Head::Branch("feat/two-words".to_owned())),
         worktree: true,
+        terminal: true,
     };
 
     round_trip(&Hello::current());
@@ -98,6 +99,24 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::Answer { thread, item, answer: Answer::Deny });
     round_trip(&ClientMessage::Reply { thread, item, question: 1, reply: replies[0].clone() });
     round_trip(&ClientMessage::Look { thread });
+    // Every byte there is, as a terminal's programs may write any.
+    let bytes = Bytes((0..=255).collect());
+    let size = TerminalSize { cols: 100, rows: 29 };
+    round_trip(&ClientMessage::OpenTerminal { thread, size });
+    round_trip(&ClientMessage::LeaveTerminal { thread });
+    round_trip(&ClientMessage::TerminalInput { thread, bytes: bytes.clone(), reply: false });
+    round_trip(&ClientMessage::TerminalInput { thread, bytes: Bytes(b"\x1b[?62c".to_vec()), reply: true });
+    round_trip(&ClientMessage::ResizeTerminal { thread, size });
+    for event in [
+        TerminalEvent::Screen { size, screen: bytes.clone() },
+        TerminalEvent::Output { bytes },
+        TerminalEvent::Output { bytes: Bytes::default() },
+        TerminalEvent::Resized { size },
+        TerminalEvent::Ended,
+        TerminalEvent::Failed { reason: text.clone() },
+    ] {
+        round_trip(&DaemonMessage::Terminal { thread, event });
+    }
     round_trip(&DaemonMessage::Opened { thread: snapshot.clone() });
     round_trip(&DaemonMessage::Refused { reason: text.clone() });
     round_trip(&ClientMessage::List);
@@ -134,6 +153,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::HeadChanged { head: Some(Head::Branch(text.clone())) },
         ThreadEvent::HeadChanged { head: Some(Head::Detached("a1b2c3d".to_owned())) },
         ThreadEvent::HeadChanged { head: None },
+        ThreadEvent::Terminal { running: true },
+        ThreadEvent::Terminal { running: false },
     ] {
         round_trip(&DaemonMessage::Event { thread, event });
     }

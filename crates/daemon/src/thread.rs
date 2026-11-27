@@ -74,6 +74,15 @@ impl Thread {
         }
     }
 
+    /// Tells the thread's clients whether a terminal runs for the thread, if it did not before. A terminal runs only
+    /// while the daemon does, so this is not recorded in the thread's file.
+    pub fn set_terminal(&self, running: bool) {
+        let mut state = self.record.lock();
+        if state.thread.terminal != running {
+            Record::tell_locked(&mut state, ThreadEvent::Terminal { running });
+        }
+    }
+
     /// The thread as a list shows it now, held so: no change to it is made, and so none sent to the list, until
     /// the hold is let go.
     pub fn hold_summary(&self) -> HeldSummary<'_> {

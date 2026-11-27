@@ -1,15 +1,17 @@
 use crate::daemon::Daemon;
+use crate::terminal::Following;
 use crate::thread::Thread;
 use nullcode_protocol::{
-    ClientMessage, DaemonMessage, DecodeError, Hello, ThreadEvent, ThreadId, ThreadSummary, decode, encode,
+    ClientMessage, DaemonMessage, DecodeError, Hello, TerminalEvent, ThreadEvent, ThreadId, ThreadSummary, decode,
+    encode,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::mpsc;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
 /// How many messages of the threads and the list a client follows may wait for its socket. Beyond that a thread's
 /// events back up in its own feed, and the list's changes in the list's, so a client that cannot keep up falls behind
@@ -41,6 +43,8 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
     // Dropped with the connection, which stops following its threads.
     let mut followed = JoinSet::new();
     let mut following = HashSet::new();
+    // The terminals the connection follows, by their threads, each with the task that hands on its changes.
+    let mut terminals: HashMap<ThreadId, (Arc<Following>, AbortHandle)> = HashMap::new();
     let mut listing = false;
     let mut number = 1;
     // A start under way, which runs on its own, so that a client that leaves cuts nothing short. While one is, the
@@ -104,6 +108,44 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                     }
                     ClientMessage::Reply { thread: id, item, question, reply } => {
                         daemon.thread(id).ok_or_else(|| unknown(id))?.reply(item, question, reply);
+                        continue;
+                    }
+                    ClientMessage::OpenTerminal { thread: id, size } => {
+                        let opened = daemon.open_terminal(id, size).ok_or_else(|| unknown(id))?;
+                        if let Some((_, task)) = terminals.remove(&id) {
+                            task.abort();
+                        }
+                        match opened {
+                            Ok(terminal) => {
+                                let terminal = Arc::new(terminal);
+                                let task = followed.spawn(follow_terminal(id, terminal.clone(), outbox.clone()));
+                                terminals.insert(id, (terminal, task));
+                            }
+                            Err(reason) => {
+                                let event = TerminalEvent::Failed { reason };
+                                writer.write_all(&encode(&DaemonMessage::Terminal { thread: id, event })).await?;
+                            }
+                        }
+                        continue;
+                    }
+                    ClientMessage::LeaveTerminal { thread: id } => {
+                        if let Some((_, task)) = terminals.remove(&id) {
+                            task.abort();
+                        }
+                        continue;
+                    }
+                    // A client may type into a terminal, or resize it, only while it follows it; what comes after it
+                    // left, as it left, goes nowhere.
+                    ClientMessage::TerminalInput { thread: id, bytes, reply } => {
+                        if let Some((terminal, _)) = terminals.get(&id) {
+                            terminal.type_in(&bytes.0, reply);
+                        }
+                        continue;
+                    }
+                    ClientMessage::ResizeTerminal { thread: id, size } => {
+                        if let Some((terminal, _)) = terminals.get(&id) {
+                            terminal.resize(size);
+                        }
                         continue;
                     }
                 };
@@ -172,6 +214,27 @@ async fn follow(
     }
 }
 
+/// Hands the terminal of `thread`, as it stands, and then each change to it, to the connection's `outbox`, and the
+/// terminal as it stands again instead of the changes the connection fell too far behind to receive, until it ends.
+async fn follow_terminal(thread: ThreadId, terminal: Arc<Following>, outbox: mpsc::Sender<DaemonMessage>) {
+    let (mut event, mut events) = terminal.watch();
+    loop {
+        let ended = event == TerminalEvent::Ended;
+        if outbox.send(DaemonMessage::Terminal { thread, event }).await.is_err() || ended {
+            return;
+        }
+        event = match events.recv().await {
+            Ok(event) => event,
+            Err(RecvError::Lagged(_)) => {
+                let now;
+                (now, events) = terminal.watch();
+                now
+            }
+            Err(RecvError::Closed) => return,
+        };
+    }
+}
+
 /// Hands each change to the daemon's list to the connection's `outbox`, and the whole list instead of the changes the
 /// connection fell too far behind to receive.
 async fn follow_list(
@@ -208,7 +271,8 @@ mod tests {
     async fn a_client_line_that_cannot_be_read_is_reported_by_where_and_how_never_by_what_it_holds() {
         let directory = TestDirectory::new();
         let git = crate::git::Git::with_settings("/dev/null");
-        let daemon = Arc::new(Daemon::open(Store::open(&directory.0).unwrap(), Agents::new(), git).unwrap());
+        let terminals = crate::Terminals::with_shell(["/bin/false"]);
+        let daemon = Arc::new(Daemon::open(Store::open(&directory.0).unwrap(), Agents::new(), git, terminals).unwrap());
         let damaged = [
             r#"{"type":"MARKER-7Q"}"#,
             r#"{"type":"send","thread":"MARKER-7Q","text":"x"}"#,

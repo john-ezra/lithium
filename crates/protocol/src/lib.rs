@@ -26,6 +26,12 @@
 //! each thread that starts and each change to a thread's summary, so a client keeps a list of hundreds of threads
 //! current without following any of them.
 //!
+//! A thread may have a terminal, which runs the user's shell on the daemon's machine, in the thread's folder, and goes
+//! on running whoever follows it. A [`ClientMessage::OpenTerminal`] follows it, starting one if none runs, and the
+//! daemon answers with the terminal's screen as it stands, then what its programs write, each as a
+//! [`DaemonMessage::Terminal`]; what a client types reaches it as [`ClientMessage::TerminalInput`]. Whether a terminal
+//! runs is part of the thread, [`Thread::terminal`], so every client of the thread knows, following it or not.
+//!
 //! Nothing here opens a socket, so any transport that carries lines can carry the protocol.
 //!
 //! Both sides' logs hold no conversation content, so a [`DecodeError`] describes a line by how and where it fails,
@@ -35,17 +41,19 @@ mod attachment;
 mod frame;
 mod local;
 mod log;
+mod terminal;
 
 pub use attachment::{Attachment, ContentHash};
 pub use frame::{DecodeError, decode, encode};
 pub use local::{LocalUser, local_socket_path};
 pub use log::log_panics_by_place_only;
+pub use terminal::{Bytes, TerminalEvent, TerminalSize};
 
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +119,24 @@ pub enum ClientMessage {
     /// shows a thread it follows again. The daemon answers only with a [`ThreadEvent::HeadChanged`], once Git has
     /// said, if Git says otherwise than before.
     Look { thread: ThreadId },
+    /// Follows the terminal of `thread`, starting one at `size` if none runs, and makes this connection the one whose
+    /// room the terminal takes, so that it is resized to `size`. The daemon answers with a [`TerminalEvent::Screen`],
+    /// or with a [`TerminalEvent::Failed`] if no terminal can be started, and then sends each change to it, until the
+    /// connection leaves it, or its shell exits. Opening a terminal the connection follows already sends its screen
+    /// again.
+    OpenTerminal { thread: ThreadId, size: TerminalSize },
+    /// Stops following the terminal of `thread`, which goes on running.
+    LeaveTerminal { thread: ThreadId },
+    /// Hands `bytes` to the programs in the terminal of `thread` that this connection follows, as if typed: the keys
+    /// the user pressed, encoded as the terminal's programs asked, and what the user pasted. Typing makes the
+    /// connection the one whose room the terminal takes. With `reply`, the bytes are instead what the connection's
+    /// own copy of the terminal answers to a question a program asked of it, such as where its cursor is, which
+    /// every follower's copy answers alike: they reach the programs only from the connection whose room the terminal
+    /// takes, and do not make it that connection.
+    TerminalInput { thread: ThreadId, bytes: Bytes, reply: bool },
+    /// Says the room this connection has for the terminal of `thread` that it follows is now `size`, which the
+    /// terminal is resized to, and makes the connection the one whose room it takes.
+    ResizeTerminal { thread: ThreadId, size: TerminalSize },
 }
 
 /// A new Git worktree for a thread to start in, on a new branch from the commit the folder's repository is at.
@@ -168,6 +194,11 @@ pub enum DaemonMessage {
     /// A thread that started, or whose summary changed, which replaces any summary of it the client's list holds.
     Listed {
         thread: ThreadSummary,
+    },
+    /// A change to the terminal of `thread`, which the connection follows.
+    Terminal {
+        thread: ThreadId,
+        event: TerminalEvent,
     },
 }
 
@@ -278,6 +309,10 @@ pub enum ThreadEvent {
     HeadChanged {
         head: Option<Head>,
     },
+    /// A terminal started for the thread, or the shell of the one that ran exited.
+    Terminal {
+        running: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -310,6 +345,9 @@ pub struct Thread {
     pub head: Option<Head>,
     /// Whether the folder is in a worktree the daemon made for the thread when it started.
     pub worktree: bool,
+    /// Whether a terminal runs for the thread, on the daemon's machine. It runs as long as its shell does, which no
+    /// daemon that stops leaves running, so a thread the daemon has just come back with has none.
+    pub terminal: bool,
 }
 
 /// A message the user sent that waits for its turn. It keeps its id when it joins the conversation.
@@ -484,6 +522,7 @@ impl Thread {
             running_turn: None,
             head: None,
             worktree: false,
+            terminal: false,
         }
     }
 
@@ -523,6 +562,7 @@ impl Thread {
             }
             ThreadEvent::TurnCompleted => self.running_turn = None,
             ThreadEvent::HeadChanged { head } => self.head = head.clone(),
+            ThreadEvent::Terminal { running } => self.terminal = *running,
             ThreadEvent::ItemStarted { item, kind, text } => {
                 self.items.push(Item {
                     id: *item,
@@ -702,6 +742,15 @@ mod tests {
         assert_eq!((summary.head, summary.worktree), (Some(Head::Branch("feat/login".to_owned())), true));
         thread.apply(&ThreadEvent::HeadChanged { head: None });
         assert_eq!(thread.summary().head, None);
+    }
+
+    #[test]
+    fn a_thread_has_a_terminal_from_when_one_starts_until_its_shell_exits() {
+        let running = |running| ThreadEvent::Terminal { running };
+
+        assert!(!thread(&[]).terminal);
+        assert!(thread(&[running(true)]).terminal);
+        assert!(!thread(&[running(true), running(false)]).terminal);
     }
 
     #[test]

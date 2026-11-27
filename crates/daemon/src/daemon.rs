@@ -2,8 +2,9 @@ use crate::agent::{Agent, Constructor};
 use crate::git::Git;
 use crate::head::Heads;
 use crate::store::Store;
+use crate::terminal::{Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, Listing, Thread};
-use nullcode_protocol::{NewWorktree, ThreadId, ThreadSummary};
+use nullcode_protocol::{NewWorktree, TerminalSize, ThreadId, ThreadSummary};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
@@ -46,36 +47,40 @@ impl Agents {
     }
 }
 
-/// The threads a daemon serves, kept in its store, the agents it can start them on, and the `git` it learns of their
-/// folders by and makes their worktrees with.
+/// The threads a daemon serves, kept in its store, the agents it can start them on, the `git` it learns of their
+/// folders by and makes their worktrees with, and the terminals it opens in their folders.
 pub(crate) struct Daemon {
     agents: Agents,
     store: Store,
     git: Git,
+    terminals: Terminals,
     /// Held while a thread joins it and while the list is taken, so that a client that asks for the list is told
     /// of every thread, as it stands or as it joins.
     threads: Mutex<HashMap<ThreadId, Served>>,
     list: Listing,
 }
 
-/// A thread the daemon serves, and what reads where its folder stands in Git.
+/// A thread the daemon serves, what reads where its folder stands in Git, and its terminal, if it has had one, which
+/// ends as it is dropped.
 struct Served {
     thread: Arc<Thread>,
     head: Heads,
+    terminal: Option<Terminal>,
 }
 
 impl Served {
     fn new(thread: Thread, git: &Git) -> Self {
         let thread = Arc::new(thread);
-        Self { head: Heads::follow(&thread, git.clone()), thread }
+        Self { head: Heads::follow(&thread, git.clone()), thread, terminal: None }
     }
 }
 
 impl Daemon {
-    /// A daemon serving every thread in `store` whose agent is one of `agents`, running `git` for their folders. A
-    /// thread file that cannot be read, or whose agent is not among them, is reported on stderr and left as it is.
-    /// Must be called inside a Tokio runtime; the error is the failure to list the store's threads.
-    pub(crate) fn open(store: Store, agents: Agents, git: Git) -> io::Result<Self> {
+    /// A daemon serving every thread in `store` whose agent is one of `agents`, running `git` for their folders, and
+    /// opening `terminals` in them. A thread file that cannot be read, or whose agent is not among them, is reported
+    /// on stderr and left as it is. Must be called inside a Tokio runtime; the error is the failure to list the
+    /// store's threads.
+    pub(crate) fn open(store: Store, agents: Agents, git: Git, terminals: Terminals) -> io::Result<Self> {
         let mut threads = HashMap::new();
         let (list, _) = broadcast::channel(LIST_BACKLOG);
         for id in store.thread_ids()? {
@@ -97,7 +102,7 @@ impl Daemon {
             let agent = constructor(Path::new(&stored.thread.folder), stored.kept.take());
             threads.insert(id, Served::new(Thread::start(stored, store.clone(), agent, list.clone()), &git));
         }
-        Ok(Self { agents, store, git, threads: Mutex::new(threads), list })
+        Ok(Self { agents, store, git, terminals, threads: Mutex::new(threads), list })
     }
 
     /// Starts a thread on the agent registered as `agent`, or on the first registered if `agent` is `None`, working
@@ -160,6 +165,24 @@ impl Daemon {
         let served = threads.get(&id)?;
         served.head.read();
         Some(served.thread.clone())
+    }
+
+    /// Follows the terminal of the thread `id`, if there is such a thread, from a client whose room for it is `size`,
+    /// starting one in the thread's folder if none runs. The error says, for the user, why none could be started.
+    pub(crate) fn open_terminal(&self, id: ThreadId, size: TerminalSize) -> Option<Result<Following, String>> {
+        let mut threads = self.lock();
+        let served = threads.get_mut(&id)?;
+        if let Some(terminal) = served.terminal.as_ref().filter(|terminal| !terminal.ended()) {
+            return Some(Ok(terminal.follow(size)));
+        }
+        let folder = served.thread.folder();
+        // The terminal tells a thread that has gone nothing, and does not keep it.
+        let thread = Arc::downgrade(&served.thread);
+        let told = move |running| thread.upgrade().into_iter().for_each(|thread| thread.set_terminal(running));
+        Some(match self.terminals.start(Path::new(&folder), size, told) {
+            Ok(terminal) => Ok(served.terminal.insert(terminal).follow(size)),
+            Err(error) => Err(format!("cannot start a shell in {folder}: {error}")),
+        })
     }
 
     /// Asks where the folder of the thread `id` stands now, for a client that shows it again, if there is one.
@@ -228,6 +251,11 @@ mod tests {
         Git::with_settings("/dev/null")
     }
 
+    /// Terminals for a test that opens none.
+    fn no_terminals() -> Terminals {
+        Terminals::with_shell(["/bin/false"])
+    }
+
     /// A client that takes the list as a thread starts is told of that thread, in the list or after it, so that a
     /// list followed from any moment holds every thread there is.
     #[test]
@@ -236,7 +264,7 @@ mod tests {
         let _entered = runtime.enter();
         let directory = TestDirectory::new();
         let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
-        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated()).unwrap();
+        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), no_terminals()).unwrap();
         let folder = directory.0.to_str().unwrap();
         // A thread joins in a window of a few instructions, which a list taken over and over meets in enough rounds.
         for round in 0..100 {
@@ -282,7 +310,7 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
 
-        let daemon = Daemon::open(store.clone(), agents, isolated()).unwrap();
+        let daemon = Daemon::open(store.clone(), agents, isolated(), no_terminals()).unwrap();
 
         let served: Vec<u64> = (1..=3).filter(|id| daemon.thread(ThreadId(*id)).is_some()).collect();
         assert_eq!(served, [2]);
@@ -314,7 +342,7 @@ mod tests {
         let _entered = runtime.enter();
         let directory = TestDirectory::new();
         let agents = Agents::new().register("quiet", |_, _| -> Box<dyn Agent> { Box::new(Quiet) });
-        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated()).unwrap();
+        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), no_terminals()).unwrap();
         let thread = runtime.block_on(daemon.start(None, directory.0.to_str().unwrap(), None)).unwrap();
         // Each turn changes the thread to working and back to idle, in a window of a few instructions that lists
         // taken over and over, by several clients at once, meet in enough turns.
@@ -364,7 +392,7 @@ mod tests {
         let _entered = runtime.enter();
         let directory = TestDirectory::new();
         let agents = Agents::new().register("quiet", |_, _| -> Box<dyn Agent> { Box::new(Quiet) });
-        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated()).unwrap();
+        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), no_terminals()).unwrap();
         const LISTERS: usize = 4;
         for round in 0..500 {
             // A new thread's summaries each differ from the last: untitled and idle, working on its first message,
