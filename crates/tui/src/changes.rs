@@ -290,11 +290,11 @@ impl Changes {
             for cut in &diff.cut {
                 partial.push(match cut {
                     Cut::Long { bytes, every_file: true } => format!(
-                        "The changes are longer than the {} the daemon reads, so those it did not reach show no lines.",
+                        "The changes are longer than the {} the daemon reads or sends, so those it did not reach show no lines.",
                         size(*bytes)
                     ),
                     Cut::Long { bytes, every_file: false } => format!(
-                        "The changes are longer than the {} the daemon reads, so some files are not listed and those it did not reach show no lines.",
+                        "The changes are longer than the {} the daemon reads or sends, so some files are not listed and those it did not reach show no lines.",
                         size(*bytes)
                     ),
                     Cut::Untracked { listed } => {
@@ -614,8 +614,8 @@ fn said(file: &FileDiff) -> Option<String> {
         Contents::Binary => "A binary file, whose contents do not show.".to_owned(),
         Contents::TooLarge => "Its change is longer than the daemon shows of one file.".to_owned(),
         Contents::Repository => "A repository of its own, whose files do not show.".to_owned(),
-        Contents::Unread => "Not read: the changes are longer than the daemon reads.".to_owned(),
-        Contents::Unreadable => "The daemon may not read it.".to_owned(),
+        Contents::Unread => "Not read, as a note above says.".to_owned(),
+        Contents::Unreadable => "The daemon could not read it.".to_owned(),
     })
 }
 
@@ -1007,7 +1007,7 @@ mod tests {
         assert_eq!(rows(&noted)[0], "Changes since def5678 3 files", "{noted}");
         for said in [
             "This thread has no record of the commit it started at, so these are the changes since the commit",
-            "The changes are longer than the 4 MiB the daemon reads, so those it did not reach show no lines.",
+            "The changes are longer than the 4 MiB the daemon reads or sends, so those it did not reach show no",
             "Only the first 1000 files Git does not track are listed.",
         ] {
             assert!(noted.contains(said), "{said:?} is not said:\n{noted}");
