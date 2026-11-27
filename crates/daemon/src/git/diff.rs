@@ -1747,7 +1747,7 @@ pub(super) mod tests {
 
     /// Files, each with its change, as the message would write them, but for the commas between them.
     fn each_written(files: &[FileDiff]) -> usize {
-        files.iter().map(|file| nullcode_protocol::written(file)).sum()
+        files.iter().map(nullcode_protocol::written).sum()
     }
 
     /// `count` files named `named` with a number after it, each changed by `each` quotes.
