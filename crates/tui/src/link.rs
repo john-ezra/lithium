@@ -1,12 +1,13 @@
-//! The interface's connection to its daemon.
+//! The interface's link to its daemon: a connection, and once the app runs, a new connection each time one drops.
 
 use nullcode_protocol::{
     ClientMessage, DaemonMessage, DecodeError, Hello, LocalUser, PROTOCOL_VERSION, Thread, ThreadId, decode, encode,
 };
 use opentui::app::{AppProxy, ProxyError};
 use std::io;
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -14,6 +15,13 @@ use tokio::sync::mpsc;
 
 /// How long the daemon has to say hello once it accepts the connection, which it does at once.
 const HELLO_WITHIN: Duration = Duration::from_secs(5);
+
+/// The wait before the second try to bring a dropped link back, the first being at once. Each wait after it is
+/// twice the one before, up to [`LONGEST_WAIT`].
+const FIRST_WAIT: Duration = Duration::from_millis(250);
+
+/// The longest wait between tries to bring a dropped link back.
+pub const LONGEST_WAIT: Duration = Duration::from_secs(4);
 
 /// A connection to the daemon that has exchanged hellos.
 pub struct Link {
@@ -23,61 +31,135 @@ pub struct Link {
     writer: OwnedWriteHalf,
 }
 
-/// The connection to the daemon ended, for the reason given in words for the user. Nothing arrives after it.
-pub struct Disconnected(pub String);
+/// The link to the daemon is down, for `reason`, in words for the user: its connection ended, or the latest try to
+/// bring it back failed. It is tried again if `retrying`, and else it stays down. `unsent` is what the app handed the
+/// connection that ended and the link wrote none of, in the order handed, which only the first word of a drop holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Disconnected {
+    pub reason: String,
+    pub retrying: bool,
+    pub unsent: Vec<ClientMessage>,
+}
+
+/// The link to the daemon is back, on a new connection that follows no thread and not the list. What the app is sent
+/// after this comes over it, and what the app hands the outbox after this goes over it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reconnected;
+
+/// Where the app hands the daemon its messages: always to the connection it was last told of, by the link's start or a
+/// [`Reconnected`]. A message is never carried over to the next connection, since the app could not yet know it was
+/// for a connection that follows nothing: one the connection that ended had taken and not begun to write comes back
+/// in [`Disconnected::unsent`], and one handed after it ended is not taken.
+#[derive(Clone)]
+pub struct Outbox(Arc<Mutex<mpsc::UnboundedSender<ClientMessage>>>);
+
+impl Outbox {
+    /// Hands `message` to the connection, and says whether it took it: one that has ended takes nothing.
+    pub fn send(&self, message: ClientMessage) -> bool {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).send(message).is_ok()
+    }
+
+    fn switch_to(&self, connection: mpsc::UnboundedSender<ClientMessage>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = connection;
+    }
+}
+
+/// Why there is no connection to the daemon, in words for the user.
+enum Failed {
+    /// Nothing answered as a daemon does, which a daemon starting changes: there is no socket, nothing listens, the
+    /// connection closed, even partway through a hello, or no hello came in time.
+    Unanswered(io::Error),
+    /// What answered is no daemon this interface may use, and answers the same however often it is asked: it is of
+    /// another account, or the kernel keeps this account from its socket, it speaks another protocol, or its whole
+    /// first line is no hello, so it is no daemon of this kind.
+    Refused(io::Error),
+}
+
+impl From<Failed> for io::Error {
+    fn from(failed: Failed) -> Self {
+        match failed {
+            Failed::Unanswered(error) | Failed::Refused(error) => error,
+        }
+    }
+}
 
 impl Link {
     /// Connects to the daemon listening at `path`, if this user's own account runs it. The error says, for the
     /// user, why there is no connection.
     pub async fn connect(path: &Path) -> io::Result<Self> {
-        Self::connect_as(path, LocalUser::current(), HELLO_WITHIN).await
+        Ok(Self::connect_as(path, LocalUser::current(), HELLO_WITHIN).await?)
     }
 
-    async fn connect_as(path: &Path, user: LocalUser, hello_within: Duration) -> io::Result<Self> {
+    async fn connect_as(path: &Path, user: LocalUser, hello_within: Duration) -> Result<Self, Failed> {
         let stream = UnixStream::connect(path).await.map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => io::Error::new(
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => Failed::Unanswered(io::Error::new(
                 error.kind(),
                 format!("no daemon is listening at {}; start one with nullcoded", path.display()),
-            ),
-            _ => error,
+            )),
+            // The socket and the directories to it are this account's own wherever its daemon serves.
+            io::ErrorKind::PermissionDenied => Failed::Refused(io::Error::new(
+                error.kind(),
+                format!(
+                    "the socket at {} is not this account's to use, so another account may serve it: {error}",
+                    path.display()
+                ),
+            )),
+            _ => Failed::Unanswered(error),
         })?;
         let peer = stream.peer_cred().map_err(|error| {
-            io::Error::new(error.kind(), format!("cannot tell who serves the socket at {}: {error}", path.display()))
+            let reason = format!("cannot tell who serves the socket at {}: {error}", path.display());
+            Failed::Unanswered(io::Error::new(error.kind(), reason))
         })?;
         user.check_peer(peer.uid()).map_err(|error| {
-            io::Error::new(
+            Failed::Refused(io::Error::new(
                 error.kind(),
                 format!(
                     "the socket at {} is served by another account, so nullcode will not use it: {error}",
                     path.display()
                 ),
-            )
+            ))
         })?;
         let (reader, mut writer) = stream.into_split();
-        let mut lines = BufReader::new(reader).lines();
+        let mut reader = BufReader::new(reader);
 
         let exchange = async {
             writer.write_all(&encode(&Hello::current())).await?;
-            next_line(&mut lines).await
+            let mut line = Vec::new();
+            reader.read_until(b'\n', &mut line).await?;
+            match line.pop() {
+                Some(b'\n') => Ok(line),
+                // The connection closed before the line ended, as it does when a daemon stops partway.
+                _ => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the daemon closed the connection")),
+            }
         };
-        let line = tokio::time::timeout(hello_within, exchange).await.map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "the program listening at {} did not say hello within {} seconds, as a daemon does at once",
-                    path.display(),
-                    hello_within.as_secs_f32()
-                ),
-            )
-        })??;
-        let hello: Hello = decode(&line).map_err(|error| unreadable(1, error))?;
+        let line = tokio::time::timeout(hello_within, exchange)
+            .await
+            .map_err(|_| {
+                Failed::Unanswered(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "the program listening at {} did not say hello within {} seconds, as a daemon does at once",
+                        path.display(),
+                        hello_within.as_secs_f32()
+                    ),
+                ))
+            })?
+            .map_err(Failed::Unanswered)?;
+        let no_daemon = |why: String| {
+            let reason = format!("the program listening at {} is no daemon of this kind: {why}", path.display());
+            Failed::Refused(io::Error::new(io::ErrorKind::InvalidData, reason))
+        };
+        let line = String::from_utf8(line)
+            .map_err(|_| no_daemon("its first line is not UTF-8, where a hello was due".to_owned()))?;
+        let hello: Hello =
+            decode(&line).map_err(|error| no_daemon(format!("its first line is {error}, where a hello was due")))?;
         if !hello.is_compatible() {
-            return Err(io::Error::other(format!(
+            return Err(Failed::Refused(io::Error::other(format!(
                 "the daemon speaks protocol {}, and this nullcode speaks {PROTOCOL_VERSION}",
                 hello.protocol
-            )));
+            ))));
         }
-        Ok(Self { lines, received: 1, writer })
+        Ok(Self { lines: reader.lines(), received: 1, writer })
     }
 
     /// Follows the daemon's thread `thread`, and returns it as it stands. The error says, for the user, why there is
@@ -93,15 +175,157 @@ impl Link {
         }
     }
 
-    /// Starts carrying messages on the current Tokio runtime. Each later message from the daemon reaches `proxy`
-    /// as a [`DaemonMessage`], and a [`Disconnected`] follows the last. Messages given to the returned sender go to
-    /// the daemon in order.
-    pub fn carry(self, proxy: AppProxy) -> mpsc::UnboundedSender<ClientMessage> {
-        let (outbox, queue) = mpsc::unbounded_channel();
-        tokio::spawn(receive(self.lines, self.received, proxy));
-        tokio::spawn(transmit(self.writer, queue));
+    /// Starts carrying messages on the current Tokio runtime, until the app ends: each later message from the daemon
+    /// reaches `proxy` as a [`DaemonMessage`], and each message handed to the returned outbox goes to the daemon, in
+    /// order. When the connection ends the app is told it is [`Disconnected`], and the link tries at once to bring
+    /// it back from the daemon at `path`, and then again after each wait, the waits growing to [`LONGEST_WAIT`],
+    /// telling the app why each try failed, until one is [`Reconnected`]. A daemon that answers as no daemon this
+    /// interface may use is not tried again. A connection that stayed up as long as the longest wait starts the waits
+    /// over, so that a daemon that keeps dropping it is tried no more often than the longest wait allows. No timer
+    /// runs while the link is up.
+    pub fn carry(self, path: PathBuf, proxy: AppProxy) -> Outbox {
+        let (connection, queue) = mpsc::unbounded_channel();
+        let outbox = Outbox(Arc::new(Mutex::new(connection)));
+        tokio::spawn(keep(self, queue, path, outbox.clone(), proxy));
         outbox
     }
+
+    /// Carries messages over the connection until it ends, and says why it ended and what of `queue` it wrote none of,
+    /// in order, or nothing if the app has ended. Once it has ended, `queue` takes nothing more.
+    async fn serve(
+        self,
+        mut queue: mpsc::UnboundedReceiver<ClientMessage>,
+        proxy: &AppProxy,
+    ) -> Option<(String, Vec<ClientMessage>)> {
+        let Self { mut lines, received, mut writer } = self;
+        // Outside what the select below drops, so that the message being written when the connection ends is known,
+        // and so is whether any of it was written.
+        let mut writing: Option<(ClientMessage, usize)> = None;
+        let transmit = async {
+            while let Some(message) = queue.recv().await {
+                let line = encode(&message);
+                let (_, written) = writing.insert((message, 0));
+                if let Err(error) = write_line(&mut writer, &line, written).await {
+                    return format!("the connection to the daemon failed: {error}");
+                }
+                writing = None;
+            }
+            // Only the app's end closes the queue, which the receiving side then finds.
+            std::future::pending().await
+        };
+        let reason = tokio::select! {
+            reason = receive(&mut lines, received, proxy) => reason?,
+            reason = transmit => reason,
+        };
+        // A line partly written may have reached the daemon, which reads a last line without its newline.
+        let mut unsent: Vec<ClientMessage> =
+            writing.and_then(|(message, written)| (written == 0).then_some(message)).into_iter().collect();
+        queue.close();
+        while let Ok(message) = queue.try_recv() {
+            unsent.push(message);
+        }
+        Some((reason, unsent))
+    }
+}
+
+/// The waits before each try to bring a dropped link back: none before the first, then [`FIRST_WAIT`], each after it
+/// twice the one before, up to [`LONGEST_WAIT`]. A link that drops again soon after it came back goes on from the wait
+/// reached, so that a daemon that keeps dropping it is tried no more often than the longest wait allows; one that
+/// stayed up as long as the longest wait starts them over.
+struct Waits {
+    next: Duration,
+}
+
+impl Waits {
+    fn new() -> Self {
+        Self { next: Duration::ZERO }
+    }
+
+    /// The wait before the next try.
+    fn take(&mut self) -> Duration {
+        let wait = self.next;
+        self.next = if wait.is_zero() { FIRST_WAIT } else { (wait * 2).min(LONGEST_WAIT) };
+        wait
+    }
+
+    /// Takes it that the link dropped after it was `up` for so long.
+    fn dropped_after(&mut self, up: Duration) {
+        if up >= LONGEST_WAIT {
+            *self = Self::new();
+        }
+    }
+}
+
+/// Carries messages over `link`, and over a new connection to the daemon at `path` each time one ends, switching
+/// `outbox` to each, until the app ends or a daemon is refused.
+async fn keep(
+    mut link: Link,
+    mut queue: mpsc::UnboundedReceiver<ClientMessage>,
+    path: PathBuf,
+    outbox: Outbox,
+    proxy: AppProxy,
+) {
+    let mut waits = Waits::new();
+    loop {
+        let up = Instant::now();
+        let Some((mut reason, mut unsent)) = link.serve(queue, &proxy).await else { return };
+        waits.dropped_after(up.elapsed());
+        link = loop {
+            if !tell(&proxy, Disconnected { reason, retrying: true, unsent: std::mem::take(&mut unsent) }).await {
+                return;
+            }
+            tokio::time::sleep(waits.take()).await;
+            match Link::connect_as(&path, LocalUser::current(), HELLO_WITHIN).await {
+                Ok(link) => break link,
+                Err(Failed::Unanswered(error)) => reason = error.to_string(),
+                Err(Failed::Refused(error)) => {
+                    tell(&proxy, Disconnected { reason: error.to_string(), retrying: false, unsent: Vec::new() }).await;
+                    return;
+                }
+            }
+        };
+        let connection;
+        (connection, queue) = mpsc::unbounded_channel();
+        // On the app's thread, in order with what the app is told, so that what it hands the outbox before it learns
+        // of the new connection never goes over it.
+        let switched = deliver(|| {
+            let (outbox, connection) = (outbox.clone(), connection.clone());
+            proxy.post(move |_| outbox.switch_to(connection))
+        });
+        if !switched.await || !tell(&proxy, Reconnected).await {
+            return;
+        }
+    }
+}
+
+/// Hands `message` to the app, waiting while its queue is full, and says whether the app is still there to take it.
+async fn tell<M: Clone + Send + 'static>(proxy: &AppProxy, message: M) -> bool {
+    deliver(|| proxy.send(message.clone())).await
+}
+
+/// Pushes what `push` does to the app, again while the app's queue is full, and says whether the app is still there.
+async fn deliver(mut push: impl FnMut() -> Result<(), ProxyError>) -> bool {
+    loop {
+        match push() {
+            Ok(()) => return true,
+            Err(ProxyError::Closed) => return false,
+            Err(ProxyError::Full) => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    }
+}
+
+/// Writes `line` whole, counting in `written` how many of its bytes have been written, so that it says so however
+/// the write ends.
+async fn write_line(writer: &mut OwnedWriteHalf, line: &[u8], written: &mut usize) -> io::Result<()> {
+    while *written < line.len() {
+        match writer.write(&line[*written..]).await {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(count) => *written += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 async fn next_line(lines: &mut Lines<BufReader<OwnedReadHalf>>) -> io::Result<String> {
@@ -117,39 +341,26 @@ fn unreadable(number: u64, error: DecodeError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("the daemon's line {number} is {error}"))
 }
 
-async fn receive(mut lines: Lines<BufReader<OwnedReadHalf>>, mut received: u64, proxy: AppProxy) {
-    let reason = loop {
+/// Hands each message from the daemon to the app until the connection ends, and says why it ended, or nothing if the
+/// app has ended.
+async fn receive(lines: &mut Lines<BufReader<OwnedReadHalf>>, mut received: u64, proxy: &AppProxy) -> Option<String> {
+    loop {
         let message = match lines.next_line().await {
             Ok(Some(line)) => {
                 received += 1;
                 match decode::<DaemonMessage>(&line) {
                     Ok(message) => message,
-                    Err(error) => break unreadable(received, error).to_string(),
+                    Err(error) => return Some(unreadable(received, error).to_string()),
                 }
             }
-            Ok(None) => break "the daemon closed the connection".to_owned(),
-            Err(error) => break format!("the connection to the daemon failed: {error}"),
+            Ok(None) => return Some("the daemon closed the connection".to_owned()),
+            Err(error) => return Some(format!("the connection to the daemon failed: {error}")),
         };
         match proxy.send(message) {
             Ok(()) => {}
-            Err(ProxyError::Closed) => return,
-            // Dropping one message would leave the conversation silently wrong; ending the link says so.
-            Err(ProxyError::Full) => break "the interface fell behind the daemon".to_owned(),
-        }
-    };
-    loop {
-        match proxy.send(Disconnected(reason.clone())) {
-            Ok(()) | Err(ProxyError::Closed) => return,
-            Err(ProxyError::Full) => tokio::time::sleep(Duration::from_millis(10)).await,
-        }
-    }
-}
-
-async fn transmit(mut writer: OwnedWriteHalf, mut queue: mpsc::UnboundedReceiver<ClientMessage>) {
-    while let Some(message) = queue.recv().await {
-        // The receiving side sees the same failure and reports it.
-        if writer.write_all(&encode(&message)).await.is_err() {
-            return;
+            Err(ProxyError::Closed) => return None,
+            // Dropping one message would leave the conversation silently wrong; a new connection catches up instead.
+            Err(ProxyError::Full) => return Some("the interface fell behind the daemon".to_owned()),
         }
     }
 }
@@ -159,15 +370,29 @@ mod tests {
     use super::*;
     use crate::testing::TestDirectory;
     use std::io::Read;
-    use std::os::unix::fs::DirBuilderExt;
+
+    /// A dropped link is tried again at once, then after waits that double to a few seconds and stay there; one that
+    /// drops again soon after it came back goes on from the wait it reached, and one that stayed up starts over.
+    #[test]
+    fn the_waits_between_tries_grow_to_a_few_seconds_and_start_over_once_the_link_has_stayed_up() {
+        let mut waits = Waits::new();
+        let millis = |waits: &mut Waits, count| (0..count).map(|_| waits.take().as_millis()).collect::<Vec<_>>();
+
+        let first = millis(&mut waits, 7);
+        waits.dropped_after(LONGEST_WAIT - Duration::from_millis(1));
+        let soon = millis(&mut waits, 1);
+        waits.dropped_after(LONGEST_WAIT);
+        let later = millis(&mut waits, 2);
+
+        assert_eq!(first, [0, 250, 500, 1000, 2000, 4000, 4000]);
+        assert_eq!((soon, later), (vec![4000], vec![0, 250]));
+    }
 
     /// Whoever serves the socket reads every message, so only a daemon of this user's own account may.
     #[test]
     fn the_interface_refuses_a_daemon_of_another_account_without_sending_a_byte() {
-        let directory = TestDirectory(std::env::temp_dir().join(format!("nullcode-link-test-{}", std::process::id())));
         // Private, so that only who serves the socket can be the reason to refuse.
-        std::fs::DirBuilder::new().mode(0o700).create(&directory.0).unwrap();
-        let path = directory.0.join("nullcoded.sock");
+        let (_directory, path) = socket_place("stranger");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         listener.set_nonblocking(true).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -179,8 +404,10 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(2), Link::connect_as(&path, expected, HELLO_WITHIN)).await
         });
 
-        let refused = link.expect("the interface refused at once").err().map(|error| error.kind());
-        assert_eq!(refused, Some(io::ErrorKind::PermissionDenied));
+        let Err(Failed::Refused(refused)) = link.expect("the interface refused at once") else {
+            panic!("the interface took the stranger, or would try it again");
+        };
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{refused}");
         let mut received = Vec::new();
         if let Ok((mut connection, _)) = listener.accept() {
             connection.set_nonblocking(false).unwrap();
@@ -193,9 +420,7 @@ mod tests {
     /// and waiting on it would leave the interface hanging with nothing on the screen.
     #[test]
     fn the_interface_gives_up_on_a_listener_that_accepts_and_never_says_hello_and_says_so() {
-        let directory = TestDirectory(std::env::temp_dir().join(format!("nullcode-hello-test-{}", std::process::id())));
-        std::fs::DirBuilder::new().mode(0o700).create(&directory.0).unwrap();
-        let path = directory.0.join("nullcoded.sock");
+        let (_directory, path) = socket_place("silent");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let within = Duration::from_millis(200);
@@ -205,8 +430,97 @@ mod tests {
         });
         drop(listener);
 
-        let error = link.expect("the interface gave up in time").err().expect("the interface took the listener");
+        let Err(Failed::Unanswered(error)) = link.expect("the interface gave up in time") else {
+            panic!("the interface took the listener, or would not try again");
+        };
         assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
         assert!(error.to_string().contains("did not say hello within 0.2 seconds"), "{error}");
+    }
+
+    /// A private directory for one test, with the path of a socket in it.
+    fn socket_place(name: &str) -> (TestDirectory, PathBuf) {
+        let directory = TestDirectory::new(name);
+        let path = directory.0.join("nullcoded.sock");
+        (directory, path)
+    }
+
+    /// What the interface makes of a listener at `path` that, once it has accepted and read the interface's hello,
+    /// writes `first` and closes.
+    fn met_saying(path: &Path, first: &'static [u8]) -> Result<Link, Failed> {
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+        let listening = std::thread::spawn(move || {
+            use std::io::{BufRead, Write};
+            let (mut connection, _) = listener.accept().unwrap();
+            // Read, so that closing leaves nothing unread, which would reset the connection instead.
+            std::io::BufReader::new(&connection).read_line(&mut String::new()).unwrap();
+            connection.write_all(first).unwrap();
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let link = runtime.block_on(Link::connect_as(path, LocalUser::current(), HELLO_WITHIN));
+        listening.join().unwrap();
+        link
+    }
+
+    /// A hello cut off by the connection closing is an exchange that ended, as one with a daemon stopping does, and
+    /// is tried again; a whole first line that cannot be a hello is from no daemon of this kind, and is not.
+    #[test]
+    fn a_hello_cut_off_is_tried_again_and_a_whole_first_line_that_is_no_hello_is_not() {
+        let (_directory, path) = socket_place("framing");
+        let cut_off = met_saying(&path, br#"{"protocol":"#);
+        std::fs::remove_file(&path).unwrap();
+        let not_text = met_saying(&path, b"\xff\xfe\n");
+        std::fs::remove_file(&path).unwrap();
+        let not_hello = met_saying(&path, b"SSH-2.0-OpenSSH\n");
+
+        assert!(matches!(cut_off, Err(Failed::Unanswered(_))), "a hello cut off was not to be tried again");
+        for (what, met) in [("not UTF-8", not_text), ("no hello", not_hello)] {
+            let Err(Failed::Refused(error)) = met else { panic!("a first line {what} was to be tried again") };
+            assert!(error.to_string().contains("is no daemon of this kind"), "{error}");
+        }
+    }
+
+    /// A socket the kernel will not let this account connect to is another account's, which no try changes.
+    #[test]
+    fn a_socket_the_kernel_will_not_let_this_account_reach_is_not_tried_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_directory, path) = socket_place("denied");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+        let link = runtime.block_on(Link::connect_as(&path, LocalUser::current(), HELLO_WITHIN));
+
+        let Err(Failed::Refused(error)) = link else { panic!("a socket denied to this account was to be tried again") };
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        assert!(error.to_string().contains("not this account's to use"), "{error}");
+    }
+
+    /// When the connection ends, what the link was handed and knows it wrote none of is told back, so the app can
+    /// say it was not sent; what it may have written is not, since only the daemon's thread can tell.
+    #[test]
+    fn a_connection_that_ends_tells_back_what_it_was_handed_and_wrote_none_of() {
+        let (_directory, path) = socket_place("unsent");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let daemon = std::thread::spawn(move || {
+            use std::io::{BufRead, Write};
+            let (mut connection, _) = listener.accept().unwrap();
+            connection.write_all(&encode(&Hello::current())).unwrap();
+            std::io::BufReader::new(&connection).read_line(&mut String::new()).unwrap();
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let link = runtime.block_on(Link::connect_as(&path, LocalUser::current(), HELLO_WITHIN)).ok().unwrap();
+        daemon.join().unwrap();
+        let (connection, queue) = mpsc::unbounded_channel();
+        let handed = ["One", "Two"].map(|text| ClientMessage::Send { thread: ThreadId(1), text: text.to_owned() });
+        for message in &handed {
+            connection.send(message.clone()).unwrap();
+        }
+        let app = opentui::testing::TestApp::new(20, 5);
+
+        let ended = runtime.block_on(link.serve(queue, &app.proxy()));
+
+        let (_, unsent) = ended.expect("the app is there");
+        assert_eq!(unsent, handed);
+        assert!(connection.send(ClientMessage::List).is_err(), "the connection that ended still takes messages");
     }
 }
