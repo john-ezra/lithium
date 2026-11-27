@@ -40,9 +40,10 @@
 //! - It is bounded, in time, in what is read, and in what is sent. Git is ended once it has printed [`LONGEST`] or
 //!   [`DIFF_LIMIT`] has passed. Of the files Git does not track, the daemon lists no more than [`MOST_UNTRACKED`] and
 //!   reads no more than is left of [`LONGEST`], each read counted before it is made, as [`read_file`] makes them: no
-//!   more of one than [`LONGEST_FILE`], and of a binary one no more than tells it is. Of what it sends, no change of
-//!   one file is longer than [`LONGEST_FILE`], and all of them together no longer than [`LONGEST`], each as the
-//!   message writes it, as [`sent`] holds them.
+//!   more of one than [`LONGEST_FILE`], and of a binary one no more than tells it is. Of what it sends, as the message
+//!   writes it, no change of one file is longer than [`LONGEST_FILE`], and the files, their names and changes, all
+//!   together no longer than [`LONGEST`], as [`sent`] holds them: the rest of the message is its commit and what cut
+//!   it, a few hundred bytes.
 //!
 //! What the holding of the top leaves possible: the path Git names as the top may name another folder by the moment
 //! the daemon opens it, as one moved into its place; the diff is then of that folder, all of it read in it, or refused
@@ -176,10 +177,10 @@ impl Git {
         let listed = paths.len() as u64;
         let left = if tracked.cut { 0 } else { LONGEST - tracked.stdout.len() };
         let (untracked, reached) = self.untracked_files(top, paths, left, deadline).await;
-        let (files, long) = sent(one_per_path(files, untracked));
+        let Sent { files, unread, unlisted } = sent(one_per_path(files, untracked));
         let mut cut = Vec::new();
-        if tracked.cut || reached == Reached::Long || long {
-            cut.push(Cut::Long { bytes: LONGEST as u64, every_file });
+        if tracked.cut || reached == Reached::Long || unread || unlisted {
+            cut.push(Cut::Long { bytes: LONGEST as u64, every_file: every_file && !unlisted });
         }
         if more {
             cut.push(Cut::Untracked { listed });
@@ -237,26 +238,46 @@ async fn read_out(
     }
 }
 
-/// `files` as the daemon sends them: each change no longer than [`LONGEST_FILE`] as a message writes it, or else too
-/// large to show, and all of them together no longer than [`LONGEST`] as written, each past that unread; and whether
-/// that cut them. As written, since that is what a link between machines carries, where a quote takes two bytes and
-/// a control character up to six.
-fn sent(mut files: Vec<FileDiff>) -> (Vec<FileDiff>, bool) {
+/// `files` as the daemon sends them, each as a message writes it, which is what a link between machines carries, where
+/// a quote takes two bytes and a control character up to six: each change no longer than [`LONGEST_FILE`], or else
+/// too large to show, and all the files together, their names and changes, no longer than [`LONGEST`], each change
+/// past that unread, and, where even a file's name and what is said of it pass that, it and every file after it left
+/// out of the list.
+fn sent(files: Vec<FileDiff>) -> Sent {
     let mut left = LONGEST;
-    let mut cut = false;
-    for file in &mut files {
-        let Contents::Hunks(hunks) = &file.contents else { continue };
-        let length = nullcode_protocol::written(hunks);
-        if length > LONGEST_FILE {
-            file.contents = Contents::TooLarge;
-        } else if cut || length > left {
-            cut = true;
-            file.contents = Contents::Unread;
-        } else {
-            left -= length;
+    let mut sent = Sent { files: Vec::new(), unread: false, unlisted: false };
+    for mut file in files {
+        if let Contents::Hunks(hunks) = &file.contents {
+            if nullcode_protocol::written(hunks) > LONGEST_FILE {
+                file.contents = Contents::TooLarge;
+            } else if sent.unread {
+                file.contents = Contents::Unread;
+            }
         }
+        // And the comma before the next.
+        let mut length = nullcode_protocol::written(&file) + 1;
+        if length > left && matches!(file.contents, Contents::Hunks(_)) {
+            sent.unread = true;
+            file.contents = Contents::Unread;
+            length = nullcode_protocol::written(&file) + 1;
+        }
+        if length > left {
+            sent.unlisted = true;
+            break;
+        }
+        left -= length;
+        sent.files.push(file);
     }
-    (files, cut)
+    sent
+}
+
+/// The files of a diff as [`sent`] bounds them.
+struct Sent {
+    files: Vec<FileDiff>,
+    /// Whether the bound left a change unread.
+    unread: bool,
+    /// Whether it left files out of the list.
+    unlisted: bool,
 }
 
 /// The files of a diff, one for each path, the files Git tracks first: a file Git tracked at the commit and does not
@@ -1724,36 +1745,49 @@ pub(super) mod tests {
         assert_eq!((files[1].change, &files[1].contents), (Change::TypeChanged, &Contents::Hunks(both.to_owned())));
     }
 
+    /// Files, each with its change, as the message would write them, but for the commas between them.
+    fn each_written(files: &[FileDiff]) -> usize {
+        files.iter().map(|file| nullcode_protocol::written(file)).sum()
+    }
+
+    /// `count` files named `named` with a number after it, each changed by `each` quotes.
+    fn of_quotes(count: usize, named: &str, each: usize) -> Vec<FileDiff> {
+        let file = |number| FileDiff {
+            path: format!("{named}{number}"),
+            from: None,
+            change: Change::Modified,
+            lines: None,
+            contents: Contents::Hunks("\"".repeat(each)),
+        };
+        (0..count).map(file).collect()
+    }
+
     /// What the daemon sends of the changes is bounded as the message writes them, where a quote takes two bytes:
     /// sixteen files of 240 KiB of quotes each, within every bound as text, are each too large to show as written; and
-    /// twenty of 120 KiB each are cut where what is written of them would pass the bound of all of them.
+    /// of twenty of 120 KiB each, those past where what is written of them would pass the bound of all of them are
+    /// unread, and every file is listed.
     #[test]
     fn the_changes_sent_are_bounded_as_the_message_writes_them() {
-        let quotes = |files: usize, each: usize| -> Vec<FileDiff> {
-            let file = |number| FileDiff {
-                path: format!("quotes/{number}"),
-                from: None,
-                change: Change::Modified,
-                lines: None,
-                contents: Contents::Hunks("\"".repeat(each)),
-            };
-            (0..files).map(file).collect()
-        };
+        let large = sent(of_quotes(16, "quotes/", 240 * 1024));
+        let many = sent(of_quotes(20, "quotes/", 120 * 1024));
 
-        let (large, _) = sent(quotes(16, 240 * 1024));
-        let (many, cut) = sent(quotes(20, 120 * 1024));
+        assert!(large.files.iter().all(|file| file.contents == Contents::TooLarge));
+        let shown = many.files.iter().filter(|file| matches!(file.contents, Contents::Hunks(_))).count();
+        assert!(many.unread && !many.unlisted && many.files.len() == 20);
+        assert!(each_written(&many.files) + many.files.len() <= LONGEST, "{} written", each_written(&many.files));
+        assert_eq!(shown, LONGEST / (240 * 1024));
+    }
 
-        assert!(large.iter().all(|file| file.contents == Contents::TooLarge));
-        // Each as the message writes it, but for its quotes.
-        let written: Vec<usize> = many
-            .iter()
-            .filter_map(|file| match &file.contents {
-                Contents::Hunks(hunks) => Some(nullcode_protocol::encode(hunks).len() - 3),
-                _ => None,
-            })
-            .collect();
-        assert!(cut && written.iter().sum::<usize>() <= LONGEST, "{} written", written.iter().sum::<usize>());
-        assert_eq!(written.len(), LONGEST / (240 * 1024));
+    /// Names are bounded with the changes, as the message writes them, where a control character takes six bytes:
+    /// files named in thousands of them each, each changing a line, pass the bound by their names alone, and those
+    /// past it are left out of the list, which says so.
+    #[test]
+    fn the_names_sent_are_bounded_with_the_changes_as_the_message_writes_them() {
+        let named = "\u{1}".repeat(4000);
+        let files = sent(of_quotes(1000, &named, 1));
+
+        assert!(files.unlisted && !files.files.is_empty() && files.files.len() < 1000, "{} listed", files.files.len());
+        assert!(each_written(&files.files) + files.files.len() <= LONGEST, "{} written", each_written(&files.files));
     }
 
     /// Git ended within its patches has every file listed, those it finished shown, and the rest unread; ended

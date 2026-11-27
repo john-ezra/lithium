@@ -86,9 +86,9 @@ pub enum Contents {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "bound", rename_all = "snake_case")]
 pub enum Cut {
-    /// The diff is longer than the `bytes` the daemon reads of one, or sends of its files' changes as this message
-    /// writes them: the files it had not reached show as [`Contents::Unread`], and unless `every_file` the list itself
-    /// was cut, so some files Git tracks are not in it.
+    /// The diff is longer than the `bytes` the daemon reads of one, or sends of its files, their names and changes,
+    /// as this message writes them: the files it had not reached show as [`Contents::Unread`], and unless `every_file`
+    /// the list itself was cut, so some files are not in it.
     Long { bytes: u64, every_file: bool },
     /// More files that Git does not track differ than the daemon lists: only the first `listed` are.
     Untracked { listed: u64 },
