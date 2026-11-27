@@ -65,27 +65,32 @@ const BRANCHES: &str = "nullcode-";
 /// The longest, in bytes, of a name the daemon gives a folder it makes for a worktree, well within any system's.
 const FOLDER_NAME_LIMIT: usize = 64;
 
-/// Of the variables `git rev-parse --local-env-vars` lists as local to a repository, those that say which repository
-/// Git acts on and how it reads it. Each is taken out of the environment of every `git` the daemon runs, so that the
+/// The variables that say which repository Git acts on: its Git directory, its work tree and where in it Git is, its
+/// index, its objects, its refs and the namespace among them, the files of its own that say how deep its history goes,
+/// and the file `git config` reads. Each is taken out of the environment of every `git` the daemon runs, so that the
 /// repository is always the one the thread's folder is in, even for a daemon started where they are set, as inside a
-/// Git hook. The two others it lists, `GIT_CONFIG_COUNT` and `GIT_CONFIG_PARAMETERS`, hold settings given in the
-/// environment, as `-c` does and as a shell the daemon was started in may: the user's own, as his settings file is,
-/// and so kept for every `git`, whatever it is run for, the daemon's own settings outranking them as they do his
-/// file's.
-const REPOSITORY_VARIABLES: [&str; 13] = [
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_CONFIG",
-    "GIT_OBJECT_DIRECTORY",
+/// Git hook. Git lists most of them as local to a repository; not all, so the list is the daemon's own.
+///
+/// Every other variable Git reads says how the user wants Git to behave, and is his, kept as his settings file is:
+/// how to find a repository (`GIT_CEILING_DIRECTORIES`, `GIT_DISCOVERY_ACROSS_FILESYSTEM`), how to read objects
+/// (`GIT_NO_REPLACE_OBJECTS`, `GIT_REPLACE_REF_BASE`), how to make a new repository, which the daemon never does,
+/// and settings given in the environment (`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`), which the daemon's own
+/// outrank as they do his file's; but for those [`PATHSPEC_VARIABLES`] names, and those the daemon replaces.
+const REPOSITORY_VARIABLES: [&str; 14] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_IMPLICIT_WORK_TREE",
-    "GIT_GRAFT_FILE",
-    "GIT_INDEX_FILE",
-    "GIT_NO_REPLACE_OBJECTS",
-    "GIT_REPLACE_REF_BASE",
     "GIT_PREFIX",
-    "GIT_SHALLOW_FILE",
     "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_QUARANTINE_PATH",
+    "GIT_REFERENCE_BACKEND",
+    "GIT_NAMESPACE",
+    "GIT_SHALLOW_FILE",
+    "GIT_GRAFT_FILE",
+    "GIT_CONFIG",
 ];
 
 /// The variables that say how Git reads a pathspec, which are for what the user types. Each is taken out of the
@@ -889,26 +894,49 @@ mod tests {
         assert_eq!(repository_name("/.git"), "repository");
     }
 
-    /// The variables Git itself lists as local to a repository are each either taken out of `git`'s environment or
-    /// kept as the user's settings, so a Git that lists another fails this, rather than the daemon's leaving it in
-    /// unweighed.
+    /// Each variable Git itself lists as local to a repository is either taken out of `git`'s environment or kept as
+    /// the user's, so a Git that lists another fails this, rather than the daemon's leaving it in unweighed.
     #[tokio::test]
-    async fn each_variable_git_lists_as_local_to_a_repository_is_taken_out_or_kept_as_the_users_settings() {
+    async fn each_variable_git_lists_as_local_to_a_repository_is_taken_out_or_kept_as_the_users() {
         let directory = TestDirectory::new();
         std::fs::create_dir_all(&directory.0).unwrap();
+        let users = ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE"];
 
         let listed =
             Git::with_settings("/dev/null").run(&directory.0, Purpose::Read, ["rev-parse", "--local-env-vars"]).await;
 
-        let mut listed: Vec<String> = listed.unwrap().stdout.lines().map(str::to_owned).collect();
-        let mut weighed: Vec<String> = REPOSITORY_VARIABLES
-            .iter()
-            .chain(&["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"])
-            .map(|&name| name.into())
+        let listed = listed.unwrap();
+        let unweighed: Vec<&str> = listed
+            .stdout
+            .lines()
+            .filter(|name| !REPOSITORY_VARIABLES.contains(name) && !users.contains(name))
             .collect();
-        listed.sort();
-        weighed.sort();
-        assert_eq!(weighed, listed);
+        assert_eq!(unweighed, [""; 0]);
+    }
+
+    /// How the user wants Git to read objects is his to say, as his own `git worktree add` would honour it: a worktree
+    /// is checked out without the replacements the repository has where the daemon's environment says to use none, or
+    /// to look for them elsewhere.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_making_reads_objects_as_the_environment_says_the_user_wants_them_read() {
+        let directory = TestDirectory::new();
+        let repository = origin(&directory.0, "project");
+        let replacement = directory.0.join("replacement");
+        std::fs::write(&replacement, "Replaced\n").unwrap();
+        let replacement = git(&repository, &["hash-object", "-w", replacement.to_str().unwrap()]);
+        let readme = git(&repository, &["rev-parse", "HEAD:README.md"]);
+        git(&repository, &["replace", &readme, &replacement]);
+        let read = [("GIT_NO_REPLACE_OBJECTS", "1"), ("GIT_REPLACE_REF_BASE", "refs/elsewhere/")];
+
+        for (number, (variable, value)) in read.into_iter().enumerate() {
+            let git_runs = Git::with_settings("/dev/null").given(&[(variable, OsStr::new(value))]);
+            let worktrees = directory.0.join(format!("worktrees-{number}"));
+            let made = git_runs.make_worktree(&repository, None, &worktrees).await;
+
+            let made = made.unwrap_or_else(|reason| panic!("{variable}: {reason}"));
+            let checked_out = std::fs::read_to_string(Path::new(&made.folder).join("README.md")).unwrap();
+            assert_eq!(checked_out, "A project\n", "{variable}");
+        }
     }
 
     /// Every `git` the daemon runs is told never to ask anything and to start nothing in the background. One of the
@@ -1388,6 +1416,73 @@ mod tests {
         );
         assert_eq!(reason, left);
         assert!(records.join("old").is_dir(), "a record that was there before is gone");
+    }
+
+    /// Every file in `folder` and below, by its path, with what it holds.
+    fn snapshot(folder: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut files = Vec::new();
+        let mut folders = vec![folder.to_owned()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                match std::fs::symlink_metadata(&path).unwrap().is_dir() {
+                    true => folders.push(path),
+                    false => files.push((path.clone(), std::fs::read(&path).unwrap_or_default())),
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    /// Every `git` the daemon runs acts on the repository the thread's folder is in, whichever repository, index,
+    /// objects, refs, or namespace the daemon's environment names: with each variable that says one pointed at a second
+    /// repository, a read says where the first stands, a worktree is made of the first and its branch in it, and
+    /// nothing of the second changes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_git_the_daemon_runs_acts_on_the_folders_repository_whichever_the_environment_names() {
+        let directory = TestDirectory::new();
+        let (first, second) = (origin(&directory.0, "first"), origin(&directory.0, "second"));
+        git(&first, &["switch", "--quiet", "--create", "first"]);
+        git(&second, &["switch", "--quiet", "--create", "second"]);
+        let other = second.join(".git");
+        let named = |path: &str| other.join(path).into_os_string();
+        let pointing = [
+            ("GIT_DIR", other.clone().into_os_string()),
+            ("GIT_WORK_TREE", second.clone().into_os_string()),
+            ("GIT_COMMON_DIR", other.clone().into_os_string()),
+            ("GIT_INDEX_FILE", named("index")),
+            ("GIT_OBJECT_DIRECTORY", named("objects")),
+            ("GIT_ALTERNATE_OBJECT_DIRECTORIES", named("objects")),
+            ("GIT_REFERENCE_BACKEND", format!("files://{}", other.display()).into()),
+            ("GIT_NAMESPACE", "second".into()),
+            ("GIT_QUARANTINE_PATH", named("objects")),
+            ("GIT_SHALLOW_FILE", named("shallow")),
+            ("GIT_GRAFT_FILE", named("info/grafts")),
+            ("GIT_CONFIG", named("config")),
+            ("GIT_PREFIX", second.clone().into_os_string()),
+            ("GIT_IMPLICIT_WORK_TREE", "0".into()),
+        ];
+        let before = snapshot(&second);
+        let repository = format!("{}", std::fs::canonicalize(first.join(".git")).unwrap().display());
+
+        for (number, (variable, value)) in pointing.iter().enumerate() {
+            let git_runs = Git::with_settings("/dev/null").given(&[(variable, value)]);
+            let head = git_runs.head(&first).await;
+            let made = git_runs.make_worktree(&first, None, &directory.0.join(format!("worktrees-{number}"))).await;
+
+            assert_eq!(head, Some(Head::Branch("first".to_owned())), "{variable}");
+            let made = made.unwrap_or_else(|reason| panic!("{variable}: {reason}"));
+            assert_eq!(std::fs::canonicalize(&made.worktree.repository).unwrap().display().to_string(), repository);
+            let branch = format!("refs/heads/{}", made.worktree.branch);
+            assert_eq!(git(&first, &["for-each-ref", "--format=%(refname)", &branch]), branch, "{variable}");
+            assert!(snapshot(&second) == before, "{variable}: the second repository changed");
+        }
+        let mut names: Vec<&str> = pointing.iter().map(|(name, _)| *name).collect();
+        let mut taken = REPOSITORY_VARIABLES.to_vec();
+        names.sort();
+        taken.sort();
+        assert_eq!(names, taken, "a variable taken out is not tried here");
     }
 
     /// No `git` of a making is started once the making's deadline has passed: not even looked for.
