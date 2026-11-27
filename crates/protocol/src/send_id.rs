@@ -32,9 +32,10 @@ impl std::fmt::Display for SendId {
     }
 }
 
+/// Says only that it is an identifier, as what it is debugged into may reach a log.
 impl std::fmt::Debug for SendId {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "SendId({self})")
+        formatter.debug_struct("SendId").finish_non_exhaustive()
     }
 }
 
@@ -48,5 +49,21 @@ impl<'de> Deserialize<'de> for SendId {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
         hex::parse(&text).map(Self).ok_or_else(|| serde::de::Error::custom("not 32 lowercase hexadecimal digits"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An identifier written for a developer says that it is one and nothing of its value, so that one is never a
+    /// `{:?}` away from a log.
+    #[test]
+    fn an_identifier_debugged_says_it_is_one_and_nothing_of_its_value() {
+        let (one, other) = (SendId::new().unwrap(), SendId::new().unwrap());
+        let debugged = format!("{one:?}");
+
+        assert!(debugged.starts_with("SendId"), "{debugged}");
+        assert_eq!(debugged, format!("{other:?}"), "two identifiers are debugged unalike");
     }
 }
