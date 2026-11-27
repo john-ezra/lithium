@@ -163,8 +163,8 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
                     screen.list.update(thread.clone());
                     screen.list_changed(app);
                 }
-                DaemonMessage::Diff { thread, diff } => screen.answered(app, *thread, Ok(diff)),
-                DaemonMessage::NoDiff { thread, reason } => screen.answered(app, *thread, Err(reason)),
+                DaemonMessage::Diff { request, diff, .. } => screen.answered(app, *request, Ok(diff)),
+                DaemonMessage::NoDiff { request, reason, .. } => screen.answered(app, *request, Err(reason)),
             }
         }
     });
@@ -815,16 +815,16 @@ impl Screen {
     /// Asks the daemon what has changed in the folder of `thread`, which the changes then show being read, or why
     /// they cannot be.
     fn read_changes(&mut self, thread: ThreadId) {
-        self.changes.reading(thread);
-        if !(self.send)(ClientMessage::Diff { thread }) {
+        let request = self.changes.reading(thread);
+        if !(self.send)(ClientMessage::Diff { thread, request }) {
             self.changes.unanswered(DROPPED);
         }
     }
 
-    /// Takes what the daemon `said` of what changed in the folder of `thread`, which shows if it is what the changes
-    /// shown wait for.
-    fn answered(&mut self, app: &App, thread: ThreadId, said: Result<&nullcode_protocol::Diff, &String>) {
-        if self.changes.answered(thread, said.map_err(String::as_str)) && self.over == Some(Over::Changes) {
+    /// Takes what the daemon `said` of what changed in a thread's folder for the request numbered `request`, which
+    /// shows if it answers the latest.
+    fn answered(&mut self, app: &App, request: u64, said: Result<&nullcode_protocol::Diff, &String>) {
+        if self.changes.answered(request, said.map_err(String::as_str)) && self.over == Some(Over::Changes) {
             self.draw_over(app);
         }
     }

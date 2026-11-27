@@ -48,6 +48,10 @@ pub struct Changes {
     /// The thread whose changes show, and what is known of them.
     thread: Option<ThreadId>,
     state: State,
+    /// The number of the latest request for them, the only one whose answer is taken.
+    asked: u64,
+    /// The path of the file chosen as they are read again, which stays chosen if it is among them.
+    keep: Option<String>,
     /// The file chosen, and the first of its rows shown.
     chosen: usize,
     top: usize,
@@ -146,6 +150,8 @@ impl Changes {
             keys,
             thread: None,
             state: State::Reading,
+            asked: 0,
+            keep: None,
             chosen: 0,
             top: 0,
             files_top: 0,
@@ -156,25 +162,34 @@ impl Changes {
         }
     }
 
-    /// Shows the changes of `thread` as being read, from the first file once they are, unless they are its again.
-    pub fn reading(&mut self, thread: ThreadId) {
-        if self.thread != Some(thread) {
-            (self.chosen, self.top, self.files_top) = (0, 0, 0);
+    /// Shows the changes of `thread` as being read, from the first file once they are, unless they are its again,
+    /// and gives the number of the request that reads them, the one answer to which is taken.
+    pub fn reading(&mut self, thread: ThreadId) -> u64 {
+        if self.thread == Some(thread) {
+            if let State::Read(diff) = &self.state {
+                self.keep = diff.files.get(self.chosen).map(|file| file.path.clone());
+            }
+        } else {
+            (self.chosen, self.top, self.files_top, self.keep) = (0, 0, 0, None);
         }
         self.thread = Some(thread);
         self.state = State::Reading;
         self.laid = None;
+        self.asked += 1;
+        self.asked
     }
 
-    /// Takes what the daemon said of the changes of `thread`, if they are the ones being read, and says whether they
-    /// are. The file chosen stays chosen, if it is still among them, and else the one now in its place.
-    pub fn answered(&mut self, thread: ThreadId, said: Result<&Diff, &str>) -> bool {
-        if self.thread != Some(thread) || !matches!(self.state, State::Reading) {
+    /// Takes what the daemon said of the changes for the request numbered `request`, if it is the latest and not yet
+    /// answered, and says whether it is. The file chosen stays chosen, if it is still among them, and else the one now
+    /// in its row.
+    pub fn answered(&mut self, request: u64, said: Result<&Diff, &str>) -> bool {
+        if request != self.asked || !matches!(self.state, State::Reading) {
             return false;
         }
         self.state = match said {
             Ok(diff) => {
-                self.chosen = self.chosen.min(diff.files.len().saturating_sub(1));
+                let kept = self.keep.take().and_then(|path| diff.files.iter().position(|file| file.path == path));
+                self.chosen = kept.unwrap_or(self.chosen).min(diff.files.len().saturating_sub(1));
                 State::Read(diff.clone())
             }
             Err(reason) => State::Refused(format!("Cannot show the changes: {reason}")),
@@ -279,6 +294,9 @@ impl Changes {
                     Cut::Untracked { listed } => {
                         format!("Only the first {listed} files Git does not track are listed.")
                     }
+                    Cut::Late { seconds } => format!(
+                        "The files Git does not track could not be read within {seconds} seconds, so they show no lines."
+                    ),
                 });
             }
         }
@@ -770,13 +788,32 @@ mod tests {
     fn shown(width: u16, height: u16, said: Result<Diff, &str>) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let (app, sent) = showing(width, height, earlier());
         app.press("ctrl+o");
+        answer(&app, &sent, said);
+        (app, sent)
+    }
+
+    /// The number of the last request for the changes the screen sent.
+    fn asked(sent: &RefCell<Vec<ClientMessage>>) -> u64 {
+        let request = sent.borrow().iter().rev().find_map(|message| match message {
+            ClientMessage::Diff { request, .. } => Some(*request),
+            _ => None,
+        });
+        request.expect("the changes were asked for")
+    }
+
+    /// The daemon answering the last request for the changes with `said`.
+    fn answer(app: &TestApp, sent: &RefCell<Vec<ClientMessage>>, said: Result<Diff, &str>) -> String {
+        answer_to(app, asked(sent), said)
+    }
+
+    /// The daemon answering the request numbered `request` with `said`.
+    fn answer_to(app: &TestApp, request: u64, said: Result<Diff, &str>) -> String {
         let answer = match said {
-            Ok(diff) => DaemonMessage::Diff { thread: THREAD, diff },
-            Err(reason) => DaemonMessage::NoDiff { thread: THREAD, reason: reason.to_owned() },
+            Ok(diff) => DaemonMessage::Diff { thread: THREAD, request, diff },
+            Err(reason) => DaemonMessage::NoDiff { thread: THREAD, request, reason: reason.to_owned() },
         };
         app.proxy().send(answer).unwrap();
-        settled(&app);
-        (app, sent)
+        settled(app)
     }
 
     /// ctrl+o asks the daemon what changed and shows it in the thread's place, being read until the daemon answers;
@@ -788,15 +825,22 @@ mod tests {
         settled(&app);
         app.press("ctrl+o");
         let reading = settled(&app);
-        app.proxy().send(DaemonMessage::Diff { thread: THREAD, diff: changed() }).unwrap();
-        let read = settled(&app);
+        let read = answer(&app, &sent, Ok(changed()));
         app.press("escape");
         let back = settled(&app);
         app.press("ctrl+o");
         app.press("ctrl+o");
         let again = settled(&app);
 
-        assert_eq!(sent.borrow()[..], [ClientMessage::Diff { thread: THREAD }, ClientMessage::Diff { thread: THREAD }]);
+        let asked: Vec<ThreadId> = sent
+            .borrow()
+            .iter()
+            .filter_map(|message| match message {
+                ClientMessage::Diff { thread, .. } => Some(*thread),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked, [THREAD, THREAD]);
         assert_eq!(rows(&reading)[..2], ["Changes reading", "Reading the changes…"], "{reading}");
         assert_eq!(rows(&read)[0], "Changes since the thread started, at abc1234 3 files", "{read}");
         assert!(back.contains("Earlier answer") && back.contains("Half typed"), "{back}");
@@ -949,13 +993,49 @@ mod tests {
         assert_eq!(keys(Err("Git cannot tell what changed")), "esc back · r read again · ctrl+t threads · ctrl+c quit");
     }
 
-    /// An answer that comes for another thread, or once the daemon has answered, is not taken; one that will not
-    /// come, as the link drops, is said to be lost, and r reads again once the link is back.
+    /// Only the answer to the latest request shows: one to a request asked before it, as r or Esc and ctrl+o ask
+    /// again before the first answer, is not taken, whichever comes first.
     #[test]
-    fn only_the_answer_awaited_shows_and_one_the_link_lost_says_so() {
+    fn only_the_answer_to_the_latest_request_shows() {
         let (app, sent) = showing(100, 24, earlier());
         app.press("ctrl+o");
-        app.proxy().send(DaemonMessage::Diff { thread: nullcode_protocol::ThreadId(9), diff: changed() }).unwrap();
+        let first = asked(&sent);
+        app.press("r");
+        let mut older = changed();
+        older.files.truncate(1);
+        let after_older = answer_to(&app, first, Ok(older));
+        let after_newer = answer(&app, &sent, Ok(changed()));
+        let late = answer_to(&app, first, Err("Git cannot tell what changed"));
+
+        assert!(after_older.contains("Reading the changes…"), "{after_older}");
+        assert_eq!(rows(&after_newer)[0], "Changes since the thread started, at abc1234 3 files", "{after_newer}");
+        assert_eq!(late, after_newer);
+    }
+
+    /// After r, the file chosen stays chosen by its path, wherever it now is among the files, and else the one now
+    /// in its row.
+    #[test]
+    fn the_file_chosen_stays_chosen_by_its_path_when_the_changes_are_read_again() {
+        let (app, sent) = shown(100, 24, Ok(changed()));
+        app.press("tab");
+        app.press("r");
+        let mut more = changed();
+        more.files.insert(0, file("a-new-file.txt", Change::Untracked, Some((1, 0)), hunks("@@ -0,0 +1 @@\n+new\n")));
+        let again = answer(&app, &sent, Ok(more));
+        app.press("r");
+        let mut fewer = changed();
+        fewer.files.remove(1);
+        let gone = answer(&app, &sent, Ok(fewer));
+
+        assert!(again.contains("› ? notes.txt"), "{again}");
+        assert!(gone.contains("› A logo.png"), "{gone}");
+    }
+
+    /// An answer that will not come, as the link drops, is said to be lost, and r reads again once the link is back.
+    #[test]
+    fn an_answer_the_link_lost_says_so_and_r_reads_again_once_it_is_back() {
+        let (app, sent) = showing(100, 24, earlier());
+        app.press("ctrl+o");
         let other = settled(&app);
         app.proxy().send(crate::link::Disconnected { retrying: true, ..dropped() }).unwrap();
         let lost = settled(&app);
@@ -971,7 +1051,7 @@ mod tests {
         assert!(!lost.contains("r read again"), "{lost}");
         assert_eq!(sent_while_down, 1);
         assert!(caught_up.contains("r read again"), "{caught_up}");
-        assert_eq!(sent.borrow().last(), Some(&ClientMessage::Diff { thread: THREAD }));
+        assert!(matches!(sent.borrow().last(), Some(ClientMessage::Diff { thread: THREAD, .. })));
         assert!(settled(&app).contains("Reading the changes…"));
     }
 
@@ -1047,8 +1127,9 @@ mod tests {
 
     fn measure_changes(files: usize) {
         use std::time::{Duration, Instant};
-        let (app, _) = showing(100, 40, earlier());
-        let line = nullcode_protocol::encode(&DaemonMessage::Diff { thread: THREAD, diff: five_thousand_lines(files) });
+        let (app, sent) = showing(100, 40, earlier());
+        let diff = five_thousand_lines(files);
+        let line = nullcode_protocol::encode(&DaemonMessage::Diff { thread: THREAD, request: 0, diff });
         let line = String::from_utf8(line).unwrap();
         let timed = |act: &dyn Fn()| {
             let start = Instant::now();
@@ -1066,7 +1147,10 @@ mod tests {
         for _ in 0..20 {
             opening.push(timed(&|| {
                 app.press("ctrl+o");
-                let message: DaemonMessage = nullcode_protocol::decode(line.trim_end()).unwrap();
+                let mut message: DaemonMessage = nullcode_protocol::decode(line.trim_end()).unwrap();
+                if let DaemonMessage::Diff { request, .. } = &mut message {
+                    *request = asked(&sent);
+                }
                 app.proxy().send(message).unwrap();
             }));
             app.press("escape");

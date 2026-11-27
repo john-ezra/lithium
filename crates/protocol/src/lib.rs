@@ -23,7 +23,9 @@
 //!
 //! A [`ClientMessage::Diff`] asks what differs in the repository of a thread's folder from the commit the folder was
 //! at when the thread started, which the daemon reads from Git each time it is asked and keeps nowhere, and answers
-//! with a [`DaemonMessage::Diff`], or a [`DaemonMessage::NoDiff`] that says why there is none.
+//! with a [`DaemonMessage::Diff`], or a [`DaemonMessage::NoDiff`] that says why there is none, each naming the request
+//! it answers. One request at a time is read for a connection: a new one ends any it had not answered, which goes
+//! unanswered.
 //!
 //! A [`ClientMessage::List`] asks for every thread the daemon has, each as a [`ThreadSummary`]: what it is about, where
 //! it works, on which agent and which branch, and where it stands. The daemon answers with the list as
@@ -123,8 +125,10 @@ pub enum ClientMessage {
     /// Asks what differs in the repository of the folder of `thread` from the commit the folder was at when the
     /// thread started, or, for a thread with no record of that, from the commit it is at now. The daemon reads it
     /// from Git now, and answers once Git has said, with a [`DaemonMessage::Diff`] or a [`DaemonMessage::NoDiff`],
-    /// which may come after the answers to what was sent after it.
-    Diff { thread: ThreadId },
+    /// which may come after the answers to what was sent after it. `request` is the client's number for the request,
+    /// which the answer names. It ends any `Diff` the connection sent before that has not been answered, which then
+    /// is not; a thread the daemon does not have is answered with a `NoDiff`.
+    Diff { thread: ThreadId, request: u64 },
 }
 
 /// A new Git worktree for a thread to start in, on a new branch from the commit the folder's repository is at.
@@ -183,15 +187,18 @@ pub enum DaemonMessage {
     Listed {
         thread: ThreadSummary,
     },
-    /// What differs in the repository of the folder of `thread`, as a [`ClientMessage::Diff`] asked.
+    /// What differs in the repository of the folder of `thread`, as the [`ClientMessage::Diff`] numbered `request`
+    /// asked.
     Diff {
         thread: ThreadId,
+        request: u64,
         diff: Diff,
     },
-    /// Why there is no diff of `thread` for a [`ClientMessage::Diff`], in words for the user: its folder is in no
-    /// repository, say, or Git refused.
+    /// Why there is no diff of `thread` for the [`ClientMessage::Diff`] numbered `request`, in words for the user:
+    /// its folder is in no repository, say, or Git refused, or the daemon has no such thread.
     NoDiff {
         thread: ThreadId,
+        request: u64,
         reason: String,
     },
 }

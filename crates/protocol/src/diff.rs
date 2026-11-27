@@ -74,7 +74,7 @@ pub enum Contents {
     TooLarge,
     /// A folder Git does not track that is a repository of its own, whose contents are not shown.
     Repository,
-    /// Not read: a [`Cut::Long`] came before it.
+    /// Not read: a [`Cut::Long`] came before it, or a [`Cut::Late`].
     Unread,
     /// A file Git does not track that the daemon may not read.
     Unreadable,
@@ -89,4 +89,7 @@ pub enum Cut {
     Long { bytes: u64, every_file: bool },
     /// More files that Git does not track differ than the daemon lists: only the first `listed` are.
     Untracked { listed: u64 },
+    /// The files Git does not track could not be read within the `seconds` the daemon gives a diff, as a filesystem
+    /// that does not answer keeps them: they show as [`Contents::Unread`], and the files Git tracks as Git told them.
+    Late { seconds: u64 },
 }

@@ -6,6 +6,7 @@ mod client;
 mod repository;
 
 use client::{Client, Run, SocketPath, start_daemon};
+use nullcode_protocol::encode;
 use nullcode_protocol::{
     Change, ClientMessage, Contents, Cut, DaemonMessage, Diff, FileDiff, Lines, NewWorktree, Since, Thread, ThreadId,
 };
@@ -43,15 +44,58 @@ async fn start(client: &mut Client, folder: &Path, worktree: Option<NewWorktree>
 /// What the daemon says has changed in `thread`'s folder, or why it cannot say, passing over the events of the threads
 /// the client follows.
 async fn diff(client: &mut Client, thread: ThreadId) -> Result<Diff, String> {
-    client.send(ClientMessage::Diff { thread }).await;
+    client.send(ClientMessage::Diff { thread, request: 1 }).await;
+    let (of, request, said) = answer(client).await;
+    assert_eq!((of, request), (thread, 1), "the answer is not to the request");
+    said
+}
+
+/// The next answer to a diff the connection asked for: its thread, the request it answers, and what it says.
+async fn answer(client: &mut Client) -> (ThreadId, u64, Result<Diff, String>) {
     loop {
         match client.message().await.expect("the daemon answers") {
             DaemonMessage::Event { .. } => {}
-            DaemonMessage::Diff { thread: of, diff } if of == thread => return Ok(diff),
-            DaemonMessage::NoDiff { thread: of, reason } if of == thread => return Err(reason),
+            DaemonMessage::Diff { thread, request, diff } => return (thread, request, Ok(diff)),
+            DaemonMessage::NoDiff { thread, request, reason } => return (thread, request, Err(reason)),
             other => panic!("the daemon answered otherwise: {other:?}"),
         }
     }
+}
+
+/// A thread the daemon does not have, as one another client has just deleted, is answered with a `NoDiff` for the
+/// request, and the connection goes on.
+#[tokio::test]
+async fn a_thread_the_daemon_does_not_have_is_answered_and_the_connection_kept() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let mut client = Client::join(&path.0).await;
+
+    client.send(ClientMessage::Diff { thread: ThreadId(4242), request: 7 }).await;
+    let (thread, request, said) = answer(&mut client).await;
+
+    assert_eq!((thread, request, said), (ThreadId(4242), 7, Err("the daemon has no such thread".to_owned())));
+    assert!(client.list().await.is_empty(), "the connection did not go on");
+}
+
+/// A request for a diff ends the one the connection asked before, if it has not been answered, which then never is:
+/// only the latest is answered, each answer naming its request.
+#[tokio::test]
+async fn a_request_ends_the_one_before_it_which_goes_unanswered() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let mut client = Client::join(&path.0).await;
+    let folder = repository(&path, "asked");
+    let thread = start(&mut client, &folder, None).await.id;
+
+    let both = [ClientMessage::Diff { thread, request: 1 }, ClientMessage::Diff { thread, request: 2 }];
+    client.write(&both.iter().flat_map(encode).collect::<Vec<u8>>()).await;
+    let first = answer(&mut client).await;
+    client.send(ClientMessage::Diff { thread, request: 3 }).await;
+    let next = answer(&mut client).await;
+
+    assert_eq!((first.0, first.1), (thread, 2), "the first answer was not to the latest request");
+    assert!(first.2.is_ok(), "{:?}", first.2);
+    assert_eq!((next.0, next.1), (thread, 3), "an answer came to a request ended before it");
 }
 
 fn short(folder: &Path, commit: &str) -> String {
