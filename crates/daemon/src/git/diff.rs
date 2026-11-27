@@ -1257,6 +1257,22 @@ pub(super) mod tests {
         }
     }
 
+    /// A diff whose time has run out before its next `git` begins, as between two of them or as it is given a place to
+    /// run one only once its time is up, says so, and never that the daemon ended a `git` it did not start.
+    #[tokio::test]
+    async fn a_diff_whose_time_ran_out_before_a_git_began_says_so() {
+        let directory = TestDirectory::new();
+        let top = holding(&directory, 0);
+        let git = Git::with_settings("/dev/null");
+        let mut reader = Reader::new(&git, &top, Deadline::after(DIFF_LIMIT)).await.unwrap();
+
+        reader.comparing.deadline = Deadline { at: Instant::now(), limit: DIFF_LIMIT };
+        let since = reader.since(None).await;
+
+        let said = "the 10 seconds a diff is given ran out before the daemon could run Git for it";
+        assert_eq!(since.err().as_deref(), Some(said));
+    }
+
     /// The folder Git lists the files it does not track in is the one the daemon reads them from, though another is
     /// put in its place as the daemon reads.
     #[tokio::test]

@@ -714,7 +714,14 @@ impl Git {
             Purpose::Compare(comparing) => comparing.deadline.at,
         };
         if deadline <= Instant::now() {
-            return Err(overran());
+            return Err(match purpose {
+                // No `git` was begun, so none was ended.
+                Purpose::Compare(comparing) => format!(
+                    "the {} seconds a diff is given ran out before the daemon could run Git for it",
+                    comparing.deadline.limit.as_secs()
+                ),
+                _ => overran(),
+            });
         }
         let mut command = self.command_given(folder, purpose, settings, args);
         let child = groups.start_session(NAMED, &mut command).map_err(cannot)?;
