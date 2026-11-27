@@ -21,11 +21,13 @@
 //!   to one deadline, [`MAKING_LIMIT`] from when it began, so that a remote that never answers holds the user only
 //!   that long: a wait for the other start is ended then, no `git` of the start is begun after it, and one running
 //!   is ended at it.
-//! - It never asks the user anything, by any route, whatever it is run for: it is told not to prompt at a terminal,
-//!   and to run no program to ask with, neither its own nor `ssh`'s, whatever the user's settings or environment name;
-//!   it has nothing to read on its input; and it has no terminal, as the leader of a session of its own. What the
-//!   user's own settings give Git without asking, as a credential helper, or an agent holding the user's keys, works
-//!   as for the user's own `git`; what Git needed to ask for and could not, it says at once in its refusal.
+//! - Neither Git nor `ssh` asks the user anything, by any route, whatever a `git` is run for: Git is told not to
+//!   prompt at a terminal, and to run no program to ask with, neither its own nor `ssh`'s, whatever the user's
+//!   settings or environment name, and is given no program of `ssh`'s to ask with for anything it starts to find; it
+//!   has nothing to read on its input; and it has no terminal, as the leader of a session of its own. A helper the
+//!   user set to give Git a password, as a credential helper, is his own program and does as it does for his own
+//!   `git`, and so does an agent holding his keys; what Git needed to ask for and could not, it says at once in its
+//!   refusal.
 //! - It starts nothing to go on in the background: no fsmonitor and no maintenance. Whatever is left in its session
 //!   when it ends, as of a hook's, is ended as an adapter's process group is, and so is everything in it when the
 //!   daemon stops, which then takes away whatever a start it cut off had made. A `git` is done once its session has
@@ -108,6 +110,11 @@ const WORKINGS: [&str; 3] = ["GIT_CURL_VERBOSE", "GIT_TRANSPORT_HELPER_DEBUG", "
 /// How the name of each of Git's traces begins.
 const TRACES: &str = "GIT_TRACE";
 
+/// The program `ssh` asks with, which an `ssh` before OpenSSH 8.4 runs whatever [`ENVIRONMENT`] says, and which a
+/// program Git starts may run itself. It is taken out of the environment of every `git` the daemon runs, so that
+/// nothing Git starts finds a program to ask with.
+const ASKS_WITH: &str = "SSH_ASKPASS";
+
 /// Settings every `git` the daemon runs is given on its command line, where they outrank the repository's and the
 /// user's, those given in the environment among them, and which reach every `git` it starts in turn, as a hook's.
 const SETTINGS: [&str; 3] = [
@@ -145,7 +152,7 @@ const ENVIRONMENT: [(&str, &str); 6] = [
     // Not to ask for a user name or a password at a terminal, which it has none of.
     ("GIT_TERMINAL_PROMPT", "0"),
     // Nor to run a program to ask with, which could put a window on the screen of a machine no one is at. Set empty,
-    // it outranks the program `core.askPass` names, and `SSH_ASKPASS`, which Git would otherwise run.
+    // it outranks the program `core.askPass` names, and any [`ASKS_WITH`] names, which Git would otherwise run.
     ("GIT_ASKPASS", ""),
     // Nor to have `ssh` run one, for a passphrase, a password, or a host it does not know, since OpenSSH 8.4.
     ("SSH_ASKPASS_REQUIRE", "never"),
@@ -671,7 +678,7 @@ impl Git {
         }
         command.args(args);
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        for variable in REPOSITORY_VARIABLES.iter().chain(&PATHSPEC_VARIABLES).chain(&WORKINGS) {
+        for variable in REPOSITORY_VARIABLES.iter().chain(&PATHSPEC_VARIABLES).chain(&WORKINGS).chain(&[ASKS_WITH]) {
             command.env_remove(variable);
         }
         let inherited: Vec<OsString> = match &self.environment {
@@ -996,7 +1003,8 @@ mod tests {
         let undo = [&all[..], &["-c", "core.hooksPath=/dev/null", "status"]].concat();
         let traces = ["GIT_TRACE", "GIT_TRACE_PACKET", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE_SOMETHING_NEW"];
         let users = [("GIT_AUTHOR_NAME", "Someone"), ("GIT_ALLOW_PROTOCOL", "file"), ("GIT_CONFIG_COUNT", "0")];
-        let taken = REPOSITORY_VARIABLES.iter().chain(&PATHSPEC_VARIABLES).chain(&WORKINGS).chain(&traces);
+        let taken =
+            REPOSITORY_VARIABLES.iter().chain(&PATHSPEC_VARIABLES).chain(&WORKINGS).chain(&[ASKS_WITH]).chain(&traces);
         let daemons: Vec<(OsString, OsString)> = taken
             .map(|name| (name.into(), "set".into()))
             .chain(users.iter().map(|(name, value)| (name.into(), value.into())))
@@ -1269,7 +1277,8 @@ mod tests {
 
     /// No `git` the daemon runs can ask anything, by any route: a making whose remote asks for a name and a password,
     /// where the repository's settings and the daemon's environment each name a program to ask with, Git's and
-    /// `ssh`'s, runs none of them, and is refused at once, in Git's words.
+    /// `ssh`'s, runs none of them, nor gives the one `ssh` would run to a helper that runs it itself, and is refused at
+    /// once, in Git's words.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_making_whose_remote_asks_for_a_password_runs_no_program_to_ask_with_and_is_refused_in_gits_words() {
         let directory = TestDirectory::new();
@@ -1281,6 +1290,10 @@ mod tests {
         std::fs::write(&asks, format!("#!/bin/sh\necho \"$*\" >> '{}'\necho secret\n", asked.display())).unwrap();
         std::fs::set_permissions(&asks, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         git(&partial, &["config", "core.askPass", asks.to_str().unwrap()]);
+        let helper = beside.join("helper.sh");
+        std::fs::write(&helper, "#!/bin/sh\nif [ -n \"$SSH_ASKPASS\" ]; then \"$SSH_ASKPASS\" helper; fi\n").unwrap();
+        std::fs::set_permissions(&helper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        git(&partial, &["config", "credential.helper", helper.to_str().unwrap()]);
         let unauthorized = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\n\
                             Content-Length: 0\r\nConnection: close\r\n\r\n";
         let (answers, address) = answering(unauthorized).await;
