@@ -1,4 +1,6 @@
 mod catch_up;
+mod chooser;
+mod confirm;
 mod conversation;
 mod fit;
 mod limits;
@@ -118,7 +120,7 @@ fn run(request: Request) -> Result<(), Box<dyn std::error::Error>> {
     let mut link = runtime.block_on(Link::connect(&path))?;
     let start = match request {
         Request::Start { agent, folder } => Start::New { agent, folder },
-        Request::Open(thread) => Start::Thread(runtime.block_on(link.open(thread))?),
+        Request::Open(thread) => Start::Thread(Box::new(runtime.block_on(link.open(thread))?)),
     };
 
     let app = App::new(AppOptions::default().with_title("Null Code"))?;

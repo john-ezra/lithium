@@ -127,7 +127,7 @@ impl Interface {
 
     /// The interface showing the daemon's thread `thread`, opened as the program opens one it is asked for.
     fn thread(socket: PathBuf, thread: ThreadId) -> Self {
-        Self::showing(socket, |runtime, link| Start::Thread(runtime.block_on(link.open(thread)).unwrap()))
+        Self::showing(socket, |runtime, link| Start::Thread(Box::new(runtime.block_on(link.open(thread)).unwrap())))
     }
 
     fn showing(socket: PathBuf, start: impl FnOnce(&Runtime, &mut Link) -> Start) -> Self {

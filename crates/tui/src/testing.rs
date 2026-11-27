@@ -56,13 +56,15 @@ pub(crate) fn earlier() -> Thread {
         worktree: false,
         settings: Default::default(),
         limits: nullcode_protocol::Limits::NotYetKnown,
+        offer: Default::default(),
+        chosen: Default::default(),
     }
 }
 
 /// A screen `width` by `height` that shows `thread`, as a client that opens it does, and the messages it hands
 /// to the daemon.
 pub(crate) fn showing(width: u16, height: u16, thread: Thread) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
-    starting(width, height, Start::Thread(thread))
+    starting(width, height, Start::Thread(Box::new(thread)))
 }
 
 /// A screen `width` by `height` that shows `start` first, for a user whose home directory is `/home/someone`, and

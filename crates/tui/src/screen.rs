@@ -1,4 +1,5 @@
-//! The screen: a thread, or the list of the daemon's threads, which ctrl+t shows in its place.
+//! The screen: a thread, or the list of the daemon's threads, which ctrl+t shows in its place, or what the thread may
+//! run on, which ctrl+p shows in its place.
 //!
 //! A thread shows as a bar, a row under it of what its agent runs on and its limits, its conversation, and a message
 //! box. The screen decides which shows, and keeps what the connection follows: a thread opened once stays followed, so
@@ -6,6 +7,7 @@
 //! again for every thread followed.
 
 use crate::catch_up::{continues, gained, settle};
+use crate::chooser::{Chooser, Chose, pick_said};
 use crate::conversation::{Conversation, Key};
 use crate::fit::{
     columns, cut_end, cut_start, fitted, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
@@ -15,7 +17,7 @@ use crate::link::{Disconnected, Reconnected};
 use crate::list::{Chosen, List, branch_shown, state_word};
 use crate::page;
 use crate::worktree::Choice;
-use nullcode_protocol::{ClientMessage, DaemonMessage, Reply, Setting, Thread, ThreadEvent, ThreadId};
+use nullcode_protocol::{ClientMessage, DaemonMessage, Part, Reply, Setting, Thread, ThreadEvent, ThreadId};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -28,7 +30,7 @@ use std::time::Duration;
 /// What the screen shows first.
 pub enum Start {
     /// A thread the daemon has, which the connection follows.
-    Thread(Thread),
+    Thread(Box<Thread>),
     /// A thread to start on `agent`, or on the daemon's first agent, in `folder` once its first message is sent.
     New { agent: Option<String>, folder: String },
 }
@@ -90,12 +92,13 @@ pub fn build(
         .child(&choice.view)
         .child(&message_box);
     let list = List::new(app, home.clone());
-    app.root().add(&page).add(&list.view);
+    let chooser = Chooser::new(app);
+    app.root().add(&page).add(&list.view).add(&chooser.view);
     let mut following = HashSet::new();
     let shown = match start {
         Start::Thread(thread) => {
             following.insert(thread.id);
-            Shown::Thread(Conversation::new(app, thread, true))
+            Shown::Thread(Conversation::new(app, *thread, true))
         }
         Start::New { agent, folder } => Shown::New(New { agent, folder, stage: Stage::Typing }),
     };
@@ -114,6 +117,7 @@ pub fn build(
         kept: Vec::new(),
         first_agent: None,
         list,
+        chooser,
         home,
         disconnected: None,
         theme,
@@ -169,6 +173,7 @@ pub fn build(
                     {
                         screen.message.set_text("");
                     }
+                    screen.draw_chooser(app);
                     screen.refresh(app);
                 }
                 DaemonMessage::Event { thread, event } => {
@@ -390,6 +395,8 @@ struct Screen {
     /// The agent a thread whose start names none starts on, once the daemon has said.
     first_agent: Option<String>,
     list: List,
+    /// What the thread shown may run on, which shows in place of the page while the user chooses.
+    chooser: Chooser,
     /// The home directory, which folders show from as `~`.
     home: Option<String>,
     /// Why the link to the daemon is down, while it is.
@@ -491,16 +498,17 @@ const AGES_EVERY: Duration = Duration::from_secs(30);
 /// identifier is, shows where the row has room for it.
 const SETTING_MOST: usize = 24;
 
-/// What the session row says, in `room` columns: on its left the `model` and the `mode`, and on its right the limits,
-/// as much as fits of what `said` says of them, in one order at every width, so that a narrower row never shows what a
-/// wider one did not: first the limits `said` has give way before the model, down to the first of those it keeps;
-/// then the model; then the mode; and then the rest of those kept, one by one.
-fn session<'a>(app: &App, model: &str, mode: &str, said: &'a Said, room: usize) -> (String, Option<&'a Form>) {
-    let both = [model, mode].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
-    let lefts = [both.as_str(), mode, ""];
+/// What the session row says, in `room` columns: on its left the model, the mode, and what became of the user's last
+/// choice of each, if anything is still to say of it, `picks`, and on its right the limits, as much as fits of what
+/// `said` says of them, in one order at every width, so that a narrower row never shows what a wider one did not:
+/// first the limits `said` has give way before the model, down to the first of those it keeps; then the model; then
+/// the mode; then the picks; and then the rest of those kept, one by one.
+fn session<'a>(app: &App, [model, mode, picks]: [&str; 3], said: &'a Said, room: usize) -> (String, Option<&'a Form>) {
+    let joined = |parts: &[&str]| parts.iter().filter(|part| !part.is_empty()).copied().collect::<Vec<_>>().join(" · ");
+    let lefts = [joined(&[model, mode, picks]), joined(&[mode, picks]), picks.to_owned(), String::new()];
     let (kept, rest) = said.kept.split_first().map_or((None, &[][..]), |(kept, rest)| (Some(kept), rest));
-    let candidates = said.fuller.iter().map(|form| (lefts[0], Some(form)));
-    let candidates = candidates.chain(lefts.iter().map(|left| (*left, kept)));
+    let candidates = said.fuller.iter().map(|form| (lefts[0].as_str(), Some(form)));
+    let candidates = candidates.chain(lefts.iter().map(|left| (left.as_str(), kept)));
     let mut candidates = candidates.chain(rest.iter().map(|form| ("", Some(form))));
     let fits = |(left, form): &(&str, Option<&Form>)| {
         let right = form.map_or(0, |form| form.columns(app));
@@ -537,8 +545,9 @@ fn down_said(app: &App, Disconnected { reason, retrying, .. }: &Disconnected) ->
 }
 
 impl Screen {
-    /// Acts on `key` before the message box sees it, and says whether it did: in the list while it shows, and else
-    /// ctrl+t, which shows it, a new thread's worktree choice, and the conversation's keys.
+    /// Acts on `key` before the message box sees it, and says whether it did: in the list or the chooser while it
+    /// shows, and else ctrl+t, which shows the list, ctrl+p, which shows the chooser for a thread the daemon has, a new
+    /// thread's worktree choice, and the conversation's keys.
     fn key(&mut self, app: &App, key: &KeyEvent) -> bool {
         if key.kind == KeyEventKind::Release {
             return false;
@@ -546,9 +555,18 @@ impl Screen {
         if self.list.is_shown() {
             return self.list_key(app, key);
         }
+        if self.chooser.is_shown() {
+            return self.chooser_key(app, key);
+        }
         if key.matches("ctrl+t") {
             if !self.starting() {
                 self.show_list(app);
+            }
+            return true;
+        }
+        if key.matches("ctrl+p") {
+            if matches!(self.shown, Shown::Thread(_)) {
+                self.show_chooser(app);
             }
             return true;
         }
@@ -635,6 +653,7 @@ impl Screen {
             (worktree && !naming).then_some("tab branch"),
             choosing.then_some(if worktree { "ctrl+g no worktree" } else { "ctrl+g worktree" }),
             Some("ctrl+c quit"),
+            matches!(self.shown, Shown::Thread(_)).then_some("ctrl+p settings"),
             (!naming).then_some("shift+enter new line"),
         ];
         let hints: Vec<&str> = hints.into_iter().flatten().collect();
@@ -678,9 +697,15 @@ impl Screen {
             part.as_deref().map(|part| cut_end(app, &one_line(app, part), SETTING_MOST)).unwrap_or_default()
         };
         let (model, mode) = (shown(&thread.settings.model), shown(&thread.settings.mode));
+        let picks = [Part::Model, Part::Mode].into_iter().filter_map(|part| thread.chosen.of(part));
+        let picks = picks.filter_map(|pick| {
+            let name = cut_end(app, &one_line(app, &pick.choice.name), SETTING_MOST);
+            pick_said(app, pick, &name, false)
+        });
+        let picks = picks.collect::<Vec<_>>().join(" · ");
         let said = limits::said(&thread.limits, (self.now)(), &self.theme);
         // The row's margins.
-        let (left, right) = session(app, &model, &mode, &said, width.saturating_sub(2));
+        let (left, right) = session(app, [&model, &mode, &picks], &said, width.saturating_sub(2));
         Some((left, right.map(|form| form.0.clone()).unwrap_or_default()))
     }
 
@@ -863,10 +888,59 @@ impl Screen {
         self.list.show(app, self.shown_id(), self.disconnected.as_ref().map(down_word));
     }
 
-    /// Shows the page, in the list's place if the list shows, with the conversation on it on screen.
+    /// Shows the chooser for the thread shown in place of the page, asking the daemon what the thread's agent offers,
+    /// which it asks the agent each time.
+    fn show_chooser(&mut self, app: &App) {
+        let Shown::Thread(conversation) = &self.shown else { return };
+        let conversation = conversation.clone();
+        if self.reachable() {
+            (self.send)(ClientMessage::Choices { thread: conversation.borrow().thread().id });
+        }
+        conversation.borrow_mut().set_showing(app, false);
+        self.page.visible(false);
+        app.blur();
+        let down = self.disconnected.as_ref().map(down_word);
+        self.chooser.show(app, conversation.borrow().thread(), down);
+    }
+
+    /// Draws the chooser again for the thread shown, if it shows.
+    fn draw_chooser(&mut self, app: &App) {
+        if let (true, Shown::Thread(conversation)) = (self.chooser.is_shown(), &self.shown) {
+            let down = self.disconnected.as_ref().map(down_word);
+            self.chooser.draw(app, conversation.borrow().thread(), down);
+        }
+    }
+
+    /// Acts on `key` while the chooser is shown, and says whether it did. The chooser takes every key but those the
+    /// app acts on itself, such as ctrl+c. A choice made goes to the daemon, and the page shows again.
+    fn chooser_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        let Shown::Thread(conversation) = &self.shown else {
+            self.reveal(app);
+            return false;
+        };
+        let conversation = conversation.clone();
+        let chose = self.chooser.key(app, key, conversation.borrow().thread());
+        match chose {
+            Some(Chose::Back) => self.reveal(app),
+            Some(Chose::Choose { part, choice, confirmed }) => {
+                let thread = conversation.borrow().thread().id;
+                if self.reachable() && (self.send)(ClientMessage::Choose { thread, part, choice, confirmed }) {
+                    self.reveal(app);
+                } else {
+                    self.chooser.tell("Not changed, as the daemon could not be reached.".to_owned());
+                }
+            }
+            None => {}
+        }
+        self.draw_chooser(app);
+        !key.matches("ctrl+c")
+    }
+
+    /// Shows the page, in the list's or the chooser's place if either shows, with the conversation on it on screen.
     fn reveal(&mut self, app: &App) {
         self.wanted = None;
         self.list.hide();
+        self.chooser.hide();
         self.page.visible(true);
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_showing(app, true);
@@ -1117,6 +1191,12 @@ impl Screen {
                 self.message.set_text("");
                 self.notes =
                     vec![format!("The daemon no longer has this thread: {why}. Enter starts a new thread here.")];
+                // What the thread may run on goes with it, and its page, now a new thread's, shows in the chooser's
+                // place.
+                if self.chooser.is_shown() {
+                    self.chooser.hide();
+                    self.page.visible(true);
+                }
                 thread
             }
             None => {
@@ -1224,11 +1304,13 @@ impl Screen {
         self.list_changed(app);
     }
 
-    /// Redraws what shows the list: the list, if it is shown, and the thread's word of the others that ask.
+    /// Redraws what shows the list: the list, if it is shown, and the thread's word of the others that ask; and the
+    /// chooser, if it shows, as the link and the terminal's size change it too.
     fn list_changed(&mut self, app: &App) {
         if self.list.is_shown() {
             self.list.draw(app, self.disconnected.as_ref().map(down_word));
         }
+        self.draw_chooser(app);
         self.refresh(app);
     }
 }
@@ -1270,13 +1352,15 @@ mod tests {
     fn the_keys_drop_from_the_least_important_end_until_they_fit_the_terminal() {
         let (app, _) = asked();
         let mut shown = Vec::new();
-        for width in [86, 85, 63, 62, 49, 48, 36, 35, 19, 18] {
+        for width in [104, 103, 81, 80, 63, 62, 49, 48, 36, 35, 19, 18] {
             app.resize(width, 30);
             shown.push(keys(&settled(&app)).to_owned());
         }
 
         let expected = [
-            "esc interrupt · ctrl+t threads · enter send · ctrl+c quit · shift+enter new line",
+            "esc interrupt · ctrl+t threads · enter send · ctrl+c quit · ctrl+p settings · shift+enter new line",
+            "esc interrupt · ctrl+t threads · enter send · ctrl+c quit · ctrl+p settings",
+            "esc interrupt · ctrl+t threads · enter send · ctrl+c quit · ctrl+p settings",
             "esc interrupt · ctrl+t threads · enter send · ctrl+c quit",
             "esc interrupt · ctrl+t threads · enter send · ctrl+c quit",
             "esc interrupt · ctrl+t threads · enter send",
