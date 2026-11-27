@@ -1,6 +1,9 @@
-//! `nullcode-reach <nullcoded> <nullcode>` holds a conversation through the two programs and fails if either makes a
-//! system call, names a path, or reaches an address it is not allowed. It ends with 0 when everything was observed
-//! and allowed, 1 when something was not allowed or the conversation failed, and 2 when nothing was observed.
+//! `nullcode-reach <nullcoded> <nullcode> <reach-claude>` holds a conversation through the two programs, and, where
+//! the Agent SDK is installed, another with Claude through its adapter, with `reach-claude` standing in for
+//! `claude`, and fails if any program makes a system call, names a path, or reaches an address it is not allowed. It
+//! ends with 0 when everything was observed and allowed, 1 when something was not allowed or a conversation failed,
+//! 2 when nothing was observed, and 3 when everything the two programs reached was observed and allowed but Claude's
+//! adapter was not observed, since the SDK is not installed.
 //!
 //! Only Linux lets an unprivileged process see every system call of its own children. On macOS with System
 //! Integrity Protection on, `dtrace` and `dtruss` need root and are still refused most probes, `fs_usage` needs
@@ -21,17 +24,17 @@ mod terminal;
 
 fn main() -> ExitCode {
     let programs: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-    let [daemon, interface] = programs.as_slice() else {
-        eprintln!("usage: nullcode-reach <nullcoded> <nullcode>");
+    let [daemon, interface, claude] = programs.as_slice() else {
+        eprintln!("usage: nullcode-reach <nullcoded> <nullcode> <reach-claude>");
         return ExitCode::FAILURE;
     };
     #[cfg(target_os = "linux")]
     {
-        conversation::check(daemon, interface)
+        conversation::check(daemon, interface, claude)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (daemon, interface);
+        let _ = (daemon, interface, claude);
         eprintln!(
             "nullcode-reach: NOT OBSERVED: this system has no way to watch what a program reaches without root or an \
              install, so what the programs reach was not checked here; Linux runs the check"

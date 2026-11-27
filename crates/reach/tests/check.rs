@@ -5,7 +5,7 @@
 
 #![cfg(target_os = "linux")]
 
-use nullcode_reach::{Address, Allowed, Breach, Observed, Places, Reach};
+use nullcode_reach::{Address, Allowed, Breach, Held, Observed, Places, Reach};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixListener;
@@ -61,7 +61,7 @@ impl Probed {
         let ended = observation.status.success() || observation.ended_at.is_some();
         assert!(ended, "the probe failed doing {act:?}");
         let breaches = Allowed::new(&self.places).unwrap().breaches(&observation.reaches);
-        (observation.reaches, breaches)
+        (observation.reaches.into_iter().map(|reached| reached.reach).collect(), breaches)
     }
 }
 
@@ -429,6 +429,57 @@ fn the_terminal_requests_every_c_library_makes_for_the_terminals_settings_pass()
     }
 }
 
+/// Node asks whether each standard stream is a terminal, which the daemon gives it as pipes.
+#[test]
+fn asking_whether_a_pipe_is_a_terminal_is_held_and_any_other_terminal_request_of_one_fails() {
+    let probed = Probed::new("pipe-request");
+    let of_a_pipe = |request: libc::c_ulong| {
+        let mut asking = probe(&["control", &format!("{request:#x}")]);
+        asking.stdin(std::process::Stdio::piped());
+        probed.observe(asking)
+    };
+
+    for request in [libc::TCGETS, libc::TCGETS2] {
+        let (reached, breaches) = of_a_pipe(request);
+        let asks = Reach::Held { call: "ioctl", held: Held::AsksIfATerminal };
+        assert!(reached.contains(&asks), "request {request:#x} was not held: {reached:#?}");
+        assert!(!reported(&breaches, "not a terminal"), "request {request:#x} was refused: {breaches:#?}");
+    }
+    let (_, breaches) = of_a_pipe(libc::TCSETS2);
+    assert!(reported(&breaches, "not a terminal"), "changing a pipe's settings passed: {breaches:#?}");
+}
+
+#[test]
+fn setting_a_descriptor_to_be_read_without_waiting_is_held_whatever_it_is() {
+    let probed = Probed::new("nonblocking");
+
+    // Standard input is /dev/null.
+    let (reached, _) = probed.run(&["control", &format!("{:#x}", libc::FIONBIO)]);
+
+    assert!(reached.contains(&Reach::Held { call: "ioctl", held: Held::NoWaiting }), "it was not held: {reached:#?}");
+}
+
+#[test]
+fn a_held_call_fails_the_check_for_a_program_whose_own_rules_do_not_say_it_makes_it() {
+    let probed = Probed::new("held");
+
+    let (reached, breaches) = probed.run(&["call", &libc::SYS_getpid.to_string()]);
+
+    assert!(reached.contains(&Reach::Held { call: "getpid", held: Held::ProcessIds }), "it was not held: {reached:#?}");
+    assert!(reported(&breaches, "only a program whose own rules say it makes this call"), "it passed: {breaches:#?}");
+}
+
+/// V8's threads, waiting on one another, now and then give up the processor.
+#[test]
+fn giving_up_the_processor_is_held() {
+    let probed = Probed::new("yield");
+
+    let (reached, _) = probed.run(&["call", &libc::SYS_sched_yield.to_string()]);
+
+    let yields = Reach::Held { call: "sched_yield", held: Held::Yields };
+    assert!(reached.contains(&yields), "it was not held: {reached:#?}");
+}
+
 #[test]
 fn a_terminals_request_of_what_is_not_a_terminal_fails_the_check() {
     let probed = Probed::new("not-a-terminal");
@@ -470,6 +521,60 @@ fn a_descriptor_set_to_signal_a_process_fails_the_check() {
     assert!(reported(&breaches, &format!("fcntl command {:#x}", libc::F_SETOWN)), "the command passed: {breaches:#?}");
 }
 
+/// Setting a descriptor to be closed when a program starts takes it from what that program gets, and so reaches
+/// nothing; clearing that would hand the descriptor on.
+#[test]
+fn a_descriptor_may_be_set_to_be_closed_when_a_program_starts_and_never_set_to_be_handed_on() {
+    let probed = Probed::new("close-on-start");
+    let command = libc::F_SETFD.to_string();
+
+    let (reached, closed) = probed.run(&["fcntl", &command, &libc::FD_CLOEXEC.to_string()]);
+    let (_, handed_on) = probed.run(&["fcntl", &command, "0"]);
+
+    let held = Reach::Held { call: "fcntl", held: Held::ClosedOnStart };
+    assert!(reached.contains(&held), "it was not held: {reached:#?}");
+    assert!(!reported(&closed, "fcntl "), "setting it to be closed was refused: {closed:#?}");
+    assert!(reported(&handed_on, "fcntl descriptor flags 0x0"), "setting it to be handed on passed: {handed_on:#?}");
+}
+
+#[test]
+fn a_socket_may_have_only_the_sizes_of_its_buffers_set() {
+    let probed = Probed::new("socket-option");
+    let level = libc::SOL_SOCKET.to_string();
+
+    for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+        let (reached, breaches) = probed.run(&["socket-option", &level, &option.to_string()]);
+        let held = Reach::Held { call: "setsockopt", held: Held::SocketBuffers };
+        assert!(reached.contains(&held), "option {option} was not held: {reached:#?}");
+        assert!(!reported(&breaches, "setsockopt "), "option {option} was refused: {breaches:#?}");
+    }
+    let (_, other_option) = probed.run(&["socket-option", &level, &libc::SO_PASSCRED.to_string()]);
+    let (_, other_level) = probed.run(&["socket-option", &libc::SOL_IP.to_string(), &libc::SO_SNDBUF.to_string()]);
+    let option = format!("setsockopt option {:#x}", libc::SO_PASSCRED);
+    assert!(reported(&other_option, &option), "another option passed: {other_option:#?}");
+    assert!(reported(&other_level, "setsockopt level 0x0"), "another level passed: {other_level:#?}");
+}
+
+/// A C library's `raise` sends the signal to the thread that calls it.
+#[test]
+fn a_thread_may_raise_only_a_listed_signal_and_only_at_itself() {
+    let probed = Probed::new("raise");
+    let term = libc::SIGTERM.to_string();
+
+    let (reached, itself) = probed.run(&["in-thread", "raise", "self", "self", &term]);
+    let (_, main) = probed.run(&["in-thread", "raise", "self", "main", &term]);
+    let (_, other) = probed.run(&["raise", "1", "1", &term]);
+    let (_, unlisted) = probed.run(&["raise", "self", "self", &libc::SIGUSR1.to_string()]);
+
+    let held = Reach::Held { call: "tgkill", held: Held::SignalsItself };
+    assert!(reached.contains(&held), "it was not held: {reached:#?}");
+    assert!(!reported(&itself, "tgkill "), "raising it at itself was refused: {itself:#?}");
+    assert!(reported(&main, "not the thread that makes the call"), "raising it at another thread passed: {main:#?}");
+    assert!(reported(&other, "tgkill of thread 1 of process 1"), "raising it at process 1 passed: {other:#?}");
+    let signal = format!("tgkill with signal {}", libc::SIGUSR1);
+    assert!(reported(&unlisted, &signal), "an unlisted signal passed: {unlisted:#?}");
+}
+
 #[test]
 fn a_process_option_that_reaches_another_process_fails_the_check() {
     let probed = Probed::new("prctl");
@@ -487,6 +592,135 @@ fn asking_about_another_process_fails_the_check() {
     let (_, breaches) = probed.run(&["ask-about", "1"]);
 
     assert!(reported(&breaches, "sched_getaffinity on process 1"), "asking about process 1 passed: {breaches:#?}");
+}
+
+/// Node sets up a ring as it starts, through which it would open and read files out of the observer's sight.
+#[test]
+fn setting_up_an_io_uring_fails_as_on_a_kernel_without_it_and_reaches_nothing() {
+    let probed = Probed::new("io-uring");
+
+    let (reached, breaches) = probed.run(&["io-uring-setup"]);
+    let (_, used) = probed.run(&["call", &libc::SYS_io_uring_enter.to_string()]);
+
+    assert!(reached.contains(&Reach::Denied { call: "io_uring_setup" }), "the call was not seen: {reached:#?}");
+    assert!(breaches.is_empty(), "the call was judged a breach: {breaches:#?}");
+    assert!(reported(&used, "io_uring_enter"), "using a ring passed: {used:#?}");
+}
+
+#[test]
+fn reading_the_capabilities_of_another_process_fails_the_check() {
+    let probed = Probed::new("capabilities");
+
+    let (reached, own) = probed.run(&["capabilities-of", "0"]);
+    let (_, other) = probed.run(&["capabilities-of", "1"]);
+
+    assert!(reached.contains(&Reach::Held { call: "capget", held: Held::Rights }), "it was not held: {reached:#?}");
+    assert!(!reported(&own, "capget of process"), "reading its own was refused: {own:#?}");
+    assert!(reported(&other, "capget of process 1"), "reading another's passed: {other:#?}");
+}
+
+/// What `call`, made by a probe with a child that leads a process group of its own, with `arguments`, reached, and
+/// what of it is not allowed.
+fn with_child(probed: &Probed, call: libc::c_long, arguments: &[&str]) -> (Vec<Reach>, Vec<Breach>) {
+    probed.run(&[&["with-child", &call.to_string()], arguments].concat())
+}
+
+#[test]
+fn signalling_is_held_and_allowed_only_to_a_child_of_its_own_or_the_group_one_leads_with_a_signal_listed() {
+    let probed = Probed::new("kill");
+    let signals = Reach::Held { call: "kill", held: Held::SignalsChildren };
+    let (term, kill) = (libc::SIGTERM.to_string(), libc::SIGKILL.to_string());
+
+    for arguments in [["group", term.as_str()], ["group", kill.as_str()], ["child", kill.as_str()]] {
+        let (reached, breaches) = with_child(&probed, libc::SYS_kill, &arguments);
+        assert!(reached.contains(&signals), "kill {arguments:?} was not held: {reached:#?}");
+        assert!(!reported(&breaches, "kill "), "kill {arguments:?} was refused: {breaches:#?}");
+    }
+    let refused = [
+        (["group", "10"], "kill with signal 10"),
+        (["1", "15"], "kill of process 1, not a child of its own"),
+        (["0", "15"], "kill of its own group, not a child of its own"),
+        (["-2", "15"], "kill of group 2, not a child of its own"),
+        // The group whose id has no negation an id can hold.
+        (["-2147483648", "15"], "kill of group 2147483648, not a child of its own"),
+    ];
+    for (arguments, words) in refused {
+        let (_, breaches) = with_child(&probed, libc::SYS_kill, &arguments);
+        assert!(reported(&breaches, words), "kill {arguments:?} passed: {breaches:#?}");
+    }
+}
+
+#[test]
+fn a_descriptor_for_a_process_is_held_and_allowed_only_for_a_child_of_its_own() {
+    let probed = Probed::new("pidfd");
+
+    let (reached, own) = with_child(&probed, libc::SYS_pidfd_open, &["child", "0"]);
+    let (_, other) = with_child(&probed, libc::SYS_pidfd_open, &["1", "0"]);
+
+    let watches = Reach::Held { call: "pidfd_open", held: Held::WatchesChildren };
+    assert!(reached.contains(&watches), "it was not held: {reached:#?}");
+    assert!(!reported(&own, "pidfd_open of"), "its own child's was refused: {own:#?}");
+    assert!(reported(&other, "pidfd_open of process 1, not a child of its own"), "another's passed: {other:#?}");
+}
+
+#[test]
+fn a_process_may_make_only_itself_the_leader_of_a_new_group_of_its_own() {
+    let probed = Probed::new("setpgid");
+
+    let (reached, itself) = with_child(&probed, libc::SYS_setpgid, &["0", "0"]);
+    let (_, child) = with_child(&probed, libc::SYS_setpgid, &["child", "0"]);
+    let (_, joined) = with_child(&probed, libc::SYS_setpgid, &["0", "1"]);
+
+    let leads = Reach::Held { call: "setpgid", held: Held::LeadsANewGroup };
+    assert!(reached.contains(&leads), "it was not held: {reached:#?}");
+    assert!(!reported(&itself, "setpgid of"), "leading a group of its own was refused: {itself:#?}");
+    assert!(reported(&child, "into group 0, not itself into a new group"), "moving its child passed: {child:#?}");
+    assert!(reported(&joined, "setpgid of process 0 into group 1"), "joining another group passed: {joined:#?}");
+}
+
+#[test]
+fn waiting_for_a_child_is_held() {
+    let probed = Probed::new("wait-for-child");
+
+    let (reached, _) = probed.run(&["call", &libc::SYS_wait4.to_string()]);
+
+    let waits = Reach::Held { call: "wait4", held: Held::WaitsForChildren };
+    assert!(reached.contains(&waits), "it was not held: {reached:#?}");
+}
+
+/// A link the observer cannot read leaves where the path leads unknown, whatever the rules allow.
+#[test]
+fn a_path_through_a_link_the_observer_cannot_read_fails_the_check_as_unseen() {
+    let probed = Probed::new("unread-link");
+    // Process 1's working directory is a link only its own user may read.
+    assert!(std::fs::read_link("/proc/1/cwd").is_err(), "the test needs a link it cannot read, so not to run as root");
+
+    let (reached, breaches) = probed.run(&["look-at", "/proc/1/cwd/etc"]);
+
+    let unseen = |reach: &Reach| matches!(reach, Reach::Unseen { what } if what.contains("the link at /proc/1/cwd"));
+    assert!(reached.iter().any(unseen), "the link was taken as read: {reached:#?}");
+    assert!(reported(&breaches, "cannot be seen"), "the path passed: {breaches:#?}");
+}
+
+/// Only a part that is missing, or a file where a directory should be, ends a path the kernel goes no further along;
+/// a part the observer may not look at leaves where the path leads unknown, though every rule allows its name.
+#[test]
+fn a_path_through_a_directory_the_observer_may_not_search_fails_the_check_as_unseen() {
+    use std::os::unix::fs::PermissionsExt;
+    let probed = Probed::new("unsearchable");
+    let locked = probed.places.folder.join("locked");
+    std::fs::create_dir_all(locked.join("inside")).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let barred = std::fs::symlink_metadata(locked.join("inside")).is_err();
+
+    let (reached, breaches) = probed.run(&["look-at", str(&locked.join("inside/file"))]);
+
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(barred, "the test needs a directory it may not search, so not to run as root");
+    let part = format!("the part at {}", locked.join("inside").display());
+    let unseen = |reach: &Reach| matches!(reach, Reach::Unseen { what } if what.contains(&part));
+    assert!(reached.iter().any(unseen), "the path was judged by its name: {reached:#?}");
+    assert!(reported(&breaches, "cannot be seen"), "the path passed: {breaches:#?}");
 }
 
 #[test]

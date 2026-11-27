@@ -3,9 +3,11 @@
 //! and exit of every system call, in every thread and every process it starts, until the watcher lets it go on.
 //! At each entry the watcher asks the kernel which call it is and with what arguments, and judges it by the table in
 //! `calls.rs`: every path or address it names is read out of the program's memory and followed, as the kernel will
-//! follow it, from where the watcher stands. At the exit of an open it asks the kernel which file the new descriptor
-//! refers to. Whatever it cannot learn is recorded as unseen, which no rule allows. The first call refused, or unseen,
-//! ends every program at once, before the kernel runs it.
+//! follow it, from where the watcher stands. It records which program the thread runs, by the file the kernel names
+//! for it. At the exit of an open it asks the kernel which file the new descriptor refers to. Whatever it cannot
+//! learn is recorded as unseen, which no rule allows. The first call refused, or unseen, ends every program at once,
+//! before the kernel runs it. A call the table denies the kernel never runs: the watcher changes it at its entry to
+//! no call at all, and at its exit makes it fail as a kernel without it would.
 //!
 //! This proves what a program does when it is not trying to hide. It is no proof against code written to deceive a
 //! tracer: a second thread can change any argument the kernel reads from the program's memory (a path, an address, a
@@ -24,8 +26,8 @@
 //!   requests and commands `calls.rs` lists, and a path left empty to name the working directory as that directory;
 //! - calls answered without entering the kernel, as reading the clock is, which reach nothing.
 
-use crate::calls::{self, Flags, PathArg, Treatment};
-use crate::reach::{Address, Named, Opened, Reach};
+use crate::calls::{self, Flags, Held, PathArg, Treatment};
+use crate::reach::{Address, Named, Opened, Reach, Reached};
 use libc::{c_int, c_long, c_uint, c_void, pid_t};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -57,14 +59,14 @@ pub struct Observed {
 
 type Report = mpsc::Receiver<io::Result<Observation>>;
 
-/// What a program reached for, in the order it asked, and how it ended.
+/// What a program, and every program it started, reached for, in the order each asked, and how the program ended.
 #[derive(Debug)]
 pub struct Observation {
-    pub reaches: Vec<Reach>,
+    pub reaches: Vec<Reached>,
     pub status: ExitStatus,
     /// The call at which the observer ended the program and everything it started, before the kernel ran it: the
     /// first it refuses or could not see, after which nothing the program does could be trusted to be seen.
-    pub ended_at: Option<Reach>,
+    pub ended_at: Option<Reached>,
 }
 
 impl Observed {
@@ -183,10 +185,14 @@ struct Tracer {
     /// How the root ended, once it has.
     ended: Option<ExitStatus>,
     /// The call at which the tracer ended everything, once it has.
-    ended_at: Option<Reach>,
-    reaches: Vec<Reach>,
+    ended_at: Option<Reached>,
+    reaches: Vec<Reached>,
     /// For each thread in the middle of an open, the open's place in `reaches`.
     opening: HashMap<pid_t, usize>,
+    /// The program each thread runs, once learned, until it runs another.
+    programs: HashMap<pid_t, PathBuf>,
+    /// Each thread in the middle of a call the tracer has made fail.
+    denying: HashSet<pid_t>,
     /// Every thread that has stopped for the tracer at least once and not yet ended.
     stopped_once: HashSet<pid_t>,
 }
@@ -211,7 +217,8 @@ enum Next {
 impl Tracer {
     fn new(root: pid_t) -> Self {
         let stopped_once = HashSet::from([root]);
-        Self { root, ended: None, ended_at: None, reaches: Vec::new(), opening: HashMap::new(), stopped_once }
+        let (reaches, opening, programs, denying) = (Vec::new(), HashMap::new(), HashMap::new(), HashSet::new());
+        Self { root, ended: None, ended_at: None, reaches, opening, programs, denying, stopped_once }
     }
 
     /// Lets the root run, recording what it and everything it starts reach for, until all of them have ended.
@@ -250,8 +257,7 @@ impl Tracer {
     /// What to do about `thread`, which `waitpid` reported with `status`.
     fn next(&mut self, thread: pid_t, status: c_int) -> Next {
         if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
-            self.opening.remove(&thread);
-            self.stopped_once.remove(&thread);
+            self.forget(thread);
             if thread != self.root {
                 return Next::Forget;
             }
@@ -275,11 +281,19 @@ impl Tracer {
         }
     }
 
-    /// Records `reaches`, ending everything at the first the rules refuse whatever else is seen, or that the observer
-    /// could not see: past either, nothing the programs do can be trusted to be seen, nor what they start to be
-    /// ended, and the check has failed already.
-    fn record(&mut self, reaches: Vec<Reach>) {
-        let ends = reaches.iter().find(|reach| matches!(reach, Reach::Refused { .. } | Reach::Unseen { .. }));
+    /// Records `reaches`, made by `thread`, ending everything at the first the rules refuse whatever else is seen, or
+    /// that the observer could not see: past either, nothing the programs do can be trusted to be seen, nor what
+    /// they start to be ended, and the check has failed already.
+    fn record(&mut self, thread: pid_t, mut reaches: Vec<Reach>) {
+        let by = match self.program_of(thread) {
+            Ok(program) => Some(program),
+            Err(error) => {
+                reaches.push(unread("which program the thread making a call runs", error));
+                None
+            }
+        };
+        let reaches: Vec<_> = reaches.into_iter().map(|reach| Reached { by: by.clone(), reach }).collect();
+        let ends = reaches.iter().find(|reached| matches!(reached.reach, Reach::Refused { .. } | Reach::Unseen { .. }));
         if let Some(ends) = ends
             && self.ended_at.is_none()
         {
@@ -289,14 +303,34 @@ impl Tracer {
         self.reaches.extend(reaches);
     }
 
-    /// Forgets the number `thread` had before it ran a new program. The thread that runs one takes the number of
-    /// its process's first thread, and its own number is gone without an end of its own being reported.
+    /// The program `thread` runs, which changes only when it runs another.
+    fn program_of(&mut self, thread: pid_t) -> io::Result<PathBuf> {
+        if let Some(program) = self.programs.get(&thread) {
+            return Ok(program.clone());
+        }
+        let program = std::fs::read_link(format!("/proc/{thread}/exe"))?;
+        self.programs.insert(thread, program.clone());
+        Ok(program)
+    }
+
+    /// Forgets what the tracer holds of `thread`, which has ended.
+    fn forget(&mut self, thread: pid_t) {
+        self.opening.remove(&thread);
+        self.programs.remove(&thread);
+        self.denying.remove(&thread);
+        self.stopped_once.remove(&thread);
+    }
+
+    /// Forgets the number `thread` had before it ran a new program, and what the tracer held of the program it ran
+    /// and of the thread whose number it takes. The thread that runs one takes the number of its process's first
+    /// thread, and its own number is gone without an end of its own being reported.
     fn forget_former(&mut self, thread: pid_t) {
         self.opening.remove(&thread);
+        self.programs.remove(&thread);
+        self.denying.remove(&thread);
         let mut former: libc::c_ulong = 0;
         if ptrace(libc::PTRACE_GETEVENTMSG, thread, 0, &raw mut former as usize).is_ok() && former as pid_t != thread {
-            self.opening.remove(&(former as pid_t));
-            self.stopped_once.remove(&(former as pid_t));
+            self.forget(former as pid_t);
         }
     }
 
@@ -305,7 +339,7 @@ impl Tracer {
             // A thread killed while stopped has nothing more to report.
             Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return,
             Err(error) => {
-                self.record(vec![unread("a call the program made", error)]);
+                self.record(thread, vec![unread("a call the program made", error)]);
                 return;
             }
             Ok(info) => info,
@@ -324,14 +358,28 @@ impl Tracer {
                     Some(at) => self.opening.insert(thread, self.reaches.len() + at),
                     None => self.opening.remove(&thread),
                 };
-                self.record(reaches);
+                let denied = reaches.iter().any(|reach| matches!(reach, Reach::Denied { .. }));
+                self.record(thread, reaches);
+                if denied {
+                    match skip_call(thread) {
+                        Ok(()) => drop(self.denying.insert(thread)),
+                        Err(error) => {
+                            self.record(thread, vec![unread("the call the observer was to make fail", error)])
+                        }
+                    }
+                }
             }
             libc::PTRACE_SYSCALL_INFO_EXIT => {
                 // SAFETY: the kernel filled the exit member for an exit stop.
                 let exit = unsafe { info.u.exit };
+                if self.denying.remove(&thread)
+                    && let Err(error) = fail_call(thread)
+                {
+                    self.record(thread, vec![unread("the call the observer made fail", error)]);
+                }
                 if let Some(index) = self.opening.remove(&thread)
                     && exit.is_error == 0
-                    && let Reach::Open { opened, .. } = &mut self.reaches[index]
+                    && let Reach::Open { opened, .. } = &mut self.reaches[index].reach
                 {
                     *opened = match descriptor_path(thread, exit.sval as c_int) {
                         Ok(file) => Opened::File(file),
@@ -339,7 +387,9 @@ impl Tracer {
                     };
                 }
             }
-            _ => self.record(vec![unread("a call the program made", "the kernel did not say what the stop was")]),
+            _ => {
+                self.record(thread, vec![unread("a call the program made", "the kernel did not say what the stop was")])
+            }
         }
     }
 }
@@ -454,16 +504,88 @@ fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6
                 vec![refused(format!("{call} on process {pid}"), calls::OTHER_PROCESSES)]
             }
         }
+        Treatment::OwnCapabilities { header } => {
+            // The header is the capabilities' version, then the process's id.
+            let [_, pid] = read_value::<[i32; 2]>(thread, args[header]).map_err(|error| unseen("header", error))?;
+            if pid == 0 || process_of(pid).is_some_and(|process| process_of(thread) == Some(process)) {
+                Vec::new()
+            } else {
+                vec![refused(format!("{call} of process {pid}"), calls::OTHER_PROCESSES)]
+            }
+        }
+        Treatment::OwnChild { pid } => {
+            let pid = args[pid] as pid_t;
+            if is_own_child(thread, pid) {
+                Vec::new()
+            } else {
+                vec![refused(format!("{call} of process {pid}, not a child of its own"), calls::OTHER_PROCESSES)]
+            }
+        }
+        Treatment::OwnNewGroup { pid, group } => {
+            let (pid, group) = (args[pid] as pid_t, args[group] as pid_t);
+            let own = process_of(thread);
+            let itself = pid == 0 || Some(pid) == own;
+            if itself && (group == 0 || Some(group) == own) {
+                Vec::new()
+            } else {
+                let what =
+                    format!("{call} of process {pid} into group {group}, not itself into a new group of its own");
+                vec![refused(what, calls::OTHER_PROCESSES)]
+            }
+        }
+        Treatment::SignalsOwnChild { pid, signal, signals } => {
+            let (pid, signal) = (args[pid] as pid_t, args[signal] as c_int);
+            // A negated id names a group, by the id of its leader; 0 and -1 name this process's group and every
+            // process there is.
+            let reached = match pid {
+                1.. => is_own_child(thread, pid),
+                // The lowest id has no negation an id can hold, and so names no group.
+                ..-1 => pid
+                    .checked_neg()
+                    .is_some_and(|leader| is_own_child(thread, leader) && group_of(leader) == Some(leader)),
+                _ => false,
+            };
+            if !reached {
+                let whom = match pid {
+                    0 => "its own group".to_owned(),
+                    -1 => "every process".to_owned(),
+                    ..0 => format!("group {}", -i64::from(pid)),
+                    _ => format!("process {pid}"),
+                };
+                let what = format!("{call} of {whom}, not a child of its own or the group one leads");
+                vec![refused(what, calls::OTHER_PROCESSES)]
+            } else if !signals.contains(&signal) {
+                vec![refused(format!("{call} with signal {signal}"), "sends a signal no rule lists")]
+            } else {
+                Vec::new()
+            }
+        }
+        Treatment::SignalsCallingThread { process, thread: target, signal, signals } => {
+            let (process, target, signal) = (args[process] as pid_t, args[target] as pid_t, args[signal] as c_int);
+            if target != thread || process_of(thread) != Some(process) {
+                let what = format!("{call} of thread {target} of process {process}");
+                vec![refused(what, "signals what is not the thread that makes the call")]
+            } else if !signals.contains(&signal) {
+                vec![refused(format!("{call} with signal {signal}"), "sends a signal no rule lists")]
+            } else {
+                Vec::new()
+            }
+        }
         Treatment::TerminalRequest => {
             // The kernel takes the request as an int.
             let request = args[1] as u32;
-            if !calls::REQUESTS.contains(&request) {
+            let held = |of: &[(u32, Held)]| of.iter().find(|(listed, _)| *listed == request).map(|&(_, held)| held);
+            let (of_a_terminal, of_a_pipe) = (calls::REQUESTS.contains(&request), held(calls::OF_A_PIPE));
+            if let Some(held) = held(calls::OF_ANY) {
+                vec![Reach::Held { call, held }]
+            } else if !of_a_terminal && of_a_pipe.is_none() {
                 vec![refused(format!("{call} request {request:#x}"), "asks for what no rule lists")]
             } else {
                 let descriptor = args[0] as c_int;
-                match is_terminal(thread, descriptor) {
-                    Ok(true) => Vec::new(),
-                    Ok(false) => {
+                match descriptor_kind(thread, descriptor) {
+                    Ok(Kind::Terminal) if of_a_terminal => Vec::new(),
+                    Ok(Kind::Pipe) if let Some(held) = of_a_pipe => vec![Reach::Held { call, held }],
+                    Ok(_) => {
                         let what = format!("{call} request {request:#x} of descriptor {descriptor}, not a terminal");
                         vec![refused(what, "is a terminal's request, which may mean another thing to another device")]
                     }
@@ -471,14 +593,24 @@ fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6
                 }
             }
         }
-        Treatment::Listed { argument, what, listed } => {
+        Treatment::Denied => vec![Reach::Denied { call }],
+        Treatment::Listed { argument, what, listed, uses } => {
             // The kernel takes each as an int.
             let asked = args[argument] as u32;
             if listed.contains(&asked) {
                 Vec::new()
+            } else if let Some(&(_, treatment)) = uses.iter().find(|(listed, _)| *listed == asked) {
+                decode(thread, call, treatment, args)?
             } else {
                 vec![refused(format!("{call} {what} {asked:#x}"), "asks for what no rule lists")]
             }
+        }
+        Treatment::Only(held, treatment) => {
+            let mut reaches = decode(thread, call, *treatment, args)?;
+            if !reaches.iter().any(|reach| matches!(reach, Reach::Refused { .. })) {
+                reaches.push(Reach::Held { call, held });
+            }
+            reaches
         }
         Treatment::Refused(why) => vec![refused(call.to_owned(), why)],
     })
@@ -521,7 +653,8 @@ fn name(thread: pid_t, call: &str, directory: c_int, path: Vec<u8>) -> Result<Na
             Err(error) => return Err(unread(what(), error)),
         }
     };
-    let (leads_to, links) = walk(thread, &path);
+    let (leads_to, links) =
+        walk(thread, &path).map_err(|part| unlooked(&part, format_args!("on the way along the path {call} names")))?;
     Ok(Named {
         written: as_seen_by(thread, &path),
         leads_to: as_seen_by(thread, &leads_to),
@@ -529,15 +662,28 @@ fn name(thread: pid_t, call: &str, directory: c_int, path: Vec<u8>) -> Result<Na
     })
 }
 
-/// Whether `thread`'s descriptor `fd` is a terminal, by the device it really refers to: the kernel's own numbers for
-/// its consoles and serial lines, for its one `/dev/tty`, and for the program's side of a pseudo-terminal.
-fn is_terminal(thread: pid_t, fd: c_int) -> io::Result<bool> {
+/// What a descriptor refers to, as far as a terminal's requests tell kinds apart.
+enum Kind {
+    /// A terminal, by the device it really refers to: the kernel's own numbers for its consoles and serial lines, for
+    /// its one `/dev/tty`, and for the program's side of a pseudo-terminal.
+    Terminal,
+    /// A pipe, which takes none of a terminal's requests, and fails them.
+    Pipe,
+    Other,
+}
+
+/// What `thread`'s descriptor `fd` refers to.
+fn descriptor_kind(thread: pid_t, fd: c_int) -> io::Result<Kind> {
     let device = std::fs::metadata(format!("/proc/{thread}/fd/{fd}"))?;
+    if device.file_type().is_fifo() {
+        return Ok(Kind::Pipe);
+    }
     if !device.file_type().is_char_device() {
-        return Ok(false);
+        return Ok(Kind::Other);
     }
     let (major, minor) = (libc::major(device.rdev()), libc::minor(device.rdev()));
-    Ok(major == 4 || (major, minor) == (5, 0) || (136..=143).contains(&major))
+    let terminal = major == 4 || (major, minor) == (5, 0) || (136..=143).contains(&major);
+    Ok(if terminal { Kind::Terminal } else { Kind::Other })
 }
 
 /// Whether `first` and `second` lead to the same file.
@@ -548,14 +694,31 @@ fn same_file(first: &Path, second: &Path) -> bool {
     }
 }
 
+/// A part of a path the walk could not look at on the way along it, or a link there it could not read, so that where
+/// the path leads is unknown.
+#[derive(Debug)]
+pub(crate) struct Unlooked {
+    pub at: PathBuf,
+    /// "part", or "link".
+    pub what: &'static str,
+    pub error: io::Error,
+}
+
+/// That the observer could not look at the `part`, `place`.
+fn unlooked(part: &Unlooked, place: impl fmt::Display) -> Reach {
+    unread(format!("the {} at {} {place}", part.what, part.at.display()), &part.error)
+}
+
 /// The most links the kernel follows in resolving one path.
 const MOST_LINKS: usize = 40;
 
 /// Where the absolute `path` leads, followed from here as the kernel follows it for `thread`, and where each link
 /// read on the way lies. Each `..` goes up from where the walk has got to. The walk ends at the first part that is
-/// missing, past which the kernel goes no further, as it ends at a link it will not follow: one too many, or one in
-/// a process's entry in `/proc` that names no path, as one to a socket does.
-pub(crate) fn walk(thread: pid_t, path: &Path) -> (PathBuf, Vec<PathBuf>) {
+/// missing, or a file where a directory should be, past which the kernel goes no further, as it ends at a link it will
+/// not follow: one too many, or one in a process's entry in `/proc` that names no path, as one to a socket does. A
+/// part it cannot look at for any other reason, or a link it cannot read, leaves where the path leads unknown, and is
+/// what it returns instead.
+pub(crate) fn walk(thread: pid_t, path: &Path) -> Result<(PathBuf, Vec<PathBuf>), Unlooked> {
     let mut at = PathBuf::from("/");
     let mut links = Vec::new();
     let mut rest: Vec<OsString> = parts(path);
@@ -565,14 +728,18 @@ pub(crate) fn walk(thread: pid_t, path: &Path) -> (PathBuf, Vec<PathBuf>) {
             continue;
         }
         at = own_entry(thread, at.join(&part));
-        let Ok(metadata) = std::fs::symlink_metadata(&at) else { break };
+        let metadata = match std::fs::symlink_metadata(&at) {
+            Ok(metadata) => metadata,
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => break,
+            Err(error) => return Err(Unlooked { at, what: "part", error }),
+        };
         if !metadata.file_type().is_symlink() {
             continue;
         }
         if links.len() == MOST_LINKS {
             break;
         }
-        let Ok(target) = std::fs::read_link(&at) else { break };
+        let target = std::fs::read_link(&at).map_err(|error| Unlooked { at: at.clone(), what: "link", error })?;
         links.push(at.clone());
         if target.is_absolute() {
             at = PathBuf::from("/");
@@ -583,7 +750,7 @@ pub(crate) fn walk(thread: pid_t, path: &Path) -> (PathBuf, Vec<PathBuf>) {
         }
         rest.extend(parts(&target));
     }
-    (at, links)
+    Ok((at, links))
 }
 
 /// The names in `path`, last first, with each `..` kept and each `.` dropped.
@@ -657,8 +824,29 @@ fn as_seen_by(thread: pid_t, path: &Path) -> PathBuf {
 
 /// The process the thread `thread` belongs to.
 fn process_of(thread: pid_t) -> Option<pid_t> {
-    let status = std::fs::read_to_string(format!("/proc/{thread}/status")).ok()?;
-    status.lines().find_map(|line| line.strip_prefix("Tgid:"))?.trim().parse().ok()
+    status_field(thread, "Tgid:")
+}
+
+/// Whether the process `pid` is a child of the process `thread` belongs to: started by it and, ended or not, not yet
+/// reaped, so that its id is still its own.
+fn is_own_child(thread: pid_t, pid: pid_t) -> bool {
+    let Some(own) = process_of(thread) else { return false };
+    pid > 0 && status_field(pid, "Tgid:") == Some(pid) && status_field(pid, "PPid:") == Some(own)
+}
+
+/// The process group of the process `pid`.
+fn group_of(pid: pid_t) -> Option<pid_t> {
+    // SAFETY: getpgid takes a process id and touches no memory.
+    match unsafe { libc::getpgid(pid) } {
+        -1 => None,
+        group => Some(group),
+    }
+}
+
+/// The number the line `field` begins of the kernel's status of the thread or process `id`.
+fn status_field(id: pid_t, field: &str) -> Option<pid_t> {
+    let status = std::fs::read_to_string(format!("/proc/{id}/status")).ok()?;
+    status.lines().find_map(|line| line.strip_prefix(field))?.trim().parse().ok()
 }
 
 /// The socket address of `length` bytes at `address`, named by `call`.
@@ -773,6 +961,46 @@ fn syscall_info(thread: pid_t) -> io::Result<libc::ptrace_syscall_info> {
     Ok(unsafe { info.assume_init() })
 }
 
+/// Makes the call `thread` is stopped entering no call at all, so that the kernel runs nothing.
+fn skip_call(thread: pid_t) -> io::Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let at = libc::ORIG_RAX as usize * size_of::<u64>();
+        ptrace(libc::PTRACE_POKEUSER, thread, at, -1i64 as usize).map(drop)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        /// The register set of the call's number.
+        const NT_ARM_SYSTEM_CALL: usize = 0x404;
+        let mut none: c_int = -1;
+        let set = libc::iovec { iov_base: (&raw mut none).cast(), iov_len: size_of::<c_int>() };
+        ptrace(libc::PTRACE_SETREGSET, thread, NT_ARM_SYSTEM_CALL, &raw const set as usize).map(drop)
+    }
+}
+
+/// Makes the call `thread` is stopped leaving, which [`skip_call`] made no call, fail as one the kernel lacks.
+fn fail_call(thread: pid_t) -> io::Result<()> {
+    let failed = -libc::ENOSYS as i64 as usize;
+    #[cfg(target_arch = "x86_64")]
+    {
+        ptrace(libc::PTRACE_POKEUSER, thread, libc::RAX as usize * size_of::<u64>(), failed).map(drop)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        /// The register set of the general registers.
+        const NT_PRSTATUS: usize = 1;
+        let mut registers = MaybeUninit::<libc::user_regs_struct>::zeroed();
+        let mut set =
+            libc::iovec { iov_base: registers.as_mut_ptr().cast(), iov_len: size_of::<libc::user_regs_struct>() };
+        ptrace(libc::PTRACE_GETREGSET, thread, NT_PRSTATUS, &raw mut set as usize)?;
+        // SAFETY: zeroed is a valid value of this plain structure, and the kernel wrote at most its size.
+        let mut registers = unsafe { registers.assume_init() };
+        registers.regs[0] = failed as u64;
+        let set = libc::iovec { iov_base: (&raw mut registers).cast(), iov_len: size_of::<libc::user_regs_struct>() };
+        ptrace(libc::PTRACE_SETREGSET, thread, NT_PRSTATUS, &raw const set as usize).map(drop)
+    }
+}
+
 /// Lets the stopped `thread` go on to its next system call's entry or exit, delivering `signal` if it is not 0.
 fn resume(thread: pid_t, signal: c_int) {
     // A thread killed while stopped cannot be resumed, and its end is reported as any other.
@@ -780,7 +1008,7 @@ fn resume(thread: pid_t, signal: c_int) {
 }
 
 fn ptrace(request: c_uint, thread: pid_t, address: usize, data: usize) -> io::Result<c_long> {
-    // SAFETY: every request this module makes passes either nothing or a pointer to memory sized for it.
+    // SAFETY: every request this module makes passes nothing, a value, or a pointer to memory sized for it.
     match unsafe { libc::ptrace(request, thread, address as *mut c_void, data as *mut c_void) } {
         -1 => Err(io::Error::last_os_error()),
         value => Ok(value),
@@ -861,6 +1089,22 @@ mod tests {
         assert_eq!(tracer.next(101, stopped(libc::SIGTRAP | 0x80)), Next::Call);
     }
 
+    /// The thread that runs a new program takes the number of its process's first thread, which may have been in the
+    /// middle of a call the tracer was making fail: the new program's next call is not that one.
+    #[test]
+    fn a_thread_that_runs_a_new_program_is_in_the_middle_of_no_call_the_tracer_makes_fail() {
+        // No such thread, so the kernel names no former number for it.
+        let thread = pid_t::MAX;
+        let mut tracer = Tracer::new(100);
+        tracer.denying.insert(thread);
+        tracer.opening.insert(thread, 0);
+
+        tracer.forget_former(thread);
+
+        assert!(!tracer.denying.contains(&thread), "the call it made before is still to be made fail");
+        assert!(!tracer.opening.contains_key(&thread));
+    }
+
     #[test]
     fn the_walk_ends_at_a_missing_part_and_never_goes_on_by_name_past_it() {
         let place = std::env::temp_dir().join(format!("nullcode-reach-walk-{}", std::process::id()));
@@ -869,8 +1113,8 @@ mod tests {
         let place = std::fs::canonicalize(&place).unwrap();
         let me = std::process::id() as pid_t;
 
-        let (missing, _) = walk(me, &place.join("gone/../escape"));
-        let (followed, links) = walk(me, &place.join("kept/../escape"));
+        let (missing, _) = walk(me, &place.join("gone/../escape")).unwrap();
+        let (followed, links) = walk(me, &place.join("kept/../escape")).unwrap();
         std::fs::remove_dir_all(&place).unwrap();
 
         assert_eq!(missing, place.join("gone"));

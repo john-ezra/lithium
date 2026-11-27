@@ -69,20 +69,32 @@ impl Run {
     }
 
     /// Stops the daemon as a signal does: it stops serving, letting go of every thread no client holds, and closes
-    /// its store, so what it held back is written, and the disk has it all.
-    pub fn stop(self) {
-        self.stop_after(async {});
+    /// its store, so what it held back is written, and the disk has it all. Returns whether the store said the disk
+    /// has every change it recorded.
+    pub fn stop(self) -> bool {
+        self.stopping(|| {}, async {}).0
+    }
+
+    /// Stops the daemon as [`Self::stop`] does, doing `between` once it has stopped serving and before its store
+    /// closes.
+    pub fn stop_doing(self, between: impl FnOnce()) -> bool {
+        self.stopping(between, async {}).0
     }
 
     /// Stops the daemon as [`Self::stop`] does, waiting for `stopping` before the end, as a daemon waits for its
     /// agents to end their programs, and returns what it came to.
     pub fn stop_after<F: Future>(self, stopping: F) -> F::Output {
+        self.stopping(|| {}, stopping).1
+    }
+
+    fn stopping<F: Future>(self, between: impl FnOnce(), stopping: F) -> (bool, F::Output) {
         self.serving.abort();
         // Aborting only asks; waiting for the task is what makes sure the serving has been dropped, as the daemon's is
         // when a signal comes.
         let _ = self.runtime.block_on(self.serving);
-        self.store.close();
-        self.runtime.block_on(stopping)
+        between();
+        let saved = self.store.close();
+        (saved, self.runtime.block_on(stopping))
     }
 
     /// Ends the daemon as `kill -9` does: what it held back is lost, and only what it had written stays.

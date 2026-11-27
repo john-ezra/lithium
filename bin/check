@@ -2,10 +2,13 @@
 # Checks the repository: formatting, lints with warnings denied, the tests, a conversation through the daemon and
 # the interface in which every system call they make, every path they name, and every address they reach must be
 # allowed, and the Claude adapter against a stand-in for the Agent SDK, which needs neither the SDK installed nor a
-# network. Where the conversation cannot be observed, as on macOS, that step is skipped: everything else still runs,
-# and the check passes with a last line saying what the programs reach was not observed. It also compares the
-# daemon's types for Codex's protocol with the schema the installed codex prints, which never fails the check, since
-# the same commit must check the same everywhere: one line before the last says how they compare.
+# network. Where the SDK is installed, at the version its lockfile pins, the observed conversation also holds one
+# with Claude, through the adapter and the SDK, against a stand-in for `claude`, in which what the adapter reaches
+# must be allowed too; where it is not, the check passes with a last line saying the adapter was not observed. Where
+# the conversation cannot be observed, as on macOS, that step is skipped: everything else still runs, and the check
+# passes with a last line saying what the programs reach was not observed. It also compares the daemon's types for
+# Codex's protocol with the schema the installed codex prints, which never fails the check, since the same commit
+# must check the same everywhere: one line before the last says how they compare.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -15,15 +18,19 @@ cargo clippy --workspace --all-targets --locked -- --deny warnings
 cargo test --workspace --locked
 codex_schema=$(bin/codex-schema --check 2> /dev/null | tail -n 1)
 [ -n "$codex_schema" ] || codex_schema="bin/check: the comparison with the installed codex ended without a word"
-cargo build --locked --bin nullcoded --bin nullcode
+cargo build --locked --bin nullcoded --bin nullcode --bin reach-claude
 target=${CARGO_TARGET_DIR:-target}
 reach=0
-cargo run --locked --quiet -p nullcode-reach -- "$target/debug/nullcoded" "$target/debug/nullcode" || reach=$?
-[ "$reach" -eq 0 ] || [ "$reach" -eq 2 ] || exit "$reach"
+cargo run --locked --quiet -p nullcode-reach -- \
+    "$target/debug/nullcoded" "$target/debug/nullcode" "$target/debug/reach-claude" || reach=$?
+[ "$reach" -eq 0 ] || [ "$reach" -eq 2 ] || [ "$reach" -eq 3 ] || exit "$reach"
 node --test adapters/claude/test/
 echo "$codex_schema"
-if [ "$reach" -eq 2 ]; then
-    echo "bin/check: passed, but what the programs reach was NOT observed on this system; only Linux checks it"
-else
-    echo "bin/check: passed, and everything the programs reached was observed and allowed"
-fi
+case $reach in
+2) echo "bin/check: passed, but what the programs reach was NOT observed on this system; only Linux checks it" ;;
+3) echo "bin/check: passed, and everything the daemon and the interface reached was observed and allowed, but what" \
+    "the Claude adapter reaches was NOT observed, since the Agent SDK is not installed:" \
+    "(cd adapters/claude && npm ci)" ;;
+*) echo "bin/check: passed, and everything the programs reached was observed and allowed, the Claude adapter's" \
+    "included" ;;
+esac
