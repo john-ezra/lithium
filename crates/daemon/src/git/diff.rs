@@ -1317,20 +1317,20 @@ pub(super) mod tests {
         assert_eq!(read, [("new.txt", &Contents::Hunks("@@ -0,0 +1 @@\n+listed\n".to_owned()))]);
     }
 
-    /// A diff with no files Git does not track to read waits for no place to read them, while every place is held.
+    /// A diff with no files Git does not track to read waits for no place to read them, while every place is held:
+    /// given none, the reading reaches all of them at once, though its limit has passed, where a wait would be late.
     #[tokio::test]
     async fn a_diff_with_no_files_git_does_not_track_waits_for_no_place_to_read_them() {
         let directory = TestDirectory::new();
-        repository(&directory.0);
-        std::fs::write(directory.0.join("README.md"), "A project, changed\n").unwrap();
+        std::fs::create_dir_all(&directory.0).unwrap();
         let git = Git::with_settings("/dev/null");
         let _held = Arc::clone(&git.reading_files).acquire_many_owned(READS_AT_ONCE as u32).await.unwrap();
+        let top = hold(&directory.0).unwrap();
 
-        let diff = tokio::time::timeout(Duration::from_secs(5), git.diff(&directory.0, None)).await;
+        let passed = Deadline { at: Instant::now(), limit: DIFF_LIMIT };
+        let (files, reached) = git.untracked_files(top, Vec::new(), LONGEST, passed).await;
 
-        let diff = diff.expect("the diff waited").unwrap();
-        let changed: Vec<_> = diff.files.iter().map(|file| (file.path.as_str(), file.change)).collect();
-        assert_eq!(changed, [("README.md", Change::Modified)]);
+        assert!(files.is_empty() && reached == Reached::All);
     }
 
     /// A diff that waits for a place to read the files Git does not track holds no place to run Git meanwhile, which
