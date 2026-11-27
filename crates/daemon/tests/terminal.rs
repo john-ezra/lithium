@@ -637,7 +637,15 @@ fn a_shell_starts_with_every_signal_at_its_default_however_the_daemon_was_starte
     client.until(&mut shown, |shown| job(shown).is_some());
     #[cfg(target_os = "linux")]
     let masks = {
-        let status = std::fs::read_to_string(format!("/proc/{}/status", job(&shown[0]).unwrap())).unwrap();
+        let job = job(&shown[0]).unwrap();
+        // The shell names the job as it forks it, and until the job runs `sleep` it has the shell's own signals.
+        let runs = || std::fs::read_to_string(format!("/proc/{job}/comm")).is_ok_and(|name| name == "sleep\n");
+        let started = std::time::Instant::now();
+        while !runs() {
+            assert!(started.elapsed() < Duration::from_secs(30), "the job never ran sleep");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let status = std::fs::read_to_string(format!("/proc/{job}/status")).unwrap();
         let mask =
             |name: &str| status.lines().find_map(|line| line.strip_prefix(name)).map(str::trim).map(str::to_owned);
         (mask("SigIgn:"), mask("SigBlk:"))
