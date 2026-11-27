@@ -57,7 +57,7 @@ impl Output {
             }
         }
         String::from_utf8(line).map(Some).map_err(|_| {
-            eprintln!("nullcoded: skipped a line from {named} that is not UTF-8");
+            eprintln!("nullcoded: {named} wrote a line that is not UTF-8");
             io::Error::new(io::ErrorKind::InvalidData, "a line that is not UTF-8")
         })
     }
@@ -544,10 +544,11 @@ mod tests {
     }
 
     /// A line that is not UTF-8 is passed over by itself however the adapter is read: in reading the next line, in
-    /// reading what it has written, and in writing out to it, which goes on to be written whole.
+    /// reading what it has written, and in peeking at the next line; and so is a last line that is not UTF-8 and has
+    /// no ending, after which the output has ended.
     #[tokio::test]
-    async fn a_line_that_is_not_utf8_is_passed_over_however_the_adapter_is_read() {
-        let (daemon_input, mut input) = tokio::io::duplex(8);
+    async fn a_line_that_is_not_utf8_is_passed_over_by_every_way_of_reading() {
+        let (daemon_input, _input) = tokio::io::duplex(64);
         let (mut output, daemon_output) = tokio::io::duplex(64);
         let mut adapter = Adapter::from_pipes(daemon_input, daemon_output, "a test's adapter");
         let in_time = Duration::from_secs(5);
@@ -556,22 +557,91 @@ mod tests {
         let first = tokio::time::timeout(in_time, adapter.line()).await.expect("no line was read").unwrap();
         output.write_all(b"\xfe\ntwo\n").await.unwrap();
         let written: Option<Vec<_>> = adapter.written().await.map(|lines| lines.map(str::to_owned).collect());
+        let second = adapter.line().await.unwrap();
         output.write_all(b"\xfd\nthree\n").await.unwrap();
-        adapter.send(&json!({"type": "user", "message": "a line longer than the pipe holds"}));
-        // Read only once writing out has had to wait, and so has read what the adapter wrote meanwhile.
-        let reading = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            input.read_to_end(&mut Vec::new()).await
-        });
-        let written_out = tokio::time::timeout(in_time, adapter.write_out()).await.expect("writing out never ended");
-        let lines = [adapter.line().await.unwrap(), adapter.line().await.unwrap()];
-        drop(adapter);
-        reading.await.unwrap().unwrap();
+        let peeked = tokio::time::timeout(in_time, adapter.peek()).await.expect("no line was read").unwrap();
+        let peeked = peeked.map(str::to_owned);
+        adapter.skip();
+        output.write_all(b"four\nunfinished \xc3").await.unwrap();
+        drop(output);
+        let fourth = adapter.line().await.unwrap();
+        let ended = adapter.line().await.unwrap();
 
         assert_eq!(first.as_deref(), Some("one"));
-        assert_eq!(written, Some(vec!["two".to_owned()]));
+        assert_eq!((written, second.as_deref()), (Some(vec!["two".to_owned()]), Some("two")));
+        assert_eq!(peeked.as_deref(), Some("three"));
+        assert_eq!((fourth.as_deref(), ended), (Some("four"), None));
+    }
+
+    /// Opened once the output of [`Opening`] has been read to its end.
+    #[derive(Default)]
+    struct Gate {
+        open: std::sync::atomic::AtomicBool,
+        waiting: Mutex<Option<std::task::Waker>>,
+    }
+
+    /// An input that takes nothing until its gate is open, and then everything.
+    struct Gated(Arc<Gate>);
+
+    impl AsyncWrite for Gated {
+        fn poll_write(self: Pin<&mut Self>, context: &mut Context<'_>, written: &[u8]) -> Poll<io::Result<usize>> {
+            *self.0.waiting.lock().unwrap() = Some(context.waker().clone());
+            if self.0.open.load(std::sync::atomic::Ordering::SeqCst) {
+                Poll::Ready(Ok(written.len()))
+            } else {
+                Poll::Pending
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// An output that holds `held`, and that opens its gate when asked for more once all of it has been read, and so
+    /// only once every line in it has been taken, and then holds nothing more.
+    struct Opening {
+        held: Option<Vec<u8>>,
+        gate: Arc<Gate>,
+    }
+
+    impl AsyncRead for Opening {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            read: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if let Some(held) = self.held.take() {
+                read.put_slice(&held);
+                return Poll::Ready(Ok(()));
+            }
+            self.gate.open.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(waiting) = self.gate.waiting.lock().unwrap().take() {
+                waiting.wake();
+            }
+            Poll::Pending
+        }
+    }
+
+    /// Writing out passes over a line that is not UTF-8 that it reads while it waits, and goes on to write whole what
+    /// was sent, the line after it still to be read: the input takes nothing until both have been read.
+    #[tokio::test]
+    async fn writing_out_passes_over_a_line_that_is_not_utf8_and_goes_on() {
+        let gate = Arc::new(Gate::default());
+        let output = Opening { held: Some(b"\xfd\nthree\n".to_vec()), gate: Arc::clone(&gate) };
+        let mut adapter = Adapter::from_pipes(Gated(gate), output, "a test's adapter");
+        let in_time = Duration::from_secs(5);
+
+        adapter.send(&json!({"type": "user"}));
+        let written_out = tokio::time::timeout(in_time, adapter.write_out()).await.expect("writing out never ended");
+        let next = adapter.line().await.unwrap();
+
         assert!(written_out.is_ok(), "{written_out:?}");
-        assert_eq!(lines.each_ref().map(Option::as_deref), [Some("two"), Some("three")]);
+        assert_eq!(next.as_deref(), Some("three"));
     }
 
     /// Writing out fails once the adapter has stopped reading, so that a message is known not to have been written whole.
