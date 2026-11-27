@@ -597,7 +597,7 @@ async fn an_agy_that_cannot_be_followed_fails_the_turn_at_once_without_being_sen
 }
 
 /// A line that is not UTF-8 is not the protocol either: one that comes before `agy` has answered the first call fails
-/// the turn at once as any other does, though after that it is passed over.
+/// the turn at once as any other does.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agy_whose_first_line_is_not_utf8_cannot_be_followed() {
     let first = vec![Step::Take, Step::Bytes(b"\xff\n".to_vec())];
@@ -617,6 +617,34 @@ async fn an_agy_whose_first_line_is_not_utf8_cannot_be_followed() {
         ]
     );
     assert_eq!(methods(&given, 0), ["initialize"]);
+}
+
+/// `agy` answers each call made before the prompt at once, so a line that is not the protocol, whether or not it is
+/// UTF-8, in place of the answer to any of them may have been the answer: the turn fails as the line comes, saying the
+/// message was not sent, and `agy` is stopped, though it would keep its pipes open; the next message goes to another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_that_is_not_the_protocol_before_the_session_opens_fails_the_turn_before_the_message_is_sent() {
+    for lost in [Step::Bytes(b"\xff\n".to_vec()), Step::Write("not json".to_owned())] {
+        let first = vec![Step::Take, Step::Write(initialized(1)), Step::Take, lost.clone()];
+        let (antigravity, given) = scripted(vec![first, [ready(false), turn(2, "Two")].concat()]);
+
+        let conversed = conversed(&antigravity, &["First", "Second"]);
+        let thread = tokio::time::timeout(Duration::from_secs(20), conversed).await.expect("the turn never ended");
+
+        let unfollowable = "Antigravity did not answer as the Agent Client Protocol says, so Null Code cannot follow \
+                            it, and this message was not sent.";
+        assert_eq!(
+            conversation(&thread),
+            [
+                (UserMessage, "First", false),
+                (Failure, unfollowable, false),
+                (UserMessage, "Second", false),
+                (AssistantText, "Two", false)
+            ],
+            "{lost:?}"
+        );
+        assert_eq!(methods(&given, 0), ["initialize", "session/new"], "{lost:?}");
+    }
 }
 
 /// Signing in is the user's, in `agy` itself: Null Code starts none of Antigravity's ways of signing in, and the turn
@@ -1344,6 +1372,36 @@ async fn an_agy_process_that_dies_mid_turn_fails_the_turn_with_its_stderr_and_ta
         )
     );
     assert!(gone(started(&out).child).await, "what agy started outlived it");
+}
+
+/// An `agy` that takes the user's interrupt and says nothing more is ended, with what it started, once Antigravity
+/// has had its time to stop, and the next message goes to a new `agy`, which this stand-in cannot resume the session
+/// in.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agy_that_does_not_stop_when_interrupted_is_ended_with_what_it_started_and_the_next_goes_to_a_new_one() {
+    let path = SocketPath::new();
+    let out = path.0.with_file_name("started");
+    client::start_daemon(&path, agents(&stand_in("hangs", &out)));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+        .await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
+    let started = started(&out);
+
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+    let (child_gone, agy_gone) = (gone(started.child).await, gone(started.group).await);
+    client.exchange(&mut thread, "Second").await;
+
+    let stopped_late = "You interrupted this turn. The agent had not stopped 5 seconds after being asked, so the \
+                        daemon ended the turn without it, and is stopping the agent.";
+    assert_eq!(
+        conversation(&thread)[2..],
+        [(Interruption, stopped_late, false), (UserMessage, "Second", false), (Failure, LOST, false)]
+    );
+    assert!(child_gone && agy_gone, "agy or what it started outlived the interrupted turn");
+    assert!(out.with_extension("asked").exists(), "agy was not asked to end");
 }
 
 /// Set for the copy of a test whose daemon's stderr the test reads.

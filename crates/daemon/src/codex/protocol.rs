@@ -11,6 +11,7 @@
 //! know reads as `Other`, so a newer Codex that adds them is still followed. A request Null Code puts to the user is the
 //! exception: every member of it is read, since what it asks beyond what Null Code knows must not go unseen.
 
+use crate::jsonrpc::{self, Message};
 use nullcode_protocol::{DecodeError, decode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -140,44 +141,35 @@ pub const INVALID_PARAMS: i64 = -32602;
 /// rather than what was asked: an invalid request, an unknown method, and invalid parameters.
 pub const PROTOCOL_ERRORS: [i64; 3] = [-32600, METHOD_NOT_FOUND, INVALID_PARAMS];
 
-/// The members of a line by which it is told apart, before its parameters are read.
-#[derive(Deserialize)]
-struct Envelope {
-    id: Option<RequestId>,
-    method: Option<String>,
-    params: Option<Box<RawValue>>,
-    result: Option<Box<RawValue>>,
-    error: Option<RpcError>,
-}
+/// What an error Codex answers with says, when it is not of the shape JSON-RPC gives an error.
+const UNREADABLE_ERROR: &str = "an error Null Code cannot read";
 
 impl Incoming {
-    /// What `line` is, or, if it is no JSON-RPC message, how it fails, by where and how, never by what it held.
+    /// What `line` is, or, if it is no JSON-RPC message, how it fails, by where and how, never by what it held. Codex
+    /// writes no `jsonrpc` member, so none is required. An error is Codex's, however it is shaped.
     pub fn read(line: &str) -> Result<Self, DecodeError> {
-        // How a line that is no envelope fails is said as the protocol crate says it of any line.
-        let no_message = || match decode::<Never>(line) {
-            Err(error) => error,
-            Ok(never) => match never {},
+        let Ok(message) = jsonrpc::read::<RequestId>(line, None) else {
+            // How a line that is no message fails is said as the protocol crate says it of any line.
+            return Err(match decode::<Never>(line) {
+                Err(error) => error,
+                Ok(never) => match never {},
+            });
         };
-        let envelope: Envelope = serde_json::from_str(line).map_err(|_| no_message())?;
-        let Envelope { id, method, params, result, error } = envelope;
-        Ok(match (id, method) {
-            (Some(id), None) => {
-                let outcome = match (error, result) {
-                    (Some(error), _) => Err(error),
-                    (None, Some(result)) => Ok(result),
-                    (None, None) => Ok(RawValue::NULL.to_owned()),
-                };
+        Ok(match message {
+            Message::Response { id, outcome } => {
+                let unreadable = || RpcError { code: 0, message: UNREADABLE_ERROR.to_owned() };
+                let outcome =
+                    outcome.map_err(|error| serde_json::from_str(error.get()).unwrap_or_else(|_| unreadable()));
                 Self::Response { id, outcome }
             }
-            (Some(id), Some(method)) => match Asking::of(&method) {
+            Message::Request { id, method, params } => match Asking::of(&method) {
                 Some(kind) => Self::Request { id, kind, message: Unread::new(params, Place::TurnId) },
                 None => Self::Unanswered { id },
             },
-            (None, Some(method)) => match Telling::of(&method) {
+            Message::Notification { method, params } => match Telling::of(&method) {
                 Some(kind) => Self::Notification { kind, message: Unread::new(params, kind.place()) },
                 None => Self::Other,
             },
-            (None, None) => return Err(no_message()),
         })
     }
 }

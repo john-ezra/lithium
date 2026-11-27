@@ -8,8 +8,8 @@ mod rpc;
 mod translate;
 
 use crate::agent::{Agent, EndedFuture, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
-use crate::child::Adapter;
 use crate::child::group::Groups;
+use crate::child::{ANSWER_WITHIN, Adapter, Awaited, Ungiven};
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
     CancelNotification, ContentBlock, ErrorCode, InitializeRequest, LoadSessionRequest, NewSessionRequest,
@@ -164,25 +164,6 @@ const UNANSWERED: &str = "Antigravity stopped before answering. This message may
 /// How a turn fails when `agy` stops while answering.
 const STOPPED: &str = "Antigravity stopped before the turn finished.";
 
-/// What reading `agy`'s next line came to.
-enum Read {
-    Line(String),
-    /// A line that is not UTF-8, which has been passed over.
-    NotUtf8,
-    /// Its output has ended, or can no longer be read.
-    Ended,
-}
-
-/// Reads `adapter`'s next line, writing meanwhile what has been sent to it. Dropped before it returns, it has read
-/// nothing.
-async fn read(adapter: &mut Adapter) -> Read {
-    match adapter.line_or_skipped().await {
-        Ok(Some(line)) => Read::Line(line),
-        Err(error) if error.kind() == io::ErrorKind::InvalidData => Read::NotUtf8,
-        Ok(None) | Err(_) => Read::Ended,
-    }
-}
-
 /// Why a call made before the message was sent got no result.
 enum Unanswered {
     Refused(Refusal),
@@ -190,14 +171,19 @@ enum Unanswered {
     Stopped,
     /// The user interrupted the turn first.
     Interrupted,
-    /// `agy` wrote something that is not the protocol before it answered how it speaks the protocol.
+    /// `agy` wrote something that is not the protocol in place of the answer, which it may have been, or answered how
+    /// it speaks the protocol as the protocol does not say.
     Unfollowable,
+    /// No answer came within [`ANSWER_WITHIN`] of the call.
+    Late,
+    /// `agy` had not read all of the call within [`ANSWER_WITHIN`] of its being made.
+    Untaken,
 }
 
 impl Connection {
-    /// Sends a call of `method`, and reads what `agy` writes until it answers, answering whatever it asks meanwhile,
-    /// since no turn is yet asking the user anything, and dropping what it tells, as the history a loaded session
-    /// replays, which the thread already shows.
+    /// Sends a call of `method`, and reads what `agy` writes until it answers, which it owes at once, answering
+    /// whatever it asks meanwhile, since no turn is yet asking the user anything, and dropping what it tells, as the
+    /// history a loaded session replays, which the thread already shows.
     async fn call(
         &mut self,
         method: &'static str,
@@ -205,26 +191,30 @@ impl Connection {
         turn: &mut Turn,
     ) -> Result<Box<RawValue>, Unanswered> {
         let (id, line) = self.calls.call(method, params);
-        self.adapter.send(&line);
+        let mut owed = self.adapter.ask(&line).await;
         loop {
-            let line = tokio::select! {
-                line = read(&mut self.adapter) => line,
+            let awaited = tokio::select! {
+                awaited = self.adapter.awaiting(Some(&mut owed)) => awaited,
                 action = turn.from_user() => match action {
                     FromUser::Interrupt => return Err(Unanswered::Interrupted),
                     FromUser::Answer { .. } | FromUser::Reply { .. } => continue,
                 },
             };
-            let line = match line {
-                Read::Line(line) => line,
-                Read::NotUtf8 if method == "initialize" => return Err(Unanswered::Unfollowable),
-                Read::NotUtf8 => continue,
-                Read::Ended => return Err(Unanswered::Stopped),
+            let (line, may_answer) = match awaited {
+                Awaited::Line { line, may_answer } => (line, may_answer),
+                Awaited::Unreadable => return Err(Unanswered::Unfollowable),
+                Awaited::Ended => return Err(Unanswered::Stopped),
+                Awaited::Late => return Err(Unanswered::Late),
+                Awaited::Untaken => return Err(Unanswered::Untaken),
             };
             match self.calls.read(&line) {
                 Ok(Incoming::Answer { id: answered, outcome, .. }) if answered == id => {
                     return outcome.map_err(Unanswered::Refused);
                 }
-                Err(Unreadable) if method == "initialize" => return Err(Unanswered::Unfollowable),
+                Err(Unreadable) if may_answer => {
+                    eprintln!("nullcoded: stopped an Antigravity that wrote a line that is not a JSON-RPC message");
+                    return Err(Unanswered::Unfollowable);
+                }
                 incoming => self.unasked(incoming),
             }
         }
@@ -257,7 +247,7 @@ impl Connection {
         let mut begun = self.adapter.begun();
         while begun > 0 {
             let line = tokio::select! {
-                line = read(&mut self.adapter) => line,
+                line = self.adapter.line_or_skipped() => line,
                 action = turn.from_user() => match action {
                     FromUser::Interrupt => return Err(TurnFailed(INTERRUPTED.to_owned())),
                     // The turn has asked nothing yet, and only its own open requests are answered, so none comes;
@@ -267,23 +257,44 @@ impl Connection {
             };
             begun -= 1;
             match line {
-                Read::Line(line) => {
+                Ok(Some(line)) => {
                     let incoming = self.calls.read(&line);
                     self.unasked(incoming);
                 }
-                Read::NotUtf8 => {}
-                Read::Ended => return Ok(false),
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
+                Ok(None) | Err(_) => return Ok(false),
             }
         }
         Ok(true)
     }
 
-    /// Sends `text` as a prompt in the session, and returns the call's id. It is written as `agy` is read.
-    fn prompt(&mut self, text: &str) -> i64 {
+    /// Sends `text` as a prompt in the session, writes it whole, and returns the call's id; or `None` if `agy`
+    /// ends first, so that the prompt did not reach it. The prompt's answer is the model's work, which may take as
+    /// long as the work does, but `agy` reads what it is sent as it comes, so a prompt it has not read all of within
+    /// [`ANSWER_WITHIN`] fails the turn, as does the user's interrupt, which needs no more than that `agy` is let go.
+    async fn prompt(&mut self, text: &str, turn: &mut Turn) -> Result<Option<i64>, TurnFailed> {
         let prompt = PromptRequest::new(self.session.clone(), vec![ContentBlock::Text(TextContent::new(text))]);
         let (id, line) = self.calls.call("session/prompt", prompt);
-        self.adapter.send(&line);
-        id
+        let handed = self.adapter.hand(&line);
+        loop {
+            let given = tokio::select! {
+                given = self.adapter.give(&handed) => given,
+                action = turn.from_user() => match action {
+                    FromUser::Interrupt => return Err(TurnFailed(INTERRUPTED.to_owned())),
+                    // The turn has asked nothing yet, so no answer or reply comes; were one to, the wait goes on.
+                    FromUser::Answer { .. } | FromUser::Reply { .. } => continue,
+                },
+            };
+            return match given {
+                Ok(()) => Ok(Some(id)),
+                Err(Ungiven::Ended) => Ok(None),
+                Err(Ungiven::Late) => Err(TurnFailed(format!(
+                    "Antigravity had not read all of this message {} seconds after it was sent, so Null Code stopped \
+                     it, and the message did not reach Antigravity.",
+                    ANSWER_WITHIN.as_secs()
+                ))),
+            };
+        }
     }
 }
 
@@ -313,9 +324,9 @@ struct Open {
 }
 
 impl AntigravityAgent {
-    /// A connection that has been written the prompt `text`, the prompt's id, and whether the connection was kept
-    /// from the last turn: that one, unless it has ended since, or else a new one, which resumes the session if there
-    /// is one. The prompt is written once, whichever it is.
+    /// A connection that has been written the prompt `text` whole, the prompt's id, and whether the connection was
+    /// kept from the last turn: that one, unless it is found to have ended, or else a new one, which resumes the
+    /// session if there is one. The prompt is written whole once, whichever it is.
     async fn deliver(&mut self, text: &str, turn: &mut Turn) -> Result<(Connection, i64, bool), TurnFailed> {
         if let Some(mut connection) = self.connection.take()
             && connection.finish_between(turn).await?
@@ -324,17 +335,15 @@ impl AntigravityAgent {
                 self.connection = Some(connection);
                 return Err(failed);
             }
-            let prompt = connection.prompt(text);
-            if connection.adapter.write_out().await.is_ok() {
+            if let Some(prompt) = connection.prompt(text, turn).await? {
                 return Ok((connection, prompt, true));
             }
         }
         let mut connection = self.connect(turn).await?;
         turn.handing_over()?;
-        let prompt = connection.prompt(text);
-        match connection.adapter.write_out().await {
-            Ok(()) => Ok((connection, prompt, false)),
-            Err(_) => Err(TurnFailed(connection.adapter.stopped(Some(NOT_SENT.to_owned())).await)),
+        match connection.prompt(text, turn).await? {
+            Some(prompt) => Ok((connection, prompt, false)),
+            None => Err(TurnFailed(connection.adapter.stopped(Some(NOT_SENT.to_owned())).await)),
         }
     }
 
@@ -409,6 +418,16 @@ impl AntigravityAgent {
             Unanswered::Stopped => connection.adapter.stopped(Some(NOT_SENT.to_owned())).await,
             Unanswered::Interrupted => INTERRUPTED.to_owned(),
             Unanswered::Unfollowable => UNFOLLOWABLE.to_owned(),
+            Unanswered::Late => format!(
+                "Antigravity did not answer for {} seconds as it started, so Null Code stopped it, and this message \
+                 was not sent.",
+                ANSWER_WITHIN.as_secs()
+            ),
+            Unanswered::Untaken => format!(
+                "Antigravity did not read what it was sent for {} seconds as it started, so Null Code stopped it, and \
+                 this message was not sent.",
+                ANSWER_WITHIN.as_secs()
+            ),
         })
     }
 
@@ -438,7 +457,7 @@ impl AntigravityAgent {
         let mut interrupted = false;
         loop {
             let line = tokio::select! {
-                line = read(&mut connection.adapter) => line,
+                line = connection.adapter.line() => line,
                 action = turn.from_user() => {
                     match action {
                         FromUser::Interrupt if !interrupted => {
@@ -467,9 +486,8 @@ impl AntigravityAgent {
                 }
             };
             let line = match line {
-                Read::Line(line) => line,
-                Read::NotUtf8 => continue,
-                Read::Ended => {
+                Ok(Some(line)) => line,
+                Ok(None) | Err(_) => {
                     let reported = if taken { STOPPED } else { UNANSWERED };
                     let why = connection.adapter.stopped(Some(reported.to_owned())).await;
                     // What a kept `agy` wrote to its stderr may be about the turn before.
@@ -619,15 +637,213 @@ impl Agent for AntigravityAgent {
                 let Some(connection) = &mut self.connection else {
                     return std::future::pending().await;
                 };
-                match read(&mut connection.adapter).await {
-                    Read::Line(line) => {
+                match connection.adapter.line().await {
+                    Ok(Some(line)) => {
                         let incoming = connection.calls.read(&line);
                         connection.unasked(incoming);
                     }
-                    Read::NotUtf8 => {}
-                    Read::Ended => self.connection = None,
+                    Ok(None) | Err(_) => self.connection = None,
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::tests::{Started, answered_within, conversed, ended, items, started};
+    use crate::child::tests::{LONGER_THAN_THE_PIPE, Script, deaf_after, playing};
+    use nullcode_protocol::ItemKind::{self, Failure, Interruption, UserMessage};
+    use nullcode_protocol::SendId;
+    use serde_json::{Value, json};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    /// `agy`'s answer to `initialize`, the first call, agreeing on version 1 of the protocol.
+    const INITIALIZED: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"protocolVersion\":1}}\n";
+
+    /// `agy`'s answer to `session/new`, the second call, opening the session "session".
+    const OPENED: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"sessionId\":\"session\"}}\n";
+
+    /// `agy`'s answer to `session/prompt`, the third call, ending the turn as it should.
+    const ENDED: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"stopReason\":\"end_turn\"}}\n";
+
+    /// An Antigravity whose one `agy` plays `script`, as [`playing`] says, noting in `sent` the lines it is sent, and
+    /// counting in `let_go` each the daemon lets go.
+    fn agy(script: Script, sent: &Arc<Mutex<Vec<Vec<String>>>>, let_go: &Arc<AtomicUsize>) -> AntigravityAgent {
+        let launch = playing("Antigravity's agy", vec![script], Arc::clone(sent), Arc::clone(let_go));
+        Antigravity::new(move |_| launch()).agent(Path::new("/"), None)
+    }
+
+    /// The conversation once the message "First" has been answered, which must be within twice the time an answer
+    /// owed has, and how long that took.
+    async fn answered(script: Script) -> (Vec<(ItemKind, String)>, Duration) {
+        answered_noting(script, &Arc::default()).await
+    }
+
+    /// The conversation as [`answered`] gives it, noting in `sent` the lines `agy` was sent.
+    async fn answered_noting(
+        script: Script,
+        sent: &Arc<Mutex<Vec<Vec<String>>>>,
+    ) -> (Vec<(ItemKind, String)>, Duration) {
+        let agent = agy(script, sent, &Arc::default());
+        answered_within(Box::new(agent), ANSWER_WITHIN * 2).await.expect("the turn never ended")
+    }
+
+    /// `agy` owes at once the answer to each call made before the prompt, so one that has not come once it is due will
+    /// not come: the turn ends then, without waiting on the user, saying the message was not sent, and `agy` is let go.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_agy_owes_that_has_not_come_when_due_ends_the_turn_before_the_message_is_sent() {
+        let let_go = Arc::default();
+        let agent = agy(Script { writes: vec![INITIALIZED.to_vec()], closing: false }, &Arc::default(), &let_go);
+
+        let conversation = answered_within(Box::new(agent), ANSWER_WITHIN * 2).await;
+
+        let (items, took) = conversation.expect("the turn never ended");
+        let why = "Antigravity did not answer for 60 seconds as it started, so Null Code stopped it, and this message \
+                   was not sent.";
+        let expected = [(UserMessage, "First".to_owned()), (Failure, why.to_owned())];
+        assert_eq!((items, took), (expected.to_vec(), ANSWER_WITHIN));
+        let counted = async {
+            while let_go.load(Ordering::SeqCst) < 1 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(1), counted).await.expect("agy was not let go");
+    }
+
+    /// An Antigravity whose `agy` answers its first calls with `writes` and then reads nothing more, as [`deaf_after`]
+    /// says, counting in `let_go` each the daemon lets go.
+    fn deaf(writes: Vec<Vec<u8>>, let_go: &Arc<AtomicUsize>) -> AntigravityAgent {
+        let launch = deaf_after("Antigravity's agy", writes, Arc::clone(let_go));
+        Antigravity::new(move |_| launch()).agent(Path::new("/"), None)
+    }
+
+    /// Returns once `let_go` counts one, or fails the test if it has not within a second.
+    async fn let_go_of(let_go: &AtomicUsize) {
+        let counted = async {
+            while let_go.load(Ordering::SeqCst) < 1 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(1), counted).await.expect("agy was not let go");
+    }
+
+    /// What `agy` is sent it owes it to read within a minute, whether that is a call as it starts, whose answer is due
+    /// then too, or the prompt, so an `agy` that stops reading ends the turn then: as it starts, or partway through a
+    /// message longer than its input holds. Either way the message did not reach it, and the turn says so, and `agy`
+    /// is let go.
+    #[tokio::test(start_paused = true)]
+    async fn what_agy_does_not_read_whole_ends_the_turn_a_minute_after_it_was_sent() {
+        let unstarted = "Antigravity did not read what it was sent for 60 seconds as it started, so Null Code stopped \
+                         it, and this message was not sent.";
+        let unread = "Antigravity had not read all of this message 60 seconds after it was sent, so Null Code stopped \
+                      it, and the message did not reach Antigravity.";
+        for (writes, why) in [(vec![INITIALIZED.to_vec(), OPENED.to_vec()], unread), (Vec::new(), unstarted)] {
+            let let_go = Arc::default();
+            let agent = deaf(writes, &let_go);
+
+            let conversation = conversed(Box::new(agent), &[&[LONGER_THAN_THE_PIPE]], ANSWER_WITHIN * 2).await;
+
+            let (items, took) = conversation.expect("the turn never ended");
+            let expected = [(UserMessage, LONGER_THAN_THE_PIPE.to_owned()), (Failure, why.to_owned())];
+            assert_eq!((items, took), (expected.to_vec(), ANSWER_WITHIN), "{why}");
+            let_go_of(&let_go).await;
+        }
+    }
+
+    /// The user can interrupt a turn while its message is still being written to `agy`, and the turn ends at once:
+    /// `agy` has not read all of the message, so it has no turn to cancel, and it is let go.
+    #[tokio::test(start_paused = true)]
+    async fn an_interrupt_while_the_message_is_written_ends_the_turn_at_once() {
+        let let_go = Arc::default();
+        let agent = deaf(vec![INITIALIZED.to_vec(), OPENED.to_vec()], &let_go);
+        let Started { _directory, thread, mut events, .. } = started(Box::new(agent));
+
+        thread.send(LONGER_THAN_THE_PIPE.to_owned(), SendId::new().unwrap()).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        thread.interrupt(nullcode_protocol::ItemId(0));
+        let in_time = tokio::time::timeout(Duration::from_secs(1), ended(&mut events)).await;
+
+        assert!(in_time.is_ok(), "the interrupt did not end the turn");
+        let_go_of(&let_go).await;
+        let expected = [(UserMessage, LONGER_THAN_THE_PIPE), (Interruption, "You interrupted this turn.")];
+        assert_eq!(items(&thread), expected.map(|(kind, text)| (kind, text.to_owned())));
+    }
+
+    /// What `agy` had begun to write before it was sent a call cannot be the call's answer, however it ends: a line it
+    /// began before `session/new` and finished after, though Null Code cannot read it, is passed over, and the session
+    /// opens at the answer that follows.
+    #[tokio::test(start_paused = true)]
+    async fn a_line_agy_began_before_it_was_sent_a_call_is_not_its_answer() {
+        for begun in [b"warning: begun before the call".as_slice(), b"not \xc3"] {
+            let writes =
+                vec![[INITIALIZED, begun].concat(), [b" and finished after\n", OPENED].concat(), ENDED.to_vec()];
+
+            let (items, took) = answered(Script { writes, closing: false }).await;
+
+            assert_eq!(items, [(UserMessage, "First".to_owned())], "{begun:?}");
+            assert!(took < ANSWER_WITHIN, "{took:?}");
+        }
+    }
+
+    /// The Agent Client Protocol is JSON-RPC 2.0, so while `agy` owes an answer, a line that is no message of it may
+    /// have been the answer, and the turn fails as it comes: one that says it is of another version, one whose
+    /// `method` is `null`, which is a method that is not a string and not one that is absent, one that is an array,
+    /// however its items line up, and a result whose id is `null`.
+    #[tokio::test(start_paused = true)]
+    async fn a_line_that_is_no_message_of_json_rpc_2_while_agy_owes_an_answer_fails_the_turn() {
+        let lines = [
+            r#"{"jsonrpc":"1.0","id":1,"result":{"sessionId":"session"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":null,"result":{"sessionId":"bogus"}}"#,
+            r#"["2.0",1,null,null,{"sessionId":"bogus"}]"#,
+            r#"{"jsonrpc":"2.0","id":null,"result":{"sessionId":"bogus"}}"#,
+        ];
+        for line in lines {
+            let writes = vec![INITIALIZED.to_vec(), format!("{line}\n").into_bytes(), ENDED.to_vec()];
+
+            let (items, took) = answered(Script { writes, closing: false }).await;
+
+            assert_eq!(items, [(UserMessage, "First".to_owned()), (Failure, UNFOLLOWABLE.to_owned())], "{line}");
+            assert!(took < ANSWER_WITHIN, "{took:?}");
+        }
+    }
+
+    /// The Agent Client Protocol's ids include `null`: a request with that id is a request, which Null Code answers by
+    /// it, refusing what it does not serve, and an error with that id answers a request whose id could not be read,
+    /// which is none Null Code made, since it numbers every call, so it is passed over, and the call's answer is
+    /// still awaited.
+    #[tokio::test(start_paused = true)]
+    async fn a_null_id_from_agy_names_a_request_answered_by_it_or_an_error_answering_no_call() {
+        let asked = br#"{"jsonrpc":"2.0","id":null,"method":"fs/read_text_file","params":{"path":"/x"}}"#;
+        let failed = br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#;
+        let first = [asked.as_slice(), b"\n", failed.as_slice(), b"\n", INITIALIZED].concat();
+        let sent = Arc::default();
+
+        let (items, took) =
+            answered_noting(Script { writes: vec![first, OPENED.to_vec(), ENDED.to_vec()], closing: false }, &sent)
+                .await;
+
+        assert_eq!(items, [(UserMessage, "First".to_owned())]);
+        assert!(took < ANSWER_WITHIN, "{took:?}");
+        let refused = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32601, "message": "Method not found"}});
+        let sent: Vec<Value> = sent.lock().unwrap()[0].iter().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert!(sent.contains(&refused), "{sent:?}");
+    }
+
+    /// An `agy` whose output ends in the middle of a line has stopped as it wrote it: the turn says Antigravity
+    /// stopped before it was sent the message, as for any `agy` that stops then, and not that it cannot be followed.
+    #[tokio::test(start_paused = true)]
+    async fn an_agy_whose_output_ends_partway_through_a_line_is_said_to_have_stopped() {
+        for cut in [b"{\"jsonrpc\":\"2.0\",\"id\":1,\"res".as_slice(), b"\xff"] {
+            let writes = vec![INITIALIZED.to_vec(), cut.to_vec()];
+
+            let (items, took) = answered(Script { writes, closing: true }).await;
+
+            assert_eq!(items, [(UserMessage, "First".to_owned()), (Failure, NOT_SENT.to_owned())], "{cut:?}");
+            assert!(took < ANSWER_WITHIN, "{took:?}");
+        }
     }
 }

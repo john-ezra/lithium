@@ -377,3 +377,74 @@ impl Turn {
         self.record.end_turn();
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::store::tests::TestDirectory;
+    use crate::thread::Thread;
+    use nullcode_protocol::SendId;
+    use tokio::sync::broadcast;
+    use tokio::time::{Duration, Instant};
+
+    /// The conversation of a new thread whose agent is `agent`, working in `/`, once it has answered the message
+    /// "First", as the kind and text of each item, and how long the turn took; or `None` if it took longer than
+    /// `within`.
+    pub(crate) async fn answered_within(
+        agent: Box<dyn Agent>,
+        within: Duration,
+    ) -> Option<(Vec<(ItemKind, String)>, Duration)> {
+        conversed(agent, &[&["First"]], within).await
+    }
+
+    /// The conversation of a new thread whose agent is `agent`, working in `/`, that is sent each of `batches` in
+    /// turn, every message of a batch at once, once each turn of the batch before has ended, as the kind and text of
+    /// each item, and how long it took from the first message; or `None` if a turn took longer than `within`.
+    pub(crate) async fn conversed(
+        agent: Box<dyn Agent>,
+        batches: &[&[&str]],
+        within: Duration,
+    ) -> Option<(Vec<(ItemKind, String)>, Duration)> {
+        let Started { _directory, thread, mut events, .. } = started(agent);
+        let sent = Instant::now();
+        for batch in batches {
+            for message in *batch {
+                thread.send((*message).to_owned(), SendId::new().unwrap()).unwrap();
+            }
+            for _ in *batch {
+                tokio::time::timeout(within, ended(&mut events)).await.ok()?;
+            }
+        }
+        Some((items(&thread), sent.elapsed()))
+    }
+
+    /// A thread started for a test, in a store of its own, which lasts as long as its directory.
+    pub(crate) struct Started {
+        pub(crate) _directory: TestDirectory,
+        pub(crate) store: Store,
+        pub(crate) thread: Thread,
+        /// Every event of the thread from its start.
+        pub(crate) events: broadcast::Receiver<ThreadEvent>,
+    }
+
+    /// A new thread whose agent is `agent`, working in `/`.
+    pub(crate) fn started(agent: Box<dyn Agent>) -> Started {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let account = Account::new(agent.hears_limits());
+        let stored = store.create("test", "/", None, SendId::new().unwrap()).unwrap();
+        let thread = Thread::start(stored, store.clone(), agent, broadcast::channel(1).0, account);
+        let (_, events) = thread.subscribe().unwrap();
+        Started { _directory: directory, store, thread, events }
+    }
+
+    /// Returns once a turn of the thread whose events are `events` has ended.
+    pub(crate) async fn ended(events: &mut broadcast::Receiver<ThreadEvent>) {
+        while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+    }
+
+    /// The thread's conversation, as the kind and text of each item.
+    pub(crate) fn items(thread: &Thread) -> Vec<(ItemKind, String)> {
+        thread.subscribe().unwrap().0.items.into_iter().map(|item| (item.kind, item.text)).collect()
+    }
+}
