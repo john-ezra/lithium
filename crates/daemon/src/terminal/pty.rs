@@ -131,41 +131,45 @@ pub(crate) fn wait(master: Option<&File>, writing: bool, wake: &Wake) -> io::Res
     Ok(ready)
 }
 
-/// macOS's `poll` reports nothing of a terminal, so it waits with `select`, which it does report on. Every descriptor
-/// waited on is below `FD_SETSIZE` there unless the daemon holds over a thousand, and then the wait fails. A master of
-/// -1 is none.
+/// macOS's `poll` and `kqueue` report nothing of a terminal, so it waits with `select`, which does, as tmux and libuv
+/// wait on one there. The `select` the `libc` crate declares refuses any descriptor from `FD_SETSIZE`, 1024, on, and
+/// the daemon holds more than that; this calls the one that C compiled with `_DARWIN_UNLIMITED_SELECT` calls, as
+/// libuv and libevent are, which takes sets as long as the highest descriptor needs. A master of -1 is none.
 #[cfg(target_os = "macos")]
 fn wait_on(master: libc::c_int, writing: bool, woken: libc::c_int) -> io::Result<Ready> {
-    if master.max(woken) >= libc::FD_SETSIZE as libc::c_int {
-        return Err(io::Error::other("the daemon holds too many files to wait on a terminal"));
+    unsafe extern "C" {
+        /// `select`, but over sets of `count` descriptors, however many: each set a run of 32-bit words, with
+        /// descriptor `fd` the bit `fd % 32` of word `fd / 32`, as macOS's own `FD_SET` lays out an `fd_set`.
+        #[link_name = "select$DARWIN_EXTSN"]
+        fn select_unlimited(
+            count: libc::c_int,
+            read: *mut u32,
+            write: *mut u32,
+            error: *mut u32,
+            timeout: *mut libc::timeval,
+        ) -> libc::c_int;
     }
+    let count = master.max(woken) + 1;
+    let set = |fds: &[libc::c_int]| {
+        let mut set = vec![0u32; (count as usize).div_ceil(32)];
+        fds.iter().filter(|&&fd| fd != -1).for_each(|&fd| set[fd as usize / 32] |= 1 << (fd % 32));
+        set
+    };
+    let has = |set: &[u32], fd: libc::c_int| fd != -1 && set[fd as usize / 32] & (1 << (fd % 32)) != 0;
     loop {
-        // SAFETY: an all-zero fd_set is an empty one.
-        let (mut read, mut write): (libc::fd_set, libc::fd_set) = unsafe { std::mem::zeroed() };
-        // SAFETY: both descriptors are below FD_SETSIZE, and the sets live across the calls.
-        unsafe {
-            libc::FD_SET(woken, &mut read);
-            if master != -1 {
-                libc::FD_SET(master, &mut read);
-            }
-            if writing {
-                libc::FD_SET(master, &mut write);
-            }
-        }
-        let count = master.max(woken) + 1;
-        // SAFETY: the sets live across the call, and no time limit is given.
-        let found = unsafe { libc::select(count, &mut read, &mut write, std::ptr::null_mut(), std::ptr::null_mut()) };
+        let (mut read, mut write) = (set(&[woken, master]), set(&[if writing { master } else { -1 }]));
+        // SAFETY: each set holds a bit for every descriptor below count, and both live across the call, which is given
+        // no time limit.
+        let found = unsafe {
+            select_unlimited(count, read.as_mut_ptr(), write.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut())
+        };
         if found == -1 {
             match io::Error::last_os_error() {
                 error if error.kind() == io::ErrorKind::Interrupted => continue,
                 error => return Err(error),
             }
         }
-        if master == -1 {
-            return Ok(Ready::default());
-        }
-        // SAFETY: the sets were filled in by select.
-        return Ok(unsafe { Ready { read: libc::FD_ISSET(master, &read), write: libc::FD_ISSET(master, &write) } });
+        return Ok(Ready { read: has(&read, master), write: has(&write, master) });
     }
 }
 
@@ -233,5 +237,41 @@ mod tests {
         assert_eq!(wait(Some(&pty.master), true, &wake).unwrap(), Ready { read: false, write: true });
         wake.wake();
         assert_eq!(wait(None, true, &wake).unwrap(), Ready::default());
+    }
+
+    /// A wait reports on a master and wakes on a wake that are numbered past `FD_SETSIZE`, 1024, as they are in a
+    /// daemon that holds over a thousand files.
+    #[test]
+    fn a_wait_reports_on_descriptors_numbered_past_a_thousand() {
+        const PAST: libc::c_int = 1500;
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: both calls only read and raise this process's own limit, to a value valid for it.
+        unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0, "{}", io::Error::last_os_error());
+            limit.rlim_cur = limit.rlim_cur.max(2 * PAST as libc::rlim_t).min(limit.rlim_max);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0, "{}", io::Error::last_os_error());
+        }
+        let past = |file: File| {
+            use std::os::fd::FromRawFd;
+            // SAFETY: fcntl copies a descriptor this holds to a new one, numbered PAST or above, which nothing else
+            // owns.
+            match unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, PAST) } {
+                -1 => panic!("{}", io::Error::last_os_error()),
+                fd => unsafe { File::from_raw_fd(fd) },
+            }
+        };
+        let pty = open(TerminalSize { cols: 80, rows: 24 }).unwrap();
+        let mut terminal = File::from(pty.terminal);
+        let (master, wake) = (past(pty.master), Wake::new().unwrap());
+        let wake = Wake { reader: past(wake.reader), writer: past(wake.writer) };
+
+        assert_eq!(wait(Some(&master), true, &wake).unwrap(), Ready { read: false, write: true });
+        terminal.write_all(b"hello").unwrap();
+        assert_eq!(wait(Some(&master), false, &wake).unwrap(), Ready { read: true, write: false });
+        let mut read = [0; 16];
+        let count = (&master).read(&mut read).unwrap();
+        assert_eq!(&read[..count], b"hello");
+        wake.wake();
+        assert_eq!(wait(Some(&master), false, &wake).unwrap(), Ready::default());
     }
 }
