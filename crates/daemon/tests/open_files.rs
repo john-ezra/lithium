@@ -270,6 +270,31 @@ fn running_out_of_descriptors_fails_only_what_needed_one_and_says_why_and_the_da
     assert_eq!(reloaded, threads[0], "the file of the thread it could not save did not catch up");
 }
 
+/// The daemon's own process, which ends with the test however the test ends, showing its log if the test failed.
+struct Daemon(std::process::Child);
+
+impl Daemon {
+    /// What the daemon has written to its log, once it has ended.
+    fn log(&mut self) -> String {
+        let mut log = String::new();
+        if let Some(mut stderr) = self.0.stderr.take() {
+            io::Read::read_to_string(&mut stderr, &mut log).unwrap();
+        }
+        log
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        // Already ended, and reaped, is fine; there is no one to tell of any other failure.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+        if std::thread::panicking() {
+            eprintln!("the daemon's log:\n{}", self.log());
+        }
+    }
+}
+
 /// A stop that could not sync a file the daemon changed is no clean stop, so the daemon says so where it would say it
 /// stopped, and ends with a failing status. This runs the daemon itself, which inherits this process's limit, and
 /// so holds at most a quarter of it open.
@@ -287,19 +312,22 @@ fn a_stop_that_cannot_sync_a_changed_file_says_so_and_ends_failing() {
     });
     first.stop();
 
-    let mut daemon = std::process::Command::new(env!("CARGO_BIN_EXE_nullcoded"))
-        .env("NULLCODE_STATE_DIR", path.state())
-        .env("NULLCODE_SOCKET", &path.0)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut daemon = Daemon(
+        std::process::Command::new(env!("CARGO_BIN_EXE_nullcoded"))
+            .env("NULLCODE_STATE_DIR", path.state())
+            .env("NULLCODE_SOCKET", &path.0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
+        // The socket's file is there a moment before the daemon listens on it, so only a connection says it does.
         let listening = std::time::Instant::now();
-        while !path.0.exists() {
-            assert!(listening.elapsed() < Duration::from_secs(10), "the daemon did not listen");
+        while let Err(error) = std::os::unix::net::UnixStream::connect(&path.0) {
+            assert!(listening.elapsed() < Duration::from_secs(10), "the daemon did not listen: {error}");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         // Thread 1 changes first, and then every other, so its file is the one closed to make room.
@@ -314,8 +342,8 @@ fn a_stop_that_cannot_sync_a_changed_file_says_so_and_ends_failing() {
         }
         let mut completed = 1;
         while completed < threads {
-            if let Some(DaemonMessage::Event { event: nullcode_protocol::ThreadEvent::TurnCompleted, .. }) =
-                client.message().await
+            if let DaemonMessage::Event { event: nullcode_protocol::ThreadEvent::TurnCompleted, .. } =
+                client.message().await.expect("the daemon kept the connection")
             {
                 completed += 1;
             }
@@ -326,10 +354,9 @@ fn a_stop_that_cannot_sync_a_changed_file_says_so_and_ends_failing() {
     std::fs::copy(&file, &staged).unwrap();
     std::fs::rename(&staged, &file).unwrap();
     // SAFETY: kill takes integers and touches no memory, and the daemon is this test's child, not yet reaped.
-    unsafe { libc::kill(daemon.id() as libc::pid_t, libc::SIGTERM) };
-    let ended = daemon.wait().unwrap();
-    let mut stderr = String::new();
-    io::Read::read_to_string(&mut daemon.stderr.take().unwrap(), &mut stderr).unwrap();
+    unsafe { libc::kill(daemon.0.id() as libc::pid_t, libc::SIGTERM) };
+    let ended = daemon.0.wait().unwrap();
+    let stderr = daemon.log();
 
     assert!(!ended.success(), "the daemon ended as if it had stopped cleanly: {stderr}");
     let last = stderr.lines().last().unwrap_or_default();
