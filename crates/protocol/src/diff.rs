@@ -76,7 +76,7 @@ pub enum Contents {
     Repository,
     /// Not read: a [`Cut::Long`] came before it, or a [`Cut::Late`].
     Unread,
-    /// A file Git does not track that the daemon may not read.
+    /// A file Git does not track that the daemon could not read, as one it may not.
     Unreadable,
 }
 

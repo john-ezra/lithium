@@ -77,38 +77,100 @@ impl Git {
     /// files Git does not track and does not ignore. The error says, for the user, why that cannot be told, in Git's
     /// own words where Git refused.
     pub(crate) async fn diff(&self, folder: &Path, started_at: Option<&str>) -> Result<Diff, String> {
-        let _reading = self.reading.acquire().await.expect("the reads are never closed");
-        let reader = Reader::new(self, folder, Deadline::after(DIFF_LIMIT)).await?;
-        let (commit, since) = reader.since(started_at).await?;
-        let tracked = reader.tracked(&commit).await?;
+        self.diff_within(folder, started_at, DIFF_LIMIT).await
+    }
+
+    /// What [`Self::diff`] tells, within `limit` rather than [`DIFF_LIMIT`].
+    async fn diff_within(&self, folder: &Path, started_at: Option<&str>, limit: Duration) -> Result<Diff, String> {
+        let deadline = Deadline::after(limit);
+        let (since, tracked, listed) = {
+            // Held only while a `git` runs, as reads of where a folder stands wait for the same places.
+            let _running = self.reading.acquire().await.expect("the reads are never closed");
+            let reader = Reader::new(self, folder, deadline).await?;
+            let (commit, since) = reader.since(started_at).await?;
+            let tracked = reader.tracked(&commit).await?;
+            (since, tracked, reader.untracked().await?)
+        };
         let (mut files, every_file) = tracked_files(&tracked.stdout, tracked.cut);
-        let (paths, more) = reader.untracked().await?;
-        let Reader { deadline, top: Top { held: top, .. }, .. } = reader;
+        let Listed { top, paths, more } = listed;
         let listed = paths.len() as u64;
         let left = if tracked.cut { 0 } else { LONGEST - tracked.stdout.len() };
-        let late = || {
-            let limit = DIFF_LIMIT.as_secs();
-            format!("the daemon could not read the files Git does not track within {limit} seconds")
-        };
-        let place = Arc::clone(&self.reading_files).acquire_owned();
-        let Ok(place) = tokio::time::timeout_at(deadline.at, place).await else { return Err(late()) };
-        let place = place.expect("the places are never closed");
-        let reading = detached(place, move || read_untracked(&top, paths, left))
-            .map_err(|error| format!("the daemon cannot read the files Git does not track: {error}"))?;
-        let (untracked, long) = match tokio::time::timeout_at(deadline.at, reading).await {
-            Ok(Ok(read)) => read,
-            Ok(Err(_)) => return Err("the daemon failed in reading the files Git does not track".to_owned()),
-            Err(_) => return Err(late()),
-        };
+        let (untracked, reached) = self.untracked_files(top, paths, left, deadline).await;
         files.extend(untracked);
         let mut cut = Vec::new();
-        if tracked.cut || long {
+        if tracked.cut || reached == Reached::Long {
             cut.push(Cut::Long { bytes: LONGEST as u64, every_file });
         }
         if more {
             cut.push(Cut::Untracked { listed });
         }
+        if reached == Reached::Late {
+            cut.push(Cut::Late { seconds: limit.as_secs() });
+        }
         Ok(Diff { since, files, cut })
+    }
+
+    /// The files Git does not track at `paths`, below the top of their repository, held as `top`, as
+    /// [`read_untracked`] reads them with no more than `left` of them, and how far it reached; or, should it not have
+    /// finished by `deadline`, each unread. They are read on a thread of their own, which waits for one of the places
+    /// for that, but only once there is a file to read.
+    async fn untracked_files(
+        &self,
+        top: OwnedFd,
+        paths: Vec<Vec<u8>>,
+        left: usize,
+        deadline: Deadline,
+    ) -> (Vec<FileDiff>, Reached) {
+        if paths.is_empty() {
+            return (Vec::new(), Reached::All);
+        }
+        if left == 0 {
+            return (each(&paths, Contents::Unread), Reached::Long);
+        }
+        let named = paths.clone();
+        let place = Arc::clone(&self.reading_files).acquire_owned();
+        let Ok(place) = tokio::time::timeout_at(deadline.at, place).await else {
+            return (each(&named, Contents::Unread), Reached::Late);
+        };
+        let place = place.expect("the places are never closed");
+        let Ok(reading) = detached(place, move || read_untracked(&top, paths, left)) else {
+            return (each(&named, Contents::Unreadable), Reached::All);
+        };
+        match tokio::time::timeout_at(deadline.at, reading).await {
+            Ok(Ok((files, long))) => (files, if long { Reached::Long } else { Reached::All }),
+            // The reading failed before it said anything.
+            Ok(Err(_)) => (each(&named, Contents::Unreadable), Reached::All),
+            Err(_) => (each(&named, Contents::Unread), Reached::Late),
+        }
+    }
+}
+
+/// How far a reading of the files Git does not track reached.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reached {
+    /// Every file it was given.
+    All,
+    /// As far as it could within what was left of [`LONGEST`].
+    Long,
+    /// None, as it did not finish within the diff's limit.
+    Late,
+}
+
+/// Each file Git does not track at `paths` as a file added, with `contents`, but a repository within, which shows as
+/// one.
+fn each(paths: &[Vec<u8>], contents: Contents) -> Vec<FileDiff> {
+    let contents = |path: &[u8]| if path.ends_with(b"/") { Contents::Repository } else { contents.clone() };
+    paths.iter().map(|path| untracked_file(path, None, contents(path))).collect()
+}
+
+/// The file Git does not track at `path`, as a file added with `lines` and `contents`.
+fn untracked_file(path: &[u8], lines: Option<Lines>, contents: Contents) -> FileDiff {
+    FileDiff {
+        path: String::from_utf8_lossy(path).into_owned(),
+        from: None,
+        change: Change::Untracked,
+        lines,
+        contents,
     }
 }
 
@@ -134,6 +196,16 @@ struct Reader<'a> {
     git: &'a Git,
     top: Top,
     deadline: Deadline,
+}
+
+/// The files Git does not track and does not ignore, as Git listed them.
+struct Listed {
+    /// The top of their repository, as it is held, which Git listed them in.
+    top: OwnedFd,
+    /// Their paths from the top.
+    paths: Vec<Vec<u8>>,
+    /// Whether Git listed more than those.
+    more: bool,
 }
 
 /// The top of a repository, held open, and its path as Git named it, which may name another folder by now.
@@ -214,9 +286,8 @@ impl<'a> Reader<'a> {
         Ok(filter_names(&listed.stdout))
     }
 
-    /// The paths, from the top, of the first [`MOST_UNTRACKED`] files Git does not track and does not ignore, and
-    /// whether there are more.
-    async fn untracked(&self) -> Result<(Vec<Vec<u8>>, bool), String> {
+    /// The first [`MOST_UNTRACKED`] files Git does not track and does not ignore, the last the reader runs Git for.
+    async fn untracked(self) -> Result<Listed, String> {
         let listing = ["ls-files", "-z", "--others", "--exclude-standard", "--full-name"];
         let listed = self.read(&listing, UNTRACKED_LISTED).await?;
         if listed.code != Some(0) && !listed.cut {
@@ -227,7 +298,7 @@ impl<'a> Reader<'a> {
         paths.pop();
         let more = listed.cut || paths.len() > MOST_UNTRACKED;
         paths.truncate(MOST_UNTRACKED);
-        Ok((paths, more))
+        Ok(Listed { top: self.top.held, paths, more })
     }
 
     /// Runs `git` with `args` in the top, to read, keeping no more than `printed` of what it prints.
@@ -509,9 +580,7 @@ fn read_untracked(top: &OwnedFd, paths: Vec<Vec<u8>>, mut left: usize) -> (Vec<F
     let mut long = false;
     let mut files = Vec::new();
     for path in paths {
-        let shown = String::from_utf8_lossy(&path).into_owned();
-        let untracked =
-            |lines, contents| FileDiff { path: shown, from: None, change: Change::Untracked, lines, contents };
+        let untracked = |lines, contents| untracked_file(&path, lines, contents);
         if path.ends_with(b"/") {
             files.push(untracked(None, Contents::Repository));
             continue;
@@ -669,6 +738,7 @@ fn open_at(within: &OwnedFd, name: &[u8], flags: libc::c_int) -> io::Result<Owne
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::READS_AT_ONCE;
     use crate::store::tests::TestDirectory;
 
     /// Runs `git` in `folder` with `args`, reading no one's settings, as a test sets up a repository. It must succeed.
@@ -711,11 +781,66 @@ mod tests {
         std::fs::create_dir(&top).unwrap();
         std::fs::write(top.join("another.txt"), "put in its place\n").unwrap();
         run_git(&top, &["init", "--quiet"]);
-        let (paths, _) = reader.untracked().await.unwrap();
-        let (files, _) = read_untracked(&reader.top.held, paths, LONGEST);
+        let listed = reader.untracked().await.unwrap();
+        let (files, _) = read_untracked(&listed.top, listed.paths, LONGEST);
 
         let read: Vec<_> = files.iter().map(|file| (file.path.as_str(), &file.contents)).collect();
         assert_eq!(read, [("new.txt", &Contents::Hunks("@@ -0,0 +1 @@\n+listed\n".to_owned()))]);
+    }
+
+    /// A diff with no files Git does not track to read waits for no place to read them, while every place is held.
+    #[tokio::test]
+    async fn a_diff_with_no_files_git_does_not_track_waits_for_no_place_to_read_them() {
+        let directory = TestDirectory::new();
+        repository(&directory.0);
+        std::fs::write(directory.0.join("README.md"), "A project, changed\n").unwrap();
+        let git = Git::with_settings("/dev/null");
+        let _held = Arc::clone(&git.reading_files).acquire_many_owned(READS_AT_ONCE as u32).await.unwrap();
+
+        let diff = tokio::time::timeout(Duration::from_secs(5), git.diff(&directory.0, None)).await;
+
+        let diff = diff.expect("the diff waited").unwrap();
+        let changed: Vec<_> = diff.files.iter().map(|file| (file.path.as_str(), file.change)).collect();
+        assert_eq!(changed, [("README.md", Change::Modified)]);
+    }
+
+    /// A diff that waits for a place to read the files Git does not track holds no place to run Git meanwhile, which
+    /// reads of where a folder stands wait for; and should it wait past its limit, it still shows what Git told of the
+    /// files Git tracks, the others unread, and says so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_diff_waiting_to_read_files_holds_no_place_to_run_git_and_shows_what_git_told_if_too_late() {
+        let directory = TestDirectory::new();
+        repository(&directory.0);
+        std::fs::write(directory.0.join("README.md"), "A project, changed\n").unwrap();
+        std::fs::write(directory.0.join("new.txt"), "new\n").unwrap();
+        let git = Arc::new(Git::with_settings("/dev/null"));
+        let _held = Arc::clone(&git.reading_files).acquire_many_owned(READS_AT_ONCE as u32).await.unwrap();
+
+        let diff = tokio::spawn({
+            let git = Arc::clone(&git);
+            let folder = directory.0.clone();
+            async move { git.diff_within(&folder, None, Duration::from_secs(2)).await }
+        });
+        let (mut ran_git, mut waited_holding_none) = (false, false);
+        while !diff.is_finished() {
+            match git.reading.available_permits() {
+                free if free < READS_AT_ONCE => ran_git = true,
+                _ if ran_git => waited_holding_none = true,
+                _ => {}
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let diff = diff.await.unwrap();
+
+        assert!(ran_git && waited_holding_none, "the diff held a place to run Git while it waited");
+        let diff = diff.unwrap();
+        let files: Vec<_> = diff.files.iter().map(|file| (file.path.as_str(), file.change, &file.contents)).collect();
+        let changed = Contents::Hunks("@@ -1 +1 @@\n-A project\n+A project, changed\n".to_owned());
+        assert_eq!(
+            files,
+            [("README.md", Change::Modified, &changed), ("new.txt", Change::Untracked, &Contents::Unread)]
+        );
+        assert_eq!(diff.cut, [Cut::Late { seconds: 2 }]);
     }
 
     /// A top is held only as a folder: a link put at its path is not followed, and a pipe is not waited on.
