@@ -42,9 +42,9 @@ impl Output {
     }
 
     /// The next line, without its line ending, or `None` once the output has ended. A line that is not UTF-8 is
-    /// passed over, and is an error of the kind [`io::ErrorKind::InvalidData`]. Dropped before it returns, it has lost
-    /// nothing.
-    async fn next_line(&mut self) -> io::Result<Option<String>> {
+    /// passed over, and is an error of the kind [`io::ErrorKind::InvalidData`], the log saying only that `named`
+    /// wrote one. Dropped before it returns, it has lost nothing.
+    async fn next_line(&mut self, named: &str) -> io::Result<Option<String>> {
         self.reader.read_until(b'\n', &mut self.partial).await?;
         if self.partial.is_empty() {
             return Ok(None);
@@ -56,9 +56,10 @@ impl Output {
                 line.pop();
             }
         }
-        String::from_utf8(line)
-            .map(Some)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a line that is not UTF-8"))
+        String::from_utf8(line).map(Some).map_err(|_| {
+            eprintln!("nullcoded: skipped a line from {named} that is not UTF-8");
+            io::Error::new(io::ErrorKind::InvalidData, "a line that is not UTF-8")
+        })
     }
 
     /// How many lines have begun to arrive that [`next_line`](Self::next_line) has yet to return.
@@ -296,8 +297,8 @@ impl Adapter {
     }
 
     /// Returns once everything sent has been written whole, reading meanwhile what the adapter writes, which
-    /// [`line`](Self::line) still returns. It fails if the adapter stops reading, closes its output, or exits first.
-    /// Whatever is still to be flushed is flushed as the adapter is read.
+    /// [`line`](Self::line) still returns, and passing over a line that is not UTF-8. It fails if the adapter stops
+    /// reading, closes its output, or exits first. Whatever is still to be flushed is flushed as the adapter is read.
     pub(crate) async fn write_out(&mut self) -> io::Result<()> {
         loop {
             // Written whole, it may have been taken, whatever becomes of the adapter now.
@@ -308,9 +309,11 @@ impl Adapter {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
             tokio::select! {
-                line = self.output.next_line() => match line? {
-                    Some(line) => self.unread.push_back(line),
-                    None => return Err(io::ErrorKind::UnexpectedEof.into()),
+                line = self.output.next_line(self.named) => match line {
+                    Ok(Some(line)) => self.unread.push_back(line),
+                    Ok(None) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                    Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
+                    Err(error) => return Err(error),
                 },
                 () = self.input.write_some() => {}
                 () = ending(&mut self.process) => {}
@@ -319,18 +322,31 @@ impl Adapter {
     }
 
     /// The next line the adapter wrote, or `None` once its output has ended, or once it has exited and what it wrote
-    /// before has been read.
+    /// before has been read. A line that is not UTF-8 is passed over, and only the log says so.
     pub(crate) async fn line(&mut self) -> io::Result<Option<String>> {
+        loop {
+            match self.line_or_skipped().await {
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
+                line => return line,
+            }
+        }
+    }
+
+    /// The next line the adapter wrote, as [`line`](Self::line) returns it, or else a line that is not UTF-8, which
+    /// `line` passes over, as an error of the kind [`io::ErrorKind::InvalidData`]: for a reader that counts the lines
+    /// it reads, or to which such a line says more than that it was passed over.
+    pub(crate) async fn line_or_skipped(&mut self) -> io::Result<Option<String>> {
         loop {
             if let Some(line) = self.unread.pop_front() {
                 return Ok(Some(line));
             }
             if let Some(ended) = self.process.as_ref().and_then(|process| process.ended.as_ref()) {
-                return tokio::time::timeout_at(ended.reading_until, self.output.next_line()).await.unwrap_or(Ok(None));
+                let reading = self.output.next_line(self.named);
+                return tokio::time::timeout_at(ended.reading_until, reading).await.unwrap_or(Ok(None));
             }
             // What it writes is still read while it ends, and what it is sent is written while it is read.
             tokio::select! {
-                line = self.output.next_line() => return line,
+                line = self.output.next_line(self.named) => return line,
                 () = self.input.write_some() => {}
                 () = ending(&mut self.process) => {}
             }
@@ -353,18 +369,20 @@ impl Adapter {
         self.unread.pop_front();
     }
 
-    /// How many lines the adapter has begun to write that [`line`](Self::line) has yet to return: those read ahead,
-    /// each whole one the daemon has received, and the one it has received only part of, if any.
+    /// How many lines the adapter has begun to write that [`line_or_skipped`](Self::line_or_skipped) has yet to
+    /// return: those read ahead, each whole one the daemon has received, and the one it has received only part of, if
+    /// any.
     pub(crate) fn begun(&self) -> usize {
         self.unread.len() + self.output.begun()
     }
 
     /// The lines the adapter has written that [`line`](Self::line) has not yet returned, read without waiting for
-    /// more, or `None` if its output has ended after them. `line` still returns each.
+    /// more, or `None` if its output has ended after them. `line` still returns each. A line that is not UTF-8 is
+    /// passed over.
     pub(crate) async fn written(&mut self) -> Option<impl Iterator<Item = &str>> {
         loop {
             let ready = std::future::poll_fn(|context| {
-                Poll::Ready(match pin!(self.output.next_line()).poll(context) {
+                Poll::Ready(match pin!(self.output.next_line(self.named)).poll(context) {
                     Poll::Ready(line) => Some(line),
                     Poll::Pending => None,
                 })
@@ -372,6 +390,7 @@ impl Adapter {
             match ready.await {
                 None => return Some(self.unread.iter().map(String::as_str)),
                 Some(Ok(Some(line))) => self.unread.push_back(line),
+                Some(Err(error)) if error.kind() == io::ErrorKind::InvalidData => {}
                 Some(Ok(None) | Err(_)) => return None,
             }
         }
@@ -507,7 +526,7 @@ mod tests {
         output.write_all(b"one\r\n\xff\ntwo\nthr").await.unwrap();
         let first = line(&mut adapter).await.unwrap();
         let begun = adapter.begun();
-        let not_utf8 = line(&mut adapter).await.unwrap_err().kind();
+        let not_utf8 = adapter.line_or_skipped().await.unwrap_err().kind();
         let second = line(&mut adapter).await.unwrap();
         let cut = tokio::time::timeout(Duration::from_millis(20), adapter.line()).await;
         let begun_after = adapter.begun();
@@ -522,6 +541,37 @@ mod tests {
         assert!(cut.is_err(), "a line was read before it was whole");
         assert_eq!(begun_after, 1);
         assert_eq!((third.as_deref(), last.as_deref(), ended), (Some("three"), Some("last"), None));
+    }
+
+    /// A line that is not UTF-8 is passed over by itself however the adapter is read: in reading the next line, in
+    /// reading what it has written, and in writing out to it, which goes on to be written whole.
+    #[tokio::test]
+    async fn a_line_that_is_not_utf8_is_passed_over_however_the_adapter_is_read() {
+        let (daemon_input, mut input) = tokio::io::duplex(8);
+        let (mut output, daemon_output) = tokio::io::duplex(64);
+        let mut adapter = Adapter::from_pipes(daemon_input, daemon_output, "a test's adapter");
+        let in_time = Duration::from_secs(5);
+
+        output.write_all(b"\xff\none\n").await.unwrap();
+        let first = tokio::time::timeout(in_time, adapter.line()).await.expect("no line was read").unwrap();
+        output.write_all(b"\xfe\ntwo\n").await.unwrap();
+        let written: Option<Vec<_>> = adapter.written().await.map(|lines| lines.map(str::to_owned).collect());
+        output.write_all(b"\xfd\nthree\n").await.unwrap();
+        adapter.send(&json!({"type": "user", "message": "a line longer than the pipe holds"}));
+        // Read only once writing out has had to wait, and so has read what the adapter wrote meanwhile.
+        let reading = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            input.read_to_end(&mut Vec::new()).await
+        });
+        let written_out = tokio::time::timeout(in_time, adapter.write_out()).await.expect("writing out never ended");
+        let lines = [adapter.line().await.unwrap(), adapter.line().await.unwrap()];
+        drop(adapter);
+        reading.await.unwrap().unwrap();
+
+        assert_eq!(first.as_deref(), Some("one"));
+        assert_eq!(written, Some(vec!["two".to_owned()]));
+        assert!(written_out.is_ok(), "{written_out:?}");
+        assert_eq!(lines.each_ref().map(Option::as_deref), [Some("two"), Some("three")]);
     }
 
     /// Writing out fails once the adapter has stopped reading, so that a message is known not to have been written whole.

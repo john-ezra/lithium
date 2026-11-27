@@ -1902,6 +1902,42 @@ async fn a_turn_ends_at_once_though_its_adapter_is_not_reading_the_denial_its_en
     assert_eq!(kinds, [(UserMessage, "First"), (AssistantText, "One"), (PermissionRequest, "Bash ls")]);
 }
 
+/// The conversation with one adapter that answers "One" and then "Two", writing a line that is not UTF-8 after the
+/// first of the first turn's lines, if `in_the_turn`, or else after that turn's last.
+async fn answered_writing_a_line_that_is_not_utf8(in_the_turn: bool) -> Thread {
+    let claude = through_small_pipes(1 << 16, move |mut lines, mut output| async move {
+        let (_options, message) = (next(&mut lines).await, next(&mut lines).await);
+        let (turn, uuid) = (reply("One"), message["uuid"].as_str().unwrap().to_owned());
+        let (before, after) = turn.split_at(if in_the_turn { 1 } else { turn.len() });
+        write(&mut output, before, &uuid).await;
+        output.write_all(b"not \xc3 UTF-8\n").await.unwrap();
+        write(&mut output, after, &uuid).await;
+        let message = next(&mut lines).await;
+        write(&mut output, &reply("Two"), message["uuid"].as_str().unwrap()).await;
+        let _open = (lines, output);
+        std::future::pending().await
+    });
+    let path = SocketPath::new();
+    start_daemon(&path, claude);
+    converse_in_time(&path.0, &["First", "Second"]).await
+}
+
+/// A line from the adapter that is not UTF-8 is passed over by itself, and the turn goes on, as does the adapter.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_that_is_not_utf8_in_a_turn_is_passed_over_and_the_turn_goes_on() {
+    let thread = answered_writing_a_line_that_is_not_utf8(true).await;
+
+    assert_eq!(conversation(&thread), ANSWERED);
+}
+
+/// Between turns too, a line that is not UTF-8 is passed over, and the next message goes to the same adapter.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_that_is_not_utf8_between_turns_is_passed_over_and_the_adapter_is_kept() {
+    let thread = answered_writing_a_line_that_is_not_utf8(false).await;
+
+    assert_eq!(conversation(&thread), ANSWERED);
+}
+
 /// Nor does sending a line hold up reading: an adapter that writes more than its output holds while it is not
 /// reading what it is sent is still read, and the interrupt sent meanwhile reaches it once it reads again.
 #[tokio::test(flavor = "multi_thread")]

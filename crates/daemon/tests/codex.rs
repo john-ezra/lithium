@@ -265,10 +265,17 @@ async fn take(
     true
 }
 
+/// Stands, among the lines a scripted app-server writes, for a line that is not UTF-8, which a `String` cannot hold.
+const NOT_UTF8: &str = "(a line that is not UTF-8)";
+
 /// Writes `lines`, each answer to a request by the id the daemon sent that request with, or stops at the first that
 /// cannot be written, the daemon having let the process go.
 async fn write(output: &mut DuplexStream, lines: &[String], ids: &HashMap<Value, Value>) -> io::Result<()> {
     for line in lines {
+        if line == NOT_UTF8 {
+            output.write_all(b"not \xc3 UTF-8\n").await?;
+            continue;
+        }
         let Ok(mut written) = serde_json::from_str::<Value>(line) else {
             output.write_all(format!("{line}\n").as_bytes()).await?;
             continue;
@@ -715,6 +722,46 @@ async fn a_message_codex_will_not_take_fails_with_its_reason_and_the_next_goes_t
         ]
     );
     assert_eq!(given, [turn_start(3, "conversation", "One"), turn_start(4, "conversation", "Two")]);
+}
+
+/// A line from the app-server that is not UTF-8 is no message, and is passed over by itself wherever it comes: as
+/// the app-server starts, in a turn, and between turns. The turn goes on, and so does the app-server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_that_is_not_utf8_is_passed_over_wherever_it_comes() {
+    let mut process = greeted(false);
+    process[0].written.insert(0, NOT_UTF8.to_owned());
+    let [replied, completed] = reply("one", "One.");
+    let first = [turn_started(3, "one"), replied, completed].map(|line| line.to_string());
+    let [replied, completed] = reply("two", "Two.");
+    process.extend([
+        Exchange {
+            sent: json!({"id": 3, "method": "turn/start"}),
+            written: vec![
+                first[0].clone(),
+                NOT_UTF8.to_owned(),
+                first[1].clone(),
+                first[2].clone(),
+                NOT_UTF8.to_owned(),
+            ],
+        },
+        exchange(json!({"id": 4, "method": "turn/start"}), [turn_started(4, "two"), replied, completed]),
+    ]);
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![process], given.clone()));
+
+    let thread = tokio::time::timeout(Duration::from_secs(20), converse(&path.0, &["One", "Two"])).await.unwrap();
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "One", false),
+            (AssistantText, "One.", false),
+            (UserMessage, "Two", false),
+            (AssistantText, "Two.", false)
+        ]
+    );
+    assert_eq!(played(&given).await.len(), 1, "the app-server was not kept");
 }
 
 /// `line`, a notification or request of Codex's, as Codex would write it of the conversation `conversation`.
