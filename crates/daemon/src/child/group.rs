@@ -194,14 +194,16 @@ impl Groups {
         if state.stopping {
             return Err(io::Error::other("the daemon is stopping"));
         }
-        // SAFETY: the closure runs in the forked child, and setsid and ioctl are safe to call there. The request's
-        // type differs between systems: an unsigned long on Linux, and on macOS an unsigned int that ioctl takes as
-        // an unsigned long.
+        let last = last_signal();
+        // SAFETY: the closure runs in the forked child, and setsid, ioctl, and what default_signals calls are safe to
+        // call there. The request's type differs between systems: an unsigned long on Linux, and on macOS an
+        // unsigned int that ioctl takes as an unsigned long.
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
                 if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
                     return Err(io::Error::last_os_error());
                 }
+                default_signals(last);
                 Ok(())
             });
         }
@@ -616,6 +618,40 @@ fn take_waiting(pipe: &impl AsRawFd, into: &mut Stream) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The highest signal number the system has, its real-time signals among them.
+#[cfg(target_os = "linux")]
+fn last_signal() -> libc::c_int {
+    libc::SIGRTMAX()
+}
+
+/// The highest signal number the system has: macOS numbers its signals from 1 to 31, of which this is the last.
+#[cfg(not(target_os = "linux"))]
+fn last_signal() -> libc::c_int {
+    libc::SIGUSR2
+}
+
+/// Puts every signal up to `last` back to its default and blocks none, in a child about to run a program that takes
+/// its signals as a process started afresh has them, as a login shell does. A daemon started by `nohup`, by a shell
+/// in the background, or by a service manager may have been given signals ignored or blocked, which a program
+/// inherits through `exec` and a shell keeps ignored for good, so that a terminal's hangup would never reach its jobs.
+/// The system lets no program change `SIGKILL` or `SIGSTOP`, nor, on Linux, the signals its C library keeps for its
+/// threads, and those are left as they are. It calls only what is safe in a forked child.
+fn default_signals(last: libc::c_int) {
+    // SAFETY: sigaction is given an action wholly set and no place for the old one, and sigprocmask an empty set
+    // and no place for the old one; both are safe to call in a forked child.
+    unsafe {
+        let mut default: libc::sigaction = std::mem::zeroed();
+        default.sa_sigaction = libc::SIG_DFL;
+        libc::sigemptyset(&mut default.sa_mask);
+        for signal in 1..=last {
+            libc::sigaction(signal, &default, std::ptr::null_mut());
+        }
+        let mut none: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut none);
+        libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+    }
 }
 
 /// Whether the process `pid`, a child of the daemon's, has exited, which this leaves it to be reaped.

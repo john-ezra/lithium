@@ -11,6 +11,7 @@ use nullcoded::{Agents, TestAgent};
 use std::io::{self, BufRead, Write};
 use std::num::NonZeroU16;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::time::Duration;
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
@@ -316,9 +317,16 @@ struct Spawned {
 impl Spawned {
     /// Starts the daemon and connects to it once it listens.
     fn start(path: &SocketPath) -> (Self, Connection) {
+        Self::start_as(path, |_| {})
+    }
+
+    /// Starts the daemon, set up first by `setting`, and connects to it once it listens.
+    fn start_as(path: &SocketPath, setting: impl FnOnce(&mut std::process::Command)) -> (Self, Connection) {
         let home = path.0.parent().unwrap().join("home");
         std::fs::create_dir_all(&home).unwrap();
-        let process = std::process::Command::new(env!("CARGO_BIN_EXE_nullcoded"))
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_nullcoded"));
+        setting(&mut command);
+        let process = command
             .env("NULLCODE_STATE_DIR", path.state())
             .env("NULLCODE_SOCKET", &path.0)
             .env("SHELL", "/bin/sh")
@@ -537,4 +545,64 @@ fn nothing_typed_into_a_terminal_or_written_by_it_reaches_the_daemons_log() {
     assert!(ended.success(), "the daemon ended with {ended}: {stderr}");
     assert!(stderr.contains("a client connection failed"), "the broken line was not reported:\n{stderr}");
     assert!(!stderr.contains("MARKER"), "the log holds what passed through the terminal:\n{stderr}");
+}
+
+/// A daemon started with signals ignored and blocked, as `nohup` ignores the hangup and a service manager may ignore or
+/// block others, gives none of that to a terminal's shell, which starts with every signal at its default and none
+/// blocked, as a terminal emulator starts it. So the hangup reaches what the shell runs as the terminal ends, and a
+/// job that ends at the hangup ends at once, with no wait for the daemon to kill it.
+#[test]
+fn a_shell_starts_with_every_signal_at_its_default_however_the_daemon_was_started() {
+    /// How long the daemon gives what is in a terminal to end at the hangup before it kills it.
+    const ASKED_TO_END: Duration = Duration::from_secs(2);
+    let path = SocketPath::new();
+    let folder = folder(&path);
+    let (_daemon, mut client) = Spawned::start_as(&path, |command| {
+        // SAFETY: the closure runs in the forked child, and sigaction and sigprocmask are safe to call there.
+        unsafe {
+            command.pre_exec(|| {
+                for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT] {
+                    libc::signal(signal, libc::SIG_IGN);
+                }
+                let mut blocked = std::mem::zeroed::<libc::sigset_t>();
+                libc::sigemptyset(&mut blocked);
+                libc::sigaddset(&mut blocked, libc::SIGUSR1);
+                libc::sigprocmask(libc::SIG_BLOCK, &blocked, std::ptr::null_mut());
+                Ok(())
+            });
+        }
+    });
+    let thread = client.thread(&folder);
+    client.send(&ClientMessage::OpenTerminal { thread, size: SIZE, start: true });
+    let typed = Bytes::from(&b"sleep 600 & echo \"job $!.\"\r"[..]);
+    client.send(&ClientMessage::TerminalInput { thread, bytes: typed, reply: false });
+    let mut shown = [Shown::new(thread)];
+    let job = |shown: &Shown| {
+        let contents = shown.contents();
+        let job = contents.lines().find_map(|line| line.strip_prefix("job ")?.strip_suffix('.'));
+        job.and_then(|job| job.parse::<libc::pid_t>().ok())
+    };
+    client.until(&mut shown, |shown| job(shown).is_some());
+    #[cfg(target_os = "linux")]
+    let masks = {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", job(&shown[0]).unwrap())).unwrap();
+        let mask = |name: &str| status.lines().find_map(|line| line.strip_prefix(name)).map(str::trim).map(str::to_owned);
+        (mask("SigIgn:"), mask("SigBlk:"))
+    };
+
+    let asked = std::time::Instant::now();
+    client.send(&ClientMessage::Delete { thread });
+    let ended = loop {
+        match client.next() {
+            Some(DaemonMessage::Deleted { ended, .. }) => break ended,
+            Some(_) => {}
+            None => panic!("the daemon closed the connection"),
+        }
+    };
+    let took = asked.elapsed();
+
+    #[cfg(target_os = "linux")]
+    assert_eq!(masks, (Some("0000000000000000".to_owned()), Some("0000000000000000".to_owned())), "ignored, blocked");
+    assert!(ended, "the deletion says something in the terminal may still run");
+    assert!(took < ASKED_TO_END, "the terminal's job ended only as it was killed, {took:?} after it was asked to");
 }
