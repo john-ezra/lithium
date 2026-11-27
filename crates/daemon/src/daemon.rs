@@ -202,7 +202,7 @@ impl Daemon {
         // The terminal tells a thread that has gone nothing, and does not keep it.
         let thread = Arc::downgrade(&served.thread);
         let told = move |running| thread.upgrade().into_iter().for_each(|thread| thread.set_terminal(running));
-        Some(match self.terminals.start(Path::new(&folder), size, told) {
+        Some(match self.terminals.start(id, Path::new(&folder), size, told) {
             Ok(terminal) => {
                 let (following, feed) = served.terminal.insert(terminal).open(size);
                 Opened::Terminal(following, feed)
@@ -225,18 +225,23 @@ impl Daemon {
     }
 
     /// Deletes the thread `id`, as [`Thread::delete`] says, and once it is gone from disk takes it out of the list,
-    /// and returns once nothing its agent started still runs, with whether that is known, as [`Thread::stop`] says.
-    /// The error says, for the user, why it was not deleted.
+    /// and returns once nothing its agent started still runs, nor anything in its terminal, with whether that is
+    /// known, as [`Thread::stop`] and [`Terminals::end_all_of`] say. The error says, for the user, why it was not
+    /// deleted.
     pub(crate) async fn delete(&self, id: ThreadId) -> Result<bool, String> {
         let thread = self.thread(id).ok_or_else(|| format!("this daemon has no thread {}", id.0))?;
         thread.delete(self.store.clone()).await.map_err(|error| error.to_string())?;
-        {
+        let served = {
             let mut threads = self.lock();
-            threads.remove(&id);
+            let served = threads.remove(&id);
             // Under the lock, so that a list taken holds the thread only if it is told of its leaving.
             let _ = self.list.send(ListChange::Unlisted(id));
-        }
-        Ok(thread.stop().await)
+            served
+        };
+        // Its terminal, if one runs, begins to end as it is dropped, as every follower of it is told.
+        drop(served);
+        let (agent, terminal) = tokio::join!(thread.stop(), self.terminals.end_all_of(id));
+        Ok(agent && terminal)
     }
 
     /// The names of the agents threads start on, the first being the one a start that names none is on.

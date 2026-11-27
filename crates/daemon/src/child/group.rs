@@ -55,7 +55,7 @@ struct State {
 }
 
 struct Group {
-    /// The thread the adapter answers, or none for a program of no thread's.
+    /// The thread the adapter answers, or whose terminal the shell runs in, or none for a program of no thread's.
     thread: Option<ThreadId>,
     /// The program as the log names it, such as "Claude's adapter".
     named: &'static str,
@@ -152,9 +152,14 @@ impl Groups {
     }
 
     /// Starts `command`, named in the log as `named`, as the leader of a session of its own whose controlling
-    /// terminal is its standard input, which must be a terminal's, for no thread, beside any number of others. It is
-    /// ended as a session, every process in it. It fails once this is stopping.
-    pub(crate) fn start_terminal(&self, named: &'static str, command: &mut Command) -> io::Result<Child> {
+    /// terminal is its standard input, which must be a terminal's, in the terminal of `thread`, beside any number of
+    /// others, of any thread. It is ended as a session, every process in it. It fails once this is stopping.
+    pub(crate) fn start_terminal(
+        &self,
+        thread: ThreadId,
+        named: &'static str,
+        command: &mut Command,
+    ) -> io::Result<Child> {
         let mut state = self.lock();
         if state.stopping {
             return Err(io::Error::other("the daemon is stopping"));
@@ -172,7 +177,7 @@ impl Groups {
         }
         let child = command.kill_on_drop(true).spawn()?;
         let leader = Pid::of(&child).expect("a process just started is unreaped");
-        state.groups.insert(leader, Group { thread: None, named, stage: Stage::Running, ends: Ends::Session });
+        state.groups.insert(leader, Group { thread: Some(thread), named, stage: Stage::Running, ends: Ends::Session });
         Ok(child)
     }
 
@@ -239,8 +244,8 @@ impl Groups {
         }
     }
 
-    /// Ends the group of every adapter `thread` has had, and returns once each has ended, with whether every group
-    /// the thread has had is known to have been left empty.
+    /// Ends the group of every program `thread` has had here, each adapter or terminal's shell, and returns once each
+    /// has ended, with whether every group the thread has had is known to have been left empty.
     pub(crate) async fn end_all_of(&self, thread: ThreadId) -> bool {
         let leaders: Vec<_> = self
             .lock()

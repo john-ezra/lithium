@@ -33,16 +33,18 @@
 //! [`DaemonMessage::Terminal`]; what a client types reaches it as [`ClientMessage::TerminalInput`]. Whether a terminal
 //! runs is part of the thread, [`Thread::terminal`], so every client of the thread knows, following it or not.
 //!
-//! A [`ClientMessage::Delete`] deletes a thread: its agent is stopped and its record removed from disk, with the stored
-//! content no other thread refers to. The provider's own transcript of it, if the provider keeps one, is left alone.
-//! Once the thread is gone the daemon answers with [`DaemonMessage::Deleted`], saying whether everything its agent
-//! started is known to have ended, ends the thread for each connection that follows it with [`DaemonMessage::Gone`],
+//! A [`ClientMessage::Delete`] deletes a thread: its agent is stopped, its terminal ended, and its record removed from
+//! disk, with the stored content no other thread refers to. The provider's own transcript of it, if the provider keeps
+//! one, is left alone. Once the thread is gone the daemon answers with [`DaemonMessage::Deleted`], saying whether
+//! everything its agent started, and everything in its terminal, is known to have ended, ends the thread for each connection that follows it with [`DaemonMessage::Gone`],
 //! after its last event, and takes it out of the list for each that follows the list with [`DaemonMessage::Unlisted`],
 //! after its last summary. On the connection that asked, the answer comes after both, where that connection follows the
 //! thread or the list, so nothing of the thread follows it. A daemon never gives a deleted thread's id to another
 //! thread of the same state, so a client that still holds it is never shown another conversation under it by that
 //! daemon, or by one that comes back on that state. A daemon on other state numbers its threads by its own count, so an
-//! id names a thread only within one daemon's state.
+//! id names a thread only within one daemon's state. A connection that follows the thread's terminal is told it ended
+//! as for any terminal, by the terminal's own [`TerminalEvent::Ended`], which may come before the thread's end or after
+//! it.
 //!
 //! Nothing here opens a socket, so any transport that carries lines can carry the protocol.
 //!
@@ -229,15 +231,16 @@ pub enum DaemonMessage {
     Unlisted {
         thread: ThreadId,
     },
-    /// The thread a [`ClientMessage::Delete`] asked to delete, which is gone from disk. Its agent has been stopped,
-    /// and `ended` says whether everything the agent started is known to have ended: false when the daemon gave up
-    /// on some of it, as on a process that outlived being killed, which may still be running.
+    /// The thread a [`ClientMessage::Delete`] asked to delete, which is gone from disk. Its agent has been stopped, and
+    /// its terminal ended, and `ended` says whether everything the agent started, and everything in the terminal, is
+    /// known to have ended: false when the daemon gave up on some of it, as on a process that outlived being killed,
+    /// which may still be running.
     Deleted {
         thread: ThreadId,
         ended: bool,
     },
     /// A thread the connection follows that was deleted, after its last event: the daemon has it no more, and nothing
-    /// more of it comes.
+    /// more of it comes, but for its terminal's own end, if the connection follows that.
     Gone {
         thread: ThreadId,
     },

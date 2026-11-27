@@ -25,7 +25,7 @@ mod shell;
 pub(crate) use shell::Shell;
 
 use crate::child::group::Groups;
-use nullcode_protocol::{Bytes, TerminalEvent, TerminalSize};
+use nullcode_protocol::{Bytes, TerminalEvent, TerminalSize, ThreadId};
 use pty::{Ready, Wake};
 use screen::Screen;
 use std::ffi::OsString;
@@ -79,20 +79,29 @@ impl Terminals {
         self.groups.kill_all();
     }
 
-    /// Starts a terminal of `size` whose shell runs in `folder`. It tells `told` that it runs, with `true`, and
-    /// then once it has ended, with `false`, before any follower is told so. Must be called inside a Tokio runtime.
+    /// Ends every terminal `thread` has had that has yet to end, and returns once each has, with whether every
+    /// process in their sessions is known to have ended, as [`Groups::end_all_of`] says.
+    pub(crate) async fn end_all_of(&self, thread: ThreadId) -> bool {
+        self.groups.end_all_of(thread).await
+    }
+
+    /// Starts a terminal of `thread` of `size` whose shell runs in `folder`. It tells `told` that it runs, with
+    /// `true`, and then once it has ended, with `false`, before any follower is told so. Must be called inside a
+    /// Tokio runtime.
     pub(crate) fn start(
         &self,
+        thread: ThreadId,
         folder: &Path,
         size: TerminalSize,
         told: impl Fn(bool) + Send + 'static,
     ) -> io::Result<Terminal> {
-        self.start_waiting(folder, size, told, pty::wait)
+        self.start_waiting(thread, folder, size, told, pty::wait)
     }
 
     /// Starts a terminal as [`Terminals::start`] does, whose relay waits on it with `wait`.
     fn start_waiting(
         &self,
+        thread: ThreadId,
         folder: &Path,
         size: TerminalSize,
         told: impl Fn(bool) + Send + 'static,
@@ -106,7 +115,7 @@ impl Terminals {
             .stdin(Stdio::from(pty.terminal.try_clone()?))
             .stdout(Stdio::from(pty.terminal.try_clone()?))
             .stderr(Stdio::from(pty.terminal.try_clone()?));
-        let child = self.groups.start_terminal("a terminal's shell", &mut command)?;
+        let child = self.groups.start_terminal(thread, "a terminal's shell", &mut command)?;
         // Only the shell holds the terminal now, and what it starts, so the terminal closes once they have all gone.
         drop(pty.terminal);
         let (ends, asked) = oneshot::channel::<()>();

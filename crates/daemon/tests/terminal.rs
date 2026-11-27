@@ -211,6 +211,53 @@ fn following_a_terminal_starts_none_and_is_told_when_none_runs() {
     run.stop();
 }
 
+/// Deleting a thread whose terminal runs ends the terminal, and every process in its shell's session, a job that
+/// ignores the hangup among them, before the deletion is answered, which says that everything ended. A client that
+/// follows the thread and its terminal is told the terminal ended, and that the thread has gone.
+#[test]
+fn deleting_a_thread_ends_its_terminal_and_everything_in_it_before_the_deletion_is_answered() {
+    let path = SocketPath::new();
+    let run = Run::start(&path, agents());
+    let folder = folder(&path);
+    run.block_on(async {
+        let (mut follower, thread) = Client::with_thread(&path.0, "test", &folder).await;
+        follower.send(ClientMessage::OpenTerminal { thread: thread.id, size: SIZE, start: true }).await;
+        let mut shown = Shown::new(thread.id);
+        shown.until(&mut follower, |shown| shown.screens == 1 && shown.running == Some(true)).await;
+        type_in(&mut follower, thread.id, "(trap '' HUP; exec sleep 600) & echo \"job $!.\"\r").await;
+        let job = |shown: &Shown| {
+            let contents = shown.contents();
+            let job = contents.lines().find_map(|line| line.strip_prefix("job ")?.strip_suffix('.'));
+            job.and_then(|job| job.parse::<libc::pid_t>().ok())
+        };
+        shown.until(&mut follower, |shown| job(shown).is_some()).await;
+        let job = job(&shown).unwrap();
+
+        let mut deleting = Client::join(&path.0).await;
+        deleting.send(ClientMessage::Delete { thread: thread.id }).await;
+        let answer = deleting.message().await;
+        #[cfg(target_os = "linux")]
+        let job_ran = {
+            let stat = std::fs::read_to_string(format!("/proc/{job}/stat")).unwrap_or_default();
+            let state = stat.rsplit_once(')').and_then(|(_, after)| after.split_whitespace().next());
+            state.is_some_and(|state| !matches!(state, "Z" | "X"))
+        };
+
+        assert_eq!(answer, Some(DaemonMessage::Deleted { thread: thread.id, ended: true }));
+        #[cfg(target_os = "linux")]
+        assert!(!job_ran, "a job in the terminal ran on after its thread's deletion was answered");
+        let mut gone = false;
+        while !(gone && shown.ended) {
+            match follower.message().await {
+                Some(DaemonMessage::Gone { thread: id }) if id == thread.id => gone = true,
+                Some(message) => shown.take(message),
+                None => panic!("the daemon closed the connection"),
+            }
+        }
+    });
+    run.stop();
+}
+
 /// A client may ask for the terminal of a thread the daemon does not have, as one another client has just deleted:
 /// it is told so, and its connection goes on.
 #[test]

@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
 
+/// The thread whose terminal a test runs.
+const THREAD: ThreadId = ThreadId(1);
+
 /// How long a test waits for a terminal before taking the test as hung.
 const HUNG: Duration = Duration::from_secs(30);
 
@@ -118,7 +121,7 @@ fn gone(pid: libc::pid_t) -> bool {
 async fn a_shell_runs_in_its_folder_and_what_is_typed_reaches_it_and_what_it_writes_comes_back() {
     let scratch = Scratch::new();
     let (tell, told) = told();
-    let terminal = scratch.terminals(&[]).start(&scratch.folder, SIZE, tell).unwrap();
+    let terminal = scratch.terminals(&[]).start(THREAD, &scratch.folder, SIZE, tell).unwrap();
     let (following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
 
@@ -136,7 +139,7 @@ async fn a_shell_runs_in_its_folder_and_what_is_typed_reaches_it_and_what_it_wri
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_that_follows_a_terminal_again_is_shown_it_as_it_stands() {
     let scratch = Scratch::new();
-    let terminal = scratch.terminals(&[]).start(&scratch.folder, SIZE, |_| {}).unwrap();
+    let terminal = scratch.terminals(&[]).start(THREAD, &scratch.folder, SIZE, |_| {}).unwrap();
     let (following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
     following.type_in(b"echo first.; sleep 1; printf '\\033[?1049h\\033[Hdrawn on the alternate screen.'\r", false);
@@ -158,7 +161,7 @@ async fn a_client_that_follows_a_terminal_again_is_shown_it_as_it_stands() {
 async fn a_shell_that_exits_ends_its_terminal() {
     let scratch = Scratch::new();
     let (tell, told) = told();
-    let terminal = scratch.terminals(&[]).start(&scratch.folder, SIZE, tell).unwrap();
+    let terminal = scratch.terminals(&[]).start(THREAD, &scratch.folder, SIZE, tell).unwrap();
     let (following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
 
@@ -178,7 +181,7 @@ async fn a_shell_that_exits_ends_its_terminal() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_follower_behind_as_the_shell_exits_is_handed_its_last_screen_once_then_that_it_ended() {
     let scratch = Scratch::new();
-    let terminal = scratch.terminals(&[]).start(&scratch.folder, SIZE, |_| {}).unwrap();
+    let terminal = scratch.terminals(&[]).start(THREAD, &scratch.folder, SIZE, |_| {}).unwrap();
     let (following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
     let (_behind, mut behind) = terminal.open(SIZE);
@@ -219,7 +222,7 @@ async fn a_terminal_that_cannot_be_waited_on_ends_its_session_before_it_is_said_
         false => pty::wait(master, writing, wake),
     };
     let (tell, told) = told();
-    let terminal = scratch.terminals(&[]).start_waiting(&scratch.folder, SIZE, tell, wait).unwrap();
+    let terminal = scratch.terminals(&[]).start_waiting(THREAD, &scratch.folder, SIZE, tell, wait).unwrap();
     let (following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
     following.type_in(b"echo \"ids $$.\"\r", false);
@@ -243,7 +246,7 @@ async fn a_dropped_terminal_ends_its_session_a_stopped_job_and_a_shell_that_igno
     let script = "set -m; sleep 600 & job=$!; kill -STOP $job; trap '' HUP; echo \"ids $$ $job.\"; \
                   while :; do sleep 1; done";
     let (tell, told) = told();
-    let terminal = scratch.terminals(&["-c", script]).start(&scratch.folder, SIZE, tell).unwrap();
+    let terminal = scratch.terminals(&["-c", script]).start(THREAD, &scratch.folder, SIZE, tell).unwrap();
     let (_following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
     let ids = ids(&mut watching, "ids").await;
@@ -275,7 +278,7 @@ async fn a_process_that_left_the_session_is_not_ended_and_the_terminal_still_end
     let scratch = Scratch::new();
     // The process says it has left once it has.
     let script = "setsid sh -c 'echo \"left $$.\"; exec sleep 600' & while :; do sleep 1; done";
-    let terminal = scratch.terminals(&["-c", script]).start(&scratch.folder, SIZE, |_| {}).unwrap();
+    let terminal = scratch.terminals(&["-c", script]).start(THREAD, &scratch.folder, SIZE, |_| {}).unwrap();
     let (_following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
     let left = ids(&mut watching, "left").await[0];
@@ -294,7 +297,7 @@ async fn a_process_that_left_the_session_is_not_ended_and_the_terminal_still_end
 #[tokio::test(flavor = "multi_thread")]
 async fn the_terminal_takes_its_drivers_size_and_only_its_drivers_replies() {
     let scratch = Scratch::new();
-    let terminal = scratch.terminals(&[]).start(&scratch.folder, SIZE, |_| {}).unwrap();
+    let terminal = scratch.terminals(&[]).start(THREAD, &scratch.folder, SIZE, |_| {}).unwrap();
     let (wide, narrow) = (TerminalSize { cols: 100, rows: 30 }, TerminalSize { cols: 60, rows: 20 });
     let (first, _) = terminal.open(wide);
     let (second, feed) = terminal.open(narrow);
@@ -315,7 +318,7 @@ async fn the_terminal_takes_its_drivers_size_and_only_its_drivers_replies() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_follower_that_does_not_drive_the_terminal_changes_its_size_only_once_it_types() {
     let scratch = Scratch::new();
-    let terminal = scratch.terminals(&[]).start(&scratch.folder, SIZE, |_| {}).unwrap();
+    let terminal = scratch.terminals(&[]).start(THREAD, &scratch.folder, SIZE, |_| {}).unwrap();
     let (wide, narrow) = (TerminalSize { cols: 100, rows: 30 }, TerminalSize { cols: 60, rows: 20 });
     let (driver, _) = terminal.open(wide);
     let (other, feed) = terminal.follow(narrow);
@@ -336,7 +339,7 @@ async fn a_follower_that_does_not_drive_the_terminal_changes_its_size_only_once_
 async fn typing_into_a_terminal_that_reads_nothing_keeps_a_bounded_amount() {
     let scratch = Scratch::new();
     let terminal =
-        scratch.terminals(&["-c", "echo ready.; exec sleep 600"]).start(&scratch.folder, SIZE, |_| {}).unwrap();
+        scratch.terminals(&["-c", "echo ready.; exec sleep 600"]).start(THREAD, &scratch.folder, SIZE, |_| {}).unwrap();
     let (following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
     watching.until(|shown| shown.contains("ready.")).await;
@@ -355,11 +358,11 @@ async fn stopping_ends_every_terminal_and_starts_none_after() {
     let scratch = Scratch::new();
     let terminals = scratch.terminals(&[]);
     let (tell, told) = told();
-    let terminal = terminals.start(&scratch.folder, SIZE, tell).unwrap();
+    let terminal = terminals.start(THREAD, &scratch.folder, SIZE, tell).unwrap();
 
     tokio::time::timeout(HUNG, terminals.stop()).await.expect("the terminals never stopped");
 
     assert_eq!((told.recv_timeout(HUNG), told.recv_timeout(HUNG)), (Ok(true), Ok(false)));
     assert!(terminal.ended());
-    assert!(terminals.start(&scratch.folder, SIZE, |_| {}).is_err());
+    assert!(terminals.start(THREAD, &scratch.folder, SIZE, |_| {}).is_err());
 }
