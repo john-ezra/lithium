@@ -448,15 +448,17 @@ const AGES_EVERY: Duration = Duration::from_secs(30);
 
 /// What the session row says, in `room` columns: on its left the `model` and the `mode`, and on its right the limits,
 /// as many as fit of the ways `said` to say them. Limits heard give way first by their reset times, then by every
-/// window but the most used, and then the model and then the mode give way, so that the most used window is the last
-/// to go; words that say nothing is known of the limits give way before the model and the mode.
+/// window but the most used, and then the model and then the mode give way, and then the report's age, so that the
+/// most used window is the last to go; words that say nothing is known of the limits give way before the model and
+/// the mode.
 fn session<'a>(app: &App, model: &str, mode: &str, said: &'a Said, room: usize) -> (String, Option<&'a Form>) {
     let both = [model, mode].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
     let lefts = [both.as_str(), mode, ""];
-    let candidates: Vec<(&str, Option<&Form>)> = match said.forms.split_last() {
-        Some((least, fuller)) if said.heard => {
+    let candidates: Vec<(&str, Option<&Form>)> = match said.forms.as_slice() {
+        [fuller @ .., aged, least] if said.heard => {
             let fuller = fuller.iter().map(|form| (lefts[0], Some(form)));
-            fuller.chain(lefts.iter().map(|left| (*left, Some(least)))).collect()
+            let aged = lefts.iter().map(|left| (*left, Some(aged)));
+            fuller.chain(aged).chain([("", Some(least))]).collect()
         }
         _ => {
             let forms: Vec<Option<&Form>> = said.forms.iter().map(Some).chain([None]).collect();
@@ -2954,6 +2956,25 @@ mod tests {
             "claude-fable-5-2 · accept edits 5h 12%, resets in 2h",
             "claude-fable-5-2 · accept edits 5h 12%, resets in 115m (21m ago)",
             "claude-fable-5-2 · accept edits 5h has reset (2h ago)",
+        ];
+        assert_eq!(shown, expected);
+    }
+
+    /// How old the limits are outlasts the model and the mode on a narrow terminal, since a number shown without its
+    /// age would seem to hold now, and gives way only before the most used window itself would.
+    #[test]
+    fn a_limits_age_gives_way_after_the_model_and_the_mode_and_before_the_window() {
+        let thread = in_session(claude_settings(), Limits::Heard { windows: vec![heard("5h", 12, 2 * 3600 + 900)] });
+        set_now(EPOCH + 20 * 60);
+
+        let shown = session_rows(&thread, &[60, 40, 20, 10]);
+        set_now(EPOCH);
+
+        let expected = [
+            "claude-fable-5-2 · accept edits 5h 12% (21m ago)",
+            "accept edits 5h 12% (21m ago)",
+            "5h 12% (21m ago)",
+            "5h 12%",
         ];
         assert_eq!(shown, expected);
     }

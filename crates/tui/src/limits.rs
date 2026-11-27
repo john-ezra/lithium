@@ -15,6 +15,9 @@ const NEAR: u8 = 75;
 
 /// The ways to say a thread's limits, fullest first.
 pub struct Said {
+    /// For limits heard, the last is the most used window alone, which the row keeps after everything else, and the
+    /// one before it is that window with how old the report is, once that matters, which the row keeps after the
+    /// model and the mode, since a number shown without its age would seem to hold now.
     pub forms: Vec<Form>,
     /// Whether the limits keep their room before the model and the mode do, as limits heard do, which the user must
     /// always be able to see; words that say nothing is known of them give way first.
@@ -22,6 +25,7 @@ pub struct Said {
 }
 
 /// One way to say the limits, a window at a time, each in its colour.
+#[derive(Clone)]
 pub struct Form(pub Vec<Span<'static>>);
 
 impl Form {
@@ -32,8 +36,8 @@ impl Form {
 
 /// The ways to say `limits` at `now`, in seconds since the Unix epoch, in the theme's muted colour: limits heard as
 /// each window with how much of it is used and when it resets; then without when; then the most used window alone.
-/// Each says how old the report is once that matters, and a window near its limit is in the colour of a warning, and
-/// one at its limit in the colour of an error.
+/// Each says how old the report is once that matters, but for a last form that says that window alone without its
+/// age; a window near its limit is in the colour of a warning, and one at its limit in the colour of an error.
 pub fn said(app: &App, limits: &Limits, now: u64, theme: &Theme) -> Said {
     let words = |texts: &[&str]| texts.iter().map(|text| Form(vec![(*text).to_owned().fg(theme.muted)])).collect();
     let windows = match limits {
@@ -49,16 +53,18 @@ pub fn said(app: &App, limits: &Limits, now: u64, theme: &Theme) -> Said {
         return Said { forms: Vec::new(), heard: true };
     };
     let all: Vec<&Window> = windows.iter().collect();
+    let least = form(&[most], theme, Window::used);
     let forms = vec![
-        aged(&all, now, theme, Window::whole),
-        aged(&all, now, theme, Window::used),
-        aged(&[most], now, theme, Window::used),
+        aged(form(&all, theme, Window::whole), &all, now, theme),
+        aged(form(&all, theme, Window::used), &all, now, theme),
+        aged(least.clone(), &[most], now, theme),
+        least,
     ];
     Said { forms, heard: true }
 }
 
-/// `windows`, each in the words `said` gives it, and how long ago the oldest was heard, once that matters.
-fn aged(windows: &[&Window], now: u64, theme: &Theme, said: fn(&Window) -> String) -> Form {
+/// `windows`, each in the words `said` gives it.
+fn form(windows: &[&Window], theme: &Theme, said: fn(&Window) -> String) -> Form {
     let mut spans = Vec::new();
     for window in windows {
         if !spans.is_empty() {
@@ -71,6 +77,11 @@ fn aged(windows: &[&Window], now: u64, theme: &Theme, said: fn(&Window) -> Strin
         };
         spans.push(said(window).fg(color));
     }
+    Form(spans)
+}
+
+/// `form`, which says `windows`, and how long ago the oldest of them was heard, once that matters.
+fn aged(Form(mut spans): Form, windows: &[&Window], now: u64, theme: &Theme) -> Form {
     let oldest = windows.iter().map(|window| window.heard).min().unwrap_or(now);
     let age = now.saturating_sub(oldest);
     if age >= OLD_AFTER {
@@ -180,15 +191,16 @@ mod tests {
                 ("5h 100%, resets in 30m · 7d 75%, resets in 3d".to_owned(), vec![error, warning]),
                 ("5h 100% · 7d 75%".to_owned(), vec![error, warning]),
                 ("5h 100%".to_owned(), vec![error]),
+                ("5h 100%".to_owned(), vec![error]),
             ]
         );
-        assert_eq!(near[2], ("7d 75%".to_owned(), vec![warning]), "the most used is not the one kept");
+        assert_eq!(near[3], ("7d 75%".to_owned(), vec![warning]), "the most used is not the one kept");
         assert_eq!(near[1].1, [muted, warning]);
     }
 
     /// What the provider left out is not said and never shown as nothing used; a window it said nothing of but its
     /// name is not shown; a window that has reset says so; and the age of the oldest window said shows once it is a
-    /// quarter of an hour old.
+    /// quarter of an hour old, in every form but the last, and counts only the windows the form says.
     #[test]
     fn a_window_says_only_what_was_heard_of_it_that_still_holds() {
         let app = TestApp::new(80, 10);
@@ -206,6 +218,7 @@ mod tests {
             [
                 "5h resets in 3h · 7d 40% · 7d Sonnet has reset (15m ago)",
                 "5h resets in 3h · 7d 40% · 7d Sonnet has reset (15m ago)",
+                "7d 40%",
                 "7d 40%",
             ]
         );
