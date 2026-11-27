@@ -873,9 +873,9 @@ impl Screen {
         };
         texts.retain(|text| !text.is_empty());
         if !texts.is_empty() {
-            let place = self.place_of(app, &thread.folder, Some(&thread.agent));
             let whose = match one_line(app, &thread.title()) {
                 title if title.is_empty() => {
+                    let place = self.place_of(app, &thread.folder, Some(&thread.agent));
                     format!("the new thread in {place}, which the daemon no longer has ({why})")
                 }
                 title => {
