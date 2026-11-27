@@ -1035,17 +1035,7 @@ mod tests {
 
     /// The thread `id` in [`PROJECT`], with nothing in it yet, as the daemon opens it.
     fn opened(id: u64) -> DaemonMessage {
-        let thread = nullcode_protocol::Thread {
-            id: ThreadId(id),
-            agent: "test".to_owned(),
-            folder: PROJECT.to_owned(),
-            items: Vec::new(),
-            waiting: Vec::new(),
-            running_turn: None,
-            head: None,
-            worktree: false,
-        };
-        DaemonMessage::Opened { thread }
+        DaemonMessage::Opened { thread: nullcode_protocol::Thread::new(ThreadId(id), "test", PROJECT) }
     }
 
     /// Nothing of a confirmation outlives it. One left as a thread chosen before it opens and hides the list, and

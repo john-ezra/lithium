@@ -7,7 +7,9 @@ mod client;
 use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Thinking, ToolCall, UserMessage};
 use agent_client_protocol_schema::v1::InitializeRequest;
 use client::{Client, Run, SocketPath, temp_folder};
-use nullcode_protocol::{Answer, Attachment, ClientMessage, ItemId, ItemKind, ItemState, Request, Thread};
+use nullcode_protocol::{
+    Answer, Attachment, ClientMessage, ItemId, ItemKind, ItemState, Limits, Request, Setting, Settings, Thread,
+};
 use nullcoded::{Adapter, Agents, Antigravity};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -242,7 +244,8 @@ async fn null_code_offers_antigravity_neither_the_users_files_nor_a_terminal() {
 }
 
 /// A daemon that stops and comes back resumes the thread's session in a new `agy`, which answers knowing what was
-/// said before, and the conversation shows each reply once: resuming replays nothing.
+/// said before, and the conversation shows each reply once: resuming replays nothing. The thread says what the session
+/// runs on as Antigravity said it opening the session, after the restart too, and says Antigravity tells of no limits.
 #[test]
 fn a_session_resumes_in_a_new_agy_after_the_daemon_restarts_and_its_history_is_not_shown_again() {
     let [first, second]: [Vec<Step>; 2] = recorded("resume_after_restart.jsonl").try_into().unwrap();
@@ -253,11 +256,14 @@ fn a_session_resumes_in_a_new_agy_after_the_daemon_restarts_and_its_history_is_n
     let running = Run::start(&path, agents(&antigravity));
     let thread = running.block_on(converse(&path.0, &prompts[..1]));
     running.stop();
+    let settings = Settings { model: Setting::new("gemini-4-neon"), mode: Setting::new("default") };
+    assert_eq!((&thread.settings, &thread.limits), (&settings, &Limits::NoSource));
     let (antigravity, given) = scripted(vec![second]);
     let running = Run::start(&path, agents(&antigravity));
     let thread = running.block_on(async {
         let mut client = Client::join(&path.0).await;
         let mut thread = client.open(thread.id).await;
+        assert_eq!(thread.settings, settings, "what the session ran on was not kept across the restart");
         client.exchange(&mut thread, &prompts[1]).await;
         thread
     });
@@ -278,6 +284,7 @@ fn a_session_resumes_in_a_new_agy_after_the_daemon_restarts_and_its_history_is_n
     );
     assert_eq!(sent(&given, 0), expected, "the daemon's lines differ from the recording's");
     assert_eq!(expected[1]["method"], "session/resume");
+    assert_eq!((&thread.settings, &thread.limits), (&settings, &Limits::NoSource));
 }
 
 /// An interrupt reaches Antigravity as the protocol cancels a turn, and the turn ends once Antigravity says it has
