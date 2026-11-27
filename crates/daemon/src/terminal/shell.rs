@@ -21,17 +21,20 @@ pub(crate) enum Shell {
 const TERMINAL: [(&str, &str); 2] = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor")];
 
 /// What a shell would otherwise take from the terminal the daemon was started in, if it was started in one, and would
-/// then be wrong, by the program that sets it. A terminal or multiplexer sets these for the programs it runs to find
-/// it by: its size, which programs take over the terminal's own, its colours, its description, and which terminal or
-/// multiplexer it is, and how to reach it, which programs take to mean they run in it, and then talk to it, through
-/// its socket or in its own sequences. Each program's are named, or, where it sets them under a prefix of its own,
-/// given by that prefix and a `*`, so that what it sets next is left out too; with them goes any of the user's own of
-/// that prefix, such as one that says where the program's settings are, which the user's shell sets again as it
-/// starts if its start-up files do. What belongs here is only what a terminal or multiplexer sets so, as each says
-/// in its documentation or its source, and as GNOME Terminal leaves out for its own shells: nothing the user sets,
-/// such as `TERMINFO` or `TERMINAL`, nor what says which daemon to reach, which the shell is given, so that
-/// `nullcode` run in it reaches the daemon that runs it.
-const NOT_THIS_TERMINAL: [(&str, &[&str]); 22] = [
+/// then be wrong, by the program that sets it. A terminal, a multiplexer, or an editor's terminal sets these for the
+/// programs it runs to find it by: its size, which programs take over the terminal's own, its colours, its
+/// description, and which terminal it is, and how to reach it, which programs take to mean they run in it, and then
+/// talk to it, through its socket or in its own sequences, or behave as it needs, as Bash turns its line editing off
+/// in Emacs's shell. Each program's are named, or, where it sets them under a prefix of its own, given by that prefix
+/// and a `*`, so that what it sets next is left out too; with them goes any of the user's own of that prefix, such as
+/// one that says where the program's settings are, which the user's shell sets again as it starts if its start-up
+/// files do. What belongs here is only what a program sets so, as each says in its documentation or its source, and
+/// as GNOME Terminal leaves out for its own shells: nothing the user sets too, such as `TERMINFO`, `TERMINAL`, or
+/// `EMACS`, though Emacs's term sets the first and the last, nor what says which daemon to reach, which the shell is
+/// given, so that `nullcode` run in it reaches the daemon that runs it. These are the programs known to set such
+/// variables, not proof that none gets through: one not named here passes its own on, as nothing marks which of the
+/// daemon's variables a terminal added.
+const NOT_THIS_TERMINAL: [(&str, &[&str]); 26] = [
     ("shells, of the terminal's size", &["COLUMNS", "LINES"]),
     ("terminals that name themselves, as Apple's, iTerm2, WezTerm, Ghostty, and VS Code do", &["TERM_*"]),
     ("JetBrains' terminal", &["TERMINAL_*"]),
@@ -54,6 +57,10 @@ const NOT_THIS_TERMINAL: [(&str, &[&str]); 22] = [
     ("Midnight Commander's shell, and mosh", &["MC_*", "MOSH_*"]),
     ("the multiplexers tmux, GNU Screen, and Byobu", &["TMUX", "TMUX_PANE", "STY", "WINDOW", "TERMCAP", "BYOBU_*"]),
     ("the multiplexer Zellij", &["ZELLIJ", "ZELLIJ_*"]),
+    ("Tilix, Terminator, Guake, and Terminology", &["TILIX_*", "TERMINATOR_*", "GUAKE_*", "TERMINOLOGY"]),
+    ("Emacs's shell, term, and vterm", &["INSIDE_EMACS", "EMACS_VTERM_PATH"]),
+    ("Vim's terminal and Neovim's", &["VIM_TERMINAL", "VIM_SERVERNAME", "NVIM"]),
+    ("Zed's terminal", &["ZED_TERM"]),
 ];
 
 /// Whether the variable `name` is one of [`NOT_THIS_TERMINAL`]'s.
@@ -173,7 +180,19 @@ mod tests {
             ("XTERM_VERSION", "XTerm(390)"),
             ("VSCODE_IPC_HOOK_CLI", "/run/user/1000/vscode-ipc.sock"),
             ("TERMCAP", "SC|screen|VT 100/ANSI X3.64 virtual terminal"),
+            ("INSIDE_EMACS", "30.1,comint"),
+            ("EMACS_VTERM_PATH", "/home/someone/.emacs.d/elpa/vterm/"),
+            ("NVIM", "/run/user/1000/nvim.4242.0"),
+            ("VIM_TERMINAL", "901"),
+            ("VIM_SERVERNAME", "VIM"),
+            ("TILIX_ID", "4f0c9a2e"),
+            ("TERMINATOR_UUID", "urn:uuid:4f0c9a2e"),
+            ("TERMINATOR_DBUS_NAME", "net.tenshu.Terminator2"),
+            ("GUAKE_TAB_UUID", "4f0c9a2e"),
+            ("TERMINOLOGY", "1"),
+            ("ZED_TERM", "true"),
             ("LANG", "en_GB.UTF-8"),
+            ("EMACS", "emacs"),
             ("TERMINAL", "foot"),
             ("TERMINFO", "/home/someone/.local/share/terminfo"),
             ("NULLCODE_STATE_DIR", "/home/someone/.local/state/nullcode"),
@@ -193,6 +212,7 @@ mod tests {
                 ("PATH", "/usr/bin:/bin"),
                 ("HOME", "/home/someone"),
                 ("LANG", "en_GB.UTF-8"),
+                ("EMACS", "emacs"),
                 ("TERMINAL", "foot"),
                 ("TERMINFO", "/home/someone/.local/share/terminfo"),
                 ("NULLCODE_STATE_DIR", "/home/someone/.local/state/nullcode"),
