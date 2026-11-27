@@ -7,7 +7,7 @@
 
 use nullcode_reach::{Address, Allowed, Breach, Held, Observed, Places, Reach};
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -81,6 +81,12 @@ fn terminal() -> (OwnedFd, OwnedFd) {
     assert_eq!(made, 0, "cannot open a pseudo-terminal: {}", std::io::Error::last_os_error());
     // SAFETY: both descriptors were just made and nothing else owns them.
     unsafe { (OwnedFd::from_raw_fd(program), OwnedFd::from_raw_fd(other)) }
+}
+
+/// The controller side of a new pseudo-terminal, as the daemon opens one for a thread's terminal.
+fn controller() -> std::fs::File {
+    let mut opening = std::fs::OpenOptions::new();
+    opening.read(true).write(true).custom_flags(libc::O_NOCTTY).open("/dev/ptmx").unwrap()
 }
 
 impl Drop for Probed {
@@ -490,6 +496,49 @@ fn a_terminals_request_of_what_is_not_a_terminal_fails_the_check() {
     assert!(reported(&breaches, "not a terminal"), "the request passed: {breaches:#?}");
 }
 
+/// The daemon keeps a pseudo-terminal for each thread's terminal by its controller side, which takes requests a
+/// terminal's program side does not: each is held, of a controller alone.
+#[test]
+fn the_requests_that_keep_a_pseudo_terminal_are_held_of_its_controller_side_alone() {
+    let probed = Probed::new("controller");
+    let keeps = Reach::Held { call: "ioctl", held: Held::KeepsATerminal };
+
+    for request in [libc::TIOCSPTLCK, libc::TIOCGPTN, libc::TIOCGPTPEER, libc::TIOCSWINSZ] {
+        let mut asking = probe(&["control", &format!("{request:#x}")]);
+        asking.stdin(controller());
+        let (reached, breaches) = probed.observe(asking);
+        assert!(reached.contains(&keeps), "request {request:#x} was not held: {reached:#?}");
+        assert!(!reported(&breaches, "ioctl request"), "request {request:#x} was refused: {breaches:#?}");
+
+        let (program_side, _other) = terminal();
+        let mut asking = probe(&["control", &format!("{request:#x}")]);
+        asking.stdin(program_side);
+        let (_, breaches) = probed.observe(asking);
+        assert!(reported(&breaches, "ioctl request"), "request {request:#x} of a terminal passed: {breaches:#?}");
+    }
+}
+
+/// The shell of a thread's terminal starts leading a session of its own, and takes its terminal as the session's:
+/// held, of a terminal alone.
+#[test]
+fn taking_a_terminal_as_the_sessions_own_is_held_of_a_terminal_alone() {
+    let probed = Probed::new("controlling");
+    let request = format!("{:#x}", libc::TIOCSCTTY);
+
+    let (program_side, _other) = terminal();
+    let mut asking = probe(&["control", &request]);
+    asking.stdin(program_side);
+    let (reached, breaches) = probed.observe(asking);
+    let mut asking = probe(&["control", &request]);
+    asking.stdin(controller());
+    let (_, of_a_controller) = probed.observe(asking);
+
+    let takes = Reach::Held { call: "ioctl", held: Held::TakesATerminal };
+    assert!(reached.contains(&takes), "it was not held: {reached:#?}");
+    assert!(!reported(&breaches, "ioctl request"), "it was refused: {breaches:#?}");
+    assert!(reported(&of_a_controller, "not a terminal"), "it passed of a controller: {of_a_controller:#?}");
+}
+
 #[test]
 fn waiting_with_the_calls_64_bit_arm_has_in_place_of_poll_passes() {
     let probed = Probed::new("wait");
@@ -628,12 +677,20 @@ fn with_child(probed: &Probed, call: libc::c_long, arguments: &[&str]) -> (Vec<R
 #[test]
 fn signalling_is_held_and_allowed_only_to_a_child_of_its_own_or_the_group_one_leads_with_a_signal_listed() {
     let probed = Probed::new("kill");
-    let signals = Reach::Held { call: "kill", held: Held::SignalsChildren };
-    let (term, kill) = (libc::SIGTERM.to_string(), libc::SIGKILL.to_string());
+    let (signals, hangs_up) = (Held::SignalsChildren, Held::HangsUpChildren);
+    let [term, kill, hangup, go_on] =
+        [libc::SIGTERM, libc::SIGKILL, libc::SIGHUP, libc::SIGCONT].map(|signal| signal.to_string());
 
-    for arguments in [["group", term.as_str()], ["group", kill.as_str()], ["child", kill.as_str()]] {
+    let sent = [
+        (["group", term.as_str()], signals),
+        (["group", kill.as_str()], signals),
+        (["child", kill.as_str()], signals),
+        (["group", hangup.as_str()], hangs_up),
+        (["group", go_on.as_str()], hangs_up),
+    ];
+    for (arguments, held) in sent {
         let (reached, breaches) = with_child(&probed, libc::SYS_kill, &arguments);
-        assert!(reached.contains(&signals), "kill {arguments:?} was not held: {reached:#?}");
+        assert!(reached.contains(&Reach::Held { call: "kill", held }), "kill {arguments:?} was not held: {reached:#?}");
         assert!(!reported(&breaches, "kill "), "kill {arguments:?} was refused: {breaches:#?}");
     }
     let refused = [

@@ -41,17 +41,18 @@ pub(crate) enum Treatment {
     /// itself, by 0 or its own id, the leader of a new group of its own id, by 0 or that id.
     OwnNewGroup { pid: usize, group: usize },
     /// Sends the signal in argument `signal` to the process, or the group by its negated id, in argument `pid`:
-    /// allowed only of one of those `signals`, and only to a child of this process's own or to the group such a
-    /// child leads.
-    SignalsOwnChild { pid: usize, signal: usize, signals: &'static [c_int] },
+    /// allowed only of one of those `signals`, each held as the use beside it, and only to a child of this process's
+    /// own or to the group such a child leads.
+    SignalsOwnChild { pid: usize, signal: usize, signals: &'static [(c_int, Held)] },
     /// Sends the signal in argument `signal` to the thread in argument `thread` of the process in argument
     /// `process`: allowed only of one of those `signals`, and only to the thread that makes the call, as a C
     /// library's `raise` does.
     SignalsCallingThread { process: usize, thread: usize, signal: usize, signals: &'static [c_int] },
     /// Makes the request in its second argument of the descriptor in its first: allowed for those [`REQUESTS`]
     /// lists, which are a terminal's, only of a terminal, as the descriptor really is, since the same number can mean
-    /// another thing to another device; and held, for those [`OF_ANY`] lists, of any descriptor, and for those
-    /// [`OF_A_PIPE`] lists, of a pipe.
+    /// another thing to another device; and held, for those [`OF_ANY`] lists, of any descriptor, for those
+    /// [`OF_A_TERMINAL`] lists, of a terminal, for those [`OF_A_CONTROLLER`] lists, of a pseudo-terminal's
+    /// controller side, and for those [`OF_A_PIPE`] lists, of a pipe.
     TerminalRequest,
     /// Allowed only when argument `argument`, the `what` it asks for, is one of those `listed`, or judged as the
     /// treatment beside it when it is one of those `uses`: a call that with some arguments reaches nothing beyond what
@@ -67,7 +68,7 @@ pub(crate) enum Treatment {
 }
 
 /// What a call only some programs make, or one use of a call, is made for, by the programs whose own rules, in
-/// `allowed.rs`, `adapter.rs`, and `git.rs`, say they make it.
+/// `allowed.rs`, `adapter.rs`, `git.rs`, and `shell.rs`, say they make it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Held {
     /// Reading its own process's id, or its parent's.
@@ -106,6 +107,14 @@ pub enum Held {
     WatchesChildren,
     /// Signalling a child of its own, or the group one leads.
     SignalsChildren,
+    /// Hanging up a child of its own, or the group one leads, as a terminal that closes does, and letting it go on
+    /// if it was stopped, so that it can take the hangup.
+    HangsUpChildren,
+    /// Keeping a pseudo-terminal of its own, by its controller side: unlocking it, learning its number, opening its
+    /// terminal side, and giving it a size.
+    KeepsATerminal,
+    /// Making the terminal it holds the controlling terminal of the session it leads.
+    TakesATerminal,
 }
 
 impl std::fmt::Display for Held {
@@ -128,6 +137,9 @@ impl std::fmt::Display for Held {
             Self::WaitsForChildren => "waiting for a child of its own to end",
             Self::WatchesChildren => "holding a descriptor that refers to a child of its own",
             Self::SignalsChildren => "signalling a child of its own, or the group one leads",
+            Self::HangsUpChildren => "hanging up a child of its own, or the group one leads",
+            Self::KeepsATerminal => "keeping a pseudo-terminal of its own, by its controller side",
+            Self::TakesATerminal => "making the terminal it holds its session's controlling terminal",
         };
         formatter.write_str(what)
     }
@@ -185,6 +197,20 @@ pub(crate) const REQUESTS: &[u32] = &[
 pub(crate) const OF_ANY: &[(u32, Held)] = &[
     // Sets whether it is read and written without waiting, as `F_SETFL` does.
     (libc::FIONBIO as u32, Held::NoWaiting),
+];
+
+/// The requests held of a terminal: making it the controlling terminal of the session the program leads, as the
+/// shell of a thread's terminal is given its terminal, in the moment between its start and its running.
+pub(crate) const OF_A_TERMINAL: &[(u32, Held)] = &[(libc::TIOCSCTTY as u32, Held::TakesATerminal)];
+
+/// The requests held of a pseudo-terminal's controller side, by which the daemon keeps one for a thread's terminal:
+/// learning its number, as a C library's `grantpt` does to be sure it is one; unlocking its terminal side; opening that
+/// side, as a descriptor of its own; and giving the terminal a size, which the kernel tells the programs on it of.
+pub(crate) const OF_A_CONTROLLER: &[(u32, Held)] = &[
+    (libc::TIOCGPTN as u32, Held::KeepsATerminal),
+    (libc::TIOCSPTLCK as u32, Held::KeepsATerminal),
+    (libc::TIOCGPTPEER as u32, Held::KeepsATerminal),
+    (libc::TIOCSWINSZ as u32, Held::KeepsATerminal),
 ];
 
 /// The requests held of a pipe, which takes none of a terminal's requests, and fails them: reading a terminal's
@@ -361,8 +387,18 @@ calls! {
     // Only a process's own children can be waited for.
     SYS_waitid | SYS_wait4 => Only(WaitsForChildren, &Contained);
     SYS_pidfd_open => Only(WatchesChildren, &OwnChild { pid: 0 });
-    // Asking a process to end, and ending it.
-    SYS_kill => Only(SignalsChildren, &SignalsOwnChild { pid: 0, signal: 1, signals: &[libc::SIGTERM, libc::SIGKILL] });
+    // Asking a process to end, and ending it; and hanging up a terminal's session, and letting a stopped process in it
+    // go on to take the hangup.
+    SYS_kill => SignalsOwnChild {
+        pid: 0,
+        signal: 1,
+        signals: &[
+            (libc::SIGTERM, SignalsChildren),
+            (libc::SIGKILL, SignalsChildren),
+            (libc::SIGHUP, HangsUpChildren),
+            (libc::SIGCONT, HangsUpChildren),
+        ],
+    };
 }
 
 #[cfg(test)]

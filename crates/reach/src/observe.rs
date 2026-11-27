@@ -545,6 +545,7 @@ fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6
                     .is_some_and(|leader| is_own_child(thread, leader) && group_of(leader) == Some(leader)),
                 _ => false,
             };
+            let held = signals.iter().find(|(listed, _)| *listed == signal).map(|&(_, held)| held);
             if !reached {
                 let whom = match pid {
                     0 => "its own group".to_owned(),
@@ -554,10 +555,10 @@ fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6
                 };
                 let what = format!("{call} of {whom}, not a child of its own or the group one leads");
                 vec![refused(what, calls::OTHER_PROCESSES)]
-            } else if !signals.contains(&signal) {
-                vec![refused(format!("{call} with signal {signal}"), "sends a signal no rule lists")]
+            } else if let Some(held) = held {
+                vec![Reach::Held { call, held }]
             } else {
-                Vec::new()
+                vec![refused(format!("{call} with signal {signal}"), "sends a signal no rule lists")]
             }
         }
         Treatment::SignalsCallingThread { process, thread: target, signal, signals } => {
@@ -575,19 +576,28 @@ fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6
             // The kernel takes the request as an int.
             let request = args[1] as u32;
             let held = |of: &[(u32, Held)]| of.iter().find(|(listed, _)| *listed == request).map(|&(_, held)| held);
-            let (of_a_terminal, of_a_pipe) = (calls::REQUESTS.contains(&request), held(calls::OF_A_PIPE));
+            let of_a_terminal = calls::REQUESTS.contains(&request);
+            let (held_of_a_terminal, of_a_controller, of_a_pipe) =
+                (held(calls::OF_A_TERMINAL), held(calls::OF_A_CONTROLLER), held(calls::OF_A_PIPE));
             if let Some(held) = held(calls::OF_ANY) {
                 vec![Reach::Held { call, held }]
-            } else if !of_a_terminal && of_a_pipe.is_none() {
+            } else if !of_a_terminal && [held_of_a_terminal, of_a_controller, of_a_pipe].iter().all(Option::is_none) {
                 vec![refused(format!("{call} request {request:#x}"), "asks for what no rule lists")]
             } else {
                 let descriptor = args[0] as c_int;
                 match descriptor_kind(thread, descriptor) {
                     Ok(Kind::Terminal) if of_a_terminal => Vec::new(),
+                    Ok(Kind::Terminal) if let Some(held) = held_of_a_terminal => vec![Reach::Held { call, held }],
+                    Ok(Kind::Controller) if let Some(held) = of_a_controller => vec![Reach::Held { call, held }],
                     Ok(Kind::Pipe) if let Some(held) = of_a_pipe => vec![Reach::Held { call, held }],
-                    Ok(_) => {
-                        let what = format!("{call} request {request:#x} of descriptor {descriptor}, not a terminal");
-                        vec![refused(what, "is a terminal's request, which may mean another thing to another device")]
+                    Ok(kind) => {
+                        let is = match kind {
+                            Kind::Terminal => "a terminal, which does not take it",
+                            Kind::Controller => "a pseudo-terminal's controller side, not a terminal",
+                            Kind::Pipe | Kind::Other => "not a terminal",
+                        };
+                        let what = format!("{call} request {request:#x} of descriptor {descriptor}, {is}");
+                        vec![refused(what, "is another kind of device's request, which may mean another thing to this")]
                     }
                     Err(error) => vec![unread(format!("the descriptor {call} names"), error)],
                 }
@@ -667,6 +677,8 @@ enum Kind {
     /// A terminal, by the device it really refers to: the kernel's own numbers for its consoles and serial lines, for
     /// its one `/dev/tty`, and for the program's side of a pseudo-terminal.
     Terminal,
+    /// The controller side of a pseudo-terminal, as the kernel's multiplexer of them gives it, by its device.
+    Controller,
     /// A pipe, which takes none of a terminal's requests, and fails them.
     Pipe,
     Other,
@@ -682,8 +694,11 @@ fn descriptor_kind(thread: pid_t, fd: c_int) -> io::Result<Kind> {
         return Ok(Kind::Other);
     }
     let (major, minor) = (libc::major(device.rdev()), libc::minor(device.rdev()));
-    let terminal = major == 4 || (major, minor) == (5, 0) || (136..=143).contains(&major);
-    Ok(if terminal { Kind::Terminal } else { Kind::Other })
+    Ok(match (major, minor) {
+        (4, _) | (5, 0) | (136..=143, _) => Kind::Terminal,
+        (5, 2) => Kind::Controller,
+        _ => Kind::Other,
+    })
 }
 
 /// Whether `first` and `second` lead to the same file.
