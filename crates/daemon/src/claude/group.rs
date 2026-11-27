@@ -130,7 +130,7 @@ impl Groups {
                     Stage::Ended => return,
                 }
             };
-            // Spawned with the lock released: a runtime shutting down drops the task as it is spawned, and the
+            // Spawned with the lock released: a runtime shutting down can drop the task as it is spawned, and the
             // ending, dropped, takes the lock to end the group at once.
             if first {
                 tokio::spawn(Ending { groups: self.clone(), leader }.run());
@@ -428,8 +428,8 @@ mod tests {
         assert!(ended_by_itself, "the group was killed before its time to end was up");
     }
 
-    /// A runtime shutting down cancels a task as it is spawned. A group whose ending is cancelled so is ended at
-    /// once, and whoever ended it is not left waiting.
+    /// A runtime shutting down cancels a task as it is spawned, once its workers have closed its list of tasks. A
+    /// group whose ending is cancelled so is ended at once, and whoever ended it is not left waiting.
     #[test]
     fn a_group_ended_as_the_runtime_shuts_down_is_ended_at_once() {
         let (groups, running) = (Groups::default(), tokio::runtime::Runtime::new().unwrap());
@@ -437,7 +437,9 @@ mod tests {
         let leader = child.id().unwrap() as libc::pid_t;
         let shut = tokio::runtime::Runtime::new().unwrap();
         let shutting = shut.handle().clone();
-        shut.shutdown_background();
+        // Dropped, it returns only once its workers have stopped, and so have closed its list of tasks. Shut down in
+        // the background, it could still take in a task spawned and cancel it only later, as a worker got to it.
+        drop(shut);
 
         let (done, ended) = std::sync::mpsc::channel();
         let ending = groups.clone();

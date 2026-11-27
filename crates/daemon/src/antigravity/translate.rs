@@ -1,0 +1,934 @@
+//! Reads what Antigravity writes: its answers to the calls that open a session and end a turn, and what it tells of
+//! a turn, its `session/update` notifications and its permission requests, which become the changes to the turn they
+//! stand for. It depends on nothing but what it is given, so a recorded session replays exactly.
+//!
+//! The protocol's own types for these messages are strict: an update of a kind, or with a field, newer than the
+//! version Null Code was built with would fail to read whole. So they are read here with types of this module's own,
+//! which read only what Null Code uses and pass over the rest, a part at a time.
+
+use nullcode_protocol::ItemKind;
+use serde::Deserialize;
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::value::RawValue;
+use std::collections::HashMap;
+use std::fmt;
+
+/// Names an item of the turn being translated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Key(u64);
+
+/// One change to the turn, in the order the messages call for them.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    Start {
+        key: Key,
+        kind: ItemKind,
+        text: String,
+    },
+    Append {
+        key: Key,
+        text: String,
+    },
+    Complete {
+        key: Key,
+    },
+    Fail {
+        key: Key,
+    },
+    /// Content for the item, such as what a tool returned.
+    Attach {
+        key: Key,
+        media_type: String,
+        content: Vec<u8>,
+    },
+    /// Part of a message was passed over: where it was and how it failed, never what it held.
+    Skipped(String),
+}
+
+impl Step {
+    /// Whether the step can only come in answer to the message the turn is for.
+    pub(crate) fn answers(&self) -> bool {
+        !matches!(self, Step::Skipped(_))
+    }
+}
+
+/// A permission request, as far as Null Code puts it to the user.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Asked {
+    /// The request in one line.
+    pub text: String,
+    /// The input the tool would run with, field by field, or else [`UNSAID`].
+    pub detail: String,
+    /// Whether allowing it must take a deliberate step, as when Antigravity has not said what the call would run.
+    pub deliberate: bool,
+    /// The tool call the request is about, if the turn holds it.
+    pub call: Option<Key>,
+    /// The options that allow the call once and reject it once, by their ids, if Antigravity offers them.
+    pub allow_once: Option<String>,
+    pub reject_once: Option<String>,
+}
+
+/// The translation of one turn in the session `session`: feed it each update and request, in order.
+pub(crate) struct Translator {
+    session: String,
+    /// The text or thinking streaming now, if any.
+    streaming: Option<Shown>,
+    /// The turn's tool calls, by Antigravity's id for each, kept until the turn ends, so that a request about one
+    /// that has ended still shows what was known of it.
+    calls: HashMap<String, Call>,
+    keys: u64,
+}
+
+struct Call {
+    key: Key,
+    /// The call's title and input as Antigravity last gave them.
+    title: String,
+    input: Option<Input>,
+    /// What the call has returned so far, which each update that carries content replaces.
+    content: Vec<(String, Vec<u8>)>,
+    ended: bool,
+}
+
+/// Text or thinking as far as it has streamed. It becomes an item only once it holds more than whitespace.
+struct Shown {
+    kind: ItemKind,
+    text: String,
+    item: Option<Key>,
+}
+
+/// What a call reads as when Antigravity gives it no title.
+const UNTITLED: &str = "Tool call";
+
+/// What a permission request shows in place of the input when Antigravity has said nothing of what the call would
+/// run, in the request or in any update of the call.
+pub(crate) const UNSAID: &str = "Antigravity has not said what this would run.";
+
+impl Translator {
+    pub(crate) fn new(session: &str) -> Self {
+        Self { session: session.to_owned(), streaming: None, calls: HashMap::new(), keys: 0 }
+    }
+
+    fn key(&mut self) -> Key {
+        self.keys += 1;
+        Key(self.keys)
+    }
+
+    /// The steps the parameters of a `session/update` notification call for.
+    pub(crate) fn update(&mut self, params: Option<&RawValue>) -> Vec<Step> {
+        let mut steps = Vec::new();
+        let Some(Ok(params)) = params.map(|params| serde_json::from_str::<UpdateParams>(params.get())) else {
+            steps.push(Step::Skipped("an update that is not of the expected shape".to_owned()));
+            return steps;
+        };
+        if params.session_id != self.session {
+            steps.push(Step::Skipped("an update for another session".to_owned()));
+            return steps;
+        }
+        let update = match serde_json::from_str::<SessionUpdate>(params.update.get()) {
+            Ok(update) => update,
+            Err(_) => {
+                steps.push(Step::Skipped("an update of a known kind that is not of the expected shape".to_owned()));
+                return steps;
+            }
+        };
+        match update {
+            SessionUpdate::AgentMessageChunk { content } => self.chunk(ItemKind::AssistantText, content, &mut steps),
+            SessionUpdate::AgentThoughtChunk { content } => self.chunk(ItemKind::Thinking, content, &mut steps),
+            SessionUpdate::ToolCall(call) => {
+                self.end_streaming(&mut steps);
+                self.call(call, &mut steps);
+            }
+            SessionUpdate::ToolCallUpdate(call) => {
+                if !self.calls.contains_key(&call.id) {
+                    self.end_streaming(&mut steps);
+                }
+                self.call(call, &mut steps);
+            }
+            SessionUpdate::Unknown => {
+                steps.push(Step::Skipped("an update of a kind Null Code does not know".to_owned()))
+            }
+            // Each says something of the session that the conversation does not show.
+            SessionUpdate::UserMessageChunk
+            | SessionUpdate::Plan
+            | SessionUpdate::AvailableCommandsUpdate
+            | SessionUpdate::CurrentModeUpdate
+            | SessionUpdate::ConfigOptionUpdate
+            | SessionUpdate::SessionInfoUpdate
+            | SessionUpdate::UsageUpdate => {}
+        }
+        steps
+    }
+
+    fn chunk(&mut self, kind: ItemKind, content: Block, steps: &mut Vec<Step>) {
+        let Block::Text { text } = content else {
+            steps.push(Step::Skipped("a piece of a reply that is not text".to_owned()));
+            return;
+        };
+        if self.streaming.as_ref().is_some_and(|shown| shown.kind != kind) {
+            self.end_streaming(steps);
+        }
+        let shown = self.streaming.get_or_insert_with(|| Shown { kind, text: String::new(), item: None });
+        if text.is_empty() {
+            return;
+        }
+        shown.text.push_str(&text);
+        match shown.item {
+            Some(key) => steps.push(Step::Append { key, text }),
+            None if !shown.text.trim().is_empty() => {
+                self.keys += 1;
+                let key = Key(self.keys);
+                shown.item = Some(key);
+                steps.push(Step::Start { key, kind, text: shown.text.clone() });
+            }
+            None => {}
+        }
+    }
+
+    fn end_streaming(&mut self, steps: &mut Vec<Step>) {
+        if let Some(Shown { item: Some(key), .. }) = self.streaming.take() {
+            steps.push(Step::Complete { key });
+        }
+    }
+
+    /// A call starts the first time Antigravity tells of it, and ends, with what it returned, once it says the call
+    /// completed or failed. What a later update says of its title or input is still kept.
+    fn call(&mut self, update: CallUpdate, steps: &mut Vec<Step>) {
+        let content = match update.content {
+            Some(Maybe::Expected(content)) => Some(parts(content, steps)),
+            Some(Maybe::Unexpected(_)) => {
+                steps.push(Step::Skipped("what a tool returned, which is not of the expected shape".to_owned()));
+                None
+            }
+            None => None,
+        };
+        let title = update.title.filter(|title| !title.trim().is_empty());
+        if !self.calls.contains_key(&update.id) {
+            let key = self.key();
+            let text = title.clone().unwrap_or_else(|| UNTITLED.to_owned());
+            steps.push(Step::Start { key, kind: ItemKind::ToolCall, text: text.clone() });
+            let call = Call { key, title: text, input: None, content: Vec::new(), ended: false };
+            self.calls.insert(update.id.clone(), call);
+        }
+        let call = self.calls.get_mut(&update.id).expect("the call was just started if it was not already");
+        if let Some(title) = title {
+            call.title = title;
+        }
+        if let Some(input) = update.raw_input {
+            call.input = Some(input);
+        }
+        if call.ended {
+            return;
+        }
+        if let Some(content) = content {
+            call.content = content;
+        }
+        let failed = match update.status {
+            Some(Status::Completed) => false,
+            Some(Status::Failed) => true,
+            _ => return,
+        };
+        call.ended = true;
+        let key = call.key;
+        for (media_type, content) in std::mem::take(&mut call.content) {
+            steps.push(Step::Attach { key, media_type, content });
+        }
+        steps.push(if failed { Step::Fail { key } } else { Step::Complete { key } });
+    }
+
+    /// The request the parameters of a `session/request_permission` request make, or else where it failed to read.
+    pub(crate) fn permission(&mut self, params: Option<&RawValue>) -> Result<Asked, String> {
+        let unreadable = || "a permission request that is not of the expected shape".to_owned();
+        let params: PermissionParams =
+            serde_json::from_str(params.ok_or_else(unreadable)?.get()).map_err(|_| unreadable())?;
+        if params.session_id != self.session {
+            return Err("a permission request for another session".to_owned());
+        }
+        let call = self.calls.get(&params.tool_call.id);
+        let title = params.tool_call.title.filter(|title| !title.trim().is_empty());
+        let text = title.or_else(|| call.map(|call| call.title.clone())).unwrap_or_else(|| UNTITLED.to_owned());
+        // What the request says of the input wins over what the call's updates said.
+        let input = params.tool_call.raw_input.or_else(|| call.and_then(|call| call.input.clone()));
+        let option = |kind: &str| {
+            let options = params.options.0.iter().filter_map(|option| match option {
+                Maybe::Expected(option) => Some(option),
+                Maybe::Unexpected(_) => None,
+            });
+            options.into_iter().find(|option| option.kind == kind).map(|option| option.option_id.clone())
+        };
+        let (allow_once, reject_once) = (option("allow_once"), option("reject_once"));
+        let deliberate = input.is_none();
+        let detail = input.map_or_else(|| UNSAID.to_owned(), |input| input.0);
+        Ok(Asked { text, detail, deliberate, call: call.map(|call| call.key), allow_once, reject_once })
+    }
+
+    /// Ends what the turn left open as it ends well: the text or thinking streaming, and each call, with what it had
+    /// returned.
+    pub(crate) fn end(&mut self) -> Vec<Step> {
+        let mut steps = Vec::new();
+        self.end_streaming(&mut steps);
+        let mut open: Vec<_> = self.calls.drain().map(|(_, call)| call).filter(|call| !call.ended).collect();
+        open.sort_by_key(|call| call.key.0);
+        for Call { key, content, .. } in open {
+            for (media_type, content) in content {
+                steps.push(Step::Attach { key, media_type, content });
+            }
+            steps.push(Step::Complete { key });
+        }
+        steps
+    }
+}
+
+/// What a tool returned, as content for its item, each part that could not be read said to be skipped.
+fn parts(content: Each<ToolContent>, steps: &mut Vec<Step>) -> Vec<(String, Vec<u8>)> {
+    let mut parts = Vec::new();
+    for (number, part) in content.0.into_iter().enumerate() {
+        let part = match part {
+            Maybe::Expected(ToolContent::Content { content: Block::Text { text } }) => ("text/plain".to_owned(), text),
+            Maybe::Expected(ToolContent::Diff { path, new_text }) => {
+                ("text/plain".to_owned(), format!("The new text of {path}:\n{new_text}"))
+            }
+            // A terminal is one Null Code does not offer, and an image or resource is not yet shown.
+            Maybe::Expected(ToolContent::Content { content: Block::Other } | ToolContent::Other) => continue,
+            Maybe::Unexpected(_) => {
+                let number = number + 1;
+                steps.push(Step::Skipped(format!(
+                    "part {number} of what a tool returned, which is not of the expected shape"
+                )));
+                continue;
+            }
+        };
+        if !part.1.is_empty() {
+            parts.push((part.0, part.1.into_bytes()));
+        }
+    }
+    parts
+}
+
+/// What Antigravity said, in answer to `initialize`, of how it speaks the protocol.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Agreed {
+    /// The version of the protocol it speaks.
+    pub version: u64,
+    /// Whether it resumes a session without replaying it, or else loads one, replaying it.
+    pub resume: bool,
+    pub load: bool,
+}
+
+/// What the result of `initialize` says, or `None` if it does not say which version of the protocol Antigravity
+/// speaks.
+pub(crate) fn initialized(result: &RawValue) -> Option<Agreed> {
+    let answer: InitializeAnswer = serde_json::from_str(result.get()).ok()?;
+    let capabilities = answer.agent_capabilities.unwrap_or_default();
+    let resume = capabilities.session_capabilities.and_then(|session| session.resume);
+    let resume = matches!(resume, Some(serde_json::Value::Object(_) | serde_json::Value::Bool(true)));
+    Some(Agreed { version: answer.protocol_version, resume, load: capabilities.load_session.unwrap_or(false) })
+}
+
+/// The session the result of `session/new` names, if it names one.
+pub(crate) fn opened(result: &RawValue) -> Option<String> {
+    Some(serde_json::from_str::<NewSessionAnswer>(result.get()).ok()?.session_id).filter(|id| !id.is_empty())
+}
+
+/// Why a turn ended, when Antigravity gives a reason Null Code does not know, or none.
+pub(crate) const UNKNOWN_REASON: &str = "Antigravity ended the turn for a reason Null Code does not know.";
+
+/// How the turn whose prompt has the result `result` ended: well, or else why not, in words for the user.
+pub(crate) fn turn_ended(result: &RawValue) -> Result<(), &'static str> {
+    let reason = serde_json::from_str::<PromptAnswer>(result.get()).ok().and_then(|answer| answer.stop_reason);
+    match reason.as_deref() {
+        Some("end_turn") => Ok(()),
+        Some("cancelled") => Err("Antigravity cancelled the turn."),
+        Some("max_tokens") => Err("Antigravity ended the turn because its reply reached the longest it may be."),
+        Some("max_turn_requests") => {
+            Err("Antigravity ended the turn because it reached the most requests a turn may make.")
+        }
+        Some("refusal") => Err("Antigravity refused to go on with the turn."),
+        _ => Err(UNKNOWN_REASON),
+    }
+}
+
+// The parts of Antigravity's messages this module reads. Every other field and kind is left unread.
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InitializeAnswer {
+    protocol_version: u64,
+    #[serde(default, deserialize_with = "lenient")]
+    agent_capabilities: Option<AgentCapabilities>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentCapabilities {
+    #[serde(default, deserialize_with = "lenient")]
+    load_session: Option<bool>,
+    #[serde(default, deserialize_with = "lenient")]
+    session_capabilities: Option<SessionCapabilities>,
+}
+
+#[derive(Deserialize)]
+struct SessionCapabilities {
+    /// What the protocol gives as an object of resuming's own options, and what a `false` turns off.
+    #[serde(default)]
+    resume: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NewSessionAnswer {
+    session_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PromptAnswer {
+    #[serde(default, deserialize_with = "lenient")]
+    stop_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateParams {
+    session_id: String,
+    update: Box<RawValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "sessionUpdate", rename_all = "snake_case")]
+enum SessionUpdate {
+    AgentMessageChunk {
+        content: Block,
+    },
+    AgentThoughtChunk {
+        content: Block,
+    },
+    ToolCall(CallUpdate),
+    ToolCallUpdate(CallUpdate),
+    UserMessageChunk,
+    Plan,
+    AvailableCommandsUpdate,
+    CurrentModeUpdate,
+    ConfigOptionUpdate,
+    SessionInfoUpdate,
+    UsageUpdate,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CallUpdate {
+    #[serde(rename = "toolCallId")]
+    id: String,
+    #[serde(default, deserialize_with = "lenient")]
+    title: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    status: Option<Status>,
+    #[serde(default, deserialize_with = "lenient")]
+    raw_input: Option<Input>,
+    /// Read apart from the rest, so that content of a shape the types do not expect costs only itself.
+    #[serde(default)]
+    content: Option<Maybe<Each<ToolContent>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Completed,
+    Failed,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Block {
+    Text {
+        text: String,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ToolContent {
+    Content {
+        content: Block,
+    },
+    Diff {
+        path: String,
+        #[serde(rename = "newText")]
+        new_text: String,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PermissionParams {
+    session_id: String,
+    tool_call: RequestedCall,
+    options: Each<PermissionOption>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RequestedCall {
+    #[serde(rename = "toolCallId")]
+    id: String,
+    #[serde(default, deserialize_with = "lenient")]
+    title: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    raw_input: Option<Input>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PermissionOption {
+    option_id: String,
+    kind: String,
+}
+
+/// A list read item by item, so that an item of a shape the types do not expect costs only itself.
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct Each<T>(Vec<Maybe<T>>);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Maybe<T> {
+    Expected(T),
+    Unexpected(#[allow(dead_code, reason = "read only to tell it from what is expected")] IgnoredAny),
+}
+
+/// A value of the shape `T`, or else `None`, as for a value that is missing.
+fn lenient<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+    Ok(match Option::<Maybe<T>>::deserialize(deserializer)? {
+        Some(Maybe::Expected(value)) => Some(value),
+        Some(Maybe::Unexpected(_)) | None => None,
+    })
+}
+
+/// A tool's input as it is shown, which is never blank: an object's fields each on a line of its own, in the order
+/// Antigravity wrote them, as its name and its text, or its JSON if it is not text; a string as itself; and any other
+/// value as its JSON. An input that would show nothing, as `{}`, `""`, or `null`, is no input, and fails to read.
+#[derive(Clone)]
+struct Input(String);
+
+impl<'de> Deserialize<'de> for Input {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Shown;
+
+        impl Shown {
+            fn shown<E: serde::de::Error>(text: String) -> Result<Input, E> {
+                if text.trim().is_empty() { Err(E::custom("an input that shows nothing")) } else { Ok(Input(text)) }
+            }
+        }
+
+        impl<'de> Visitor<'de> for Shown {
+            type Value = Input;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a tool's input")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Input, A::Error> {
+                let mut lines = Vec::new();
+                while let Some((name, value)) = fields.next_entry::<String, serde_json::Value>()? {
+                    lines.push(match value {
+                        serde_json::Value::String(text) => format!("{name}: {text}"),
+                        value => format!("{name}: {value}"),
+                    });
+                }
+                Self::shown(lines.join("\n"))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Input, A::Error> {
+                let mut read = Vec::new();
+                while let Some(item) = items.next_element()? {
+                    read.push(item);
+                }
+                Self::shown(serde_json::Value::Array(read).to_string())
+            }
+
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Input, E> {
+                Self::shown(text.to_owned())
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Input, E> {
+                Self::shown(value.to_string())
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Input, E> {
+                Self::shown(value.to_string())
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Input, E> {
+                Self::shown(value.to_string())
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Input, E> {
+                Self::shown(serde_json::Value::from(value).to_string())
+            }
+        }
+
+        deserializer.deserialize_any(Shown)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn raw(value: &Value) -> Box<RawValue> {
+        RawValue::from_string(value.to_string()).unwrap()
+    }
+
+    fn update(update: Value) -> Box<RawValue> {
+        raw(&json!({"sessionId": "s", "update": update}))
+    }
+
+    fn read_all(updates: &[Value]) -> Vec<Step> {
+        let mut translator = Translator::new("s");
+        updates.iter().flat_map(|value| translator.update(Some(&update(value.clone())))).collect()
+    }
+
+    fn chunk(kind: &str, text: &str) -> Value {
+        json!({"sessionUpdate": kind, "content": {"type": "text", "text": text}})
+    }
+
+    fn start(key: u64, kind: ItemKind, text: &str) -> Step {
+        Step::Start { key: Key(key), kind, text: text.to_owned() }
+    }
+
+    /// Pieces of one kind make one item, a piece of the other kind or a new tool call ends it, and no item is ever
+    /// only whitespace.
+    #[test]
+    fn pieces_of_a_kind_stream_into_one_item_until_another_kind_or_a_call_comes() {
+        let steps = read_all(&[
+            chunk("agent_thought_chunk", "Thinking"),
+            chunk("agent_message_chunk", "\n"),
+            chunk("agent_message_chunk", "Ran "),
+            chunk("agent_message_chunk", "it."),
+            json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "ls", "status": "in_progress"}),
+            chunk("agent_message_chunk", "  "),
+        ]);
+
+        assert_eq!(
+            steps,
+            [
+                start(1, ItemKind::Thinking, "Thinking"),
+                Step::Complete { key: Key(1) },
+                start(2, ItemKind::AssistantText, "\nRan "),
+                Step::Append { key: Key(2), text: "it.".to_owned() },
+                Step::Complete { key: Key(2) },
+                start(3, ItemKind::ToolCall, "ls"),
+            ]
+        );
+    }
+
+    /// Antigravity's update of a call does not interrupt the reply streaming beside it, as when a call that waits on
+    /// a timer completes while the reply goes on.
+    #[test]
+    fn an_update_of_a_call_leaves_the_reply_streaming_and_a_call_ends_with_what_it_returned_last() {
+        let call = |status: &str, text: &str| {
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "c", "status": status,
+                "content": [{"type": "content", "content": {"type": "text", "text": text}}]})
+        };
+        let steps = read_all(&[
+            json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "Run schedule", "status": "in_progress"}),
+            chunk("agent_message_chunk", "Scheduled"),
+            call("in_progress", "waiting"),
+            call("completed", "done"),
+            chunk("agent_message_chunk", " tick"),
+        ]);
+
+        assert_eq!(
+            steps,
+            [
+                start(1, ItemKind::ToolCall, "Run schedule"),
+                start(2, ItemKind::AssistantText, "Scheduled"),
+                Step::Attach { key: Key(1), media_type: "text/plain".to_owned(), content: b"done".to_vec() },
+                Step::Complete { key: Key(1) },
+                Step::Append { key: Key(2), text: " tick".to_owned() },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_call_that_failed_fails_with_why_and_one_with_no_title_still_shows() {
+        let steps = read_all(&[
+            json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": " ", "status": "pending"}),
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "c", "status": "failed",
+                "content": [{"type": "content", "content": {"type": "text", "text": "denied"}},
+                    {"type": "diff", "path": "/x", "newText": "new"}, {"type": "terminal", "terminalId": "t"}]}),
+        ]);
+
+        assert_eq!(
+            steps,
+            [
+                start(1, ItemKind::ToolCall, UNTITLED),
+                Step::Attach { key: Key(1), media_type: "text/plain".to_owned(), content: b"denied".to_vec() },
+                Step::Attach {
+                    key: Key(1),
+                    media_type: "text/plain".to_owned(),
+                    content: b"The new text of /x:\nnew".to_vec()
+                },
+                Step::Fail { key: Key(1) },
+            ]
+        );
+    }
+
+    /// A newer Antigravity may send an update of a kind, or a part of a shape, that this version does not know. That
+    /// one is passed over and said to be, by where it was, never by what it held, and everything else is still read.
+    #[test]
+    fn what_cannot_be_read_is_passed_over_by_itself_and_said_to_be_without_quoting_it() {
+        let steps = read_all(&[
+            json!({"sessionUpdate": "made_up_update", "text": "MARKER-7Q"}),
+            json!({"sessionUpdate": "agent_message_chunk", "content": "MARKER-7Q"}),
+            json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "ls", "status": "completed",
+                "content": [{"type": "content", "content": "MARKER-7Q"}, {"type": "content", "content": {"type": "text", "text": "kept"}}]}),
+            json!({"sessionUpdate": "usage_update", "used": 1, "size": 2}),
+        ]);
+
+        let skipped: Vec<_> = steps
+            .iter()
+            .filter_map(|step| if let Step::Skipped(what) = step { Some(what.as_str()) } else { None })
+            .collect();
+        assert_eq!(
+            skipped,
+            [
+                "an update of a kind Null Code does not know",
+                "an update of a known kind that is not of the expected shape",
+                "part 1 of what a tool returned, which is not of the expected shape",
+            ]
+        );
+        assert!(!format!("{steps:?}").contains("MARKER"), "{steps:?}");
+        assert!(steps.contains(&Step::Attach {
+            key: Key(1),
+            media_type: "text/plain".to_owned(),
+            content: b"kept".to_vec()
+        }));
+        assert_eq!(steps.last(), Some(&Step::Complete { key: Key(1) }));
+    }
+
+    #[test]
+    fn an_update_for_another_session_changes_nothing() {
+        let mut translator = Translator::new("s");
+        let other = raw(&json!({"sessionId": "t", "update": chunk("agent_message_chunk", "Hi")}));
+
+        assert_eq!(translator.update(Some(&other)), [Step::Skipped("an update for another session".to_owned())]);
+    }
+
+    /// A request reads as the call it is about, with the input it would run with in the order written, and names the
+    /// options that allow once and reject once.
+    #[test]
+    fn a_permission_request_names_its_call_its_input_in_order_and_its_once_options() {
+        let mut translator = Translator::new("s");
+        translator.update(Some(&update(json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "touch a"}))));
+        // Written out, since the fields' order matters, which a JSON object built here would not keep.
+        let request = r#"{"sessionId":"s","toolCall":{"toolCallId":"c","title":"touch a","rawInput":{"CommandLine":"touch a","WaitMsBeforeAsync":5000}},"options":[{"optionId":"always","kind":"allow_always"},{"optionId":"allow","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"},7]}"#;
+
+        let asked = translator.permission(Some(&RawValue::from_string(request.to_owned()).unwrap())).unwrap();
+
+        assert_eq!(
+            asked,
+            Asked {
+                text: "touch a".to_owned(),
+                detail: "CommandLine: touch a\nWaitMsBeforeAsync: 5000".to_owned(),
+                deliberate: false,
+                call: Some(Key(1)),
+                allow_once: Some("allow".to_owned()),
+                reject_once: Some("deny".to_owned()),
+            }
+        );
+    }
+
+    /// A request that names only its call shows what the call's updates said it would run; where the request says
+    /// it too, the request wins.
+    #[test]
+    fn a_request_that_names_only_its_call_shows_the_input_the_calls_updates_gave() {
+        let mut translator = Translator::new("s");
+        let call = json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "Run command",
+            "rawInput": {"CommandLine": "rm -rf x"}});
+        translator.update(Some(&update(call)));
+        let only_the_call = raw(&json!({"sessionId": "s", "toolCall": {"toolCallId": "c"},
+            "options": [{"optionId": "allow", "kind": "allow_once"}]}));
+        let its_own =
+            raw(&json!({"sessionId": "s", "toolCall": {"toolCallId": "c", "rawInput": {"CommandLine": "ls"}},
+            "options": []}));
+
+        let asked = translator.permission(Some(&only_the_call)).unwrap();
+        let own = translator.permission(Some(&its_own)).unwrap();
+
+        assert_eq!(
+            (asked.text.as_str(), asked.detail.as_str(), asked.deliberate),
+            ("Run command", "CommandLine: rm -rf x", false)
+        );
+        assert_eq!((own.detail.as_str(), own.deliberate), ("CommandLine: ls", false));
+    }
+
+    /// Where neither the request nor any update of its call says what the call would run, the request says so in
+    /// Null Code's own words, and allowing it takes a deliberate step.
+    #[test]
+    fn a_request_that_says_nothing_of_what_would_run_says_so_and_must_be_allowed_deliberately() {
+        let mut translator = Translator::new("s");
+        translator
+            .update(Some(&update(json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "Run command"}))));
+        let request = raw(&json!({"sessionId": "s", "toolCall": {"toolCallId": "c"}, "options": []}));
+
+        let asked = translator.permission(Some(&request)).unwrap();
+
+        assert_eq!((asked.text.as_str(), asked.detail.as_str(), asked.deliberate), ("Run command", UNSAID, true));
+    }
+
+    /// The text a request about the call `c` shows of its input, after `updates`, when it gives `input` itself.
+    fn shown_after(updates: &[Value], input: Value) -> (String, bool) {
+        let mut translator = Translator::new("s");
+        for value in updates {
+            translator.update(Some(&update(value.clone())));
+        }
+        let request =
+            raw(&json!({"sessionId": "s", "toolCall": {"toolCallId": "c", "rawInput": input}, "options": []}));
+        let asked = translator.permission(Some(&request)).unwrap();
+        (asked.detail, asked.deliberate)
+    }
+
+    /// An input that shows nothing is no input, wherever it comes from: it never hides one an update gave.
+    #[test]
+    fn an_input_that_shows_nothing_never_hides_one_that_was_given() {
+        let call = json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "Run command",
+            "rawInput": {"CommandLine": "rm -rf x"}});
+        let emptied = json!({"sessionUpdate": "tool_call_update", "toolCallId": "c", "rawInput": {}});
+        let known = ("CommandLine: rm -rf x".to_owned(), false);
+
+        let shown = [
+            shown_after(std::slice::from_ref(&call), json!({})),
+            shown_after(std::slice::from_ref(&call), json!("  ")),
+            shown_after(&[call, emptied], Value::Null),
+            shown_after(&[], json!({})),
+        ];
+
+        assert_eq!(shown, [known.clone(), known.clone(), known, (UNSAID.to_owned(), true)]);
+    }
+
+    /// What is known of a call is kept until the turn ends, so a request about a call that has already ended still
+    /// shows its title and input.
+    #[test]
+    fn a_request_about_a_call_that_has_ended_shows_what_was_known_of_it() {
+        let mut translator = Translator::new("s");
+        let call = json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "Run command",
+            "rawInput": {"CommandLine": "rm -rf x"}});
+        translator.update(Some(&update(call)));
+        translator
+            .update(Some(&update(json!({"sessionUpdate": "tool_call_update", "toolCallId": "c", "status": "failed"}))));
+        let request = raw(&json!({"sessionId": "s", "toolCall": {"toolCallId": "c"}, "options": []}));
+
+        let asked = translator.permission(Some(&request)).unwrap();
+
+        assert_eq!(
+            (asked.text.as_str(), asked.detail.as_str(), asked.deliberate),
+            ("Run command", "CommandLine: rm -rf x", false)
+        );
+        assert_eq!(translator.end(), [], "a call that ended is ended again");
+    }
+
+    /// An input that is not an object, as the protocol allows, shows as its text.
+    #[test]
+    fn an_input_that_is_not_an_object_shows_as_its_text() {
+        let shown =
+            [shown_after(&[], json!("ls -la")), shown_after(&[], json!(["ls", "-la"])), shown_after(&[], json!(7))];
+
+        assert_eq!(
+            shown,
+            [("ls -la".to_owned(), false), (r#"["ls","-la"]"#.to_owned(), false), ("7".to_owned(), false)]
+        );
+    }
+
+    /// Content of a shape the types do not expect costs only itself: the update's status still ends the call.
+    #[test]
+    fn content_of_an_unexpected_shape_costs_only_itself() {
+        let steps = read_all(&[
+            json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "ls"}),
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "c", "status": "completed", "content": "MARKER-7Q"}),
+        ]);
+
+        assert_eq!(
+            steps,
+            [
+                start(1, ItemKind::ToolCall, "ls"),
+                Step::Skipped("what a tool returned, which is not of the expected shape".to_owned()),
+                Step::Complete { key: Key(1) },
+            ]
+        );
+    }
+
+    /// A call still open as the turn ends well ends with what it had returned.
+    #[test]
+    fn a_call_open_as_the_turn_ends_well_ends_with_what_it_had_returned() {
+        let mut translator = Translator::new("s");
+        let call = json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "ls", "status": "in_progress",
+            "content": [{"type": "content", "content": {"type": "text", "text": "so far"}}]});
+        translator.update(Some(&update(call)));
+
+        assert_eq!(
+            translator.end(),
+            [
+                Step::Attach { key: Key(1), media_type: "text/plain".to_owned(), content: b"so far".to_vec() },
+                Step::Complete { key: Key(1) },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_permission_request_of_an_unexpected_shape_is_said_to_be_without_quoting_it() {
+        let mut translator = Translator::new("s");
+        let request = raw(&json!({"sessionId": "s", "toolCall": "MARKER-7Q", "options": []}));
+
+        let why = translator.permission(Some(&request)).unwrap_err();
+
+        assert_eq!(why, "a permission request that is not of the expected shape");
+    }
+
+    /// How Antigravity speaks the protocol is read as far as Null Code needs it, whatever else the answer holds.
+    #[test]
+    fn the_answer_to_initialize_says_the_version_and_how_a_session_is_resumed_or_else_nothing() {
+        let read = |answer: Value| initialized(&raw(&answer));
+
+        let resumes = json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true,
+            "sessionCapabilities": {"resume": {}, "made_up": 7}}, "authMethods": [{"made": "up"}]});
+        assert_eq!(read(resumes), Some(Agreed { version: 1, resume: true, load: true }));
+        let odd = json!({"protocolVersion": 2, "agentCapabilities": {"loadSession": "yes", "sessionCapabilities": 7}});
+        assert_eq!(read(odd), Some(Agreed { version: 2, resume: false, load: false }));
+        let turned_off = json!({"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"resume": false}}});
+        assert_eq!(read(turned_off), Some(Agreed { version: 1, resume: false, load: false }));
+        let null = json!({"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"resume": null}}});
+        assert_eq!(read(null), Some(Agreed { version: 1, resume: false, load: false }));
+        assert_eq!(read(json!({"protocolVersion": "1"})), None);
+        assert_eq!(read(json!({})), None);
+    }
+
+    #[test]
+    fn the_answer_to_session_new_names_the_session_or_else_nothing() {
+        assert_eq!(opened(&raw(&json!({"sessionId": "s", "models": {}}))), Some("s".to_owned()));
+        assert_eq!(opened(&raw(&json!({"sessionId": ""}))), None);
+        assert_eq!(opened(&raw(&json!({}))), None);
+    }
+
+    /// Only Antigravity saying the turn ended as it should is success: any other reason, one Null Code does not know,
+    /// or none, fails the turn, saying why.
+    #[test]
+    fn a_turn_ends_well_only_when_antigravity_says_it_ended_as_it_should() {
+        let ended = |answer: Value| turn_ended(&raw(&answer));
+
+        assert_eq!(ended(json!({"stopReason": "end_turn", "usage": {"totalTokens": 3}})), Ok(()));
+        assert_eq!(ended(json!({"stopReason": "cancelled"})), Err("Antigravity cancelled the turn."));
+        assert!(ended(json!({"stopReason": "max_tokens"})).is_err());
+        assert_eq!(ended(json!({"stopReason": "made_up"})), Err(UNKNOWN_REASON));
+        assert_eq!(ended(json!({"stopReason": 7})), Err(UNKNOWN_REASON));
+        assert_eq!(ended(json!({})), Err(UNKNOWN_REASON));
+    }
+}
