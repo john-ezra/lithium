@@ -832,9 +832,8 @@ fn stat_seen(stat: &[u8], leader: Pid, ends: Ends) -> Option<Seen> {
 /// `ends` says, or `None` if it cannot list its processes.
 ///
 /// macOS lists the processes of a group, or every process, which it lists by no session, and says of each, by
-/// `getsid` and `getpgid`, its session and its group, which fail for a process that has gone. `kill` with no signal
-/// then says whether it is still there, and whether it is another user's, which it may be in the session though
-/// the daemon cannot signal it. A process for which any of them fails otherwise is not read.
+/// `getsid` and `getpgid`, its session and its group, and by `kill` with no signal whether it is still there, as
+/// [`judged`] takes their answers.
 #[cfg(target_os = "macos")]
 fn members(leader: Pid, ends: Ends) -> Option<Scan> {
     unsafe extern "C" {
@@ -868,42 +867,70 @@ fn members(leader: Pid, ends: Ends) -> Option<Scan> {
     Some(listed.map(|pid| seen(pid, leader, ends)).collect())
 }
 
-/// What the system says of the process `pid` as one of `leader`'s, as `ends` reaches them.
+/// What the system says of the process `pid` as one of `leader`'s, as `ends` reaches them, asked as [`judged`] asks.
 #[cfg(target_os = "macos")]
 fn seen(pid: libc::pid_t, leader: Pid, ends: Ends) -> Seen {
-    // What a call that failed says of the process: that it has gone, or nothing.
-    let failed = || match io::Error::last_os_error().raw_os_error() {
-        Some(libc::ESRCH) => Seen::Out,
-        _ => Seen::Unread,
-    };
+    judged(leader, ends, |question| {
+        // SAFETY: getsid, getpgid, and kill take integers and touch no memory, and a signal of 0 is never sent: kill
+        // only checks that the process is there to take one.
+        let answer = unsafe {
+            match question {
+                Question::Session => libc::getsid(pid),
+                Question::Group => libc::getpgid(pid),
+                Question::Signal => libc::kill(pid, 0),
+            }
+        };
+        match answer {
+            -1 => Err(io::Error::last_os_error().raw_os_error().unwrap_or(0)),
+            answer => Ok(answer),
+        }
+    })
+}
+
+/// What macOS is asked of one process as the group or the session of a leader is scanned.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Question {
+    /// Its session, as `getsid` gives it.
+    Session,
+    /// Its process group, as `getpgid` gives it.
+    Group,
+    /// Whether it is there to take a signal, as `kill` with no signal says.
+    Signal,
+}
+
+/// What the answers `ask` gives, each a number or the error its call failed with, say of one process as one of
+/// `leader`'s, as `ends` reaches them.
+///
+/// macOS gives a process's session and its group by two calls, and none gives both at once, so a process asked of as
+/// one of a session is asked its session again after its group, and is in only if that has not changed. A process
+/// that leaves a session can never join it again, and only by starting a session of its own, as the leader of a new
+/// group, so one that is in the session both times was in it, in the group it gave, when it gave it: no group of
+/// another session is ever taken for one of this. `getsid` and `getpgid` answer of any user's process, and fail only
+/// for one that has gone, as macOS's own source has them, so a process either fails for is out. `kill` with no signal
+/// fails for one that is there but not the daemon's to signal, which in a session the daemon started is one that
+/// changed user, as one `sudo` runs does: it is in, as it is.
+#[cfg(any(target_os = "macos", test))]
+fn judged(leader: Pid, ends: Ends, mut ask: impl FnMut(Question) -> Result<libc::pid_t, libc::c_int>) -> Seen {
     let group = match ends {
         Ends::Group => leader,
         Ends::Session => {
-            // SAFETY: getsid takes an integer and touches no memory.
-            match unsafe { libc::getsid(pid) } {
-                -1 => return failed(),
-                session if session != leader.0 => return Seen::Out,
-                _ => {}
+            let in_session = |answer: Result<libc::pid_t, libc::c_int>| answer == Ok(leader.0);
+            if !in_session(ask(Question::Session)) {
+                return Seen::Out;
             }
-            // SAFETY: getpgid takes an integer and touches no memory.
-            match unsafe { libc::getpgid(pid) } {
-                -1 => return failed(),
-                group => match Pid::read(group) {
-                    Some(group) => group,
-                    None => return Seen::Out,
-                },
+            let Some(group) = ask(Question::Group).ok().and_then(Pid::read) else { return Seen::Out };
+            if !in_session(ask(Question::Session)) {
+                return Seen::Out;
             }
+            group
         }
     };
-    // SAFETY: a signal of 0 is never sent; kill only checks that the process is there to take one. One that has
-    // exited may stay in the group until it is reaped, which is soon, its parent having gone.
-    if unsafe { libc::kill(pid, 0) } == 0 {
-        return Seen::In(Member { group });
-    }
-    match io::Error::last_os_error().raw_os_error() {
-        // It is there, but not this user's to signal.
-        Some(libc::EPERM) => Seen::In(Member { group }),
-        _ => failed(),
+    // One that has exited may stay in the group until it is reaped, which is soon, its parent having gone.
+    match ask(Question::Signal) {
+        Ok(_) | Err(libc::EPERM) => Seen::In(Member { group }),
+        Err(libc::ESRCH) => Seen::Out,
+        Err(_) => Seen::Unread,
     }
 }
 
@@ -1124,6 +1151,62 @@ mod tests {
         held.abort();
         let status = let_go.expect("the program was held after its group was ended").unwrap();
         assert_eq!(status.unwrap_err().to_string(), "it outlived being killed");
+    }
+
+    /// Answers to [`judged`]'s questions, in order, for a process asked of as one of the session of `LEADER`, which
+    /// returns what it judged and the questions it asked.
+    fn judged_from(answers: &[Result<libc::pid_t, libc::c_int>]) -> (Seen, Vec<Question>) {
+        let mut asked = Vec::new();
+        let mut answers = answers.iter().copied();
+        let seen = judged(LEADER, Ends::Session, |question| {
+            asked.push(question);
+            answers.next().expect("asked more than was answered")
+        });
+        (seen, asked)
+    }
+
+    const LEADER: Pid = Pid(4000);
+
+    /// A process that leaves the session between being asked its session and its group, as one that makes a session
+    /// of its own does, gives its new group, which is outside the session: it is out, so its group is never
+    /// signalled, as the session is asked again after its group, and has changed.
+    #[test]
+    fn a_process_that_leaves_the_session_as_it_is_read_is_out() {
+        let (seen, asked) = judged_from(&[Ok(4000), Ok(4100), Ok(4100), Ok(0)]);
+
+        assert!(matches!(seen, Seen::Out), "{seen:?}, having asked {asked:?}");
+    }
+
+    /// A process in the session, by its session asked before and after its group, is in it with that group, though
+    /// it is another user's, as one that `sudo` runs in a terminal is, and the daemon may not signal it.
+    #[test]
+    fn a_process_in_the_session_is_in_it_with_its_group_whoever_it_runs_as() {
+        let (mine, asked) = judged_from(&[Ok(4000), Ok(4050), Ok(4000), Ok(0)]);
+        let (another_users, _) = judged_from(&[Ok(4000), Ok(4050), Ok(4000), Err(libc::EPERM)]);
+
+        let group = Some(Pid(4050));
+        let in_group = |seen: &Seen| match seen {
+            Seen::In(member) => Some(member.group),
+            _ => None,
+        };
+        assert_eq!((in_group(&mine), in_group(&another_users)), (group, group), "{mine:?}, {another_users:?}");
+        assert_eq!(asked, [Question::Session, Question::Group, Question::Session, Question::Signal]);
+    }
+
+    /// macOS's `getsid` and `getpgid` answer of any user's process, and fail only for one that has gone, so a
+    /// process either call fails for is out, whatever the error says, and a scan is never left unsure by one.
+    #[test]
+    fn a_process_the_system_answers_nothing_of_has_gone() {
+        for answers in [
+            &[Err(libc::ESRCH)][..],
+            &[Err(libc::EPERM)],
+            &[Ok(4000), Err(libc::EPERM)],
+            &[Ok(4000), Ok(4050), Err(libc::ESRCH)],
+            &[Ok(4000), Ok(4050), Ok(4000), Err(libc::ESRCH)],
+        ] {
+            let (seen, _) = judged_from(answers);
+            assert!(matches!(seen, Seen::Out), "{answers:?} were judged {seen:?}");
+        }
     }
 
     /// The report of a child that was stopped, as macOS gives it to a `waitid` that asked for exits only.
