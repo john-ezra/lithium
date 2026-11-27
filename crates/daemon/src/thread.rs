@@ -868,6 +868,52 @@ mod tests {
         }
     }
 
+    /// An agent whose turn stops a second before its time to stop runs out, as on hearing late from its program.
+    struct Slow;
+
+    impl Agent for Slow {
+        fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+            Box::pin(async move {
+                let reply = turn.start_item(ItemKind::AssistantText, "Answered");
+                if turn.from_user().await == FromUser::Interrupt {
+                    tokio::time::sleep(STOP_WITHIN - Duration::from_secs(1)).await;
+                }
+                turn.complete(reply);
+                Ok(())
+            })
+        }
+    }
+
+    /// An agent that stops late, but within its time to stop, ends the turn itself, when it stops and not before, as
+    /// interrupted and nothing more.
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_whose_agent_stops_late_but_in_time_ends_as_the_agent_ends_it() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let stored = store.create("test", "/", None).unwrap();
+        let thread = Thread::start(stored, store.clone(), Box::new(Slow), unlisted(), Account::new(false));
+        let (_, mut events) = thread.subscribe().unwrap();
+        thread.send("First".to_owned());
+        while !matches!(events.recv().await.unwrap(), ThreadEvent::ItemStarted { kind: ItemKind::AssistantText, .. }) {}
+
+        let asked = Instant::now();
+        thread.interrupt(ItemId(0));
+        while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+        let ended = asked.elapsed();
+
+        assert_eq!(ended, STOP_WITHIN - Duration::from_secs(1), "the turn did not end when the agent stopped");
+        let conversation = thread.subscribe().unwrap().0.items;
+        let conversation: Vec<_> = conversation.iter().map(|item| (item.kind, item.text.as_str())).collect();
+        assert_eq!(
+            conversation,
+            [
+                (ItemKind::UserMessage, "First"),
+                (ItemKind::AssistantText, "Answered"),
+                (ItemKind::Interruption, "You interrupted this turn."),
+            ]
+        );
+    }
+
     /// An agent stuck in its turn would hold the thread forever, and every message behind it, so the daemon ends
     /// the turn itself once the agent has had its time to stop.
     #[tokio::test(start_paused = true)]
