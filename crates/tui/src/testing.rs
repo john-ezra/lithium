@@ -52,6 +52,8 @@ pub(crate) fn earlier() -> Thread {
         ],
         waiting: Vec::new(),
         running_turn: None,
+        head: None,
+        worktree: false,
     }
 }
 
@@ -237,7 +239,7 @@ pub(crate) const PROJECT: &str = "/home/someone/project";
 
 pub(crate) fn summary(id: u64, folder: &str, title: &str, state: ThreadState) -> ThreadSummary {
     let (id, agent, folder, title) = (ThreadId(id), "test".to_owned(), folder.to_owned(), title.to_owned());
-    ThreadSummary { id, agent, folder, title, state }
+    ThreadSummary { id, agent, folder, title, state, head: None, worktree: false }
 }
 
 /// The daemon's threads: the one [`earlier`] is, and three more in two folders, one of which asks.

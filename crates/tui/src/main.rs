@@ -9,6 +9,7 @@ mod reconnecting;
 mod screen;
 #[cfg(test)]
 mod testing;
+mod worktree;
 
 use link::Link;
 use nullcode_protocol::{ClientMessage, ThreadId, local_socket_path, log_panics_by_place_only};

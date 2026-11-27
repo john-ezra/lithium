@@ -1,4 +1,5 @@
-//! The list of the daemon's threads, under each folder: where each stands, what it is about, and its agent.
+//! The list of the daemon's threads, under each folder: where each stands, what it is about, its branch, and its
+//! agent.
 //!
 //! The list is drawn from the daemon's summaries alone, as it last told them, and only the rows that fit are given
 //! widgets, so a list of hundreds costs what a screenful does.
@@ -12,7 +13,7 @@ use crate::conversation::ARM_AFTER;
 use crate::fit::{
     columns, cut_end, cut_start, fitted, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
 };
-use nullcode_protocol::{ThreadId, ThreadState, ThreadSummary};
+use nullcode_protocol::{Head, ThreadId, ThreadState, ThreadSummary};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -100,7 +101,7 @@ enum Row<'a> {
 /// The columns a thread's state takes, its longest word and a gap.
 const STATE_COLUMNS: usize = 9;
 
-/// The fewest columns a title is cut to before the agent's name gives way to it.
+/// The fewest columns a title is cut to before the branch or the agent's name gives way to it.
 const TITLE_LEAST: usize = 12;
 
 /// The keys that work in the list, the most important first.
@@ -113,6 +114,21 @@ pub fn state_word(state: ThreadState, theme: &Theme) -> (&'static str, Color) {
         ThreadState::Working => ("working", theme.foreground),
         ThreadState::Asking => ("asking", theme.warning),
         ThreadState::Failed => ("failed", theme.error),
+    }
+}
+
+/// Where a thread's folder stands in Git, as the list and a thread's bar both name it: its branch, or the commit it is
+/// at off every branch, after `worktree` for a worktree the daemon made, which is named even once Git can say nothing
+/// of it; and nothing for a folder in no repository.
+pub fn branch_shown(app: &App, head: Option<&Head>, worktree: bool) -> String {
+    let at = match head {
+        Some(Head::Branch(at) | Head::Detached(at)) => one_line(app, at),
+        None => String::new(),
+    };
+    match (worktree, at.is_empty()) {
+        (true, true) => "worktree".to_owned(),
+        (true, false) => format!("worktree {at}"),
+        (false, _) => at,
     }
 }
 
@@ -459,11 +475,19 @@ impl List {
                     };
                     let mut room = inside.saturating_sub(2 + STATE_COLUMNS);
                     let (title, agent_name) = (one_line(app, &thread.title), one_line(app, &thread.agent));
-                    let agent = 2 + columns(app, &agent_name);
-                    let shows_agent = room >= TITLE_LEAST + agent;
-                    if shows_agent {
-                        room -= agent;
-                    }
+                    // Each shows whole beside the least of the title, or not at all, and the agent only where the
+                    // branch does, which it gives way to.
+                    let mut shows = |name: &str| {
+                        let wants = 2 + columns(app, name);
+                        let shows = room >= TITLE_LEAST + wants;
+                        if shows {
+                            room -= wants;
+                        }
+                        shows
+                    };
+                    let branch = branch_shown(app, thread.head.as_ref(), thread.worktree);
+                    let shows_branch = branch.is_empty() || shows(&branch);
+                    let shows_agent = shows_branch && shows(&agent_name);
                     let title: Span<'static> = match title.as_str() {
                         "" => cut_end(app, "new thread", room).fg(theme.muted),
                         title => cut_end(app, title, room).into(),
@@ -473,6 +497,9 @@ impl List {
                     view.add(&mark);
                     view.add(&Text::new(app, word).fg(color).width(STATE_COLUMNS as u16).wrap(WrapMode::None));
                     view.add(&Text::new(app, vec![title]).grow(1.0).wrap(WrapMode::None));
+                    if shows_branch && !branch.is_empty() {
+                        view.add(&Text::new(app, format!("  {branch}")).fg(theme.muted).wrap(WrapMode::None));
+                    }
                     if shows_agent {
                         let name = format!("  {agent_name}");
                         view.add(&Text::new(app, name).fg(theme.muted).wrap(WrapMode::None));
@@ -555,7 +582,7 @@ mod tests {
     use super::*;
     use crate::testing::rows;
     use crate::testing::*;
-    use nullcode_protocol::{ClientMessage, DaemonMessage};
+    use nullcode_protocol::{ClientMessage, DaemonMessage, Head};
     use opentui::testing::TestApp;
     use std::cell::RefCell;
     use std::time::Duration;
@@ -927,6 +954,8 @@ mod tests {
             items: Vec::new(),
             waiting: Vec::new(),
             running_turn: None,
+            head: None,
+            worktree: false,
         };
         DaemonMessage::Opened { thread }
     }
@@ -1057,5 +1086,87 @@ mod tests {
 
         assert!(asked.contains("Delete this new thread?"), "{asked}");
         assert_eq!(deletes(&sent), [5]);
+    }
+
+    /// A branch's name comes from outside, so it shows in a thread's row as one line of its words, starting with a
+    /// character of its own, and every row, measured whole, fits the terminal at every width, whatever the name holds.
+    #[test]
+    fn a_branch_shows_in_its_row_as_one_tidy_line_and_the_row_fits_whatever_the_branch_holds() {
+        let on = |id, head: &str| ThreadSummary {
+            head: Some(Head::Branch(head.to_owned())),
+            worktree: true,
+            ..summary(id, PROJECT, "Fix it", ThreadState::Idle)
+        };
+        let threads = vec![
+            on(1, "feat/login\n"),
+            on(2, "\u{0301}feat \x1b[31mlogin\x1b[0m"),
+            on(3, "\u{FE0F}修复/套接字"),
+            on(4, "\u{2764}\u{FE0F}"),
+            on(5, "\x07"),
+        ];
+        let (app, _) = listing(80, 12, threads);
+        app.press("ctrl+t");
+
+        let frame = settled(&app);
+
+        let expected = [
+            "idle Fix it worktree test",
+            "idle Fix it worktree \u{2764}\u{FE0F} test",
+            "idle Fix it worktree 修复/套接字 test",
+            "idle Fix it worktree feat login test",
+            "› idle Fix it worktree feat/login test",
+        ];
+        assert_eq!(rows(&frame)[2..7], expected, "{frame}");
+        for width in 1..60 {
+            app.resize(width, 12);
+            let frame = settled(&app);
+            for line in frame.lines() {
+                assert!(columns(&app, line) <= usize::from(width), "at {width}: {line:?}\n{frame}");
+            }
+        }
+    }
+
+    /// Each thread names where its folder stands in Git between its title and its agent, marked when the folder is a
+    /// worktree the daemon made; as the row narrows the agent gives way first, then the branch, whole, and a thread
+    /// in no repository names none.
+    #[test]
+    fn a_thread_names_its_branch_before_its_agent_which_gives_way_first() {
+        let on = |id, title: &str, head: Option<Head>, worktree| ThreadSummary {
+            head,
+            worktree,
+            ..summary(id, PROJECT, title, ThreadState::Idle)
+        };
+        let threads = vec![
+            on(1, "Plain", None, false),
+            on(2, "On main", Some(Head::Branch("main".to_owned())), false),
+            on(3, "Off it", Some(Head::Detached("1a2b3c4".to_owned())), false),
+            on(4, "Made", Some(Head::Branch("nullcode-1".to_owned())), true),
+            on(5, "Made, gone", None, true),
+        ];
+        let mut frames = Vec::new();
+        for width in [80, 40, 33] {
+            let (app, _) = listing(width, 12, threads.clone());
+            app.press("ctrl+t");
+            frames.push(settled(&app));
+        }
+
+        let expected = [
+            "idle Made, gone worktree test",
+            "idle Made worktree nullcode-1 test",
+            "idle Off it 1a2b3c4 test",
+            "idle On main main test",
+            "› idle Plain test",
+        ];
+        assert_eq!(rows(&frames[0])[2..7], expected, "{}", frames[0]);
+        let expected = [
+            "idle Made, gone worktree",
+            "idle Made",
+            "idle Off it 1a2b3c4 test",
+            "idle On main main test",
+            "› idle Plain test",
+        ];
+        assert_eq!(rows(&frames[1])[2..7], expected, "{}", frames[1]);
+        let expected = ["idle Made, gone", "idle Made", "idle Off it", "idle On main main", "› idle Plain test"];
+        assert_eq!(rows(&frames[2])[2..7], expected, "{}", frames[2]);
     }
 }

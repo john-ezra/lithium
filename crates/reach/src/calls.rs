@@ -67,7 +67,7 @@ pub(crate) enum Treatment {
 }
 
 /// What a call only some programs make, or one use of a call, is made for, by the programs whose own rules, in
-/// `allowed.rs` and `adapter.rs`, say they make it.
+/// `allowed.rs`, `adapter.rs`, and `git.rs`, say they make it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Held {
     /// Reading its own process's id, or its parent's.
@@ -98,6 +98,8 @@ pub enum Held {
     AsksIfATerminal,
     /// Making itself the leader of a process group of its own.
     LeadsANewGroup,
+    /// Making itself the leader of a session of its own, and so of a process group of its own, with no terminal.
+    LeadsANewSession,
     /// Waiting for a child of its own to end.
     WaitsForChildren,
     /// Holding a descriptor that refers to a child of its own.
@@ -122,6 +124,7 @@ impl std::fmt::Display for Held {
             Self::NoWaiting => "setting whether a descriptor is read and written without waiting",
             Self::AsksIfATerminal => "asking whether a pipe is a terminal",
             Self::LeadsANewGroup => "making itself the leader of a process group of its own",
+            Self::LeadsANewSession => "making itself the leader of a session of its own",
             Self::WaitsForChildren => "waiting for a child of its own to end",
             Self::WatchesChildren => "holding a descriptor that refers to a child of its own",
             Self::SignalsChildren => "signalling a child of its own, or the group one leads",
@@ -353,6 +356,8 @@ calls! {
     #[cfg(target_arch = "x86_64")]
     SYS_dup2 => Only(Renumbers, &Contained);
     SYS_setpgid => Only(LeadsANewGroup, &OwnNewGroup { pid: 0, group: 1 });
+    // A process can make only itself the leader of a new session.
+    SYS_setsid => Only(LeadsANewSession, &Contained);
     // Only a process's own children can be waited for.
     SYS_waitid | SYS_wait4 => Only(WaitsForChildren, &Contained);
     SYS_pidfd_open => Only(WatchesChildren, &OwnChild { pid: 0 });

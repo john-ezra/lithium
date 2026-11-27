@@ -1,7 +1,9 @@
 use crate::agent::{Agent, Constructor};
+use crate::git::Git;
+use crate::head::Heads;
 use crate::store::Store;
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
-use nullcode_protocol::{ThreadId, ThreadSummary};
+use nullcode_protocol::{NewWorktree, ThreadId, ThreadSummary};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
@@ -44,22 +46,37 @@ impl Agents {
     }
 }
 
-/// The threads a daemon serves, kept in its store, and the agents it can start them on.
+/// The threads a daemon serves, kept in its store, the agents it can start them on, and the `git` it learns of their
+/// folders by and makes their worktrees with.
 pub(crate) struct Daemon {
     agents: Agents,
     store: Store,
+    git: Git,
     /// Held while a thread joins it and while the list is taken, so that a client that asks for the list is told
     /// of every thread, as it stands or as it joins.
-    threads: Mutex<HashMap<ThreadId, Arc<Thread>>>,
+    threads: Mutex<HashMap<ThreadId, Served>>,
     list: Listing,
 }
 
+/// A thread the daemon serves, and what reads where its folder stands in Git.
+struct Served {
+    thread: Arc<Thread>,
+    head: Heads,
+}
+
+impl Served {
+    fn new(thread: Thread, git: &Git) -> Self {
+        let thread = Arc::new(thread);
+        Self { head: Heads::follow(&thread, git.clone()), thread }
+    }
+}
+
 impl Daemon {
-    /// A daemon serving every thread in `store` whose agent is one of `agents`. A thread file that cannot be read,
-    /// or whose agent is not among them, is reported on stderr and left as it is. Stored content no thread file
-    /// refers to is removed. Must be called inside a Tokio runtime; the error is the failure to list the store's
-    /// threads or its content.
-    pub(crate) fn open(store: Store, agents: Agents) -> io::Result<Self> {
+    /// A daemon serving every thread in `store` whose agent is one of `agents`, running `git` for their folders. A
+    /// thread file that cannot be read, or whose agent is not among them, is reported on stderr and left as it is.
+    /// Stored content no thread file refers to is removed. Must be called inside a Tokio runtime; the error is the
+    /// failure to list the store's threads or its content.
+    pub(crate) fn open(store: Store, agents: Agents, git: Git) -> io::Result<Self> {
         let mut threads = HashMap::new();
         let (list, _) = broadcast::channel(LIST_BACKLOG);
         for id in store.thread_ids()? {
@@ -79,17 +96,24 @@ impl Daemon {
             };
             let mut stored = store.resume(loaded);
             let agent = constructor(Path::new(&stored.thread.folder), stored.kept.take());
-            threads.insert(id, Arc::new(Thread::start(stored, store.clone(), agent, list.clone())));
+            threads.insert(id, Served::new(Thread::start(stored, store.clone(), agent, list.clone()), &git));
         }
         if let Err(error) = store.sweep() {
             eprintln!("nullcoded: cannot remove the stored content no thread refers to: {error}");
         }
-        Ok(Self { agents, store, threads: Mutex::new(threads), list })
+        Ok(Self { agents, store, git, threads: Mutex::new(threads), list })
     }
 
     /// Starts a thread on the agent registered as `agent`, or on the first registered if `agent` is `None`, working
-    /// in `folder`. The error says, for the user, why there is none. Must be called inside a Tokio runtime.
-    pub(crate) async fn start(&self, agent: Option<&str>, folder: &str) -> Result<Arc<Thread>, String> {
+    /// in `folder`, or with `worktree` in a new worktree of the repository `folder` is in. The error says, for the
+    /// user, why there is none, and then there is no new worktree or branch either. Must be called inside a Tokio
+    /// runtime.
+    pub(crate) async fn start(
+        &self,
+        agent: Option<&str>,
+        folder: &str,
+        worktree: Option<&NewWorktree>,
+    ) -> Result<Arc<Thread>, String> {
         let Some(agent) = agent.or(self.agents.first.as_deref()) else {
             return Err("this daemon has no agents".to_owned());
         };
@@ -98,21 +122,61 @@ impl Daemon {
             return Err(format!("this daemon has no agent named \"{agent}\"; it has {}", known.join(", ")));
         };
         let folder = resolve_folder(folder)?;
-        let (store, name, path) = (self.store.clone(), agent.to_owned(), folder.clone());
-        let created = tokio::task::spawn_blocking(move || store.create(&name, &path)).await;
-        let stored = created
-            .map_err(io::Error::other)
-            .flatten()
-            .map_err(|error| format!("the daemon cannot keep a new thread: {error}"))?;
-        let (id, agent) = (stored.thread.id, constructor(Path::new(&folder), None));
+        let made = match worktree {
+            Some(NewWorktree { branch }) => {
+                Some(self.git.make_worktree(Path::new(&folder), branch.as_deref(), self.store.worktrees()).await?)
+            }
+            None => None,
+        };
+        let (store, name) = (self.store.clone(), agent.to_owned());
+        let (path, worktree) = match &made {
+            Some(made) => (made.folder.clone(), Some(made.worktree.clone())),
+            None => (folder.clone(), None),
+        };
+        let kept = path.clone();
+        let created = tokio::task::spawn_blocking(move || store.create(&name, &kept, worktree.as_ref())).await;
+        let stored = match created.map_err(io::Error::other).flatten() {
+            Ok(stored) => stored,
+            Err(error) => {
+                let why = format!("the daemon cannot keep a new thread: {error}");
+                return Err(match &made {
+                    Some(made) => self.git.undone(made, why).await,
+                    None => why,
+                });
+            }
+        };
+        let (id, agent) = (stored.thread.id, constructor(Path::new(&path), None));
         let mut threads = self.lock();
-        let thread = Arc::new(Thread::start(stored, self.store.clone(), agent, self.list.clone()));
-        threads.insert(id, thread.clone());
+        let served = Served::new(Thread::start(stored, self.store.clone(), agent, self.list.clone()), &self.git);
+        served.head.read();
+        let thread = served.thread.clone();
+        threads.insert(id, served);
         Ok(thread)
     }
 
     pub(crate) fn thread(&self, id: ThreadId) -> Option<Arc<Thread>> {
-        self.lock().get(&id).cloned()
+        self.lock().get(&id).map(|served| served.thread.clone())
+    }
+
+    /// The thread `id`, for a client to follow, after asking where its folder stands now.
+    pub(crate) fn open_thread(&self, id: ThreadId) -> Option<Arc<Thread>> {
+        let threads = self.lock();
+        let served = threads.get(&id)?;
+        served.head.read();
+        Some(served.thread.clone())
+    }
+
+    /// Asks where the folder of the thread `id` stands now, for a client that shows it again, if the daemon still
+    /// has it.
+    pub(crate) fn look(&self, id: ThreadId) {
+        if let Some(served) = self.lock().get(&id) {
+            served.head.read();
+        }
+    }
+
+    /// Asks where each thread's folder stands now, for a client that has begun to follow the list.
+    pub(crate) fn read_heads(&self) {
+        self.lock().values().for_each(|served| served.head.read());
     }
 
     /// Deletes the thread `id`, as [`Thread::delete`] says, and once it is gone from disk takes it out of the list,
@@ -143,7 +207,7 @@ impl Daemon {
         let threads = self.lock();
         // Each summary is held as the list is followed, so that each change is either in the summary read or among
         // those that follow it, never both.
-        let held: Vec<HeldSummary> = threads.values().map(|thread| thread.hold_summary()).collect();
+        let held: Vec<HeldSummary> = threads.values().map(|served| served.thread.hold_summary()).collect();
         let changes = self.list.subscribe();
         let mut summaries: Vec<ThreadSummary> = held.iter().map(|held| held.summary().clone()).collect();
         drop(held);
@@ -151,7 +215,7 @@ impl Daemon {
         (summaries, changes)
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<ThreadId, Arc<Thread>>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<ThreadId, Served>> {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.threads.lock().expect("the thread table is consistent")
     }
@@ -182,6 +246,11 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
+    /// The `git` a test runs, reading no one's settings.
+    fn isolated() -> Git {
+        Git::with_settings("/dev/null")
+    }
+
     /// A client that takes the list as a thread starts is told of that thread, in the list or after it, so that a
     /// list followed from any moment holds every thread there is.
     #[test]
@@ -190,7 +259,7 @@ mod tests {
         let _entered = runtime.enter();
         let directory = TestDirectory::new();
         let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
-        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents).unwrap();
+        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated()).unwrap();
         let folder = directory.0.to_str().unwrap();
         // A thread joins in a window of a few instructions, which a list taken over and over meets in enough rounds.
         for round in 0..100 {
@@ -205,7 +274,7 @@ mod tests {
                     }
                     taken
                 });
-                let started = runtime.block_on(daemon.start(None, folder)).unwrap().id();
+                let started = runtime.block_on(daemon.start(None, folder, None)).unwrap().id();
                 taking.store(false, Ordering::Relaxed);
                 (started, lister.join().unwrap())
             });
@@ -230,14 +299,14 @@ mod tests {
         {
             let store = Store::open(&directory.0).unwrap();
             for agent in ["gone", "test", "gone"] {
-                store.create(agent, "/").unwrap();
+                store.create(agent, "/", None).unwrap();
             }
             store.close();
         }
         let store = Store::open(&directory.0).unwrap();
         let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
 
-        let daemon = Daemon::open(store.clone(), agents).unwrap();
+        let daemon = Daemon::open(store.clone(), agents, isolated()).unwrap();
 
         let served: Vec<u64> = (1..=3).filter(|id| daemon.thread(ThreadId(*id)).is_some()).collect();
         assert_eq!(served, [2]);
@@ -269,8 +338,8 @@ mod tests {
         let _entered = runtime.enter();
         let directory = TestDirectory::new();
         let agents = Agents::new().register("quiet", |_, _| -> Box<dyn Agent> { Box::new(Quiet) });
-        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents).unwrap();
-        let thread = runtime.block_on(daemon.start(None, directory.0.to_str().unwrap())).unwrap();
+        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated()).unwrap();
+        let thread = runtime.block_on(daemon.start(None, directory.0.to_str().unwrap(), None)).unwrap();
         // Each turn changes the thread to working and back to idle, in a window of a few instructions that lists
         // taken over and over, by several clients at once, meet in enough turns.
         const LISTERS: usize = 4;
@@ -319,12 +388,12 @@ mod tests {
         let _entered = runtime.enter();
         let directory = TestDirectory::new();
         let agents = Agents::new().register("quiet", |_, _| -> Box<dyn Agent> { Box::new(Quiet) });
-        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents).unwrap();
+        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated()).unwrap();
         const LISTERS: usize = 4;
         for round in 0..500 {
             // A new thread's summaries each differ from the last: untitled and idle, working on its first message,
             // and idle under that message's title.
-            let thread = runtime.block_on(daemon.start(None, directory.0.to_str().unwrap())).unwrap();
+            let thread = runtime.block_on(daemon.start(None, directory.0.to_str().unwrap(), None)).unwrap();
             let title = format!("message {round}");
             let (taking, listing) = (AtomicBool::new(true), Barrier::new(LISTERS + 1));
             let taken: Vec<_> = std::thread::scope(|scope| {

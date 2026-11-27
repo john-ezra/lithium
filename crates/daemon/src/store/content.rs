@@ -285,7 +285,7 @@ pub(super) mod tests {
     /// The store in `directory`, opened, and a thread it has made, to keep content for.
     fn keeping(directory: &TestDirectory) -> (Store, ThreadId) {
         let store = Store::open(&directory.0).unwrap();
-        let thread = store.create("test", "/").unwrap().thread.id;
+        let thread = store.create("test", "/", None).unwrap().thread.id;
         (store, thread)
     }
 

@@ -1,7 +1,9 @@
 //! The Null Code daemon. It serves threads to clients over a local socket, speaking `nullcode-protocol`, and
 //! answers each thread's messages through an [`Agent`].
 //!
-//! A client starts a thread by naming one of the [`Agents`] the daemon was given and a folder for it to work in.
+//! A client starts a thread by naming one of the [`Agents`] the daemon was given and a folder for it to work in, or a
+//! folder whose repository the daemon makes a new worktree of for it, with the user's own [`Git`]. A thread shows
+//! where its folder stands in Git as Git last said.
 //! Every change to a thread goes through the thread's record, which applies it, appends it to the thread's file in
 //! the [`Store`], and hands it to each connected client in the same step, so a daemon that stops comes back with
 //! every thread. Agents report their turns through a [`Turn`], so the daemon handles every agent the same way and
@@ -14,6 +16,8 @@ mod claude;
 mod codex;
 mod connection;
 mod daemon;
+mod git;
+mod head;
 mod socket;
 mod store;
 mod test_agent;
@@ -25,6 +29,7 @@ pub use child::Adapter;
 pub use claude::{ADAPTER as CLAUDE_ADAPTER, Claude, ClaudeAgent};
 pub use codex::{Codex, CodexAgent};
 pub use daemon::Agents;
+pub use git::Git;
 pub use socket::LocalSocket;
 pub use store::{Store, state_directory};
 pub use test_agent::{REPLY, TestAgent};
@@ -35,10 +40,11 @@ use std::io;
 use std::sync::Arc;
 
 /// Serves every thread in `store` whose agent is among `agents`, and every thread clients start on them, to each
-/// client that connects to `socket`, until the future is dropped, which closes the socket. The error is the failure
-/// to list the stored threads. Must be polled inside a multi-threaded Tokio runtime.
-pub async fn serve(socket: LocalSocket, store: Store, agents: Agents) -> io::Result<Infallible> {
-    let daemon = Arc::new(Daemon::open(store, agents)?);
+/// client that connects to `socket`, until the future is dropped, which closes the socket. It learns where each
+/// thread's folder stands, and makes worktrees, with `git`. The error is the failure to list the stored threads. Must
+/// be polled inside a multi-threaded Tokio runtime.
+pub async fn serve(socket: LocalSocket, store: Store, agents: Agents, git: Git) -> io::Result<Infallible> {
+    let daemon = Arc::new(Daemon::open(store, agents, git)?);
     loop {
         match socket.accept().await {
             Ok(stream) => {

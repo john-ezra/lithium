@@ -5,6 +5,9 @@
 //! threads/<id>.jsonl     each thread: a header line, then the changes that made it, one per line, only appended
 //! content/<sha256>       an image or a long output, kept once however many conversations refer to it
 //! last-thread            the highest id a thread has been given, once a thread has been deleted
+//! worktrees/<repository>/<branch>
+//!                        each Git worktree the daemon made for a thread, by its repository's name and its branch's,
+//!                        each made a folder's own name
 //! ```
 //!
 //! A thread's file is its only copy. Loading a thread replays its changes, and every later change is appended,
@@ -36,7 +39,9 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 const FORMAT: &str = "nullcode-thread";
 
 /// The version of the thread file's shape. Any change this daemon's readers would misread raises it, including a
-/// change to how the protocol writes a `ThreadEvent`, which is how the file writes each change clients see.
+/// change to how the protocol writes a `ThreadEvent`, which is how the file writes each change clients see. A member
+/// of the header that a reader of the same version can do without, as a worktree's, raises nothing: such a reader
+/// passes over what it does not know of a header.
 const VERSION: u32 = 4;
 
 /// The largest id a thread or an item may have, and so the largest a file may name. It is the largest integer a
@@ -74,6 +79,7 @@ pub struct Store(Arc<Inner>);
 
 struct Inner {
     threads: PathBuf,
+    worktrees: PathBuf,
     content: Content,
     next_thread: AtomicU64,
     /// Where the highest id given is written, and the highest written there, held while it is written.
@@ -119,6 +125,18 @@ pub(crate) struct StoredThread {
     pub journal: Journal,
 }
 
+/// A worktree the daemon made for a thread when it started, as the thread's file records it, so that the daemon knows
+/// what it made and may undo.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Worktree {
+    /// The worktree's top folder.
+    pub path: String,
+    /// The branch the daemon made for it.
+    pub branch: String,
+    /// The Git directory of the repository it is a worktree of, which all its worktrees share.
+    pub repository: String,
+}
+
 /// A thread file this daemon cannot read, and why. The file is left as it is.
 #[derive(Debug)]
 pub(crate) struct LoadError {
@@ -142,6 +160,9 @@ struct Header {
     id: ThreadId,
     agent: String,
     folder: String,
+    /// The worktree `folder` is in, if the daemon made it for the thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worktree: Option<Worktree>,
 }
 
 /// The part of a header every version shares, read first so that a file of another version is named as one.
@@ -211,6 +232,7 @@ impl Store {
         let content = Content::open(directory.join("content"), census(&threads))?;
         Ok(Self(Arc::new(Inner {
             threads,
+            worktrees: directory.join("worktrees"),
             content,
             next_thread: AtomicU64::new(next_thread),
             last_thread: (last_thread, Mutex::new(written)),
@@ -253,9 +275,14 @@ impl Store {
         thread_ids(&self.0.threads)
     }
 
-    /// Starts a new, empty thread answered by the agent registered as `agent`, working in `folder`, with an id no
-    /// thread has had.
-    pub(crate) fn create(&self, agent: &str, folder: &str) -> io::Result<StoredThread> {
+    /// Where the daemon makes the worktrees it makes for threads, which may not exist yet.
+    pub(crate) fn worktrees(&self) -> &Path {
+        &self.0.worktrees
+    }
+
+    /// Starts a new, empty thread answered by the agent registered as `agent`, working in `folder`, which is in
+    /// `worktree` if the daemon made one for it, with an id no thread has had.
+    pub(crate) fn create(&self, agent: &str, folder: &str, worktree: Option<&Worktree>) -> io::Result<StoredThread> {
         let open = self.writing()?;
         loop {
             let given = self
@@ -274,6 +301,7 @@ impl Store {
                 id,
                 agent: agent.to_owned(),
                 folder: folder.to_owned(),
+                worktree: worktree.cloned(),
             };
             // The thread is used only once its file is on disk, so it is never recorded into a file that is lost.
             let written = (&file).write_all(&encode(&header)).and_then(|()| file.sync_all());
@@ -290,7 +318,7 @@ impl Store {
             let file = ThreadFile { path, file: Arc::new(file), file_id, length: whole, whole };
             self.0.content.begin(id);
             return Ok(StoredThread {
-                thread: Thread::new(id, agent, folder),
+                thread: Thread { worktree: worktree.is_some(), ..Thread::new(id, agent, folder) },
                 next_item: 0,
                 kept: None,
                 journal: self.journal(&open, file),
@@ -333,7 +361,8 @@ impl Store {
             return Err(refuse(format!("its header names thread {}", header.id.0)));
         }
 
-        let mut thread = Thread::new(id, header.agent, header.folder);
+        let worktree = header.worktree.is_some();
+        let mut thread = Thread { worktree, ..Thread::new(id, header.agent, header.folder) };
         let mut kept = None;
         for (number, line) in (2..).zip(lines) {
             let change: Change = decode(line).map_err(|error| refuse(format!("line {number} is {error}")))?;
@@ -664,6 +693,8 @@ pub(crate) mod tests {
             ],
             waiting: Vec::new(),
             running_turn: None,
+            head: None,
+            worktree: false,
         };
         (lines.map(|line| format!("{line}\n")).concat(), thread)
     }
@@ -699,7 +730,7 @@ pub(crate) mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let (changes, thread) = one_exchange();
-        let journal = store.create("test", "/").unwrap().journal;
+        let journal = store.create("test", "/", None).unwrap().journal;
         for line in changes.lines() {
             journal.record(&serde_json::from_str(line).unwrap());
             if line.contains("turn_started") {
@@ -722,7 +753,7 @@ pub(crate) mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
 
-        let created = store.create("test", "/").unwrap();
+        let created = store.create("test", "/", None).unwrap();
         store.close();
         drop(store);
 
@@ -786,6 +817,23 @@ pub(crate) mod tests {
         store.close();
 
         assert_eq!(std::fs::read_to_string(directory.thread_file(1)).unwrap(), replacement);
+    }
+
+    /// A thread's file as daemons before worktrees wrote it, whose header has no worktree, still loads: as the thread
+    /// it was, in no worktree the daemon made. A daemon of that time reads a file with a worktree as one in none,
+    /// since it reads past what it does not know of a header, and it neither writes a header nor removes a worktree.
+    #[tokio::test]
+    async fn a_file_written_before_worktrees_loads_as_a_thread_in_no_worktree() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (changes, thread) = one_exchange();
+        let before = "{\"format\":\"nullcode-thread\",\"version\":4,\"id\":1,\"agent\":\"test\",\"folder\":\"/\"}\n";
+        std::fs::write(directory.thread_file(1), before.to_owned() + &changes).unwrap();
+
+        let loaded = store.load(ThreadId(1)).unwrap();
+
+        assert_eq!(loaded.thread, thread);
+        assert!(!loaded.thread.worktree);
     }
 
     #[test]
@@ -866,15 +914,15 @@ pub(crate) mod tests {
         let directory = TestDirectory::new();
         {
             let store = Store::open(&directory.0).unwrap();
-            assert_eq!(store.create("test", "/").unwrap().thread.id, ThreadId(1));
+            assert_eq!(store.create("test", "/", None).unwrap().thread.id, ThreadId(1));
             store.close();
         }
         std::fs::write(directory.thread_file(7), "not a thread").unwrap();
 
         let store = Store::open(&directory.0).unwrap();
 
-        assert_eq!(store.create("test", "/").unwrap().thread.id, ThreadId(8));
-        assert_eq!(store.create("test", "/").unwrap().thread.id, ThreadId(9));
+        assert_eq!(store.create("test", "/", None).unwrap().thread.id, ThreadId(8));
+        assert_eq!(store.create("test", "/", None).unwrap().thread.id, ThreadId(9));
     }
 
     /// An id read from disk is never trusted to have room after it: one bad file must not stop the daemon, and
@@ -904,7 +952,7 @@ pub(crate) mod tests {
             assert!(error.contains("largest"), "the refusal does not say why: {error}");
             assert_eq!(&std::fs::read_to_string(directory.thread_file(*id)).unwrap(), contents);
         }
-        assert_eq!(store.create("test", "/").unwrap().thread.id, ThreadId(4));
+        assert_eq!(store.create("test", "/", None).unwrap().thread.id, ThreadId(4));
     }
 
     /// A thread's file is found by its id's own name, so another spelling of the same number would be a second file
@@ -1024,7 +1072,7 @@ pub(crate) mod tests {
 
     /// A thread kept by `store` that refers to `image`, which it keeps, and the image's file.
     fn showing(directory: &TestDirectory, store: &Store, image: &[u8]) -> (ThreadId, Journal, PathBuf) {
-        let StoredThread { thread, journal, .. } = store.create("test", "/").unwrap();
+        let StoredThread { thread, journal, .. } = store.create("test", "/", None).unwrap();
         let attachment = store.keep(thread.id, "image/png", image.to_vec()).unwrap();
         let Attachment::Stored { sha256, .. } = &attachment else { panic!("the image was not stored: {attachment:?}") };
         let file = directory.0.join("content").join(sha256.to_string());
@@ -1090,12 +1138,12 @@ pub(crate) mod tests {
         let mut given = Vec::new();
         for _ in 0..2 {
             let store = Store::open(&directory.0).unwrap();
-            let StoredThread { thread, journal, .. } = store.create("test", "/").unwrap();
+            let StoredThread { thread, journal, .. } = store.create("test", "/", None).unwrap();
             given.push(thread.id.0);
             store.delete(thread.id, &journal).unwrap();
             store.close();
         }
-        given.push(Store::open(&directory.0).unwrap().create("test", "/").unwrap().thread.id.0);
+        given.push(Store::open(&directory.0).unwrap().create("test", "/", None).unwrap().thread.id.0);
 
         assert_eq!(given, [1, 2, 3]);
         assert_eq!(std::fs::read_to_string(directory.0.join("last-thread")).unwrap(), "2\n", "more than a number kept");
@@ -1149,7 +1197,7 @@ pub(crate) mod tests {
     async fn a_thread_deleted_keeps_no_content() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let StoredThread { thread, journal, .. } = store.create("test", "/").unwrap();
+        let StoredThread { thread, journal, .. } = store.create("test", "/", None).unwrap();
         store.delete(thread.id, &journal).unwrap();
 
         let refused = store.keep(thread.id, "image/png", vec![7; 1000]);
@@ -1164,7 +1212,7 @@ pub(crate) mod tests {
     async fn a_thread_whose_file_was_replaced_is_not_deleted_and_the_file_put_there_stays() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let StoredThread { thread, journal, .. } = store.create("test", "/").unwrap();
+        let StoredThread { thread, journal, .. } = store.create("test", "/", None).unwrap();
         let staged = directory.0.join("replacement");
         std::fs::write(&staged, header(1, VERSION)).unwrap();
         std::fs::rename(&staged, directory.thread_file(1)).unwrap();
@@ -1227,8 +1275,8 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&directory.0).unwrap();
         std::fs::write(directory.0.join("last-thread"), format!("{}\n", MAX_ID - 1)).unwrap();
         let store = Store::open(&directory.0).unwrap();
-        let StoredThread { thread, journal, .. } = store.create("test", "/").unwrap();
-        let refused = [(); 2].map(|()| store.create("test", "/").is_err());
+        let StoredThread { thread, journal, .. } = store.create("test", "/", None).unwrap();
+        let refused = [(); 2].map(|()| store.create("test", "/", None).is_err());
 
         store.delete(thread.id, &journal).unwrap();
         store.close();
@@ -1271,7 +1319,7 @@ pub(crate) mod tests {
         let directory = TestDirectory::new();
         let target = victim(&directory);
         let store = Store::open(&directory.0).unwrap();
-        let StoredThread { thread, journal, .. } = store.create("test", "/").unwrap();
+        let StoredThread { thread, journal, .. } = store.create("test", "/", None).unwrap();
         link(&target, &directory.0.join("last-thread.incoming"));
         let deleted = store.delete(thread.id, &journal);
         if deleted.is_ok() || std::fs::read(&target).unwrap() != b"the user's own\n" {
@@ -1281,7 +1329,7 @@ pub(crate) mod tests {
         let directory = TestDirectory::new();
         let target = victim(&directory);
         let (store, thread) = (Store::open(&directory.0).unwrap(), ThreadId(1));
-        store.create("test", "/").unwrap();
+        store.create("test", "/", None).unwrap();
         link(&target, &directory.0.join("content").join(".incoming-0"));
         let kept = store.keep(thread, "image/png", vec![7; 1000]);
         if kept.is_ok() || std::fs::read(&target).unwrap() != b"the user's own\n" {
@@ -1320,7 +1368,7 @@ pub(crate) mod tests {
         std::fs::write(directory.0.join("last-thread.incoming"), b"1").unwrap();
         let store = Store::open(&directory.0).unwrap();
         assert!(!directory.0.join("last-thread.incoming").exists(), "what was left half written is still there");
-        assert_eq!(store.create("test", "/").unwrap().thread.id, ThreadId(13));
+        assert_eq!(store.create("test", "/", None).unwrap().thread.id, ThreadId(13));
     }
 
     /// Two threads that share an image, deleted at once, take it only once neither is left, however the two
@@ -1350,7 +1398,7 @@ pub(crate) mod tests {
             let directory = TestDirectory::new();
             let store = Store::open(&directory.0).unwrap();
             let (deleted, journal, image) = showing(&directory, &store, &[7; 1000]);
-            let keeping = store.create("test", "/").unwrap().thread.id;
+            let keeping = store.create("test", "/", None).unwrap().thread.id;
 
             std::thread::scope(|scope| {
                 scope.spawn(|| store.delete(deleted, &journal).unwrap());

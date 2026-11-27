@@ -47,9 +47,9 @@ struct State {
 }
 
 struct Group {
-    /// The thread the adapter answers.
-    thread: ThreadId,
-    /// The adapter as the log names it, such as "Claude's adapter".
+    /// The thread the adapter answers, or none for a program of no thread's.
+    thread: Option<ThreadId>,
+    /// The program as the log names it, such as "Claude's adapter".
     named: &'static str,
     stage: Stage,
 }
@@ -86,13 +86,13 @@ impl Groups {
                 let left: Vec<_> = state
                     .groups
                     .iter()
-                    .filter(|(_, group)| group.thread == thread && group.stage != Stage::Ended)
+                    .filter(|(_, group)| group.thread == Some(thread) && group.stage != Stage::Ended)
                     .map(|(&leader, _)| leader)
                     .collect();
                 if left.is_empty() {
                     let child = command.process_group(0).kill_on_drop(true).spawn()?;
                     let leader = child.id().expect("a process just started is unreaped") as libc::pid_t;
-                    state.groups.insert(leader, Group { thread, named, stage: Stage::Running });
+                    state.groups.insert(leader, Group { thread: Some(thread), named, stage: Stage::Running });
                     return Ok(child);
                 }
                 left
@@ -101,6 +101,24 @@ impl Groups {
                 self.end(leader).await;
             }
         }
+    }
+
+    /// Starts `command`, named in the log as `named`, as the leader of a session of its own, and so of a process
+    /// group of its own and with no controlling terminal, for no thread, beside any number of others. It fails once
+    /// this is stopping.
+    pub(crate) fn start_session(&self, named: &'static str, command: &mut Command) -> io::Result<Child> {
+        let mut state = self.lock();
+        if state.stopping {
+            return Err(io::Error::other("the daemon is stopping"));
+        }
+        // SAFETY: the closure runs in the forked child, and setsid is safe to call there.
+        unsafe {
+            command.pre_exec(|| if libc::setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) });
+        }
+        let child = command.kill_on_drop(true).spawn()?;
+        let leader = child.id().expect("a process just started is unreaped") as libc::pid_t;
+        state.groups.insert(leader, Group { thread: None, named, stage: Stage::Running });
+        Ok(child)
     }
 
     /// Sends `signal` to every process in the group of `leader`, if the leader is unreaped.
@@ -149,8 +167,13 @@ impl Groups {
 
     /// Ends the group of every adapter `thread` has had, and returns once each has ended.
     pub(crate) async fn end_all_of(&self, thread: ThreadId) {
-        let leaders: Vec<_> =
-            self.lock().groups.iter().filter(|(_, group)| group.thread == thread).map(|(&leader, _)| leader).collect();
+        let leaders: Vec<_> = self
+            .lock()
+            .groups
+            .iter()
+            .filter(|(_, group)| group.thread == Some(thread))
+            .map(|(&leader, _)| leader)
+            .collect();
         for leader in leaders {
             self.end(leader).await;
         }

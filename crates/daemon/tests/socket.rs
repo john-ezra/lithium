@@ -536,7 +536,7 @@ async fn a_start_that_names_no_agent_starts_the_thread_on_the_first_one_register
     start_daemon(&path, agents);
     let mut client = Client::join(&path.0).await;
 
-    client.send(ClientMessage::Start { agent: None, folder: temp_folder() }).await;
+    client.send(ClientMessage::Start { agent: None, folder: temp_folder(), worktree: None }).await;
 
     match client.message().await {
         Some(DaemonMessage::Opened { thread }) => assert_eq!(thread, Thread::new(thread.id, "panics", temp_folder())),
@@ -573,10 +573,18 @@ async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connecti
 
     let mut reasons = Vec::new();
     for message in [
-        ClientMessage::Start { agent: Some("codex".to_owned()), folder: temp_folder() },
-        ClientMessage::Start { agent: Some("test".to_owned()), folder: "relative/path".to_owned() },
-        ClientMessage::Start { agent: Some("test".to_owned()), folder: "/no/such/folder/anywhere".to_owned() },
-        ClientMessage::Start { agent: Some("test".to_owned()), folder: file.to_str().unwrap().to_owned() },
+        ClientMessage::Start { agent: Some("codex".to_owned()), folder: temp_folder(), worktree: None },
+        ClientMessage::Start { agent: Some("test".to_owned()), folder: "relative/path".to_owned(), worktree: None },
+        ClientMessage::Start {
+            agent: Some("test".to_owned()),
+            folder: "/no/such/folder/anywhere".to_owned(),
+            worktree: None,
+        },
+        ClientMessage::Start {
+            agent: Some("test".to_owned()),
+            folder: file.to_str().unwrap().to_owned(),
+            worktree: None,
+        },
         ClientMessage::Open { thread: ThreadId(41) },
     ] {
         client.send(message).await;
@@ -1049,6 +1057,8 @@ fn summary(thread: &Thread, title: &str, state: ThreadState) -> ThreadSummary {
         folder: thread.folder.clone(),
         title: title.to_owned(),
         state,
+        head: None,
+        worktree: false,
     }
 }
 

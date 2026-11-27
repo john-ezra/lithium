@@ -18,7 +18,7 @@
 //! in, read every line of it and replace whatever identifies the user, the machine, or the account.
 
 use nullcode_protocol::{Answer, ClientMessage, DaemonMessage, Hello, Reply, ThreadEvent, decode, encode};
-use nullcoded::{Agents, Claude, LocalSocket, Store, serve};
+use nullcoded::{Agents, Claude, Git, LocalSocket, Store, serve};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
@@ -92,7 +92,7 @@ async fn converse(
     let socket = directory.join("nullcoded.sock");
     let store = Store::open(&directory.join("state")).map_err(|error| error.to_string())?;
     let listening = LocalSocket::bind(&socket).map_err(|error| error.to_string())?;
-    let served = tokio::spawn(serve(listening, store.clone(), agents));
+    let served = tokio::spawn(serve(listening, store.clone(), agents, Git::installed()));
     let outcome = talk(&socket, folder, prompt, interrupt).await;
     served.abort();
     store.close();
@@ -108,7 +108,7 @@ async fn talk(socket: &Path, folder: &str, prompt: &str, mut interrupt: Option<D
     let hello = lines.next_line().await.map_err(failed)?.ok_or("the daemon closed")?;
     decode::<Hello>(&hello).map_err(|error| error.to_string())?;
     writer.write_all(&encode(&Hello::current())).await.map_err(failed)?;
-    let start = ClientMessage::Start { agent: Some("claude".to_owned()), folder: folder.to_owned() };
+    let start = ClientMessage::Start { agent: Some("claude".to_owned()), folder: folder.to_owned(), worktree: None };
     writer.write_all(&encode(&start)).await.map_err(failed)?;
     let mut thread = None;
     // When to interrupt, once the first request or questions are answered.

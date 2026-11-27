@@ -202,13 +202,17 @@ fn running_out_of_descriptors_fails_only_what_needed_one_and_says_why_and_the_da
     let run = Run::start(&path, agents());
     let (refused, threads, listed) = run.block_on(async {
         let mut client = Client::join(&path.0).await;
+        // Taken up before the threads are opened, so that each read of where a thread's folder stands, which opening
+        // it starts, fails for want of a descriptor, rather than free its own for the start below to take.
+        let exhausted = Exhausted::new();
         let mut threads = Vec::new();
         for id in [closed, spawning, scripted] {
             threads.push(client.open(id).await);
         }
-        let exhausted = Exhausted::new();
 
-        client.send(ClientMessage::Start { agent: Some("test".to_owned()), folder: temp_folder() }).await;
+        client
+            .send(ClientMessage::Start { agent: Some("test".to_owned()), folder: temp_folder(), worktree: None })
+            .await;
         let refused = match client.message().await {
             Some(DaemonMessage::Refused { reason }) => reason,
             other => panic!("the start was not refused: {other:?}"),

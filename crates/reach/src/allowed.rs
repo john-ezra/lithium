@@ -1,15 +1,15 @@
 //! What Null Code's programs may reach, in one place.
 //!
-//! A path is judged by the [`rules`](Allowed::new) below, read top to bottom: the first that covers it decides it,
-//! and a path none covers is not allowed. A program may have rules of its own besides, read before these, as Claude's
-//! adapter has in `adapter.rs`; every other program is judged by these alone. Every path a call names is judged
-//! three ways, and each must be allowed: as the program wrote it, by where it really leads, and by where each link
-//! the kernel reads on the way lies. An open is judged a fourth way, by the file the kernel opened. A call that only
-//! looks at a path may also look at any directory on the way to a place a rule allows, and at nothing else there.
-//! Everything else a program can reach is judged by [`Allowed::judge`] alone: Unix sockets, and of their addresses
-//! only the daemon's own; no other program but those a program's own rules say it starts; no call only some programs
-//! make but those a program's own rules say it makes; no call the call table refuses; and nothing the observer cannot
-//! see.
+//! A path is judged by the [`rules`](Allowed::new) below, read top to bottom: the first that covers it decides it, and
+//! a path none covers is not allowed. A program may have rules of its own besides, read before these, as Claude's
+//! adapter has in `adapter.rs` and the daemon's `git` in `git.rs`; every other program is judged by these alone. Every
+//! path a call names is judged three ways, and each must be allowed: as the program wrote it, by where it really leads,
+//! and by where each link the kernel reads on the way lies. An open is judged a fourth way, by the file the kernel
+//! opened. A call that only looks at a path may also look at any directory on the way to a place a rule allows, and at
+//! nothing else there. Everything else a program can reach is judged by [`Allowed::judge`] alone: Unix sockets, and of
+//! their addresses only the daemon's own; no other program but those a program's own rules say it starts; no call only
+//! some programs make but those a program's own rules say it makes; no call the call table refuses; and nothing the
+//! observer cannot see.
 
 use crate::calls::Held;
 use crate::reach::{Address, Named, Opened, Reach, Reached};

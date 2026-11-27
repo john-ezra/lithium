@@ -688,6 +688,19 @@ fn waiting_for_a_child_is_held() {
     assert!(reached.contains(&waits), "it was not held: {reached:#?}");
 }
 
+/// Making itself the leader of a session of its own, as the daemon's `git` does as it starts, is held, so that a
+/// program whose rules do not say it does so is refused it.
+#[test]
+fn leading_a_new_session_is_held() {
+    let probed = Probed::new("setsid");
+
+    let (reached, breaches) = probed.run(&["call", &libc::SYS_setsid.to_string()]);
+
+    let leads = Reach::Held { call: "setsid", held: Held::LeadsANewSession };
+    assert!(reached.contains(&leads), "it was not held: {reached:#?}");
+    assert!(breached(&breaches, &leads), "the probe, whose rules do not say it leads a session, passed: {breaches:#?}");
+}
+
 /// A link the observer cannot read leaves where the path leads unknown, whatever the rules allow.
 #[test]
 fn a_path_through_a_link_the_observer_cannot_read_fails_the_check_as_unseen() {
