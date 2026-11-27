@@ -1823,8 +1823,8 @@ async fn an_adapter_that_fails_in_a_turn_not_yet_known_to_be_the_messages_takes_
 #[tokio::test(flavor = "multi_thread")]
 async fn an_adapter_that_stops_in_a_turn_not_yet_known_to_be_the_messages_says_why_and_keeps_its_session() {
     let failed = format!("{UNANSWERED}\n\nClaude's adapter failed: the script failed");
-    for (begun, why) in [(vec![init().to_string(), failure()], Some(failed.as_str())), (vec![init().to_string()], None)]
-    {
+    let stopped = format!("{UNANSWERED}\n\nClaude's adapter stopped before the turn finished.");
+    for (begun, why) in [(vec![init().to_string(), failure()], failed.as_str()), (vec![init().to_string()], &stopped)] {
         let given = Arc::new(Mutex::new(Vec::new()));
         let path = SocketPath::new();
         start_daemon(&path, scripted(vec![vec![begun.clone()], vec![reply("Two")]], given.clone()));
@@ -1832,9 +1832,7 @@ async fn an_adapter_that_stops_in_a_turn_not_yet_known_to_be_the_messages_says_w
         let thread = converse_settled(&path.0, &["First", "Second"]).await;
 
         let shown = conversation(&thread);
-        let (kind, said, _) = shown[1];
-        let explained = why.map_or(said.starts_with(UNANSWERED), |why| said == why);
-        assert!(kind == Failure && explained, "after {begun:?} the turn says {said:?}");
+        assert_eq!(shown[1], (Failure, why, false), "after {begun:?}");
         assert_eq!(shown[2..], [(UserMessage, "Second", false), (AssistantText, "Two", false)]);
         assert_eq!(given.lock().unwrap()[1][0], options(Some("s")), "after {begun:?}");
     }
