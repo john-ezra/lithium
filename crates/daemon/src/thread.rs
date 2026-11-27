@@ -1036,46 +1036,60 @@ mod tests {
 
     /// A message is taken only once the thread's file has it whole, and only then is anyone told it waits. One the file
     /// could not take, none of it landing or part of it, is not taken: no one is told it waits, the sender is told
-    /// why, and nothing of it reaches the file later, so a daemon that ends there without closing its store, and comes
-    /// back, takes it once when it is sent again. One the file took whole, the daemon ending before or after anyone
-    /// was told, is the thread's, and sent again after it comes back changes nothing.
+    /// why, and nothing of it reaches the file later. Whatever the daemon had done with it, it ends there, at once,
+    /// without closing its store, and comes back: one not taken, the file ending in part of its line or in none of it,
+    /// is taken once when it is sent again; one the file holds whole is the thread's, whether anyone was told of it
+    /// before the daemon ended or not, and sent again changes nothing.
     #[tokio::test]
-    async fn a_message_is_taken_only_once_the_file_has_it_whole_across_a_daemon_that_ends_without_closing() {
+    async fn a_message_is_taken_only_once_the_file_has_it_whole_across_a_daemon_that_ends_at_once_without_closing() {
         use crate::store::tests::{Fault, Faults, failing_thread};
-        for (fault, taken) in [(Fault::Refused, false), (Fault::CutShort(10), false), (Fault::Succeeds, true)] {
+        // How the daemon ended with the message: in a write that went as the fault says, or with the message whole in
+        // the file and no one told, and whether the message is then the thread's.
+        let ends = [
+            ("refused", Some(Fault::Refused), false),
+            ("cut short", Some(Fault::CutShort(10)), false),
+            ("written", Some(Fault::Succeeds), true),
+            ("written untold", None, true),
+        ];
+        for (how, fault, taken) in ends {
             let directory = TestDirectory::new();
-            let (first, after) = (SendId::new().unwrap(), SendId::new().unwrap());
-            let (sent, told, sent_after) = {
+            let first = SendId::new().unwrap();
+            // Dropped without the store's closing, as a daemon that ends leaves the file.
+            let (sent, told) = {
                 let store = Store::open(&directory.0).unwrap();
-                let faults = Faults::new(Mutex::new([fault].into()));
-                let record = Record::open(failing_thread(&directory, &store, 1, faults), unlisted());
-                let (_, mut events) = record.subscribe().unwrap();
-                let sent = record.wait("First".to_owned(), first);
-                let told = events.try_recv().is_ok();
-                let sent_after = record.wait("After".to_owned(), after);
-                // Dropped without the store's closing, as a daemon that ends leaves the file.
-                (sent, told, sent_after)
+                let faults = Faults::new(Mutex::new(fault.into_iter().collect()));
+                let stored = failing_thread(&directory, &store, 1, faults);
+                match fault {
+                    Some(_) => {
+                        let record = Record::open(stored, unlisted());
+                        let (_, mut events) = record.subscribe().unwrap();
+                        (record.wait("First".to_owned(), first), events.try_recv().is_ok())
+                    }
+                    None => {
+                        let waiting = ThreadEvent::MessageWaiting {
+                            item: ItemId(0),
+                            text: "First".to_owned(),
+                            send_id: Some(first),
+                        };
+                        let mut file = std::fs::OpenOptions::new().append(true).open(directory.thread_file(1)).unwrap();
+                        std::io::Write::write_all(&mut file, &nullcode_protocol::encode(&waiting)).unwrap();
+                        (Ok(true), false)
+                    }
+                }
             };
+            let cut_short = !std::fs::read(directory.thread_file(1)).unwrap().ends_with(b"\n");
             let store = Store::open(&directory.0).unwrap();
             let record = Record::open(store.resume(store.load(ThreadId(1)).unwrap()), unlisted());
             let again = record.wait("First".to_owned(), first);
             let waiting: Vec<_> = record.subscribe().unwrap().0.waiting.iter().map(|message| message.send_id).collect();
             let file = std::fs::read_to_string(directory.thread_file(1)).unwrap();
 
-            assert_eq!(sent.is_ok(), taken, "a message the file could not take was taken, or one it took was not");
-            assert_eq!(
-                told, taken,
-                "the thread's followers were told of a message it did not take, or not of one it did"
-            );
-            assert_eq!(sent_after, Ok(true));
-            assert_eq!(
-                again,
-                Ok(!taken),
-                "the message sent again after the daemon came back was taken twice, or not at all"
-            );
-            let order = if taken { [Some(first), Some(after)] } else { [Some(after), Some(first)] };
-            assert_eq!(waiting, order);
-            assert_eq!(file.matches(&first.to_string()).count(), 1, "{file}");
+            assert_eq!(sent.is_ok(), taken, "{how}: the message was taken otherwise than the file had it");
+            assert_eq!(told, taken && fault.is_some(), "{how}: the thread's followers were told otherwise");
+            assert_eq!(cut_short, matches!(fault, Some(Fault::CutShort(_))), "{how}: the file ends otherwise");
+            assert_eq!(again, Ok(!taken), "{how}: the message sent again was taken twice, or not at all");
+            assert_eq!(waiting, [Some(first)], "{how}");
+            assert_eq!(file.matches(&first.to_string()).count(), 1, "{how}: {file}");
         }
     }
 
