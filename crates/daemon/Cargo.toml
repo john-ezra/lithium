@@ -6,10 +6,10 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+agent-client-protocol-schema.workspace = true
 libc.workspace = true
 nullcode-protocol.workspace = true
 serde.workspace = true
-# Codex's messages are told apart before their parameters are read, which are then read once, from the line.
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }

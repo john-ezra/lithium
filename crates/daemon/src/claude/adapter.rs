@@ -4,12 +4,12 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::io;
-use std::pin::Pin;
+use std::pin::pin;
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStderr, Command};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::oneshot;
@@ -23,7 +23,49 @@ const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// The most of the end of an adapter's stderr the daemon keeps, to say why the adapter failed.
 const STDERR_KEPT: usize = 2048;
 
-type Output = Lines<BufReader<Box<dyn AsyncRead + Send + Unpin>>>;
+/// What an adapter writes, read a line at a time.
+struct Output {
+    reader: BufReader<Box<dyn AsyncRead + Send + Unpin>>,
+    /// The line being read, as much of it as has been taken from `reader`.
+    partial: Vec<u8>,
+}
+
+impl Output {
+    fn new(output: impl AsyncRead + Send + Unpin + 'static) -> Self {
+        Self { reader: BufReader::new(Box::new(output)), partial: Vec::new() }
+    }
+
+    /// The next line, without its line ending, or `None` once the output has ended. A line that is not UTF-8 is
+    /// passed over, and is an error of the kind [`io::ErrorKind::InvalidData`]. Dropped before it returns, it has lost
+    /// nothing.
+    async fn next_line(&mut self) -> io::Result<Option<String>> {
+        self.reader.read_until(b'\n', &mut self.partial).await?;
+        if self.partial.is_empty() {
+            return Ok(None);
+        }
+        let mut line = std::mem::take(&mut self.partial);
+        if line.last() == Some(&b'\n') {
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+        }
+        String::from_utf8(line)
+            .map(Some)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a line that is not UTF-8"))
+    }
+
+    /// How many lines have begun to arrive that [`next_line`](Self::next_line) has yet to return.
+    fn begun(&self) -> usize {
+        let held = self.reader.buffer();
+        let whole = held.iter().filter(|&&byte| byte == b'\n').count();
+        let unfinished = match held.last() {
+            Some(&last) => last != b'\n',
+            None => !self.partial.is_empty(),
+        };
+        whole + usize::from(unfinished)
+    }
+}
 
 /// A running adapter, such as Claude's or Codex's app-server, or a stand-in for one: lines of JSON go in, and lines
 /// of JSON come out.
@@ -167,7 +209,7 @@ impl Drop for Adapter {
         };
         drop(end);
         let input = std::mem::replace(&mut self.input.pipe, Box::new(tokio::io::sink()));
-        let mut output = std::mem::replace(&mut self.output, lines(tokio::io::empty()));
+        let mut output = std::mem::replace(&mut self.output, Output::new(tokio::io::empty()));
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 let _kept = (input, reading);
@@ -182,12 +224,8 @@ impl Drop for Adapter {
 
 /// Reads `output` to its end, dropping what it reads, and then waits for ever.
 async fn discard(output: &mut Output) {
-    let _ = tokio::io::copy_buf(output.get_mut(), &mut tokio::io::sink()).await;
+    let _ = tokio::io::copy_buf(&mut output.reader, &mut tokio::io::sink()).await;
     std::future::pending().await
-}
-
-fn lines(output: impl AsyncRead + Send + Unpin + 'static) -> Output {
-    BufReader::new(Box::new(output) as Box<_>).lines()
 }
 
 impl Adapter {
@@ -216,7 +254,7 @@ impl Adapter {
         let reading = Reading(tokio::spawn(keep_the_end(stderr, named, thread, Arc::clone(&tail))));
         Ok(Self {
             input: Input::new(input),
-            output: lines(output),
+            output: Output::new(output),
             unread: VecDeque::new(),
             process: Some(Process {
                 leader,
@@ -236,7 +274,7 @@ impl Adapter {
         input: impl AsyncWrite + Send + Unpin + 'static,
         output: impl AsyncRead + Send + Unpin + 'static,
     ) -> Self {
-        Self { input: Input::new(input), output: lines(output), unread: VecDeque::new(), process: None }
+        Self { input: Input::new(input), output: Output::new(output), unread: VecDeque::new(), process: None }
     }
 
     /// Sends `message` as one line, which is written, after the lines sent before it, while the adapter is read, or
@@ -304,12 +342,18 @@ impl Adapter {
         self.unread.pop_front();
     }
 
+    /// How many lines the adapter has begun to write that [`line`](Self::line) has yet to return: those read ahead,
+    /// each whole one the daemon has received, and the one it has received only part of, if any.
+    pub(crate) fn begun(&self) -> usize {
+        self.unread.len() + self.output.begun()
+    }
+
     /// The lines the adapter has written that [`line`](Self::line) has not yet returned, read without waiting for
     /// more, or `None` if its output has ended after them. `line` still returns each.
     pub(crate) async fn written(&mut self) -> Option<impl Iterator<Item = &str>> {
         loop {
             let ready = std::future::poll_fn(|context| {
-                Poll::Ready(match Pin::new(&mut self.output).poll_next_line(context) {
+                Poll::Ready(match pin!(self.output.next_line()).poll(context) {
                     Poll::Ready(line) => Some(line),
                     Poll::Pending => None,
                 })
@@ -405,6 +449,7 @@ impl Tail {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::pin::Pin;
     use std::task::Context;
 
     /// Sending never waits on the adapter, and never holds up reading it, though it is not reading what it is sent:
@@ -435,6 +480,38 @@ mod tests {
         assert!(cut.is_err(), "a line was read before the adapter wrote one");
         assert_eq!(read.expect("sending held up reading").unwrap().as_deref(), Some(r#"{"type":"status"}"#));
         assert_eq!(reading.await.unwrap(), sent.map(|line| format!("{line}\n")).concat());
+    }
+
+    /// Lines are read whole however they arrive and however often a read is dropped partway, without their line
+    /// endings; a line that is not UTF-8 is passed over by itself; the adapter counts the lines it has begun to
+    /// receive and not returned, the one it has only part of among them; and a last line with no ending is a line.
+    #[tokio::test]
+    async fn lines_are_read_whole_and_the_adapter_counts_those_it_has_begun_to_receive() {
+        let (daemon_input, _input) = tokio::io::duplex(64);
+        let (mut output, daemon_output) = tokio::io::duplex(64);
+        let mut adapter = Adapter::from_pipes(daemon_input, daemon_output);
+        let line = async |adapter: &mut Adapter| {
+            tokio::time::timeout(Duration::from_secs(5), adapter.line()).await.expect("a line was written")
+        };
+
+        output.write_all(b"one\r\n\xff\ntwo\nthr").await.unwrap();
+        let first = line(&mut adapter).await.unwrap();
+        let begun = adapter.begun();
+        let not_utf8 = line(&mut adapter).await.unwrap_err().kind();
+        let second = line(&mut adapter).await.unwrap();
+        let cut = tokio::time::timeout(Duration::from_millis(20), adapter.line()).await;
+        let begun_after = adapter.begun();
+        output.write_all(b"ee\nlast").await.unwrap();
+        drop(output);
+        let third = line(&mut adapter).await.unwrap();
+        let last = line(&mut adapter).await.unwrap();
+        let ended = line(&mut adapter).await.unwrap();
+
+        assert_eq!((first.as_deref(), begun, not_utf8), (Some("one"), 3, io::ErrorKind::InvalidData));
+        assert_eq!(second.as_deref(), Some("two"));
+        assert!(cut.is_err(), "a line was read before it was whole");
+        assert_eq!(begun_after, 1);
+        assert_eq!((third.as_deref(), last.as_deref(), ended), (Some("three"), Some("last"), None));
     }
 
     /// Writing out fails once the adapter has stopped reading, so that a message is known not to have been written whole.

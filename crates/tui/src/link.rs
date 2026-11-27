@@ -157,17 +157,9 @@ async fn transmit(mut writer: OwnedWriteHalf, mut queue: mpsc::UnboundedReceiver
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::TestDirectory;
     use std::io::Read;
     use std::os::unix::fs::DirBuilderExt;
-
-    /// A directory of its own for one test, removed when dropped.
-    struct TestDirectory(std::path::PathBuf);
-
-    impl Drop for TestDirectory {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     /// Whoever serves the socket reads every message, so only a daemon of this user's own account may.
     #[test]

@@ -19,7 +19,7 @@ pub fn cut_end(app: &App, text: &str, room: usize) -> String {
     let Some(beside) = room.checked_sub(1) else {
         return String::new();
     };
-    let starts = text.char_indices().skip(1).map(|(at, _)| &text[..at]);
+    let starts = cuts(app, text).map(|at| &text[..at]);
     format!("{}…", longest(app, starts, beside).trim_end())
 }
 
@@ -33,11 +33,30 @@ pub fn cut_start(app: &App, text: &str, room: usize) -> String {
     let Some(beside) = room.checked_sub(1) else {
         return String::new();
     };
-    let ends = text.char_indices().rev().map(|(at, _)| &text[at..]);
+    let ends = cuts(app, text).rev().map(|at| &text[at..]);
     format!("…{}", longest(app, ends, beside))
 }
 
-/// The longest of `pieces`, each a character longer than the last, that fits in `room` of `app`'s columns.
+/// The fewest columns of `app` that `text` shows in, cut at its end: its first character, with whatever belongs to
+/// it, and the ellipsis; or the whole of it, if that is no wider.
+pub fn least(app: &App, text: &str) -> usize {
+    let whole = columns(app, text);
+    cuts(app, text).next().map_or(whole, |at| whole.min(columns(app, &text[..at]) + 1))
+}
+
+/// Where `text` may be cut: before each of its characters, but the first, that takes a column of `app`'s of its
+/// own. One that takes none, such as a combining mark, a variation selector, or a joiner, belongs with the character
+/// before it, and parted from it would attach to whatever came before it instead, which it can make wider.
+fn cuts<'a>(app: &'a App, text: &'a str) -> impl DoubleEndedIterator<Item = usize> + 'a {
+    text.char_indices().filter(|&(at, char)| at > 0 && own_column(app, char)).map(|(at, _)| at)
+}
+
+/// Whether `char` takes a column of `app`'s of its own.
+fn own_column(app: &App, char: char) -> bool {
+    columns(app, char.encode_utf8(&mut [0; 4])) > 0
+}
+
+/// The longest of `pieces`, each longer than the last, that fits in `room` of `app`'s columns.
 fn longest<'a>(app: &App, pieces: impl Iterator<Item = &'a str>, room: usize) -> &'a str {
     pieces.take_while(|piece| columns(app, piece) <= room).last().unwrap_or_default()
 }
@@ -74,9 +93,14 @@ fn as_left(line: &str) -> String {
 }
 
 /// `text`, from outside, as one printable line, for what shows a name or a title in a row of its own: as
-/// [`printable`] leaves it, each line break a space.
-pub fn one_line(text: &str) -> String {
-    printable(text).replace('\n', " ")
+/// [`printable`] leaves it, in its words, each parted from the next by one space, whatever white space or line
+/// breaks parted them, with nothing before the first or after the last. A word starts with a character that takes a
+/// column of its own: what comes before that, such as a combining mark or a variation selector, has nothing of its
+/// own to attach to, and would attach to whatever shows before the word, which it can make wider than it measures.
+pub fn one_line(app: &App, text: &str) -> String {
+    let printable = printable(text);
+    let words = printable.split_whitespace().map(|word| word.trim_start_matches(|char| !own_column(app, char)));
+    words.filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 /// `folder` as the user knows it: the home directory, `home`, as `~`.
@@ -113,10 +137,11 @@ pub fn wrapped(app: &App, text: &str, room: usize) -> Vec<String> {
                 }
                 let mut rest = piece;
                 while columns(app, rest) > room {
-                    let filled = longest(app, rest.char_indices().skip(1).map(|(at, _)| &rest[..at]), room);
-                    // A character wider than the line goes on a line of its own, where the row clips it.
+                    let filled = longest(app, cuts(app, rest).map(|at| &rest[..at]), room);
+                    // A character wider than the line goes on a line of its own, with what belongs to it, where the
+                    // row clips it.
                     let filled =
-                        if filled.is_empty() { &rest[..rest.chars().next().map_or(0, char::len_utf8)] } else { filled };
+                        if filled.is_empty() { &rest[..cuts(app, rest).next().unwrap_or(rest.len())] } else { filled };
                     lines.push(filled.to_owned());
                     rest = &rest[filled.len()..];
                 }
@@ -170,6 +195,50 @@ mod tests {
         for room in 0..40 {
             assert!(columns(&app, &cut_end(&app, "Fix the flaky test", room)) <= room);
             assert!(columns(&app, &cut_start(&app, "/home/someone/projects/nullcode", room)) <= room);
+        }
+    }
+
+    /// A name or a title from outside shows as one line of its words, parted by one space each, whatever parted
+    /// them, with nothing before or after them, and none of them starting with what attaches to a character before.
+    #[test]
+    fn a_text_from_outside_is_one_line_of_its_words_each_starting_with_a_character_of_its_own() {
+        let app = TestApp::new(80, 24);
+        let cases = [
+            ("Fix the flaky test", "Fix the flaky test"),
+            ("foo\n", "foo"),
+            ("\nfoo", "foo"),
+            ("foo\n\n\nbar", "foo bar"),
+            ("\n \tfoo \r\n bar  \n", "foo bar"),
+            ("\x07", ""),
+            ("\x1b[31m\x1b[0m", ""),
+            ("\u{FE0F}x", "x"),
+            ("a \u{0301}b \u{200D}c", "a b c"),
+            ("a \u{FE0F} b", "a b"),
+            ("caf\u{0065}\u{0301} \u{2764}\u{FE0F}", "caf\u{0065}\u{0301} \u{2764}\u{FE0F}"),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(one_line(&app, text), expected, "{text:?}");
+        }
+    }
+
+    /// A character that takes no column of its own, such as a variation selector, stays with the one before it when
+    /// a text is cut, so that it never follows the ellipsis, where it would widen it.
+    #[test]
+    fn a_cut_never_parts_a_character_from_what_belongs_to_it() {
+        let app = TestApp::new(80, 24);
+
+        assert_eq!(cut_start(&app, "ab\u{FE0F}cd", 3), "…cd");
+        assert_eq!(cut_end(&app, "\u{2764}\u{FE0F}abc", 3), "\u{2764}\u{FE0F}…");
+        assert_eq!(least(&app, "修复套接字"), 3);
+        assert_eq!(least(&app, "x"), 1);
+        assert_eq!(least(&app, "\u{2764}\u{FE0F}abc"), 3);
+        for text in
+            ["ab\u{FE0F}cd\u{FE0F}ef", "e\u{0301}e\u{0301}e\u{0301}e\u{0301}", "\u{2764}\u{FE0F}\u{2764}\u{FE0F}x"]
+        {
+            for room in 0..12 {
+                assert!(columns(&app, &cut_end(&app, text, room)) <= room, "{text:?} {room}");
+                assert!(columns(&app, &cut_start(&app, text, room)) <= room, "{text:?} {room}");
+            }
         }
     }
 
