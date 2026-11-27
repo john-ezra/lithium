@@ -7,8 +7,8 @@ mod client;
 use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Thinking, ToolCall, UserMessage};
 use client::{Client, Run, SocketPath, temp_folder};
 use nullcode_protocol::{
-    Answer, Attachment, ClientMessage, Heard, ItemId, ItemKind, ItemState, Limit, Limits, Request, Settings, Thread,
-    Used, Window,
+    Answer, Attachment, ClientMessage, Heard, ItemId, ItemKind, ItemState, Limit, Limits, Request, Setting, Settings,
+    Thread, Used, Window,
 };
 use nullcoded::{Adapter, Agents, Codex};
 use serde::Deserialize;
@@ -1402,7 +1402,7 @@ fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_th
             (AssistantText, "note.txt", false),
         ]
     );
-    let settings = Settings { model: Some("gpt-6.2-sol".to_owned()), mode: Some("untrusted, read-only".to_owned()) };
+    let settings = Settings { model: Setting::new("gpt-6.2-sol"), mode: Setting::new("untrusted, read-only") };
     assert_eq!((&before.settings, &after.settings), (&settings, &settings));
     let week = Window { minutes: NonZeroU32::new(7 * 24 * 60).unwrap(), models: None };
     let weekly = Limit::new(week, Used::of_percent(0.0), Some(1_767_830_400)).unwrap();

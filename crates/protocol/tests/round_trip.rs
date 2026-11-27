@@ -1,7 +1,7 @@
 use nullcode_protocol::{
     Answer, Attachment, Choice, ClientMessage, ContentHash, DaemonMessage, Head, Heard, Hello, Item, ItemId, ItemKind,
-    ItemState, Limit, Limits, Models, NewWorktree, Question, Questions, Reply, Request, Settings, Thread, ThreadEvent,
-    ThreadId, ThreadState, ThreadSummary, Used, WaitingMessage, Window, decode, encode,
+    ItemState, Limit, Limits, Models, NewWorktree, Question, Questions, Reply, Request, Setting, Settings, Thread,
+    ThreadEvent, ThreadId, ThreadState, ThreadSummary, Used, WaitingMessage, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -42,7 +42,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         Question { header: String::new(), text: text.clone(), choices: vec![choice.clone(), choice], several: true },
     ];
     let replies = vec![Reply::Wrote(text.clone()), Reply::Chose(vec![0, 1])];
-    let settings = Settings { model: Some(text.clone()), mode: Some(text.clone()) };
+    let settings = Settings { model: Setting::new(text.clone()), mode: Setting::new(text.clone()) };
     let window = |minutes, models| Window { minutes: NonZeroU32::new(minutes).unwrap(), models };
     let heard = |window, used: Option<u8>, resets| Heard {
         limit: Limit::new(window, used.map(|used| Used::try_from(used).unwrap()), resets).unwrap(),
@@ -186,6 +186,16 @@ fn a_limit_is_read_only_when_it_says_a_use_or_a_reset_and_only_by_a_window_of_nu
 
 /// A use is said in whole percent, which is 100 only once all of the window is used, and a number that is no use of
 /// a window is not said, from whichever provider it comes.
+/// A setting that is only white space says nothing, so it is read as one not said, as a thread's file written before
+/// that was held may hold it.
+#[test]
+fn a_blank_setting_is_read_as_one_not_said() {
+    let read = |line: &str| decode::<Settings>(line).unwrap();
+
+    assert_eq!(read(r#"{"model":" \n\t","mode":"plan"}"#), Settings { model: None, mode: Setting::new("plan") });
+    assert_eq!(read(r#"{"model":"model one","mode":""}"#), Settings { model: Setting::new("model one"), mode: None });
+}
+
 #[test]
 fn a_use_is_a_whole_percentage_that_is_all_of_the_window_only_once_it_is() {
     let said: Vec<Option<u8>> = [0.0, 0.4, 76.5, 99.4, 99.6, 100.0, 140.0, -1.0, f64::NAN, f64::INFINITY]

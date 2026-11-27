@@ -6,7 +6,7 @@ use super::protocol::{
     RateLimitSnapshot, RateLimitWindow, RequestId, SandboxKind, ThreadItem, ThreadResponse, ToolStatus, Turn,
     TurnStatus,
 };
-use nullcode_protocol::{ItemKind, Limit, Settings, Used, Window};
+use nullcode_protocol::{ItemKind, Limit, Setting, Settings, Used, Window};
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 
@@ -57,7 +57,7 @@ pub fn settings(loaded: &ThreadResponse) -> Settings {
         SandboxKind::Other => None,
     });
     let mode: Vec<&str> = policy.into_iter().chain(sandbox).collect();
-    Settings { model: loaded.model.clone(), mode: (!mode.is_empty()).then(|| mode.join(", ")) }
+    Settings { model: loaded.model.clone().and_then(Setting::new), mode: Setting::new(mode.join(", ")) }
 }
 
 /// The windows `snapshot` tells of, each by its length, if they are of Codex's own limit. Those of the other limits a
@@ -344,8 +344,8 @@ mod tests {
             settings(&serde_json::from_value::<ThreadResponse>(answer).unwrap())
         };
         let said = |model: Option<&str>, mode: Option<&str>| Settings {
-            model: model.map(str::to_owned),
-            mode: mode.map(str::to_owned),
+            model: model.and_then(Setting::new),
+            mode: mode.and_then(Setting::new),
         };
 
         let modes = [
@@ -356,6 +356,7 @@ mod tests {
             mode(json!({"approvalPolicy": "sometimes", "sandbox": {"type": "readOnly"}})),
             mode(json!({"approvalPolicy": "never", "sandbox": {"type": "somewhere"}})),
             mode(json!({"model": "model two", "approvalPolicy": 7, "sandbox": "open"})),
+            mode(json!({"model": " ", "approvalPolicy": "never"})),
         ];
 
         assert_eq!(
@@ -368,6 +369,7 @@ mod tests {
                 said(None, Some("read-only")),
                 said(None, Some("never")),
                 said(Some("model two"), None),
+                said(None, Some("never")),
             ]
         );
     }

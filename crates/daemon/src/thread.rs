@@ -665,7 +665,7 @@ mod tests {
     use crate::agent::TurnFuture;
     use crate::store::tests::TestDirectory;
     use crate::store::{Store, Worktree};
-    use nullcode_protocol::{Limit, Used, Window};
+    use nullcode_protocol::{Limit, Setting, Used, Window};
 
     /// A listing no one follows.
     fn unlisted() -> Listing {
@@ -1714,7 +1714,7 @@ mod tests {
     }
 
     fn settings(model: &str, mode: &str) -> Settings {
-        Settings { model: Some(model.to_owned()), mode: Some(mode.to_owned()) }
+        Settings { model: Setting::new(model), mode: Setting::new(mode) }
     }
 
     fn window(minutes: u32) -> Window {
@@ -1736,7 +1736,7 @@ mod tests {
         let said = vec![
             (settings("model one", "default"), Vec::new()),
             (settings("model one", "default"), Vec::new()),
-            (Settings { model: None, mode: Some("plan".to_owned()) }, Vec::new()),
+            (Settings { model: None, mode: Setting::new("plan") }, Vec::new()),
             (Settings::default(), Vec::new()),
         ];
         let thread = saying(&store, &Account::new(false), said);

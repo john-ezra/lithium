@@ -6,7 +6,7 @@
 //! version Null Code was built with would fail to read whole. So they are read here with types of this module's own,
 //! which read only what Null Code uses and pass over the rest, a part at a time.
 
-use nullcode_protocol::{ItemKind, Settings};
+use nullcode_protocol::{ItemKind, Setting, Settings};
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
@@ -331,7 +331,7 @@ pub(crate) fn opened(result: &RawValue) -> Option<String> {
 
 /// What the result of `session/new`, `session/resume`, or `session/load` says the session runs on, in the thread's
 /// words: the model, as the value of the option of the model's category, and the mode, by the name Antigravity gives
-/// it, or else, if it gives none or an empty one, its id. Each is there only if Antigravity says it in a way Null Code
+/// it, or else, if it gives none or a blank one, its id. Each is there only if Antigravity says it in a way Null Code
 /// can read.
 pub(crate) fn settings(result: &RawValue) -> Settings {
     let Ok(answer) = serde_json::from_str::<SessionAnswer>(result.get()) else { return Settings::default() };
@@ -343,16 +343,14 @@ pub(crate) fn settings(result: &RawValue) -> Settings {
         }
         _ => None,
     });
-    let mode = answer.modes.map(|ModeState { current_mode_id, available_modes }| {
-        let named = available_modes.into_iter().flat_map(|modes| modes.0).find_map(|mode| match mode {
-            Maybe::Expected(ModeInfo { id, name: Some(name) }) if id == current_mode_id && !name.trim().is_empty() => {
-                Some(name)
-            }
+    let mode = answer.modes.and_then(|ModeState { current_mode_id, available_modes }| {
+        let current = available_modes.into_iter().flat_map(|modes| modes.0).find_map(|mode| match mode {
+            Maybe::Expected(ModeInfo { id, name }) if id == current_mode_id => Some(name),
             _ => None,
         });
-        named.map_or(current_mode_id, |name| name.to_lowercase())
+        current.flatten().and_then(|name| Setting::new(name.to_lowercase())).or_else(|| Setting::new(current_mode_id))
     });
-    Settings { model, mode }
+    Settings { model: model.and_then(Setting::new), mode }
 }
 
 /// Why a turn ended, when Antigravity gives a reason Null Code does not know, or none.
@@ -665,6 +663,7 @@ mod tests {
             json!({"modes": mode("blank")}),
             json!({"modes": mode("unlisted")}),
             json!({"modes": {"availableModes": []}, "configOptions": model(json!("model two"))}),
+            json!({"modes": {"currentModeId": " ", "availableModes": []}, "configOptions": model(json!("\n"))}),
             json!({"sessionId": "only"}),
             json!("no answer"),
         ];
@@ -672,8 +671,8 @@ mod tests {
         let settings: Vec<_> = answers.iter().map(|answer| settings(&raw(answer))).collect();
 
         let said = |model: Option<&str>, mode: Option<&str>| Settings {
-            model: model.map(str::to_owned),
-            mode: mode.map(str::to_owned),
+            model: model.and_then(Setting::new),
+            mode: mode.and_then(Setting::new),
         };
         assert_eq!(
             settings,
@@ -683,6 +682,7 @@ mod tests {
                 said(None, Some("blank")),
                 said(None, Some("unlisted")),
                 said(Some("model two"), None),
+                said(None, None),
                 said(None, None),
                 said(None, None),
             ]

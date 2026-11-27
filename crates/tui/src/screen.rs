@@ -15,7 +15,7 @@ use crate::link::{Disconnected, Reconnected};
 use crate::list::{Chosen, List, branch_shown, state_word};
 use crate::page;
 use crate::worktree::Choice;
-use nullcode_protocol::{ClientMessage, DaemonMessage, Reply, Thread, ThreadEvent, ThreadId};
+use nullcode_protocol::{ClientMessage, DaemonMessage, Reply, Setting, Thread, ThreadEvent, ThreadId};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -674,7 +674,7 @@ impl Screen {
         let Shown::Thread(conversation) = &self.shown else { return None };
         let conversation = conversation.borrow();
         let thread = conversation.thread();
-        let shown = |part: &Option<String>| {
+        let shown = |part: &Option<Setting>| {
             part.as_deref().map(|part| cut_end(app, &one_line(app, part), SETTING_MOST)).unwrap_or_default()
         };
         let (model, mode) = (shown(&thread.settings.model), shown(&thread.settings.mode));
@@ -2977,7 +2977,7 @@ mod tests {
     }
 
     fn claude_settings() -> Settings {
-        Settings { model: Some("claude-fable-5-2".to_owned()), mode: Some("accept edits".to_owned()) }
+        Settings { model: Setting::new("claude-fable-5-2"), mode: Setting::new("accept edits") }
     }
 
     const WEEK: u32 = 7 * 24 * 60;
@@ -3108,10 +3108,10 @@ mod tests {
     #[test]
     fn the_session_row_gives_way_in_one_order_and_nothing_it_gave_up_comes_back() {
         let long = Settings {
-            model: Some("us.anthropic.claude-opus-4-5-20251101-v1:0".to_owned()),
-            mode: Some("on-request, workspace-write, network".to_owned()),
+            model: Setting::new("us.anthropic.claude-opus-4-5-20251101-v1:0"),
+            mode: Setting::new("on-request, workspace-write, network"),
         };
-        let mode_only = Settings { model: None, mode: Some("accept edits".to_owned()) };
+        let mode_only = Settings { model: None, mode: Setting::new("accept edits") };
         let three = || {
             let windows = vec![
                 heard(300, 40, 2 * 3600),

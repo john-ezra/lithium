@@ -60,6 +60,7 @@ pub use log::log_panics_by_place_only;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::num::NonZeroU32;
+use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
 pub const PROTOCOL_VERSION: u32 = 12;
@@ -374,12 +375,48 @@ pub struct Thread {
 /// What a thread's agent runs on, as its provider's own program last said, which is never what Null Code asked it to
 /// run on: each part is there only once the program has said it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SettingsSaid")]
 pub struct Settings {
     /// The model, as the provider names it, such as `gpt-6.2-sol`.
-    pub model: Option<String>,
+    pub model: Option<Setting>,
     /// The permission mode, which says what the agent may do without asking, in words for the user, such as
     /// `default` or `accept edits`.
-    pub mode: Option<String>,
+    pub mode: Option<Setting>,
+}
+
+/// [`Settings`] as a line gives them, before each is known to say anything.
+#[derive(Deserialize)]
+struct SettingsSaid {
+    model: Option<String>,
+    mode: Option<String>,
+}
+
+impl From<SettingsSaid> for Settings {
+    fn from(SettingsSaid { model, mode }: SettingsSaid) -> Self {
+        Self { model: model.and_then(Setting::new), mode: mode.and_then(Setting::new) }
+    }
+}
+
+/// One of a thread's [`Settings`], which is never blank: a setting of nothing but white space says nothing, so it is
+/// not a setting, and does not take the place of one that is known.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct Setting(String);
+
+impl Setting {
+    /// `said`, unless it is blank.
+    pub fn new(said: impl Into<String>) -> Option<Self> {
+        let said = said.into();
+        (!said.trim().is_empty()).then_some(Self(said))
+    }
+}
+
+impl Deref for Setting {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
 }
 
 /// What a provider said of the user's usage limits on its account. They are the account's, so every thread of the

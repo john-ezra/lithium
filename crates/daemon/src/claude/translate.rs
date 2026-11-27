@@ -2,7 +2,7 @@
 //! changes to a turn they stand for. It depends on nothing but the lines, so a recorded session replays exactly.
 
 use nullcode_protocol::{
-    Choice, DecodeError, ItemKind, Limit, Models, Question, Reply, Settings, Used, Window, decode,
+    Choice, DecodeError, ItemKind, Limit, Models, Question, Reply, Setting, Settings, Used, Window, decode,
 };
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
@@ -536,8 +536,12 @@ impl Translator {
                 if let Some(session) = session_id {
                     steps.push(Step::Session(session));
                 }
-                if model.is_some() || permission_mode.is_some() {
-                    steps.push(Step::Settings(Settings { model, mode: permission_mode.map(mode_words) }));
+                let settings = Settings {
+                    model: model.and_then(Setting::new),
+                    mode: permission_mode.map(mode_words).and_then(Setting::new),
+                };
+                if settings != Settings::default() {
+                    steps.push(Step::Settings(settings));
                 }
                 if let Err(why) = followed(claude_code_version.as_deref()) {
                     steps.push(Step::Unfollowable(why));
@@ -545,7 +549,9 @@ impl Translator {
             }
             // As when Claude leaves plan mode in the middle of a turn.
             Message::System { subtype, permission_mode: Some(mode), .. } if subtype == "status" => {
-                steps.push(Step::Settings(Settings { model: None, mode: Some(mode_words(mode)) }));
+                if let Some(mode) = Setting::new(mode_words(mode)) {
+                    steps.push(Step::Settings(Settings { model: None, mode: Some(mode) }));
+                }
             }
             Message::StreamEvent { event, parent_tool_use_id: None } => self.stream(event, &mut steps),
             Message::Assistant { message, parent_tool_use_id: None } => self.whole(message, &mut steps),
@@ -1446,12 +1452,15 @@ mod tests {
             init(Some("model two"), Some("somethingNew")),
             init(Some("model three"), None),
             init(None, None),
+            init(Some(""), Some(" \n")),
+            init(Some("\t"), Some("plan")),
             json!({"type": "system", "subtype": "status", "status": "requesting", "permissionMode": "plan"}),
             json!({"type": "system", "subtype": "status", "status": "requesting"}),
+            json!({"type": "system", "subtype": "status", "status": "requesting", "permissionMode": ""}),
         ]);
 
         let said = |model: Option<&str>, mode: Option<&str>| {
-            Step::Settings(Settings { model: model.map(str::to_owned), mode: mode.map(str::to_owned) })
+            Step::Settings(Settings { model: model.and_then(Setting::new), mode: mode.and_then(Setting::new) })
         };
         assert_eq!(
             steps,
@@ -1461,6 +1470,7 @@ mod tests {
                 said(Some("model two"), Some("don't ask")),
                 said(Some("model two"), Some("somethingNew")),
                 said(Some("model three"), None),
+                said(None, Some("plan")),
                 said(None, Some("plan")),
             ]
         );
