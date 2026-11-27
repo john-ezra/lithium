@@ -1190,7 +1190,8 @@ mod tests {
             programs: vec![program.clone(), program.clone()],
         };
         let git = Git { daemon: program.clone(), git: program.clone(), programs, settings: "/srv/settings".into() };
-        let shell = Shell { daemon: program.clone(), shell: program.clone() };
+        // A program of its own, as the stand-in for the user's shell is, whose rules are its own and not the daemon's.
+        let shell = Shell { daemon: program.clone(), shell: std::fs::canonicalize("/bin/sh").unwrap() };
         let daemon_runs = DaemonRuns { bin: "/srv/bin".into(), path: "/srv/bin".into(), git, shell };
 
         let allowed = allowed(&places, &daemon_runs, None).unwrap();
