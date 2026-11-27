@@ -525,18 +525,22 @@ fn runs_a_terminal(daemon: &Daemon, places: &Places, thread: ThreadId) -> bool {
     })
 }
 
-/// A daemon that restarts while its thread's terminal shows ends the terminal, and comes back without it: the
-/// interface keeps what the terminal last drew, says it ended while disconnected, takes nothing typed, and starts no
-/// shell of its own accord.
+/// A daemon that restarts while the link to a thread's terminal shown is down ends the terminal, and comes back
+/// without it: the interface keeps what the terminal last drew, says it ended while disconnected, takes nothing typed,
+/// and starts no shell of its own accord. The link is cut first, so that the interface is not told of the end while
+/// it is up, as a daemon that stops with its connections still open may tell it.
 #[test]
 fn a_terminal_shown_as_its_daemon_restarts_keeps_what_it_drew_and_starts_no_shell() {
     let places = Places::new();
     let daemon = Daemon::start(&places);
-    let interface = showing_a_terminal(&places, places.socket());
+    let mut relay = Relay::new(&places);
+    let interface = showing_a_terminal(&places, relay.path.clone());
 
-    daemon.stop();
+    relay.cut();
     interface.once("the link down", |frame| rows(frame)[0].contains("reconnecting"));
+    daemon.stop();
     let daemon = Daemon::start(&places);
+    relay.mend();
     let ended = interface.once("the terminal ended", |frame| rows(frame)[0].contains("ended while disconnected"));
     interface.app.type_text("echo typed.");
     interface.app.press("enter");
