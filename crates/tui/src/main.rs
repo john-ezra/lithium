@@ -1,3 +1,4 @@
+mod catch_up;
 mod conversation;
 mod fit;
 mod link;

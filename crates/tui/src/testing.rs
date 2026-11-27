@@ -65,9 +65,27 @@ pub(crate) fn starting(width: u16, height: u16, start: Start) -> (TestApp, Rc<Re
     let sent = Rc::new(RefCell::new(Vec::new()));
     build(&app, start, Some("/home/someone".to_owned()), {
         let sent = sent.clone();
-        move |message| sent.borrow_mut().push(message)
+        move |message| {
+            let taken = LINK_TAKES.get();
+            if taken {
+                sent.borrow_mut().push(message);
+            }
+            taken
+        }
     });
     (app, sent)
+}
+
+thread_local! {
+    /// Whether the screens of this test's thread are handed a connection that takes what they send, as one that has
+    /// not ended does.
+    static LINK_TAKES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Has the screens of this test's thread hand what they send to a connection that takes it if `takes`, and else to
+/// one that has ended, which takes nothing and keeps no record of it.
+pub(crate) fn link_takes(takes: bool) {
+    LINK_TAKES.set(takes);
 }
 
 /// The frame once the screen has drawn everything it was sent and stopped moving.
@@ -84,7 +102,7 @@ pub(crate) fn settled(app: &TestApp) -> String {
 
 /// The link's word that its connection to the daemon ended, and that it is bringing the link back.
 pub(crate) fn dropped() -> Disconnected {
-    Disconnected { reason: "the daemon closed the connection".to_owned(), retrying: true }
+    Disconnected { reason: "the daemon closed the connection".to_owned(), retrying: true, unsent: Vec::new() }
 }
 
 pub(crate) fn event(event: ThreadEvent) -> DaemonMessage {

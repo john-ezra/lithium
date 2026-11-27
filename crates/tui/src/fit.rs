@@ -114,14 +114,15 @@ pub fn folder_as_shown(folder: &str, home: Option<&str>) -> String {
     }
 }
 
-/// `text` in lines of at most `room` columns: broken where it breaks, and else between words or after a slash in
-/// one, as a path reads best, a piece too long for a line in pieces that fill it.
+/// `text` in lines of at most `room` columns: as [`printable`] leaves it, so that it is measured as it shows, broken
+/// where it breaks, and else between words or after a slash in one, as a path reads best, a piece too long for a line
+/// in pieces that fill it.
 pub fn wrapped(app: &App, text: &str, room: usize) -> Vec<String> {
     if room == 0 {
         return Vec::new();
     }
     let mut lines = Vec::new();
-    for paragraph in text.split('\n') {
+    for paragraph in printable(text).split('\n') {
         let mut line = String::new();
         for word in paragraph.split(' ').filter(|word| !word.is_empty()) {
             let mut space = if line.is_empty() { "" } else { " " };
@@ -293,6 +294,7 @@ mod tests {
         assert_eq!(wrapped(&app, request, 25), ["? Write /home/someone/", "project/notes.txt"]);
         assert_eq!(wrapped(&app, "abcdefghij", 4), ["abcd", "efgh", "ij"]);
         assert_eq!(wrapped(&app, "修复套接字", 4), ["修复", "套接", "字"]);
+        assert_eq!(wrapped(&app, "a\tb \x1b]0;payload\x07c\r\nd", 20), ["a b c", "d"]);
         assert_eq!(wrapped_within(&app, reason, 28, 1), ["Cannot open it: this daemon…"]);
         assert_eq!(wrapped_within(&app, reason, 28, 5), wrapped(&app, reason, 28));
         assert!(wrapped_within(&app, reason, 28, 0).is_empty());

@@ -8,8 +8,8 @@
 pub struct Wants {
     /// The request that asks, pinned above the message box.
     pub request: Option<Request>,
-    /// What the page says of the daemon, under the bar: why the link to it is down, why it does not yet follow the
-    /// thread shown, and why it would not start the new thread shown.
+    /// What the page says of the daemon, under the bar: why the link to it is down, or that it does not yet follow
+    /// the thread shown; and what is in the message box that was not sent, or was given back, and why.
     pub refusal: u16,
     /// Whether other threads ask, which the notice above the message box says.
     pub notice: bool,

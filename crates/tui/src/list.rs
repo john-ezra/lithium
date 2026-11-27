@@ -122,9 +122,10 @@ impl List {
         self.refusal = None;
     }
 
-    /// Says, until the next key, why the daemon would not open the thread chosen.
-    pub fn refuse(&mut self, reason: &str) {
-        self.refusal = Some(format!("Cannot open it: {reason}"));
+    /// Says, until the next key, why the daemon would not open the thread chosen: `reason`, from outside, cleaned as
+    /// a name is, so that nothing in it reaches past it.
+    pub fn refuse(&mut self, app: &App, reason: &str) {
+        self.refusal = Some(format!("Cannot open it: {}", one_line(app, reason)));
     }
 
     /// Acts on `key`, and says what the user chose by it, if anything. `here` is the folder and agent of the thread

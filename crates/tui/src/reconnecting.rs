@@ -6,9 +6,9 @@ use crate::link::{LONGEST_WAIT, Link};
 use crate::screen::Start;
 use crate::testing::{TestDirectory, rows, settled};
 use nullcode_protocol::{
-    ClientMessage, DaemonMessage, Hello, PROTOCOL_VERSION, Thread, ThreadEvent, ThreadId, decode, encode,
+    ClientMessage, DaemonMessage, Hello, ItemKind, PROTOCOL_VERSION, Thread, ThreadEvent, ThreadId, decode, encode,
 };
-use nullcoded::{Agents, LocalSocket, Store, TestAgent, serve};
+use nullcoded::{Agent, Agents, FromUser, LocalSocket, Store, TestAgent, Turn, TurnFuture, serve};
 use opentui::testing::TestApp;
 use std::convert::Infallible;
 use std::io;
@@ -62,6 +62,21 @@ impl Places {
     }
 }
 
+/// An agent that begins its reply as the test agent does and then waits, however long, until it is interrupted or its
+/// daemon stops: a turn that is still running whenever a test stops the daemon, however slow the machine.
+struct Stalls;
+
+impl Agent for Stalls {
+    fn run_turn<'a>(&'a mut self, _start: nullcoded::Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        Box::pin(async move {
+            let reply = turn.start_item(ItemKind::AssistantText, "");
+            turn.append(&reply, &format!("{REPLY_STARTS} agent that stalls, "));
+            while !matches!(turn.from_user().await, FromUser::Interrupt) {}
+            Ok(())
+        })
+    }
+}
+
 /// A daemon serving the test agent at the places' socket, in a runtime of its own, so that stopping it ends
 /// everything it started, its connections among them, as the end of its process would.
 struct Daemon {
@@ -72,10 +87,15 @@ struct Daemon {
 
 impl Daemon {
     fn start(places: &Places) -> Self {
+        Self::of(places, || Box::new(TestAgent::new(PIECE)))
+    }
+
+    /// A daemon whose test agent is the one `agent` makes.
+    fn of(places: &Places, agent: fn() -> Box<dyn Agent>) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let store = Store::open(&places.state()).unwrap();
         let socket = runtime.block_on(async { LocalSocket::bind(&places.socket()) }).unwrap();
-        let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::new(PIECE)));
+        let agents = Agents::new().register("test", move |_, _| agent());
         let serving = runtime.spawn(serve(socket, store.clone(), agents));
         Self { runtime, store, serving }
     }
@@ -129,18 +149,31 @@ impl Interface {
         frame
     }
 
-    /// The frame once it shows `text`.
-    fn shows(&self, text: &str) -> String {
-        self.once(&format!("{text:?}"), |frame| frame.contains(text))
+    /// The frame once its bar says `state`, where the thread or the link stands, `ended` replies have ended, and the
+    /// interface is not catching up.
+    fn stands(&self, state: &str, ended: usize) -> String {
+        self.once(&format!("the bar saying {state:?} after {ended} replies"), |frame| {
+            says(frame, state) && count(frame, REPLY_ENDS) == ended && !frame.contains("Catching up")
+        })
     }
 
-    /// The frame once its bar ends with `state`, where the thread or the link stands, `ended` replies have ended,
-    /// and the interface is not catching up.
-    fn stands(&self, state: &str, ended: usize) -> String {
-        self.once(&format!("the bar ending {state:?} after {ended} replies"), |frame| {
-            rows(frame).first().is_some_and(|bar| bar.ends_with(state))
+    /// The frame once it shows the thread named `title`, idle after `ended` replies, which only that thread's own
+    /// page does once the daemon has opened it.
+    fn opened(&self, title: &str, ended: usize) -> String {
+        self.once(&format!("the thread {title:?} idle after {ended} replies"), |frame| {
+            rows(frame).first().is_some_and(|bar| bar.starts_with(title))
+                && says(frame, "idle")
                 && count(frame, REPLY_ENDS) == ended
                 && !frame.contains("Catching up")
+        })
+    }
+
+    /// Shows the list, and the frame once it lists every one of `titles`.
+    fn list(&self, titles: &[&str]) -> String {
+        self.app.press("ctrl+t");
+        self.once(&format!("the list of {titles:?}"), |frame| {
+            rows(frame).first().is_some_and(|bar| bar.starts_with("Threads"))
+                && titles.iter().all(|title| frame.contains(title))
         })
     }
 
@@ -155,6 +188,12 @@ fn count(frame: &str, text: &str) -> usize {
     frame.matches(text).count()
 }
 
+/// Whether the bar of `frame` says `state` where the thread or the link stands: its last word, which the bar keeps
+/// whole however little room the rest leaves, as a long folder leaves the agent's name none.
+fn says(frame: &str, state: &str) -> bool {
+    rows(frame).first().is_some_and(|bar| bar.rsplit(' ').next() == Some(state))
+}
+
 /// While the link is down the interface stays up and says it is reconnecting, sends nothing, and keeps what is typed
 /// in its box; once the daemon is back it is caught up, with nothing shown twice, and what was typed can be sent.
 #[test]
@@ -163,15 +202,15 @@ fn the_interface_stays_up_while_its_daemon_restarts_and_catches_up_once_it_is_ba
     let daemon = Daemon::start(&places);
     let interface = Interface::new_thread(&places);
     interface.send("First question");
-    let connected = interface.stands("test idle", 1);
+    let connected = interface.stands("idle", 1);
     daemon.stop();
     let reconnecting = interface.stands("reconnecting", 1);
     interface.send("Second question");
     let held = settled(&interface.app);
     let daemon = Daemon::start(&places);
-    let caught_up = interface.stands("test idle", 1);
+    let caught_up = interface.stands("idle", 1);
     interface.app.press("enter");
-    let answered = interface.stands("test idle", 2);
+    let answered = interface.stands("idle", 2);
     daemon.stop();
 
     assert_eq!(count(&connected, REPLY_STARTS), 1, "{connected}");
@@ -189,19 +228,19 @@ fn the_interface_stays_up_while_its_daemon_restarts_and_catches_up_once_it_is_ba
 #[test]
 fn a_turn_cut_off_by_the_daemon_restarting_shows_as_ended_once_the_interface_is_back() {
     let places = Places::new();
-    let daemon = Daemon::start(&places);
+    let daemon = Daemon::of(&places, || Box::new(Stalls));
     let interface = Interface::new_thread(&places);
     interface.send("First question");
-    let working = interface.shows("built-in test");
+    let working = interface.once("the turn working", |frame| says(frame, "working") && frame.contains("stalls"));
     daemon.stop();
     interface.stands("reconnecting", 0);
     let daemon = Daemon::start(&places);
-    let caught_up = interface.stands("test failed", 0);
+    let caught_up = interface.stands("failed", 0);
     interface.send("Second question");
-    let answered = interface.stands("test idle", 1);
+    let answered = interface.stands("idle", 1);
     daemon.stop();
 
-    assert!(rows(&working)[0].ends_with("test working"), "{working}");
+    assert_eq!(count(&working, REPLY_STARTS), 1, "{working}");
     assert!(caught_up.contains("The daemon stopped during this turn, so it ended here."), "{caught_up}");
     assert_eq!(count(&caught_up, REPLY_STARTS), 1, "{caught_up}");
     assert_eq!(count(&answered, REPLY_STARTS), 2, "{answered}");
@@ -314,16 +353,16 @@ fn threads_followed_that_change_while_the_link_is_cut_show_what_happened_once_it
         (shown.id, other.id)
     });
     let interface = Interface::thread(relay.path.clone(), shown);
-    interface.stands("test idle", 1);
+    interface.opened("Shown question", 1);
     // The list shows the newest first, so the other thread is above the one shown.
-    for key in ["ctrl+t", "up", "enter"] {
-        interface.app.press(key);
-    }
-    interface.shows("Other question");
-    for key in ["ctrl+t", "down", "enter"] {
-        interface.app.press(key);
-    }
-    interface.shows("Shown question");
+    interface.list(&["Shown question", "Other question"]);
+    interface.app.press("up");
+    interface.app.press("enter");
+    interface.opened("Other question", 1);
+    interface.list(&["Shown question", "Other question"]);
+    interface.app.press("down");
+    interface.app.press("enter");
+    interface.opened("Shown question", 1);
     relay.cut();
     interface.stands("reconnecting", 1);
     daemon.runtime.block_on(async {
@@ -331,19 +370,24 @@ fn threads_followed_that_change_while_the_link_is_cut_show_what_happened_once_it
         client.exchange(other, "Other meanwhile").await;
     });
     relay.mend();
-    let shown_back = interface.stands("test idle", 2);
-    for key in ["ctrl+t", "up", "enter"] {
-        interface.app.press(key);
-    }
-    let other_back = settled(&interface.app);
+    let shown_back = interface.once("the thread shown caught up", |frame| {
+        count(frame, "Shown meanwhile") == 1 && count(frame, REPLY_ENDS) == 2 && says(frame, "idle")
+    });
+    interface.list(&["Shown question", "Other question"]);
+    interface.app.press("up");
+    interface.app.press("enter");
+    let at_once = settled(&interface.app);
+    let other_back = interface.once("the other thread caught up", |frame| {
+        count(frame, "Other meanwhile") == 1 && count(frame, REPLY_ENDS) == 2 && says(frame, "idle")
+    });
     drop(interface);
     daemon.stop();
 
     assert_eq!(count(&shown_back, REPLY_STARTS), 2, "{shown_back}");
-    assert_eq!(count(&shown_back, "Shown meanwhile"), 1, "{shown_back}");
+    assert!(rows(&shown_back)[0].starts_with("Shown question"), "{shown_back}");
     assert!(!shown_back.contains("Other meanwhile"), "{shown_back}");
-    assert!(rows(&other_back)[0].starts_with("Other question"), "the other thread did not show at once:\n{other_back}");
-    assert_eq!(count(&other_back, "Other meanwhile"), 1, "{other_back}");
+    assert!(rows(&at_once)[0].starts_with("Other question"), "the other thread did not show at once:\n{at_once}");
+    assert!(rows(&other_back)[0].starts_with("Other question"), "{other_back}");
     assert_eq!(count(&other_back, REPLY_STARTS), 2, "{other_back}");
 }
 
@@ -353,7 +397,7 @@ fn a_daemon_of_another_protocol_met_on_reconnecting_is_reported_and_not_tried_ag
     let places = Places::new();
     let daemon = Daemon::start(&places);
     let interface = Interface::new_thread(&places);
-    interface.stands("test idle", 0);
+    interface.stands("idle", 0);
     daemon.stop();
     let other = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
     let listener = other.block_on(async { UnixListener::bind(places.socket()) }).unwrap();
