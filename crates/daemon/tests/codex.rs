@@ -766,6 +766,60 @@ async fn a_line_that_is_not_utf8_is_passed_over_wherever_it_comes() {
     assert_eq!(played(&given).await.len(), 1, "the app-server was not kept");
 }
 
+/// The conversation with one app-server whose answer to `turn/start` is lost, written as `lost` in its place, and
+/// what the app-server was sent after its handshake, once the user has interrupted the turn. The app-server goes on
+/// with the turn's reply and end, and then asks, of another conversation, what the daemon declines, so that the
+/// interrupt comes once the daemon has read all of it; and it keeps both its pipes open until the daemon lets it go.
+async fn interrupted_after_losing_the_answer(lost: &str) -> (Thread, Vec<Value>) {
+    let [replied, completed] = reply("turn", "One.");
+    let written = [replied, completed, of_conversation(asks_to_run(0, "turn"), "another")].map(|line| line.to_string());
+    let exchanges = [
+        Exchange {
+            sent: json!({"id": 3, "method": "turn/start"}),
+            written: [vec![lost.to_owned()], written.into()].concat(),
+        },
+        exchange(decided(0, "decline"), []),
+        exchange(json!({"method": "never sent"}), []),
+    ];
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![greeted(false).into_iter().chain(exchanges).collect()], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: "One".to_owned() }).await;
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+    let declined = || given.lock().unwrap().iter().flatten().any(|line| *line == decided(0, "decline"));
+    until("the daemon never declined what the app-server asked", declined).await;
+    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.settle(&mut thread).await;
+    (thread, played(&given).await[0][4..].to_vec())
+}
+
+/// A turn whose answer to `turn/start` is lost, in a line that is not UTF-8 or one that is not JSON, is never named,
+/// so what Codex writes of it is held and the interrupt has no turn to name; the user's interrupt still ends it, once
+/// Codex has had its time to stop, and the conversation says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_whose_answer_is_lost_in_a_line_that_is_not_utf8_is_ended_by_the_users_interrupt() {
+    let (thread, given) = interrupted_after_losing_the_answer(NOT_UTF8).await;
+
+    assert_eq!(conversation(&thread), [(UserMessage, "One", false), (Interruption, STOPPED_LATE, false)]);
+    assert_eq!(given, [turn_start(3, "conversation", "One"), decided(0, "decline")]);
+}
+
+/// As [`a_turn_whose_answer_is_lost_in_a_line_that_is_not_utf8_is_ended_by_the_users_interrupt`], for a line that is
+/// UTF-8 but not JSON.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_whose_answer_is_lost_in_a_line_that_is_not_json_is_ended_by_the_users_interrupt() {
+    let (thread, given) = interrupted_after_losing_the_answer("not JSON").await;
+
+    assert_eq!(conversation(&thread), [(UserMessage, "One", false), (Interruption, STOPPED_LATE, false)]);
+    assert_eq!(given, [turn_start(3, "conversation", "One"), decided(0, "decline")]);
+}
+
+/// How the conversation tells of a turn the user interrupted whose app-server had not stopped in time.
+const STOPPED_LATE: &str = "You interrupted this turn. The agent had not stopped 5 seconds after being asked, so the \
+                            daemon ended the turn without it, and is stopping the agent.";
+
 /// `line`, a notification or request of Codex's, as Codex would write it of the conversation `conversation`.
 fn of_conversation(mut line: Value, conversation: &str) -> Value {
     line["params"]["threadId"] = json!(conversation);
@@ -1881,11 +1935,9 @@ async fn an_app_server_that_does_not_stop_when_interrupted_is_ended_with_what_it
     let ended = emptied(started.group).await;
     client.exchange(&mut thread, "Second").await;
 
-    let why = "You interrupted this turn. The agent had not stopped 5 seconds after being asked, so the daemon ended \
-               the turn without it, and is stopping the agent.";
     assert_eq!(
         conversation(&thread)[2..],
-        [(Interruption, why, false), (UserMessage, "Second", false), (AssistantText, "Partial reply", false)]
+        [(Interruption, STOPPED_LATE, false), (UserMessage, "Second", false), (AssistantText, "Partial reply", false)]
     );
     assert!(ended, "the app-server's group was left with a process in it");
     assert_eq!(
