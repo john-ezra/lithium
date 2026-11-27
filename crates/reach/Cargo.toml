@@ -12,3 +12,5 @@ libc.workspace = true
 nullcoded = { path = "../daemon" }
 # For the daemon's hello, and the changes a thread's file records, which the check reads to prove the conversation.
 nullcode-protocol = { path = "../protocol" }
+# For the lines of JSON the stand-in for `claude` reads and writes, and the SDK's version the check reads.
+serde_json.workspace = true

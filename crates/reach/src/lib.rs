@@ -1,16 +1,41 @@
 //! Sees what Null Code's programs reach for, every system call they make and every path and address those name,
 //! and judges it against what they are allowed. It is a tool for checking the programs, and neither of them links it.
 //!
-//! [`Observed`] runs a program and records each [`Reach`] it attempts; [`Allowed`] holds the rules it is judged by.
-//! Both are Linux's alone: on macOS nothing is observed.
+//! [`Observed`] runs a program and records each [`Reach`] it attempts, and which program made it; [`Allowed`] holds
+//! the rules it is judged by, and [`ClaudeAdapter`] the rules of Claude's adapter. All are Linux's alone: on macOS
+//! nothing is observed.
 
 #![cfg(target_os = "linux")]
 
+mod adapter;
 mod allowed;
 mod calls;
 mod observe;
 mod reach;
 
+pub use adapter::{ClaudeAdapter, SDK};
 pub use allowed::{Allowed, Breach, Places};
+pub use calls::Held;
 pub use observe::{Observation, Observed};
-pub use reach::{Address, Named, Opened, Reach};
+pub use reach::{Address, Named, Opened, Reach, Reached};
+
+/// What the check's conversation with Claude says to `reach-claude`, its stand-in for `claude`, and what the stand-in
+/// does and says for each, so that the conversation takes each path the daemon takes with Claude.
+pub mod stand_in {
+    /// The session the stand-in says every turn is of, which it resumes when asked to.
+    pub const SESSION: &str = "00000000-0000-4000-8000-000000000000";
+    /// A message the stand-in answers by calling a tool, which it asks permission for, and then by replying
+    /// [`RAN`] if it was allowed, or [`REFUSED`] if not.
+    pub const CALL_A_TOOL: &str = "Run a command.";
+    pub const RAN: &str = "The command ran.";
+    pub const REFUSED: &str = "The command was refused.";
+    /// A message the stand-in answers by beginning a reply, [`WAITING`], and then running until the SDK asks it to
+    /// stop, when it says [`STOPPED`], which only the request reaching it brings.
+    pub const WAIT: &str = "Wait to be interrupted.";
+    pub const WAITING: &str = "Waiting to be interrupted.";
+    pub const STOPPED: &str = "Stopped, as the SDK asked.";
+    /// What the stand-in replies to any other message, in a session of its own.
+    pub const REPLY: &str = "Hello from the stand-in for claude, through the Agent SDK.";
+    /// What it replies to any other message in the session it resumed.
+    pub const RESUMED: &str = "Hello again from the stand-in for claude, in the session it resumed.";
+}

@@ -70,7 +70,7 @@ impl Antigravity {
                 let (mut command, groups) = (command(), groups.clone());
                 command.current_dir(&folder);
                 Box::pin(async move {
-                    Adapter::spawn(&mut command, thread, &groups)
+                    Adapter::spawn(&mut command, "Antigravity's agy", thread, &groups)
                         .await
                         .map_err(|error| unstarted(error, &command, &folder))
                 })

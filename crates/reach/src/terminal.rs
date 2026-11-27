@@ -24,6 +24,19 @@ struct Drawn {
     escape: Escape,
 }
 
+impl Drawn {
+    fn take(&mut self, text: &str) -> bool {
+        let unseen = &self.text[self.seen..];
+        match unseen.windows(text.len()).position(|window| window == text.as_bytes()) {
+            Some(at) => {
+                self.seen += at + text.len();
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 impl Terminal {
     pub fn open(columns: u16, rows: u16) -> io::Result<Self> {
         let size = libc::winsize { ws_row: rows, ws_col: columns, ws_xpixel: 0, ws_ypixel: 0 };
@@ -67,17 +80,21 @@ impl Terminal {
         self.keyboard.write_all(keys)
     }
 
+    /// Whether `text` has been drawn after whatever an earlier wait matched, matching it if it has.
+    pub fn take(&self, text: &str) -> bool {
+        self.screen.0.lock().expect("the screen is consistent").take(text)
+    }
+
     /// Waits until `text` is drawn after whatever an earlier wait matched.
     pub fn wait_for(&self, text: &str, within: Duration) -> Result<(), String> {
         let deadline = Instant::now() + within;
         let (drawn, drawing) = &*self.screen;
         let mut drawn = drawn.lock().expect("the screen is consistent");
         loop {
-            let unseen = &drawn.text[drawn.seen..];
-            if let Some(at) = unseen.windows(text.len()).position(|window| window == text.as_bytes()) {
-                drawn.seen += at + text.len();
+            if drawn.take(text) {
                 return Ok(());
             }
+            let unseen = &drawn.text[drawn.seen..];
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 let tail = String::from_utf8_lossy(&unseen[unseen.len().saturating_sub(400)..]);

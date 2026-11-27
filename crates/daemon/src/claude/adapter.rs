@@ -67,7 +67,8 @@ impl Output {
     }
 }
 
-/// A running Claude adapter, or a stand-in for one: lines of JSON go in, and lines of JSON come out.
+/// A running adapter, such as Claude's or Codex's app-server, or a stand-in for one: lines of JSON go in, and lines
+/// of JSON come out.
 pub struct Adapter {
     input: Input,
     output: Output,
@@ -231,8 +232,13 @@ impl Adapter {
     /// Starts `command` as the adapter of `thread`, with its input and output piped to the daemon, in a process
     /// group of its own, which `groups` holds, once any adapter `thread` had before has ended. Its stderr may quote
     /// the conversation, so it never reaches the daemon's: the daemon keeps the end of it, to say why the adapter
-    /// failed, and logs only that the adapter wrote there.
-    pub(crate) async fn spawn(command: &mut Command, thread: ThreadId, groups: &Groups) -> io::Result<Self> {
+    /// failed, and logs only that the adapter wrote there, naming it as `named`, such as "Claude's adapter".
+    pub(crate) async fn spawn(
+        command: &mut Command,
+        named: &'static str,
+        thread: ThreadId,
+        groups: &Groups,
+    ) -> io::Result<Self> {
         // Made first, so that no exit goes unnoticed.
         let exits = signal(SignalKind::child())?;
         let command = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -245,7 +251,7 @@ impl Adapter {
         let (end, asked) = oneshot::channel();
         let reaped = tokio::spawn(groups.clone().end_when(child, asked));
         let tail = Arc::default();
-        let reading = Reading(tokio::spawn(keep_the_end(stderr, thread, Arc::clone(&tail))));
+        let reading = Reading(tokio::spawn(keep_the_end(stderr, named, thread, Arc::clone(&tail))));
         Ok(Self {
             input: Input::new(input),
             output: Output::new(output),
@@ -392,16 +398,14 @@ impl Adapter {
     }
 }
 
-/// Reads `stderr`, the stderr of the adapter of `thread`, to its end, keeping the end of it in `tail`.
-async fn keep_the_end(mut stderr: ChildStderr, thread: ThreadId, tail: Arc<Mutex<Tail>>) {
+/// Reads `stderr`, the stderr of the adapter of `thread`, named in the log as `named`, to its end, keeping the end
+/// of it in `tail`.
+async fn keep_the_end(mut stderr: ChildStderr, named: &str, thread: ThreadId, tail: Arc<Mutex<Tail>>) {
     let mut chunk = vec![0; 4096];
     let mut noted = false;
     while let Ok(read @ 1..) = stderr.read(&mut chunk).await {
         if !noted {
-            eprintln!(
-                "nullcoded: Claude's adapter for thread {} wrote to its stderr, which is left out of the log",
-                thread.0
-            );
+            eprintln!("nullcoded: {named} for thread {} wrote to its stderr, which is left out of the log", thread.0);
             noted = true;
         }
         tail.lock().expect("the tail is only ever appended to").push(&chunk[..read]);

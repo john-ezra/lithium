@@ -1295,6 +1295,39 @@ async fn an_agy_process_that_dies_mid_turn_fails_the_turn_with_its_stderr_and_ta
     assert!(gone(started(&out).child).await, "what agy started outlived it");
 }
 
+/// Set for the copy of a test whose daemon's stderr the test reads.
+const LOGGING: &str = "NULLCODE_TEST_LOGGING";
+
+/// What `agy` writes to its stderr may quote the conversation, so it never reaches the daemon's log, which says only
+/// that `agy` wrote there, naming it as what it is.
+#[test]
+fn what_agy_writes_to_its_stderr_never_reaches_the_daemons_log_which_says_agy_wrote_there() {
+    if std::env::var_os(LOGGING).is_some() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let thread = runtime.block_on(async {
+            let path = SocketPath::new();
+            let out = path.0.with_file_name("started");
+            client::start_daemon(&path, agents(&stand_in("dies", &out)));
+            converse(&path.0, &["First".to_owned()]).await
+        });
+        assert_eq!(conversation(&thread)[2].0, Failure);
+        return;
+    }
+
+    let name = "what_agy_writes_to_its_stderr_never_reaches_the_daemons_log_which_says_agy_wrote_there";
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(LOGGING, "1")
+        .output()
+        .unwrap();
+
+    let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "the copy failed:\n{stdout}\n{stderr}");
+    assert!(!stderr.contains("MARKER"), "what agy wrote to its stderr reached the daemon's log:\n{stderr}");
+    let noted = "nullcoded: Antigravity's agy for thread 1 wrote to its stderr, which is left out of the log\n";
+    assert_eq!(stderr.matches(noted).count(), 1, "the log does not say so once:\n{stderr}");
+}
+
 /// However fast `agy` writes between turns, through a real pipe, the next message's turn starts.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_is_answered_while_agy_writes_without_pause_between_turns() {
