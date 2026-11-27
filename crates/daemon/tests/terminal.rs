@@ -227,7 +227,7 @@ fn a_terminal_asked_for_a_thread_the_daemon_does_not_have_is_answered_and_the_co
         let Some(DaemonMessage::Terminal { thread: answered, event: TerminalEvent::Failed { reason } }) = answer else {
             panic!("the daemon did not answer for the terminal: {answer:?}")
         };
-        assert_eq!((answered, reason.as_str()), (thread, "the daemon has no such thread"));
+        assert_eq!((answered, reason.as_str()), (thread, "this daemon has no thread 7"));
         assert!(client.list().await.is_empty());
     });
     run.stop();

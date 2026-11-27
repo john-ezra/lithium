@@ -3,7 +3,7 @@ use crate::git::Git;
 use crate::head::Heads;
 use crate::store::Store;
 use crate::terminal::{Feed, Following, Terminal, Terminals};
-use crate::thread::{HeldSummary, Listing, Thread};
+use crate::thread::{HeldSummary, ListChange, Listing, Thread};
 use nullcode_protocol::{NewWorktree, TerminalSize, ThreadId, ThreadSummary};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -86,31 +86,38 @@ impl Served {
 }
 
 impl Daemon {
-    /// A daemon serving every thread in `store` whose agent is one of `agents`, running `git` for their folders, and
-    /// opening `terminals` in them. A thread file that cannot be read, or whose agent is not among them, is reported
-    /// on stderr and left as it is. Must be called inside a Tokio runtime; the error is the failure to list the
-    /// store's threads.
+    /// A daemon serving every thread in `store` whose agent is one of `agents`, running `git` for their folders, read
+    /// as [`Store::load_threads`] says, and opening `terminals` in them. A thread file that cannot be read, or whose
+    /// agent is not among them, is reported on stderr and left as it is. Must be called inside a Tokio runtime; the
+    /// error is the failure to list the store's threads.
     pub(crate) fn open(store: Store, agents: Agents, git: Git, terminals: Terminals) -> io::Result<Self> {
         let mut threads = HashMap::new();
         let (list, _) = broadcast::channel(LIST_BACKLOG);
-        for id in store.thread_ids()? {
-            let loaded = match store.load(id) {
+        let unknown = store.load_threads(|loaded| {
+            let loaded = match loaded {
                 Ok(loaded) => loaded,
                 Err(error) => {
                     eprintln!("nullcoded: {error}");
-                    continue;
+                    return;
                 }
             };
+            let id = loaded.thread.id;
             let Some(constructor) = agents.constructors.get(&loaded.thread.agent) else {
                 eprintln!(
                     "nullcoded: not loading thread {}, which is left as it is: this daemon has no agent named \"{}\"",
                     id.0, loaded.thread.agent
                 );
-                continue;
+                return;
             };
             let mut stored = store.resume(loaded);
             let agent = constructor(Path::new(&stored.thread.folder), stored.kept.take());
             threads.insert(id, Served::new(Thread::start(stored, store.clone(), agent, list.clone()), &git));
+        })?;
+        if let Some(why) = unknown {
+            eprintln!(
+                "nullcoded: cannot read every thread file to see what stored content it refers to, so no stored \
+                 content is removed until the daemon starts again: {why}"
+            );
         }
         Ok(Self { agents, store, git, terminals, threads: Mutex::new(threads), list })
     }
@@ -204,9 +211,12 @@ impl Daemon {
         })
     }
 
-    /// Asks where the folder of the thread `id` stands now, for a client that shows it again, if there is one.
-    pub(crate) fn look(&self, id: ThreadId) -> Option<()> {
-        self.lock().get(&id).map(|served| served.head.read())
+    /// Asks where the folder of the thread `id` stands now, for a client that shows it again, if the daemon still
+    /// has it.
+    pub(crate) fn look(&self, id: ThreadId) {
+        if let Some(served) = self.lock().get(&id) {
+            served.head.read();
+        }
     }
 
     /// Asks where each thread's folder stands now, for a client that has begun to follow the list.
@@ -214,15 +224,31 @@ impl Daemon {
         self.lock().values().for_each(|served| served.head.read());
     }
 
+    /// Deletes the thread `id`, as [`Thread::delete`] says, and once it is gone from disk takes it out of the list,
+    /// and returns once nothing its agent started still runs, with whether that is known, as [`Thread::stop`] says.
+    /// The error says, for the user, why it was not deleted.
+    pub(crate) async fn delete(&self, id: ThreadId) -> Result<bool, String> {
+        let thread = self.thread(id).ok_or_else(|| format!("this daemon has no thread {}", id.0))?;
+        thread.delete(self.store.clone()).await.map_err(|error| error.to_string())?;
+        {
+            let mut threads = self.lock();
+            threads.remove(&id);
+            // Under the lock, so that a list taken holds the thread only if it is told of its leaving.
+            let _ = self.list.send(ListChange::Unlisted(id));
+        }
+        Ok(thread.stop().await)
+    }
+
     /// The names of the agents threads start on, the first being the one a start that names none is on.
     pub(crate) fn agents(&self) -> Vec<String> {
         self.agents.names()
     }
 
-    /// Every thread's summary, in increasing order of id, and every summary sent from then on: each thread's that
-    /// starts, and each thread's whose summary changes. A summary may come again unchanged, but never after a later
-    /// one of its thread's, so a list that takes each as it comes ends as every thread stands.
-    pub(crate) fn list(&self) -> (Vec<ThreadSummary>, broadcast::Receiver<ThreadSummary>) {
+    /// Every thread's summary, in increasing order of id, and every change to the list from then on: the summary of
+    /// each thread that starts, and of each whose summary changes, and each thread deleted, after its last summary.
+    /// A summary may come again unchanged, but never after a later one of its thread's, so a list that takes each as
+    /// it comes ends as every thread stands.
+    pub(crate) fn list(&self) -> (Vec<ThreadSummary>, broadcast::Receiver<ListChange>) {
         let threads = self.lock();
         // Each summary is held as the list is followed, so that each change is either in the summary read or among
         // those that follow it, never both.
@@ -260,7 +286,7 @@ mod tests {
     use crate::agent::{Start, Turn, TurnFuture};
     use crate::store::tests::TestDirectory;
     use crate::test_agent::TestAgent;
-    use nullcode_protocol::ThreadState;
+    use nullcode_protocol::{Attachment, ItemId, ItemKind, ThreadEvent, ThreadState};
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -304,8 +330,9 @@ mod tests {
             });
 
             for (holds_it, mut changes) in taken {
-                let told =
-                    holds_it || std::iter::from_fn(|| changes.try_recv().ok()).any(|thread| thread.id == started);
+                let mut changes = std::iter::from_fn(|| changes.try_recv().ok());
+                let told = holds_it
+                    || changes.any(|change| matches!(change, ListChange::Listed(thread) if thread.id == started));
                 assert!(told, "round {round}: a list taken as thread {} started was never told of it", started.0);
             }
         }
@@ -395,7 +422,7 @@ mod tests {
             let now = thread.hold_summary().summary().clone();
             for (threads, mut changes) in taken {
                 let mut last = threads.into_iter().next_back();
-                while let Ok(change) = changes.try_recv() {
+                while let Ok(ListChange::Listed(change)) = changes.try_recv() {
                     last = Some(change);
                 }
                 assert_eq!(last.as_ref(), Some(&now), "turn {turn}: a list ended with the thread as it stood before");
@@ -450,7 +477,7 @@ mod tests {
             };
             for (threads, mut changes) in taken {
                 let mut seen: Vec<_> = threads.iter().filter(|listed| listed.id == thread.id()).map(stage).collect();
-                while let Ok(change) = changes.try_recv() {
+                while let Ok(ListChange::Listed(change)) = changes.try_recv() {
                     if change.id == thread.id() {
                         seen.push(stage(&change));
                     }
@@ -458,5 +485,76 @@ mod tests {
                 assert!(seen.is_sorted(), "round {round}: a list was told of the thread going back: {seen:?}");
             }
         }
+    }
+
+    /// What a thread's file refers to is taken from the very bytes the thread is loaded from, so that content the
+    /// thread it loads refers to is never swept, whatever was put at the file's name after the store opened.
+    #[test]
+    fn content_a_thread_file_put_in_place_after_the_store_opened_refers_to_is_kept_as_the_thread_loads() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let (header, image) = {
+            let store = Store::open(&directory.0).unwrap();
+            let first = store.create("test", "/", None).unwrap();
+            let second = store.create("test", "/", None).unwrap();
+            let Attachment::Stored { sha256, .. } = store.keep(second.thread.id, "image/png", vec![7; 1000]).unwrap()
+            else {
+                panic!("the image was not stored")
+            };
+            store.close();
+            drop((first, second));
+            let header = std::fs::read_to_string(directory.thread_file(1)).unwrap();
+            std::fs::remove_file(directory.thread_file(2)).unwrap();
+            (header, directory.0.join("content").join(sha256.to_string()))
+        };
+        let store = Store::open(&directory.0).unwrap();
+        let replacement = directory.0.join("replacement");
+        let referring = format!("{{\"type\":\"agent_kept\",\"kept\":\"{}\"}}\n", image.file_name().unwrap().display());
+        std::fs::write(&replacement, header + &referring).unwrap();
+        std::fs::rename(&replacement, directory.thread_file(1)).unwrap();
+
+        let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
+        let daemon = Daemon::open(store, agents, isolated(), no_terminals()).unwrap();
+
+        assert!(daemon.thread(ThreadId(1)).is_some(), "the thread put in place was not loaded");
+        assert!(image.exists(), "content the loaded thread refers to was swept");
+    }
+
+    /// A thread file that holds a message handed to the agent as the daemon stopped, before the agent took it up, is
+    /// read once at start as any other: the thread loads, its message's turn saying it was handed over, and the
+    /// content the file refers to is kept.
+    #[test]
+    fn a_thread_file_holding_a_hand_over_loads_and_what_it_refers_to_is_kept() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let image = {
+            let store = Store::open(&directory.0).unwrap();
+            let thread = store.create("test", "/", None).unwrap();
+            let Attachment::Stored { sha256, .. } = store.keep(thread.thread.id, "image/png", vec![7; 1000]).unwrap()
+            else {
+                panic!("the image was not stored")
+            };
+            store.close();
+            drop(thread);
+            directory.0.join("content").join(sha256.to_string())
+        };
+        let waiting = ThreadEvent::MessageWaiting { item: ItemId(0), text: "First".to_owned() };
+        let lines = [
+            String::from_utf8(nullcode_protocol::encode(&waiting)).unwrap(),
+            "{\"type\":\"handed_over\",\"message\":0}\n".to_owned(),
+            format!("{{\"type\":\"agent_kept\",\"kept\":\"{}\"}}\n", image.file_name().unwrap().display()),
+        ];
+        let mut file = std::fs::OpenOptions::new().append(true).open(directory.thread_file(1)).unwrap();
+        std::io::Write::write_all(&mut file, lines.concat().as_bytes()).unwrap();
+
+        let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
+        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), no_terminals()).unwrap();
+
+        let thread = daemon.thread(ThreadId(1)).expect("the thread was not loaded").subscribe().unwrap().0;
+        let kinds: Vec<_> = thread.items.iter().map(|item| item.kind).collect();
+        assert_eq!(kinds, [ItemKind::UserMessage, ItemKind::Failure], "the handed message's turn: {thread:?}");
+        assert!(image.exists(), "content the thread refers to was swept");
     }
 }

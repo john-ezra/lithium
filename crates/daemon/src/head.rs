@@ -29,7 +29,9 @@ impl Heads {
         head: impl Fn(PathBuf) -> F + Send + 'static,
     ) -> Self {
         let (asking, asked) = mpsc::unbounded_channel();
-        tokio::spawn(read(Arc::downgrade(thread), thread.events(), asked, head));
+        if let Some(events) = thread.events() {
+            tokio::spawn(read(Arc::downgrade(thread), events, asked, head));
+        }
         Self(asking)
     }
 
@@ -102,7 +104,7 @@ mod tests {
                 None
             }
         });
-        let (_, mut events) = thread.subscribe();
+        let (_, mut events) = thread.subscribe().unwrap();
         heads.read();
         while reads.load(Ordering::SeqCst) == 0 {
             tokio::time::sleep(Duration::from_millis(1)).await;

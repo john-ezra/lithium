@@ -42,6 +42,8 @@ enum Expected {
     Bind(PathBuf),
     Connect(PathBuf),
     Open(PathBuf),
+    /// Remove the file at this path.
+    Remove(PathBuf),
     /// Start the program by this name.
     Start(PathBuf),
 }
@@ -53,6 +55,7 @@ impl Expected {
             | (Self::Connect(name), Reach::Address { call: "connect", address: Address::Unix(path) })
             | (Self::Start(name), Reach::Exec { path }) => path.written == *name,
             (Self::Open(file), Reach::Open { opened: Opened::File(opened), .. }) => opened == file,
+            (Self::Remove(file), Reach::Path { call: "unlink" | "unlinkat", path, .. }) => path.leads_to == *file,
             _ => false,
         })
     }
@@ -64,6 +67,7 @@ impl fmt::Display for Expected {
             Self::Bind(socket) => write!(formatter, "bind its socket at {}", socket.display()),
             Self::Connect(socket) => write!(formatter, "connect to the socket at {}", socket.display()),
             Self::Open(file) => write!(formatter, "open {}", file.display()),
+            Self::Remove(file) => write!(formatter, "remove {}", file.display()),
             Self::Start(program) => write!(formatter, "start {}", program.display()),
         }
     }
@@ -255,7 +259,8 @@ fn places(scratch: &Scratch, daemon: &Path, interface: &Path) -> Result<Places, 
 /// the turn that answers it to end; opens the thread's terminal, types a line into its shell, and goes back to the
 /// thread, leaving the shell running as the interface quits; starts the interface again, comes back to the terminal,
 /// which shows the line the shell heard, and ends the shell. Then it starts the daemon again and opens the thread,
-/// which the daemon reads back. Its result is the thread's id.
+/// which the daemon reads back, and deletes it from the list, which leaves the worktree as it was. Its result is the
+/// thread's id.
 fn converse_with_the_test_agent(
     places: &Places,
     daemon_runs: &DaemonRuns,
@@ -329,15 +334,33 @@ fn converse_with_the_test_agent(
     let second = Running::new("nullcoded, second run", start_daemon(places, daemon, daemon_runs, log)?, runs);
     second.until_it_answers(&places.socket)?;
     let (opening, mut terminal) = start_interface(places, interface, &["--thread".as_ref(), thread.as_ref()])?;
-    let opening = Running::new("nullcode, opening the thread again", opening, runs);
+    let opening = Running::new("nullcode, opening the thread again and deleting it", opening, runs);
     // Each word of the reply, in order, as the interface draws it from the thread the daemon read back.
     for word in drawn_words(nullcoded::REPLY) {
         terminal.wait_for(&word, WAIT)?;
     }
+    terminal.type_keys(CONTROL_T).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    // The thread's row, chosen, which shows only once the daemon has listed its threads, as it may after the thread
+    // has opened, the list being asked for after the thread is.
+    terminal.wait_for("› idle", WAIT)?;
+    terminal.type_keys(b"d").map_err(|error| format!("cannot type into the interface: {error}"))?;
+    // Drawn only once the key that confirms acts.
+    terminal.wait_for("ctrl+y delete", WAIT)?;
+    terminal.type_keys(CONTROL_Y).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    // Drawn only once the daemon has answered that the thread is deleted, which it does once its file is gone.
+    terminal.wait_for("Deleted “", WAIT)?;
+    if std::fs::symlink_metadata(&kept).is_ok() {
+        return Err(format!("{} was still there once the daemon said its thread was deleted", kept.display()));
+    }
+    if !worktree.join(README).is_file() {
+        return Err(format!("the thread's worktree at {} went with the thread", worktree.display()));
+    }
     terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
     opening.finish(connects())?;
     second.signal(libc::SIGTERM)?;
-    second.finish(keeps())?;
+    let mut deletes = keeps();
+    deletes.push(Expected::Remove(kept));
+    second.finish(deletes)?;
     Ok(thread)
 }
 
@@ -411,11 +434,13 @@ fn converse_with_claude(
     ])
 }
 
-/// What the interface quits on, and the keys that allow a request, deny it, and interrupt a turn, that choose, on a
-/// new thread's page, to start it in a new worktree, and that open a thread's terminal and go back from it.
+/// What the interface quits on and shows the list by, and the keys that allow a request, deny it, and interrupt a
+/// turn, that choose, on a new thread's page, to start it in a new worktree, and that open a thread's terminal and go
+/// back from it.
 const CONTROL_C: &[u8] = b"\x03";
 const CONTROL_BRACKET: &[u8] = b"\x1d";
 const CONTROL_G: &[u8] = b"\x07";
+const CONTROL_T: &[u8] = b"\x14";
 const CONTROL_Y: &[u8] = b"\x19";
 const CONTROL_N: &[u8] = b"\x0e";
 const ESCAPE: &[u8] = b"\x1b";
