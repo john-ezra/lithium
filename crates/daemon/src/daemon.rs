@@ -2,14 +2,14 @@ use crate::account::Account;
 use crate::agent::{Agent, Constructor};
 use crate::git::Git;
 use crate::head::Heads;
-use crate::store::Store;
+use crate::store::{Store, StoredThread};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
 use nullcode_protocol::{NewWorktree, SendId, ThreadId, ThreadSummary};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
-use tokio::sync::{OnceCell, broadcast};
+use tokio::sync::{broadcast, watch};
 
 /// The most changes to the list a client may fall behind by before it is sent the whole list again instead.
 const LIST_BACKLOG: usize = 1024;
@@ -77,15 +77,24 @@ impl Accounts {
     }
 }
 
-/// The outcome of a start, once it has one.
-type Starting = OnceCell<Result<Arc<Thread>, String>>;
+/// A start under way, where its outcome comes once it has one. One whose making ends without one, as a making that
+/// panics does, closes, once it is no longer under way.
+struct Starting(watch::Receiver<Option<Result<Arc<Thread>, String>>>);
 
-/// A start's making, which has the start no longer under way however it ends, a panic included, if the thread it made
-/// has not already, as it joined the table.
+/// A start's making, which tells the start's outcome to those that wait on it, and has the start no longer under way
+/// however the making ends, a panic included, if the thread it made has not already, as it joined the table, before
+/// they hear of it.
 struct Ending<'a> {
     daemon: &'a Daemon,
     send_id: SendId,
     under_way: &'a Arc<Starting>,
+    telling: watch::Sender<Option<Result<Arc<Thread>, String>>>,
+}
+
+impl Ending<'_> {
+    fn tell(self, outcome: &Result<Arc<Thread>, String>) {
+        self.telling.send_replace(Some(outcome.clone()));
+    }
 }
 
 impl Drop for Ending<'_> {
@@ -109,8 +118,18 @@ struct Served {
 }
 
 impl Served {
-    fn new(thread: Thread, git: &Git) -> Self {
-        let thread = Arc::new(thread);
+    /// The thread `stored` in `store`, answered by `agent`, as the daemon serves it, whether it has just made it or
+    /// found it on starting, telling `list` of its changes, run under the account of its agent's among `accounts`.
+    fn taken_up(
+        stored: StoredThread,
+        agent: Box<dyn Agent>,
+        store: &Store,
+        list: &Listing,
+        accounts: &Accounts,
+        git: &Git,
+    ) -> Self {
+        let account = accounts.of(&stored.thread.agent, agent.as_ref());
+        let thread = Arc::new(Thread::start(stored, store.clone(), agent, list.clone(), account));
         Self { head: Heads::follow(&thread, git.clone()), thread }
     }
 }
@@ -142,8 +161,7 @@ impl Daemon {
             };
             let mut stored = store.resume(loaded);
             let agent = constructor(Path::new(&stored.thread.folder), stored.kept.take());
-            let account = accounts.of(&stored.thread.agent, agent.as_ref());
-            threads.insert(id, Served::new(Thread::start(stored, store.clone(), agent, list.clone(), account), &git));
+            threads.insert(id, Served::taken_up(stored, agent, &store, &list, &accounts, &git));
         })?;
         if let Some(why) = unknown {
             eprintln!(
@@ -166,24 +184,42 @@ impl Daemon {
         folder: &str,
         worktree: Option<&NewWorktree>,
     ) -> Result<Arc<Thread>, String> {
-        let under_way = {
-            let mut starting = self.starting();
-            let threads = self.lock();
-            // A thread deleted stays in the table a moment after the list is told it left, and is passed over, as a
-            // start of it sent after that moment finds none.
-            let started = threads
-                .values()
-                .find(|served| served.thread.started_by() == Some(send_id) && served.thread.hold_summary().is_some());
-            if let Some(served) = started {
-                return Ok(served.thread.clone());
+        loop {
+            let (under_way, making) = {
+                let mut starting = self.starting();
+                let threads = self.lock();
+                // A thread deleted stays in the table a moment after the list is told it left, and is passed over, as
+                // a start of it sent after that moment finds none.
+                let started = threads.values().find(|served| {
+                    served.thread.started_by() == Some(send_id) && served.thread.hold_summary().is_some()
+                });
+                if let Some(served) = started {
+                    return Ok(served.thread.clone());
+                }
+                match starting.get(&send_id) {
+                    Some(under_way) => (under_way.clone(), None),
+                    None => {
+                        let (telling, outcome) = watch::channel(None);
+                        let under_way = Arc::new(Starting(outcome));
+                        starting.insert(send_id, under_way.clone());
+                        (under_way, Some(telling))
+                    }
+                }
+            };
+            // Only the start that put its making among those under way makes it, and only while it is there.
+            if let Some(telling) = making {
+                let ending = Ending { daemon: self, send_id, under_way: &under_way, telling };
+                let outcome = self.make(send_id, &under_way, agent, folder, worktree).await;
+                ending.tell(&outcome);
+                return outcome;
             }
-            starting.entry(send_id).or_default().clone()
-        };
-        let outcome = under_way.get_or_init(|| async {
-            let _ending = Ending { daemon: self, send_id, under_way: &under_way };
-            self.make(send_id, &under_way, agent, folder, worktree).await
-        });
-        outcome.await.clone()
+            let mut outcome = under_way.0.clone();
+            // A making that ended without an outcome is no longer under way, so the start goes back to find where it
+            // stands now.
+            if let Ok(told) = outcome.wait_for(Option::is_some).await {
+                return told.clone().expect("waited for an outcome");
+            }
+        }
     }
 
     /// Makes the thread a start named `send_id`, which `under_way` holds the outcome of, asks for, as
@@ -215,6 +251,8 @@ impl Daemon {
             Some(made) => (made.folder.clone(), Some(made.worktree.clone())),
             None => (folder.clone(), None),
         };
+        // Made before the thread's file is, so that a making that fails in the agent's own code leaves no thread.
+        let agent = constructor(Path::new(&path), None);
         let kept = path.clone();
         let created = tokio::task::spawn_blocking(move || store.create(&name, &kept, worktree.as_ref(), send_id)).await;
         let stored = match created.map_err(io::Error::other).flatten() {
@@ -227,12 +265,10 @@ impl Daemon {
                 });
             }
         };
-        let (id, agent) = (stored.thread.id, constructor(Path::new(&path), None));
-        let account = self.accounts.of(&stored.thread.agent, agent.as_ref());
+        let id = stored.thread.id;
         let mut starting = self.starting();
         let mut threads = self.lock();
-        let thread = Thread::start(stored, self.store.clone(), agent, self.list.clone(), account);
-        let served = Served::new(thread, &self.git);
+        let served = Served::taken_up(stored, agent, &self.store, &self.list, &self.accounts, &self.git);
         served.head.read();
         let thread = served.thread.clone();
         threads.insert(id, served);
@@ -336,6 +372,15 @@ mod tests {
     /// The `git` a test runs, reading no one's settings.
     fn isolated() -> Git {
         Git::with_settings("/dev/null")
+    }
+
+    /// Returns once `holds` does, which it must within a few seconds, or else fails, saying `what` never came.
+    fn until(what: &str, holds: &dyn Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !holds() {
+            assert!(Instant::now() < deadline, "{what} never came");
+            std::thread::yield_now();
+        }
     }
 
     /// A client that takes the list as a thread starts is told of that thread, in the list or after it, so that a
@@ -652,13 +697,9 @@ mod tests {
         let first = start();
         let under_way = || daemon.starting().get(&send_id).map(Arc::strong_count);
         // The start's own hold, and the table's.
-        while under_way() != Some(2) {
-            std::thread::yield_now();
-        }
+        until("the first making", &|| under_way() == Some(2));
         let second = start();
-        while under_way() != Some(3) {
-            std::thread::yield_now();
-        }
+        until("the second waiting", &|| under_way() == Some(3));
         release.send(()).unwrap();
         let (first, second) = (runtime.block_on(first).unwrap(), runtime.block_on(second).unwrap());
 
@@ -688,8 +729,59 @@ mod tests {
         let left = daemon.starting().len();
         let again = runtime.block_on(daemon.start(send_id, None, &folder, None));
 
+        // What a daemon that comes back loads, each file a thread of its own.
+        let files = std::fs::read_dir(directory.0.join("threads")).unwrap().count();
+
         assert!(panicked.is_err_and(|error| error.is_panic()), "the start did not panic");
         assert_eq!(left, 0, "the start that panicked is still under way");
         assert!(again.is_ok(), "the start sent again was not carried out");
+        assert_eq!(files, 1, "the start left a thread's file beside the one it was answered with");
+    }
+
+    /// Three starts of one identifier, the second waiting on the first's making, which panics, and the third coming
+    /// once it has: one making runs at a time, however its waiters and the start that comes after meet, so the two
+    /// left are answered with one thread, and the start made one file.
+    #[test]
+    fn a_start_whose_making_panics_while_others_wait_on_it_is_made_once_by_one_of_them() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(3).enable_all().build().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (held, made) = (Mutex::new(held), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let (daemon, _store, folder) = testing(&directory, {
+            let made = made.clone();
+            move || {
+                let call = made.fetch_add(1, Ordering::SeqCst);
+                held.lock().unwrap().recv().unwrap();
+                assert!(call > 0, "the agent would not start");
+                Box::new(TestAgent::default())
+            }
+        });
+        let send_id = SendId::new().unwrap();
+        let start = || {
+            let (daemon, folder) = (daemon.clone(), folder.clone());
+            runtime.spawn(async move { daemon.start(send_id, None, &folder, None).await.map(|thread| thread.id()) })
+        };
+        let under_way = || daemon.starting().get(&send_id).map(Arc::strong_count);
+
+        let first = start();
+        until("the first making", &|| made.load(Ordering::SeqCst) == 1);
+        let second = start();
+        // The table's hold, the first's, and the second's.
+        until("the second waiting", &|| under_way() == Some(3));
+        release.send(()).unwrap();
+        until("the first's end", &|| first.is_finished());
+        until("a making after it", &|| made.load(Ordering::SeqCst) == 2);
+        let third = start();
+        until("the third making or waiting", &|| made.load(Ordering::SeqCst) == 3 || under_way() == Some(3));
+        let makings = made.load(Ordering::SeqCst);
+        for _ in 0..2 {
+            let _ = release.send(());
+        }
+        let (second, third) = (runtime.block_on(second).unwrap(), runtime.block_on(third).unwrap());
+
+        assert_eq!(makings, 2, "a making ran beside another of the same start");
+        assert_eq!(second, third, "the starts left were answered with two threads");
+        assert_eq!(std::fs::read_dir(directory.0.join("threads")).unwrap().count(), 1, "one start made more files");
     }
 }
