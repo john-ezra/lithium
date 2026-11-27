@@ -1,5 +1,5 @@
 use nullcode_protocol::{local_socket_path, log_panics_by_place_only};
-use nullcoded::{Agents, Claude, LocalSocket, Store, TestAgent, serve, state_directory};
+use nullcoded::{Agents, Antigravity, Claude, LocalSocket, Store, TestAgent, serve, state_directory};
 use std::process::ExitCode;
 use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
@@ -35,9 +35,9 @@ async fn main() -> ExitCode {
         eprintln!("nullcoded: cannot watch for signals");
         return ExitCode::FAILURE;
     };
-    let claude = Claude::installed();
+    let (claude, antigravity) = (Claude::installed(), Antigravity::installed());
     tokio::select! {
-        result = serve(socket, store.clone(), agents(&claude)) => {
+        result = serve(socket, store.clone(), agents(&claude, &antigravity)) => {
             let Err(error) = result;
             eprintln!("nullcoded: cannot read the stored threads: {error}");
             return ExitCode::FAILURE;
@@ -49,8 +49,10 @@ async fn main() -> ExitCode {
     // synced to disk as the store closes, after which nothing more is recorded; and only then the agents ended, so
     // that a turn they are cut off in reads back as cut off by the daemon stopping.
     let saved = store.close();
-    if tokio::time::timeout(STOPPED_WITHIN, claude.stop()).await.is_err() {
+    let stopping = async { tokio::join!(claude.stop(), antigravity.stop()) };
+    if tokio::time::timeout(STOPPED_WITHIN, stopping).await.is_err() {
         claude.kill_now();
+        antigravity.kill_now();
         eprintln!("nullcoded: stopped without waiting any longer for its agents to end what they started");
         // Returning would wait for the runtime's tasks, which are what has not ended.
         std::process::exit(1);
@@ -66,9 +68,10 @@ async fn main() -> ExitCode {
 
 /// The agents a client can start threads on, by name, the first also for a client that names none. Each provider is
 /// registered here and nowhere else.
-fn agents(claude: &Claude) -> Agents {
-    let claude = claude.clone();
+fn agents(claude: &Claude, antigravity: &Antigravity) -> Agents {
+    let (claude, antigravity) = (claude.clone(), antigravity.clone());
     Agents::new()
         .register("claude", move |folder, session| Box::new(claude.agent(folder, session)))
+        .register("antigravity", move |folder, session| Box::new(antigravity.agent(folder, session)))
         .register("test", |_, _| Box::new(TestAgent::default()))
 }
