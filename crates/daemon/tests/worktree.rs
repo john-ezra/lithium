@@ -1096,19 +1096,39 @@ fn git_has_no_terminal_to_ask_on_even_when_the_daemon_runs_in_one() {
     assert_eq!(std::fs::read_to_string(&asked).unwrap(), "none\n", "the hook could open the daemon's terminal");
 }
 
+/// The first `git` on the test's `PATH`, which [`known`] gives every program it starts.
+fn installed_git() -> PathBuf {
+    let path = std::env::var_os("PATH").expect("the tests are given a PATH");
+    let found = std::env::split_paths(&path).map(|folder| folder.join("git")).find(|git| git.is_file());
+    found.expect("git is on the PATH")
+}
+
 /// What Git may reach is the user's to say for the making of a worktree the user asked for, and the daemon's for every
 /// other `git`. A daemon started where the user allows Git only `ssh` has a making honour that, so a partial clone
 /// whose remote is reached by `file` gets no worktree, in Git's words, and its remote is never asked; while taking away
-/// what that start made, and reading where a folder stands, are still told to reach no remote at all, as a trace Git
-/// keeps of itself shows of each `git` the daemon ran.
+/// what that start made, and reading where a folder stands, are still told to reach no remote at all, as a stand-in
+/// for `git`, first on the daemon's `PATH`, sees of each `git` the daemon ran.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_transports_the_user_allows_git_are_honoured_for_a_making_and_overridden_for_every_other_git() {
+    use std::os::unix::fs::PermissionsExt;
     let path = SocketPath::new();
     let partial = partial_clone(&path);
-    let trace = path.0.parent().unwrap().join("trace");
-    let variables = Path::new("GIT_ALLOW_PROTOCOL,GIT_NO_LAZY_FETCH");
-    let environment =
-        [("GIT_ALLOW_PROTOCOL", Path::new("ssh")), ("GIT_TRACE2_EVENT", &trace), ("GIT_TRACE2_ENV_VARS", variables)];
+    let (stand_in, seen) = (path.0.parent().unwrap().join("stand-in"), path.0.parent().unwrap().join("seen"));
+    std::fs::create_dir(&stand_in).unwrap();
+    // Each line is what the `git` was told of what it may reach, `-` for nothing, then all it was given to run.
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\t%s\\t%s\\n' \"${{GIT_ALLOW_PROTOCOL--}}\" \"${{GIT_NO_LAZY_FETCH--}}\" \"$*\" >> '{}'\n\
+         exec '{}' \"$@\"\n",
+        seen.display(),
+        installed_git().display()
+    );
+    std::fs::write(stand_in.join("git"), script).unwrap();
+    std::fs::set_permissions(stand_in.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path_given = std::env::join_paths(
+        std::iter::once(stand_in.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let environment = [("GIT_ALLOW_PROTOCOL", Path::new("ssh")), ("PATH", Path::new(&path_given))];
     let _daemon = Daemon::start(&path, &environment);
     let mut client = Client::join(&path.0).await;
     let answer = |message: Option<DaemonMessage>| match message.expect("the daemon answers") {
@@ -1140,36 +1160,33 @@ async fn the_transports_the_user_allows_git_are_honoured_for_a_making_and_overri
     assert!(reason.contains("transport 'file' not allowed"), "{reason}");
     assert_eq!(ran(&path), Vec::<String>::new(), "the remote was asked");
     assert_eq!(kept(&path).1, Vec::<String>::new());
-    // Each `git` the daemon ran, by Git's id for it, with the command it ran and the variables it was given of those
-    // the trace is told to name: a `git` that `git` starts has an id beneath its starter's.
-    let mut ran: std::collections::BTreeMap<String, (String, Vec<String>)> = Default::default();
-    for line in std::fs::read_to_string(&trace).unwrap().lines() {
-        let event: serde_json::Value = serde_json::from_str(line).unwrap();
-        let (Some(id), Some(kind)) = (event["sid"].as_str(), event["event"].as_str()) else { continue };
-        if id.contains('/') {
-            continue;
+    let mut each = std::collections::BTreeSet::new();
+    for line in std::fs::read_to_string(&seen).unwrap().lines() {
+        let [allowed, lazy, given] = line.splitn(3, '\t').collect::<Vec<_>>()[..] else { panic!("{line}") };
+        // The command is the first word given that is neither an option nor a setting's.
+        let mut words = given.split(' ');
+        let mut name = None;
+        while let Some(word) = words.next() {
+            match word {
+                "-c" => drop(words.next()),
+                option if option.starts_with('-') => {}
+                command => {
+                    name = Some(command);
+                    break;
+                }
+            }
         }
-        let (name, given) = ran.entry(id.to_owned()).or_default();
-        let field = |field: &str| event[field].as_str().unwrap().to_owned();
-        match kind {
-            "cmd_name" => *name = field("name"),
-            "def_param" => given.push(format!("{}={}", field("param"), field("value"))),
-            _ => {}
-        }
-    }
-    let mut seen = std::collections::BTreeSet::new();
-    for (name, given) in ran.values() {
-        // Git names no variable it was given empty, as each `git` that reaches no remote is `GIT_ALLOW_PROTOCOL`.
-        let expected = match name.as_str() {
-            "rev-parse" | "for-each-ref" | "branch" | "worktree" => "GIT_ALLOW_PROTOCOL=ssh",
-            "update-ref" | "symbolic-ref" => "GIT_NO_LAZY_FETCH=1",
+        let name = name.unwrap_or_else(|| panic!("the daemon ran git with no command: {given}"));
+        let told = match name {
+            "rev-parse" | "for-each-ref" | "branch" | "worktree" => ("ssh", "-"),
+            "update-ref" | "symbolic-ref" => ("", "1"),
             other => panic!("the daemon ran git {other}"),
         };
-        assert_eq!(given, &[expected], "git {name}");
-        seen.insert(name.as_str());
+        assert_eq!((allowed, lazy), told, "git {name}");
+        each.insert(name.to_owned());
     }
     let all = ["branch", "for-each-ref", "rev-parse", "symbolic-ref", "update-ref", "worktree"];
-    assert_eq!(seen.into_iter().collect::<Vec<_>>(), all);
+    assert_eq!(each.into_iter().collect::<Vec<_>>(), all);
 }
 
 /// The branch a start made is taken away with the rest when the start does not finish, however Git ended, even
