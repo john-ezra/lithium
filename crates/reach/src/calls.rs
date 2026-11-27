@@ -42,7 +42,8 @@ pub(crate) enum Treatment {
     OwnNewGroup { pid: usize, group: usize },
     /// Sends the signal in argument `signal` to the process, or the group by its negated id, in argument `pid`:
     /// allowed only of one of those `signals`, each held as the use beside it, and only to a child of this process's
-    /// own or to the group such a child leads.
+    /// own, to the group such a child leads, or to a group a live process is in whose session such a child leads, as
+    /// each job of a terminal's shell is.
     SignalsOwnChild { pid: usize, signal: usize, signals: &'static [(c_int, Held)] },
     /// Sends the signal in argument `signal` to the thread in argument `thread` of the process in argument
     /// `process`: allowed only of one of those `signals`, and only to the thread that makes the call, as a C
@@ -105,10 +106,10 @@ pub enum Held {
     WaitsForChildren,
     /// Holding a descriptor that refers to a child of its own.
     WatchesChildren,
-    /// Signalling a child of its own, or the group one leads.
+    /// Signalling a child of its own, the group one leads, or a group in the session one leads.
     SignalsChildren,
-    /// Hanging up a child of its own, or the group one leads, as a terminal that closes does, and letting it go on
-    /// if it was stopped, so that it can take the hangup.
+    /// Hanging up a child of its own, the group one leads, or a group in the session one leads, as a terminal that
+    /// closes does, and letting it go on if it was stopped, so that it can take the hangup.
     HangsUpChildren,
     /// Keeping a pseudo-terminal of its own, by its controller side: unlocking it, learning its number, opening its
     /// terminal side, and giving it a size.
@@ -136,8 +137,12 @@ impl std::fmt::Display for Held {
             Self::LeadsANewSession => "making itself the leader of a session of its own",
             Self::WaitsForChildren => "waiting for a child of its own to end",
             Self::WatchesChildren => "holding a descriptor that refers to a child of its own",
-            Self::SignalsChildren => "signalling a child of its own, or the group one leads",
-            Self::HangsUpChildren => "hanging up a child of its own, or the group one leads",
+            Self::SignalsChildren => {
+                "signalling a child of its own, the group one leads, or a group in the session one leads"
+            }
+            Self::HangsUpChildren => {
+                "hanging up a child of its own, the group one leads, or a group in the session one leads"
+            }
             Self::KeepsATerminal => "keeping a pseudo-terminal of its own, by its controller side",
             Self::TakesATerminal => "making the terminal it holds its session's controlling terminal",
         };

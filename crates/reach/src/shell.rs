@@ -76,7 +76,8 @@ impl Allowed {
             )],
             program,
             starts: Vec::new(),
-            makes: Vec::new(),
+            // Its job, which it starts in a process group of its own, as a shell starts each.
+            makes: vec![Held::LeadsANewGroup],
         };
         Ok(self.with(vec![daemon, stand_in]))
     }
