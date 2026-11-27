@@ -1,5 +1,7 @@
 use nullcode_protocol::{local_socket_path, log_panics_by_place_only};
-use nullcoded::{Agents, Antigravity, Claude, Codex, Git, LocalSocket, Store, TestAgent, serve, state_directory};
+use nullcoded::{
+    Agents, Antigravity, Claude, Codex, Git, LocalSocket, Store, Terminals, TestAgent, serve, state_directory,
+};
 use std::io::Write;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -37,9 +39,10 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let (claude, codex, antigravity) = (Claude::installed(), Codex::installed(), Antigravity::installed());
-    let git = Git::installed();
+    let (git, terminals) = (Git::installed(), Terminals::login());
+    let agents = agents(&claude, &codex, &antigravity);
     tokio::select! {
-        result = serve(socket, store.clone(), agents(&claude, &codex, &antigravity), git.clone()) => {
+        result = serve(socket, store.clone(), agents, git.clone(), terminals.clone()) => {
             let Err(error) = result;
             eprintln!("nullcoded: cannot read the stored threads: {error}");
             return ExitCode::FAILURE;
@@ -49,15 +52,18 @@ async fn main() -> ExitCode {
     }
     // Stopping goes in this order: no new client, as serving ends; every thread file the daemon changed written and
     // synced to disk as the store closes, after which nothing more is recorded; and only then the agents ended, so
-    // that a turn they are cut off in reads back as cut off by the daemon stopping, and every `git` ended, so that a
-    // worktree being made, which the store can no longer keep a thread for, is taken away.
+    // that a turn they are cut off in reads back as cut off by the daemon stopping, every `git` ended, so that a
+    // worktree being made, which the store can no longer keep a thread for, is taken away, and every terminal ended,
+    // with what runs in it.
     let saved = store.close();
-    let stopping = async { tokio::join!(claude.stop(), codex.stop(), antigravity.stop(), git.stop()) };
+    let stopping =
+        async { tokio::join!(claude.stop(), codex.stop(), antigravity.stop(), git.stop(), terminals.stop()) };
     let kill_now = || {
         claude.kill_now();
         codex.kill_now();
         antigravity.kill_now();
         git.kill_now();
+        terminals.kill_now();
     };
     match end_agents(saved, stopping, kill_now, STOPPED_WITHIN, &mut std::io::stderr()).await {
         Ending::Stopped => ExitCode::SUCCESS,

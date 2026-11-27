@@ -115,6 +115,19 @@ impl Thread {
         }
     }
 
+    /// Takes it that one of the thread's terminals has begun to run, if `running`, or has ended, and tells the
+    /// thread's clients whether a terminal runs for the thread, if it did not before. Each terminal tells both, in
+    /// that order, but one may tell it has ended after the next has begun, so the thread counts those that run. A
+    /// terminal runs only while the daemon does, so this is not recorded in the thread's file.
+    pub fn terminal_running(&self, running: bool) {
+        let mut state = self.record.lock();
+        state.terminals = if running { state.terminals + 1 } else { state.terminals.saturating_sub(1) };
+        let running = state.terminals > 0;
+        if state.thread.terminal != running {
+            Record::tell_locked(&mut state, ThreadEvent::Terminal { running });
+        }
+    }
+
     /// The thread as a list shows it now, held so: no change to it is made, and so none sent to the list, until
     /// the hold is let go; or `None` once the thread is deleted, when the list has been told it left.
     pub fn hold_summary(&self) -> Option<HeldSummary<'_>> {
@@ -352,8 +365,8 @@ struct State {
     /// Whether a client has asked what the user may choose, and the agent has yet to be asked.
     offer_wanted: bool,
     /// What the thread last ran on, of each part, which a program the agent starts starts on unless the user chose
-    /// otherwise: what a program the thread followed last said it ran on, took, or was started on, but never a choice
-    /// that skips permission checks, which lasts only as long as its program.
+    /// otherwise: what a program the thread followed last said it ran on, but never a choice that skips permission
+    /// checks, which lasts only as long as its program.
     runs_on: RunsOn,
     /// The program the agent runs for the thread, which the thread follows, if one runs.
     program: Option<Followed>,
@@ -363,6 +376,8 @@ struct State {
     next_handing: u64,
     /// Which of the agent's choices skip its provider's permission checks.
     skips: SkipsChecks,
+    /// How many of the thread's terminals have said they run and are yet to say they have ended.
+    terminals: usize,
 }
 
 /// A program of the agent's that the thread follows.
@@ -465,6 +480,7 @@ impl Record {
             handing: [None; 2],
             next_handing: 0,
             skips,
+            terminals: 0,
         };
         Self { state: Mutex::new(state) }
     }
@@ -1101,6 +1117,27 @@ mod tests {
                 Ok(())
             })
         }
+    }
+
+    /// A thread says a terminal runs while any of its terminals does: one that tells it has ended after the next has
+    /// told it runs, as one whose relay is slow to finish may, leaves the thread saying one runs.
+    #[tokio::test]
+    async fn a_thread_says_a_terminal_runs_while_any_of_its_terminals_does() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let stored = store.create("test", "/", &Origin::default()).unwrap();
+        let thread = Thread::start(stored, store.clone(), Box::new(Slow), unlisted(), Account::new(false));
+        let (_, mut events) = thread.subscribe().unwrap();
+
+        thread.terminal_running(true);
+        thread.terminal_running(true);
+        thread.terminal_running(false);
+        let after_one = thread.subscribe().unwrap().0.terminal;
+        thread.terminal_running(false);
+
+        assert!(after_one, "the thread said no terminal runs while one did");
+        let told: Vec<ThreadEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert_eq!(told, [ThreadEvent::Terminal { running: true }, ThreadEvent::Terminal { running: false }]);
     }
 
     /// An agent that stops late, but within its time to stop, ends the turn itself, when it stops and not before, as

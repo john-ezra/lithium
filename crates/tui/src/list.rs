@@ -59,10 +59,10 @@ pub struct List {
     theme: Theme,
 }
 
-/// What follows the thread's name where the daemon deleted it without knowing that everything its agent started had
-/// ended.
+/// What follows the thread's name where the daemon deleted it without knowing that everything it ran for the thread,
+/// its agent and its terminal and what each started, had ended.
 pub const DELETED_OUTLIVED: &str =
-    ", though the daemon could not tell that everything its agent started had ended: some of it may still be running.";
+    ", though the daemon could not tell that everything it ran for it had ended: some of it may still be running.";
 
 /// A deletion sent to the daemon that has yet to be answered.
 struct Deletion {
@@ -1085,7 +1085,7 @@ mod tests {
         assert!(rows(&deleted).iter().all(|row| !row.ends_with("Write the notes test")), "{deleted}");
     }
 
-    /// A deletion the daemon carried out without knowing that everything its agent started has ended says so, as the
+    /// A deletion the daemon carried out without knowing that everything it ran for the thread has ended says so, as the
     /// thread leaves the list.
     #[test]
     fn a_deletion_of_which_something_may_still_run_says_so() {

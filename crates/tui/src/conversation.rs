@@ -1159,6 +1159,7 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::Asked { .. }
         | ThreadEvent::Questioned { .. }
         | ThreadEvent::HeadChanged { .. }
+        | ThreadEvent::Terminal { .. }
         | ThreadEvent::SettingsChanged { .. }
         | ThreadEvent::LimitsChanged { .. }
         | ThreadEvent::Offered { .. }

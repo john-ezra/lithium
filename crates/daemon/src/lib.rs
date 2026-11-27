@@ -22,6 +22,7 @@ mod head;
 mod jsonrpc;
 mod socket;
 mod store;
+mod terminal;
 mod test_agent;
 mod thread;
 
@@ -37,6 +38,7 @@ pub use daemon::Agents;
 pub use git::Git;
 pub use socket::LocalSocket;
 pub use store::{Store, VERSION as THREAD_VERSION, read_thread, state_directory};
+pub use terminal::Terminals;
 pub use test_agent::{REPLY, TestAgent};
 
 use daemon::Daemon;
@@ -46,10 +48,16 @@ use std::sync::Arc;
 
 /// Serves every thread in `store` whose agent is among `agents`, and every thread clients start on them, to each
 /// client that connects to `socket`, until the future is dropped, which closes the socket. It learns where each
-/// thread's folder stands, and makes worktrees, with `git`. The error is the failure to list the stored threads. Must
-/// be polled inside a multi-threaded Tokio runtime.
-pub async fn serve(socket: LocalSocket, store: Store, agents: Agents, git: Git) -> io::Result<Infallible> {
-    let daemon = Arc::new(Daemon::open(store, agents, git)?);
+/// thread's folder stands, and makes worktrees, with `git`, and opens a thread's terminal with `terminals`. The error
+/// is the failure to list the stored threads. Must be polled inside a multi-threaded Tokio runtime.
+pub async fn serve(
+    socket: LocalSocket,
+    store: Store,
+    agents: Agents,
+    git: Git,
+    terminals: Terminals,
+) -> io::Result<Infallible> {
+    let daemon = Arc::new(Daemon::open(store, agents, git, terminals)?);
     loop {
         match socket.accept().await {
             Ok(stream) => {

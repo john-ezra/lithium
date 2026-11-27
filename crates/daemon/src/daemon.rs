@@ -3,8 +3,9 @@ use crate::agent::{Agent, Constructor};
 use crate::git::Git;
 use crate::head::Heads;
 use crate::store::{Origin, Store};
+use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
-use nullcode_protocol::{Diff, NewWorktree, ThreadId, ThreadSummary};
+use nullcode_protocol::{Diff, NewWorktree, TerminalId, TerminalSession, TerminalSize, ThreadId, ThreadSummary};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
@@ -47,12 +48,13 @@ impl Agents {
     }
 }
 
-/// The threads a daemon serves, kept in its store, the agents it can start them on, and the `git` it learns of their
-/// folders by and makes their worktrees with.
+/// The threads a daemon serves, kept in its store, the agents it can start them on, the `git` it learns of their
+/// folders by and makes their worktrees with, and the terminals it opens in their folders.
 pub(crate) struct Daemon {
     agents: Agents,
     store: Store,
     git: Git,
+    terminals: Terminals,
     /// Held while a thread joins it and while the list is taken, so that a client that asks for the list is told
     /// of every thread, as it stands or as it joins.
     threads: Mutex<HashMap<ThreadId, Served>>,
@@ -74,27 +76,44 @@ impl Accounts {
     }
 }
 
-/// A thread the daemon serves, what reads where its folder stands in Git, and the commit the folder was at when the
-/// thread started, if Git could say, which what has changed in it is told from.
+/// Why the daemon cannot do what a client asked of the thread `id`, which it does not have, in words for the user.
+pub(crate) fn no_such_thread(id: ThreadId) -> String {
+    format!("this daemon has no thread {}", id.0)
+}
+
+/// A thread's terminal, as a client that asked for it is given it.
+pub(crate) enum Opened {
+    /// The terminal that runs, or was started, to follow.
+    Terminal(Following, Feed),
+    /// The terminal asked for no longer runs, with what the daemon knows of what ran in it.
+    Ended(TerminalSession),
+    /// None could be started, for this reason, in words for the user.
+    Failed(String),
+}
+
+/// A thread the daemon serves, what reads where its folder stands in Git, the commit the folder was at when the
+/// thread started, if Git could say, which what has changed in it is told from, and its terminal, if it has had one,
+/// which ends as it is dropped.
 struct Served {
     thread: Arc<Thread>,
     head: Heads,
     started_at: Option<String>,
+    terminal: Option<Terminal>,
 }
 
 impl Served {
     fn new(thread: Thread, started_at: Option<String>, git: &Git) -> Self {
         let thread = Arc::new(thread);
-        Self { head: Heads::follow(&thread, git.clone()), thread, started_at }
+        Self { head: Heads::follow(&thread, git.clone()), thread, started_at, terminal: None }
     }
 }
 
 impl Daemon {
     /// A daemon serving every thread in `store` whose agent is one of `agents`, running `git` for their folders, read
-    /// as [`Store::load_threads`] says. A thread file that cannot be read, or whose agent is not among them, is
-    /// reported on stderr and left as it is. Must be called inside a Tokio runtime; the error is the failure to list
-    /// the store's threads.
-    pub(crate) fn open(store: Store, agents: Agents, git: Git) -> io::Result<Self> {
+    /// as [`Store::load_threads`] says, and opening `terminals` in them. A thread file that cannot be read, or whose
+    /// agent is not among them, is reported on stderr and left as it is. Must be called inside a Tokio runtime; the
+    /// error is the failure to list the store's threads.
+    pub(crate) fn open(store: Store, agents: Agents, git: Git, terminals: Terminals) -> io::Result<Self> {
         let mut threads = HashMap::new();
         let (list, _) = broadcast::channel(LIST_BACKLOG);
         let accounts = Accounts::default();
@@ -136,7 +155,7 @@ impl Daemon {
                  content is removed until the daemon starts again: {why}"
             );
         }
-        Ok(Self { agents, store, git, threads: Mutex::new(threads), list, accounts })
+        Ok(Self { agents, store, git, terminals, threads: Mutex::new(threads), list, accounts })
     }
 
     /// Starts a thread on the agent registered as `agent`, or on the first registered if `agent` is `None`, working
@@ -216,6 +235,56 @@ impl Daemon {
         Some(async move { git.diff(Path::new(&folder), started_at.as_deref()).await })
     }
 
+    /// Opens the terminal of the thread `id` for a client whose room for it is `size`: the one that runs, or else one
+    /// started in the thread's folder; or `None` if the daemon has no such thread.
+    pub(crate) fn open_terminal(&self, id: ThreadId, size: TerminalSize) -> Option<Opened> {
+        let mut threads = self.lock();
+        let served = threads.get_mut(&id)?;
+        served.terminal.take_if(|terminal| terminal.ended().is_some());
+        if let Some(terminal) = &served.terminal {
+            let (following, feed) = terminal.open(size);
+            return Some(Opened::Terminal(following, feed));
+        }
+        let folder = served.thread.folder();
+        // The terminal tells a thread that has gone nothing, and does not keep it.
+        let thread = Arc::downgrade(&served.thread);
+        let told = move |running| thread.upgrade().into_iter().for_each(|thread| thread.terminal_running(running));
+        Some(match self.terminals.start(id, Path::new(&folder), size, told) {
+            Ok(terminal) => {
+                let (following, feed) = served.terminal.insert(terminal).open(size);
+                Opened::Terminal(following, feed)
+            }
+            Err(error) => Opened::Failed(format!("cannot start a shell in {folder}: {error}")),
+        })
+    }
+
+    /// Whether the terminal the thread `id` has kept has ended, and how many things hold it but the daemon, as
+    /// [`Terminal::holders`] says; if it has one.
+    #[cfg(test)]
+    pub(crate) fn terminal_held(&self, id: ThreadId) -> Option<(bool, usize)> {
+        let threads = self.lock();
+        let terminal = threads.get(&id)?.terminal.as_ref()?;
+        Some((terminal.ended().is_some(), terminal.holders()))
+    }
+
+    /// Follows the terminal `terminal` of the thread `id`, if it runs, for a client whose room for it is `size`,
+    /// starting none, or else says what the daemon still knows of it; or `None` if the daemon has no such thread. The
+    /// daemon keeps only a thread's last terminal, until another is opened.
+    pub(crate) fn follow_terminal(&self, id: ThreadId, terminal: TerminalId, size: TerminalSize) -> Option<Opened> {
+        let threads = self.lock();
+        let kept = threads.get(&id)?.terminal.as_ref().filter(|kept| kept.id() == terminal);
+        Some(match kept.map(|kept| (kept, kept.ended())) {
+            Some((kept, None)) => {
+                let (following, feed) = kept.follow(size);
+                Opened::Terminal(following, feed)
+            }
+            Some((_, Some(session))) => Opened::Ended(session),
+            // Ended long enough ago that another has been opened since, or under a daemon run before this one, of
+            // which the daemon keeps nothing.
+            None => Opened::Ended(TerminalSession::Unknown),
+        })
+    }
+
     /// Asks where the folder of the thread `id` stands now, for a client that shows it again, if the daemon still
     /// has it.
     pub(crate) fn look(&self, id: ThreadId) {
@@ -230,13 +299,17 @@ impl Daemon {
     }
 
     /// Deletes the thread `id`, as [`Thread::delete`] says, and once it is gone from disk takes it out of the table,
-    /// and returns once nothing its agent started still runs, with whether that is known, as [`Thread::stop`] says.
-    /// The error says, for the user, why it was not deleted.
+    /// and returns once nothing its agent started still runs, nor anything in its terminal, with whether that is
+    /// known, as [`Thread::stop`] and [`Terminals::end_all_of`] say. The error says, for the user, why it was not
+    /// deleted.
     pub(crate) async fn delete(&self, id: ThreadId) -> Result<bool, String> {
-        let thread = self.thread(id).ok_or_else(|| format!("this daemon has no thread {}", id.0))?;
+        let thread = self.thread(id).ok_or_else(|| no_such_thread(id))?;
         thread.delete(self.store.clone()).await.map_err(|error| error.to_string())?;
-        self.lock().remove(&id);
-        Ok(thread.stop().await)
+        let served = self.lock().remove(&id);
+        // Its terminal, if one runs, begins to end as it is dropped, as every follower of it is told.
+        drop(served);
+        let (agent, terminal) = tokio::join!(thread.stop(), self.terminals.end_all_of(id));
+        Ok(agent && terminal)
     }
 
     /// The names of the agents threads start on, the first being the one a start that names none is on.
@@ -297,6 +370,11 @@ mod tests {
         Git::with_settings("/dev/null")
     }
 
+    /// Terminals for a test that opens none.
+    fn no_terminals() -> Terminals {
+        Terminals::with_shell(["/bin/false"])
+    }
+
     /// A client that takes the list as a thread starts is told of that thread, in the list or after it, so that a
     /// list followed from any moment holds every thread there is.
     #[test]
@@ -305,7 +383,7 @@ mod tests {
         let _entered = runtime.enter();
         let directory = TestDirectory::new();
         let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
-        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated()).unwrap();
+        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), no_terminals()).unwrap();
         let folder = directory.0.to_str().unwrap();
         // A thread joins in a window of a few instructions, which a list taken over and over meets in enough rounds.
         for round in 0..100 {
@@ -352,7 +430,7 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
 
-        let daemon = Daemon::open(store.clone(), agents, isolated()).unwrap();
+        let daemon = Daemon::open(store.clone(), agents, isolated(), no_terminals()).unwrap();
 
         let served: Vec<u64> = (1..=3).filter(|id| daemon.thread(ThreadId(*id)).is_some()).collect();
         assert_eq!(served, [2]);
@@ -399,7 +477,7 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
 
-        let daemon = Daemon::open(store.clone(), agents, isolated()).unwrap();
+        let daemon = Daemon::open(store.clone(), agents, isolated(), no_terminals()).unwrap();
 
         assert!(
             daemon.thread(ThreadId(1)).is_none(),
@@ -427,7 +505,7 @@ mod tests {
         let _entered = runtime.enter();
         let directory = TestDirectory::new();
         let agents = Agents::new().register("quiet", |_, _| -> Box<dyn Agent> { Box::new(Quiet) });
-        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated()).unwrap();
+        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), no_terminals()).unwrap();
         let thread = runtime.block_on(daemon.start(None, directory.0.to_str().unwrap(), None)).unwrap();
         // Each turn changes the thread to working and back to idle, in a window of a few instructions that lists
         // taken over and over, by several clients at once, meet in enough turns.
@@ -477,7 +555,7 @@ mod tests {
         let _entered = runtime.enter();
         let directory = TestDirectory::new();
         let agents = Agents::new().register("quiet", |_, _| -> Box<dyn Agent> { Box::new(Quiet) });
-        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated()).unwrap();
+        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), no_terminals()).unwrap();
         const LISTERS: usize = 4;
         for round in 0..500 {
             // A new thread's summaries each differ from the last: untitled and idle, working on its first message,
@@ -554,7 +632,7 @@ mod tests {
         std::fs::rename(&replacement, directory.thread_file(1)).unwrap();
 
         let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
-        let daemon = Daemon::open(store, agents, isolated()).unwrap();
+        let daemon = Daemon::open(store, agents, isolated(), no_terminals()).unwrap();
 
         assert!(daemon.thread(ThreadId(1)).is_some(), "the thread put in place was not loaded");
         assert!(image.exists(), "content the loaded thread refers to was swept");
@@ -589,11 +667,74 @@ mod tests {
         std::io::Write::write_all(&mut file, lines.concat().as_bytes()).unwrap();
 
         let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
-        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated()).unwrap();
+        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), no_terminals()).unwrap();
 
         let thread = daemon.thread(ThreadId(1)).expect("the thread was not loaded").subscribe().unwrap().0;
         let kinds: Vec<_> = thread.items.iter().map(|item| item.kind).collect();
         assert_eq!(kinds, [ItemKind::UserMessage, ItemKind::Failure], "the handed message's turn: {thread:?}");
         assert!(image.exists(), "content the thread refers to was swept");
+    }
+
+    /// What a terminal's feed hands on, until `until` holds of all of it, as text.
+    async fn handed_until(feed: &mut Feed, until: impl Fn(&str) -> bool) -> (Option<TerminalId>, String) {
+        let (mut named, mut handed) = (None, String::new());
+        let waited = tokio::time::timeout(Duration::from_secs(30), async {
+            while !until(&handed) {
+                match feed.next().await.expect("the terminal ended") {
+                    nullcode_protocol::TerminalEvent::Screen { terminal, screen, .. } => {
+                        named = Some(terminal);
+                        handed.push_str(&String::from_utf8_lossy(&screen.0));
+                    }
+                    nullcode_protocol::TerminalEvent::Output { bytes } => {
+                        handed.push_str(&String::from_utf8_lossy(&bytes.0));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        waited.await.expect("the terminal never handed on what was waited for");
+        (named, handed)
+    }
+
+    /// A client back after its link dropped asks to follow the terminal it showed, which ended meanwhile with the
+    /// daemon giving up on a process in its session; and the daemon says so while it keeps that terminal, and once
+    /// another client has opened another in its place, says it no longer knows, never that all of it ended.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_terminal_that_ended_with_some_of_it_given_up_on_is_never_said_to_have_emptied_once_it_is_forgotten() {
+        let directory = TestDirectory::new();
+        let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
+        // Each shell says who it is, and the first exits once the test says so.
+        let script = "echo \"shell $$.\"; while [ ! -e go ]; do sleep 0.01; done; rm go; exit 0";
+        let terminals = Terminals::with_shell(["/bin/sh", "-c", script]);
+        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), terminals).unwrap();
+        let thread = daemon.start(None, directory.0.to_str().unwrap(), None).await.unwrap().id();
+        let size = TerminalSize { cols: 80, rows: 24 };
+        let shows_shell = |handed: &str| handed.split("shell ").skip(1).any(|after| after.contains('.'));
+
+        let Some(Opened::Terminal(showing, mut shown)) = daemon.open_terminal(thread, size) else {
+            panic!("no terminal was opened")
+        };
+        let (first, handed) = handed_until(&mut shown, shows_shell).await;
+        let shell: libc::pid_t =
+            handed.split("shell ").nth(1).and_then(|id| id.split('.').next()?.parse().ok()).unwrap();
+        let _given_up = crate::child::group::tests::untold(shell);
+        drop((showing, shown));
+        std::fs::write(directory.0.join("go"), "").unwrap();
+        let waited = Instant::now();
+        while !daemon.terminal_held(thread).is_some_and(|(ended, _)| ended) {
+            assert!(waited.elapsed() < Duration::from_secs(30), "the terminal never ended");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let first = first.unwrap();
+        let kept = daemon.follow_terminal(thread, first, size);
+        let Some(Opened::Terminal(_other, mut another)) = daemon.open_terminal(thread, size) else {
+            panic!("no other terminal was opened")
+        };
+        let (second, _) = handed_until(&mut another, shows_shell).await;
+        let forgotten = daemon.follow_terminal(thread, first, size);
+
+        assert!(matches!(kept, Some(Opened::Ended(TerminalSession::GivenUp))), "while kept");
+        assert_ne!(second, Some(first), "the same terminal was opened again");
+        assert!(matches!(forgotten, Some(Opened::Ended(TerminalSession::Unknown))), "once another was opened");
     }
 }

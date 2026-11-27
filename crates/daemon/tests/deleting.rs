@@ -184,6 +184,8 @@ fn about(message: &DaemonMessage, thread: ThreadId) -> bool {
         | DaemonMessage::Gone { thread: id } => *id == thread,
         DaemonMessage::Listed { thread: summary } => summary.id == thread,
         DaemonMessage::List { threads, .. } => threads.iter().any(|summary| summary.id == thread),
+        // A terminal's messages are its own, which end with its own end, as a deleted thread's terminal's do.
+        DaemonMessage::Terminal { .. } => false,
         DaemonMessage::Refused { .. } | DaemonMessage::Diff { .. } | DaemonMessage::NoDiff { .. } => false,
     }
 }

@@ -13,7 +13,7 @@
 use nullcode_protocol::{
     Attachment, ClientMessage, DaemonMessage, Hello, ItemKind, Thread, ThreadEvent, decode, encode,
 };
-use nullcoded::{Agent, Agents, Git, LocalSocket, Start, Store, TestAgent, Turn, TurnFuture, serve};
+use nullcoded::{Agent, Agents, Git, LocalSocket, Start, Store, Terminals, TestAgent, Turn, TurnFuture, serve};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -125,7 +125,7 @@ fn measure(directory: &Path, agents: Agents, agent: &str, turns: usize) -> std::
     let (thread, lasted) = runtime.block_on(async {
         let started = tokio::time::Instant::now();
         let socket = LocalSocket::bind(&socket_path)?;
-        let daemon = tokio::spawn(serve(socket, store.clone(), agents, Git::installed()));
+        let daemon = tokio::spawn(serve(socket, store.clone(), agents, Git::installed(), Terminals::login()));
         let writeback = tokio::spawn(write_back(directory.join("threads")));
         let thread = converse(&socket_path, agent, &folder, turns).await;
         daemon.abort();
