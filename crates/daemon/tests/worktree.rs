@@ -174,6 +174,46 @@ async fn a_thread_started_in_a_worktree_works_there_on_a_new_branch_from_the_rep
     assert!(listed.contains(&format!("worktree {}\n", first.folder)), "Git does not know the worktree:\n{listed}");
 }
 
+/// A worktree is the user's work, not the thread's record, so deleting the thread leaves it exactly as it was: its
+/// folder and all in it, its branch, and Git's record of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_thread_started_in_a_worktree_leaves_the_worktree_its_branch_and_gits_record_of_it() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    let mut client = Client::join(&path.0).await;
+    let mut thread = start_in_worktree(&mut client, &project, None).await;
+    client.exchange(&mut thread, "Hi").await;
+    let worktree = PathBuf::from(&thread.folder);
+    std::fs::write(worktree.join("notes.md"), "Work in progress\n").unwrap();
+    let as_it_was = || {
+        (
+            kept(&path).1,
+            git(&worktree, &["status", "--porcelain", "--untracked-files=all"]),
+            git(&project, &["for-each-ref", "--format=%(refname) %(objectname)"]),
+            git(&project, &["worktree", "list", "--porcelain"]),
+        )
+    };
+    let before = as_it_was();
+
+    client.send(ClientMessage::Delete { thread: thread.id }).await;
+    loop {
+        match client.message().await.expect("the daemon answers the deletion") {
+            DaemonMessage::Deleted { .. } => break,
+            DaemonMessage::Refused { reason } => panic!("the deletion was refused: {reason}"),
+            _ => {}
+        }
+    }
+
+    assert_eq!(kept(&path).0, Vec::<String>::new(), "the thread's file is still there");
+    assert_eq!(as_it_was(), before, "deleting the thread changed its worktree");
+    assert_eq!(before.0, ["project/nullcode-1"]);
+    assert_eq!(before.1, "?? notes.md");
+    assert!(before.2.contains("refs/heads/nullcode-1 "), "the branch was never made: {}", before.2);
+    assert!(before.3.contains(&format!("worktree {}\n", thread.folder)), "Git never knew the worktree: {}", before.3);
+    assert_eq!(std::fs::read_to_string(worktree.join("notes.md")).unwrap(), "Work in progress\n");
+}
+
 /// A branch the user names is made as named, and its folder takes the name with each slash a hyphen, or that and a
 /// number where a folder of that name is there already.
 #[tokio::test(flavor = "multi_thread")]

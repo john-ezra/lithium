@@ -41,11 +41,22 @@ pub trait Agent: Send + 'static {
     fn wake(&mut self) -> WakeFuture<'_> {
         Box::pin(std::future::pending())
     }
+
+    /// Returns, once the agent has been dropped, when nothing it started for `thread` still runs, such as a
+    /// provider's program and what that program started, ending what has yet to end, with whether all of it is known
+    /// to have ended, rather than given up on, as a process that outlives being killed is. The thread waits for it as
+    /// it is deleted, so that nothing of a conversation deleted goes on, or the deletion says it may. By default an
+    /// agent starts nothing that outlives it.
+    fn ended(&self, _thread: ThreadId) -> EndedFuture {
+        Box::pin(std::future::ready(true))
+    }
 }
 
 pub type TurnFuture<'a> = Pin<Box<dyn Future<Output = Result<(), TurnFailed>> + Send + 'a>>;
 
 pub type WakeFuture<'a> = Pin<Box<dyn Future<Output = String> + Send + 'a>>;
+
+pub type EndedFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
 
 /// What opened a turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,8 +306,8 @@ impl Turn {
 
     /// `content`, whose media type is `media_type`, as the daemon keeps it, which [`Self::attach`] describes.
     async fn kept(&self, media_type: &str, content: Vec<u8>) -> io::Result<Attachment> {
-        let (store, media_type) = (self.store.clone(), media_type.to_owned());
-        tokio::task::spawn_blocking(move || store.keep(&media_type, content)).await.map_err(io::Error::other)?
+        let (store, thread, media_type) = (self.store.clone(), self.thread(), media_type.to_owned());
+        tokio::task::spawn_blocking(move || store.keep(thread, &media_type, content)).await.map_err(io::Error::other)?
     }
 
     /// Keeps `kept` in the thread's record for the thread's agent, in place of whatever it kept before, such as the

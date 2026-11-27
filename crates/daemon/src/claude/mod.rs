@@ -6,7 +6,7 @@ mod translate;
 
 pub use translate::takes_up;
 
-use crate::agent::{Agent, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
+use crate::agent::{Agent, EndedFuture, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
 use crate::child::Adapter;
 use crate::child::group::Groups;
 use nullcode_protocol::{Answer, ItemId, ThreadId};
@@ -606,6 +606,11 @@ impl Unfinished {
 }
 
 impl Agent for ClaudeAgent {
+    fn ended(&self, thread: ThreadId) -> EndedFuture {
+        let groups = self.claude.groups.clone();
+        Box::pin(async move { groups.end_all_of(thread).await })
+    }
+
     fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             let Start::Message(prompt) = start else {
