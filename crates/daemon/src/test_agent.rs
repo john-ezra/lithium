@@ -22,7 +22,8 @@ const MODES: [(&str, &str, &str, bool); 2] = [
 
 /// The built-in agent: it answers every message with [`REPLY`], one word at a time, and stops where it is when
 /// interrupted. It offers models and permission modes that change nothing, as the program it says it runs from the
-/// first time it is asked what it offers, which is itself and never ends, and runs on each as soon as it is chosen.
+/// first time it is asked what it offers or sent a message, which is itself and never ends, and runs on each as soon
+/// as it is chosen.
 pub struct TestAgent {
     piece_delay: Duration,
     program: Option<Program>,
@@ -33,6 +34,24 @@ impl TestAgent {
     pub fn new(piece_delay: Duration) -> Self {
         Self { piece_delay, program: None }
     }
+
+    /// Starts its program by `start`, if it has none, on what the thread holds, its first model and mode standing for
+    /// what the thread has never run on, and says at once that it runs on that.
+    fn run(&mut self, start: impl FnOnce(RunsOn) -> (Program, RunsOn)) {
+        if self.program.is_none() {
+            let (program, on) = start(RunsOn { model: Some(models()[0].clone()), mode: Some(modes()[0].clone()) });
+            program.said(said(&on), on);
+            self.program = Some(program);
+        }
+    }
+}
+
+fn models() -> [Choosable; 2] {
+    MODELS.map(|(id, name, description)| choosable((id, name, description, false)))
+}
+
+fn modes() -> [Choosable; 2] {
+    MODES.map(choosable)
 }
 
 /// One of the test agent's choices, by its id, name, and description, and whether it skips the checks.
@@ -56,6 +75,7 @@ impl Default for TestAgent {
 impl Agent for TestAgent {
     fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
+            self.run(|defaults| turn.start_program(defaults));
             let reply = turn.start_item(ItemKind::AssistantText, "");
             for piece in REPLY.split_inclusive(' ') {
                 tokio::select! {
@@ -68,18 +88,9 @@ impl Agent for TestAgent {
         })
     }
 
-    /// Starts its program the first time, on what the thread holds, its first model and mode standing for what the
-    /// thread has never run on, and says at once that it runs on that.
     fn offer<'a>(&'a mut self, between: &'a mut Between) -> OfferFuture<'a> {
-        let models = MODELS.map(|(id, name, description)| choosable((id, name, description, false)));
-        let modes = MODES.map(choosable);
-        if self.program.is_none() {
-            let defaults = RunsOn { model: Some(models[0].clone()), mode: Some(modes[0].clone()) };
-            let (program, on) = between.start_program(defaults);
-            program.said(said(&on), on);
-            self.program = Some(program);
-        }
-        Box::pin(std::future::ready(Offer::Choices { models: models.to_vec(), modes: modes.to_vec() }))
+        self.run(|defaults| between.start_program(defaults));
+        Box::pin(std::future::ready(Offer::Choices { models: models().to_vec(), modes: modes().to_vec() }))
     }
 
     fn choose<'a>(&'a mut self, part: Part, choice: &'a Choosable, _between: &'a mut Between) -> ChooseFuture<'a> {

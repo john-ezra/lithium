@@ -6,7 +6,8 @@ use ItemState::{Complete, Failed};
 use client::{Client, Run, SocketPath, start_daemon, temp_folder};
 use nullcode_protocol::{
     Answer, Attachment, Choice, ClientMessage, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Limits,
-    Question, Reply, Request, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode, encode,
+    Question, Reply, Request, Setting, Settings, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode,
+    encode,
 };
 use nullcoded::{
     Agent, Agents, FromUser, LocalSocket, REPLY, Start, TestAgent, Turn, TurnFailed, TurnFuture, WakeFuture,
@@ -301,7 +302,13 @@ fn fresh(id: ThreadId, agent: &str, folder: impl Into<String>) -> Thread {
     Thread { limits: Limits::NoSource, ..Thread::new(id, agent, folder) }
 }
 
-/// The thread after one exchange: the user's message, and the test agent's reply in full.
+/// What the test agent's program says it runs on, which it starts on as a thread's first message reaches it.
+fn first_settings() -> Settings {
+    Settings { model: Setting::new("first".to_owned()), mode: Setting::new("asks first".to_owned()) }
+}
+
+/// The thread after one exchange: the user's message, and the test agent's reply in full, from the program it
+/// started for the message.
 fn after_one_exchange(thread: &Thread, message: &str) -> Thread {
     Thread {
         items: vec![
@@ -309,6 +316,7 @@ fn after_one_exchange(thread: &Thread, message: &str) -> Thread {
             item(1, ItemKind::AssistantText, REPLY, Complete),
         ],
         running_turn: None,
+        settings: first_settings(),
         ..thread.clone()
     }
 }
@@ -323,13 +331,14 @@ async fn a_message_gets_a_turn_whose_reply_streams_as_appended_pieces() {
     client.send(ClientMessage::Send { thread: thread.id, text: "Hi there".to_owned() }).await;
     let events = client.events_until_turn_completes(thread.id).await;
 
-    let [waiting, first, reply_started, pieces @ .., reply_completed, last] = &events[..] else {
+    let [waiting, started_on, first, reply_started, pieces @ .., reply_completed, last] = &events[..] else {
         panic!("too few events: {events:?}");
     };
     assert_eq!(
-        [waiting, first, reply_started, reply_completed, last],
+        [waiting, started_on, first, reply_started, reply_completed, last],
         [
             &ThreadEvent::MessageWaiting { item: ItemId(0), text: "Hi there".to_owned() },
+            &ThreadEvent::SettingsChanged { settings: first_settings() },
             &ThreadEvent::TurnStarted { message: ItemId(0) },
             &ThreadEvent::ItemStarted { item: ItemId(1), kind: ItemKind::AssistantText, text: String::new() },
             &ThreadEvent::ItemCompleted { item: ItemId(1) },

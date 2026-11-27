@@ -1007,3 +1007,35 @@ async fn the_test_agent_offers_models_and_modes_and_runs_on_a_choice_as_soon_as_
     assert_eq!(asked, (Some("second".to_owned()), Some("asks first".to_owned())));
     assert_eq!((model(&thread), mode(&thread)), (Some("second"), Some("skips checks")));
 }
+
+/// The test agent's program is followed wherever it runs, a message's turn included: a pick made while a turn ran,
+/// and still waiting as the daemon stopped, is taken by the next message's program after the daemon starts again.
+#[test]
+fn a_pick_of_the_test_agents_left_waiting_as_the_daemon_stopped_is_taken_by_the_next_message() {
+    let path = SocketPath::new();
+    let agents = |delay| Agents::new().register("test", move |_, _| Box::new(TestAgent::new(delay)));
+    let run = Run::start(&path, agents(Duration::from_millis(100)));
+    let id = run.block_on(async {
+        let (mut client, mut thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
+        offered(&mut client, &mut thread).await;
+        client.send(ClientMessage::Send { thread: thread.id, text: "Run".to_owned() }).await;
+        until(&mut client, &mut thread, "a turn running", |thread| thread.running_turn.is_some()).await;
+        choose(&mut client, &mut thread, Part::Model, "second", |stands| *stands == Stands::Waiting).await;
+        thread.id
+    });
+    assert!(run.stop());
+
+    let run = Run::start(&path, agents(Duration::ZERO));
+    let (opened, after) = run.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        let mut thread = client.open(id).await;
+        let opened = stands(&thread, Part::Model).cloned();
+        exchange(&mut client, &mut thread, "After").await;
+        quiet(&mut client, &mut thread).await;
+        (opened, thread)
+    });
+    assert!(run.stop());
+
+    assert_eq!(opened, Some(Stands::Waiting));
+    assert_eq!((model(&after), stands(&after, Part::Model)), (Some("second"), Some(&Stands::Taken)));
+}
