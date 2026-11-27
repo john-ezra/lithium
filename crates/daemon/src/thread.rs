@@ -234,8 +234,10 @@ struct State {
     list: Listing,
     /// The turn that is running, if one is that this daemon started.
     turn: Option<Running>,
-    /// The message whose turn was last set aside after the agent was handed it, which is the agent's already.
-    handed_aside: Option<ItemId>,
+    /// The waiting message the agent has been handed and has yet to take up, which is the agent's already, through
+    /// any turn set aside before the agent takes it. The file records the handing once, however many adapters the
+    /// agent writes the message to.
+    handed: Option<ItemId>,
 }
 
 /// A running turn, as the record hands it what the user does. What the record takes in, it hands over under the same
@@ -246,9 +248,6 @@ struct Running {
     interrupt: Option<oneshot::Sender<()>>,
     /// The waiting message the turn answers, until the agent takes it up, when the turn opens in the conversation.
     pending: Option<ItemId>,
-    /// Whether the file records that the message is being handed to the agent, which it records once, however many
-    /// adapters the agent writes it to.
-    handed_over: bool,
 }
 
 impl State {
@@ -267,16 +266,7 @@ impl Record {
         // No one following the list is not a failure.
         let _ = list.send(summary.clone());
         Self {
-            state: Mutex::new(State {
-                thread,
-                next_item,
-                journal,
-                events,
-                summary,
-                list,
-                turn: None,
-                handed_aside: None,
-            }),
+            state: Mutex::new(State { thread, next_item, journal, events, summary, list, turn: None, handed: None }),
         }
     }
 
@@ -319,46 +309,46 @@ impl Record {
             }
         };
         let ((to_agent, from_user), (interrupt, interrupted)) = (mpsc::unbounded_channel(), oneshot::channel());
-        let handed_over = pending.is_some() && state.handed_aside == pending;
-        if handed_over {
-            state.handed_aside = None;
-        }
-        state.turn = Some(Running { to_agent, interrupt: Some(interrupt), pending, handed_over });
+        state.turn = Some(Running { to_agent, interrupt: Some(interrupt), pending });
         Some((item, from_user, interrupted))
     }
 
-    /// Opens the running turn in the conversation, if the agent has yet to take up the message it answers.
+    /// Opens the running turn in the conversation, if the agent has yet to take up the message it answers, which no
+    /// longer waits then, whether the agent took it or its turn ended first.
     pub(crate) fn take_up(&self) {
         let mut state = self.lock();
         if let Some(message) = state.turn.as_mut().and_then(|turn| turn.pending.take()) {
+            state.handed = state.handed.filter(|handed| *handed != message);
             Self::publish_locked(&mut state, ThreadEvent::TurnStarted { message });
         }
     }
 
+    /// Whether the agent has been handed the waiting message the running turn answers.
+    fn handed(state: &State) -> bool {
+        state.turn.as_ref().is_some_and(|turn| turn.pending.is_some() && turn.pending == state.handed)
+    }
+
     /// Records that the message the running turn answers is being handed to the agent, if the turn has yet to take it
-    /// up and has not recorded that already, or else says why the file does not have that.
+    /// up and the agent has not been handed it already, or else says why the file does not have that.
     pub(crate) fn hand_over(&self) -> Result<(), String> {
         let mut state = self.lock();
-        let State { turn, journal, .. } = &mut *state;
-        let Some(turn) = turn.as_mut().filter(|turn| !turn.handed_over) else {
+        let Some(message) = state.turn.as_ref().and_then(|turn| turn.pending) else {
             return Ok(());
         };
-        let Some(message) = turn.pending else {
-            return Ok(());
-        };
-        journal.hand_over(message)?;
-        turn.handed_over = true;
+        if !Self::handed(&state) {
+            state.journal.hand_over(message)?;
+            state.handed = Some(message);
+        }
         Ok(())
     }
 
     /// Ends the running turn without a trace, if it has yet to take up its message and the user has not interrupted
-    /// it, and says whether it did. The message still waits, and, if it was handed to the agent, its next turn knows.
+    /// it, and says whether it did. The message still waits, the agent's still if it was handed it.
     pub(crate) fn set_aside(&self) -> bool {
         let mut state = self.lock();
         let untouched = state.turn.as_ref().is_some_and(|turn| turn.pending.is_some() && turn.interrupt.is_some());
         if untouched {
-            let turn = state.turn.take().expect("the turn is running");
-            state.handed_aside = turn.pending.filter(|_| turn.handed_over);
+            state.turn = None;
         }
         untouched
     }
@@ -504,7 +494,7 @@ impl Record {
     /// message to a program of its own says nothing first.
     fn refusal(&self, folder: &str) -> Option<TurnFailed> {
         let state = self.lock();
-        if state.turn.as_ref().is_some_and(|turn| turn.handed_over) {
+        if Self::handed(&state) {
             return None;
         }
         if let Some(reason) = state.journal.behind_now() {
