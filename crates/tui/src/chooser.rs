@@ -29,8 +29,11 @@ pub struct Chooser {
     rows: View,
     notice: Text,
     keys: Text,
-    /// The choice the cursor is on, which enter chooses.
+    /// The choice the cursor is on.
     cursor: Option<(Part, String)>,
+    /// The choice the cursor was on in the frame last drawn, if its name was drawn, which enter chooses: what shows
+    /// is the frame drawn, whatever the key that comes changes before the next.
+    drawn: Option<(Part, String)>,
     /// The first of the chooser's lines shown.
     top: usize,
     /// What the chooser says under its choices until the next key, such as why a choice was not made.
@@ -114,7 +117,20 @@ impl Chooser {
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
         let view = View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&notice).child(&keys);
         view.visible(false);
-        Self { view, title, status, rows, notice, keys, cursor: None, top: 0, said: None, confirming: None, theme }
+        Self {
+            view,
+            title,
+            status,
+            rows,
+            notice,
+            keys,
+            cursor: None,
+            drawn: None,
+            top: 0,
+            said: None,
+            confirming: None,
+            theme,
+        }
     }
 
     /// Shows the chooser for `thread`, with the cursor on the choice of the model that waits, or else the one it runs
@@ -128,7 +144,7 @@ impl Chooser {
     /// Hides the chooser, which ends a question it asks.
     pub fn hide(&mut self) {
         self.view.visible(false);
-        self.confirming = None;
+        (self.confirming, self.drawn) = (None, None);
     }
 
     pub fn is_shown(&self) -> bool {
@@ -145,8 +161,8 @@ impl Chooser {
         if self.confirming.is_some() {
             return self.confirm(key);
         }
-        self.said = None;
         let page = isize::try_from(self.room(app, thread)).unwrap_or(1).max(1);
+        self.said = None;
         let moved = match () {
             () if key.matches("up") => Some(-1),
             () if key.matches("down") => Some(1),
@@ -165,7 +181,7 @@ impl Chooser {
             return None;
         }
         // As in the list, a choice is chosen only where it is drawn.
-        let (part, id) = self.cursor.clone().filter(|_| self.room(app, thread) > 0)?;
+        let (part, id) = self.drawn.clone()?;
         let choice = thread.offer.find(part, &id)?;
         if !choice.skips_checks {
             return Some(Chose::Choose { part, choice: id, confirmed: false });
@@ -340,6 +356,7 @@ impl Chooser {
             self.top = self.top.min(from).max((at + 1).saturating_sub(room));
         }
         self.top = self.top.min(lines.len().saturating_sub(room));
+        self.drawn = None;
         // The names of each part's choices line up, as wide as the widest, so that their descriptions do too.
         let widest = |part: Part| {
             let names = lines.iter().filter_map(|line| match line {
@@ -382,6 +399,9 @@ impl Chooser {
                     let marks = format!("{}{}", if chosen { "› " } else { "  " }, if *runs_on { "● " } else { "  " });
                     // The marks keep their columns, however narrow the row, so that a choice chosen is seen to be.
                     view.add(&Text::new(app, marks).shrink(0.0).wrap(WrapMode::None));
+                    if chosen && named > 0 {
+                        self.drawn = Some((*part, choice.id.clone()));
+                    }
                     let name = Text::new(app, cut_end(app, &name, named)).width(named as u16).wrap(WrapMode::None);
                     view.add(&name);
                     if shows {
@@ -756,6 +776,27 @@ mod tests {
         assert!(chosen(&short_sent).is_empty(), "enter chose at 80 by 2");
         assert!(!frame.contains("Default (recommended)"), "a choice was drawn:\n{frame}");
         assert!(chosen(&running_sent).is_empty(), "enter chose at 40 by 4 while a turn ran");
+    }
+
+    /// Enter goes by the frame drawn: where the notice the last key cleared filled the only row there is, or the
+    /// margins and the marks leave no column for a name, no choice was drawn, and enter chooses nothing.
+    #[test]
+    fn enter_chooses_only_a_choice_whose_name_the_frame_drew() {
+        let (noticed, noticed_sent) = choosing(80, 3);
+        noticed.press("down");
+        link_takes(false);
+        noticed.press("enter");
+        let frame = settled(&noticed);
+        link_takes(true);
+        noticed.press("enter");
+        let (narrow, narrow_sent) = choosing(6, 10);
+        let drawn = settled(&narrow);
+        narrow.press("enter");
+
+        assert!(frame.contains("Not changed") && !frame.contains("Sonnet"), "{frame}");
+        assert!(chosen(&noticed_sent).is_empty(), "enter chose a choice the notice covered");
+        assert!(!drawn.contains("De"), "a name was drawn:\n{drawn}");
+        assert!(chosen(&narrow_sent).is_empty(), "enter chose at 6 by 10");
     }
 
     /// A name too long for a row beside its description is cut, down to the least of a name, so that the
