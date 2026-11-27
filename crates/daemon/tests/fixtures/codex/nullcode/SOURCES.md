@@ -4,7 +4,7 @@ These are Null Code's own recordings of `codex-cli 0.172.0`, each a throwaway co
 
 | File | What it holds |
 | --- | --- |
-| `allowed_refused_resumed.ndjson` | Three turns with someone signed in: a command the user allowed, one the user denied, and a turn on an app-server started again that resumed the conversation |
+| `allowed_refused_resumed.ndjson` | Three turns with someone signed in: a command the user allowed; a request to delete that file, which Codex turned down by itself, without asking the user, saying its read-only permissions did not allow it; and a turn on an app-server started again that resumed the conversation |
 | `no_sign_in.ndjson` | A Codex with nobody signed in, under a `CODEX_HOME` made empty for it: the daemon asks who is signed in, is told nobody, and sends nothing more |
 | `unauthorized.ndjson` | The same, recorded before Null Code asked who is signed in: Codex took the message, OpenAI refused it for want of a sign-in, and the turn failed. The replay has Codex answer the question as for an API key, standing in for a sign-in OpenAI refuses |
 
@@ -19,7 +19,7 @@ In every file, wherever it appears:
 | The scratch folder the conversation ran in, as `cwd` and in paths | `/tmp/codex-replay/work` |
 | The machine's name, `serverName` | `replay-host` |
 | The installation's id, `installationId` | `00000000-0000-0000-0000-000000000000` |
-| The platform and terminal in the user agent, `(Linux Unknown; x86_64) tmux-256color` | `(replay-platform) replay-terminal`; the version before it, which the daemon reads, is kept |
+| The platform and terminal the user agent names after Codex's version, in `userAgent` | `(replay-platform) replay-terminal`; the version, which the daemon reads, is kept |
 | Every exact moment: `emittedAtMs`, `startedAtMs`, and `completedAtMs` in milliseconds, and `createdAt`, `updatedAt`, `recencyAt`, `startedAt`, and `completedAt` in seconds | The same moments moved, by one shift for the whole file, so that the earliest falls on 2026-01-01 00:00:00 UTC; the time between them, and each `durationMs`, is kept |
 | Every id that embeds the moment it was made, the time-ordered (version 7) UUIDs of conversations, turns, and items, wherever they appear, in cursors and paths too | `00000000-0000-7000-8000-000000000001` and on, numbered in the order each first appears in the file |
 | The date and local time in a conversation's rollout path, `sessions/<date>/rollout-<date>T<time>-<id>.jsonl` | `sessions/2026/01/01/rollout-2026-01-01T00-00-00-<id>.jsonl` |
