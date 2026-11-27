@@ -268,29 +268,17 @@ impl Chooser {
     }
 
     /// What the question of the choice `id` of the `part` of `thread`, which skips the checks, says, whole, at the
-    /// page's width: the choice, by its name, what it does, and the agent's description of it. None where too little
-    /// of the name fits to tell it by, or where the agent no longer offers it.
+    /// page's width: the choice, by its whole name, what it does, and the agent's description of it, each wrapped to
+    /// the width. None where the agent no longer offers it.
     fn question(&self, app: &App, thread: &Thread, part: Part, id: &str) -> Option<Vec<String>> {
         let inside = inside(app.size().0);
         let choice = thread.offer.find(part, id)?;
-        let name = one_line(app, &choice.name);
-        // The words, quotation marks, and question mark around it.
-        let room = inside.saturating_sub(columns(app, "Skip the permission checks, in “”?"));
-        if room < columns(app, &name).min(NAME_LEAST) {
-            return None;
-        }
-        let naming = format!("Skip the permission checks, in “{}”?", cut_end(app, &name, room));
+        let naming = format!("Skip the permission checks, in “{}”?", one_line(app, &choice.name));
         let described = one_line(app, &choice.description);
         let described =
             (!described.is_empty()).then(|| format!("{} says of it: {described}", one_line(app, &thread.agent)));
-        let lines = [vec![naming], wrapped(app, SKIPS, inside)];
-        Some(
-            lines
-                .into_iter()
-                .flatten()
-                .chain(described.into_iter().flat_map(|said| wrapped(app, &said, inside)))
-                .collect(),
-        )
+        let said = [Some(naming), Some(SKIPS.to_owned()), described];
+        Some(said.into_iter().flatten().flat_map(|said| wrapped(app, &said, inside)).collect())
     }
 
     /// The question of the choice `id` of the `part` as it shows whole at the page's size, every line of it between
@@ -570,6 +558,24 @@ mod tests {
         assert_eq!((kept.1, unarmed), (vec![], vec![]));
         assert_eq!(chosen(&sent), [(Part::Mode, "bypassPermissions".to_owned(), true)]);
         assert!(confirmed.contains("Earlier answer"), "{confirmed}");
+    }
+
+    /// On a narrow terminal the question of a mode that skips the checks still asks, its lines wrapped and the mode
+    /// named whole, however long its name, so that what is confirmed is always read whole.
+    #[test]
+    fn on_a_narrow_terminal_the_question_wraps_and_names_the_mode_whole() {
+        let (app, sent) = choosing(40, 24);
+        for _ in 0..4 {
+            app.press("down");
+        }
+        app.press("enter");
+        app.advance(ARM_AFTER);
+        let asked = settled(&app);
+        app.press("ctrl+y");
+
+        assert!(asked.lines().all(|row| row.chars().count() <= 40), "{asked}");
+        assert!(rows(&asked).join(" ").contains("Skip the permission checks, in “bypass permissions”?"), "{asked}");
+        assert_eq!(chosen(&sent), [(Part::Mode, "bypassPermissions".to_owned(), true)]);
     }
 
     /// The question of a mode that skips the checks is never asked where it cannot show whole, so that nothing is
