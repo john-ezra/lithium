@@ -1204,7 +1204,8 @@ async fn an_agy_missing_from_the_path_fails_the_turn_saying_so() {
 /// answers the first prompt by starting a process that would outlive it, writing its own id, that process's, and its
 /// folder to the file named by its second argument, and replying in part; then `hangs` waits for ever, noting in
 /// the file named with `.asked` that it was asked to end, if it is, `dies` writes to its stderr and exits with
-/// status 3, and `floods` ends the turn well and then writes updates of another session without pause.
+/// status 3, and `floods` ends the turn well and then writes updates of another session without pause until it has
+/// read the next prompt, which it answers with "Two"; a line the flood was cut off in ends there, and is not JSON.
 const STAND_IN: &str = r#"
 MODE=$1 OUT=$2
 exec 2> /dev/null
@@ -1219,7 +1220,12 @@ printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":
 if [ "$MODE" = dies ]; then echo 'agy: MARKER-7Q went wrong' >&2; exit 3; fi
 if [ "$MODE" = floods ]; then
   printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}'
-  exec yes '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"elsewhere","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Flood"}}}}'
+  yes '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"elsewhere","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Flood"}}}}' &
+  FLOOD=$!
+  read -r _
+  kill $FLOOD; wait $FLOOD
+  printf '\n%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Two"}}}}'
+  printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
 fi
 while :; do sleep 1; done
 "#;
@@ -1354,8 +1360,7 @@ fn what_agy_writes_to_its_stderr_never_reaches_the_daemons_log_which_says_agy_wr
     assert_eq!(stderr.matches(noted).count(), 1, "the log does not say so once:\n{stderr}");
 }
 
-/// However fast `agy` writes between turns, through a real pipe, the next message's turn starts, and the message is
-/// handed to `agy`, as the thread's file records before the prompt is written.
+/// However fast `agy` writes between turns, through a real pipe, the next message is answered by its own turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_is_answered_while_agy_writes_without_pause_between_turns() {
     let path = SocketPath::new();
@@ -1368,14 +1373,12 @@ async fn a_message_is_answered_while_agy_writes_without_pause_between_turns() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     client.send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned() }).await;
-    client.follow_until(&mut thread, |thread| thread.waiting.iter().any(|message| message.text == "Second")).await;
-    let second = thread.waiting.iter().find(|message| message.text == "Second").unwrap().id;
-    let file = path.state().join("threads").join(format!("{}.jsonl", thread.id.0));
-    let line = format!(r#"{{"type":"handed_over","message":{}}}"#, second.0);
-    let handed = async {
-        while !std::fs::read_to_string(&file).unwrap().lines().any(|written| written == line) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    let answered = |thread: &Thread| {
+        let sent = thread.items.iter().any(|item| item.kind == UserMessage && item.text == "Second");
+        sent && thread.running_turn.is_none() && thread.waiting.is_empty()
     };
-    tokio::time::timeout(Duration::from_secs(10), handed).await.expect("the message was never handed to agy");
+    let answering = client.follow_until(&mut thread, answered);
+    tokio::time::timeout(Duration::from_secs(10), answering).await.expect("the message was never answered");
+
+    assert_eq!(conversation(&thread)[2..], [(UserMessage, "Second", false), (AssistantText, "Two", false)]);
 }
