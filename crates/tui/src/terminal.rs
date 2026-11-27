@@ -39,6 +39,9 @@ const KEYS_WHILE_OPENING: usize = 256;
 /// reset, which leaves no mode, set, line, or line scrolled off from before.
 const RESET: &[u8] = b"\x1bc";
 
+/// What a terminal reports a change of focus with, gained and lost, to programs that asked to hear of it.
+const FOCUS_REPORTS: [&[u8]; 2] = [b"\x1b[I", b"\x1b[O"];
+
 /// Why a terminal still opening as the link dropped did not open.
 const OPENING_DROPPED: &str = "the link to the daemon dropped before it opened";
 
@@ -329,9 +332,9 @@ fn emulator(app: &App, proxy: &AppProxy, thread: ThreadId, size: TerminalSize) -
     let emulator = TerminalView::with_options(app, options).shrink(0.0);
     fit(&emulator, size);
     // Whether the emulator was last told it has focus. It hands on its report of a change of focus, as programs ask a
-    // terminal for, as input, as it does a key or a paste, once the change is made and before it tells of it, so what
-    // it hands on while its focus is not what it was last told is that report, and all else it hands on as input is
-    // typing.
+    // terminal for, as input, as it does a key or a paste, once the change is made and before it tells of it; and a
+    // click that gives it focus is handed on then too, after the report. So the report is what it hands on while its
+    // focus is not what it was last told, and is a report, and all else it hands on as input is typing.
     let told = Rc::new(Cell::new(false));
     emulator.on_focus({
         let told = told.clone();
@@ -339,7 +342,8 @@ fn emulator(app: &App, proxy: &AppProxy, thread: ThreadId, size: TerminalSize) -
     });
     let (proxy, seen) = (proxy.clone(), emulator.downgrade());
     emulator.on_data(move |_, bytes, source| {
-        let reporting_focus = seen.upgrade().is_some_and(|emulator| emulator.is_focused() != told.get());
+        let changing = || seen.upgrade().is_some_and(|emulator| emulator.is_focused() != told.get());
+        let reporting_focus = FOCUS_REPORTS.contains(&bytes) && changing();
         let reply = source == TerminalData::Response || reporting_focus;
         // Fails only once the app has ended, when nothing typed has anywhere to go.
         let _ = proxy.send(Typed { thread, bytes: bytes.to_vec(), reply });
@@ -911,5 +915,29 @@ mod tests {
 
         assert!(sent.borrow().is_empty());
         assert!(!keys(&frame).contains("terminal"), "{frame}");
+    }
+
+    /// A click that gives the view focus, where its program asked to hear of focus and of the mouse, as Vim and tmux
+    /// may, goes to the program as typing, though the emulator hands it on after its report of focus gained and before
+    /// it says it has focus; only that report goes as a reply.
+    #[test]
+    fn a_click_that_gives_the_view_focus_is_typing_and_only_the_focus_report_a_reply() {
+        let (app, sent) = showing(100, 30, earlier());
+        app.press("ctrl+]");
+        let size = TerminalSize { cols: 100, rows: 29 };
+        terminal(&app, 1, screen(size, b"\x1b[?1000h\x1b[?1006h\x1b[?1004h$ "));
+        settled(&app);
+        // What the emulator hands on reaches the screen a step after it is handed on.
+        app.blur();
+        settled(&app);
+        settled(&app);
+        sent.borrow_mut().clear();
+
+        app.click(2, 2);
+        settled(&app);
+        settled(&app);
+
+        let (pressed, released) = (b"\x1b[<0;3;2M".to_vec(), b"\x1b[<0;3;2m".to_vec());
+        assert_eq!(typed(&sent), [(b"\x1b[I".to_vec(), true), (pressed, false), (released, false)]);
     }
 }
