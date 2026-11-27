@@ -211,6 +211,14 @@ impl Allowed {
                 verdict: Verdict::Allowed,
                 reason: "which processors are online, which glibc reads when it counts them",
             },
+            Rule {
+                covers: Covers::Each(vec!["/proc/sys/vm/overcommit_memory".into()]),
+                verdict: Verdict::Allowed,
+                // Whether glibc does so turns on how a program's allocations happen to fall, not on what it asks of
+                // the system, so it is allowed to every program. The file is the kernel's and only root may write it.
+                reason: "the kernel's setting for overcommitting memory, which glibc's allocator reads, the first time \
+                         it may give back memory a thread's heap no longer uses, to learn whether it may",
+            },
         ];
         Ok(Self { every: Table::new(rules, Vec::new(), Vec::new()), own: Vec::new(), socket: places.socket.clone() })
     }
@@ -498,6 +506,23 @@ mod tests {
             let why = allowed.judge(None, &open(plain(elsewhere)));
             assert!(why.as_ref().is_some_and(|why| why.contains("home directory")), "{elsewhere} was judged {why:?}");
         }
+    }
+
+    /// The kernel's setting that glibc's allocator reads may be opened by any program, by its path and no other: no
+    /// other setting of the kernel's, and nothing a link there would lead to.
+    #[test]
+    fn the_kernel_setting_glibc_reads_to_give_back_memory_is_allowed_by_its_path_alone() {
+        let allowed = allowed("/home/user", "/var/state", "/srv/project");
+        let setting = "/proc/sys/vm/overcommit_memory";
+
+        for by in [None, Some(Path::new("/usr/bin/git"))] {
+            assert_eq!(allowed.judge(by, &open(plain(setting))), None);
+        }
+        for other in ["/proc/sys/vm/overcommit_ratio", "/proc/sys/vm/swappiness", "/proc/sys/vm"] {
+            assert!(allowed.judge(None, &open(plain(other))).is_some(), "{other} was allowed");
+        }
+        let elsewhere = named(setting, "/etc/shadow", &[setting]);
+        assert!(allowed.judge(None, &open(elsewhere)).is_some());
     }
 
     #[test]
