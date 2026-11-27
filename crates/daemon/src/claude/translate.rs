@@ -1,7 +1,7 @@
 //! Turns the lines Claude's adapter writes, the Agent SDK's messages and the adapter's own failure, into the
 //! changes to a turn they stand for. It depends on nothing but the lines, so a recorded session replays exactly.
 
-use nullcode_protocol::{Choice, DecodeError, ItemKind, Question, Reply, decode};
+use nullcode_protocol::{Choice, DecodeError, ItemKind, Limit, Question, Reply, Settings, decode};
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use std::collections::{HashMap, HashSet};
@@ -65,6 +65,10 @@ pub enum Step {
     },
     /// The session's identifier, by which a later adapter resumes it.
     Session(String),
+    /// What Claude Code says the turn runs on, as far as it says it.
+    Settings(Settings),
+    /// What Claude Code says, unasked, of the user's usage limits on the account, a window at a time.
+    Limits(Vec<Limit>),
     /// Claude ended the turn, successfully or with the reason it failed, in words for the user. The adapter is
     /// ready for the next message.
     TurnEnded(Result<(), String>),
@@ -523,13 +527,22 @@ impl Translator {
             }
         };
         match message {
-            Message::System { subtype, session_id, claude_code_version } if subtype == "init" => {
+            Message::System { subtype, session_id, claude_code_version, model, permission_mode }
+                if subtype == "init" =>
+            {
                 if let Some(session) = session_id {
                     steps.push(Step::Session(session));
+                }
+                if model.is_some() || permission_mode.is_some() {
+                    steps.push(Step::Settings(Settings { model, mode: permission_mode.map(mode_words) }));
                 }
                 if let Err(why) = followed(claude_code_version.as_deref()) {
                     steps.push(Step::Unfollowable(why));
                 }
+            }
+            // As when Claude leaves plan mode in the middle of a turn.
+            Message::System { subtype, permission_mode: Some(mode), .. } if subtype == "status" => {
+                steps.push(Step::Settings(Settings { model: None, mode: Some(mode_words(mode)) }));
             }
             Message::StreamEvent { event, parent_tool_use_id: None } => self.stream(event, &mut steps),
             Message::Assistant { message, parent_tool_use_id: None } => self.whole(message, &mut steps),
@@ -605,6 +618,11 @@ impl Translator {
             }
             Message::AdapterError { message } => {
                 steps.push(Step::AdapterFailed(format!("Claude's adapter failed: {message}")));
+            }
+            Message::RateLimitEvent { rate_limit_info: Some(info) } => {
+                if let Some(limit) = info.limit() {
+                    steps.push(Step::Limits(vec![limit]));
+                }
             }
             // A subagent's messages, and everything that changes nothing in the conversation.
             _ => {}
@@ -744,6 +762,17 @@ enum Message {
         session_id: Option<String>,
         #[serde(default, deserialize_with = "lenient")]
         claude_code_version: Option<String>,
+        /// The model the turn runs on, which `init` gives.
+        #[serde(default, deserialize_with = "lenient")]
+        model: Option<String>,
+        /// The permission mode the turn runs in, which `init` gives, and `status` once it changes.
+        #[serde(default, rename = "permissionMode", deserialize_with = "lenient")]
+        permission_mode: Option<String>,
+    },
+    /// Claude Code's word, which it sends as the limits on a claude.ai plan change, of one of their windows.
+    RateLimitEvent {
+        #[serde(default, deserialize_with = "lenient")]
+        rate_limit_info: Option<RateLimitInfo>,
     },
     StreamEvent {
         event: StreamEvent,
@@ -1010,6 +1039,63 @@ struct RequestOptions {
     title: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     default_to_no: Option<bool>,
+}
+
+/// What Claude Code says of one window of the limits on a claude.ai plan, as far as Null Code reads it: the window,
+/// how much of it is used, and when it resets. What it says of the plan beside, such as whether extra usage may be
+/// bought, is the account's, and is not read.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RateLimitInfo {
+    #[serde(default, deserialize_with = "lenient")]
+    rate_limit_type: Option<String>,
+    /// How much of the window is used, as a fraction of it: the SDK's types do not say, and Claude Code 2.1.332 was
+    /// seen to send 0.77 of a window it warned had passed its threshold of 0.75.
+    #[serde(default, deserialize_with = "lenient")]
+    utilization: Option<f64>,
+    /// When the window resets, in seconds since the Unix epoch: the SDK's types do not say, and Claude Code 2.1.332
+    /// was seen to send, for its seven-day window, a time on the hour five days after it sent it.
+    #[serde(default, deserialize_with = "lenient")]
+    resets_at: Option<u64>,
+}
+
+impl RateLimitInfo {
+    /// The window this tells of, in the thread's words, if it names one Null Code knows a name for: an overage
+    /// window's meaning the SDK does not say, so it is not shown.
+    fn limit(self) -> Option<Limit> {
+        let window = match self.rate_limit_type.as_deref()? {
+            "five_hour" => "5h",
+            "seven_day" => "7d",
+            "seven_day_opus" => "7d Opus",
+            "seven_day_sonnet" => "7d Sonnet",
+            _ => return None,
+        };
+        let used = self.utilization.and_then(whole_percent);
+        Some(Limit { window: window.to_owned(), used, resets: self.resets_at })
+    }
+}
+
+/// `fraction`, of a window used, as a whole percentage, which is 100 only once all of it is.
+fn whole_percent(fraction: f64) -> Option<u8> {
+    if !fraction.is_finite() || fraction < 0.0 {
+        return None;
+    }
+    let percent = (fraction * 100.0).round().min(100.0) as u8;
+    Some(if percent == 100 && fraction < 1.0 { 99 } else { percent })
+}
+
+/// A permission mode Claude Code names, in words for the user. One the SDK does not declare is shown as named.
+fn mode_words(mode: String) -> String {
+    let words = match mode.as_str() {
+        "default" => "default",
+        "acceptEdits" => "accept edits",
+        "bypassPermissions" => "bypass permissions",
+        "plan" => "plan",
+        "dontAsk" => "don't ask",
+        "auto" => "auto",
+        _ => return mode,
+    };
+    words.to_owned()
 }
 
 /// A value of the shape `T`, or else `None`, as for a value that is missing.
@@ -1312,6 +1398,72 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, ["Bash cargo test", "Bash", "Write /notes.txt"]);
+    }
+
+    fn rate_limit(info: serde_json::Value) -> serde_json::Value {
+        json!({"type": "rate_limit_event", "rate_limit_info": info})
+    }
+
+    fn window(window: &str, used: Option<u8>, resets: Option<u64>) -> Step {
+        Step::Limits(vec![Limit { window: window.to_owned(), used, resets }])
+    }
+
+    /// A window is named as the user knows it and its use given in whole percent, never 100 before all of it is
+    /// used; what Claude Code leaves out, or gives in a shape not expected, is not shown; and a window whose meaning
+    /// the SDK does not say, or a word that names none, is not shown at all.
+    #[test]
+    fn a_rate_limit_event_tells_of_its_window_only_as_far_as_claude_code_says_it() {
+        let steps = read_all(&[
+            rate_limit(json!({"status": "allowed", "rateLimitType": "five_hour", "utilization": 0.123, "resetsAt": 1})),
+            rate_limit(json!({"rateLimitType": "seven_day", "utilization": 0.999, "resetsAt": "soon"})),
+            rate_limit(json!({"rateLimitType": "seven_day_opus", "utilization": 1.0})),
+            rate_limit(json!({"rateLimitType": "seven_day_sonnet", "utilization": -0.5, "resetsAt": 2})),
+            rate_limit(json!({"rateLimitType": "overage", "utilization": 0.5, "resetsAt": 3})),
+            rate_limit(json!({"status": "allowed"})),
+            json!({"type": "rate_limit_event"}),
+        ]);
+
+        assert_eq!(
+            steps,
+            [
+                window("5h", Some(12), Some(1)),
+                window("7d", Some(99), None),
+                window("7d Opus", Some(100), None),
+                window("7d Sonnet", None, Some(2)),
+            ]
+        );
+    }
+
+    /// The mode is said in words for the user, and one the SDK does not declare as Claude Code names it; `init` that
+    /// says neither model nor mode says nothing of them; and `status` says the mode when it changes.
+    #[test]
+    fn init_and_status_say_the_model_and_the_permission_mode_in_words_for_the_user() {
+        let init = |model: Option<&str>, mode: Option<&str>| json!({"type": "system", "subtype": "init", "claude_code_version": "2.1.332", "model": model, "permissionMode": mode});
+        let steps = read_all(&[
+            init(Some("model one"), Some("acceptEdits")),
+            init(None, Some("bypassPermissions")),
+            init(Some("model two"), Some("dontAsk")),
+            init(Some("model two"), Some("somethingNew")),
+            init(Some("model three"), None),
+            init(None, None),
+            json!({"type": "system", "subtype": "status", "status": "requesting", "permissionMode": "plan"}),
+            json!({"type": "system", "subtype": "status", "status": "requesting"}),
+        ]);
+
+        let said = |model: Option<&str>, mode: Option<&str>| {
+            Step::Settings(Settings { model: model.map(str::to_owned), mode: mode.map(str::to_owned) })
+        };
+        assert_eq!(
+            steps,
+            [
+                said(Some("model one"), Some("accept edits")),
+                said(None, Some("bypass permissions")),
+                said(Some("model two"), Some("don't ask")),
+                said(Some("model two"), Some("somethingNew")),
+                said(Some("model three"), None),
+                said(None, Some("plan")),
+            ]
+        );
     }
 
     fn tool_result(id: &str, is_error: bool, content: serde_json::Value) -> serde_json::Value {

@@ -8,7 +8,8 @@ use ItemKind::{
 };
 use client::{Client, Run, SocketPath, temp_folder};
 use nullcode_protocol::{
-    Answer, Attachment, ClientMessage, Item, ItemId, ItemKind, ItemState, Reply, Request, Thread, ThreadEvent,
+    Answer, Attachment, ClientMessage, Heard, Item, ItemId, ItemKind, ItemState, Limit, Limits, Reply, Request,
+    Settings, Thread, ThreadEvent,
 };
 use nullcoded::{Adapter, Agents, Claude};
 use serde::Deserialize;
@@ -2376,6 +2377,31 @@ async fn a_recorded_session_in_which_claude_asks_questions_replays_with_the_repl
     let fruits = "2. Which of these three fruits do you like: apple, pear, or plum? You may choose several.";
     assert_eq!(asked, [(colours, 2, false), (fruits, 3, true)]);
     assert_eq!(questions.replies, replies);
+}
+
+/// A real turn with Claude on a claude.ai plan, recorded by tapping the lines between the daemon and its adapter, in a
+/// scratch folder. Claude Code says at the turn's start what it runs on, and tells, unasked, of the one window of the
+/// plan's limits it warned of, as a fraction used and a moment in seconds. The recording keeps nothing of the account,
+/// the machine, or the user's configuration, and nothing Claude wrote: paths and the session's and every message's
+/// identifiers were replaced; the moment the window resets was moved to 2026-01-07 00:00:00 UTC; and the reply's
+/// stream and message, and all but what Null Code reads of `init`, the rate limit, and the result, were left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_turn_says_what_claude_runs_on_and_how_much_of_the_plan_is_used() {
+    let recording = Recording::read_recorded("nullcode/settings_and_limits.jsonl");
+    let prompt = recording.prompts().remove(0);
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(recording.processes, given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    assert_eq!((&thread.settings, &thread.limits), (&Settings::default(), &Limits::NotYetKnown));
+
+    client.exchange(&mut thread, &prompt).await;
+
+    let settings = Settings { model: Some("claude-fable-5-2".to_owned()), mode: Some("default".to_owned()) };
+    assert_eq!(thread.settings, settings);
+    let Limits::Heard { windows } = &thread.limits else { panic!("no limits heard: {:?}", thread.limits) };
+    let weekly = Limit { window: "7d".to_owned(), used: Some(77), resets: Some(1_767_744_000) };
+    assert_eq!(windows.iter().map(|Heard { limit, .. }| limit).collect::<Vec<_>>(), [&weekly]);
 }
 
 /// A request Claude withdraws is no longer open, so the turn's end denies nothing for it.

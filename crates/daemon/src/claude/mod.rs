@@ -518,6 +518,8 @@ impl ClaudeAgent {
                         self.session = Some(session);
                     }
                 }
+                Step::Settings(settings) => turn.settings(settings),
+                Step::Limits(limits) => turn.limits(limits),
                 Step::TurnEnded(outcome) => return Read::Ended(outcome),
                 Step::AdapterFailed(reason) => return Read::AdapterFailed(reason),
                 Step::Unfollowable(why) => return Read::Unfollowable(why),
@@ -606,6 +608,11 @@ impl Unfinished {
 }
 
 impl Agent for ClaudeAgent {
+    /// Claude Code tells of the limits on a claude.ai plan in the turns it runs.
+    fn hears_limits(&self) -> bool {
+        true
+    }
+
     fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             let Start::Message(prompt) = start else {
