@@ -99,7 +99,7 @@ impl Daemon {
         let (list, _) = broadcast::channel(LIST_BACKLOG);
         let accounts = Accounts::default();
         let unknown = store.load_threads(|loaded| {
-            let loaded = match loaded {
+            let mut loaded = match loaded {
                 Ok(loaded) => loaded,
                 Err(error) => {
                     eprintln!("nullcoded: {error}");
@@ -114,9 +114,18 @@ impl Daemon {
                 );
                 return;
             };
+            let agent = constructor(Path::new(&loaded.thread.folder), loaded.kept.take());
+            // What lasts only while the program that took it runs is never written as what the thread runs on.
+            if loaded.runs_on.skips_checks(agent.skips_checks()) {
+                eprintln!(
+                    "nullcoded: not loading thread {}, which is left as it is: its file says it runs on a choice that \
+                     skips the permission checks, which the daemon never writes",
+                    id.0
+                );
+                return;
+            }
             let mut stored = store.resume(loaded);
-            let (agent, started_at) =
-                (constructor(Path::new(&stored.thread.folder), stored.kept.take()), stored.started_at.take());
+            let started_at = stored.started_at.take();
             let account = accounts.of(&stored.thread.agent, agent.as_ref());
             let thread = Thread::start(stored, store.clone(), agent, list.clone(), account);
             threads.insert(id, Served::new(thread, started_at, &git));
@@ -278,7 +287,7 @@ mod tests {
     use crate::agent::{Start, Turn, TurnFuture};
     use crate::store::tests::TestDirectory;
     use crate::test_agent::TestAgent;
-    use nullcode_protocol::{Attachment, ItemId, ItemKind, ThreadEvent, ThreadState};
+    use nullcode_protocol::{Attachment, ItemId, ItemKind, Part, Pick, Stands, ThreadEvent, ThreadState};
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -356,6 +365,49 @@ mod tests {
             let held_for = |id| held.contains(&directory.thread_file(id));
             assert_eq!([1, 2, 3].map(held_for), [false, true, false], "the threads whose files are open are wrong");
         }
+    }
+
+    /// Whether a choice skips the permission checks is the agent's to know by the choice's identity, never what a
+    /// file says of it: a thread whose file says it runs on one is not served, and its file is not held open, though
+    /// the line says it skips nothing, and a pick of one read back lapses.
+    #[test]
+    fn a_choice_that_skips_the_checks_is_known_by_its_identity_whatever_a_file_says_of_it() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let unmarked = nullcode_protocol::Choosable {
+            id: "skips".to_owned(),
+            name: "skips checks".to_owned(),
+            description: String::new(),
+            said_as: None,
+        };
+        {
+            let store = Store::open(&directory.0).unwrap();
+            for _ in 0..2 {
+                store.create("test", "/", &Origin::default()).unwrap();
+            }
+            store.close();
+        }
+        let ran_on = crate::store::RanOn { part: Part::Mode, choice: unmarked.clone() };
+        let pick = Pick { choice: unmarked, stands: Stands::Waiting };
+        let picked = ThreadEvent::Picked { part: Part::Mode, pick };
+        for (id, line) in [(1, serde_json::to_string(&ran_on).unwrap()), (2, serde_json::to_string(&picked).unwrap())] {
+            let line = line.replace(r#""id":"skips""#, r#""id":"skips","skips_checks":false"#);
+            let mut file = std::fs::OpenOptions::new().append(true).open(directory.thread_file(id)).unwrap();
+            std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()).unwrap();
+        }
+        let store = Store::open(&directory.0).unwrap();
+        let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
+
+        let daemon = Daemon::open(store.clone(), agents, isolated()).unwrap();
+
+        assert!(
+            daemon.thread(ThreadId(1)).is_none(),
+            "a thread said to run on a choice that skips the checks was served"
+        );
+        assert_eq!(store.recording(), [directory.thread_file(2)]);
+        let (snapshot, _) = daemon.thread(ThreadId(2)).unwrap().subscribe().unwrap();
+        assert_eq!(snapshot.chosen.mode.map(|pick| pick.stands), Some(Stands::Lapsed));
     }
 
     /// An agent whose every turn ends at once, having done nothing.

@@ -27,7 +27,7 @@ mod thread;
 
 pub use agent::{
     Agent, Between, ChooseFuture, Constructor, EndedFuture, FromUser, NOT_OFFERED, OfferFuture, OpenItem, Program,
-    RunsOn, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
+    RunsOn, SkipsChecks, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
 };
 pub use antigravity::{Antigravity, AntigravityAgent};
 pub use child::Adapter;

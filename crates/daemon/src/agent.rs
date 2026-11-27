@@ -57,12 +57,17 @@ pub trait Agent: Send + 'static {
     /// handed over between turns, and only while that program runs and holds nothing of the user's yet to answer. The
     /// program says what it runs on through its [`Program::said`], now or in a turn to come, and the choice waits
     /// until it does. A program that refuses the choice says so through `between`. A program that cannot take the
-    /// choice as it runs, as Claude Code takes a mode that [skips permission checks](Choosable::skips_checks) only as
-    /// it starts, is ended here instead, and so is one whose answer does not come: the next program then starts on the
+    /// choice as it runs, as Claude Code takes a mode that [skips permission checks](Self::skips_checks) only as it
+    /// starts, is ended here instead, and so is one whose answer does not come: the next program then starts on the
     /// choice. By default an agent refuses every choice.
     fn choose<'a>(&'a mut self, _part: Part, _choice: &'a Choosable, between: &'a mut Between) -> ChooseFuture<'a> {
         between.refuse(NOT_OFFERED.to_owned());
         Box::pin(std::future::ready(()))
+    }
+
+    /// Which of its choices skip its provider's permission checks, as [`SkipsChecks`] says. By default none do.
+    fn skips_checks(&self) -> SkipsChecks {
+        |_, _| false
     }
 
     /// Whether the agent's provider tells of the user's usage limits on its account during turns, which the agent
@@ -178,6 +183,11 @@ fn panicked(panic: Box<dyn Any + Send>) -> TurnFailed {
     TurnFailed(format!("The agent failed unexpectedly: {message}"))
 }
 
+/// Whether an agent's choice of the `part`, by its id, skips its provider's permission checks: the agent's own
+/// knowledge of its provider's choices, by which alone the daemon decides it, and which its offer passes on to clients.
+/// Nothing stored says it, so no file can say otherwise.
+pub type SkipsChecks = fn(Part, &str) -> bool;
+
 /// What a program of the agent's runs on, or is to: for each part, the choice, if Null Code knows which, and
 /// otherwise its provider's own default.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -199,6 +209,11 @@ impl RunsOn {
             Part::Model => self.model = choice,
             Part::Mode => self.mode = choice,
         }
+    }
+
+    /// Whether any of it skips the permission checks, as `skips` says.
+    pub(crate) fn skips_checks(&self, skips: SkipsChecks) -> bool {
+        [Part::Model, Part::Mode].into_iter().any(|part| self.of(part).is_some_and(|choice| skips(part, &choice.id)))
     }
 }
 
@@ -473,7 +488,7 @@ impl Turn {
     /// Starts following a program the agent is about to start, which is to start on what this returns: for each
     /// part, the choice the user made that the program before did not say it took, or else what the thread last ran
     /// on, or else what `defaults` hold, which the thread then runs on until it runs on another choice. A choice that
-    /// [skips permission checks](Choosable::skips_checks) the program starts on lasts only as long as the program.
+    /// [skips permission checks](Agent::skips_checks) the program starts on lasts only as long as the program.
     pub fn start_program(&mut self, defaults: RunsOn) -> (Program, RunsOn) {
         Program::start(&self.record, defaults)
     }

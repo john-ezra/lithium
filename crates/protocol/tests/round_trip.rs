@@ -1,8 +1,8 @@
 use nullcode_protocol::{
     Answer, Attachment, Change, Choice, Choosable, Chosen, ClientMessage, ContentHash, Contents, Cut, DaemonMessage,
     Diff, FileDiff, Head, Heard, Hello, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, Models, NewWorktree,
-    Offer, Part, Pick, Question, Questions, Reply, Request, Setting, Settings, Since, Stands, Thread, ThreadEvent,
-    ThreadId, ThreadState, ThreadSummary, Used, WaitingMessage, Window, decode, encode,
+    Offer, Offered, Part, Pick, Question, Questions, Reply, Request, Setting, Settings, Since, Stands, Thread,
+    ThreadEvent, ThreadId, ThreadState, ThreadSummary, Used, WaitingMessage, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -56,15 +56,11 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             heard(window(10_080, Some(Models::Sonnet)), Some(100), None),
         ],
     };
-    let choosable = |skips_checks| Choosable {
-        id: text.clone(),
-        name: text.clone(),
-        description: text.clone(),
-        skips_checks,
-        said_as: Some(text.clone()),
-    };
-    let offer = Offer::Choices { models: vec![choosable(false)], modes: vec![choosable(false), choosable(true)] };
-    let picked = |stands| Pick { choice: choosable(true), stands };
+    let choosable =
+        Choosable { id: text.clone(), name: text.clone(), description: text.clone(), said_as: Some(text.clone()) };
+    let offered = |skips_checks| Offered { choice: choosable.clone(), skips_checks };
+    let offer = Offer::Choices { models: vec![offered(false)], modes: vec![offered(false), offered(true)] };
+    let picked = |stands| Pick { choice: choosable.clone(), stands };
     let chosen = Chosen { model: Some(picked(Stands::Refused { reason: text.clone() })), mode: None };
 
     let snapshot = Thread {

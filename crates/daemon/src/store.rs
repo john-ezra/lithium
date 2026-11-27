@@ -133,8 +133,6 @@ pub(crate) struct StoredThread {
     pub thread: Thread,
     /// The id the thread's next item takes, above every item the thread has had.
     pub next_item: u64,
-    /// What the thread's agent last kept, if it has kept anything.
-    pub kept: Option<String>,
     /// As [`Origin::started_at`] gives it.
     pub started_at: Option<String>,
     /// The waiting message last handed to the thread's agent, if it still waits: the daemon stopped after handing it
@@ -419,7 +417,6 @@ impl Store {
             return Ok(StoredThread {
                 thread: Thread { worktree: origin.worktree.is_some(), ..Thread::new(id, agent, folder) },
                 next_item: 0,
-                kept: None,
                 started_at: origin.started_at.clone(),
                 handed: None,
                 runs_on: RunsOn::default(),
@@ -478,12 +475,12 @@ impl Store {
     /// resumed, so that the store holds no file open that nothing can write to. Once the store has closed, the
     /// thread records nothing, as any thread then does.
     pub(crate) fn resume(&self, loaded: LoadedThread) -> StoredThread {
-        let LoadedThread { thread, next_item, kept, started_at, handed, runs_on, file } = loaded;
+        let LoadedThread { thread, next_item, started_at, handed, runs_on, file, .. } = loaded;
         let open = self.0.open.read().expect("the store's state is consistent");
         if file.length > file.whole && *open {
             eprintln!("nullcoded: {} ends in a line cut short, which is dropped", file.path.display());
         }
-        StoredThread { thread, next_item, kept, started_at, handed, runs_on, journal: self.journal(&open, file) }
+        StoredThread { thread, next_item, started_at, handed, runs_on, journal: self.journal(&open, file) }
     }
 
     /// Keeps `bytes`, whose media type is `media_type`, for an item to refer to. Text of up to
@@ -787,13 +784,6 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
             Change::Thread(event) => thread.apply(&event),
             Change::Kept(Kept { kept: value }) => kept = Some(value),
             Change::HandedOver(HandedOver { message }) => handed = Some(message),
-            // What lasts only while the program that took it runs is never written as what the thread runs on.
-            Change::RanOn(RanOn { choice, .. }) if choice.skips_checks => {
-                return Err(format!(
-                    "line {number} says the thread runs on a choice that skips the permission checks, which the \
-                     daemon never writes"
-                ));
-            }
             Change::RanOn(RanOn { part, choice }) => runs_on.set(part, Some(choice)),
         }
     }
@@ -1183,29 +1173,6 @@ pub(crate) mod tests {
         let store = Store::open(&directory.0).unwrap();
         let (changes, _) = one_exchange();
         let contents = header(1, VERSION) + "{\"type\":\"turn_sta\n" + &changes;
-        std::fs::write(directory.thread_file(1), &contents).unwrap();
-
-        let error = store.load(ThreadId(1)).err().expect("the file was refused").to_string();
-
-        assert!(error.contains("line 2"), "the refusal does not name the line: {error}");
-        assert_eq!(std::fs::read_to_string(directory.thread_file(1)).unwrap(), contents);
-    }
-
-    /// The daemon never writes that a thread runs in a mode that skips the permission checks, which lasts only while
-    /// the program that took it runs, so a file that says so was changed by something else, and is refused.
-    #[test]
-    fn a_file_that_says_the_thread_runs_in_a_mode_that_skips_the_checks_is_refused_and_left_as_it_is() {
-        let directory = TestDirectory::new();
-        let store = Store::open(&directory.0).unwrap();
-        let skipping = Choosable {
-            id: "bypassPermissions".to_owned(),
-            name: "bypass permissions".to_owned(),
-            description: String::new(),
-            skips_checks: true,
-            said_as: None,
-        };
-        let line = serde_json::to_string(&RanOn { part: Part::Mode, choice: skipping }).unwrap();
-        let contents = header(1, VERSION) + &line + "\n";
         std::fs::write(directory.thread_file(1), &contents).unwrap();
 
         let error = store.load(ThreadId(1)).err().expect("the file was refused").to_string();

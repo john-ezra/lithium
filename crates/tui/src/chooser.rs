@@ -8,7 +8,7 @@
 
 use crate::confirm::{Answer, Confirmation};
 use crate::fit::{columns, cut_end, fitted, one_line, shown_reason, wrapped, wrapped_within};
-use nullcode_protocol::{Choosable, Offer, Part, Pick, Stands, Thread};
+use nullcode_protocol::{Choosable, Offer, Offered, Part, Pick, Stands, Thread};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -212,8 +212,8 @@ impl Chooser {
     /// The choices `thread` offers, in the order of the chooser's lines.
     fn order(thread: &Thread) -> Vec<(Part, String)> {
         let Offer::Choices { models, modes } = &thread.offer else { return Vec::new() };
-        let of = |part: Part, choices: &[Choosable]| {
-            choices.iter().map(move |choice| (part, choice.id.clone())).collect::<Vec<_>>()
+        let of = |part: Part, choices: &[Offered]| {
+            choices.iter().map(move |offered| (part, offered.choice.id.clone())).collect::<Vec<_>>()
         };
         [of(Part::Model, models), of(Part::Mode, modes)].concat()
     }
@@ -245,7 +245,7 @@ impl Chooser {
             if choices.is_empty() {
                 lines.extend(said(NONE_LISTED));
             }
-            for choice in choices {
+            for Offered { choice, .. } in choices {
                 let runs_on = |said: &str| {
                     [Some(&choice.id), Some(&choice.name), choice.said_as.as_ref()].contains(&Some(&said.to_owned()))
                 };
@@ -286,7 +286,7 @@ impl Chooser {
     /// the width. None where the agent no longer offers it.
     fn question(&self, app: &App, thread: &Thread, part: Part, id: &str) -> Option<Vec<String>> {
         let inside = inside(app.size().0);
-        let choice = thread.offer.find(part, id)?;
+        let choice = &thread.offer.find(part, id)?.choice;
         let naming = format!("Skip the permission checks, in “{}”?", one_line(app, &choice.name));
         let described = one_line(app, &choice.description);
         let described =
@@ -446,12 +446,11 @@ mod tests {
     use std::rc::Rc;
     use std::time::Duration;
 
-    fn choosable(id: &str, name: &str, description: &str, skips_checks: bool, said_as: Option<&str>) -> Choosable {
+    fn choosable(id: &str, name: &str, description: &str, said_as: Option<&str>) -> Choosable {
         Choosable {
             id: id.to_owned(),
             name: name.to_owned(),
             description: description.to_owned(),
-            skips_checks,
             said_as: said_as.map(str::to_owned),
         }
     }
@@ -459,15 +458,15 @@ mod tests {
     /// What a Claude thread offers, as the daemon tells it.
     fn offered() -> DaemonMessage {
         let models = vec![
-            choosable("default", "Default (recommended)", "Opus 5", false, Some("claude-opus-5")),
-            choosable("sonnet", "Sonnet", "Fast", false, Some("claude-sonnet-5")),
+            choosable("default", "Default (recommended)", "Opus 5", Some("claude-opus-5")),
+            choosable("sonnet", "Sonnet", "Fast", Some("claude-sonnet-5")),
         ];
         let modes = vec![
-            choosable("default", "default", "Standard permission behavior", false, None),
-            choosable("acceptEdits", "accept edits", "Auto-accept file edit operations", false, None),
-            choosable("bypassPermissions", "bypass permissions", "Bypass all permission checks", true, None),
+            choosable("default", "default", "Standard permission behavior", None),
+            choosable("acceptEdits", "accept edits", "Auto-accept file edit operations", None),
+            choosable("bypassPermissions", "bypass permissions", "Bypass all permission checks", None),
         ];
-        event(ThreadEvent::Offered { offer: Offer::Choices { models, modes } })
+        event(ThreadEvent::Offered { offer: Offer::choices(models, modes, |_, id| id == "bypassPermissions") })
     }
 
     /// What the thread runs on, as its agent's program says.
@@ -665,8 +664,8 @@ mod tests {
         let (app, _) = showing(100, 20, earlier());
         app.proxy().send(runs_on("claude-opus-5", "default")).unwrap();
         app.proxy().send(offered()).unwrap();
-        let sonnet = choosable("sonnet", "Sonnet", "Fast", false, Some("claude-sonnet-5"));
-        let skipping = choosable("bypassPermissions", "bypass permissions", "", true, None);
+        let sonnet = choosable("sonnet", "Sonnet", "Fast", Some("claude-sonnet-5"));
+        let skipping = choosable("bypassPermissions", "bypass permissions", "", None);
         app.proxy().send(picked(Part::Model, sonnet.clone(), Stands::Waiting)).unwrap();
         let waits = settled(&app);
         let refused = Stands::Refused { reason: "Claude Code refused\nthe change.".to_owned() };
@@ -697,7 +696,7 @@ mod tests {
     fn renamed(name: &str) -> Offer {
         let DaemonMessage::Event { event: ThreadEvent::Offered { mut offer }, .. } = offered() else { unreachable!() };
         if let Offer::Choices { models, .. } = &mut offer {
-            models[1].name = name.to_owned();
+            models[1].choice.name = name.to_owned();
         }
         offer
     }

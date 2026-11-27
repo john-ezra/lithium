@@ -1,4 +1,6 @@
-use crate::agent::{Agent, Between, ChooseFuture, FromUser, OfferFuture, Program, RunsOn, Start, Turn, TurnFuture};
+use crate::agent::{
+    Agent, Between, ChooseFuture, FromUser, OfferFuture, Program, RunsOn, SkipsChecks, Start, Turn, TurnFuture,
+};
 use nullcode_protocol::{Choosable, ItemKind, Offer, Part, Setting, Settings};
 use std::time::Duration;
 
@@ -47,17 +49,22 @@ impl TestAgent {
 }
 
 fn models() -> [Choosable; 2] {
-    MODELS.map(|(id, name, description)| choosable((id, name, description, false)))
+    MODELS.map(choosable)
 }
 
 fn modes() -> [Choosable; 2] {
-    MODES.map(choosable)
+    MODES.map(|(id, name, description, _)| choosable((id, name, description)))
 }
 
-/// One of the test agent's choices, by its id, name, and description, and whether it skips the checks.
-fn choosable((id, name, description, skips_checks): (&str, &str, &str, bool)) -> Choosable {
+/// Whether the test agent's choice `id` of the `part` skips its checks, as [`MODES`] says.
+fn skips_checks(part: Part, id: &str) -> bool {
+    part == Part::Mode && MODES.iter().any(|&(mode, .., skips)| mode == id && skips)
+}
+
+/// One of the test agent's choices, by its id, name, and description.
+fn choosable((id, name, description): (&str, &str, &str)) -> Choosable {
     let said_as = Some(name.to_owned());
-    Choosable { id: id.to_owned(), name: name.to_owned(), description: description.to_owned(), skips_checks, said_as }
+    Choosable { id: id.to_owned(), name: name.to_owned(), description: description.to_owned(), said_as }
 }
 
 /// What the test agent runs on of `on`, in the thread's words.
@@ -73,6 +80,10 @@ impl Default for TestAgent {
 }
 
 impl Agent for TestAgent {
+    fn skips_checks(&self) -> SkipsChecks {
+        skips_checks
+    }
+
     fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             self.run(|defaults| turn.start_program(defaults));
@@ -90,7 +101,7 @@ impl Agent for TestAgent {
 
     fn offer<'a>(&'a mut self, between: &'a mut Between) -> OfferFuture<'a> {
         self.run(|defaults| between.start_program(defaults));
-        Box::pin(std::future::ready(Offer::Choices { models: models().to_vec(), modes: modes().to_vec() }))
+        Box::pin(std::future::ready(Offer::choices(models().to_vec(), modes().to_vec(), skips_checks)))
     }
 
     fn choose<'a>(&'a mut self, part: Part, choice: &'a Choosable, _between: &'a mut Between) -> ChooseFuture<'a> {

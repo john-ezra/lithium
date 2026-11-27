@@ -5,7 +5,9 @@
 mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
-use nullcode_protocol::{Choosable, ClientMessage, DaemonMessage, Offer, Part, Pick, Stands, Thread, ThreadEvent};
+use nullcode_protocol::{
+    Choosable, ClientMessage, DaemonMessage, Offer, Offered, Part, Pick, Stands, Thread, ThreadEvent,
+};
 use nullcoded::{Adapter, Agents, Claude, TestAgent};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -260,16 +262,14 @@ async fn write(output: &mut DuplexStream, lines: &[Value]) {
 }
 
 /// The models the stand-in lists, as the thread offers them.
-fn models() -> Vec<Choosable> {
-    MODELS
-        .map(|(value, resolved, name, description)| Choosable {
-            id: value.to_owned(),
-            name: name.to_owned(),
-            description: description.to_owned(),
-            skips_checks: false,
-            said_as: Some(resolved.to_owned()),
-        })
-        .to_vec()
+fn models() -> Vec<Offered> {
+    let choice = |(value, resolved, name, description): (&str, &str, &str, &str)| Choosable {
+        id: value.to_owned(),
+        name: name.to_owned(),
+        description: description.to_owned(),
+        said_as: Some(resolved.to_owned()),
+    };
+    MODELS.map(|model| Offered { choice: choice(model), skips_checks: false }).to_vec()
 }
 
 /// The permission modes the Agent SDK declares, as the thread offers them, by their ids.
@@ -335,11 +335,12 @@ async fn claude_is_asked_what_it_offers_only_once_a_client_asks_and_its_adapter_
 
     let Offer::Choices { models: offered, modes } = &thread.offer else { unreachable!() };
     assert_eq!(*offered, models());
-    let ids: Vec<&str> = modes.iter().map(|mode| mode.id.as_str()).collect();
+    let ids: Vec<&str> = modes.iter().map(|mode| mode.choice.id.as_str()).collect();
     assert_eq!(ids, MODES);
-    let skipping: Vec<&str> = modes.iter().filter(|mode| mode.skips_checks).map(|mode| mode.id.as_str()).collect();
+    let skipping: Vec<&str> =
+        modes.iter().filter(|mode| mode.skips_checks).map(|mode| mode.choice.id.as_str()).collect();
     assert_eq!(skipping, ["bypassPermissions"]);
-    let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+    let names: Vec<&str> = modes.iter().map(|mode| mode.choice.name.as_str()).collect();
     assert_eq!(names, ["default", "accept edits", "bypass permissions", "plan", "don't ask", "auto"]);
     let sent = stand.sent();
     assert_eq!(sent.len(), 1, "the turn started another adapter");
@@ -1055,7 +1056,7 @@ async fn the_test_agent_offers_models_and_modes_and_runs_on_a_choice_as_soon_as_
     exchange(&mut client, &mut thread, "Hello").await;
 
     let Offer::Choices { models, modes } = &thread.offer else { unreachable!() };
-    let ids = |offered: &[Choosable]| offered.iter().map(|choice| choice.id.clone()).collect::<Vec<_>>();
+    let ids = |offered: &[Offered]| offered.iter().map(|offered| offered.choice.id.clone()).collect::<Vec<_>>();
     assert_eq!(
         (ids(models), ids(modes)),
         (vec!["first".to_owned(), "second".to_owned()], vec!["asks".to_owned(), "skips".to_owned()])

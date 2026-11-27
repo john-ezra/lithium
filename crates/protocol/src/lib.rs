@@ -162,7 +162,7 @@ pub enum ClientMessage {
     /// take up, once that turn ends. Nothing else asks, so a thread offers nothing until a client asks.
     Choices { thread: ThreadId },
     /// Chooses `choice`, by its [`Choosable::id`], for the `part` of what the thread's agent runs on, if the thread's
-    /// [`Offer`] holds it, and one that [skips permission checks](Choosable::skips_checks) only if `confirmed`, which
+    /// [`Offer`] holds it, and one that [skips permission checks](Offered::skips_checks) only if `confirmed`, which
     /// says the user confirmed it by a second, deliberate step. It is then the thread's [`Pick`] of that part, which
     /// waits until the agent takes it: between turns at once, where the agent's program runs, and while a turn runs,
     /// or the agent holds a message it has yet to take up, once that turn ends, so that a choice never changes a turn
@@ -468,21 +468,41 @@ pub enum Offer {
     Asking,
     /// The models and the permission modes the agent offers, each in the order its provider gives them, all of them,
     /// under the provider's own names.
-    Choices { models: Vec<Choosable>, modes: Vec<Choosable> },
+    Choices { models: Vec<Offered>, modes: Vec<Offered> },
     /// The agent offers nothing to choose now, for this reason, in words for the user.
     Unavailable { reason: String },
 }
 
 impl Offer {
+    /// The offer of `models` and `modes`, each said to skip the permission checks where `skips` says so of it.
+    pub fn choices(models: Vec<Choosable>, modes: Vec<Choosable>, skips: impl Fn(Part, &str) -> bool) -> Self {
+        let offered = |part, choices: Vec<Choosable>| {
+            choices.into_iter().map(|choice| Offered { skips_checks: skips(part, &choice.id), choice }).collect()
+        };
+        Offer::Choices { models: offered(Part::Model, models), modes: offered(Part::Mode, modes) }
+    }
+
     /// The choice of the `part` whose id is `id`, if the offer holds one.
-    pub fn find(&self, part: Part, id: &str) -> Option<&Choosable> {
+    pub fn find(&self, part: Part, id: &str) -> Option<&Offered> {
         let Offer::Choices { models, modes } = self else { return None };
         let choices = match part {
             Part::Model => models,
             Part::Mode => modes,
         };
-        choices.iter().find(|choice| choice.id == id)
+        choices.iter().find(|offered| offered.choice.id == id)
     }
+}
+
+/// A choice as the agent offers it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Offered {
+    #[serde(flatten)]
+    pub choice: Choosable,
+    /// Whether, in force, it lets the agent do anything without asking the user, as a mode that skips every
+    /// permission check does: it is chosen only by a second, deliberate step, and it lasts only as long as the program
+    /// that took it, which nothing but such a choice starts in it. The daemon says it of a choice from what it knows of
+    /// the provider's choices, and says it nowhere else.
+    pub skips_checks: bool,
 }
 
 /// A model or a permission mode the user may choose, as the agent's provider offers it.
@@ -494,10 +514,6 @@ pub struct Choosable {
     pub name: String,
     /// What it is, in the provider's words, or nothing.
     pub description: String,
-    /// Whether, in force, it lets the agent do anything without asking the user, as a mode that skips every
-    /// permission check does: it is chosen only by a second, deliberate step, and it lasts only as long as the program
-    /// that took it, which nothing but such a choice starts in it.
-    pub skips_checks: bool,
     /// What the thread's [`Settings`] say of the part while this is in force, where that is known.
     pub said_as: Option<String>,
 }
@@ -543,7 +559,7 @@ pub enum Stands {
     /// The agent's program refused it, for this reason, in Null Code's words, which pass on nothing the program said
     /// of why: what the thread runs on is as it was.
     Refused { reason: String },
-    /// It [skips permission checks](Choosable::skips_checks), and the program that took it, or would have, has
+    /// It [skips permission checks](Offered::skips_checks), and the program that took it, or would have, has
     /// stopped, or the daemon has, so it holds no more: the next program starts on what the thread ran on before it.
     Lapsed,
 }

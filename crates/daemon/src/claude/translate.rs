@@ -1153,6 +1153,12 @@ const MODES: [(&str, &str, &str); 6] = [
 /// The permission mode that skips Claude Code's permission checks, which a query starts in only with leave to.
 pub const SKIPPING: &str = "bypassPermissions";
 
+/// Whether Claude's choice `id` of the `part` skips Claude Code's permission checks, which only the mode that
+/// bypasses them does.
+pub fn skips_checks(part: Part, id: &str) -> bool {
+    part == Part::Mode && id == SKIPPING
+}
+
 /// A permission mode Claude Code names, in words for the user. One the SDK does not declare is shown as named.
 pub(crate) fn mode_words(mode: String) -> String {
     match MODES.iter().find(|(named, ..)| *named == mode) {
@@ -1176,7 +1182,6 @@ fn choosable_mode((id, words, description): &(&str, &str, &str)) -> Choosable {
         id: (*id).to_owned(),
         name: (*words).to_owned(),
         description: (*description).to_owned(),
-        skips_checks: *id == SKIPPING,
         said_as: Some((*words).to_owned()),
     }
 }
@@ -1206,7 +1211,6 @@ pub fn models(listed: serde_json::Value) -> Option<Vec<Choosable>> {
         Some(Choosable {
             name: name.unwrap_or_else(|| id.clone()),
             description: model.description.map(|description| words(&description)).unwrap_or_default(),
-            skips_checks: false,
             said_as: model.resolved_model.filter(|model| !model.trim().is_empty()),
             id,
         })
@@ -1571,7 +1575,6 @@ mod tests {
             id: id.to_owned(),
             name: name.to_owned(),
             description: description.to_owned(),
-            skips_checks: false,
             said_as: said_as.map(str::to_owned),
         };
         assert_eq!(

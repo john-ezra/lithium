@@ -1,5 +1,7 @@
 use crate::account::{Account, Following};
-use crate::agent::{self, Agent, Between, EndedFuture, Ending, FromUser, Opening, RunsOn, Start, Turn, TurnFailed};
+use crate::agent::{
+    self, Agent, Between, EndedFuture, Ending, FromUser, Opening, RunsOn, SkipsChecks, Start, Turn, TurnFailed,
+};
 use crate::store::{Journal, Store, StoredThread};
 use nullcode_protocol::{
     Answer, Attachment, Choosable, Head, Item, ItemId, ItemKind, ItemState, Limits, Offer, Part, Pick, Question, Reply,
@@ -63,7 +65,7 @@ impl Thread {
         account: Account,
     ) -> Self {
         let (id, handed) = (stored.thread.id, stored.handed);
-        let record = Arc::new(Record::open(stored, list));
+        let record = Arc::new(Record::open(stored, list, agent.skips_checks()));
         record.loaded();
         let limits = account.follow(&record);
         if let Some(turn) = Turn::left_running(record.clone(), store.clone(), account.clone()) {
@@ -359,6 +361,8 @@ struct State {
     handing: [Option<Handing>; 2],
     /// The id the next program the thread follows, or the next hand-over, takes.
     next_handing: u64,
+    /// Which of the agent's choices skip its provider's permission checks.
+    skips: SkipsChecks,
 }
 
 /// A program of the agent's that the thread follows.
@@ -440,7 +444,7 @@ impl State {
 }
 
 impl Record {
-    fn open(stored: StoredThread, list: Listing) -> Self {
+    fn open(stored: StoredThread, list: Listing, skips: SkipsChecks) -> Self {
         let StoredThread { thread, next_item, journal, runs_on, .. } = stored;
         let events = Some(broadcast::channel(EVENT_BACKLOG).0);
         let summary = thread.summary();
@@ -460,6 +464,7 @@ impl Record {
             program: None,
             handing: [None; 2],
             next_handing: 0,
+            skips,
         };
         Self { state: Mutex::new(state) }
     }
@@ -753,10 +758,9 @@ impl Record {
         let mut state = self.lock();
         let mut settings = state.thread.settings.clone();
         for part in PARTS {
-            let lapses =
-                state.thread.chosen.of(part).is_some_and(|pick| {
-                    pick.choice.skips_checks && matches!(pick.stands, Stands::Waiting | Stands::Taken)
-                });
+            let lapses = state.thread.chosen.of(part).is_some_and(|pick| {
+                (state.skips)(part, &pick.choice.id) && matches!(pick.stands, Stands::Waiting | Stands::Taken)
+            });
             if lapses {
                 Self::restand(&mut state, part, |_| true, Stands::Lapsed);
             }
@@ -830,7 +834,7 @@ impl Record {
             let Some(words) = setting(&mut said.clone(), part).clone() else { continue };
             *setting(&mut settings, part) = Some(words.clone());
             let handed = state.handing[slot(part)].is_some_and(|handing| handing.program() == program);
-            let picked = Self::waiting_pick(&state, part).filter(|_| handed);
+            let (picked, skips) = (Self::waiting_pick(&state, part).filter(|_| handed), state.skips);
             let followed = state.program.as_mut().expect("the program said is the one followed");
             if let Some(choice) = on.of(part).cloned() {
                 followed.said[slot(part)] = true;
@@ -838,7 +842,7 @@ impl Record {
             } else if let Some(choice) = picked.clone() {
                 followed.on.set(part, Some(choice));
             }
-            let ran = followed.on.of(part).filter(|choice| !choice.skips_checks).cloned();
+            let ran = followed.on.of(part).filter(|choice| !skips(part, &choice.id)).cloned();
             if let Some(mut ran) = ran {
                 ran.said_as = Some(words.to_string());
                 Self::run_on(&mut state, part, ran);
@@ -877,7 +881,7 @@ impl Record {
             }
             if let Some(Handing::Took { .. }) = handing {
                 let skipping = |stands: &Stands| matches!(stands, Stands::Waiting | Stands::Taken);
-                if state.thread.chosen.of(part).is_some_and(|pick| pick.choice.skips_checks) {
+                if state.thread.chosen.of(part).is_some_and(|pick| (state.skips)(part, &pick.choice.id)) {
                     Self::restand(state, part, skipping, Stands::Lapsed);
                 }
             }
@@ -912,10 +916,10 @@ impl Record {
     /// to a program before it is no longer on its way.
     fn pick(&self, part: Part, id: &str, confirmed: bool) -> bool {
         let mut state = self.lock();
-        let Some(choice) = state.thread.offer.find(part, id).filter(|choice| confirmed || !choice.skips_checks) else {
+        let Some(choice) = state.thread.offer.find(part, id).filter(|_| confirmed || !(state.skips)(part, id)) else {
             return false;
         };
-        let pick = Pick { choice: choice.clone(), stands: Stands::Waiting };
+        let pick = Pick { choice: choice.choice.clone(), stands: Stands::Waiting };
         if !Self::publish_locked(&mut state, ThreadEvent::Picked { part, pick }) {
             return false;
         }
@@ -1187,7 +1191,7 @@ mod tests {
     async fn a_change_made_after_the_store_closes_is_neither_applied_nor_sent() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let record = Record::open(store.create("test", "/", &Origin::default()).unwrap(), unlisted());
+        let record = Record::open(store.create("test", "/", &Origin::default()).unwrap(), unlisted(), |_, _| false);
         let (_, mut events) = record.subscribe().unwrap();
 
         store.close();
@@ -2336,7 +2340,7 @@ mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let (list, mut listed) = broadcast::channel(16);
-        let record = Record::open(store.create("test", "/", &Origin::default()).unwrap(), list);
+        let record = Record::open(store.create("test", "/", &Origin::default()).unwrap(), list, |_, _| false);
         while listed.try_recv().is_ok() {}
 
         let told = listed_as_the_thread_is_heard(&record, listed, || record.wait("Hello".to_owned()));
@@ -2351,7 +2355,7 @@ mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let (list, mut listed) = broadcast::channel(16);
-        let record = Record::open(store.create("test", "/", &Origin::default()).unwrap(), list);
+        let record = Record::open(store.create("test", "/", &Origin::default()).unwrap(), list, |_, _| false);
         while listed.try_recv().is_ok() {}
 
         let told = listed_as_the_thread_is_heard(&record, listed, || record.delete(&store).unwrap());
@@ -2379,22 +2383,18 @@ mod tests {
         program: Option<crate::agent::Program>,
     }
 
-    fn choosable(id: &str, skips_checks: bool) -> Choosable {
+    /// What [`Choosing`] knows of its modes: the one named `skips` skips the permission checks.
+    fn skips(part: Part, id: &str) -> bool {
+        part == Part::Mode && id == "skips"
+    }
+
+    fn choosable(id: &str) -> Choosable {
         let name = format!("{id} by name");
-        Choosable {
-            id: id.to_owned(),
-            name,
-            description: String::new(),
-            skips_checks,
-            said_as: Some(format!("{id} said")),
-        }
+        Choosable { id: id.to_owned(), name, description: String::new(), said_as: Some(format!("{id} said")) }
     }
 
     fn choices() -> Offer {
-        Offer::Choices {
-            models: vec![choosable("one", false), choosable("two", false)],
-            modes: vec![choosable("asks", false), choosable("skips", true)],
-        }
+        Offer::choices(vec![choosable("one"), choosable("two")], vec![choosable("asks"), choosable("skips")], skips)
     }
 
     /// What `on` says in the thread's words, as a [`Choosing`] agent says it.
@@ -2462,7 +2462,7 @@ mod tests {
                 Some(why) => between.refuse(why.to_owned()),
                 None => {
                     let mut on = RunsOn::default();
-                    let in_force = self.in_force.filter(|_| part == Part::Mode).map(|mode| choosable(mode, false));
+                    let in_force = self.in_force.filter(|_| part == Part::Mode).map(choosable);
                     on.set(part, Some(in_force.unwrap_or_else(|| choice.clone())));
                     if let Some(program) = &self.program {
                         program.said(said(&on), on);
@@ -2470,6 +2470,10 @@ mod tests {
                 }
             }
             Box::pin(std::future::ready(()))
+        }
+
+        fn skips_checks(&self) -> SkipsChecks {
+            skips
         }
     }
 
@@ -2559,8 +2563,8 @@ mod tests {
         thread.choose(Part::Model, "three", false);
         thread.choose(Part::Model, "two", false);
 
-        assert_eq!(next_choosing(&mut events).await, picked(Part::Model, choosable("two", false), Stands::Waiting));
-        assert_eq!(next_choosing(&mut events).await, picked(Part::Model, choosable("two", false), Stands::Taken));
+        assert_eq!(next_choosing(&mut events).await, picked(Part::Model, choosable("two"), Stands::Waiting));
+        assert_eq!(next_choosing(&mut events).await, picked(Part::Model, choosable("two"), Stands::Taken));
         let snapshot = thread.subscribe().unwrap().0;
         assert_eq!(snapshot.settings.model.as_deref(), Some("two said"));
         assert_eq!(*log.lock().unwrap(), ["offer", "start none none", "choose two"]);
@@ -2592,7 +2596,7 @@ mod tests {
         while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnStarted { .. }) {}
 
         thread.choose(Part::Mode, "asks", false);
-        assert_eq!(next_choosing(&mut events).await, picked(Part::Mode, choosable("asks", false), Stands::Waiting));
+        assert_eq!(next_choosing(&mut events).await, picked(Part::Mode, choosable("asks"), Stands::Waiting));
         thread.send("Second".to_owned());
         waits(&mut events, "Second").await;
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2601,7 +2605,7 @@ mod tests {
         gate.notify_one();
         // What the turn that ran said of the mode was before the choice reached the agent, so it took nothing.
         turns_ended(&mut events, 1).await;
-        assert_eq!(next_choosing(&mut events).await, picked(Part::Mode, choosable("asks", false), Stands::Taken));
+        assert_eq!(next_choosing(&mut events).await, picked(Part::Mode, choosable("asks"), Stands::Taken));
         turns_ended(&mut events, 1).await;
 
         let expected =
@@ -2622,14 +2626,14 @@ mod tests {
 
         thread.choose(Part::Mode, "skips", false);
         thread.choose(Part::Model, "one", false);
-        assert_eq!(next_choosing(&mut events).await, picked(Part::Model, choosable("one", false), Stands::Waiting));
-        assert_eq!(next_choosing(&mut events).await, picked(Part::Model, choosable("one", false), Stands::Taken));
+        assert_eq!(next_choosing(&mut events).await, picked(Part::Model, choosable("one"), Stands::Waiting));
+        assert_eq!(next_choosing(&mut events).await, picked(Part::Model, choosable("one"), Stands::Taken));
         thread.choose(Part::Mode, "skips", true);
-        assert_eq!(next_choosing(&mut events).await, picked(Part::Mode, choosable("skips", true), Stands::Waiting));
-        assert_eq!(next_choosing(&mut events).await, picked(Part::Mode, choosable("skips", true), Stands::Taken));
+        assert_eq!(next_choosing(&mut events).await, picked(Part::Mode, choosable("skips"), Stands::Waiting));
+        assert_eq!(next_choosing(&mut events).await, picked(Part::Mode, choosable("skips"), Stands::Taken));
         stops.notify_one();
 
-        assert_eq!(next_choosing(&mut events).await, picked(Part::Mode, choosable("skips", true), Stands::Lapsed));
+        assert_eq!(next_choosing(&mut events).await, picked(Part::Mode, choosable("skips"), Stands::Lapsed));
         assert_eq!(*log.lock().unwrap(), ["offer", "start none none", "choose one", "choose skips"]);
         let snapshot = thread.subscribe().unwrap().0;
         assert_eq!(snapshot.chosen.model.unwrap().stands, Stands::Taken);
@@ -2649,9 +2653,9 @@ mod tests {
 
         thread.choose(Part::Model, "two", false);
 
-        assert_eq!(next_choosing(&mut events).await, picked(Part::Model, choosable("two", false), Stands::Waiting));
+        assert_eq!(next_choosing(&mut events).await, picked(Part::Model, choosable("two"), Stands::Waiting));
         let refused = Stands::Refused { reason: refusing.to_owned() };
-        assert_eq!(next_choosing(&mut events).await, picked(Part::Model, choosable("two", false), refused));
+        assert_eq!(next_choosing(&mut events).await, picked(Part::Model, choosable("two"), refused));
         assert_eq!(thread.subscribe().unwrap().0.settings, Settings::default());
     }
 
@@ -2694,11 +2698,11 @@ mod tests {
     async fn a_thread_loaded_again_lapses_what_skipped_checks_and_starts_its_next_program_on_what_waits() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let record = Record::open(store.create("test", "/", &Origin::default()).unwrap(), unlisted());
-        record.publish(picked(Part::Model, choosable("two", false), Stands::Waiting));
-        record.publish(picked(Part::Mode, choosable("skips", true), Stands::Taken));
+        let record = Record::open(store.create("test", "/", &Origin::default()).unwrap(), unlisted(), skips);
+        record.publish(picked(Part::Model, choosable("two"), Stands::Waiting));
+        record.publish(picked(Part::Mode, choosable("skips"), Stands::Taken));
         record.publish(ThreadEvent::SettingsChanged {
-            settings: said(&RunsOn { model: None, mode: Some(choosable("skips", true)) }),
+            settings: said(&RunsOn { model: None, mode: Some(choosable("skips")) }),
         });
         let id = record.id();
         drop(record);
@@ -2734,11 +2738,11 @@ mod tests {
         offered(&thread, &mut events).await;
         thread.choose(Part::Model, "two", false);
         thread.choose(Part::Mode, "asks", false);
-        while next_choosing(&mut events).await != picked(Part::Mode, choosable("asks", false), Stands::Taken) {}
+        while next_choosing(&mut events).await != picked(Part::Mode, choosable("asks"), Stands::Taken) {}
         thread.choose(Part::Mode, "skips", true);
-        while next_choosing(&mut events).await != picked(Part::Mode, choosable("skips", true), Stands::Taken) {}
+        while next_choosing(&mut events).await != picked(Part::Mode, choosable("skips"), Stands::Taken) {}
         stops.notify_one();
-        while next_choosing(&mut events).await != picked(Part::Mode, choosable("skips", true), Stands::Lapsed) {}
+        while next_choosing(&mut events).await != picked(Part::Mode, choosable("skips"), Stands::Lapsed) {}
         let id = thread.id();
         thread.stop().await;
         drop(thread);
@@ -2765,9 +2769,9 @@ mod tests {
         let mut events = thread.events().unwrap();
         offered(&thread, &mut events).await;
         thread.choose(Part::Mode, "skips", true);
-        while next_choosing(&mut events).await != picked(Part::Mode, choosable("skips", true), Stands::Taken) {}
+        while next_choosing(&mut events).await != picked(Part::Mode, choosable("skips"), Stands::Taken) {}
         stops.notify_one();
-        while next_choosing(&mut events).await != picked(Part::Mode, choosable("skips", true), Stands::Lapsed) {}
+        while next_choosing(&mut events).await != picked(Part::Mode, choosable("skips"), Stands::Lapsed) {}
 
         thread.choices();
         let started = async {
@@ -2793,7 +2797,7 @@ mod tests {
         let mut events = thread.events().unwrap();
         offered(&thread, &mut events).await;
         thread.choose(Part::Mode, "asks", false);
-        while next_choosing(&mut events).await != picked(Part::Mode, choosable("asks", false), Stands::Taken) {}
+        while next_choosing(&mut events).await != picked(Part::Mode, choosable("asks"), Stands::Taken) {}
         gate.notify_one();
         thread.send("Go".to_owned());
         turns_ended(&mut events, 1).await;

@@ -7,8 +7,8 @@ mod translate;
 pub use translate::takes_up;
 
 use crate::agent::{
-    Agent, Between, ChooseFuture, EndedFuture, FromUser, OfferFuture, OpenItem, Program as Followed, RunsOn, Start,
-    Turn, TurnFailed, TurnFuture, WakeFuture,
+    Agent, Between, ChooseFuture, EndedFuture, FromUser, OfferFuture, OpenItem, Program as Followed, RunsOn,
+    SkipsChecks, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
 };
 use crate::child::group::Groups;
 use crate::child::{Adapter, Awaited};
@@ -238,7 +238,7 @@ struct Kept {
 
 impl Kept {
     fn new(adapter: Adapter, program: Followed, on: &RunsOn) -> Self {
-        let skipping = on.mode.as_ref().is_some_and(|mode| mode.skips_checks);
+        let skipping = on.skips_checks(translate::skips_checks);
         Self { adapter, program, skipping, left_skipping: false, held: VecDeque::new(), notified: Vec::new() }
     }
 
@@ -363,7 +363,7 @@ impl ClaudeAgent {
             "settingSources": ["user", "project", "local"],
             "permissionMode": mode.map_or(DEFAULT_MODE, |mode| &mode.id),
         });
-        if mode.is_some_and(|mode| mode.skips_checks) {
+        if on.skips_checks(translate::skips_checks) {
             options["allowDangerouslySkipPermissions"] = json!(true);
         }
         if let Some(model) = &on.model {
@@ -703,6 +703,10 @@ impl Unfinished {
 }
 
 impl Agent for ClaudeAgent {
+    fn skips_checks(&self) -> SkipsChecks {
+        translate::skips_checks
+    }
+
     /// Claude Code tells of the limits on a claude.ai plan in the turns it runs.
     fn hears_limits(&self) -> bool {
         true
@@ -790,7 +794,7 @@ impl Agent for ClaudeAgent {
             let unlisted = |reason: &str| Offer::Unavailable { reason: reason.to_owned() };
             match self.call("supported_models", json!({"fields": translate::MODEL_FIELDS})).await {
                 Some(Answered::With(listed)) => match translate::models(listed) {
-                    Some(models) => Offer::Choices { models, modes: translate::modes() },
+                    Some(models) => Offer::choices(models, translate::modes(), translate::skips_checks),
                     None => unlisted(UNLISTED),
                 },
                 Some(Answered::Refused) => unlisted(UNLISTED),
@@ -806,7 +810,7 @@ impl Agent for ClaudeAgent {
     fn choose<'a>(&'a mut self, part: Part, choice: &'a Choosable, between: &'a mut Between) -> ChooseFuture<'a> {
         Box::pin(async move {
             let Some(kept) = &self.kept else { return };
-            if part == Part::Mode && (choice.skips_checks || kept.skipping) {
+            if part == Part::Mode && (translate::skips_checks(part, &choice.id) || kept.skipping) {
                 self.kept = None;
                 return;
             }
