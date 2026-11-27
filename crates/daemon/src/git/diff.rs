@@ -148,8 +148,16 @@ impl Git {
     async fn diff_within(&self, folder: &Path, started_at: Option<&str>, limit: Duration) -> Result<Diff, String> {
         let deadline = Deadline::after(limit);
         let (since, tracked, listed) = {
-            // Held only while a `git` runs, as reads of where a folder stands wait for the same places.
-            let _running = self.reading.acquire().await.expect("the reads are never closed");
+            // Held only while a `git` runs, as reads of where a folder stands wait for the same places; and waited for
+            // only within the diff's limit.
+            let Ok(running) = tokio::time::timeout_at(deadline.at, self.reading.acquire()).await else {
+                return Err(format!(
+                    "the daemon was busy running Git for other reads for all of the {} seconds a diff is given, so it \
+                     did not begin this one",
+                    limit.as_secs()
+                ));
+            };
+            let _running = running.expect("the reads are never closed");
             let reader = Reader::new(self, folder, deadline).await?;
             let (commit, since) = reader.since(started_at).await?;
             let tracked = reader.tracked(&commit).await?;
@@ -1153,6 +1161,24 @@ pub(super) mod tests {
         let changed = Contents::Hunks("@@ -1 +1 @@\n-A project\n+A project, changed\n".to_owned());
         assert_eq!(files, [("README.md", &changed), ("new.txt", &added)]);
         assert_eq!(diff.cut, []);
+    }
+
+    /// A diff that waits for a place to run Git waits only within its limit, and is refused at it, saying the daemon
+    /// was busy running Git for other reads, not that it ended Git, which it never started.
+    #[tokio::test]
+    async fn a_diff_with_no_place_to_run_git_by_its_limit_is_refused_saying_why() {
+        let directory = TestDirectory::new();
+        repository(&directory.0);
+        let git = Git::with_settings("/dev/null");
+        let _all = Arc::clone(&git.reading).acquire_many_owned(READS_AT_ONCE as u32).await.unwrap();
+
+        let diff =
+            tokio::time::timeout(Duration::from_secs(5), git.diff_within(&directory.0, None, Duration::from_secs(2)));
+        let refused = diff.await.expect("the diff waited past its limit");
+
+        let said = "the daemon was busy running Git for other reads for all of the 2 seconds a diff is given, so it did \
+                    not begin this one";
+        assert_eq!(refused.err().as_deref(), Some(said));
     }
 
     /// A diff that waits past its limit for a place to read the files Git does not track still shows what Git told
