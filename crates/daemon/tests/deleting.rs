@@ -151,9 +151,9 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
     assert_eq!(listed, Vec::<ThreadSummary>::new(), "the deleted thread is still listed");
 }
 
-/// A daemon started after a deletion has nothing of the thread: it lists none, opens none, and gives a new thread
-/// another id than the deleted one's, though that was the highest, so a client still holding that id is never
-/// shown another conversation under it.
+/// A daemon started on the same state after a deletion has nothing of the thread: it lists none, opens none, and
+/// gives a new thread another id than the deleted one's, though that was the highest, so a client still holding that
+/// id is never shown another conversation under it.
 #[test]
 fn a_daemon_started_after_a_deletion_lists_nothing_of_the_thread_and_never_gives_its_id_again() {
     let path = SocketPath::new();

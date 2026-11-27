@@ -27,9 +27,10 @@
 //! stored content no other thread refers to. The provider's own transcript of it, if the provider keeps one, is left
 //! alone. Once the thread is gone the daemon answers with [`DaemonMessage::Deleted`], ends the thread for each
 //! connection that follows it with [`DaemonMessage::Gone`], after its last event, and takes it out of the list for
-//! each that follows the list with [`DaemonMessage::Unlisted`], after its last summary. A thread's id is never given
-//! to another thread, so a client that still holds the id of one deleted is never shown another conversation under
-//! it.
+//! each that follows the list with [`DaemonMessage::Unlisted`], after its last summary. A daemon never gives a
+//! deleted thread's id to another thread of the same state, so a client that still holds it is never shown another
+//! conversation under it by that daemon, or by one that comes back on that state. A daemon on other state numbers
+//! its threads by its own count, so an id names a thread only within one daemon's state.
 //!
 //! Nothing here opens a socket, so any transport that carries lines can carry the protocol.
 //!

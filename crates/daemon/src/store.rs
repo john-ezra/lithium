@@ -10,7 +10,7 @@
 //! A thread's file is its only copy. Loading a thread replays its changes, and every later change is appended,
 //! so nothing on disk is ever rewritten. Deleting a thread removes its file, and each content file no other thread
 //! refers to, and leaves no other trace of it. `last-thread` holds a number alone, so that the id of a thread deleted
-//! is never given again, though it was the highest.
+//! is never given again in this directory, though it was the highest.
 
 mod content;
 mod journal;
