@@ -42,8 +42,9 @@ const RESET: &[u8] = b"\x1bc";
 /// Why a terminal still opening as the link dropped did not open.
 const OPENING_DROPPED: &str = "the link to the daemon dropped before it opened";
 
-/// What the bar adds once the terminal has ended, where the daemon gave up on some process in its session.
-const OUTLIVED: &str = ", some of it may still run";
+/// What the bar adds once the terminal has ended, where the daemon gave up on some process in its session: short
+/// enough that the bar of a terminal 60 columns wide still names the way back whole.
+const OUTLIVED: &str = ", some may run on";
 
 /// The page that shows a thread's terminal in the thread's place, hidden until it does.
 pub struct TerminalPage {
@@ -545,9 +546,15 @@ mod tests {
         terminal(&app, 2, outlived);
         let unseen = settled(&app);
 
-        assert_eq!(rows(&seen)[0], "terminal · ~/project shell exited, some of it may still run · ctrl+] thread");
-        let said = "terminal · ~/project ended while disconnected, some of it may still run · ctrl+] thread";
+        assert_eq!(rows(&seen)[0], "terminal · ~/project shell exited, some may run on · ctrl+] thread");
+        let said = "terminal · ~/project ended while disconnected, some may run on · ctrl+] thread";
         assert_eq!(rows(&unseen)[0], said);
+        // The longest of the words, 60 columns wide, still names the way back.
+        let (app, _) = opened(60, 20);
+        back_with(&app, DaemonMessage::Opened { thread: earlier() });
+        terminal(&app, 2, TerminalEvent::Ended { outlived: true });
+        let narrow = settled(&app);
+        assert!(rows(&narrow)[0].ends_with("ended while disconnected, some may run on · ctrl+] thread"), "{narrow}");
     }
 
     /// The interface asks the daemon for its room whenever it changes, and draws the terminal at the size the daemon
