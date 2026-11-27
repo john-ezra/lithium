@@ -31,12 +31,41 @@ fn agents() -> Agents {
 }
 
 /// `program`, to run in the environment every program a test starts has, whatever the shell that runs the tests
-/// sets: its `PATH`, and no one's settings for Git.
+/// sets: its `PATH`, and no one's settings for Git, not even a file a system's Git keeps of its own beside the one
+/// `GIT_CONFIG_SYSTEM` names, as Apple's does. Its one setting, read after every file, empties the list of credential
+/// helpers whatever a file named, so that no Git a test starts can reach a keychain; a test that gives settings in
+/// the environment of its own gives this one again if it needs it.
 fn known(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new(program);
     command.env_clear().envs(std::env::var_os("PATH").map(|path| ("PATH", path)));
-    command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null");
+    command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+    command.env("GIT_CONFIG_COUNT", "1").env("GIT_CONFIG_KEY_0", "credential.helper").env("GIT_CONFIG_VALUE_0", "");
     command
+}
+
+/// No `git` a test starts, nor the daemon it starts, reads a settings file outside the test's own folder, on any
+/// system, or has a credential helper to ask that the test did not name, since each starts from [`known`].
+#[test]
+fn a_tests_git_reads_no_settings_outside_the_test_and_has_no_helper_to_ask() {
+    let path = SocketPath::new();
+    let project = repository(&path, "project");
+
+    let listed = git(&project, &["config", "--list", "--show-origin"]);
+    let tests = std::fs::canonicalize(path.0.parent().unwrap()).unwrap();
+
+    let mut helpers = Vec::new();
+    for line in listed.lines() {
+        let (origin, setting) = line.split_once('\t').unwrap();
+        if let Some(file) = origin.strip_prefix("file:") {
+            assert!(project.join(file).starts_with(&tests), "{file} was read");
+        }
+        match setting.strip_prefix("credential.helper=") {
+            Some("") => helpers.clear(),
+            Some(helper) => helpers.push(helper.to_owned()),
+            None => {}
+        }
+    }
+    assert_eq!(helpers, Vec::<String>::new());
 }
 
 /// `git`, to run in `folder`, as [`known`] runs it.

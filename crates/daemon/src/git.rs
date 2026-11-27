@@ -335,12 +335,16 @@ impl Git {
         Self::default()
     }
 
-    /// The `git` on the daemon's `PATH`, taking its settings from `file` alone, and given nothing of the daemon's
-    /// environment but that `PATH`, for a test, whose result then depends neither on the user's settings for Git nor
-    /// on what the shell that runs it sets.
+    /// The `git` on the daemon's `PATH`, taking its settings from `file` alone, and from no file of the system's, and
+    /// given nothing of the daemon's environment but that `PATH`, for a test, whose result then depends neither on the
+    /// user's or the system's settings for Git, nor on what the shell that runs it sets, and which asks no credential
+    /// helper but one the test names.
     pub fn with_settings(file: impl Into<PathBuf>) -> Self {
         let file = file.into().into_os_string();
         let mut environment = vec![("GIT_CONFIG_GLOBAL".into(), file.clone()), ("GIT_CONFIG_SYSTEM".into(), file)];
+        // Read no settings file of the system's, of which a system's Git may keep one of its own beside the one
+        // `GIT_CONFIG_SYSTEM` names, as Apple's does, which names a credential helper.
+        environment.push(("GIT_CONFIG_NOSYSTEM".into(), "1".into()));
         environment.extend(std::env::var_os("PATH").map(|path| ("PATH".into(), path)));
         Self { environment: Some(environment), ..Self::default() }
     }
@@ -1148,13 +1152,74 @@ mod tests {
         assert_eq!(Git::with_settings("/dev/null").head(&directory.0).await, None);
     }
 
+    /// A settings file of a test's own, in `folder`, holding `settings`, after an empty credential helper, which empties
+    /// the list of helpers of whatever a settings file read before named, so that no `git` a test starts asks one.
+    fn own_settings(folder: &Path, settings: &str) -> PathBuf {
+        std::fs::create_dir_all(folder).unwrap();
+        let file = folder.join("settings");
+        std::fs::write(&file, format!("[credential]\n\thelper =\n{settings}")).unwrap();
+        file
+    }
+
+    /// The settings files a `git` that `command` starts in `folder` reads, by their paths, and the credential helpers
+    /// it would ask, once the empty one that empties the list before it is taken into account.
+    async fn settings_read(mut command: Command, folder: &Path) -> (Vec<PathBuf>, Vec<String>) {
+        let listed = command.args(["config", "--list", "--show-origin", "--show-scope"]).output().await.unwrap();
+        assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
+        let (mut files, mut helpers) = (Vec::new(), Vec::new());
+        for line in String::from_utf8(listed.stdout).unwrap().lines() {
+            let [_, origin, setting] = line.splitn(3, '\t').collect::<Vec<_>>()[..] else { panic!("{line}") };
+            if let Some(file) = origin.strip_prefix("file:") {
+                files.push(folder.join(file));
+            }
+            match setting.strip_prefix("credential.helper=") {
+                Some("") => helpers.clear(),
+                Some(helper) => helpers.push(helper.to_owned()),
+                None => {}
+            }
+        }
+        (files, helpers)
+    }
+
+    /// No `git` a test starts reads a settings file but the test's own, on any system, as one a system's Git keeps of
+    /// its own beside the system's, or asks a credential helper the test did not name: neither one the daemon runs
+    /// for it, nor one it runs itself.
+    #[tokio::test]
+    async fn a_tests_git_reads_no_settings_but_the_tests_own_and_asks_no_helper() {
+        let directory = TestDirectory::new();
+        let repository = origin(&directory.0, "project");
+        let settings = own_settings(&directory.0, "");
+        let daemons = Git::with_settings(&settings).command(&repository, Purpose::Read, std::iter::empty::<&str>());
+        let mut own = Command::new("git");
+        own.current_dir(&repository).envs(isolated());
+
+        for command in [daemons, own] {
+            let (files, helpers) = settings_read(command, &repository).await;
+
+            let outside: Vec<&PathBuf> = files.iter().filter(|file| !file.starts_with(&directory.0)).collect();
+            assert_eq!(outside, [&PathBuf::new(); 0], "a settings file outside the test's was read");
+            assert_eq!(helpers, [""; 0]);
+        }
+    }
+
+    /// The whole environment of a `git` a test runs itself: the test's `PATH`, settings read from no file, and an empty
+    /// list of credential helpers, given after every file, so that no helper a file named is asked.
+    fn isolated() -> Vec<(&'static str, OsString)> {
+        let mut environment: Vec<(&str, OsString)> =
+            vec![("GIT_CONFIG_GLOBAL", "/dev/null".into()), ("GIT_CONFIG_SYSTEM", "/dev/null".into())];
+        environment.push(("GIT_CONFIG_NOSYSTEM", "1".into()));
+        let helpers =
+            [("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "credential.helper"), ("GIT_CONFIG_VALUE_0", "")];
+        environment.extend(helpers.map(|(name, value)| (name, value.into())));
+        environment.extend(std::env::var_os("PATH").map(|path| ("PATH", path)));
+        environment
+    }
+
     /// Runs `git` in `folder` with `args`, reading no one's settings and given nothing of the test's environment but
     /// its `PATH`, which must succeed.
     fn git(folder: &Path, args: &[&str]) -> String {
         let mut command = std::process::Command::new("git");
-        command.current_dir(folder).args(args).env_clear();
-        command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null");
-        command.envs(std::env::var_os("PATH").map(|path| ("PATH", path)));
+        command.current_dir(folder).args(args).env_clear().envs(isolated());
         let output = command.output().expect("git runs");
         assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
         String::from_utf8(output.stdout).unwrap().trim_end().to_owned()
@@ -1727,11 +1792,10 @@ mod tests {
     #[tokio::test]
     async fn a_refusal_holds_no_trace_of_gits_wherever_one_is_turned_on() {
         let directory = TestDirectory::new();
-        let (folder, worktrees, traced) =
-            (directory.0.join("no repository"), directory.0.join("worktrees"), directory.0.join("traced"));
+        let (folder, worktrees) = (directory.0.join("no repository"), directory.0.join("worktrees"));
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(&traced, "[trace2]\n\tnormalTarget = true\n\tperfTarget = true\n\teventTarget = true\n")
-            .unwrap();
+        let traced =
+            own_settings(&directory.0, "[trace2]\n\tnormalTarget = true\n\tperfTarget = true\n\teventTarget = true\n");
         let untraced = Git::with_settings("/dev/null").make_worktree(&folder, None, &worktrees).await.err();
         let turned_on = ["GIT_TRACE", "GIT_TRACE_SETUP", "GIT_TRACE_PERFORMANCE", "GIT_TRACE2", "GIT_TRACE2_PERF"]
             .map(|variable| Git::with_settings("/dev/null").given(&[(variable, OsStr::new("1"))]))
@@ -1767,11 +1831,11 @@ mod tests {
     async fn taking_away_what_a_start_made_ends_at_its_limit_and_says_what_is_left() {
         let directory = TestDirectory::new();
         let repository = origin(&directory.0, "project");
-        let (settings, waits) = (directory.0.join("settings"), directory.0.join("waits"));
+        let waits = directory.0.join("waits");
         let named = std::ffi::CString::new(waits.to_str().unwrap()).unwrap();
         // SAFETY: the name is a nul-ended path that lives across the call.
         assert_eq!(unsafe { libc::mkfifo(named.as_ptr(), 0o600) }, 0);
-        std::fs::write(&settings, format!("[include]\n\tpath = {}\n", waits.display())).unwrap();
+        let settings = own_settings(&directory.0, &format!("[include]\n\tpath = {}\n", waits.display()));
         let (made, _) = made_in(&repository, &directory.0.join("worktrees"));
         let git_runs = Git::with_settings(&settings);
         let (opened, done) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
