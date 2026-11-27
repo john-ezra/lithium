@@ -369,6 +369,7 @@ async fn receive(lines: &mut Lines<BufReader<OwnedReadHalf>>, mut received: u64,
 mod tests {
     use super::*;
     use crate::testing::TestDirectory;
+    use nullcode_protocol::SendId;
     use std::io::Read;
 
     /// A dropped link is tried again at once, then after waits that double to a few seconds and stay there; one that
@@ -511,7 +512,11 @@ mod tests {
         let link = runtime.block_on(Link::connect_as(&path, LocalUser::current(), HELLO_WITHIN)).ok().unwrap();
         daemon.join().unwrap();
         let (connection, queue) = mpsc::unbounded_channel();
-        let handed = ["One", "Two"].map(|text| ClientMessage::Send { thread: ThreadId(1), text: text.to_owned() });
+        let handed = ["One", "Two"].map(|text| ClientMessage::Send {
+            thread: ThreadId(1),
+            text: text.to_owned(),
+            send_id: SendId::new().unwrap(),
+        });
         for message in &handed {
             connection.send(message.clone()).unwrap();
         }

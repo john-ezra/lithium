@@ -5,8 +5,8 @@ use crate::conversation::ARM_AFTER;
 use crate::link::Disconnected;
 use crate::screen::{Start, build};
 use nullcode_protocol::{
-    Attachment, Choice, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Question, Thread, ThreadEvent,
-    ThreadId, ThreadState, ThreadSummary,
+    Attachment, Choice, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Question, SendId, Thread,
+    ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode,
 };
 use opentui::testing::TestApp;
 use std::cell::RefCell;
@@ -14,6 +14,29 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 pub(crate) const THREAD: ThreadId = ThreadId(1);
+
+/// The name a test writes for a message or a start in place of the one the screen made for it, which it cannot know.
+pub(crate) fn unnamed_id() -> SendId {
+    decode("\"00000000000000000000000000000000\"").unwrap()
+}
+
+/// `sent`, each message and start in it named [`unnamed_id`], for a test that says what was sent but not by which
+/// names.
+pub(crate) fn unnamed(sent: &[ClientMessage]) -> Vec<ClientMessage> {
+    let unnamed = |message: &ClientMessage| match message.clone() {
+        ClientMessage::Send { thread, text, .. } => ClientMessage::Send { thread, text, send_id: unnamed_id() },
+        ClientMessage::Start { agent, folder, worktree, .. } => {
+            ClientMessage::Start { agent, folder, worktree, send_id: unnamed_id() }
+        }
+        other => other,
+    };
+    sent.iter().map(unnamed).collect()
+}
+
+/// The message `text` for the thread `thread`, as [`unnamed`] has it.
+pub(crate) fn message(thread: ThreadId, text: &str) -> ClientMessage {
+    ClientMessage::Send { thread, text: text.to_owned(), send_id: unnamed_id() }
+}
 
 /// A screen for a thread that already holds one exchange, and the messages it hands to the daemon.
 pub(crate) fn screen() -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
