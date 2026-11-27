@@ -551,6 +551,34 @@ fn a_terminal_shown_as_its_daemon_restarts_keeps_what_it_drew_and_starts_no_shel
     assert!(!running, "the interface started a shell as it reconnected");
 }
 
+/// A thread whose terminal shows, deleted from another interface, takes the terminal away with it: the interface says
+/// the conversation was deleted in its place, stays connected, and no shell runs for the thread any more.
+#[test]
+fn a_terminal_shown_goes_with_its_thread_when_another_interface_deletes_it() {
+    let places = Places::new();
+    let daemon = Daemon::start(&places);
+    let interface = showing_a_terminal(&places, places.socket());
+
+    let deleted = daemon.runtime.block_on(async {
+        let mut client = Client::join(&places).await;
+        client.send(ClientMessage::Delete { thread: ThreadId(1) }).await;
+        client.message().await
+    });
+    let gone = interface.once("the thread let go", |frame| frame.contains("this conversation was deleted"));
+    let listed = daemon.runtime.block_on(async {
+        let mut client = Client::join(&places).await;
+        client.send(ClientMessage::List).await;
+        client.message().await
+    });
+    drop(interface);
+    daemon.stop();
+
+    assert_eq!(deleted, DaemonMessage::Deleted { thread: ThreadId(1), ended: true });
+    assert!(!rows(&gone)[0].starts_with("terminal"), "the terminal stayed:\n{gone}");
+    assert!(!rows(&gone)[0].contains("reconnecting"), "the interface lost its link:\n{gone}");
+    assert!(matches!(listed, DaemonMessage::List { threads, .. } if threads.is_empty()), "the thread is still listed");
+}
+
 /// A daemon that comes back without the thread whose terminal shows, or with another conversation under its number,
 /// takes the terminal away with the thread: the explanation shows at once, the interface stays connected, and no shell
 /// starts, in the other conversation's folder or anywhere.

@@ -612,6 +612,28 @@ mod tests {
         }
     }
 
+    /// A thread deleted while its terminal shows, from this interface or another, takes the terminal with it, whether
+    /// the daemon says the terminal ended before it says the thread has gone or after: the explanation shows in its
+    /// place, and the daemon is told the interface no longer follows the terminal.
+    #[test]
+    fn the_terminal_goes_when_its_thread_is_deleted() {
+        let gone = || DaemonMessage::Gone { thread: THREAD };
+        let ended = || DaemonMessage::Terminal { thread: THREAD, event: TerminalEvent::Ended };
+        for told in [[gone(), ended()], [ended(), gone()]] {
+            let (app, sent) = opened(100, 30);
+
+            for message in told {
+                app.proxy().send(message).unwrap();
+            }
+            let shown = settled(&app);
+
+            assert!(!rows(&shown)[0].starts_with("terminal"), "the terminal stayed:\n{shown}");
+            let said = "The daemon no longer has this thread: this conversation was deleted.";
+            assert!(rows(&shown)[1].starts_with(said), "{shown}");
+            assert_eq!(*sent.borrow(), [ClientMessage::LeaveTerminal { thread: THREAD }]);
+        }
+    }
+
     /// Keys pressed while the terminal opens are kept, and reach it in order once it has, encoded as its programs
     /// asked by then; ctrl+c among them, which then quits nothing.
     #[test]
