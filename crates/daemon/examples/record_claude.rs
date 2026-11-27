@@ -17,7 +17,7 @@
 //! out, and `{"written": <line>}` for each line the adapter wrote, exactly as written. Before checking a recording
 //! in, read every line of it and replace whatever identifies the user, the machine, or the account.
 
-use nullcode_protocol::{Answer, ClientMessage, DaemonMessage, Hello, Reply, ThreadEvent, decode, encode};
+use nullcode_protocol::{Answer, ClientMessage, DaemonMessage, Hello, Reply, SendId, ThreadEvent, decode, encode};
 use nullcoded::{Agents, Claude, Git, LocalSocket, Store, Terminals, serve};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -108,7 +108,12 @@ async fn talk(socket: &Path, folder: &str, prompt: &str, mut interrupt: Option<D
     let hello = lines.next_line().await.map_err(failed)?.ok_or("the daemon closed")?;
     decode::<Hello>(&hello).map_err(|error| error.to_string())?;
     writer.write_all(&encode(&Hello::current())).await.map_err(failed)?;
-    let start = ClientMessage::Start { agent: Some("claude".to_owned()), folder: folder.to_owned(), worktree: None };
+    let start = ClientMessage::Start {
+        agent: Some("claude".to_owned()),
+        folder: folder.to_owned(),
+        worktree: None,
+        send_id: SendId::new().unwrap(),
+    };
     writer.write_all(&encode(&start)).await.map_err(failed)?;
     let mut thread = None;
     // When to interrupt, once the first request or questions are answered.
@@ -135,7 +140,8 @@ async fn talk(socket: &Path, folder: &str, prompt: &str, mut interrupt: Option<D
         let message: DaemonMessage = decode(&line).map_err(|error| error.to_string())?;
         match message {
             DaemonMessage::Opened { thread: opened } => {
-                let send = ClientMessage::Send { thread: opened.id, text: prompt.to_owned() };
+                let send =
+                    ClientMessage::Send { thread: opened.id, text: prompt.to_owned(), send_id: SendId::new().unwrap() };
                 writer.write_all(&encode(&send)).await.map_err(failed)?;
                 thread = Some(opened);
             }

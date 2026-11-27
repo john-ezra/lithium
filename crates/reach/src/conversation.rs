@@ -1112,7 +1112,7 @@ mod tests {
     fn replied(first: u64, reply: &str, ended: bool) -> Vec<ThreadEvent> {
         let (message, answer) = (item(first), item(first + 1));
         let mut events = vec![
-            ThreadEvent::MessageWaiting { item: message, text: MESSAGE.to_owned() },
+            ThreadEvent::MessageWaiting { item: message, text: MESSAGE.to_owned(), send_id: None },
             ThreadEvent::TurnStarted { message },
             ThreadEvent::ItemStarted { item: answer, kind: ItemKind::AssistantText, text: String::new() },
             ThreadEvent::TextAppended { item: answer, text: reply.to_owned() },
@@ -1154,7 +1154,7 @@ mod tests {
     #[test]
     fn a_thread_file_reads_whatever_the_daemon_keeps_in_it_for_itself() {
         let reply = nullcoded::REPLY;
-        let waiting = ThreadEvent::MessageWaiting { item: item(2), text: MESSAGE.to_owned() };
+        let waiting = ThreadEvent::MessageWaiting { item: item(2), text: MESSAGE.to_owned(), send_id: None };
         let file = file_of(&[replied(0, reply, true), vec![waiting]].concat())
             + "{\"type\":\"agent_kept\",\"kept\":\"session\"}\n"
             + "{\"type\":\"handed_over\",\"message\":2}\n";
@@ -1183,7 +1183,7 @@ mod tests {
         };
         let turn = |first: Vec<ThreadEvent>, then: Vec<ThreadEvent>| {
             let opened = [
-                ThreadEvent::MessageWaiting { item: message, text: CALL_A_TOOL.to_owned() },
+                ThreadEvent::MessageWaiting { item: message, text: CALL_A_TOOL.to_owned(), send_id: None },
                 ThreadEvent::TurnStarted { message },
             ];
             let replied = [

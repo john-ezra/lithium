@@ -9,7 +9,7 @@ use ItemKind::{
 use client::{Client, Run, SocketPath, temp_folder};
 use nullcode_protocol::{
     Answer, Attachment, ClientMessage, DaemonMessage, Heard, Item, ItemId, ItemKind, ItemState, Limit, Limits, Reply,
-    Request, Setting, Settings, Thread, ThreadEvent, Used, Window,
+    Request, SendId, Setting, Settings, Thread, ThreadEvent, Used, Window,
 };
 use nullcoded::{Adapter, Agents, Claude};
 use serde::Deserialize;
@@ -40,7 +40,9 @@ async fn converse(path: &Path, prompts: &[String]) -> (Thread, Vec<ThreadEvent>)
     let (mut client, mut thread) = Client::with_thread(path, "claude", &temp_folder()).await;
     let mut events = Vec::new();
     for prompt in prompts {
-        client.send(ClientMessage::Send { thread: thread.id, text: prompt.clone() }).await;
+        client
+            .send(ClientMessage::Send { thread: thread.id, text: prompt.clone(), send_id: SendId::new().unwrap() })
+            .await;
         for event in client.events_until_turn_completes(thread.id).await {
             thread.apply(&event);
             events.push(event);
@@ -506,7 +508,7 @@ async fn a_recorded_interrupt_mid_tool_call_ends_the_turn_and_the_next_message_r
     start_daemon(&path, scripted(recording.processes, given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
-    client.send(ClientMessage::Send { thread: thread.id, text: prompt.clone() }).await;
+    client.send(ClientMessage::Send { thread: thread.id, text: prompt.clone(), send_id: SendId::new().unwrap() }).await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == ToolCall)).await;
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
@@ -543,7 +545,7 @@ async fn replay_answering(path: &str, answer: Answer) -> (Thread, Item) {
     start_daemon(&socket, scripted(recording.processes, given.clone()));
     let (mut client, mut thread) = Client::with_thread(&socket.0, "claude", &temp_folder()).await;
 
-    client.send(ClientMessage::Send { thread: thread.id, text: prompt }).await;
+    client.send(ClientMessage::Send { thread: thread.id, text: prompt, send_id: SendId::new().unwrap() }).await;
     let asked = |thread: &Thread| thread.items.iter().any(|item| item.kind == PermissionRequest);
     client.follow_until(&mut thread, asked).await;
     let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().clone();
@@ -627,7 +629,9 @@ async fn a_turn_claude_ends_once_interrupted_keeps_its_adapter_for_the_next_mess
     start_daemon(&path, scripted(vec![vec![partial(), vec![stopped.to_string()], reply("Two")]], given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
-    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
@@ -656,7 +660,9 @@ async fn an_adapter_that_does_not_stop_when_interrupted_is_ended_and_the_next_me
     start_daemon(&path, stand_in(&launches, "hangs"));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
-    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
@@ -747,7 +753,9 @@ async fn an_adapter_ended_for_not_stopping_ends_with_the_processes_it_started() 
     let launches: PathBuf = path.0.with_file_name("launches");
     start_daemon(&path, stand_in(&launches, "strands"));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
-    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     let started = started_by(&launches);
     let (group, child) = (started.group, started.child);
@@ -767,7 +775,9 @@ async fn an_adapter_ended_for_not_stopping_is_asked_first_so_claude_can_end_what
     let launches: PathBuf = path.0.with_file_name("launches");
     start_daemon(&path, stand_in(&launches, "shields"));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
-    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     let started = started_by(&launches);
     let (group, apart) = (started.group, started.child);
@@ -786,7 +796,9 @@ async fn an_adapter_that_will_not_end_when_asked_is_made_to() {
     let launches: PathBuf = path.0.with_file_name("launches");
     start_daemon(&path, stand_in(&launches, "ignores"));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
-    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     let started = started_by(&launches);
     let (group, child) = (started.group, started.child);
@@ -822,7 +834,9 @@ async fn a_thread_deleted_as_its_adapter_runs_is_answered_only_once_the_adapter_
     let launches: PathBuf = path.0.with_file_name("launches");
     start_daemon(&path, stand_in(&launches, "ignores"));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
-    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     let started = started_by(&launches);
 
@@ -892,7 +906,9 @@ fn a_daemon_that_stops_ends_its_adapters_and_the_processes_they_started() {
     );
     running.block_on(async {
         let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
-        client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+        client
+            .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+            .await;
         client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     });
     let started = started_by(&launches);
@@ -922,7 +938,9 @@ async fn an_adapter_that_exits_between_turns_takes_the_processes_it_started_with
 /// Sends the first message to a thread on Claude, and waits until its adapter has replied in part.
 async fn partly_replied(path: &Path) -> (Client, Thread) {
     let (mut client, mut thread) = Client::with_thread(path, "claude", &temp_folder()).await;
-    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     (client, thread)
 }
@@ -1562,7 +1580,9 @@ async fn turns_claude_starts_by_itself_between_the_users_show_why_as_their_own_a
     start_daemon(&path, scripted(vec![vec![first, reply("Two")]], given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
-    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     for _ in 0..4 {
         client.events_until_turn_completes(thread.id).await.iter().for_each(|event| thread.apply(event));
     }
@@ -1598,7 +1618,13 @@ async fn converse_settled(path: &Path, prompts: &[&str]) -> Thread {
     let conversing = async {
         let (mut client, mut thread) = Client::with_thread(path, "claude", &temp_folder()).await;
         for &prompt in prompts {
-            client.send(ClientMessage::Send { thread: thread.id, text: prompt.to_owned() }).await;
+            client
+                .send(ClientMessage::Send {
+                    thread: thread.id,
+                    text: prompt.to_owned(),
+                    send_id: SendId::new().unwrap(),
+                })
+                .await;
             let answered = |thread: &Thread| {
                 let sent = thread.items.iter().any(|item| item.kind == UserMessage && item.text == prompt);
                 sent && thread.running_turn.is_none() && thread.waiting.is_empty()
@@ -2069,7 +2095,9 @@ async fn why_claude_would_start_a_turn_is_spent_once_it_takes_up_a_message_inste
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
     client.exchange(&mut thread, "First").await;
-    client.send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     let later = |thread: &Thread| thread.running_turn.is_none() && thread.items.iter().any(|item| item.text == "Later");
     tokio::time::timeout(Duration::from_secs(10), client.follow_until(&mut thread, later)).await.unwrap();
 
@@ -2395,7 +2423,7 @@ async fn a_recorded_session_in_which_claude_asks_questions_replays_with_the_repl
     start_daemon(&path, scripted(recording.processes, given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
-    client.send(ClientMessage::Send { thread: thread.id, text: prompt.clone() }).await;
+    client.send(ClientMessage::Send { thread: thread.id, text: prompt.clone(), send_id: SendId::new().unwrap() }).await;
     let asking = |thread: &Thread| thread.items.iter().find(|item| item.kind == Question).map(|item| item.id);
     client.follow_until(&mut thread, |thread| asking(thread).is_some()).await;
     let replies = vec![Reply::Chose(vec![0]), Reply::Chose(vec![0, 1])];
@@ -2591,7 +2619,9 @@ async fn an_adapter_that_writes_while_not_reading_is_still_read_and_hears_the_in
     start_daemon(&path, claude);
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
-    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     go.send(()).unwrap();
@@ -2628,7 +2658,9 @@ async fn a_turn_claude_starts_by_itself_ends_only_at_a_result_of_its_own() {
     start_daemon(&path, scripted(vec![vec![first, reply("Two")]], Arc::default()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
-    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     for _ in 0..2 {
         client.events_until_turn_completes(thread.id).await.iter().for_each(|event| thread.apply(event));
     }
@@ -2677,7 +2709,9 @@ async fn a_turn_claude_starts_by_itself_asks_permission_and_hears_the_answer() {
     start_daemon(&path, scripted(vec![vec![first, ran, reply("Two")]], given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
-    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
     let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().id;
     client.send(ClientMessage::Answer { thread: thread.id, item: asked, answer: Answer::Allow }).await;
@@ -2718,7 +2752,9 @@ async fn a_turn_claude_starts_by_itself_is_interrupted_by_naming_what_opened_it(
     start_daemon(&path, scripted(vec![vec![first, vec![stopped.to_string()], reply("Two")]], given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
-    client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     let woken = thread.running_turn.unwrap();
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: woken }).await;
@@ -2777,7 +2813,8 @@ async fn a_recorded_session_in_which_claude_wakes_by_itself_replays_each_turn_in
     let path = SocketPath::new();
     start_daemon(&path, scripted(recording.processes, given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
-    let send = |text: &String| ClientMessage::Send { thread: thread.id, text: text.clone() };
+    let send =
+        |text: &String| ClientMessage::Send { thread: thread.id, text: text.clone(), send_id: SendId::new().unwrap() };
     let (wait, again, ok, last) = (send(&prompts[0]), send(&prompts[1]), send(&prompts[2]), send(&prompts[3]));
 
     client.send(wait).await;
@@ -3034,7 +3071,9 @@ fn a_message_handed_to_claude_as_the_daemon_stopped_is_never_sent_again_and_its_
     let id = first.block_on(async {
         let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
         client.exchange(&mut thread, "First").await;
-        client.send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned() }).await;
+        client
+            .send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned(), send_id: SendId::new().unwrap() })
+            .await;
         thread.id
     });
     told.recv_timeout(Duration::from_secs(10)).expect("Claude was never sent the second message");
@@ -3101,7 +3140,9 @@ async fn replay_interrupted_call(changed: impl FnOnce(&mut Vec<String>)) -> Thre
     start_daemon(&path, scripted(recording.processes, given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
-    client.send(ClientMessage::Send { thread: thread.id, text: prompts[0].clone() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: prompts[0].clone(), send_id: SendId::new().unwrap() })
+        .await;
     allow_the_request(&mut client, &mut thread).await;
     let answered = |thread: &Thread| thread.items.iter().any(|item| item.request.is_some_and(|r| r.answer.is_some()));
     client.follow_until(&mut thread, answered).await;

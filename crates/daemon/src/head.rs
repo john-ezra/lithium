@@ -82,6 +82,7 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use crate::store::{Origin, Store};
     use crate::test_agent::TestAgent;
+    use nullcode_protocol::SendId;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::sync::Semaphore;
@@ -95,7 +96,7 @@ mod tests {
         let (list, _) = broadcast::channel(16);
         let agent = Box::new(TestAgent::new(Duration::ZERO));
         let thread = Arc::new(Thread::start(
-            store.create("test", "/", &Origin::default()).unwrap(),
+            store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(),
             store.clone(),
             agent,
             list,
@@ -118,7 +119,7 @@ mod tests {
         }
 
         for text in ["One", "Two", "Three"] {
-            thread.send(text.to_owned());
+            thread.send(text.to_owned(), SendId::new().unwrap()).unwrap();
             while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
             heads.read();
         }

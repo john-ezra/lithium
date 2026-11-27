@@ -11,7 +11,7 @@
 //! The directory must be on a disk: the kernel counts no writes for a file in memory, such as on tmpfs.
 
 use nullcode_protocol::{
-    Attachment, ClientMessage, DaemonMessage, Hello, ItemKind, Thread, ThreadEvent, decode, encode,
+    Attachment, ClientMessage, DaemonMessage, Hello, ItemKind, SendId, Thread, ThreadEvent, decode, encode,
 };
 use nullcoded::{Agent, Agents, Git, LocalSocket, Start, Store, Terminals, TestAgent, Turn, TurnFuture, serve};
 use std::collections::HashSet;
@@ -187,7 +187,12 @@ async fn converse(socket: &Path, agent: &str, folder: &Path, turns: usize) -> st
     writer.write_all(&encode(&Hello::current())).await?;
     let _: Hello = decode(&next().await?)?;
     let folder = folder.to_str().ok_or(std::io::Error::other("the state directory's path is not UTF-8"))?;
-    let start = ClientMessage::Start { agent: Some(agent.to_owned()), folder: folder.to_owned(), worktree: None };
+    let start = ClientMessage::Start {
+        agent: Some(agent.to_owned()),
+        folder: folder.to_owned(),
+        worktree: None,
+        send_id: SendId::new().unwrap(),
+    };
     writer.write_all(&encode(&start)).await?;
     let DaemonMessage::Opened { mut thread } = decode(&next().await?)? else {
         return Err(std::io::Error::other("the daemon did not start the thread"));
@@ -195,7 +200,9 @@ async fn converse(socket: &Path, agent: &str, folder: &Path, turns: usize) -> st
     let mut words = Words::new(7);
     for _ in 0..turns {
         let text = words.prose(40, 240);
-        writer.write_all(&encode(&ClientMessage::Send { thread: thread.id, text })).await?;
+        writer
+            .write_all(&encode(&ClientMessage::Send { thread: thread.id, text, send_id: SendId::new().unwrap() }))
+            .await?;
         loop {
             match decode(&next().await?)? {
                 DaemonMessage::Event { event, .. } => {

@@ -655,6 +655,7 @@ mod tests {
     use crate::agent::tests::{Started, answered_within, conversed, ended, items, started};
     use crate::child::tests::{LONGER_THAN_THE_PIPE, Script, deaf_after, playing};
     use nullcode_protocol::ItemKind::{self, Failure, Interruption, UserMessage};
+    use nullcode_protocol::SendId;
     use serde_json::{Value, json};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -761,7 +762,7 @@ mod tests {
         let agent = deaf(vec![INITIALIZED.to_vec(), OPENED.to_vec()], &let_go);
         let Started { _directory, thread, mut events, .. } = started(Box::new(agent));
 
-        thread.send(LONGER_THAN_THE_PIPE.to_owned());
+        thread.send(LONGER_THAN_THE_PIPE.to_owned(), SendId::new().unwrap()).unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;
         thread.interrupt(nullcode_protocol::ItemId(0));
         let in_time = tokio::time::timeout(Duration::from_secs(1), ended(&mut events)).await;

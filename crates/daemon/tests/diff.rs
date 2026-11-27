@@ -8,7 +8,8 @@ mod repository;
 use client::{Client, Run, SocketPath, start_daemon};
 use nullcode_protocol::encode;
 use nullcode_protocol::{
-    Change, ClientMessage, Contents, Cut, DaemonMessage, Diff, FileDiff, Lines, NewWorktree, Since, Thread, ThreadId,
+    Change, ClientMessage, Contents, Cut, DaemonMessage, Diff, FileDiff, Lines, NewWorktree, SendId, Since, Thread,
+    ThreadId,
 };
 use nullcoded::{Agent, Agents, Start, Turn, TurnFuture};
 use repository::{empty_repository, folder_beside, git, repository, text};
@@ -31,7 +32,8 @@ fn agents() -> Agents {
 /// Starts a thread on `quiet` in `folder`, or with `worktree` in a new worktree of its repository.
 async fn start(client: &mut Client, folder: &Path, worktree: Option<NewWorktree>) -> Thread {
     let folder = text(folder).to_owned();
-    client.send(ClientMessage::Start { agent: Some("quiet".to_owned()), folder, worktree }).await;
+    let send_id = SendId::new().unwrap();
+    client.send(ClientMessage::Start { agent: Some("quiet".to_owned()), folder, worktree, send_id }).await;
     loop {
         match client.message().await.expect("the daemon answers") {
             DaemonMessage::Event { .. } => {}
