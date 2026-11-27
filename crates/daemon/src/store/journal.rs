@@ -204,25 +204,28 @@ impl Journal {
     }
 
     /// Records that the daemon is handing the waiting message `message` to the thread's agent, in its place among the
-    /// changes, and returns whether the file has it: false, recording nothing, once the store has closed, and false
-    /// too if writing the file fails, which leaves nothing of the hand-over to be written later. Must be called inside
-    /// a Tokio runtime.
-    pub(crate) fn hand_over(&self, message: ItemId) -> bool {
+    /// changes, once the file has it, or else says why not: the store has closed, or writing the file failed, which
+    /// leaves nothing of the hand-over to be written later. Must be called inside a Tokio runtime.
+    pub(crate) fn hand_over(&self, message: ItemId) -> Result<(), String> {
         let mut open = lock(&self.0);
         if open.closed {
-            return false;
+            return Err("the daemon is stopping".to_owned());
         }
         open.end_run();
         let line = encode(&Change::HandedOver(HandedOver { message }));
         open.pending.extend(&line);
         catch_up(&Arc::downgrade(&self.0), &mut open);
         if open.pending.is_empty() {
-            return true;
+            return Ok(());
         }
         // Still whole in what is pending, as only lines that landed whole leave it, and last.
         let unwritten = open.pending.len() - line.len();
         open.pending.truncate(unwritten);
-        false
+        let why = open.behind.clone().expect("a write that failed says why");
+        if open.pending.is_empty() {
+            open.behind = None;
+        }
+        Err(why)
     }
 
     /// Whether the store has closed, after which nothing is recorded.
@@ -231,6 +234,7 @@ impl Journal {
     }
 
     /// Why changes clients have seen are missing from the file, if they are: how writing it last failed.
+    #[cfg(test)]
     pub(crate) fn behind(&self) -> Option<String> {
         lock(&self.0).behind.clone()
     }
@@ -242,7 +246,7 @@ impl Journal {
         if !open.closed {
             catch_up(&Arc::downgrade(&self.0), &mut open);
         }
-        open.behind.clone().filter(|_| !open.pending.is_empty())
+        open.behind.clone()
     }
 }
 
@@ -623,7 +627,7 @@ pub(super) mod tests {
                 let waiting = ThreadEvent::MessageWaiting { item: ItemId(0), text: "One".to_owned() };
                 journal.record(&waiting);
 
-                let handed = journal.hand_over(ItemId(0));
+                let handed = journal.hand_over(ItemId(0)).is_ok();
                 if changed_after {
                     journal.record(&ThreadEvent::MessageWaiting { item: ItemId(1), text: "Two".to_owned() });
                 }
@@ -637,6 +641,23 @@ pub(super) mod tests {
                 let whole = &file[..file.rfind('\n').map_or(0, |end| end + 1)];
                 assert!(!whole.contains("handed_over"), "the hand-over was written whole");
             }
+        }
+    }
+
+    /// A hand-over the file could not take leaves nothing of itself behind, so the journal is behind afterwards only
+    /// if something else is still to be written.
+    #[tokio::test]
+    async fn a_hand_over_the_file_could_not_take_leaves_the_journal_behind_only_with_something_else_to_write() {
+        for (faults, behind) in [(vec![Fault::Succeeds, Fault::Refused], false), (vec![Fault::Refused; 2], true)] {
+            let directory = TestDirectory::new();
+            let store = Store::open(&directory.0).unwrap();
+            let (journal, _) = failing_journal(&directory, &store, 1, faults);
+            journal.record(&ThreadEvent::MessageWaiting { item: ItemId(0), text: "One".to_owned() });
+
+            let handed = journal.hand_over(ItemId(0));
+
+            assert!(handed.is_err(), "the hand-over was taken as written");
+            assert_eq!(journal.behind().is_some(), behind, "the journal says otherwise of whether it is behind");
         }
     }
 
