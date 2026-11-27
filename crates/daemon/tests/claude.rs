@@ -98,6 +98,13 @@ const EARLIER_UUID: &str = "EARLIER-UUID";
 /// The version of the Claude Code these tests stand in for, one that names the message each turn answers.
 const CLAUDE_CODE: &str = "2.1.332";
 
+/// Whether Null Code follows the Claude Code of `version`, as it does from 2.1.246, the first to name in each turn's
+/// result the message the turn answers.
+fn followed(version: &str) -> bool {
+    let numbers: Vec<u32> = version.split('.').map(|number| number.parse().unwrap()).collect();
+    numbers[..] >= [2, 1, 246][..]
+}
+
 /// The line with which Claude Code begins a turn in session `s`, as it begins one it starts by itself.
 fn init() -> Value {
     json!({"type": "system", "subtype": "init", "session_id": "s", "claude_code_version": CLAUDE_CODE})
@@ -212,17 +219,19 @@ impl Recording {
                         Some(uuid) => frame.unwrap().replace(uuid.as_str(), MESSAGE_UUID),
                         None => frame.unwrap().to_owned(),
                     };
-                    // Each of these turns answers the message just sent, and the Claude Code the daemon follows names
-                    // that message in the turn's result, and in the line that begins the turn, and says it is of a
-                    // version that does; the versions recorded here are older than that.
+                    // Each of these turns answers the message just sent, which a result names only if the message
+                    // was sent with an identifier, as T3 Code did not always send one. A Claude Code older than Null
+                    // Code follows replays as the version Null Code's own recording was made with, naming the message
+                    // in the line that begins the turn, as that version does.
                     let mut line: Value = serde_json::from_str(&frame).unwrap();
                     if line["type"] == "result" && line.get("user_message_uuid").is_none() {
                         frame = named(line.take()).to_string();
-                    } else if line["type"] == "system" && line["subtype"] == "init" {
+                    } else if line["type"] == "system"
+                        && line["subtype"] == "init"
+                        && !followed(line["claude_code_version"].as_str().unwrap())
+                    {
                         line["claude_code_version"] = json!(CLAUDE_CODE);
-                        if line.get("user_message_uuids").is_none() {
-                            line["user_message_uuids"] = json!([MESSAGE_UUID]);
-                        }
+                        line["user_message_uuids"] = json!([MESSAGE_UUID]);
                         frame = line.to_string();
                     }
                     let turns = recording.processes.last_mut().unwrap();
