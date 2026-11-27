@@ -2,7 +2,7 @@ use crate::agent::{Agent, Constructor};
 use crate::git::Git;
 use crate::head::Heads;
 use crate::store::Store;
-use crate::terminal::{Following, Terminal, Terminals};
+use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, Listing, Thread};
 use nullcode_protocol::{NewWorktree, TerminalSize, ThreadId, ThreadSummary};
 use std::collections::{BTreeMap, HashMap};
@@ -169,7 +169,7 @@ impl Daemon {
 
     /// Follows the terminal of the thread `id`, if there is such a thread, from a client whose room for it is `size`,
     /// starting one in the thread's folder if none runs. The error says, for the user, why none could be started.
-    pub(crate) fn open_terminal(&self, id: ThreadId, size: TerminalSize) -> Option<Result<Following, String>> {
+    pub(crate) fn open_terminal(&self, id: ThreadId, size: TerminalSize) -> Option<Result<(Following, Feed), String>> {
         let mut threads = self.lock();
         let served = threads.get_mut(&id)?;
         if let Some(terminal) = served.terminal.as_ref().filter(|terminal| !terminal.ended()) {

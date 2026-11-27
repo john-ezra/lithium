@@ -1,5 +1,5 @@
 use crate::daemon::Daemon;
-use crate::terminal::Following;
+use crate::terminal::{Feed, Following};
 use crate::thread::Thread;
 use nullcode_protocol::{
     ClientMessage, DaemonMessage, DecodeError, Hello, TerminalEvent, ThreadEvent, ThreadId, ThreadSummary, decode,
@@ -44,7 +44,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
     let mut followed = JoinSet::new();
     let mut following = HashSet::new();
     // The terminals the connection follows, by their threads, each with the task that hands on its changes.
-    let mut terminals: HashMap<ThreadId, (Arc<Following>, AbortHandle)> = HashMap::new();
+    let mut terminals: HashMap<ThreadId, (Following, AbortHandle)> = HashMap::new();
     let mut listing = false;
     let mut number = 1;
     // A start under way, which runs on its own, so that a client that leaves cuts nothing short. While one is, the
@@ -116,9 +116,8 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                             task.abort();
                         }
                         match opened {
-                            Ok(terminal) => {
-                                let terminal = Arc::new(terminal);
-                                let task = followed.spawn(follow_terminal(id, terminal.clone(), outbox.clone()));
+                            Ok((terminal, feed)) => {
+                                let task = followed.spawn(follow_terminal(id, feed, outbox.clone()));
                                 terminals.insert(id, (terminal, task));
                             }
                             Err(reason) => {
@@ -153,6 +152,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                 writer.write_all(&encode(&answer)).await?;
             }
             Some(message) = queue.recv() => writer.write_all(&encode(&message)).await?,
+            Some(_) = followed.join_next(), if !followed.is_empty() => {}
         }
     }
 }
@@ -214,24 +214,13 @@ async fn follow(
     }
 }
 
-/// Hands the terminal of `thread`, as it stands, and then each change to it, to the connection's `outbox`, and the
-/// terminal as it stands again instead of the changes the connection fell too far behind to receive, until it ends.
-async fn follow_terminal(thread: ThreadId, terminal: Arc<Following>, outbox: mpsc::Sender<DaemonMessage>) {
-    let (mut event, mut events) = terminal.watch();
-    loop {
-        let ended = event == TerminalEvent::Ended;
-        if outbox.send(DaemonMessage::Terminal { thread, event }).await.is_err() || ended {
+/// Hands what `feed` hands on of the terminal of `thread` to the connection's `outbox`, until it has said the
+/// terminal ended.
+async fn follow_terminal(thread: ThreadId, mut feed: Feed, outbox: mpsc::Sender<DaemonMessage>) {
+    while let Some(event) = feed.next().await {
+        if outbox.send(DaemonMessage::Terminal { thread, event }).await.is_err() {
             return;
         }
-        event = match events.recv().await {
-            Ok(event) => event,
-            Err(RecvError::Lagged(_)) => {
-                let now;
-                (now, events) = terminal.watch();
-                now
-            }
-            Err(RecvError::Closed) => return,
-        };
     }
 }
 

@@ -4,7 +4,6 @@ use crate::store::tests::TestDirectory;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use tokio::sync::broadcast::error::RecvError;
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
 
@@ -49,59 +48,52 @@ fn told() -> (impl Fn(bool) + Send + 'static, mpsc::Receiver<bool>) {
 /// A client's view of a terminal it follows: a screen of its own, fed what the terminal hands on.
 struct Watching {
     screen: Screen,
-    events: broadcast::Receiver<TerminalEvent>,
+    feed: Feed,
+    /// How many times the terminal was handed on as it stands.
+    screens: usize,
     ended: bool,
 }
 
 impl Watching {
-    fn new(following: &Following) -> Self {
-        let (now, events) = following.watch();
-        let mut watching = Self { screen: Screen::new(SIZE), events, ended: false };
-        watching.take(now);
+    /// Watches what `feed` hands on, from the terminal as it stands.
+    async fn new(feed: Feed) -> Self {
+        let mut watching = Self { screen: Screen::new(SIZE), feed, screens: 0, ended: false };
+        assert!(watching.step().await, "the terminal handed on nothing");
         watching
     }
 
-    fn take(&mut self, event: TerminalEvent) {
+    /// Takes what the feed hands on next, if it hands on anything more.
+    async fn step(&mut self) -> bool {
+        let Some(event) = self.feed.next().await else { return false };
         match event {
             TerminalEvent::Screen { size, screen } => {
                 self.screen = Screen::new(size);
                 self.screen.feed(&screen.0);
+                self.screens += 1;
             }
             TerminalEvent::Output { bytes } => self.screen.feed(&bytes.0),
             TerminalEvent::Resized { size } => self.screen.resize(size),
             TerminalEvent::Ended => self.ended = true,
             TerminalEvent::Failed { reason } => panic!("the terminal failed: {reason}"),
         }
+        true
     }
 
     /// What the terminal shows once `until` holds of it.
     async fn until(&mut self, until: impl Fn(&str) -> bool) -> String {
         let waited = tokio::time::timeout(HUNG, async {
             while !until(&self.screen.contents()) {
-                match self.events.recv().await {
-                    Ok(event) => self.take(event),
-                    Err(RecvError::Lagged(_)) => panic!("a test's follower fell behind"),
-                    Err(RecvError::Closed) => panic!("the terminal closed its events"),
-                }
+                assert!(self.step().await, "the terminal ended:\n{}", self.screen.contents());
             }
         });
         let shown = waited.await.map(|()| self.screen.contents());
         shown.unwrap_or_else(|_| panic!("the terminal never showed what was waited for:\n{}", self.screen.contents()))
     }
 
-    /// Waits for the terminal to end.
+    /// Waits for the terminal to end, and for the feed to hand on nothing after.
     async fn ended(&mut self) {
-        tokio::time::timeout(HUNG, async {
-            while !self.ended {
-                match self.events.recv().await {
-                    Ok(event) => self.take(event),
-                    Err(RecvError::Lagged(_)) => {}
-                    Err(RecvError::Closed) => panic!("the terminal closed its events before it ended"),
-                }
-            }
-        })
-        .await
-        .expect("the terminal never ended");
+        tokio::time::timeout(HUNG, async { while self.step().await {} }).await.expect("the terminal never ended");
+        assert!(self.ended, "the feed stopped without saying the terminal ended");
     }
 }
 
@@ -127,8 +119,8 @@ async fn a_shell_runs_in_its_folder_and_what_is_typed_reaches_it_and_what_it_wri
     let scratch = Scratch::new();
     let (tell, told) = told();
     let terminal = scratch.terminals(&[]).start(&scratch.folder, SIZE, tell).unwrap();
-    let following = terminal.follow(SIZE);
-    let mut watching = Watching::new(&following);
+    let (following, feed) = terminal.follow(SIZE);
+    let mut watching = Watching::new(feed).await;
 
     following.type_in(b"echo \"in $(pwd) as $TERM $COLORTERM\".\r", false);
 
@@ -145,15 +137,15 @@ async fn a_shell_runs_in_its_folder_and_what_is_typed_reaches_it_and_what_it_wri
 async fn a_client_that_follows_a_terminal_again_is_shown_it_as_it_stands() {
     let scratch = Scratch::new();
     let terminal = scratch.terminals(&[]).start(&scratch.folder, SIZE, |_| {}).unwrap();
-    let following = terminal.follow(SIZE);
-    let mut watching = Watching::new(&following);
+    let (following, feed) = terminal.follow(SIZE);
+    let mut watching = Watching::new(feed).await;
     following.type_in(b"echo first.; sleep 1; printf '\\033[?1049h\\033[Hdrawn on the alternate screen.'\r", false);
     watching.until(|shown| shown.lines().any(|line| line == "first.")).await;
 
     drop(following);
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    let following = terminal.follow(SIZE);
-    let mut watching = Watching::new(&following);
+    let (following, feed) = terminal.follow(SIZE);
+    let mut watching = Watching::new(feed).await;
 
     assert!(watching.screen.contents().starts_with("drawn on the alternate screen."), "{}", watching.screen.contents());
     following.type_in(b"printf '\\033[?1049l'; echo back.\r", false);
@@ -167,8 +159,8 @@ async fn a_shell_that_exits_ends_its_terminal() {
     let scratch = Scratch::new();
     let (tell, told) = told();
     let terminal = scratch.terminals(&[]).start(&scratch.folder, SIZE, tell).unwrap();
-    let following = terminal.follow(SIZE);
-    let mut watching = Watching::new(&following);
+    let (following, feed) = terminal.follow(SIZE);
+    let mut watching = Watching::new(feed).await;
 
     following.type_in(b"echo bye.; exit\r", false);
 
@@ -176,8 +168,69 @@ async fn a_shell_that_exits_ends_its_terminal() {
     assert!(watching.screen.contents().lines().any(|line| line == "bye."), "{}", watching.screen.contents());
     assert_eq!((told.recv_timeout(HUNG), told.recv_timeout(HUNG)), (Ok(true), Ok(false)));
     assert!(terminal.ended());
-    let (now, _) = following.watch();
-    assert_eq!(now, TerminalEvent::Ended);
+    // Who follows it only after it ended is told only that it did.
+    let (_, mut after) = terminal.follow(SIZE);
+    assert_eq!((after.next().await, after.next().await), (Some(TerminalEvent::Ended), None));
+}
+
+/// A follower that has fallen behind as the shell exits is handed the terminal as it stood at the end, once, and
+/// then that it ended; and the terminal then holds nothing of what it showed for anyone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follower_behind_as_the_shell_exits_is_handed_its_last_screen_once_then_that_it_ended() {
+    let scratch = Scratch::new();
+    let terminal = scratch.terminals(&[]).start(&scratch.folder, SIZE, |_| {}).unwrap();
+    let (following, feed) = terminal.follow(SIZE);
+    let mut watching = Watching::new(feed).await;
+    let (_behind, mut behind) = terminal.follow(SIZE);
+    assert!(matches!(behind.next().await, Some(TerminalEvent::Screen { .. })));
+
+    following.type_in(b"yes | head -c 4000000; echo last.; exit\r", false);
+    let waited = Instant::now();
+    while !terminal.ended() {
+        assert!(waited.elapsed() < HUNG, "the shell never exited");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    watching.ended().await;
+
+    let mut handed = Vec::new();
+    while let Some(event) = behind.next().await {
+        handed.push(event);
+    }
+    let [TerminalEvent::Screen { screen, .. }, TerminalEvent::Ended] = &handed[..] else {
+        panic!("the follower behind was handed {} events, not its last screen and that it ended", handed.len())
+    };
+    let mut last = Screen::new(SIZE);
+    last.feed(&screen.0);
+    assert!(last.contents().lines().any(|line| line == "last."), "{}", last.contents());
+    assert!(watching.screen.contents().lines().any(|line| line == "last."), "{}", watching.screen.contents());
+    let state = terminal.shared.lock();
+    assert!(state.followers.iter().all(|follower| follower.last.is_none()), "a last screen outlived its handing on");
+}
+
+/// A terminal that cannot be waited on is ended: its shell's session first, and only then is it said to have ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_that_cannot_be_waited_on_ends_its_session_before_it_is_said_to_have_ended() {
+    let scratch = Scratch::new();
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fails = failing.clone();
+    let wait = move |master: Option<&File>, writing, wake: &Wake| match fails.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        true => Err(io::Error::other("a test's wait that fails")),
+        false => pty::wait(master, writing, wake),
+    };
+    let (tell, told) = told();
+    let terminal = scratch.terminals(&[]).start_waiting(&scratch.folder, SIZE, tell, wait).unwrap();
+    let (following, feed) = terminal.follow(SIZE);
+    let mut watching = Watching::new(feed).await;
+    following.type_in(b"echo \"ids $$.\"\r", false);
+    let shell = ids(&mut watching, "ids").await[0];
+
+    failing.store(true, std::sync::atomic::Ordering::SeqCst);
+    following.type_in(b"\r", false);
+
+    watching.ended().await;
+    assert!(gone(shell), "the terminal was said to have ended while its shell ran on");
+    assert_eq!((told.recv_timeout(HUNG), told.recv_timeout(HUNG)), (Ok(true), Ok(false)));
 }
 
 /// A terminal that is dropped ends every process in its shell's session: each is asked, with the hangup a closing
@@ -191,8 +244,8 @@ async fn a_dropped_terminal_ends_its_session_a_stopped_job_and_a_shell_that_igno
                   while :; do sleep 1; done";
     let (tell, told) = told();
     let terminal = scratch.terminals(&["-c", script]).start(&scratch.folder, SIZE, tell).unwrap();
-    let following = terminal.follow(SIZE);
-    let mut watching = Watching::new(&following);
+    let (_following, feed) = terminal.follow(SIZE);
+    let mut watching = Watching::new(feed).await;
     let ids = ids(&mut watching, "ids").await;
     let (shell, job) = (ids[0], ids[1]);
 
@@ -223,8 +276,8 @@ async fn a_process_that_left_the_session_is_not_ended_and_the_terminal_still_end
     // The process says it has left once it has.
     let script = "setsid sh -c 'echo \"left $$.\"; exec sleep 600' & while :; do sleep 1; done";
     let terminal = scratch.terminals(&["-c", script]).start(&scratch.folder, SIZE, |_| {}).unwrap();
-    let following = terminal.follow(SIZE);
-    let mut watching = Watching::new(&following);
+    let (_following, feed) = terminal.follow(SIZE);
+    let mut watching = Watching::new(feed).await;
     let left = ids(&mut watching, "left").await[0];
 
     drop(terminal);
@@ -243,9 +296,9 @@ async fn the_terminal_takes_its_drivers_size_and_only_its_drivers_replies() {
     let scratch = Scratch::new();
     let terminal = scratch.terminals(&[]).start(&scratch.folder, SIZE, |_| {}).unwrap();
     let (wide, narrow) = (TerminalSize { cols: 100, rows: 30 }, TerminalSize { cols: 60, rows: 20 });
-    let first = terminal.follow(wide);
-    let second = terminal.follow(narrow);
-    let mut watching = Watching::new(&second);
+    let (first, _) = terminal.follow(wide);
+    let (second, feed) = terminal.follow(narrow);
+    let mut watching = Watching::new(feed).await;
 
     first.type_in(b"echo \"not a reply.\"\r", true);
     first.type_in(b"echo \"wide $(stty size).\"\r", false);
@@ -263,15 +316,16 @@ async fn typing_into_a_terminal_that_reads_nothing_keeps_a_bounded_amount() {
     let scratch = Scratch::new();
     let terminal =
         scratch.terminals(&["-c", "echo ready.; exec sleep 600"]).start(&scratch.folder, SIZE, |_| {}).unwrap();
-    let following = terminal.follow(SIZE);
-    let mut watching = Watching::new(&following);
+    let (following, feed) = terminal.follow(SIZE);
+    let mut watching = Watching::new(feed).await;
     watching.until(|shown| shown.contains("ready.")).await;
 
     for _ in 0..3 {
         following.type_in(&vec![b'x'; TYPED_WAITING], false);
     }
 
-    assert!(terminal.shared.lock().typed.len() <= TYPED_WAITING);
+    let Stage::Running(live) = &terminal.shared.lock().stage else { panic!("the terminal ended") };
+    assert!(live.typed.len() <= TYPED_WAITING);
 }
 
 /// A daemon that stops ends every terminal, and starts none after.

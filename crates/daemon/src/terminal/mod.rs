@@ -11,6 +11,11 @@
 //! the shell exits, or the terminal is dropped, every process left in the session is asked to end, as a terminal
 //! that closes asks it, and then killed. Only then is the terminal taken to have ended.
 //!
+//! What a terminal showed lives exactly as long as the terminal runs, and then only until each follower that was
+//! following it as it ended has been handed its last screen, or has left: the screen, the output on its way to the
+//! followers, what was typed, the pseudo-terminal, and the relay all go as it ends, and each follower holds the last
+//! screen, once, until it has handed it on. A follower that comes after the end is told only that it ended.
+//!
 //! What passes through a terminal is content, as the conversation is: none of it reaches the daemon's log.
 
 mod pty;
@@ -21,14 +26,14 @@ pub(crate) use shell::Shell;
 
 use crate::child::group::Groups;
 use nullcode_protocol::{Bytes, TerminalEvent, TerminalSize};
-use pty::Wake;
+use pty::{Ready, Wake};
 use screen::Screen;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use tokio::sync::{broadcast, oneshot};
 
 /// The most a terminal's programs' output is read in one go before it is handed on: enough that a burst of output
@@ -82,9 +87,20 @@ impl Terminals {
         size: TerminalSize,
         told: impl Fn(bool) + Send + 'static,
     ) -> io::Result<Terminal> {
+        self.start_waiting(folder, size, told, pty::wait)
+    }
+
+    /// Starts a terminal as [`Terminals::start`] does, whose relay waits on it with `wait`.
+    fn start_waiting(
+        &self,
+        folder: &Path,
+        size: TerminalSize,
+        told: impl Fn(bool) + Send + 'static,
+        wait: impl FnMut(Option<&File>, bool, &Wake) -> io::Result<Ready> + Send + 'static,
+    ) -> io::Result<Terminal> {
         let size = screen::fitted(size);
         let pty = pty::open(size)?;
-        let wake = Wake::new()?;
+        let wake = Arc::new(Wake::new()?);
         let mut command = self.shell.command(folder);
         command
             .stdin(Stdio::from(pty.terminal.try_clone()?))
@@ -93,18 +109,16 @@ impl Terminals {
         let child = self.groups.start_terminal("a terminal's shell", &mut command)?;
         // Only the shell holds the terminal now, and what it starts, so the terminal closes once they have all gone.
         drop(pty.terminal);
-        let (events, _) = broadcast::channel(OUTPUT_BACKLOG);
-        let state = State {
+        let (ends, asked) = oneshot::channel::<()>();
+        let live = Live {
             screen: Screen::new(size),
-            events,
+            events: broadcast::channel(OUTPUT_BACKLOG).0,
             typed: Vec::new(),
             asked: None,
-            followers: Vec::new(),
-            next_follower: 0,
-            stage: Stage::Running,
+            wake: wake.clone(),
         };
-        let shared = Arc::new(Shared { state: Mutex::new(state), wake });
-        let (ends, asked) = oneshot::channel::<()>();
+        let state = State { stage: Stage::Running(live), followers: Vec::new(), next_follower: 0, ends: Some(ends) };
+        let shared = Arc::new(Shared { state: Mutex::new(state), closed: Condvar::new() });
         let (groups, ending) = (self.groups.clone(), shared.clone());
         tokio::spawn(async move {
             // How the shell exited is the user's to see, in the terminal, and no one else's.
@@ -112,35 +126,44 @@ impl Terminals {
             ending.close();
         });
         let relaying = shared.clone();
-        // A relay that cannot be started drops `ends`, which ends the shell's session.
-        std::thread::Builder::new()
+        let relayed = std::thread::Builder::new()
             .name("nullcoded-terminal".to_owned())
-            .spawn(move || relay(&relaying, pty.master, told))?;
-        Ok(Terminal { shared, _ends: ends })
+            .spawn(move || relay(&relaying, pty.master, &wake, told, wait));
+        if let Err(error) = relayed {
+            shared.lock().ends = None;
+            return Err(error);
+        }
+        Ok(Terminal { shared })
     }
 }
 
 /// A thread's terminal, which runs until its shell exits or it is dropped, which ends every process in its session.
 pub(crate) struct Terminal {
     shared: Arc<Shared>,
-    /// Dropped with the terminal, which ends it.
-    _ends: oneshot::Sender<()>,
 }
 
 impl Terminal {
     /// Whether the terminal has ended, its shell having exited and every process in its session been ended.
     pub(crate) fn ended(&self) -> bool {
-        self.shared.lock().stage == Stage::Ended
+        matches!(self.shared.lock().stage, Stage::Ended)
     }
 
-    /// Follows the terminal from a client whose room for it is `size`, which the terminal takes now.
-    pub(crate) fn follow(&self, size: TerminalSize) -> Following {
+    /// Follows the terminal from a client whose room for it is `size`, which the terminal takes now. The follower
+    /// types into it and resizes it; the feed hands on the terminal as it stands, then each change to it.
+    pub(crate) fn follow(&self, size: TerminalSize) -> (Following, Feed) {
         let mut state = self.shared.lock();
         let id = state.next_follower;
         state.next_follower += 1;
-        state.followers.push(Follower { id, size: screen::fitted(size) });
-        self.shared.fit(&mut state);
-        Following { shared: self.shared.clone(), id }
+        state.followers.push(Follower { id, size: screen::fitted(size), last: None });
+        state.fit();
+        let feed = Feed { shared: self.shared.clone(), id, now: Now::Starting };
+        (Following { shared: self.shared.clone(), id }, feed)
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        self.shared.lock().ends = None;
     }
 }
 
@@ -152,37 +175,28 @@ pub(crate) struct Following {
 }
 
 impl Following {
-    /// The terminal as it stands, as a screen, or as ended if it has; and every change to it from then on.
-    pub(crate) fn watch(&self) -> (TerminalEvent, broadcast::Receiver<TerminalEvent>) {
-        let state = self.shared.lock();
-        let now = match state.stage {
-            Stage::Ended => TerminalEvent::Ended,
-            _ => TerminalEvent::Screen { size: state.screen.size(), screen: Bytes(state.screen.snapshot()) },
-        };
-        (now, state.events.subscribe())
-    }
-
     /// Hands `bytes` to the terminal's programs, as typed, which makes this follower the terminal's driver; or as
     /// a `reply` to what they asked of the terminal, only if it drives the terminal already.
     pub(crate) fn type_in(&self, bytes: &[u8], reply: bool) {
         let mut state = self.shared.lock();
-        if state.stage != Stage::Running || reply && !state.drives(self.id) {
+        if reply && !state.drives(self.id) {
             return;
         }
         if !reply {
             state.lead(self.id, None);
-            self.shared.fit(&mut state);
+            state.fit();
         }
-        let room = TYPED_WAITING.saturating_sub(state.typed.len());
-        state.typed.extend_from_slice(&bytes[..bytes.len().min(room)]);
-        self.shared.wake.wake();
+        let Stage::Running(live) = &mut state.stage else { return };
+        let room = TYPED_WAITING.saturating_sub(live.typed.len());
+        live.typed.extend_from_slice(&bytes[..bytes.len().min(room)]);
+        live.wake.wake();
     }
 
     /// Takes `size` as this follower's room for the terminal, which makes it the terminal's driver.
     pub(crate) fn resize(&self, size: TerminalSize) {
         let mut state = self.shared.lock();
         state.lead(self.id, Some(screen::fitted(size)));
-        self.shared.fit(&mut state);
+        state.fit();
     }
 }
 
@@ -190,41 +204,125 @@ impl Drop for Following {
     fn drop(&mut self) {
         let mut state = self.shared.lock();
         state.followers.retain(|follower| follower.id != self.id);
-        self.shared.fit(&mut state);
+        state.fit();
+    }
+}
+
+/// What a follower is handed of a terminal, in order.
+pub(crate) struct Feed {
+    shared: Arc<Shared>,
+    id: u64,
+    now: Now,
+}
+
+/// Where a feed has come to.
+enum Now {
+    /// It has handed on nothing yet.
+    Starting,
+    /// It hands on each change to the terminal, from these.
+    Following(broadcast::Receiver<TerminalEvent>),
+    /// The terminal has ended, which it is yet to say.
+    Ending,
+    Done,
+}
+
+impl Feed {
+    /// What the follower is handed next: the terminal as it stands, then each change to it, or the terminal as it
+    /// stands again in place of the changes the follower fell too far behind to be handed; and once it has ended,
+    /// the terminal as it stood then, if the follower was following it as it ended, and that it ended. Then `None`.
+    pub(crate) async fn next(&mut self) -> Option<TerminalEvent> {
+        loop {
+            let received = match &mut self.now {
+                Now::Starting => None,
+                Now::Following(events) => Some(events.recv().await),
+                Now::Ending => {
+                    self.now = Now::Done;
+                    return Some(TerminalEvent::Ended);
+                }
+                Now::Done => return None,
+            };
+            let mut state = self.shared.lock();
+            let live = match &state.stage {
+                Stage::Running(live) | Stage::Closing(live) => live,
+                Stage::Ended => {
+                    // What is left on its way is passed over, since the last screen shows all it did.
+                    self.now = Now::Ending;
+                    let last = state.followers.iter_mut().find(|follower| follower.id == self.id);
+                    match last.and_then(|follower| follower.last.take()) {
+                        Some(last) => {
+                            return Some(TerminalEvent::Screen { size: last.size, screen: last.screen.clone() });
+                        }
+                        None => continue,
+                    }
+                }
+            };
+            match received {
+                Some(Ok(event)) => return Some(event),
+                // Nothing more is sent only once the terminal has ended, which the stage says above.
+                Some(Err(broadcast::error::RecvError::Closed)) => self.now = Now::Ending,
+                None | Some(Err(broadcast::error::RecvError::Lagged(_))) => {
+                    let now = live.now();
+                    self.now = Now::Following(live.events.subscribe());
+                    return Some(now);
+                }
+            }
+        }
     }
 }
 
 /// What the terminal's relay and its followers share.
 struct Shared {
     state: Mutex<State>,
-    /// Wakes the relay to what has changed in `state`.
-    wake: Wake,
+    /// Told when every process in the shell's session has ended.
+    closed: Condvar,
 }
 
 struct State {
+    stage: Stage,
+    /// The clients that follow the terminal, the one that drives it last.
+    followers: Vec<Follower>,
+    next_follower: u64,
+    /// Dropped to ask that every process in the shell's session end.
+    ends: Option<oneshot::Sender<()>>,
+}
+
+struct Follower {
+    id: u64,
+    size: TerminalSize,
+    /// The terminal as it stood when it ended, while the follower is yet to be handed it.
+    last: Option<Arc<Last>>,
+}
+
+/// The terminal as it stood when it ended, as a screen.
+struct Last {
+    size: TerminalSize,
+    screen: Bytes,
+}
+
+enum Stage {
+    Running(Live),
+    /// Every process in the shell's session has ended, and the relay is to read what they last wrote and end.
+    Closing(Live),
+    Ended,
+}
+
+/// What a terminal holds while it runs.
+struct Live {
     screen: Screen,
     events: broadcast::Sender<TerminalEvent>,
     /// What has been typed that the terminal has yet to take.
     typed: Vec<u8>,
     /// The size the terminal is to take, which the relay gives it.
     asked: Option<TerminalSize>,
-    /// The clients that follow the terminal, the one that drives it last.
-    followers: Vec<Follower>,
-    next_follower: u64,
-    stage: Stage,
+    /// Wakes the relay to what has changed.
+    wake: Arc<Wake>,
 }
 
-struct Follower {
-    id: u64,
-    size: TerminalSize,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Stage {
-    Running,
-    /// Every process in the shell's session has ended, and the relay is to read what they last wrote and end.
-    Closing,
-    Ended,
+impl Live {
+    /// The terminal as it stands, as a screen.
+    fn now(&self) -> TerminalEvent {
+        TerminalEvent::Screen { size: self.screen.size(), screen: Bytes(self.screen.snapshot()) }
+    }
 }
 
 impl State {
@@ -240,6 +338,16 @@ impl State {
             self.followers.push(follower);
         }
     }
+
+    /// Asks that the terminal take its driver's size, if it has a driver whose size it has not.
+    fn fit(&mut self) {
+        let wanted = self.followers.last().map(|follower| follower.size);
+        let Stage::Running(live) = &mut self.stage else { return };
+        if let Some(size) = wanted.filter(|&size| size != live.asked.unwrap_or(live.screen.size())) {
+            live.asked = Some(size);
+            live.wake.wake();
+        }
+    }
 }
 
 impl Shared {
@@ -248,29 +356,32 @@ impl Shared {
         self.state.lock().expect("the terminal is consistent")
     }
 
-    /// Asks that the terminal take its driver's size, if it has a driver whose size it has not.
-    fn fit(&self, state: &mut State) {
-        let wanted = state.followers.last().map(|follower| follower.size);
-        if let Some(size) = wanted.filter(|&size| size != state.asked.unwrap_or(state.screen.size())) {
-            state.asked = Some(size);
-            self.wake.wake();
-        }
-    }
-
     /// Takes every process in the shell's session to have ended, and has the relay end.
     fn close(&self) {
         let mut state = self.lock();
-        if state.stage == Stage::Running {
-            state.stage = Stage::Closing;
-        }
-        self.wake.wake();
+        state.stage = match std::mem::replace(&mut state.stage, Stage::Ended) {
+            Stage::Running(live) => {
+                live.wake.wake();
+                Stage::Closing(live)
+            }
+            stage => stage,
+        };
+        self.closed.notify_all();
     }
 }
 
-/// Relays the terminal whose master is `master` until every process in its shell's session has ended, then reads
-/// what they last wrote, tells `told` it has ended, and then the followers. It tells `told` first that it runs. The
-/// master closes as it returns, which hangs up the terminal on any process that left the session but kept it.
-fn relay(shared: &Shared, master: File, told: impl Fn(bool)) {
+/// Relays the terminal whose master is `master`, waiting on it, and on `wake`, with `wait`, until every process in
+/// its shell's session has ended, then reads what they last wrote, tells `told` it has ended, and then the
+/// followers. It tells `told` first that it runs. A wait that fails ends the shell's session first, as only a
+/// terminal whose session has ended has ended. The master closes as it returns, which hangs up the terminal on any
+/// process that left the session but kept it.
+fn relay(
+    shared: &Shared,
+    master: File,
+    wake: &Wake,
+    told: impl Fn(bool),
+    mut wait: impl FnMut(Option<&File>, bool, &Wake) -> io::Result<Ready>,
+) {
     told(true);
     let mut buffer = vec![0; READ_AT_ONCE];
     // Whether the terminal is open: once every process holding it has closed it, the master says no more.
@@ -278,26 +389,29 @@ fn relay(shared: &Shared, master: File, told: impl Fn(bool)) {
     loop {
         let writing = {
             let mut state = shared.lock();
-            if let Some(size) = state.asked.take() {
-                resize(&mut state, &master, size);
+            let Stage::Running(live) = &mut state.stage else { break };
+            if let Some(size) = live.asked.take() {
+                resize(live, &master, size);
             }
-            if state.stage == Stage::Closing {
-                break;
-            }
-            open && !state.typed.is_empty()
+            open && !live.typed.is_empty()
         };
-        let ready = match pty::wait(open.then_some(&master), writing, &shared.wake) {
+        let ready = match wait(open.then_some(&master), writing, wake) {
             Ok(ready) => ready,
             Err(error) => {
-                eprintln!("nullcoded: a terminal could not be waited on, so it was left: {error}");
+                eprintln!("nullcoded: a terminal could not be waited on, so it was ended: {error}");
+                let mut state = shared.lock();
+                state.ends = None;
+                drop(shared.closed.wait_while(state, |state| matches!(state.stage, Stage::Running(_))));
                 break;
             }
         };
         if ready.read {
             open = read(shared, &master, &mut buffer) != Taken::Closed;
         }
-        if ready.write {
-            write(&mut shared.lock(), &master);
+        if ready.write
+            && let Stage::Running(live) = &mut shared.lock().stage
+        {
+            write(&mut live.typed, &master);
         }
     }
     // What was written as the session ended, which the terminal holds a bounded amount of, unless a process that left
@@ -309,9 +423,14 @@ fn relay(shared: &Shared, master: File, told: impl Fn(bool)) {
     }
     let mut state = shared.lock();
     told(false);
-    state.stage = Stage::Ended;
-    state.typed = Vec::new();
-    let _ = state.events.send(TerminalEvent::Ended);
+    let Stage::Closing(live) = std::mem::replace(&mut state.stage, Stage::Ended) else {
+        unreachable!("the relay ends only once the shell's session has")
+    };
+    let last = Arc::new(Last { size: live.screen.size(), screen: Bytes(live.screen.snapshot()) });
+    for follower in &mut state.followers {
+        follower.last = Some(last.clone());
+    }
+    state.ends = None;
 }
 
 /// What reading the master found.
@@ -346,10 +465,11 @@ fn read(shared: &Shared, mut master: &File, buffer: &mut [u8]) -> Taken {
         }
         break;
     }
-    if filled > 0 {
-        let mut state = shared.lock();
-        state.screen.feed(&buffer[..filled]);
-        let _ = state.events.send(TerminalEvent::Output { bytes: Bytes::from(&buffer[..filled]) });
+    if filled > 0
+        && let Stage::Running(live) | Stage::Closing(live) = &mut shared.lock().stage
+    {
+        live.screen.feed(&buffer[..filled]);
+        let _ = live.events.send(TerminalEvent::Output { bytes: Bytes::from(&buffer[..filled]) });
     }
     match (filled, closed) {
         (_, true) => Taken::Closed,
@@ -358,27 +478,27 @@ fn read(shared: &Shared, mut master: &File, buffer: &mut [u8]) -> Taken {
     }
 }
 
-/// Writes as much of what was typed as the terminal takes now.
-fn write(state: &mut State, mut master: &File) {
-    while !state.typed.is_empty() {
-        match master.write(&state.typed) {
-            Ok(count) => drop(state.typed.drain(..count)),
+/// Writes as much of what was `typed` as the terminal takes now.
+fn write(typed: &mut Vec<u8>, mut master: &File) {
+    while !typed.is_empty() {
+        match master.write(typed) {
+            Ok(count) => drop(typed.drain(..count)),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
             // The terminal has closed, and nothing typed reaches it.
-            Err(_) => state.typed.clear(),
+            Err(_) => typed.clear(),
         }
     }
 }
 
 /// Gives the terminal `size`, and tells the followers, from whom the output that follows is drawn at it.
-fn resize(state: &mut State, master: &File, size: TerminalSize) {
+fn resize(live: &mut Live, master: &File, size: TerminalSize) {
     if let Err(error) = pty::set_size(master, size) {
         eprintln!("nullcoded: a terminal could not be resized: {error}");
         return;
     }
-    state.screen.resize(size);
-    let _ = state.events.send(TerminalEvent::Resized { size });
+    live.screen.resize(size);
+    let _ = live.events.send(TerminalEvent::Resized { size });
 }
 
 #[cfg(test)]

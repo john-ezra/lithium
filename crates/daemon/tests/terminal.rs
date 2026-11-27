@@ -10,6 +10,7 @@ use nullcode_protocol::{
 use nullcoded::{Agents, TestAgent};
 use std::io::{self, BufRead, Write};
 use std::num::NonZeroU16;
+use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
@@ -157,74 +158,216 @@ fn a_client_that_falls_behind_a_terminal_is_sent_it_as_it_stands() {
     run.stop();
 }
 
+/// The daemon itself, run as its own process with the login shell it starts for the user, here at home in the test's
+/// own folder. Dropped, it is stopped as a signal stops it, by the id it was started with.
+struct Spawned {
+    process: std::process::Child,
+}
+
+impl Spawned {
+    /// Starts the daemon and connects to it once it listens.
+    fn start(path: &SocketPath) -> (Self, Connection) {
+        let home = path.0.parent().unwrap().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let process = std::process::Command::new(env!("CARGO_BIN_EXE_nullcoded"))
+            .env("NULLCODE_STATE_DIR", path.state())
+            .env("NULLCODE_SOCKET", &path.0)
+            .env("SHELL", "/bin/sh")
+            .env("HOME", &home)
+            .env("ENV", "")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let spawned = Self { process };
+        let started = std::time::Instant::now();
+        loop {
+            match UnixStream::connect(&path.0) {
+                Ok(stream) => break (spawned, Connection::new(stream)),
+                Err(_) if started.elapsed() < Duration::from_secs(10) => std::thread::sleep(Duration::from_millis(5)),
+                Err(error) => panic!("the daemon did not listen: {error}"),
+            }
+        }
+    }
+
+    /// What the daemon holds now: its open descriptors, and the threads that relay its terminals.
+    #[cfg(target_os = "linux")]
+    fn holds(&self) -> (usize, usize) {
+        let proc = std::path::PathBuf::from(format!("/proc/{}", self.process.id()));
+        let descriptors = std::fs::read_dir(proc.join("fd")).unwrap().count();
+        let relays = std::fs::read_dir(proc.join("task"))
+            .unwrap()
+            .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("comm")).ok())
+            .filter(|name| name.trim_end() == "nullcoded-termi")
+            .count();
+        (descriptors, relays)
+    }
+
+    /// Stops the daemon as a signal does, and returns how it ended and what it wrote to its log.
+    fn stop(mut self) -> (std::process::ExitStatus, String) {
+        let ended = self.signal_and_wait();
+        let mut stderr = String::new();
+        io::Read::read_to_string(&mut self.process.stderr.take().unwrap(), &mut stderr).unwrap();
+        (ended, stderr)
+    }
+
+    fn signal_and_wait(&mut self) -> std::process::ExitStatus {
+        // SAFETY: kill takes integers and touches no memory, and the daemon is this test's child, not yet reaped.
+        unsafe { libc::kill(self.process.id() as libc::pid_t, libc::SIGTERM) };
+        self.process.wait().unwrap()
+    }
+}
+
+impl Drop for Spawned {
+    fn drop(&mut self) {
+        if matches!(self.process.try_wait(), Ok(None)) {
+            self.signal_and_wait();
+        }
+    }
+}
+
+/// A connection to a [`Spawned`] daemon, read only when the test reads it.
+struct Connection {
+    lines: io::BufReader<UnixStream>,
+    writer: UnixStream,
+}
+
+impl Connection {
+    /// Exchanges hellos over `stream`.
+    fn new(stream: UnixStream) -> Self {
+        stream.set_read_timeout(Some(HUNG)).unwrap();
+        let mut connection = Self { writer: stream.try_clone().unwrap(), lines: io::BufReader::new(stream) };
+        let mut hello = String::new();
+        connection.lines.read_line(&mut hello).unwrap();
+        connection.writer.write_all(&encode(&Hello::current())).unwrap();
+        connection
+    }
+
+    fn join(path: &SocketPath) -> Self {
+        Self::new(UnixStream::connect(&path.0).unwrap())
+    }
+
+    fn send(&mut self, message: &ClientMessage) {
+        self.writer.write_all(&encode(message)).unwrap();
+    }
+
+    fn write(&mut self, line: &[u8]) {
+        self.writer.write_all(line).unwrap();
+    }
+
+    /// The next message, or `None` once the daemon closes the connection.
+    fn next(&mut self) -> Option<DaemonMessage> {
+        let mut line = String::new();
+        match self.lines.read_line(&mut line).unwrap() {
+            0 => None,
+            _ => Some(decode(&line).unwrap()),
+        }
+    }
+
+    /// Starts a thread on the test agent in `folder`, or follows `thread`, as `message` asks.
+    fn opened(&mut self, message: &ClientMessage) -> ThreadId {
+        self.send(message);
+        loop {
+            match self.next() {
+                Some(DaemonMessage::Opened { thread }) => return thread.id,
+                Some(DaemonMessage::Event { .. }) => {}
+                other => panic!("the thread was not opened: {other:?}"),
+            }
+        }
+    }
+
+    fn thread(&mut self, folder: &str) -> ThreadId {
+        self.opened(&ClientMessage::Start { agent: Some("test".to_owned()), folder: folder.to_owned(), worktree: None })
+    }
+
+    /// Takes what the daemon sends of the threads of `shown`, each into its own, until `until` holds of them all.
+    fn until(&mut self, shown: &mut [Shown], until: impl Fn(&Shown) -> bool) {
+        while !shown.iter().all(&until) {
+            let message = self.next().expect("the daemon closed the connection");
+            let thread = match &message {
+                DaemonMessage::Terminal { thread, .. } | DaemonMessage::Event { thread, .. } => *thread,
+                other => panic!("expected a thread's messages, got {other:?}"),
+            };
+            if let Some(shown) = shown.iter_mut().find(|shown| shown.thread == thread) {
+                shown.take(message);
+            }
+        }
+    }
+}
+
+/// A terminal that has ended leaves nothing in the daemon: no screen or output held for anyone, no descriptor, no
+/// relay. Each client that was following it as it ended, though it had fallen far behind, is first sent what it
+/// showed at the end.
+#[cfg(target_os = "linux")]
+#[test]
+fn nothing_of_a_terminal_stays_in_the_daemon_once_it_has_ended_and_each_follower_is_sent_its_last_screen() {
+    let path = SocketPath::new();
+    let folder = folder(&path);
+    let (daemon, mut client) = Spawned::start(&path);
+    let large = TerminalSize { cols: 512, rows: 256 };
+    let threads: Vec<ThreadId> = (0..5).map(|_| client.thread(&folder)).collect();
+    // A terminal opened and ended first, so that whatever the daemon makes once for terminals at all is made.
+    client.send(&ClientMessage::OpenTerminal { thread: threads[0], size: large });
+    let typed = Bytes::from(&b"exit\r"[..]);
+    client.send(&ClientMessage::TerminalInput { thread: threads[0], bytes: typed, reply: false });
+    client.until(&mut [Shown::new(threads[0])], |shown| shown.ended && shown.running == Some(false));
+    let before = daemon.holds();
+    // Another client follows only the threads, which say when their terminals have ended, and leaves before the
+    // daemon is looked at again.
+    let mut watcher = Connection::join(&path);
+    for &thread in &threads {
+        watcher.opened(&ClientMessage::Open { thread });
+    }
+
+    let typed = Bytes::from(&b"yes | head -c 2000000; echo last.; exit\r"[..]);
+    for &thread in &threads {
+        client.send(&ClientMessage::OpenTerminal { thread, size: large });
+        client.send(&ClientMessage::TerminalInput { thread, bytes: typed.clone(), reply: false });
+    }
+    // The client reads nothing until every terminal has ended, so it is far behind each as it ends.
+    let mut watched: Vec<Shown> = threads.iter().map(|&thread| Shown::new(thread)).collect();
+    watcher.until(&mut watched, |shown| shown.running == Some(false));
+    let mut shown: Vec<Shown> = threads.iter().map(|&thread| Shown::new(thread)).collect();
+    client.until(&mut shown, |shown| shown.ended);
+
+    for shown in &shown {
+        assert!(shows_line("last.")(shown), "a follower was not sent its last screen:\n{}", shown.contents());
+    }
+    drop(watcher);
+    let waited = std::time::Instant::now();
+    while daemon.holds() != before {
+        assert!(
+            waited.elapsed() < HUNG,
+            "the daemon holds {:?} of its ended terminals, from {before:?}",
+            daemon.holds()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (ended, stderr) = daemon.stop();
+    assert!(ended.success(), "the daemon ended with {ended}: {stderr}");
+}
+
 /// What passes through a terminal, what is typed and what its programs write, is the user's content, and none of it
 /// reaches the daemon's log, even as the daemon fails to read a client's line of it. This runs the daemon itself,
 /// with the login shell it starts for the user, as only the daemon reports to its own stderr.
 #[test]
 fn nothing_typed_into_a_terminal_or_written_by_it_reaches_the_daemons_log() {
     let path = SocketPath::new();
-    let home = path.0.parent().unwrap().join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    let mut daemon = std::process::Command::new(env!("CARGO_BIN_EXE_nullcoded"))
-        .env("NULLCODE_STATE_DIR", path.state())
-        .env("NULLCODE_SOCKET", &path.0)
-        // The user's login shell, as the daemon starts it, here at home in the test's own folder.
-        .env("SHELL", "/bin/sh")
-        .env("HOME", &home)
-        .env("ENV", "")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let connected = std::time::Instant::now();
-    let stream = loop {
-        match std::os::unix::net::UnixStream::connect(&path.0) {
-            Ok(stream) => break stream,
-            Err(_) if connected.elapsed() < Duration::from_secs(10) => std::thread::sleep(Duration::from_millis(5)),
-            Err(error) => panic!("the daemon did not listen: {error}"),
-        }
-    };
-    stream.set_read_timeout(Some(HUNG)).unwrap();
-    let (mut lines, mut writer) = (io::BufReader::new(&stream), &stream);
-    let mut hello = String::new();
-    lines.read_line(&mut hello).unwrap();
-    let mut next = || {
-        let mut line = String::new();
-        lines.read_line(&mut line).unwrap();
-        decode::<DaemonMessage>(&line).unwrap()
-    };
-    writer.write_all(&encode(&Hello::current())).unwrap();
-    let start = ClientMessage::Start { agent: Some("test".to_owned()), folder: folder(&path), worktree: None };
-    writer.write_all(&encode(&start)).unwrap();
-    let DaemonMessage::Opened { thread } = next() else { panic!("the thread did not start") };
-    writer.write_all(&encode(&ClientMessage::OpenTerminal { thread: thread.id, size: SIZE })).unwrap();
+    let folder = folder(&path);
+    let (daemon, mut client) = Spawned::start(&path);
+    let thread = client.thread(&folder);
+    client.send(&ClientMessage::OpenTerminal { thread, size: SIZE });
     let typed = Bytes::from(&b"echo \"MARKER-$((6 * 7))\"\r"[..]);
-    writer.write_all(&encode(&ClientMessage::TerminalInput { thread: thread.id, bytes: typed, reply: false })).unwrap();
-    let mut screen = screen(SIZE);
-    while !screen.screen().contents().lines().any(|line| line == "MARKER-42") {
-        match next() {
-            DaemonMessage::Terminal { event: TerminalEvent::Screen { screen: drawn, .. }, .. } => {
-                screen.process(&drawn.0);
-            }
-            DaemonMessage::Terminal { event: TerminalEvent::Output { bytes }, .. } => screen.process(&bytes.0),
-            DaemonMessage::Terminal { event, .. } => panic!("the terminal did not run: {event:?}"),
-            _ => {}
-        }
-    }
+    client.send(&ClientMessage::TerminalInput { thread, bytes: typed, reply: false });
+    client.until(&mut [Shown::new(thread)], shows_line("MARKER-42"));
     // A line of typing the daemon cannot read fails the connection, which the daemon logs.
     let broken =
-        format!("{{\"type\":\"terminal_input\",\"thread\":{},\"bytes\":\"MARKER-7Q\",\"reply\":false}}\n", thread.id.0);
-    writer.write_all(broken.as_bytes()).unwrap();
-    let mut rest = String::new();
-    let _ = io::Read::read_to_string(&mut lines, &mut rest);
+        format!("{{\"type\":\"terminal_input\",\"thread\":{},\"bytes\":\"MARKER-7Q\",\"reply\":false}}\n", thread.0);
+    client.write(broken.as_bytes());
+    while client.next().is_some() {}
 
-    // SAFETY: kill takes integers and touches no memory, and the daemon is this test's child, not yet reaped.
-    unsafe { libc::kill(daemon.id() as libc::pid_t, libc::SIGTERM) };
-    let ended = daemon.wait().unwrap();
-    let mut stderr = String::new();
-    io::Read::read_to_string(&mut daemon.stderr.take().unwrap(), &mut stderr).unwrap();
-
+    let (ended, stderr) = daemon.stop();
     assert!(ended.success(), "the daemon ended with {ended}: {stderr}");
     assert!(stderr.contains("a client connection failed"), "the broken line was not reported:\n{stderr}");
     assert!(!stderr.contains("MARKER"), "the log holds what passed through the terminal:\n{stderr}");
