@@ -87,6 +87,11 @@ const REPOSITORY_VARIABLES: [&str; 13] = [
     "GIT_COMMON_DIR",
 ];
 
+/// The variables that say how Git reads a pathspec, which are for what the user types. Each is taken out of the
+/// environment of every `git` the daemon runs, so that a pathspec the daemon writes is read as it wrote it.
+const PATHSPEC_VARIABLES: [&str; 4] =
+    ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"];
+
 /// Settings every `git` the daemon runs is given on its command line, where they outrank the repository's and the
 /// user's, those given in the environment among them, and which reach every `git` it starts in turn, as a hook's.
 const SETTINGS: [&str; 3] = [
@@ -580,7 +585,7 @@ impl Git {
     }
 
     /// `git`, to run in `folder` for `purpose` with `args`, in the daemon's environment but for the variables that
-    /// name a repository, and as this module says Git may run for Null Code.
+    /// name a repository or say how to read a pathspec, and as this module says Git may run for Null Code.
     fn command(&self, folder: &Path, purpose: Purpose, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Command {
         self.command_given(folder, purpose, &[], args)
     }
@@ -626,7 +631,7 @@ impl Git {
         }
         command.args(args);
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        for variable in REPOSITORY_VARIABLES {
+        for variable in REPOSITORY_VARIABLES.iter().chain(&PATHSPEC_VARIABLES) {
             command.env_remove(variable);
         }
         command.envs(ENVIRONMENT);
@@ -879,7 +884,7 @@ mod tests {
     /// the user asked for is told nothing of what it may reach, which is the user's to say. A read, and finding what a
     /// worktree is to be made from, are also told to run no hook and no pager and to take no optional lock, and taking
     /// away what a start made to run no hook. Of the daemon's environment each is given all but the variables that
-    /// name a repository: nothing else is taken out, so the user's own settings for Git, such as who they are, the
+    /// name a repository or say how to read a pathspec: nothing else is taken out, so the user's own settings for Git, such as who they are, the
     /// transports they allow it, settings given in the environment, or a trace, are kept, but for those the daemon
     /// replaces.
     #[test]
@@ -907,7 +912,8 @@ mod tests {
                 command.get_envs().filter(|(_, value)| value.is_none()).map(|(name, _)| name).collect();
             let mut changed: Vec<(&OsStr, &OsStr)> =
                 command.get_envs().filter_map(|(name, value)| Some((name, value?))).collect();
-            let mut local: Vec<&OsStr> = REPOSITORY_VARIABLES.iter().map(OsStr::new).collect();
+            let mut local: Vec<&OsStr> =
+                REPOSITORY_VARIABLES.iter().chain(&PATHSPEC_VARIABLES).map(OsStr::new).collect();
             let mut set: Vec<(&OsStr, &OsStr)> =
                 set.iter().map(|(name, value)| (OsStr::new(*name), OsStr::new(*value))).collect();
             taken.sort();
@@ -1287,6 +1293,29 @@ mod tests {
         }
 
         assert_eq!(values, ["ours\n", "kept\n", "kept\n"]);
+    }
+
+    /// The daemon's own pathspecs are read as it writes them, however the daemon's environment says to read the
+    /// user's: a start from a folder below the repository's top makes its worktree whichever way that says.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_from_a_folder_below_the_top_is_made_however_the_environment_says_to_read_pathspecs() {
+        let directory = TestDirectory::new();
+        let repository = origin(&directory.0, "project");
+        std::fs::create_dir_all(repository.join("src")).unwrap();
+        std::fs::write(repository.join("src/lib.rs"), "fn main() {}\n").unwrap();
+        git(&repository, &["add", "src"]);
+        git(&repository, &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "Src"]);
+        let worktrees = directory.0.join("worktrees");
+        let read = ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"];
+
+        for (number, variable) in read.into_iter().enumerate() {
+            let git_runs = Git::with_settings("/dev/null").given(&[(variable, OsStr::new("1"))]);
+            let made = git_runs.make_worktree(&repository.join("src"), None, &worktrees).await;
+
+            let made = made.unwrap_or_else(|reason| panic!("{variable}: {reason}"));
+            let folder = worktrees.join(format!("project/nullcode-{}/src", number + 1));
+            assert_eq!(made.folder, std::fs::canonicalize(folder).unwrap().to_str().unwrap(), "{variable}");
+        }
     }
 
     /// No `git` of a making is started once the making's deadline has passed: not even looked for.
