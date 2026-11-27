@@ -281,6 +281,43 @@ async fn a_start_refused_or_whose_thread_was_deleted_is_carried_out_afresh_when_
     assert_ne!(started, after_deleting, "a deleted thread was opened again by its start");
 }
 
+/// A start sent again on the connection that follows its thread, as another connection deletes the thread, is
+/// answered, whichever comes first, and the connection reads on: the answer to a list asked after it comes after it.
+/// A start whose thread went before its follower could answer it is carried out afresh, as one sent once the thread
+/// was deleted is. Which comes first is left to the machine here; the daemon's own test of the follower holds the
+/// order in which the follower ends with the start unread.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_sent_again_as_another_connection_deletes_its_thread_is_answered_and_the_connection_reads_on() {
+    let path = SocketPath::new();
+    let given = Given::default();
+    client::start_daemon(&path, noting(&given));
+    let (folder, send_id) = (temp_folder(), SendId::new().unwrap());
+    let mut client = Client::join(&path.0).await;
+    let mut deleter = Client::join(&path.0).await;
+    client.send(start(&folder, send_id)).await;
+    let first = opened(&mut client).await.unwrap();
+
+    tokio::join!(client.send(start(&folder, send_id)), deleter.send(ClientMessage::Delete { thread: first.id }));
+    client.send(ClientMessage::List).await;
+    let mut answers = Vec::new();
+    let read = async {
+        while answers.len() < 2 {
+            match client.message().await {
+                Some(DaemonMessage::Opened { thread }) => answers.push(format!("opened {}", thread.id.0)),
+                Some(DaemonMessage::List { .. }) => answers.push("list".to_owned()),
+                Some(DaemonMessage::Refused { reason }) => answers.push(format!("refused: {reason}")),
+                Some(_) => {}
+                None => panic!("the daemon ended the connection"),
+            }
+        }
+    };
+    let answered = tokio::time::timeout(std::time::Duration::from_secs(10), read).await;
+
+    assert!(answered.is_ok(), "the start sent again was left unanswered, and the connection read no more: {answers:?}");
+    assert!(answers[0].starts_with("opened"), "{answers:?}");
+    assert_eq!(answers[1], "list", "{answers:?}");
+}
+
 /// A start sent again on the connection that follows its thread already, as a client that cannot tell whether its
 /// answer came may send it, is answered as the first was, with the thread as it stands then, which takes the place of
 /// what came of the thread before it; and the thread's events go on after it, once each. A client that takes the
