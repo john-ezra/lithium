@@ -8,13 +8,20 @@
 //!
 //! Every adapter is started here, so that a thread has one at a time, the next started only once the group of the
 //! last has ended, and none is started once its provider is stopping.
+//!
+//! A program run to its end, as each `git` is, has what it writes read until its group's ending returns, and then
+//! only what is in its pipes at that moment, which is all its group wrote. Its pipes are never waited on to close: a
+//! process that left the group, or one that outlived being killed, may hold them open for ever.
 
 use nullcode_protocol::ThreadId;
 use std::collections::HashMap;
 use std::io;
-use std::process::ExitStatus;
+use std::os::fd::AsRawFd;
+use std::pin::pin;
+use std::process::{ExitStatus, Output};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Notify;
@@ -26,6 +33,10 @@ pub(crate) const ASKED_TO_END: Duration = Duration::from_secs(2);
 /// How long the processes of a group are killed for, again and again, before the daemon gives up on one that
 /// outlives being killed, which only a process the system cannot stop does.
 const KILLED_WITHIN: Duration = Duration::from_secs(2);
+
+/// The most a pipe holds unread, of any a program can make without the system's leave: all a group wrote that is
+/// still to be read once it has ended fits in it, and whatever more there is, something still running wrote.
+const PIPE_HOLDS: usize = 1 << 20;
 
 /// The process groups of one provider's adapters.
 #[derive(Clone, Default)]
@@ -219,6 +230,18 @@ impl Groups {
         }
     }
 
+    /// Holds `child`, a program this started with its stdout and stderr piped, as [`end_when`](Self::end_when) does,
+    /// reading what it writes meanwhile, and returns how it exited and what its group wrote once that ending has
+    /// returned, whether the group was left empty or given up on, without waiting for its pipes to close.
+    pub(crate) async fn output_when(self, mut child: Child, asked: impl Future) -> io::Result<Output> {
+        let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            unreachable!("both were asked to be piped");
+        };
+        let (status, written) = written_until(self.end_when(child, asked), &mut stdout, &mut stderr).await;
+        let (stdout, stderr) = written?;
+        Ok(Output { status: status?, stdout, stderr })
+    }
+
     /// Kills every process in the group of every adapter not yet reaped, at once, for a daemon that cannot wait any
     /// longer.
     pub(crate) fn kill_all(&self) {
@@ -308,6 +331,65 @@ impl Drop for Reaping {
             self.groups.lock().groups.remove(&self.leader);
         }
     }
+}
+
+/// What is written to `stdout` and `stderr` until `ending` returns, and what it returned: each is read as it is
+/// written, and once `ending` has returned, only what is in it then is read, without waiting for more.
+async fn written_until<T>(
+    ending: impl Future<Output = T>,
+    stdout: &mut (impl AsyncRead + AsRawFd + Unpin),
+    stderr: &mut (impl AsyncRead + AsRawFd + Unpin),
+) -> (T, io::Result<(Vec<u8>, Vec<u8>)>) {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut ending = pin!(ending);
+    let mut read = Ok(());
+    let ended = {
+        let reading = async { tokio::try_join!(read_into(stdout, &mut out), read_into(stderr, &mut err)) };
+        tokio::select! {
+            ended = &mut ending => Some(ended),
+            all = reading => {
+                read = all.map(drop);
+                None
+            }
+        }
+    };
+    let ended = match ended {
+        Some(ended) => ended,
+        None => ending.await,
+    };
+    let read = read.and_then(|()| take_waiting(stdout, &mut out)).and_then(|()| take_waiting(stderr, &mut err));
+    (ended, read.map(|()| (out, err)))
+}
+
+/// Appends what `pipe` gives to `into`, until it ends. Dropped before it returns, it has lost nothing it read.
+async fn read_into(pipe: &mut (impl AsyncRead + Unpin), into: &mut Vec<u8>) -> io::Result<()> {
+    while pipe.read_buf(into).await? != 0 {}
+    Ok(())
+}
+
+/// Appends to `into` what is in `pipe` now, up to [`PIPE_HOLDS`], without waiting for more. The runtime's own reading
+/// cannot say: it may not yet have heard that the pipe holds more.
+fn take_waiting(pipe: &impl AsRawFd, into: &mut Vec<u8>) -> io::Result<()> {
+    let mut chunk = vec![0_u8; 64 * 1024];
+    let mut taken = 0;
+    while taken < PIPE_HOLDS {
+        // SAFETY: the chunk is writable for its whole length, and read writes no more than that. The pipe is one the
+        // runtime set to give what it holds without waiting.
+        let read = unsafe { libc::read(pipe.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len()) };
+        match usize::try_from(read) {
+            Ok(0) => break,
+            Ok(read) => {
+                into.extend_from_slice(&chunk[..read]);
+                taken += read;
+            }
+            Err(_) => match io::Error::last_os_error() {
+                error if error.kind() == io::ErrorKind::WouldBlock => break,
+                error if error.kind() == io::ErrorKind::Interrupted => {}
+                error => return Err(error),
+            },
+        }
+    }
+    Ok(())
 }
 
 /// Whether the process `pid`, a child of the daemon's, has exited, which this leaves it to be reaped.
@@ -417,6 +499,7 @@ fn others_in(_leader: libc::pid_t) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Stdio;
 
     /// Starts, as an adapter in `groups`, a command that, asked to end, takes a moment to, and then marks `done`, and
     /// else waits, asked or not, unless `stubborn`, until killed. It returns once the command is ready to be asked,
@@ -505,6 +588,33 @@ mod tests {
         unsafe { libc::kill(-leader, libc::SIGKILL) };
         held.abort();
         assert!(killed, "a group was left");
+    }
+
+    /// What a program wrote is read until its group's ending returns, however it ended, and no longer: a process
+    /// still holding the pipes, as one that outlived being killed does, is not waited on. Here the ending, a stand-in,
+    /// gives up on the group once the program has written, while the program holds both pipes open.
+    #[tokio::test]
+    async fn what_a_program_wrote_is_read_until_its_ending_gives_up_and_no_longer() {
+        let written = mark("written");
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(r#"echo out; echo err >&2; : > "$0"; exec sleep 60"#).arg(&written);
+        let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let (mut stdout, mut stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        let gives_up = async {
+            while !written.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err::<ExitStatus, _>(io::Error::other("it outlived being killed"))
+        };
+
+        let read = tokio::time::timeout(Duration::from_secs(50), written_until(gives_up, &mut stdout, &mut stderr));
+        let read = read.await;
+
+        child.kill().await.unwrap();
+        let _ = std::fs::remove_file(&written);
+        let (ended, read) = read.expect("the pipes were waited on to close");
+        assert_eq!(ended.unwrap_err().to_string(), "it outlived being killed");
+        assert_eq!(read.unwrap(), (b"out\n".to_vec(), b"err\n".to_vec()));
     }
 
     /// The report of a child that was stopped, as macOS gives it to a `waitid` that asked for exits only.

@@ -23,7 +23,9 @@
 //!   ask for and could not, it says in its refusal.
 //! - It starts nothing to go on in the background: no fsmonitor and no maintenance. Whatever is left in its session
 //!   when it ends, as of a hook's, is ended as an adapter's process group is, and so is everything in it when the
-//!   daemon stops, which then takes away whatever a start it cut off had made.
+//!   daemon stops, which then takes away whatever a start it cut off had made. A `git` is done once its session has
+//!   ended, with what it wrote by then, whatever still holds its output open, as a program it started that left the
+//!   session.
 //! - Making a worktree is a checkout, which runs the hooks and filters the user or the repository set up for one, as
 //!   the user's own `git worktree add` does; only that does.
 //! - A start that does not finish takes away what it made, and only that, as it knew it before Git ran: the folder
@@ -47,7 +49,6 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -504,7 +505,7 @@ impl Git {
     }
 
     /// Runs `git` in `folder` for `purpose` with `args`, in a session of its own, to its end and the end of its
-    /// session. The error says, for the user, why it could not run.
+    /// session, with what it wrote by then. The error says, for the user, why it could not run.
     async fn run(
         &self,
         folder: &Path,
@@ -517,10 +518,7 @@ impl Git {
             io::ErrorKind::NotFound => "git is not installed, or not on the daemon's PATH".to_owned(),
             _ => format!("git cannot be run: {error}"),
         };
-        let mut child = groups.start_session(NAMED, &mut self.command(folder, purpose, args)).map_err(cannot)?;
-        let (mut out, mut err) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
-        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        let read = async { tokio::try_join!(out.read_to_end(&mut stdout), err.read_to_end(&mut stderr)) };
+        let child = groups.start_session(NAMED, &mut self.command(folder, purpose, args)).map_err(cannot)?;
         let overran = AtomicBool::new(false);
         let limit = async {
             match purpose {
@@ -530,7 +528,7 @@ impl Git {
             }
             overran.store(true, Ordering::Relaxed);
         };
-        let (read, status) = tokio::join!(read, groups.clone().end_when(child, limit));
+        let output = groups.clone().output_when(child, limit).await;
         if overran.load(Ordering::Relaxed) {
             return Err(match purpose {
                 Purpose::Read => {
@@ -542,9 +540,9 @@ impl Git {
                 ),
             });
         }
-        let status = read.and(status).map_err(cannot)?;
+        let output = output.map_err(cannot)?;
         let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
-        Ok(Ran { code: status.code(), stdout: text(stdout), stderr: text(stderr) })
+        Ok(Ran { code: output.status.code(), stdout: text(output.stdout), stderr: text(output.stderr) })
     }
 
     /// `git`, to run in `folder` for `purpose` with `args`, in the daemon's environment but for the variables local
@@ -898,6 +896,37 @@ mod tests {
         let output = command.output().expect("git runs");
         assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
         String::from_utf8(output.stdout).unwrap().trim_end().to_owned()
+    }
+
+    /// A run returns once Git's group has ended, with what Git wrote, and never waits for its pipes to close: a
+    /// program Git started that left its group, and holds them open, is not waited on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_returns_once_gits_group_has_ended_though_a_program_that_left_it_holds_its_pipes() {
+        let directory = TestDirectory::new();
+        std::fs::create_dir_all(&directory.0).unwrap();
+        let folder = std::fs::canonicalize(&directory.0).unwrap();
+        let (held, holds) = (folder.join("held"), folder.join("holds.sh"));
+        // The program leaves the group, says so once it has, and ends once the test's folder is gone.
+        let leaves = r#"setpgrp(0, 0) or die; open(my $held, ">", $ARGV[0]) or die; print $held $$; close $held; sleep 1 while -d $ARGV[1]"#;
+        let script = format!(
+            "#!/bin/sh\nperl -e '{leaves}' '{}' '{}' &\nwhile [ ! -s '{}' ]; do sleep 0.01; done\necho said; echo also >&2\n",
+            held.display(),
+            folder.display(),
+            held.display()
+        );
+        std::fs::write(&holds, script).unwrap();
+        std::fs::set_permissions(&holds, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let alias = format!("alias.hold=!{}", holds.display());
+        let git_runs = Git::with_settings("/dev/null");
+
+        let ran = git_runs.run(&folder, Purpose::Read, ["-c", &alias, "hold"]);
+        let ran = tokio::time::timeout(Duration::from_secs(60), ran).await;
+
+        let left: libc::pid_t = std::fs::read_to_string(&held).unwrap().parse().unwrap();
+        // SAFETY: kill takes integers, and the group is the one the test's program made for itself.
+        unsafe { libc::kill(-left, libc::SIGKILL) };
+        let ran = ran.expect("the run waited on the program that left Git's group").unwrap();
+        assert_eq!((ran.code, ran.stdout.as_str(), ran.stderr.as_str()), (Some(0), "said\n", "also\n"));
     }
 
     /// A making that waits on a remote that never answers is ended once it has run for as long as a making may, with
