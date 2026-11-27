@@ -214,10 +214,10 @@ impl Allowed {
             Rule {
                 covers: Covers::Each(vec!["/proc/sys/vm/overcommit_memory".into()]),
                 verdict: Verdict::Allowed,
-                // Whether glibc does so turns on how a program's allocations happen to fall, not on what it asks of
-                // the system, so it is allowed to every program. The file is the kernel's and only root may write it.
-                reason: "the kernel's setting for overcommitting memory, which glibc's allocator reads, the first time \
-                         it may give back memory a thread's heap no longer uses, to learn whether it may",
+                reason: "the kernel's setting of how it lends memory, which glibc reads, once, the first time enough is \
+                         freed, by any thread, in a heap it made for a thread other than the main one for part of that \
+                         heap to be given back to the system, to learn whether to give it back by mapping it anew or by \
+                         telling the kernel it is not needed",
             },
         ];
         Ok(Self { every: Table::new(rules, Vec::new(), Vec::new()), own: Vec::new(), socket: places.socket.clone() })
