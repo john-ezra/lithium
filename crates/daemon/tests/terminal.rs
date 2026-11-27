@@ -586,7 +586,8 @@ fn a_shell_starts_with_every_signal_at_its_default_however_the_daemon_was_starte
     #[cfg(target_os = "linux")]
     let masks = {
         let status = std::fs::read_to_string(format!("/proc/{}/status", job(&shown[0]).unwrap())).unwrap();
-        let mask = |name: &str| status.lines().find_map(|line| line.strip_prefix(name)).map(str::trim).map(str::to_owned);
+        let mask =
+            |name: &str| status.lines().find_map(|line| line.strip_prefix(name)).map(str::trim).map(str::to_owned);
         (mask("SigIgn:"), mask("SigBlk:"))
     };
 
