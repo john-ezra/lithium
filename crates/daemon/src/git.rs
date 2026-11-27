@@ -15,8 +15,10 @@
 //!   and not to fetch what a partial clone lacks, which Git since 2.45 holds to by starting no fetch at all; each
 //!   replaces whatever the daemon's environment said of it. [`Purpose::asked`] is where that line is drawn. A new
 //!   branch starts from the commit the folder is at.
-//! - A making, which may wait on a remote, is ended once it has run for [`MAKING_LIMIT`], so that a remote that
-//!   never answers holds the start only that long.
+//! - A start, which may wait on a remote, and on another start's making of a worktree of the same repository, is held
+//!   to one deadline, [`MAKING_LIMIT`] from when it began, so that a remote that never answers holds the user only
+//!   that long: a wait for the other start is ended then, no `git` of the start is begun after it, and one running
+//!   is ended at it.
 //! - It never asks the user anything: it is told not to prompt, has nothing to read on its input, and has no
 //!   terminal, as the leader of a session of its own. What the user's own settings give Git without asking, as a
 //!   credential helper, or an agent holding the user's keys, works as for the user's own `git`; what Git needed to
@@ -102,9 +104,10 @@ const READS_AT_ONCE: usize = 4;
 /// holds one of the [`READS_AT_ONCE`] only for a moment.
 const READ_LIMIT: Duration = Duration::from_secs(5);
 
-/// The longest a start may take to make its worktree before what Git is doing is ended and what the start made taken
-/// away: far longer than Git takes to fetch what a worktree lacks over any working link, and short enough that a
-/// remote that never answers, which Git would wait on for ever, leaves the user waiting only that long.
+/// The longest a start may take to make its worktree, from when it began, waiting for another start included, before
+/// what Git is doing is ended and what the start made taken away: far longer than Git takes to fetch what a worktree
+/// lacks over any working link, and short enough that a remote that never answers, which Git would wait on for ever,
+/// leaves the user waiting only that long.
 const MAKING_LIMIT: Duration = Duration::from_secs(10 * 60);
 
 /// Each `git` as the log names it, should its group outlive being ended.
@@ -132,9 +135,10 @@ enum Purpose {
     /// up, changes nothing, and is ended after [`READ_LIMIT`].
     Read,
     /// To find, on the way to making the worktree the user asked for, what it is to be made from and on, which runs
-    /// nothing the user or the repository set up and changes nothing, and is ended at the instant the making is.
+    /// nothing the user or the repository set up and changes nothing, and is begun only before, and ended at, the
+    /// instant the start's deadline is.
     Find(Instant),
-    /// To make the worktree the user asked for, and its branch, ended at the instant the making is.
+    /// To make the worktree the user asked for, and its branch, begun only before, and ended at, the start's deadline.
     Make(Instant),
     /// To take away what a start made, which runs nothing the user or the repository set up and goes on while the
     /// daemon stops, until every start it cut off has.
@@ -166,8 +170,6 @@ pub struct Git {
     starts: Arc<watch::Sender<usize>>,
     /// Held by each read of where a folder stands while it runs.
     reading: Arc<tokio::sync::Semaphore>,
-    /// How long a start may take to make its worktree: [`MAKING_LIMIT`], but in a test that waits for it to pass.
-    making_within: Duration,
 }
 
 impl Default for Git {
@@ -179,7 +181,6 @@ impl Default for Git {
             undoing: Groups::default(),
             starts: Arc::default(),
             reading: Arc::new(tokio::sync::Semaphore::new(READS_AT_ONCE)),
-            making_within: MAKING_LIMIT,
         }
     }
 }
@@ -297,7 +298,8 @@ impl Git {
     /// named `branch`, or `nullcode-` and the lowest number no branch has, from the commit `folder` is at. A thread
     /// started in a folder below the repository's top works in the same folder of the worktree. The error says, for
     /// the user, why there is none, in Git's own words where Git refused, and nothing is left made, or else it says
-    /// what is.
+    /// what is. All of it, the wait for another making of the same repository included, is done by [`MAKING_LIMIT`]
+    /// from its start, or else is ended then.
     pub(crate) async fn make_worktree(
         &self,
         folder: &Path,
@@ -305,7 +307,7 @@ impl Git {
         worktrees: &Path,
     ) -> Result<Made, String> {
         let starting = Starting::new(&self.starts);
-        let until = Instant::now() + self.making_within;
+        let until = Instant::now() + MAKING_LIMIT;
         let Found { repository, prefix, commit } = self.find(folder, until).await?;
         let making = self
             .making
@@ -314,7 +316,13 @@ impl Git {
             .entry(repository.clone())
             .or_default()
             .clone();
-        let _making = making.lock().await;
+        let Ok(_making) = tokio::time::timeout_at(until, making.lock()).await else {
+            return Err(format!(
+                "another worktree was still being made in this repository after {}, so the daemon did not begin this \
+                 one",
+                minutes(MAKING_LIMIT)
+            ));
+        };
         let branches = ["for-each-ref", "--format=%(refname)", "refs/heads/"];
         let branches = self.run(folder, Purpose::Find(until), branches).await?;
         let branches = branches.succeeded("Git cannot list the repository's branches")?;
@@ -518,27 +526,32 @@ impl Git {
             io::ErrorKind::NotFound => "git is not installed, or not on the daemon's PATH".to_owned(),
             _ => format!("git cannot be run: {error}"),
         };
-        let child = groups.start_session(NAMED, &mut self.command(folder, purpose, args)).map_err(cannot)?;
-        let overran = AtomicBool::new(false);
-        let limit = async {
-            match purpose {
-                Purpose::Read => tokio::time::sleep(READ_LIMIT).await,
-                Purpose::Find(until) | Purpose::Make(until) => tokio::time::sleep_until(until).await,
-                Purpose::Undo => std::future::pending().await,
+        let overran = || match purpose {
+            Purpose::Read => {
+                format!("Git did not answer within {} seconds, so the daemon ended it", READ_LIMIT.as_secs())
             }
-            overran.store(true, Ordering::Relaxed);
+            _ => format!("Git had not made the worktree after {}, so the daemon ended it", minutes(MAKING_LIMIT)),
+        };
+        let deadline = match purpose {
+            Purpose::Read => Some(Instant::now() + READ_LIMIT),
+            Purpose::Find(until) | Purpose::Make(until) => Some(until),
+            Purpose::Undo => None,
+        };
+        if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+            return Err(overran());
+        }
+        let child = groups.start_session(NAMED, &mut self.command(folder, purpose, args)).map_err(cannot)?;
+        let ended = AtomicBool::new(false);
+        let limit = async {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+            ended.store(true, Ordering::Relaxed);
         };
         let output = groups.clone().output_when(child, limit).await;
-        if overran.load(Ordering::Relaxed) {
-            return Err(match purpose {
-                Purpose::Read => {
-                    format!("Git did not answer within {} seconds, so the daemon ended it", READ_LIMIT.as_secs())
-                }
-                _ => format!(
-                    "Git had not made the worktree after {} minutes, so the daemon ended it",
-                    self.making_within.as_secs() / 60
-                ),
-            });
+        if ended.load(Ordering::Relaxed) {
+            return Err(overran());
         }
         let output = output.map_err(cannot)?;
         let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
@@ -619,6 +632,13 @@ impl Ran {
         }
     }
 }
+
+/// `limit`, a whole number of minutes, in words.
+fn minutes(limit: Duration) -> String {
+    format!("{} minutes", limit.as_secs() / 60)
+}
+
+const _: () = assert!(MAKING_LIMIT.as_secs().is_multiple_of(60), "the user is told the limit in minutes");
 
 /// `nullcode-` and the lowest number that makes a name no branch among `branches` has, nor could be made beside them:
 /// a name cannot be both a branch's and the folder of another's, as `a` and `a/b` would be.
@@ -929,12 +949,28 @@ mod tests {
         assert_eq!((ran.code, ran.stdout.as_str(), ran.stderr.as_str()), (Some(0), "said\n", "also\n"));
     }
 
-    /// A making that waits on a remote that never answers is ended once it has run for as long as a making may, with
-    /// all Git started for it, the remote's side included, and the start takes away what it made.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_making_whose_remote_never_answers_is_ended_at_its_limit_and_leaves_nothing() {
-        let directory = TestDirectory::new();
-        let origin = directory.0.join("origin");
+    /// Longer than anything a test waits for takes on a loaded machine, so that only a hang reaches it.
+    const HUNG: Duration = Duration::from_secs(60);
+
+    /// Returns once `done`, checked every few milliseconds, or panics, saying `what` never came, after [`HUNG`].
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let hung = std::time::Instant::now() + HUNG;
+        while !done() {
+            assert!(std::time::Instant::now() < hung, "{what} never came");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Has `by` pass at once on the runtime's clock, which goes on from there as before.
+    async fn time_passes(by: Duration) {
+        tokio::time::pause();
+        tokio::time::advance(by).await;
+        tokio::time::resume();
+    }
+
+    /// A repository named `name` in `beside`, on the branch `main`, with one commit, that serves partial clones.
+    fn origin(beside: &Path, name: &str) -> PathBuf {
+        let origin = beside.join(name);
         std::fs::create_dir_all(&origin).unwrap();
         let origin = std::fs::canonicalize(origin).unwrap();
         git(&origin, &["init", "--quiet", "--initial-branch=main"]);
@@ -942,12 +978,17 @@ mod tests {
         git(&origin, &["add", "README.md"]);
         git(&origin, &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "First"]);
         git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+        origin
+    }
+
+    /// A clone named `name` in `beside` of `origin`, made without the contents of any file and with none checked out,
+    /// so that a checkout has Git fetch them, from a remote that writes its process id to `answering` when asked and
+    /// then waits for the test's folder, `beside`, to go, which it does only once the test has ended.
+    fn partial_clone_never_answered(beside: &Path, origin: &Path, name: &str, answering: &Path) -> PathBuf {
         let url = format!("file://{}", origin.display());
-        let beside = origin.parent().unwrap();
-        git(beside, &["clone", "--quiet", "--filter=blob:none", "--no-checkout", &url, "partial"]);
-        let partial = beside.join("partial");
-        // Answers once the test's folder is gone, as when the test fails, and else never.
-        let (answering, waits) = (beside.join("answering"), beside.join("waits.sh"));
+        git(beside, &["clone", "--quiet", "--filter=blob:none", "--no-checkout", &url, name]);
+        let clone = beside.join(name);
+        let waits = beside.join(format!("{name}-waits.sh"));
         let script = format!(
             "#!/bin/sh\necho $$ > '{}'\nwhile [ -d '{}' ]; do sleep 0.05; done\n",
             answering.display(),
@@ -955,29 +996,95 @@ mod tests {
         );
         std::fs::write(&waits, script).unwrap();
         std::fs::set_permissions(&waits, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        git(&partial, &["config", "remote.origin.uploadpack", waits.to_str().unwrap()]);
-        let within = Duration::from_secs(1);
-        let git_runs = Git { making_within: within, ..Git::with_settings("/dev/null") };
-        let worktrees = directory.0.join("worktrees");
+        git(&clone, &["config", "remote.origin.uploadpack", waits.to_str().unwrap()]);
+        clone
+    }
 
-        let started = std::time::Instant::now();
-        let making = git_runs.make_worktree(&partial, None, &worktrees);
-        let made = tokio::time::timeout(Duration::from_secs(60), making).await.expect("the making was never ended");
+    /// What `git_runs` holds while a worktree of `repository`, named by its Git directory, is made.
+    fn making_of(git_runs: &Git, repository: &Path) -> Arc<tokio::sync::Mutex<()>> {
+        let mut making = git_runs.making.lock().unwrap();
+        making.entry(repository.to_str().unwrap().to_owned()).or_default().clone()
+    }
 
-        let reason = made.err().expect("the worktree was made");
-        assert!(reason.starts_with("Git had not made the worktree after ") && !reason.contains(", and "), "{reason}");
-        assert!(started.elapsed() >= within);
+    /// Whether nothing a start made in `repository` is left: no folder in `worktrees`, no branch but `main`, and no
+    /// worktree but the repository's own.
+    fn nothing_left(repository: &Path, worktrees: &Path) {
+        assert_eq!(std::fs::read_dir(worktrees).map_or(0, Iterator::count), 0, "the worktree's folder is left");
+        assert_eq!(git(repository, &["for-each-ref", "--format=%(refname)", "refs/heads/"]), "refs/heads/main");
+        assert_eq!(git(repository, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
+    }
+
+    /// A whole start is held to one deadline, [`MAKING_LIMIT`] from when it began: the time it waits for another
+    /// making of the same repository counts, so a making whose remote never answers is ended once the two together
+    /// reach the limit, though neither does alone, with all Git started for it, the remote's side included, and the
+    /// start takes away what it made.
+    #[tokio::test]
+    async fn one_deadline_holds_a_whole_start_its_wait_for_another_making_included() {
+        let directory = TestDirectory::new();
+        let beside = &directory.0;
+        let answering = beside.join("answering");
+        let partial = partial_clone_never_answered(beside, &origin(beside, "origin"), "partial", &answering);
+        let git_runs = Git::with_settings("/dev/null");
+        let worktrees = beside.join("worktrees");
+        let another = making_of(&git_runs, &partial.join(".git"));
+        let held = another.lock().await;
+
+        let making = tokio::spawn({
+            let (git_runs, partial, worktrees) = (git_runs.clone(), partial.clone(), worktrees.clone());
+            async move { git_runs.make_worktree(&partial, None, &worktrees).await.err() }
+        });
+        until("the start's wait for the other making", || Arc::strong_count(&another) == 3).await;
+        time_passes(MAKING_LIMIT / 2).await;
+        drop(held);
+        until("the remote's being asked", || answering.exists()).await;
+        time_passes(MAKING_LIMIT / 2).await;
+        let reason = tokio::time::timeout(HUNG, making).await.expect("the making was never ended").unwrap();
+
+        let reason = reason.expect("the worktree was made");
+        assert_eq!(reason, "Git had not made the worktree after 10 minutes, so the daemon ended it");
         let pid: libc::pid_t = std::fs::read_to_string(&answering).unwrap().trim().parse().unwrap();
-        // Killed, it may wait a moment to be reaped by whoever it is left to.
-        let reaped = std::time::Instant::now() + Duration::from_secs(30);
         // SAFETY: a signal of 0 is never sent; kill only checks that the process is there to take one.
-        while unsafe { libc::kill(pid, 0) } == 0 && std::time::Instant::now() < reaped {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        until("the end of the remote's side of the fetch", || unsafe { libc::kill(pid, 0) } != 0).await;
+        nothing_left(&partial, &worktrees);
+    }
+
+    /// A start whose deadline passes while another worktree of the same repository is still being made is refused
+    /// then, saying so, and begins nothing: no `git` runs for it after its deadline, and it makes nothing.
+    #[tokio::test]
+    async fn a_start_still_waiting_for_another_making_at_its_deadline_is_refused_then_and_begins_nothing() {
+        let directory = TestDirectory::new();
+        let repository = origin(&directory.0, "project");
+        let git_runs = Git::with_settings("/dev/null");
+        let worktrees = directory.0.join("worktrees");
+        let another = making_of(&git_runs, &repository.join(".git"));
+        let _held = another.lock().await;
+
+        let making = tokio::spawn({
+            let (git_runs, repository, worktrees) = (git_runs.clone(), repository.clone(), worktrees.clone());
+            async move { git_runs.make_worktree(&repository, None, &worktrees).await.err() }
+        });
+        until("the start's wait for the other making", || Arc::strong_count(&another) == 3).await;
+        time_passes(MAKING_LIMIT).await;
+        let reason = tokio::time::timeout(HUNG, making).await.expect("the start waited past its deadline").unwrap();
+
+        let said = "another worktree was still being made in this repository after 10 minutes, so the daemon did not \
+                    begin this one";
+        assert_eq!(reason.as_deref(), Some(said));
+        nothing_left(&repository, &worktrees);
+    }
+
+    /// No `git` of a making is started once the making's deadline has passed: not even looked for.
+    #[tokio::test]
+    async fn no_git_of_a_making_starts_once_its_deadline_has_passed() {
+        let directory = TestDirectory::new();
+        let git_runs = Git::with_settings("/dev/null");
+        let passed = Instant::now();
+
+        for purpose in [Purpose::Find(passed), Purpose::Make(passed)] {
+            let ran = git_runs.run(&directory.0.join("not there"), purpose, ["status"]).await;
+
+            let said = "Git had not made the worktree after 10 minutes, so the daemon ended it";
+            assert_eq!(ran.err().as_deref(), Some(said), "{purpose:?}");
         }
-        // SAFETY: as above.
-        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the remote's side of the fetch is still running");
-        assert_eq!(std::fs::read_dir(&worktrees).map_or(0, Iterator::count), 0, "the worktree's folder is left");
-        assert_eq!(git(&partial, &["for-each-ref", "--format=%(refname)", "refs/heads/"]), "refs/heads/main");
-        assert_eq!(git(&partial, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
     }
 }
