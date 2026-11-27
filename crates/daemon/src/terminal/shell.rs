@@ -8,8 +8,8 @@ use tokio::process::Command;
 /// The program a terminal starts.
 #[derive(Clone, Debug)]
 pub(crate) enum Shell {
-    /// The user's shell, as a terminal emulator chooses it: the one `SHELL` names, else the one the user's account
-    /// names, else `/bin/sh`; started as a login shell, as a terminal emulator starts it, so that it reads the
+    /// The user's shell, as a terminal emulator chooses it: the one `SHELL` names by an absolute path, else the one
+    /// the user's account names, else `/bin/sh`; started as a login shell, as a terminal emulator starts it, so that it reads the
     /// user's own start-up files and sets up what they set up.
     Login,
     /// This program, with these arguments, started as it is.
@@ -20,21 +20,40 @@ pub(crate) enum Shell {
 /// xterm's sequences and draws every colour.
 const TERMINAL: [(&str, &str); 2] = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor")];
 
-/// What a shell would otherwise take from the terminal the daemon was started in, if it was started in one, and
-/// would then be wrong: its size, which programs take over the terminal's own, and which terminal or multiplexer it
-/// is, which programs take to mean they run in it.
-const NOT_THIS_TERMINAL: [&str; 10] = [
-    "COLUMNS",
-    "LINES",
-    "TERM_PROGRAM",
-    "TERM_PROGRAM_VERSION",
-    "TMUX",
-    "TMUX_PANE",
-    "STY",
-    "KITTY_WINDOW_ID",
-    "WINDOWID",
-    "VTE_VERSION",
+/// What a shell would otherwise take from the terminal the daemon was started in, if it was started in one, and would
+/// then be wrong, by the program that sets it. A terminal or multiplexer sets these for the programs it runs to find
+/// it by: its size, which programs take over the terminal's own, and which terminal or multiplexer it is, and how to
+/// reach it, which programs take to mean they run in it, and then talk to it, through its socket or in its own
+/// sequences. Each program's are named, or, where it sets them under a prefix of its own, given by that prefix and a
+/// `*`, so that what it sets next is left out too; with them goes any of the user's own of that prefix, such as one
+/// that says where the program's settings are, which the user's shell sets again as it starts if its start-up files
+/// do. What belongs here is only what a terminal or multiplexer sets so: nothing the user sets, nor what says which
+/// daemon to reach, which the shell is given, so that `nullcode` run in it reaches the daemon that runs it.
+const NOT_THIS_TERMINAL: [(&str, &[&str]); 13] = [
+    ("shells, of the terminal's size", &["COLUMNS", "LINES"]),
+    ("terminals that name themselves", &["TERM_PROGRAM", "TERM_PROGRAM_VERSION"]),
+    ("X's terminals", &["WINDOWID"]),
+    ("terminals built on VTE, GNOME's among them", &["VTE_VERSION"]),
+    ("Terminal, on macOS", &["TERM_SESSION_ID"]),
+    ("iTerm2", &["ITERM_*", "LC_TERMINAL", "LC_TERMINAL_VERSION"]),
+    ("Windows Terminal", &["WT_SESSION", "WT_PROFILE_ID"]),
+    ("kitty", &["KITTY_*"]),
+    ("WezTerm", &["WEZTERM_*"]),
+    ("Ghostty", &["GHOSTTY_*"]),
+    ("Alacritty", &["ALACRITTY_*"]),
+    ("Konsole", &["KONSOLE_*"]),
+    ("the multiplexers tmux, GNU Screen, and Zellij", &["TMUX", "TMUX_PANE", "STY", "WINDOW", "ZELLIJ", "ZELLIJ_*"]),
 ];
+
+/// Whether the variable `name` is one of [`NOT_THIS_TERMINAL`]'s.
+fn of_another_terminal(name: &OsStr) -> bool {
+    let name = name.as_bytes();
+    let matches = |pattern: &&str| match pattern.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix.as_bytes()),
+        None => name == pattern.as_bytes(),
+    };
+    NOT_THIS_TERMINAL.iter().any(|(_, names)| names.iter().any(matches))
+}
 
 impl Shell {
     /// The command that starts the shell in `folder`, with the environment [`environment`] makes of the daemon's.
@@ -62,7 +81,7 @@ impl Shell {
 
 /// The shell `SHELL` names, else the one `account` reads the user's account to name, else `/bin/sh`. A shell named by
 /// no absolute path is passed over, as a value no terminal emulator could start reliably. The account is read only if
-/// `SHELL` names none, since reading it may reach for the system's directory of users.
+/// `SHELL` names no shell by an absolute path, since reading it may reach for the system's directory of users.
 fn chosen(shell: Option<OsString>, account: impl FnOnce() -> Option<PathBuf>) -> PathBuf {
     let mut named = shell.map(PathBuf::from).into_iter().chain(std::iter::once_with(account).flatten());
     named.find(|shell| shell.is_absolute()).unwrap_or_else(|| PathBuf::from("/bin/sh"))
@@ -102,8 +121,7 @@ pub(crate) fn environment(
     daemon: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> impl Iterator<Item = (OsString, OsString)> {
     let set = |name: &OsStr| TERMINAL.iter().any(|(named, _)| name == *named);
-    let kept =
-        daemon.into_iter().filter(move |(name, _)| !set(name) && !NOT_THIS_TERMINAL.iter().any(|left| name == *left));
+    let kept = daemon.into_iter().filter(move |(name, _)| !set(name) && !of_another_terminal(name));
     kept.chain(TERMINAL.iter().map(|(name, value)| (name.into(), value.into())))
 }
 
@@ -111,8 +129,8 @@ pub(crate) fn environment(
 mod tests {
     use super::*;
 
-    /// A shell takes the daemon's environment as it is, but for what says which terminal it is in, and how large,
-    /// which is this terminal's.
+    /// A shell takes the daemon's environment as it is, which daemon to reach included, but for what says which
+    /// terminal or multiplexer it is in, how large, and how to reach it, which is this terminal's.
     #[test]
     fn a_shell_is_told_of_its_terminal_and_not_of_the_one_the_daemon_was_started_in() {
         let daemon = [
@@ -124,7 +142,20 @@ mod tests {
             ("COLUMNS", "80"),
             ("LINES", "24"),
             ("TERM_PROGRAM", "tmux"),
+            ("KITTY_LISTEN_ON", "unix:/tmp/kitty"),
+            ("KITTY_SOME_LATER_NAME", "1"),
+            ("WEZTERM_PANE", "3"),
+            ("WEZTERM_UNIX_SOCKET", "/run/user/1000/wezterm/sock"),
+            ("GHOSTTY_RESOURCES_DIR", "/usr/share/ghostty"),
+            ("GHOSTTY_BIN_DIR", "/usr/bin"),
+            ("ITERM_SESSION_ID", "w0t0p0:1"),
+            ("ZELLIJ", "0"),
+            ("ZELLIJ_SESSION_NAME", "work"),
+            ("WT_SESSION", "0f3c"),
             ("LANG", "en_GB.UTF-8"),
+            ("NULLCODE_STATE_DIR", "/home/someone/.local/state/nullcode"),
+            ("NULLCODE_SOCKET", "/run/user/1000/nullcode/nullcoded.sock"),
+            ("KITTYCAT", "a name of the user's own"),
             ("COLORTERM", "24bit"),
         ];
 
@@ -139,6 +170,9 @@ mod tests {
                 ("PATH", "/usr/bin:/bin"),
                 ("HOME", "/home/someone"),
                 ("LANG", "en_GB.UTF-8"),
+                ("NULLCODE_STATE_DIR", "/home/someone/.local/state/nullcode"),
+                ("NULLCODE_SOCKET", "/run/user/1000/nullcode/nullcoded.sock"),
+                ("KITTYCAT", "a name of the user's own"),
                 ("TERM", "xterm-256color"),
                 ("COLORTERM", "truecolor"),
             ]
