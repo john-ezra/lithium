@@ -781,13 +781,23 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     /// A directory of its own for one test, removed when dropped.
-    pub(crate) struct TestDirectory(pub PathBuf);
+    /// A test's state directory, `0`, which is left for the store to make, inside a directory of the test's own that
+    /// goes, with all it holds, once the test is done, so that whatever the test keeps [beside](Self::beside) the
+    /// state goes with it.
+    pub(crate) struct TestDirectory(pub PathBuf, PathBuf);
 
     impl TestDirectory {
         pub(crate) fn new() -> Self {
             static NEXT: AtomicU32 = AtomicU32::new(0);
             let name = format!("nullcoded-store-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-            Self(std::env::temp_dir().join(name))
+            let own = std::env::temp_dir().join(name);
+            std::fs::create_dir(&own).unwrap();
+            Self(own.join("state"), own)
+        }
+
+        /// A path named `name` outside the state directory, which goes with the test directory.
+        pub(crate) fn beside(&self, name: &str) -> PathBuf {
+            self.1.join(name)
         }
 
         pub(crate) fn thread_file(&self, id: u64) -> PathBuf {
@@ -832,7 +842,7 @@ pub(crate) mod tests {
 
     impl Drop for TestDirectory {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = std::fs::remove_dir_all(&self.1);
         }
     }
 
@@ -1582,7 +1592,7 @@ pub(crate) mod tests {
     async fn nothing_in_the_state_directory_is_opened_through_a_link() {
         let link = |target: &Path, at: &Path| std::os::unix::fs::symlink(target, at).unwrap();
         let victim = |directory: &TestDirectory| {
-            let victim = directory.0.with_extension("victim");
+            let victim = directory.beside("victim");
             std::fs::write(&victim, b"the user's own\n").unwrap();
             victim
         };
@@ -1598,7 +1608,7 @@ pub(crate) mod tests {
 
         let directory = TestDirectory::new();
         std::fs::create_dir_all(&directory.0).unwrap();
-        let held = directory.0.with_extension("held");
+        let held = directory.beside("held");
         std::fs::write(&held, b"5\n").unwrap();
         link(&held, &directory.0.join("last-thread"));
         if Store::open(&directory.0).is_ok() {
@@ -1626,15 +1636,12 @@ pub(crate) mod tests {
         }
 
         let directory = TestDirectory::new();
-        let thread = directory.0.with_extension("thread");
+        let thread = directory.beside("thread");
         std::fs::write(&thread, header(1, VERSION)).unwrap();
         std::fs::create_dir_all(directory.0.join("threads")).unwrap();
         link(&thread, &directory.thread_file(1));
         if Store::open(&directory.0).unwrap().load(ThreadId(1)).is_ok() {
             wrong.push("a thread's file was loaded through a link");
-        }
-        for directory in ["victim", "held", "thread"].map(|extension| directory.0.with_extension(extension)) {
-            let _ = std::fs::remove_file(directory);
         }
 
         assert_eq!(wrong, Vec::<&str>::new());
@@ -1646,7 +1653,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn below_the_state_directory_nothing_is_a_link_or_of_another_kind_and_a_start_says_which() {
         let elsewhere = |directory: &TestDirectory| {
-            let elsewhere = directory.0.with_extension("elsewhere");
+            let elsewhere = directory.beside("elsewhere");
             std::fs::create_dir_all(&elsewhere).unwrap();
             for name in [".incoming-0", "1.jsonl", &"a".repeat(64)] {
                 std::fs::write(elsewhere.join(name), b"the user's own\n").unwrap();
@@ -1676,7 +1683,6 @@ pub(crate) mod tests {
             if !untouched(&target) {
                 wrong.push(format!("what {name} led to was changed"));
             }
-            let _ = std::fs::remove_dir_all(&target);
         }
         for (name, kind) in [("threads", "a directory"), ("content", "a directory"), ("lock", "a regular file")] {
             let directory = TestDirectory::new();
@@ -1709,7 +1715,7 @@ pub(crate) mod tests {
 
         // The state directory itself may be reached however the user chose.
         let directory = TestDirectory::new();
-        let real = directory.0.with_extension("real");
+        let real = directory.beside("real");
         std::fs::create_dir_all(&real).unwrap();
         std::os::unix::fs::symlink(&real, &directory.0).unwrap();
         if let Err(error) = Store::open(&directory.0) {
@@ -1735,10 +1741,6 @@ pub(crate) mod tests {
         if !untouched(&target) {
             wrong.push("a link at a content file's name was written through".to_owned());
         }
-        for extension in ["elsewhere", "real"] {
-            let _ = std::fs::remove_dir_all(directory.0.with_extension(extension));
-        }
-        let _ = std::fs::remove_dir_all(&real);
 
         assert_eq!(wrong, Vec::<String>::new());
     }
