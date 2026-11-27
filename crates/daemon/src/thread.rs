@@ -902,7 +902,8 @@ impl Record {
 
     /// Records the user's choice of `id` for the `part`, as one that waits for the agent's program, if the offer holds
     /// it, and if it skips permission checks only once the user `confirmed` it, and says whether it did. A pick handed
-    /// to a program before it is no longer on its way.
+    /// to a program before it is no longer on its way. While no program runs, the thread then says of the part what
+    /// [`Self::next_start`] says, which is nothing, as the next program starts on the pick.
     fn pick(&self, part: Part, id: &str, confirmed: bool) -> bool {
         let mut state = self.lock();
         let Some(choice) = state.thread.offer.find(part, id).filter(|_| confirmed || !(state.skips)(part, id)) else {
@@ -913,6 +914,11 @@ impl Record {
             return false;
         }
         state.handing[slot(part)] = None;
+        if let Some(next) = Self::next_start(&state, part, false).filter(|_| state.program.is_none()) {
+            let mut settings = state.thread.settings.clone();
+            *setting(&mut settings, part) = next;
+            Self::show_settings(&mut state, settings);
+        }
         true
     }
 
@@ -2712,6 +2718,25 @@ mod tests {
         assert_eq!(chosen.model.map(|pick| pick.stands), Some(Stands::Taken));
         let file = String::from_utf8(std::fs::read(directory.thread_file(id.0)).unwrap()).unwrap();
         assert_eq!(file.matches(r#""type":"lapsed""#).count(), 1, "{file}");
+    }
+
+    /// While no program runs, the thread says of each part what the next program will start on, and so nothing of a
+    /// part a pick waits for, which the pick says itself.
+    #[tokio::test]
+    async fn a_pick_made_while_no_program_runs_takes_the_place_of_what_the_thread_said_of_its_part() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let record = Record::open(store.create("test", "/", &Origin::default()).unwrap(), unlisted(), skips);
+        record.publish(ThreadEvent::SettingsChanged {
+            settings: said(&RunsOn { model: Some(choosable("one")), mode: Some(choosable("asks")) }),
+        });
+        record.loaded();
+        record.offered(choices());
+
+        assert!(record.pick(Part::Model, "two", false));
+
+        let settings = record.subscribe().unwrap().0.settings;
+        assert_eq!((settings.model.as_deref(), settings.mode.as_deref()), (None, Some("asks said")));
     }
 
     /// What the thread runs on is kept apart from what became of the user's last pick: a choice that lapsed, or that
