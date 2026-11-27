@@ -73,7 +73,7 @@ fn scripted_through(holding: usize, processes: Vec<Vec<Step>>) -> (Antigravity, 
             let (daemon_input, input) = tokio::io::duplex(holding);
             let (output, daemon_output) = tokio::io::duplex(1 << 16);
             tokio::spawn(play(steps, input, output, given.clone(), launch));
-            Ok(Adapter::from_pipes(daemon_input, daemon_output))
+            Ok(Adapter::from_pipes(daemon_input, daemon_output, "Antigravity's agy"))
         }
     };
     (Antigravity::new(launch), given)

@@ -76,6 +76,8 @@ impl Output {
 /// A running adapter, such as Claude's or Codex's app-server, or a stand-in for one: lines of JSON go in, and lines
 /// of JSON come out.
 pub struct Adapter {
+    /// The adapter as the log and the user are told of it, such as "Claude's adapter".
+    named: &'static str,
     input: Input,
     output: Output,
     /// Lines [`written`](Self::written) read ahead, oldest first.
@@ -235,10 +237,10 @@ async fn discard(output: &mut Output) {
 }
 
 impl Adapter {
-    /// Starts `command` as the adapter of `thread`, with its input and output piped to the daemon, in a process
-    /// group of its own, which `groups` holds, once any adapter `thread` had before has ended. Its stderr may quote
-    /// the conversation, so it never reaches the daemon's: the daemon keeps the end of it, to say why the adapter
-    /// failed, and logs only that the adapter wrote there, naming it as `named`, such as "Claude's adapter".
+    /// Starts `command` as the adapter of `thread`, named as `named`, such as "Claude's adapter", with its input and
+    /// output piped to the daemon, in a process group of its own, which `groups` holds, once any adapter `thread` had
+    /// before has ended. Its stderr may quote the conversation, so it never reaches the daemon's: the daemon keeps
+    /// the end of it, to say why the adapter failed, and logs only that the adapter wrote there.
     pub(crate) async fn spawn(
         command: &mut Command,
         named: &'static str,
@@ -248,7 +250,7 @@ impl Adapter {
         // Made first, so that no exit goes unnoticed.
         let exits = signal(SignalKind::child())?;
         let command = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = groups.start(thread, command).await?;
+        let mut child = groups.start(thread, named, command).await?;
         let leader = child.id().expect("a process just started is unreaped") as libc::pid_t;
         let (Some(input), Some(output), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -259,6 +261,7 @@ impl Adapter {
         let tail = Arc::default();
         let reading = Reading(tokio::spawn(keep_the_end(stderr, named, thread, Arc::clone(&tail))));
         Ok(Self {
+            named,
             input: Input::new(input),
             output: Output::new(output),
             unread: VecDeque::new(),
@@ -275,12 +278,14 @@ impl Adapter {
         })
     }
 
-    /// An adapter that reads what is written to `input` and writes to `output`, with no process of its own.
+    /// An adapter named as `named` that reads what is written to `input` and writes to `output`, with no process of
+    /// its own.
     pub fn from_pipes(
         input: impl AsyncWrite + Send + Unpin + 'static,
         output: impl AsyncRead + Send + Unpin + 'static,
+        named: &'static str,
     ) -> Self {
-        Self { input: Input::new(input), output: Output::new(output), unread: VecDeque::new(), process: None }
+        Self { named, input: Input::new(input), output: Output::new(output), unread: VecDeque::new(), process: None }
     }
 
     /// Sends `message` as one line, which is written, after the lines sent before it, while the adapter is read, or
@@ -376,8 +381,9 @@ impl Adapter {
     /// then the end of what it wrote to its stderr, if it wrote anything. An adapter that has not exited within a
     /// moment of being asked is ended.
     pub(crate) async fn stopped(&mut self, reported: Option<String>) -> String {
+        let named = self.named;
         let Some(process) = &mut self.process else {
-            return reported.unwrap_or_else(|| "Claude's adapter stopped before the turn finished.".to_owned());
+            return reported.unwrap_or_else(|| format!("{named} stopped before the turn finished."));
         };
         let deadline = Instant::now() + EXIT_GRACE;
         if process.ended.is_none() {
@@ -388,11 +394,9 @@ impl Adapter {
         }
         let ended = process.ended.as_ref().expect("the adapter was just ended");
         let why = reported.unwrap_or_else(|| match (ended.by_itself, &ended.status) {
-            (true, Ok(status)) => format!("Claude's adapter stopped ({status}) before the turn finished."),
-            (true, Err(error)) => {
-                format!("Claude's adapter stopped before the turn finished, and cannot be asked why: {error}")
-            }
-            (false, _) => "Claude's adapter closed its output before the turn finished.".to_owned(),
+            (true, Ok(status)) => format!("{named} stopped ({status}) before the turn finished."),
+            (true, Err(error)) => format!("{named} stopped before the turn finished, and cannot be asked why: {error}"),
+            (false, _) => format!("{named} closed its output before the turn finished."),
         });
         let _ =
             tokio::time::timeout_at(deadline.max(Instant::now() + Duration::from_millis(100)), &mut process.reading.0)
@@ -466,7 +470,7 @@ mod tests {
     async fn lines_sent_go_out_whole_and_in_order_as_the_adapter_is_read_and_never_hold_up_reading() {
         let (daemon_input, mut input) = tokio::io::duplex(8);
         let (mut output, daemon_output) = tokio::io::duplex(64);
-        let mut adapter = Adapter::from_pipes(daemon_input, daemon_output);
+        let mut adapter = Adapter::from_pipes(daemon_input, daemon_output, "a test's adapter");
         let sent = [json!({"type": "permission_result", "id": 1}), json!({"type": "interrupt"}), json!({"id": 2})];
 
         adapter.send(&sent[0]);
@@ -495,7 +499,7 @@ mod tests {
     async fn lines_are_read_whole_and_the_adapter_counts_those_it_has_begun_to_receive() {
         let (daemon_input, _input) = tokio::io::duplex(64);
         let (mut output, daemon_output) = tokio::io::duplex(64);
-        let mut adapter = Adapter::from_pipes(daemon_input, daemon_output);
+        let mut adapter = Adapter::from_pipes(daemon_input, daemon_output, "a test's adapter");
         let line = async |adapter: &mut Adapter| {
             tokio::time::timeout(Duration::from_secs(5), adapter.line()).await.expect("a line was written")
         };
@@ -525,7 +529,7 @@ mod tests {
     async fn writing_out_fails_once_the_adapter_stops_reading() {
         let (daemon_input, input) = tokio::io::duplex(8);
         let (_output, daemon_output) = tokio::io::duplex(64);
-        let mut adapter = Adapter::from_pipes(daemon_input, daemon_output);
+        let mut adapter = Adapter::from_pipes(daemon_input, daemon_output, "a test's adapter");
 
         adapter.send(&json!({"type": "user", "message": "a line longer than the pipe holds"}));
         drop(input);
@@ -555,12 +559,26 @@ mod tests {
     #[tokio::test]
     async fn a_line_written_whole_is_sent_though_nothing_has_flushed_it() {
         let (_output, daemon_output) = tokio::io::duplex(64);
-        let mut adapter = Adapter::from_pipes(Unflushed, daemon_output);
+        let mut adapter = Adapter::from_pipes(Unflushed, daemon_output, "a test's adapter");
 
         adapter.send(&json!({"type": "user"}));
 
         let written = tokio::time::timeout(Duration::from_secs(5), adapter.write_out()).await;
         assert!(written.expect("a line written whole was not taken as sent").is_ok());
+    }
+
+    /// An adapter that stops is spoken of by the name its provider gave it, whoever's it is.
+    #[tokio::test]
+    async fn an_adapter_that_stops_is_spoken_of_by_the_name_it_was_given() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 3"]);
+        let mut adapter = Adapter::spawn(&mut command, "Some program", ThreadId(1), &Groups::default()).await.unwrap();
+
+        let ended = tokio::time::timeout(Duration::from_secs(5), adapter.line()).await;
+        let why = adapter.stopped(None).await;
+
+        assert!(ended.expect("the output never ended").unwrap().is_none());
+        assert_eq!(why, "Some program stopped (exit status: 3) before the turn finished.");
     }
 
     fn kept(written: &[u8]) -> Option<String> {

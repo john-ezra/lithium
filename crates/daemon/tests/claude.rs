@@ -281,7 +281,7 @@ fn scripted(processes: Vec<Vec<Vec<String>>>, given: Arc<Mutex<Vec<Vec<Value>>>>
         let (daemon_input, input) = tokio::io::duplex(1 << 16);
         let (output, daemon_output) = tokio::io::duplex(1 << 16);
         tokio::spawn(play(turns, input, output, given.clone()));
-        Ok(Adapter::from_pipes(daemon_input, daemon_output))
+        Ok(Adapter::from_pipes(daemon_input, daemon_output, "Claude's adapter"))
     };
     Claude::new(launch, Some(PROGRAM.to_owned()))
 }
@@ -1384,7 +1384,7 @@ async fn an_adapter_that_ends_between_turns_is_replaced_before_the_next_message_
                     })),
                     None => drop(tokio::spawn(play(vec![reply("Two")], input, output, given.clone()))),
                 }
-                Ok(Adapter::from_pipes(daemon_input, daemon_output))
+                Ok(Adapter::from_pipes(daemon_input, daemon_output, "Claude's adapter"))
             }
         };
         let path = SocketPath::new();
@@ -1875,7 +1875,7 @@ fn through_small_pipes<Playing: Future<Output = ()> + Send + 'static>(
         let (daemon_input, input) = tokio::io::duplex(holds);
         let (output, daemon_output) = tokio::io::duplex(64);
         tokio::spawn(play(BufReader::new(input).lines(), output));
-        Ok(Adapter::from_pipes(daemon_input, daemon_output))
+        Ok(Adapter::from_pipes(daemon_input, daemon_output, "Claude's adapter"))
     };
     Claude::new(launch, Some(PROGRAM.to_owned()))
 }

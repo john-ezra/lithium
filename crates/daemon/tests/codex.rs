@@ -209,7 +209,7 @@ fn scripted(processes: Vec<Vec<Exchange>>, given: Arc<Mutex<Vec<Vec<Value>>>>) -
         let (daemon_input, input) = tokio::io::duplex(1 << 16);
         let (output, daemon_output) = tokio::io::duplex(1 << 16);
         tokio::spawn(play(exchanges, input, output, given.clone()));
-        Ok(Adapter::from_pipes(daemon_input, daemon_output))
+        Ok(Adapter::from_pipes(daemon_input, daemon_output, "Codex's app-server"))
     })
 }
 
