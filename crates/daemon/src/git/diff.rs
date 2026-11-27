@@ -1061,38 +1061,80 @@ pub(super) mod tests {
     }
 
     /// A diff that waits for a place to read the files Git does not track holds no place to run Git meanwhile, which
-    /// reads of where a folder stands wait for; and should it wait past its limit, it still shows what Git told of the
-    /// files Git tracks, the others unread, and says so. With one place left to run Git, two diffs that each wait
-    /// until their limit both run Git within it, which neither could if the other held the place as it waited.
+    /// reads of where a folder stands wait for. With one place left, a read of where the folder stands begun while the
+    /// diff's `git` runs, as the test knows by answering the attributes it reads from a pipe, ends while the diff waits,
+    /// and only then is the diff given a place to read the files: it reads them, within its limit. Were the place held
+    /// as it waited, the read would wait for the diff's limit, and the diff would show the files unread.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_diff_waiting_to_read_files_holds_no_place_to_run_git_and_shows_what_git_told_if_too_late() {
+    async fn a_diff_waiting_to_read_files_holds_no_place_to_run_git() {
+        use std::os::unix::fs::OpenOptionsExt;
         let directory = TestDirectory::new();
         repository(&directory.0);
         std::fs::write(directory.0.join("README.md"), "A project, changed\n").unwrap();
         std::fs::write(directory.0.join("new.txt"), "new\n").unwrap();
+        let attributes = CString::new(directory.0.join(".gitattributes").as_os_str().as_bytes()).unwrap();
+        // SAFETY: the path is a C string.
+        assert_eq!(unsafe { libc::mkfifo(attributes.as_ptr(), 0o600) }, 0);
         let git = Arc::new(Git::with_settings("/dev/null"));
-        let _files = Arc::clone(&git.reading_files).acquire_many_owned(READS_AT_ONCE as u32).await.unwrap();
+        let files = Arc::clone(&git.reading_files).acquire_many_owned(READS_AT_ONCE as u32).await.unwrap();
         let _all_but_one = Arc::clone(&git.reading).acquire_many_owned(READS_AT_ONCE as u32 - 1).await.unwrap();
+        let (comparing, compared) = tokio::sync::oneshot::channel();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Answers each opening of the pipe with nothing, the first telling the test a `git` of the diff is running.
+        let answering = std::thread::spawn({
+            let (pipe, done) = (directory.0.join(".gitattributes"), Arc::clone(&done));
+            move || {
+                let mut comparing = Some(comparing);
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    match std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&pipe) {
+                        Ok(_) => drop(comparing.take().map(|comparing| comparing.send(()))),
+                        Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+            }
+        });
 
-        let diff = || {
-            let git = Arc::clone(&git);
-            let folder = directory.0.clone();
-            tokio::spawn(async move { git.diff_within(&folder, None, Duration::from_secs(2)).await })
-        };
-        let (first, second) = (diff(), diff());
-        let diffs = [first.await.unwrap(), second.await.unwrap()];
+        let diff = tokio::spawn({
+            let (git, folder) = (Arc::clone(&git), directory.0.clone());
+            async move { git.diff(&folder, None).await }
+        });
+        compared.await.expect("Git never read the attributes");
+        git.head(&directory.0).await.expect("the folder stands on a branch");
+        let waited = !diff.is_finished();
+        drop(files);
+        let diff = diff.await.unwrap();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        answering.join().unwrap();
 
+        assert!(waited, "the diff ended before the read of where the folder stands");
+        let diff = diff.unwrap();
+        let files: Vec<_> = diff.files.iter().map(|file| (file.path.as_str(), &file.contents)).collect();
+        let added = Contents::Hunks("@@ -0,0 +1 @@\n+new\n".to_owned());
         let changed = Contents::Hunks("@@ -1 +1 @@\n-A project\n+A project, changed\n".to_owned());
-        for diff in diffs {
-            let diff = diff.expect("the diff ran Git within its limit");
-            let files: Vec<_> =
-                diff.files.iter().map(|file| (file.path.as_str(), file.change, &file.contents)).collect();
-            assert_eq!(
-                files,
-                [("README.md", Change::Modified, &changed), ("new.txt", Change::Untracked, &Contents::Unread)]
-            );
-            assert_eq!(diff.cut, [Cut::Late { seconds: 2 }]);
-        }
+        assert_eq!(files, [("README.md", &changed), ("new.txt", &added)]);
+        assert_eq!(diff.cut, []);
+    }
+
+    /// A diff that waits past its limit for a place to read the files Git does not track still shows what Git told
+    /// of the files Git tracks, the others unread, and says so.
+    #[tokio::test]
+    async fn a_diff_with_no_place_to_read_files_by_its_limit_shows_what_git_told() {
+        let directory = TestDirectory::new();
+        repository(&directory.0);
+        std::fs::write(directory.0.join("README.md"), "A project, changed\n").unwrap();
+        std::fs::write(directory.0.join("new.txt"), "new\n").unwrap();
+        let git = Git::with_settings("/dev/null");
+        let _files = Arc::clone(&git.reading_files).acquire_many_owned(READS_AT_ONCE as u32).await.unwrap();
+
+        let diff = git.diff_within(&directory.0, None, Duration::from_secs(5)).await.unwrap();
+
+        let files: Vec<_> = diff.files.iter().map(|file| (file.path.as_str(), file.change, &file.contents)).collect();
+        let changed = Contents::Hunks("@@ -1 +1 @@\n-A project\n+A project, changed\n".to_owned());
+        assert_eq!(
+            files,
+            [("README.md", Change::Modified, &changed), ("new.txt", Change::Untracked, &Contents::Unread)]
+        );
+        assert_eq!(diff.cut, [Cut::Late { seconds: 5 }]);
     }
 
     /// A reading of the files Git does not track that cannot start, or that ends without an answer, as by a panic,
