@@ -62,8 +62,8 @@ pub const CONVERSATION_BESIDE_SESSION: u16 = 3;
 /// they answer, whole or not at all. Then, as far as the rows go: the rest of the request's line; the choice of a
 /// worktree for a new thread; what the page says of the daemon; the notice; the message box's further lines; the
 /// conversation, to [`CONVERSATION_LEAST`]; the glance; and the conversation all that is left. The conversation gives
-/// the session row its row while it keeps [`CONVERSATION_BESIDE_SESSION`] of its own, and then the request its gap
-/// once it has a row besides.
+/// the request its gap once it has a row besides, and then the session row its row while it keeps
+/// [`CONVERSATION_BESIDE_SESSION`] of its own.
 pub fn share(height: u16, wants: Wants) -> Rows {
     let mut left = Left(height);
     let mut rows = Rows { bar: left.take(1), ..Rows::default() };
@@ -86,12 +86,12 @@ pub fn share(height: u16, wants: Wants) -> Rows {
     rows.conversation = left.take(CONVERSATION_LEAST);
     rows.glance = left.take(wants.request.map_or(0, |request| request.glance));
     rows.conversation += left.take(u16::MAX);
-    if wants.session && rows.conversation > CONVERSATION_BESIDE_SESSION {
-        rows.session = 1;
-        rows.conversation -= 1;
-    }
     if rows.line > 0 && rows.conversation > 1 {
         rows.gap = 1;
+        rows.conversation -= 1;
+    }
+    if wants.session && rows.conversation > CONVERSATION_BESIDE_SESSION {
+        rows.session = 1;
         rows.conversation -= 1;
     }
     rows
@@ -190,6 +190,32 @@ mod tests {
             let parts = [given.bar, given.session, given.conversation, given.gap, given.line, given.glance, given.keys];
             let total: u16 = parts.iter().sum::<u16>() + given.choice + given.refusal + given.notice + message;
             assert!(total <= height, "{height} rows for {wants:?}: {total} given");
+        }
+    }
+
+    /// Wherever the session row shows, the conversation keeps three rows of its own beside it, whatever else the page
+    /// shows; and the row shows wherever the conversation would keep three without it, taking only a row of the
+    /// conversation's.
+    #[test]
+    fn the_session_row_shows_only_where_the_conversation_keeps_three_rows_of_its_own() {
+        let page = |request, notice| Wants { session: true, request, notice, message: 1, ..Wants::default() };
+        let pages = [
+            page(None, false),
+            page(Some(Request { line: 2, glance: 3, keys: 1 }), false),
+            page(Some(Request { line: 3, glance: 0, keys: 4 }), false),
+            page(None, true),
+            page(Some(Request { line: 1, glance: 6, keys: 1 }), true),
+        ];
+        for wants in pages {
+            for height in 0..=24 {
+                let (given, without) = (share(height, wants), share(height, Wants { session: false, ..wants }));
+
+                let rows = |given: Rows| Rows { session: 0, conversation: 0, ..given };
+                assert_eq!(rows(given), rows(without), "{height} rows for {wants:?}");
+                let shows = without.conversation > CONVERSATION_BESIDE_SESSION;
+                assert_eq!(given.session, u16::from(shows), "{height} rows for {wants:?}: {without:?}");
+                assert_eq!(given.conversation + given.session, without.conversation, "{height} rows for {wants:?}");
+            }
         }
     }
 }
