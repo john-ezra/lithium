@@ -468,6 +468,58 @@ async fn a_refusal_answers_only_its_own_change_and_not_the_same_choice_made_agai
     assert_eq!((model(&thread), stands(&thread, Part::Model)), (Some("claude-sonnet-5"), Some(&Stands::Taken)));
 }
 
+/// Waits until the stand-in's adapters have been sent `count` lines of `kind`.
+async fn sent_calls(stand: &Stand, kind: &str, count: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while stand.calls(kind).len() < count {
+        assert!(tokio::time::Instant::now() < deadline, "only {} of {kind} were sent", stand.calls(kind).len());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Behind a message Claude holds through a turn of its own, an offer asked for, a pick, and a second message all
+/// wait; once the held message's turn has ended the pick is set, and the same model picked again while Claude is
+/// refusing it as asked first is not refused by that, but set in its turn, and the second message's turn and the
+/// next run on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pick_and_a_message_wait_behind_a_held_message_and_a_refusal_answers_only_its_own_change() {
+    let (path, stand) =
+        (SocketPath::new(), Stand { refuses_once: Arc::new(Mutex::new(vec!["sonnet"])), ..Stand::default() });
+    client::start_daemon(&path, stand.agents());
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    offered(&mut client, &mut thread).await;
+    client.send(ClientMessage::Send { thread: thread.id, text: OVERTAKEN.to_owned() }).await;
+    let woke = |thread: &Thread| thread.items.iter().any(|item| item.text == "Mine");
+    until(&mut client, &mut thread, "Claude's own turn", woke).await;
+    client.send(ClientMessage::Choices { thread: thread.id }).await;
+    choose(&mut client, &mut thread, Part::Model, "sonnet", |stands| *stands == Stands::Waiting).await;
+    client.send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned() }).await;
+    until(&mut client, &mut thread, "the second message waiting", |thread| thread.waiting.len() == 2).await;
+    let held = stand.sent()[0].iter().filter(|line| line["type"] != "user").count();
+
+    stand.gate.notify_one();
+    sent_calls(&stand, "set_model", 1).await;
+    choose(&mut client, &mut thread, Part::Model, "sonnet", |stands| *stands == Stands::Waiting).await;
+    stand.gate.notify_one();
+    sent_calls(&stand, "set_model", 2).await;
+    let answered = |thread: &Thread| thread.waiting.is_empty() && thread.running_turn.is_none();
+    until(&mut client, &mut thread, "the second message answered", answered).await;
+    quiet(&mut client, &mut thread).await;
+    let second = thread.items.last().unwrap().text.clone();
+    exchange(&mut client, &mut thread, "After").await;
+
+    assert_eq!(held, 2, "something was asked of Claude while it held the message");
+    let sent = stand.sent();
+    let kinds: Vec<&str> = sent[0].iter().map(|line| line["type"].as_str().unwrap_or("options")).collect();
+    assert_eq!(
+        kinds,
+        ["options", "supported_models", "user", "supported_models", "set_model", "set_model", "user", "user"]
+    );
+    assert_eq!(second, "Answered on claude-sonnet-5 in default.");
+    assert_eq!((model(&thread), stands(&thread, Part::Model)), (Some("claude-sonnet-5"), Some(&Stands::Taken)));
+    assert_eq!(stand.sent().len(), 1);
+}
+
 /// A change made while a turn runs is not set until the turn ends, and is set before the next message reaches Claude.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_made_while_a_turn_runs_is_set_once_it_ends_and_before_the_next_message() {
