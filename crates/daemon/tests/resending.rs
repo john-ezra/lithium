@@ -1,0 +1,264 @@
+//! What a client sends again, when it cannot tell whether the daemon took it: the daemon takes each message and each
+//! start once for the identifier its client named it by, across connections and across its own restarts.
+
+mod client;
+
+use client::{Client, Run, SocketPath, temp_folder};
+use nullcode_protocol::{ClientMessage, DaemonMessage, ItemKind, SendId, Thread, ThreadId};
+use nullcoded::{Agent, Agents, Start, Turn, TurnFuture};
+use std::sync::{Arc, Mutex};
+
+/// What each agent of a daemon was given to answer, in order, by every thread.
+type Given = Arc<Mutex<Vec<String>>>;
+
+/// An agent that notes each message it is given in `given`, and replies to it at once.
+struct Noting {
+    given: Given,
+}
+
+impl Agent for Noting {
+    fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        if let Start::Message(text) = start {
+            self.given.lock().unwrap().push(text.to_owned());
+        }
+        Box::pin(async move {
+            let reply = turn.start_item(ItemKind::AssistantText, "Noted");
+            turn.complete(reply);
+            Ok(())
+        })
+    }
+}
+
+/// The agents of a daemon whose `noting` agent notes in `given` what it is given.
+fn noting(given: &Given) -> Agents {
+    let given = given.clone();
+    Agents::new().register("noting", move |_, _| Box::new(Noting { given: given.clone() }))
+}
+
+fn send(thread: ThreadId, text: &str, send_id: SendId) -> ClientMessage {
+    ClientMessage::Send { thread, text: text.to_owned(), send_id }
+}
+
+fn start(folder: &str, send_id: SendId) -> ClientMessage {
+    ClientMessage::Start { agent: Some("noting".to_owned()), folder: folder.to_owned(), worktree: None, send_id }
+}
+
+/// The thread's user messages, by their text and their identifiers, waiting or in the conversation, in order.
+fn messages(thread: &Thread) -> Vec<(&str, Option<SendId>)> {
+    let spoken = thread.items.iter().filter(|item| item.kind == ItemKind::UserMessage);
+    let spoken = spoken.map(|item| (item.text.as_str(), item.send_id));
+    spoken.chain(thread.waiting.iter().map(|message| (message.text.as_str(), message.send_id))).collect()
+}
+
+/// Whether the message sent by `send_id` has been answered and the thread has nothing more to do. A connection's
+/// messages are taken in the order they came, so once a message sent after others is answered, those were taken.
+fn answered(send_id: SendId) -> impl Fn(&Thread) -> bool {
+    move |thread| thread.running_turn.is_none() && thread.waiting.is_empty() && thread.holds(send_id)
+}
+
+/// A message sent again on another connection, as an interface sends again what a dropped link may have lost, is the
+/// message the thread holds already: the agent is given it once, the conversation holds it once, and the client
+/// following on either connection sees it waiting once, by the identifier it was sent with.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_sent_again_on_another_connection_is_taken_once_and_given_to_the_agent_once() {
+    let path = SocketPath::new();
+    let given = Given::default();
+    client::start_daemon(&path, noting(&given));
+    let (mut first, mut thread) = Client::with_thread(&path.0, "noting", &temp_folder()).await;
+    let mut second = Client::join(&path.0).await;
+    second.open(thread.id).await;
+    let [once, after, last] = [(); 3].map(|()| SendId::new().unwrap());
+
+    first.send(send(thread.id, "Once", once)).await;
+    second.send(send(thread.id, "Once", once)).await;
+    first.send(send(thread.id, "After", after)).await;
+    first.follow_until(&mut thread, answered(after)).await;
+    second.send(send(thread.id, "Once", once)).await;
+    second.send(send(thread.id, "Last", last)).await;
+    first.follow_until(&mut thread, answered(last)).await;
+    let reopened = Client::join(&path.0).await.open(thread.id).await;
+
+    assert_eq!(*given.lock().unwrap(), ["Once", "After", "Last"], "the agent was given a message twice");
+    assert_eq!(messages(&thread), [("Once", Some(once)), ("After", Some(after)), ("Last", Some(last))]);
+    assert_eq!(reopened, thread);
+}
+
+/// The identifiers a thread holds are in its file with its messages, so a daemon that comes back knows them: a
+/// message sent again to it, whether its first sending was answered or still waited as the daemon stopped, is taken
+/// once.
+#[test]
+fn a_message_taken_before_the_daemon_restarts_is_taken_once_after_it() {
+    let path = SocketPath::new();
+    let given = Given::default();
+    let [replied, waited, last] = [(); 3].map(|()| SendId::new().unwrap());
+    let daemon = Run::start(&path, noting(&given));
+    let id = daemon.block_on(async {
+        let (mut client, mut thread) = Client::with_thread(&path.0, "noting", &temp_folder()).await;
+        client.send(send(thread.id, "Replied", replied)).await;
+        client.follow_until(&mut thread, answered(replied)).await;
+        thread.id
+    });
+    daemon.stop();
+    // A thread that is not served takes no message, so its file is written by hand, as a daemon stopped as the
+    // message came would leave it.
+    let file = path.state().join("threads").join(format!("{}.jsonl", id.0));
+    let waiting = nullcode_protocol::ThreadEvent::MessageWaiting {
+        item: nullcode_protocol::ItemId(2),
+        text: "Waited".to_owned(),
+        send_id: Some(waited),
+    };
+    let mut lines = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+    std::io::Write::write_all(&mut lines, &nullcode_protocol::encode(&waiting)).unwrap();
+    drop(lines);
+
+    let daemon = Run::start(&path, noting(&given));
+    let thread = daemon.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        let mut thread = client.open(id).await;
+        client.send(send(id, "Replied", replied)).await;
+        client.send(send(id, "Waited", waited)).await;
+        client.send(send(id, "Last", last)).await;
+        client.follow_until(&mut thread, answered(last)).await;
+        thread
+    });
+    daemon.stop();
+
+    assert_eq!(*given.lock().unwrap(), ["Replied", "Waited", "Last"], "a message was given twice");
+    let sent = [("Replied", Some(replied)), ("Waited", Some(waited)), ("Last", Some(last))];
+    assert_eq!(messages(&thread), sent);
+}
+
+/// An identifier names a message within its thread. Sent again with other text, which only a broken client does, it
+/// still names the message the thread holds, which stays as it was; sent to another thread, it names a message of
+/// that thread's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeat_whose_text_differs_changes_nothing_and_an_identifier_names_a_message_only_in_its_thread() {
+    let path = SocketPath::new();
+    let given = Given::default();
+    client::start_daemon(&path, noting(&given));
+    let (mut client, mut one) = Client::with_thread(&path.0, "noting", &temp_folder()).await;
+    let mut other = client.start("noting", &temp_folder()).await;
+    let [reused, last] = [(); 2].map(|()| SendId::new().unwrap());
+
+    client.send(send(one.id, "First", reused)).await;
+    client.send(send(one.id, "Otherwise", reused)).await;
+    client.send(send(one.id, "Last", last)).await;
+    client.follow_until(&mut one, answered(last)).await;
+    client.send(send(other.id, "Elsewhere", reused)).await;
+    client.follow_until(&mut other, answered(reused)).await;
+
+    assert_eq!(messages(&one), [("First", Some(reused)), ("Last", Some(last))]);
+    assert_eq!(messages(&other), [("Elsewhere", Some(reused))]);
+    assert_eq!(*given.lock().unwrap(), ["First", "Last", "Elsewhere"]);
+}
+
+/// A thread kept before messages and starts were named still opens, with messages that name nothing, and takes the
+/// messages sent to it as any thread does.
+#[test]
+fn a_thread_kept_before_identifiers_opens_and_takes_messages_as_any_thread_does() {
+    let path = SocketPath::new();
+    let given = Given::default();
+    let threads = path.state().join("threads");
+    std::fs::create_dir_all(&threads).unwrap();
+    let folder = temp_folder();
+    let lines = [
+        format!(
+            "{{\"format\":\"nullcode-thread\",\"version\":{},\"id\":1,\"agent\":\"noting\",\"folder\":{folder:?}}}",
+            nullcoded::THREAD_VERSION
+        ),
+        r#"{"type":"message_waiting","item":0,"text":"Before"}"#.to_owned(),
+        r#"{"type":"turn_started","message":0}"#.to_owned(),
+        r#"{"type":"turn_completed"}"#.to_owned(),
+    ];
+    std::fs::write(threads.join("1.jsonl"), lines.map(|line| line + "\n").concat()).unwrap();
+    let after = SendId::new().unwrap();
+
+    let daemon = Run::start(&path, noting(&given));
+    let thread = daemon.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        let mut thread = client.open(ThreadId(1)).await;
+        client.send(send(ThreadId(1), "After", after)).await;
+        client.follow_until(&mut thread, answered(after)).await;
+        thread
+    });
+    daemon.stop();
+
+    assert_eq!(messages(&thread), [("Before", None), ("After", Some(after))]);
+    assert_eq!(*given.lock().unwrap(), ["After"]);
+}
+
+/// The thread a start made, as the daemon answers it.
+async fn opened(client: &mut Client) -> Result<Thread, String> {
+    match client.message().await {
+        Some(DaemonMessage::Opened { thread }) => Ok(thread),
+        Some(DaemonMessage::Refused { reason }) => Err(reason),
+        other => panic!("the daemon did not answer the start: {other:?}"),
+    }
+}
+
+/// A start sent again, as an interface sends again one whose answer a dropped link lost, is answered as the first
+/// was, with the thread it started, at once or after the daemon comes back, and starts nothing more; and two sent
+/// at once, the first still under way, are answered with one thread. A start of another identifier starts another.
+#[test]
+fn a_start_sent_again_is_answered_with_the_thread_it_started_and_starts_nothing_more() {
+    let path = SocketPath::new();
+    let given = Given::default();
+    let (started, racing) = (SendId::new().unwrap(), SendId::new().unwrap());
+    let folder = temp_folder();
+    let daemon = Run::start(&path, noting(&given));
+    let (first, again, raced) = daemon.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        client.send(start(&folder, started)).await;
+        let first = opened(&mut client).await.unwrap();
+        let mut other = Client::join(&path.0).await;
+        other.send(start(&folder, started)).await;
+        let again = opened(&mut other).await.unwrap();
+        let (mut one, mut two) = (Client::join(&path.0).await, Client::join(&path.0).await);
+        tokio::join!(one.send(start(&folder, racing)), two.send(start(&folder, racing)));
+        let (one, two) = tokio::join!(opened(&mut one), opened(&mut two));
+        (first.id, again.id, [one.unwrap().id, two.unwrap().id])
+    });
+    daemon.stop();
+    let daemon = Run::start(&path, noting(&given));
+    let (after_restart, listed) = daemon.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        client.send(start(&folder, started)).await;
+        let after_restart = opened(&mut client).await.unwrap().id;
+        let mut lister = Client::join(&path.0).await;
+        (after_restart, lister.list().await.iter().map(|thread| thread.id).collect::<Vec<_>>())
+    });
+    daemon.stop();
+
+    assert_eq!((again, after_restart), (first, first), "a start sent again started another thread");
+    assert_eq!(raced[0], raced[1], "two starts of one identifier, sent at once, started two threads");
+    assert_ne!(raced[0], first);
+    assert_eq!(listed, [first, raced[0]]);
+}
+
+/// A start the daemon refused left nothing behind, so the same start sent again is carried out afresh, and a thread
+/// deleted takes the identifier of its start with it, so the start sent again after starts another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_refused_or_whose_thread_was_deleted_is_carried_out_afresh_when_sent_again() {
+    let path = SocketPath::new();
+    let given = Given::default();
+    client::start_daemon(&path, noting(&given));
+    let later = path.0.parent().unwrap().join("later");
+    let later = later.to_str().unwrap().to_owned();
+    let send_id = SendId::new().unwrap();
+    let mut client = Client::join(&path.0).await;
+
+    client.send(start(&later, send_id)).await;
+    let refused = opened(&mut client).await;
+    std::fs::create_dir(&later).unwrap();
+    client.send(start(&later, send_id)).await;
+    let started = opened(&mut client).await;
+    let mut other = Client::join(&path.0).await;
+    other.send(ClientMessage::Delete { thread: started.as_ref().unwrap().id }).await;
+    assert!(matches!(other.message().await, Some(DaemonMessage::Deleted { .. })));
+    other.send(start(&later, send_id)).await;
+    let after_deleting = opened(&mut other).await;
+
+    assert!(refused.is_err(), "a start in a folder not there was carried out: {refused:?}");
+    let (started, after_deleting) = (started.unwrap().id, after_deleting.unwrap().id);
+    assert_ne!(started, after_deleting, "a deleted thread was opened again by its start");
+}

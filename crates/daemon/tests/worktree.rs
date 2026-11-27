@@ -5,7 +5,7 @@
 mod client;
 
 use client::{Client, HUNG, Run, SocketPath, start_daemon};
-use nullcode_protocol::{ClientMessage, DaemonMessage, Head, ItemKind, NewWorktree, Thread, ThreadSummary};
+use nullcode_protocol::{ClientMessage, DaemonMessage, Head, ItemKind, NewWorktree, SendId, Thread, ThreadSummary};
 use nullcoded::{Agent, Agents, Start, Turn, TurnFuture};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -93,7 +93,14 @@ fn worktrees(path: &SocketPath, name: &str) -> PathBuf {
 /// of the threads the client follows, which may come first.
 async fn start(client: &mut Client, folder: &Path, worktree: Option<NewWorktree>) -> DaemonMessage {
     let folder = text(folder).to_owned();
-    client.send(ClientMessage::Start { agent: Some("where".to_owned()), folder, worktree }).await;
+    client
+        .send(ClientMessage::Start {
+            agent: Some("where".to_owned()),
+            folder,
+            worktree,
+            send_id: SendId::new().unwrap(),
+        })
+        .await;
     loop {
         match client.message().await.expect("the daemon answers") {
             DaemonMessage::Event { .. } => {}
@@ -498,7 +505,14 @@ async fn a_daemon_whose_environment_names_another_repository_still_makes_the_wor
 
     let worktree = Some(NewWorktree { branch: Some("feat/here".to_owned()) });
     let folder = text(&project).to_owned();
-    client.send(ClientMessage::Start { agent: Some("test".to_owned()), folder, worktree }).await;
+    client
+        .send(ClientMessage::Start {
+            agent: Some("test".to_owned()),
+            folder,
+            worktree,
+            send_id: SendId::new().unwrap(),
+        })
+        .await;
     let mut thread = match client.message().await {
         Some(DaemonMessage::Opened { thread }) => thread,
         other => panic!("the daemon did not start the thread: {other:?}"),
@@ -775,14 +789,21 @@ async fn a_slow_start_holds_up_nothing_else_its_client_follows() {
     };
     let worktree = Some(NewWorktree { branch: None });
     client
-        .send(ClientMessage::Start { agent: Some("where".to_owned()), folder: text(&slow).to_owned(), worktree })
+        .send(ClientMessage::Start {
+            agent: Some("where".to_owned()),
+            folder: text(&slow).to_owned(),
+            worktree,
+            send_id: SendId::new().unwrap(),
+        })
         .await;
     while ran(&path).is_empty() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
     let mut other = Client::join(&path.0).await;
-    other.send(ClientMessage::Send { thread: followed.id, text: "Hi".to_owned() }).await;
+    other
+        .send(ClientMessage::Send { thread: followed.id, text: "Hi".to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     // Were they to wait for the start, they would wait for ever, as the start is released only after them.
     client.events_until_turn_completes(followed.id).await;
 
@@ -915,7 +936,14 @@ fn a_start_cut_off_by_the_daemon_stopping_takes_away_all_it_made_and_leaves_noth
         let mut client = Client::join(&path.0).await;
         let worktree = Some(NewWorktree { branch: None });
         let folder = text(&project).to_owned();
-        client.send(ClientMessage::Start { agent: Some("where".to_owned()), folder, worktree }).await;
+        client
+            .send(ClientMessage::Start {
+                agent: Some("where".to_owned()),
+                folder,
+                worktree,
+                send_id: SendId::new().unwrap(),
+            })
+            .await;
         loop {
             let pids = std::fs::read_to_string(&pids).unwrap_or_default();
             if let [left, hook] = pids.split_whitespace().collect::<Vec<_>>()[..] {
@@ -984,7 +1012,14 @@ fn git_has_no_terminal_to_ask_on_even_when_the_daemon_runs_in_one() {
         }
         let mut client = Client::join(&path.0).await;
         let (folder, worktree) = (text(&project).to_owned(), Some(NewWorktree { branch: None }));
-        client.send(ClientMessage::Start { agent: Some("test".to_owned()), folder, worktree }).await;
+        client
+            .send(ClientMessage::Start {
+                agent: Some("test".to_owned()),
+                folder,
+                worktree,
+                send_id: SendId::new().unwrap(),
+            })
+            .await;
         loop {
             match client.message().await.expect("the daemon answers") {
                 DaemonMessage::Event { .. } => {}
@@ -1049,7 +1084,14 @@ async fn a_daemon_started_where_git_may_reach_a_remote_still_has_git_reach_none(
 
     let worktree = Some(NewWorktree { branch: None });
     let folder = text(&clone).to_owned();
-    client.send(ClientMessage::Start { agent: Some("test".to_owned()), folder, worktree }).await;
+    client
+        .send(ClientMessage::Start {
+            agent: Some("test".to_owned()),
+            folder,
+            worktree,
+            send_id: SendId::new().unwrap(),
+        })
+        .await;
     let answer = client.message().await;
 
     assert!(matches!(answer, Some(DaemonMessage::Opened { .. })), "the daemon did not start the thread: {answer:?}");

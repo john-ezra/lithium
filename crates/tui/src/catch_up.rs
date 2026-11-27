@@ -97,7 +97,7 @@ mod tests {
 
     fn reply_started() -> Vec<ThreadEvent> {
         vec![
-            ThreadEvent::MessageWaiting { item: ItemId(2), text: "Next".to_owned() },
+            ThreadEvent::MessageWaiting { item: ItemId(2), text: "Next".to_owned(), send_id: None },
             ThreadEvent::TurnStarted { message: ItemId(2) },
             ThreadEvent::ItemStarted { item: ItemId(3), kind: ItemKind::AssistantText, text: "Hello from".to_owned() },
         ]
@@ -121,7 +121,7 @@ mod tests {
                         ThreadEvent::AttachmentAdded { item: ItemId(3), attachment: attached },
                         ThreadEvent::ItemCompleted { item: ItemId(3) },
                         ThreadEvent::TurnCompleted,
-                        ThreadEvent::MessageWaiting { item: ItemId(4), text: "Another".to_owned() },
+                        ThreadEvent::MessageWaiting { item: ItemId(4), text: "Another".to_owned(), send_id: None },
                     ],
                 ),
             ),
@@ -191,9 +191,9 @@ mod tests {
         let sent = changed(
             earlier(),
             &[
-                ThreadEvent::MessageWaiting { item: ItemId(2), text: "One".to_owned() },
+                ThreadEvent::MessageWaiting { item: ItemId(2), text: "One".to_owned(), send_id: None },
                 ThreadEvent::TurnStarted { message: ItemId(2) },
-                ThreadEvent::MessageWaiting { item: ItemId(3), text: "Two".to_owned() },
+                ThreadEvent::MessageWaiting { item: ItemId(3), text: "Two".to_owned(), send_id: None },
             ],
         );
         let mut submitted = ["Earlier question", "One", "Two", "Two", "Three"].map(str::to_owned).to_vec();
@@ -213,7 +213,7 @@ mod tests {
             changed(
                 empty.clone(),
                 &[
-                    ThreadEvent::MessageWaiting { item: ItemId(0), text: text.to_owned() },
+                    ThreadEvent::MessageWaiting { item: ItemId(0), text: text.to_owned(), send_id: None },
                     ThreadEvent::TurnStarted { message: ItemId(0) },
                     ThreadEvent::ItemStarted { item: ItemId(1), kind: ItemKind::AssistantText, text: "Hi".into() },
                     ThreadEvent::ItemCompleted { item: ItemId(1) },
@@ -261,7 +261,7 @@ mod tests {
             let mut thread = changed(
                 earlier(),
                 &[
-                    ThreadEvent::MessageWaiting { item: ItemId(2), text: "Next".to_owned() },
+                    ThreadEvent::MessageWaiting { item: ItemId(2), text: "Next".to_owned(), send_id: None },
                     ThreadEvent::TurnStarted { message: ItemId(2) },
                     ThreadEvent::Questioned { item: ItemId(3), questions: vec![question("One?"), question("Two?")] },
                 ],

@@ -280,6 +280,7 @@ pub(super) mod tests {
     use super::*;
     use crate::store::Store;
     use crate::store::tests::TestDirectory;
+    use nullcode_protocol::SendId;
     use std::os::unix::fs::MetadataExt;
 
     thread_local! {
@@ -306,7 +307,7 @@ pub(super) mod tests {
     /// The store in `directory`, opened, and a thread it has made, to keep content for.
     fn keeping(directory: &TestDirectory) -> (Store, ThreadId) {
         let store = Store::open(&directory.0).unwrap();
-        let thread = store.create("test", "/", None).unwrap().thread.id;
+        let thread = store.create("test", "/", None, SendId::new().unwrap()).unwrap().thread.id;
         (store, thread)
     }
 

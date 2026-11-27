@@ -25,7 +25,7 @@ pub(crate) use journal::Journal;
 
 use content::{Content, sync_directory};
 use journal::{FileId, Removal, ThreadFile};
-use nullcode_protocol::{Attachment, ItemId, Thread, ThreadEvent, ThreadId, decode, encode};
+use nullcode_protocol::{Attachment, ItemId, SendId, Thread, ThreadEvent, ThreadId, decode, encode};
 use open_files::OpenFiles;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -41,8 +41,8 @@ const FORMAT: &str = "nullcode-thread";
 
 /// The version of the thread file's shape. Any change this daemon's readers would misread raises it, including a
 /// change to how the protocol writes a `ThreadEvent`, which is how the file writes each change clients see. A member
-/// of the header that a reader of the same version can do without, as a worktree's, raises nothing: such a reader
-/// passes over what it does not know of a header.
+/// that a reader of the same version can do without raises nothing, as a worktree's or a start's in the header, or a
+/// message's identifier in the change that it waits: such a reader passes over what it does not know of a line.
 pub const VERSION: u32 = 4;
 
 /// The largest id a thread or an item may have, and so the largest a file may name. It is the largest integer a
@@ -120,6 +120,9 @@ pub(crate) struct LoadedThread {
     /// The waiting message last handed to the thread's agent, if it still waits: the daemon stopped after handing it
     /// over and before the agent took it up.
     pub handed: Option<ItemId>,
+    /// What the client whose start made the thread named that start by, which a thread kept before identifiers were
+    /// lacks.
+    pub started_by: Option<SendId>,
     file: ThreadFile,
 }
 
@@ -133,6 +136,8 @@ pub(crate) struct StoredThread {
     /// The waiting message last handed to the thread's agent, if it still waits: the daemon stopped after handing it
     /// over and before the agent took it up.
     pub handed: Option<ItemId>,
+    /// As [`LoadedThread::started_by`] gives it.
+    pub started_by: Option<SendId>,
     pub journal: Journal,
 }
 
@@ -174,6 +179,9 @@ struct Header {
     /// The worktree `folder` is in, if the daemon made it for the thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worktree: Option<Worktree>,
+    /// What the start that made the thread was named by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    send_id: Option<SendId>,
 }
 
 /// The part of a header every version shares, read first so that a file of another version is named as one.
@@ -347,8 +355,15 @@ impl Store {
     }
 
     /// Starts a new, empty thread answered by the agent registered as `agent`, working in `folder`, which is in
-    /// `worktree` if the daemon made one for it, with an id no thread has had.
-    pub(crate) fn create(&self, agent: &str, folder: &str, worktree: Option<&Worktree>) -> io::Result<StoredThread> {
+    /// `worktree` if the daemon made one for it, with an id no thread has had, for the start its client named
+    /// `send_id`.
+    pub(crate) fn create(
+        &self,
+        agent: &str,
+        folder: &str,
+        worktree: Option<&Worktree>,
+        send_id: SendId,
+    ) -> io::Result<StoredThread> {
         let open = self.writing()?;
         loop {
             let given = self
@@ -368,6 +383,7 @@ impl Store {
                 agent: agent.to_owned(),
                 folder: folder.to_owned(),
                 worktree: worktree.cloned(),
+                send_id: Some(send_id),
             };
             // The thread is used only once its file is on disk, so it is never recorded into a file that is lost.
             let written = (&file).write_all(&encode(&header)).and_then(|()| file.sync_all());
@@ -388,6 +404,7 @@ impl Store {
                 next_item: 0,
                 kept: None,
                 handed: None,
+                started_by: Some(send_id),
                 journal: self.journal(&open, file),
             });
         }
@@ -431,24 +448,24 @@ impl Store {
             return Err(refuse(format!("its id is above the largest a thread may have, {MAX_ID}")));
         }
         let file_id = FileId::of(metadata);
-        let Replayed { thread, kept, handed, whole } = replay(id, &contents).map_err(refuse)?;
+        let Replayed { thread, kept, handed, started_by, whole } = replay(id, &contents).map_err(refuse)?;
         let ids = thread.items.iter().map(|item| item.id).chain(thread.waiting.iter().map(|message| message.id));
         let next_item = ids.map(|id| id.0 + 1).max().unwrap_or(0);
         let (length, whole) = (contents.len() as u64, whole as u64);
         let file = ThreadFile { path, file: Arc::new(file), file_id, length, whole };
-        Ok(LoadedThread { thread, next_item, kept, handed, file })
+        Ok(LoadedThread { thread, next_item, kept, handed, started_by, file })
     }
 
     /// Goes on recording the thread `loaded` in the file it was read from. Only a thread that will be served is
     /// resumed, so that the store holds no file open that nothing can write to. Once the store has closed, the
     /// thread records nothing, as any thread then does.
     pub(crate) fn resume(&self, loaded: LoadedThread) -> StoredThread {
-        let LoadedThread { thread, next_item, kept, handed, file } = loaded;
+        let LoadedThread { thread, next_item, kept, handed, started_by, file } = loaded;
         let open = self.0.open.read().expect("the store's state is consistent");
         if file.length > file.whole && *open {
             eprintln!("nullcoded: {} ends in a line cut short, which is dropped", file.path.display());
         }
-        StoredThread { thread, next_item, kept, handed, journal: self.journal(&open, file) }
+        StoredThread { thread, next_item, kept, handed, started_by, journal: self.journal(&open, file) }
     }
 
     /// Keeps `bytes`, whose media type is `media_type`, for an item to refer to. Text of up to
@@ -702,6 +719,7 @@ struct Replayed {
     thread: Thread,
     kept: Option<String>,
     handed: Option<ItemId>,
+    started_by: Option<SendId>,
     /// The length of the file's whole lines, all that was read.
     whole: usize,
 }
@@ -753,7 +771,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
         }
     }
     let handed = handed.filter(|handed| thread.waiting.iter().any(|message| message.id == *handed));
-    Ok(Replayed { thread, kept, handed, whole })
+    Ok(Replayed { thread, kept, handed, started_by: header.send_id, whole })
 }
 
 /// The ids of the thread files in `threads`, in increasing order, each named as [`thread_id`] says.
@@ -883,6 +901,7 @@ pub(crate) mod tests {
                     state: ItemState::Complete,
                     request: None,
                     questions: None,
+                    send_id: None,
                 },
                 Item {
                     id: ItemId(1),
@@ -892,6 +911,7 @@ pub(crate) mod tests {
                     state: ItemState::Complete,
                     request: None,
                     questions: None,
+                    send_id: None,
                 },
             ],
             waiting: Vec::new(),
@@ -933,7 +953,7 @@ pub(crate) mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let (changes, thread) = one_exchange();
-        let journal = store.create("test", "/", None).unwrap().journal;
+        let journal = store.create("test", "/", None, SendId::new().unwrap()).unwrap().journal;
         for line in changes.lines() {
             journal.record(&serde_json::from_str(line).unwrap());
             if line.contains("turn_started") {
@@ -951,19 +971,25 @@ pub(crate) mod tests {
         assert_eq!(kept, [r#"{"type":"agent_kept","kept":"first"}"#, r#"{"type":"agent_kept","kept":"second"}"#]);
     }
 
+    /// A new thread's file is its header, which names the start that made it, so that a daemon that comes back
+    /// knows that start sent again for the one it made.
     #[tokio::test]
-    async fn a_new_thread_is_its_header_alone_and_reads_back_empty() {
+    async fn a_new_thread_is_its_header_alone_naming_its_start_and_reads_back_empty() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
+        let send_id = SendId::new().unwrap();
 
-        let created = store.create("test", "/", None).unwrap();
+        let created = store.create("test", "/", None, send_id).unwrap();
         store.close();
         drop(store);
 
         assert_eq!(created.thread, Thread::new(ThreadId(1), "test", "/"));
-        assert_eq!(std::fs::read_to_string(directory.thread_file(1)).unwrap(), header(1, VERSION));
+        let header = format!(
+            "{{\"format\":\"nullcode-thread\",\"version\":{VERSION},\"id\":1,\"agent\":\"test\",\"folder\":\"/\",\"send_id\":\"{send_id}\"}}\n"
+        );
+        assert_eq!(std::fs::read_to_string(directory.thread_file(1)).unwrap(), header);
         let loaded = Store::open(&directory.0).unwrap().load(ThreadId(1)).unwrap();
-        assert_eq!((loaded.thread, loaded.next_item), (created.thread, 0));
+        assert_eq!((loaded.thread, loaded.next_item, loaded.started_by), (created.thread, 0, Some(send_id)));
     }
 
     #[tokio::test]
@@ -1117,15 +1143,15 @@ pub(crate) mod tests {
         let directory = TestDirectory::new();
         {
             let store = Store::open(&directory.0).unwrap();
-            assert_eq!(store.create("test", "/", None).unwrap().thread.id, ThreadId(1));
+            assert_eq!(store.create("test", "/", None, SendId::new().unwrap()).unwrap().thread.id, ThreadId(1));
             store.close();
         }
         std::fs::write(directory.thread_file(7), "not a thread").unwrap();
 
         let store = Store::open(&directory.0).unwrap();
 
-        assert_eq!(store.create("test", "/", None).unwrap().thread.id, ThreadId(8));
-        assert_eq!(store.create("test", "/", None).unwrap().thread.id, ThreadId(9));
+        assert_eq!(store.create("test", "/", None, SendId::new().unwrap()).unwrap().thread.id, ThreadId(8));
+        assert_eq!(store.create("test", "/", None, SendId::new().unwrap()).unwrap().thread.id, ThreadId(9));
     }
 
     /// An id read from disk is never trusted to have room after it: one bad file must not stop the daemon, and
@@ -1155,7 +1181,7 @@ pub(crate) mod tests {
             assert!(error.contains("largest"), "the refusal does not say why: {error}");
             assert_eq!(&std::fs::read_to_string(directory.thread_file(*id)).unwrap(), contents);
         }
-        assert_eq!(store.create("test", "/", None).unwrap().thread.id, ThreadId(4));
+        assert_eq!(store.create("test", "/", None, SendId::new().unwrap()).unwrap().thread.id, ThreadId(4));
     }
 
     /// A thread's file is found by its id's own name, so another spelling of the same number would be a second file
@@ -1317,7 +1343,7 @@ pub(crate) mod tests {
 
     /// A thread kept by `store` that refers to `image`, which it keeps, and the image's file.
     fn showing(directory: &TestDirectory, store: &Store, image: &[u8]) -> (ThreadId, Journal, PathBuf) {
-        let StoredThread { thread, journal, .. } = store.create("test", "/", None).unwrap();
+        let StoredThread { thread, journal, .. } = store.create("test", "/", None, SendId::new().unwrap()).unwrap();
         let attachment = store.keep(thread.id, "image/png", image.to_vec()).unwrap();
         let Attachment::Stored { sha256, .. } = &attachment else { panic!("the image was not stored: {attachment:?}") };
         let file = directory.0.join("content").join(sha256.to_string());
@@ -1386,12 +1412,14 @@ pub(crate) mod tests {
         let mut given = Vec::new();
         for _ in 0..2 {
             let store = Store::open(&directory.0).unwrap();
-            let StoredThread { thread, journal, .. } = store.create("test", "/", None).unwrap();
+            let StoredThread { thread, journal, .. } = store.create("test", "/", None, SendId::new().unwrap()).unwrap();
             given.push(thread.id.0);
             store.delete(thread.id, &journal).unwrap();
             store.close();
         }
-        given.push(Store::open(&directory.0).unwrap().create("test", "/", None).unwrap().thread.id.0);
+        given.push(
+            Store::open(&directory.0).unwrap().create("test", "/", None, SendId::new().unwrap()).unwrap().thread.id.0,
+        );
 
         assert_eq!(given, [1, 2, 3]);
         assert_eq!(std::fs::read_to_string(directory.0.join("last-thread")).unwrap(), "2\n", "more than a number kept");
@@ -1441,7 +1469,7 @@ pub(crate) mod tests {
     async fn a_thread_deleted_keeps_no_content() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let StoredThread { thread, journal, .. } = store.create("test", "/", None).unwrap();
+        let StoredThread { thread, journal, .. } = store.create("test", "/", None, SendId::new().unwrap()).unwrap();
         store.delete(thread.id, &journal).unwrap();
 
         let refused = store.keep(thread.id, "image/png", vec![7; 1000]);
@@ -1456,7 +1484,7 @@ pub(crate) mod tests {
     async fn a_thread_whose_file_was_replaced_is_not_deleted_and_the_file_put_there_stays() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let StoredThread { thread, journal, .. } = store.create("test", "/", None).unwrap();
+        let StoredThread { thread, journal, .. } = store.create("test", "/", None, SendId::new().unwrap()).unwrap();
         let staged = directory.0.join("replacement");
         std::fs::write(&staged, header(1, VERSION)).unwrap();
         std::fs::rename(&staged, directory.thread_file(1)).unwrap();
@@ -1573,8 +1601,8 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&directory.0).unwrap();
         std::fs::write(directory.0.join("last-thread"), format!("{}\n", MAX_ID - 1)).unwrap();
         let store = Store::open(&directory.0).unwrap();
-        let StoredThread { thread, journal, .. } = store.create("test", "/", None).unwrap();
-        let refused = [(); 2].map(|()| store.create("test", "/", None).is_err());
+        let StoredThread { thread, journal, .. } = store.create("test", "/", None, SendId::new().unwrap()).unwrap();
+        let refused = [(); 2].map(|()| store.create("test", "/", None, SendId::new().unwrap()).is_err());
 
         store.delete(thread.id, &journal).unwrap();
         store.close();
@@ -1617,7 +1645,7 @@ pub(crate) mod tests {
         let directory = TestDirectory::new();
         let target = victim(&directory);
         let store = Store::open(&directory.0).unwrap();
-        let StoredThread { thread, journal, .. } = store.create("test", "/", None).unwrap();
+        let StoredThread { thread, journal, .. } = store.create("test", "/", None, SendId::new().unwrap()).unwrap();
         link(&target, &directory.0.join("last-thread.incoming"));
         let deleted = store.delete(thread.id, &journal);
         if deleted.is_ok() || std::fs::read(&target).unwrap() != b"the user's own\n" {
@@ -1627,7 +1655,7 @@ pub(crate) mod tests {
         let directory = TestDirectory::new();
         let target = victim(&directory);
         let (store, thread) = (Store::open(&directory.0).unwrap(), ThreadId(1));
-        store.create("test", "/", None).unwrap();
+        store.create("test", "/", None, SendId::new().unwrap()).unwrap();
         link(&target, &directory.0.join("content").join(".incoming-0"));
         let kept = store.keep(thread, "image/png", vec![7; 1000]);
         if kept.is_ok() || std::fs::read(&target).unwrap() != b"the user's own\n" {
@@ -1724,7 +1752,7 @@ pub(crate) mod tests {
         // A link at a content file's name is never taken for the content, nor written through.
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let thread = store.create("test", "/", None).unwrap().thread.id;
+        let thread = store.create("test", "/", None, SendId::new().unwrap()).unwrap().thread.id;
         let bytes = vec![7; 1000];
         let Attachment::Stored { sha256, .. } = store.keep(thread, "image/png", bytes.clone()).unwrap() else {
             panic!("the image was not stored")
@@ -1785,7 +1813,7 @@ pub(crate) mod tests {
         std::fs::write(directory.0.join("last-thread.incoming"), b"1").unwrap();
         let store = Store::open(&directory.0).unwrap();
         assert!(!directory.0.join("last-thread.incoming").exists(), "what was left half written is still there");
-        assert_eq!(store.create("test", "/", None).unwrap().thread.id, ThreadId(13));
+        assert_eq!(store.create("test", "/", None, SendId::new().unwrap()).unwrap().thread.id, ThreadId(13));
     }
 
     /// Two threads that share an image, deleted at once, take it only once neither is left, however the two
@@ -1815,7 +1843,7 @@ pub(crate) mod tests {
             let directory = TestDirectory::new();
             let store = Store::open(&directory.0).unwrap();
             let (deleted, journal, image) = showing(&directory, &store, &[7; 1000]);
-            let keeping = store.create("test", "/", None).unwrap().thread.id;
+            let keeping = store.create("test", "/", None, SendId::new().unwrap()).unwrap().thread.id;
 
             std::thread::scope(|scope| {
                 scope.spawn(|| store.delete(deleted, &journal).unwrap());

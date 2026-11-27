@@ -82,10 +82,10 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                 };
                 number += 1;
                 let opened = match decode(&line).map_err(|error| unreadable(number, error))? {
-                    ClientMessage::Start { agent, folder, worktree } => {
+                    ClientMessage::Start { agent, folder, worktree, send_id } => {
                         let daemon = daemon.clone();
                         starting = Some(tokio::spawn(async move {
-                            daemon.start(agent.as_deref(), &folder, worktree.as_ref()).await
+                            daemon.start(send_id, agent.as_deref(), &folder, worktree.as_ref()).await
                         }));
                         continue;
                     }
@@ -107,9 +107,9 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                         continue;
                     }
                     // A client may name a thread another has just deleted, which it has yet to be told of.
-                    ClientMessage::Send { thread: id, text } => {
+                    ClientMessage::Send { thread: id, text, send_id } => {
                         if let Some(thread) = daemon.thread(id) {
-                            thread.send(text);
+                            thread.send(text, send_id);
                         }
                         continue;
                     }

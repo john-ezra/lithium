@@ -1,8 +1,8 @@
 use crate::agent::{self, Agent, EndedFuture, Ending, FromUser, Opening, Start, Turn, TurnFailed};
 use crate::store::{Journal, Store, StoredThread};
 use nullcode_protocol::{
-    Answer, Attachment, Head, Item, ItemId, ItemKind, ItemState, Question, Reply, Thread as Snapshot, ThreadEvent,
-    ThreadId, ThreadSummary, WaitingMessage,
+    Answer, Attachment, Head, Item, ItemId, ItemKind, ItemState, Question, Reply, SendId, Thread as Snapshot,
+    ThreadEvent, ThreadId, ThreadSummary, WaitingMessage,
 };
 use std::io;
 use std::path::Path;
@@ -37,6 +37,8 @@ const HANDED_BEFORE_STOPPING: &str = "The daemon stopped after handing this mess
 /// A thread the daemon serves, answered by one agent that runs one turn at a time, and may start one by itself.
 pub struct Thread {
     id: ThreadId,
+    /// What the start that made the thread was named by, if its file says.
+    started_by: Option<SendId>,
     record: Arc<Record>,
     /// Tells the task that answers the thread's messages that a message waits.
     waiting: mpsc::UnboundedSender<()>,
@@ -51,7 +53,7 @@ impl Thread {
     /// answering the messages that wait. The thread's summary goes to `list` now and again whenever it changes. Must
     /// be called inside a Tokio runtime; the agent runs until the thread is dropped.
     pub fn start(stored: StoredThread, store: Store, agent: Box<dyn Agent>, list: Listing) -> Self {
-        let (id, handed) = (stored.thread.id, stored.handed);
+        let (id, handed, started_by) = (stored.thread.id, stored.handed, stored.started_by);
         let record = Arc::new(Record::open(stored, list));
         if let Some(turn) = Turn::left_running(record.clone(), store.clone()) {
             turn.finish(Ending::Failed(TurnFailed(
@@ -67,11 +69,16 @@ impl Thread {
         let (waiting, waits) = mpsc::unbounded_channel();
         let ended = agent.ended(id);
         let answering = tokio::spawn(answer(record.clone(), store, agent, waits));
-        Self { id, record, waiting, ending: Mutex::new(Some((answering, ended))) }
+        Self { id, started_by, record, waiting, ending: Mutex::new(Some((answering, ended))) }
     }
 
     pub fn id(&self) -> ThreadId {
         self.id
+    }
+
+    /// What the start that made the thread was named by, unless the thread was kept before starts were named.
+    pub fn started_by(&self) -> Option<SendId> {
+        self.started_by
     }
 
     /// The thread as it stands, and every event that changes it from then on, which end once the thread is
@@ -106,11 +113,14 @@ impl Thread {
         HeldSummary(self.record.lock())
     }
 
-    /// Adds the user's message to the thread, where it waits until the turns before it complete.
-    pub fn send(&self, text: String) {
-        self.record.wait(text);
-        // Fails only once the runtime is shutting down, which ends the thread's task.
-        let _ = self.waiting.send(());
+    /// Adds the user's message, which its client named `send_id`, to the thread, where it waits until the turns
+    /// before it complete; unless the thread holds the message of that name already, waiting or in the conversation,
+    /// when the message is one sent again, and changes nothing, whatever its text.
+    pub fn send(&self, text: String, send_id: SendId) {
+        if self.record.wait(text, send_id) {
+            // Fails only once the runtime is shutting down, which ends the thread's task.
+            let _ = self.waiting.send(());
+        }
     }
 
     /// Interrupts the turn that the item `turn` opened, the message it answers or the agent's reason for starting it,
@@ -558,10 +568,14 @@ impl Record {
     }
 
     /// Adds the user's message to those that wait for a turn.
-    fn wait(&self, text: String) {
+    /// Whether the message waits now that did not before.
+    fn wait(&self, text: String, send_id: SendId) -> bool {
         let mut state = self.lock();
+        if state.thread.holds(send_id) {
+            return false;
+        }
         let item = state.next_id();
-        Self::publish_locked(&mut state, ThreadEvent::MessageWaiting { item, text });
+        Self::publish_locked(&mut state, ThreadEvent::MessageWaiting { item, text, send_id: Some(send_id) })
     }
 
     /// The message that has waited longest, if any waits.
@@ -657,10 +671,15 @@ mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let agent = Box::new(Stuck { turns: 0 });
-        let thread = Thread::start(store.create("test", "/", None).unwrap(), store.clone(), agent, unlisted());
+        let thread = Thread::start(
+            store.create("test", "/", None, SendId::new().unwrap()).unwrap(),
+            store.clone(),
+            agent,
+            unlisted(),
+        );
         let (_, mut events) = thread.subscribe().unwrap();
-        thread.send("First".to_owned());
-        thread.send("Second".to_owned());
+        thread.send("First".to_owned(), SendId::new().unwrap());
+        thread.send("Second".to_owned(), SendId::new().unwrap());
         while !matches!(events.recv().await.unwrap(), ThreadEvent::ItemStarted { kind: ItemKind::ToolCall, .. }) {}
 
         let asked = Instant::now();
@@ -697,7 +716,7 @@ mod tests {
     async fn a_change_made_after_the_store_closes_is_neither_applied_nor_sent() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let record = Record::open(store.create("test", "/", None).unwrap(), unlisted());
+        let record = Record::open(store.create("test", "/", None, SendId::new().unwrap()).unwrap(), unlisted());
         let (_, mut events) = record.subscribe().unwrap();
 
         store.close();
@@ -742,7 +761,12 @@ mod tests {
         let (gate, prompts) = (Arc::new(tokio::sync::Notify::new()), Arc::new(Mutex::new(Vec::new())));
         let agent = Gated { gate: gate.clone(), prompts: prompts.clone() };
         (
-            Thread::start(store.create("test", "/", None).unwrap(), store.clone(), Box::new(agent), unlisted()),
+            Thread::start(
+                store.create("test", "/", None, SendId::new().unwrap()).unwrap(),
+                store.clone(),
+                Box::new(agent),
+                unlisted(),
+            ),
             gate,
             prompts,
         )
@@ -751,7 +775,7 @@ mod tests {
     /// The id of the message `text` once it waits.
     async fn waits(events: &mut broadcast::Receiver<ThreadEvent>, text: &str) -> ItemId {
         loop {
-            if let ThreadEvent::MessageWaiting { item, text: waiting } = events.recv().await.unwrap()
+            if let ThreadEvent::MessageWaiting { item, text: waiting, .. } = events.recv().await.unwrap()
                 && waiting == text
             {
                 return item;
@@ -769,9 +793,9 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let (thread, gate, prompts) = gated(&store);
         let (_, mut events) = thread.subscribe().unwrap();
-        thread.send("First".to_owned());
+        thread.send("First".to_owned(), SendId::new().unwrap());
         while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnStarted { .. }) {}
-        thread.send("Second".to_owned());
+        thread.send("Second".to_owned(), SendId::new().unwrap());
         waits(&mut events, "Second").await;
 
         store.close();
@@ -839,7 +863,12 @@ mod tests {
         let (gate, bell, opened) = (Arc::default(), Arc::default(), Arc::default());
         let agent = Ringing { gate: Arc::clone(&gate), bell: Arc::clone(&bell), opened: Arc::clone(&opened) };
         (
-            Thread::start(store.create("test", "/", None).unwrap(), store.clone(), Box::new(agent), unlisted()),
+            Thread::start(
+                store.create("test", "/", None, SendId::new().unwrap()).unwrap(),
+                store.clone(),
+                Box::new(agent),
+                unlisted(),
+            ),
             [gate, bell],
             opened,
         )
@@ -862,9 +891,9 @@ mod tests {
             unlisted(),
         );
         let (_, mut events) = thread.subscribe().unwrap();
-        thread.send("First".to_owned());
+        thread.send("First".to_owned(), SendId::new().unwrap());
         while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnStarted { .. }) {}
-        thread.send("Second".to_owned());
+        thread.send("Second".to_owned(), SendId::new().unwrap());
         waits(&mut events, "Second").await;
 
         // The reply's start and end are written, and the end of the turn is not.
@@ -897,11 +926,11 @@ mod tests {
             let store = Store::open(&directory.0).unwrap();
             let (thread, [gate, bell], opened) = ringing(&store);
             let (_, mut events) = thread.subscribe().unwrap();
-            thread.send("First".to_owned());
+            thread.send("First".to_owned(), SendId::new().unwrap());
             while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnStarted { .. }) {}
 
             bell.notify_one();
-            thread.send("Second".to_owned());
+            thread.send("Second".to_owned(), SendId::new().unwrap());
             waits(&mut events, "Second").await;
             gate.notify_one();
             let three_turns = async {
@@ -982,8 +1011,12 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let asked = Arc::<std::sync::atomic::AtomicUsize>::default();
         let agent = Panicking { asked: Arc::clone(&asked) };
-        let thread =
-            Thread::start(store.create("test", "/", None).unwrap(), store.clone(), Box::new(agent), unlisted());
+        let thread = Thread::start(
+            store.create("test", "/", None, SendId::new().unwrap()).unwrap(),
+            store.clone(),
+            Box::new(agent),
+            unlisted(),
+        );
         let (_, mut events) = thread.subscribe().unwrap();
         let asked_at_least = |times| {
             let asked = Arc::clone(&asked);
@@ -997,7 +1030,7 @@ mod tests {
         };
 
         let before = asked_at_least(1).await;
-        thread.send("First".to_owned());
+        thread.send("First".to_owned(), SendId::new().unwrap());
         let answered = async {
             while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
             asked_at_least(2).await
@@ -1037,13 +1070,17 @@ mod tests {
     async fn a_message_is_answered_however_much_the_agent_reads_between_turns() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let thread =
-            Thread::start(store.create("test", "/", None).unwrap(), store.clone(), Box::new(Flooding), unlisted());
+        let thread = Thread::start(
+            store.create("test", "/", None, SendId::new().unwrap()).unwrap(),
+            store.clone(),
+            Box::new(Flooding),
+            unlisted(),
+        );
         let (_, mut events) = thread.subscribe().unwrap();
         // Long enough for the thread to be waiting for a message as the agent reads.
         tokio::time::sleep(Duration::from_millis(20)).await;
 
-        thread.send("First".to_owned());
+        thread.send("First".to_owned(), SendId::new().unwrap());
         let answered = async { while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {} };
 
         assert!(tokio::time::timeout(Duration::from_secs(5), answered).await.is_ok(), "the message was never answered");
@@ -1094,13 +1131,13 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let heard = Arc::new(Mutex::new(Vec::new()));
         let agent = Listening { heard: heard.clone(), fails_when_interrupted };
-        let stored = store.create("test", "/", None).unwrap();
+        let stored = store.create("test", "/", None, SendId::new().unwrap()).unwrap();
         let thread = Arc::new(Thread::start(stored, store.clone(), Box::new(agent), unlisted()));
         let (_, mut events) = thread.subscribe().unwrap();
 
         // The two meet in a window of a few instructions, which enough rounds are all but certain to hit.
         for _ in 0..3000 {
-            thread.send("List".to_owned());
+            thread.send("List".to_owned(), SendId::new().unwrap());
             let (mut turn, mut request) = (None, None);
             while request.is_none() {
                 match events.recv().await.unwrap() {
@@ -1178,13 +1215,18 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let heard = Arc::new(Mutex::new(Vec::new()));
         let agent = Box::new(Questioning { heard: heard.clone() });
-        let thread = Thread::start(store.create("test", "/", None).unwrap(), store.clone(), agent, unlisted());
+        let thread = Thread::start(
+            store.create("test", "/", None, SendId::new().unwrap()).unwrap(),
+            store.clone(),
+            agent,
+            unlisted(),
+        );
         let (_, mut events) = thread.subscribe().unwrap();
         let asked = async |events: &mut broadcast::Receiver<ThreadEvent>| {
             while !matches!(events.recv().await.unwrap(), ThreadEvent::Questioned { .. }) {}
         };
 
-        thread.send("First".to_owned());
+        thread.send("First".to_owned(), SendId::new().unwrap());
         asked(&mut events).await;
         let (request, questions) = (ItemId(1), ItemId(2));
         thread.answer(questions, Answer::Allow);
@@ -1199,7 +1241,7 @@ mod tests {
         thread.reply(questions, 0, Reply::Chose(vec![0]));
         thread.interrupt(ItemId(0));
         while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
-        thread.send("Second".to_owned());
+        thread.send("Second".to_owned(), SendId::new().unwrap());
         asked(&mut events).await;
         thread.interrupt(ItemId(4));
         while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
@@ -1236,8 +1278,8 @@ mod tests {
             let store = Store::open(&directory.0).unwrap();
             let (thread, gate, _) = gated(&store);
             let (_, mut events) = thread.subscribe().unwrap();
-            thread.send("First".to_owned());
-            thread.send("Second".to_owned());
+            thread.send("First".to_owned(), SendId::new().unwrap());
+            thread.send("Second".to_owned(), SendId::new().unwrap());
             let second = waits(&mut events, "Second").await;
 
             gate.notify_one();
@@ -1283,16 +1325,21 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let (dropped, is_dropped) = oneshot::channel();
         let agent = Box::new(Running { dropped: Some(dropped) });
-        let thread = Thread::start(store.create("test", "/", None).unwrap(), store.clone(), agent, unlisted());
+        let thread = Thread::start(
+            store.create("test", "/", None, SendId::new().unwrap()).unwrap(),
+            store.clone(),
+            agent,
+            unlisted(),
+        );
         let (_, mut events) = thread.subscribe().unwrap();
-        thread.send("First".to_owned());
+        thread.send("First".to_owned(), SendId::new().unwrap());
         while !matches!(events.recv().await.unwrap(), ThreadEvent::ItemStarted { kind: ItemKind::ToolCall, .. }) {}
 
         thread.delete(store.clone()).await.unwrap();
         thread.stop().await;
         let mut is_dropped = is_dropped;
         let agent_dropped = is_dropped.try_recv().is_ok();
-        thread.send("After".to_owned());
+        thread.send("After".to_owned(), SendId::new().unwrap());
         thread.interrupt(ItemId(0));
         let after = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
 
@@ -1311,7 +1358,12 @@ mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let (list, mut listed) = broadcast::channel(16);
-        let thread = Thread::start(store.create("test", "/", None).unwrap(), store.clone(), Box::new(Flooding), list);
+        let thread = Thread::start(
+            store.create("test", "/", None, SendId::new().unwrap()).unwrap(),
+            store.clone(),
+            Box::new(Flooding),
+            list,
+        );
         thread.delete(store.clone()).await.unwrap();
         thread.stop().await;
         while listed.try_recv().is_ok() {}
@@ -1371,10 +1423,14 @@ mod tests {
     ) -> (Thread, Arc<tokio::sync::Notify>, Opened, broadcast::Receiver<ThreadEvent>) {
         let (gate, opened) = (Arc::<tokio::sync::Notify>::default(), Opened::default());
         let agent = Overtaken { gate: Arc::clone(&gate), opened: Arc::clone(&opened), began: false };
-        let thread =
-            Thread::start(store.create("test", folder, worktree).unwrap(), store.clone(), Box::new(agent), unlisted());
+        let thread = Thread::start(
+            store.create("test", folder, worktree, SendId::new().unwrap()).unwrap(),
+            store.clone(),
+            Box::new(agent),
+            unlisted(),
+        );
         let (_, events) = thread.subscribe().unwrap();
-        thread.send("First".to_owned());
+        thread.send("First".to_owned(), SendId::new().unwrap());
         while opened.lock().unwrap().is_empty() {
             tokio::task::yield_now().await;
         }
@@ -1478,7 +1534,7 @@ mod tests {
         let stored = failing_thread(&directory, &store, 1, faults.clone());
         let thread = Thread::start(stored, store.clone(), Box::new(agent), unlisted());
         let (_, mut events) = thread.subscribe().unwrap();
-        thread.send("First".to_owned());
+        thread.send("First".to_owned(), SendId::new().unwrap());
         while opened.lock().unwrap().is_empty() {
             tokio::task::yield_now().await;
         }
@@ -1542,7 +1598,7 @@ mod tests {
             let store = Store::open(&directory.0).unwrap();
             let (thread, gate, _, _) = overtaken(&store, "/", worktree).await;
             let id = thread.id();
-            thread.send("Second".to_owned());
+            thread.send("Second".to_owned(), SendId::new().unwrap());
             store.close();
             // Lets the agent's turn end, and with it the thread's hold on the store.
             gate.notify_one();

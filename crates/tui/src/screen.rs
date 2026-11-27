@@ -1285,7 +1285,11 @@ mod tests {
     #[test]
     fn the_bar_shows_a_folder_and_a_title_as_one_printable_line() {
         let mut thread = Thread::new(THREAD, "test", "/home/someone/pro\nject");
-        thread.apply(&ThreadEvent::MessageWaiting { item: ItemId(0), text: "Fix \x1b[31mthe\x1b[0m\ttest".to_owned() });
+        thread.apply(&ThreadEvent::MessageWaiting {
+            item: ItemId(0),
+            text: "Fix \x1b[31mthe\x1b[0m\ttest".to_owned(),
+            send_id: None,
+        });
         let (app, _) = showing(60, 10, thread);
 
         let frame = settled(&app);
@@ -1320,7 +1324,11 @@ mod tests {
     #[test]
     fn the_bar_is_one_row_and_its_state_is_never_run_into() {
         let mut thread = Thread::new(THREAD, "test", "/");
-        thread.apply(&ThreadEvent::MessageWaiting { item: ItemId(0), text: "Fix the flaky test".to_owned() });
+        thread.apply(&ThreadEvent::MessageWaiting {
+            item: ItemId(0),
+            text: "Fix the flaky test".to_owned(),
+            send_id: None,
+        });
         for width in [6, 10, 30, 52, 80] {
             let (app, _) = showing(width, 10, thread.clone());
             app.proxy().send(dropped()).unwrap();
@@ -1456,7 +1464,7 @@ mod tests {
         changed(
             earlier(),
             &[
-                ThreadEvent::MessageWaiting { item: ItemId(2), text: "Asked meanwhile".to_owned() },
+                ThreadEvent::MessageWaiting { item: ItemId(2), text: "Asked meanwhile".to_owned(), send_id: None },
                 ThreadEvent::TurnStarted { message: ItemId(2) },
                 ThreadEvent::ItemStarted {
                     item: ItemId(3),
@@ -1522,7 +1530,7 @@ mod tests {
     /// have been given to, in order.
     fn questioning(questions: Vec<Question>, replies: &[Reply]) -> Thread {
         let mut events = vec![
-            ThreadEvent::MessageWaiting { item: ItemId(2), text: "Pick a date library".to_owned() },
+            ThreadEvent::MessageWaiting { item: ItemId(2), text: "Pick a date library".to_owned(), send_id: None },
             ThreadEvent::TurnStarted { message: ItemId(2) },
             ThreadEvent::Questioned { item: ItemId(3), questions },
         ];
@@ -1644,7 +1652,7 @@ mod tests {
         changed(
             thread,
             &[
-                ThreadEvent::MessageWaiting { item: ItemId(0), text: text.to_owned() },
+                ThreadEvent::MessageWaiting { item: ItemId(0), text: text.to_owned(), send_id: None },
                 ThreadEvent::TurnStarted { message: ItemId(0) },
                 ThreadEvent::ItemStarted { item: ItemId(1), kind: ItemKind::AssistantText, text: "Its answer".into() },
                 ThreadEvent::ItemCompleted { item: ItemId(1) },
@@ -1850,7 +1858,8 @@ mod tests {
         app.proxy().send(DaemonMessage::Opened { thread: earlier() }).unwrap();
         let untaken = settled(&app);
         let (app, _) = asked();
-        let waiting = ThreadEvent::MessageWaiting { item: ItemId(2), text: "Asked as it dropped".to_owned() };
+        let waiting =
+            ThreadEvent::MessageWaiting { item: ItemId(2), text: "Asked as it dropped".to_owned(), send_id: None };
         app.proxy().send(DaemonMessage::Opened { thread: changed(earlier(), &[waiting]) }).unwrap();
         let taken = settled(&app);
 
@@ -1891,7 +1900,11 @@ mod tests {
         let answered = changed(
             earlier(),
             &[
-                ThreadEvent::MessageWaiting { item: ItemId(2), text: "Asked before falling behind".to_owned() },
+                ThreadEvent::MessageWaiting {
+                    item: ItemId(2),
+                    text: "Asked before falling behind".to_owned(),
+                    send_id: None,
+                },
                 ThreadEvent::TurnStarted { message: ItemId(2) },
                 ThreadEvent::ItemStarted { item: ItemId(3), kind: ItemKind::AssistantText, text: "Its answer".into() },
                 ThreadEvent::ItemCompleted { item: ItemId(3) },
@@ -2161,7 +2174,7 @@ mod tests {
         let back = settled(&app);
         app.press("enter");
         app.proxy().send(DaemonMessage::Opened { thread: Thread::new(ThreadId(7), "test", PROJECT) }).unwrap();
-        let hello = ThreadEvent::MessageWaiting { item: ItemId(0), text: "Hello".to_owned() };
+        let hello = ThreadEvent::MessageWaiting { item: ItemId(0), text: "Hello".to_owned(), send_id: None };
         app.proxy().send(DaemonMessage::Event { thread: ThreadId(7), event: hello }).unwrap();
         let started = settled(&app);
 
@@ -2197,7 +2210,7 @@ mod tests {
     fn notes(id: u64) -> Thread {
         let mut thread = Thread::new(ThreadId(id), "test", PROJECT);
         for event in [
-            ThreadEvent::MessageWaiting { item: ItemId(0), text: "Write the notes".to_owned() },
+            ThreadEvent::MessageWaiting { item: ItemId(0), text: "Write the notes".to_owned(), send_id: None },
             ThreadEvent::TurnStarted { message: ItemId(0) },
             ThreadEvent::ItemStarted { item: ItemId(1), kind: ItemKind::ToolCall, text: "Write notes.txt".to_owned() },
             ThreadEvent::Asked {
@@ -2407,7 +2420,7 @@ mod tests {
         let held = settled(&app);
         let sent_starting = sent.borrow().clone();
         app.proxy().send(DaemonMessage::Opened { thread: Thread::new(ThreadId(7), "test", PROJECT) }).unwrap();
-        let hello = ThreadEvent::MessageWaiting { item: ItemId(0), text: "Hello".to_owned() };
+        let hello = ThreadEvent::MessageWaiting { item: ItemId(0), text: "Hello".to_owned(), send_id: None };
         app.proxy().send(DaemonMessage::Event { thread: ThreadId(7), event: hello }).unwrap();
         let started_thread = settled(&app);
         app.press("enter");
@@ -2587,7 +2600,11 @@ mod tests {
         app.proxy().send(DaemonMessage::Opened { thread: notes(4) }).unwrap();
         let first = settled(&app);
         let mut fixing = Thread::new(ThreadId(2), "test", PROJECT);
-        fixing.apply(&ThreadEvent::MessageWaiting { item: ItemId(0), text: "Fix the flaky test".to_owned() });
+        fixing.apply(&ThreadEvent::MessageWaiting {
+            item: ItemId(0),
+            text: "Fix the flaky test".to_owned(),
+            send_id: None,
+        });
         app.proxy().send(DaemonMessage::Opened { thread: fixing }).unwrap();
         let second = settled(&app);
         app.press("ctrl+t");
@@ -2598,7 +2615,11 @@ mod tests {
         app.press("escape");
         app.press("ctrl+t");
         let mut deploying = Thread::new(ThreadId(3), "test", "/srv/site");
-        deploying.apply(&ThreadEvent::MessageWaiting { item: ItemId(0), text: "Deploy the site".to_owned() });
+        deploying.apply(&ThreadEvent::MessageWaiting {
+            item: ItemId(0),
+            text: "Deploy the site".to_owned(),
+            send_id: None,
+        });
         app.proxy().send(DaemonMessage::Opened { thread: deploying }).unwrap();
         let after_going_back = settled(&app);
 
@@ -2671,7 +2692,7 @@ mod tests {
     fn a_title_of_wide_characters_is_cut_to_the_columns_it_takes_and_the_bar_keeps_the_state() {
         let mut thread = Thread::new(THREAD, "test", PROJECT);
         let text = "修复套接字模块里不稳定的测试然后再提交代码".to_owned();
-        thread.apply(&ThreadEvent::MessageWaiting { item: ItemId(0), text });
+        thread.apply(&ThreadEvent::MessageWaiting { item: ItemId(0), text, send_id: None });
         let (app, _) = showing(40, 24, thread);
 
         let frame = settled(&app);

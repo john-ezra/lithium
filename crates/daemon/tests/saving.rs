@@ -5,7 +5,7 @@
 mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
-use nullcode_protocol::{ClientMessage, DaemonMessage, ItemKind, ItemState, Thread, ThreadEvent};
+use nullcode_protocol::{ClientMessage, DaemonMessage, ItemKind, ItemState, SendId, Thread, ThreadEvent};
 use nullcoded::{Agent, Agents, REPLY, Start, TestAgent, Turn, TurnFuture, WakeFuture};
 use std::sync::Arc;
 use std::time::Duration;
@@ -69,7 +69,13 @@ fn a_thread_that_cannot_be_saved_takes_no_new_message_until_it_can_and_then_lose
     let thread = run.block_on(async {
         let (mut client, mut thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
         let file = path.state().join("threads").join(format!("{}.jsonl", thread.id.0));
-        client.send(ClientMessage::Send { thread: thread.id, text: "Saved too late".to_owned() }).await;
+        client
+            .send(ClientMessage::Send {
+                thread: thread.id,
+                text: "Saved too late".to_owned(),
+                send_id: SendId::new().unwrap(),
+            })
+            .await;
         // Once the reply streams, the turn has been written up to its reply, and the rest fails to be.
         loop {
             let Some(DaemonMessage::Event { event, .. }) = client.message().await else { panic!("not an event") };

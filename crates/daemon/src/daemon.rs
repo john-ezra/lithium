@@ -3,12 +3,12 @@ use crate::git::Git;
 use crate::head::Heads;
 use crate::store::Store;
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
-use nullcode_protocol::{NewWorktree, ThreadId, ThreadSummary};
+use nullcode_protocol::{NewWorktree, SendId, ThreadId, ThreadSummary};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
-use tokio::sync::broadcast;
+use tokio::sync::{OnceCell, broadcast};
 
 /// The most changes to the list a client may fall behind by before it is sent the whole list again instead.
 const LIST_BACKLOG: usize = 1024;
@@ -55,8 +55,14 @@ pub(crate) struct Daemon {
     /// Held while a thread joins it and while the list is taken, so that a client that asks for the list is told
     /// of every thread, as it stands or as it joins.
     threads: Mutex<HashMap<ThreadId, Served>>,
+    /// The starts under way, by what their clients named them, each the one place its outcome comes to, so that a
+    /// start sent again while it is under way is answered with that outcome. Taken before `threads`, never after.
+    starting: Mutex<HashMap<SendId, Arc<Starting>>>,
     list: Listing,
 }
+
+/// The outcome of a start, once it has one.
+type Starting = OnceCell<Result<Arc<Thread>, String>>;
 
 /// A thread the daemon serves, and what reads where its folder stands in Git.
 struct Served {
@@ -105,15 +111,41 @@ impl Daemon {
                  content is removed until the daemon starts again: {why}"
             );
         }
-        Ok(Self { agents, store, git, threads: Mutex::new(threads), list })
+        Ok(Self { agents, store, git, threads: Mutex::new(threads), starting: Mutex::default(), list })
     }
 
     /// Starts a thread on the agent registered as `agent`, or on the first registered if `agent` is `None`, working
-    /// in `folder`, or with `worktree` in a new worktree of the repository `folder` is in. The error says, for the
-    /// user, why there is none, and then there is no new worktree or branch either. Must be called inside a Tokio
-    /// runtime.
+    /// in `folder`, or with `worktree` in a new worktree of the repository `folder` is in, unless the start its
+    /// client named `send_id` started one already, or is under way, when it is a start sent again, answered as the
+    /// first is. The error says, for the user, why there is none, and then there is no new worktree or branch
+    /// either, and the start, sent again, is carried out afresh. Must be called inside a Tokio runtime.
     pub(crate) async fn start(
         &self,
+        send_id: SendId,
+        agent: Option<&str>,
+        folder: &str,
+        worktree: Option<&NewWorktree>,
+    ) -> Result<Arc<Thread>, String> {
+        let under_way = {
+            let mut starting = self.starting();
+            let threads = self.lock();
+            if let Some(served) = threads.values().find(|served| served.thread.started_by() == Some(send_id)) {
+                return Ok(served.thread.clone());
+            }
+            starting.entry(send_id).or_default().clone()
+        };
+        let outcome = under_way.get_or_init(|| self.make(send_id, agent, folder, worktree)).await.clone();
+        let mut starting = self.starting();
+        // By now a thread started is among the threads, where a start sent later finds it.
+        if starting.get(&send_id).is_some_and(|other| Arc::ptr_eq(other, &under_way)) {
+            starting.remove(&send_id);
+        }
+        outcome
+    }
+
+    async fn make(
+        &self,
+        send_id: SendId,
         agent: Option<&str>,
         folder: &str,
         worktree: Option<&NewWorktree>,
@@ -138,7 +170,7 @@ impl Daemon {
             None => (folder.clone(), None),
         };
         let kept = path.clone();
-        let created = tokio::task::spawn_blocking(move || store.create(&name, &kept, worktree.as_ref())).await;
+        let created = tokio::task::spawn_blocking(move || store.create(&name, &kept, worktree.as_ref(), send_id)).await;
         let stored = match created.map_err(io::Error::other).flatten() {
             Ok(stored) => stored,
             Err(error) => {
@@ -223,6 +255,11 @@ impl Daemon {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.threads.lock().expect("the thread table is consistent")
     }
+
+    fn starting(&self) -> MutexGuard<'_, HashMap<SendId, Arc<Starting>>> {
+        // Nothing panics while the lock is held, so it is never poisoned.
+        self.starting.lock().expect("the starts under way are consistent")
+    }
 }
 
 /// The folder at the absolute path `folder`, with every link resolved, so that a thread names its folder the same
@@ -278,7 +315,7 @@ mod tests {
                     }
                     taken
                 });
-                let started = runtime.block_on(daemon.start(None, folder, None)).unwrap().id();
+                let started = runtime.block_on(daemon.start(SendId::new().unwrap(), None, folder, None)).unwrap().id();
                 taking.store(false, Ordering::Relaxed);
                 (started, lister.join().unwrap())
             });
@@ -303,7 +340,7 @@ mod tests {
         {
             let store = Store::open(&directory.0).unwrap();
             for agent in ["gone", "test", "gone"] {
-                store.create(agent, "/", None).unwrap();
+                store.create(agent, "/", None, SendId::new().unwrap()).unwrap();
             }
             store.close();
         }
@@ -343,7 +380,8 @@ mod tests {
         let directory = TestDirectory::new();
         let agents = Agents::new().register("quiet", |_, _| -> Box<dyn Agent> { Box::new(Quiet) });
         let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated()).unwrap();
-        let thread = runtime.block_on(daemon.start(None, directory.0.to_str().unwrap(), None)).unwrap();
+        let thread =
+            runtime.block_on(daemon.start(SendId::new().unwrap(), None, directory.0.to_str().unwrap(), None)).unwrap();
         // Each turn changes the thread to working and back to idle, in a window of a few instructions that lists
         // taken over and over, by several clients at once, meet in enough turns.
         const LISTERS: usize = 4;
@@ -363,7 +401,7 @@ mod tests {
                     })
                     .collect();
                 listing.wait();
-                thread.send(format!("message {turn}"));
+                thread.send(format!("message {turn}"), SendId::new().unwrap());
                 let ended = Instant::now() + Duration::from_secs(10);
                 while thread.hold_summary().summary().state != ThreadState::Idle {
                     assert!(Instant::now() < ended, "turn {turn} did not end within ten seconds");
@@ -397,7 +435,9 @@ mod tests {
         for round in 0..500 {
             // A new thread's summaries each differ from the last: untitled and idle, working on its first message,
             // and idle under that message's title.
-            let thread = runtime.block_on(daemon.start(None, directory.0.to_str().unwrap(), None)).unwrap();
+            let thread = runtime
+                .block_on(daemon.start(SendId::new().unwrap(), None, directory.0.to_str().unwrap(), None))
+                .unwrap();
             let title = format!("message {round}");
             let (taking, listing) = (AtomicBool::new(true), Barrier::new(LISTERS + 1));
             let taken: Vec<_> = std::thread::scope(|scope| {
@@ -414,7 +454,7 @@ mod tests {
                     })
                     .collect();
                 listing.wait();
-                thread.send(title.clone());
+                thread.send(title.clone(), SendId::new().unwrap());
                 let ended = Instant::now() + Duration::from_secs(10);
                 while thread.hold_summary().summary().state != ThreadState::Idle {
                     assert!(Instant::now() < ended, "round {round}: the turn did not end within ten seconds");
@@ -450,8 +490,8 @@ mod tests {
         let directory = TestDirectory::new();
         let (header, image) = {
             let store = Store::open(&directory.0).unwrap();
-            let first = store.create("test", "/", None).unwrap();
-            let second = store.create("test", "/", None).unwrap();
+            let first = store.create("test", "/", None, SendId::new().unwrap()).unwrap();
+            let second = store.create("test", "/", None, SendId::new().unwrap()).unwrap();
             let Attachment::Stored { sha256, .. } = store.keep(second.thread.id, "image/png", vec![7; 1000]).unwrap()
             else {
                 panic!("the image was not stored")
@@ -485,7 +525,7 @@ mod tests {
         let directory = TestDirectory::new();
         let image = {
             let store = Store::open(&directory.0).unwrap();
-            let thread = store.create("test", "/", None).unwrap();
+            let thread = store.create("test", "/", None, SendId::new().unwrap()).unwrap();
             let Attachment::Stored { sha256, .. } = store.keep(thread.thread.id, "image/png", vec![7; 1000]).unwrap()
             else {
                 panic!("the image was not stored")
@@ -494,7 +534,7 @@ mod tests {
             drop(thread);
             directory.0.join("content").join(sha256.to_string())
         };
-        let waiting = ThreadEvent::MessageWaiting { item: ItemId(0), text: "First".to_owned() };
+        let waiting = ThreadEvent::MessageWaiting { item: ItemId(0), text: "First".to_owned(), send_id: None };
         let lines = [
             String::from_utf8(nullcode_protocol::encode(&waiting)).unwrap(),
             "{\"type\":\"handed_over\",\"message\":0}\n".to_owned(),

@@ -1,6 +1,6 @@
 use nullcode_protocol::{
     Answer, Attachment, Choice, ClientMessage, ContentHash, DaemonMessage, Head, Hello, Item, ItemId, ItemKind,
-    ItemState, NewWorktree, Question, Questions, Reply, Request, Thread, ThreadEvent, ThreadId, ThreadState,
+    ItemState, NewWorktree, Question, Questions, Reply, Request, SendId, Thread, ThreadEvent, ThreadId, ThreadState,
     ThreadSummary, WaitingMessage, decode, encode,
 };
 use serde::Serialize;
@@ -41,6 +41,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         Question { header: String::new(), text: text.clone(), choices: vec![choice.clone(), choice], several: true },
     ];
     let replies = vec![Reply::Wrote(text.clone()), Reply::Chose(vec![0, 1])];
+    let send_id = SendId::new().unwrap();
 
     let snapshot = Thread {
         id: thread,
@@ -72,9 +73,13 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             }),
             questions: (kind == ItemKind::Question)
                 .then(|| Questions { asked: questions.clone(), replies: replies.clone() }),
+            send_id: (kind == ItemKind::UserMessage).then_some(send_id),
         })
         .collect(),
-        waiting: vec![WaitingMessage { id: ItemId(5), text: text.clone() }],
+        waiting: vec![
+            WaitingMessage { id: ItemId(5), text: text.clone(), send_id: Some(send_id) },
+            WaitingMessage { id: ItemId(6), text: text.clone(), send_id: None },
+        ],
         running_turn: Some(ItemId(0)),
         head: Some(Head::Branch("feat/two-words".to_owned())),
         worktree: true,
@@ -82,16 +87,18 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
 
     round_trip(&Hello::current());
     let folder = snapshot.folder.clone();
-    round_trip(&ClientMessage::Start { agent: Some("test".to_owned()), folder: folder.clone(), worktree: None });
-    round_trip(&ClientMessage::Start { agent: None, folder: folder.clone(), worktree: None });
+    let agent = Some("test".to_owned());
+    round_trip(&ClientMessage::Start { agent, folder: folder.clone(), worktree: None, send_id });
+    round_trip(&ClientMessage::Start { agent: None, folder: folder.clone(), worktree: None, send_id });
     for branch in [None, Some("feat/login".to_owned())] {
         round_trip(&ClientMessage::Start {
             agent: None,
             folder: folder.clone(),
             worktree: Some(NewWorktree { branch }),
+            send_id,
         });
     }
-    round_trip(&ClientMessage::Send { thread, text: text.clone() });
+    round_trip(&ClientMessage::Send { thread, text: text.clone(), send_id });
     round_trip(&ClientMessage::Open { thread });
     round_trip(&ClientMessage::Interrupt { thread, turn: item });
     round_trip(&ClientMessage::Answer { thread, item, answer: Answer::Allow });
@@ -113,7 +120,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&DaemonMessage::Gone { thread });
     round_trip(&DaemonMessage::Snapshot { thread: snapshot });
     for event in [
-        ThreadEvent::MessageWaiting { item, text: text.clone() },
+        ThreadEvent::MessageWaiting { item, text: text.clone(), send_id: Some(send_id) },
+        ThreadEvent::MessageWaiting { item, text: text.clone(), send_id: None },
         ThreadEvent::TurnStarted { message: item },
         ThreadEvent::Woke { item, text: text.clone() },
         ThreadEvent::ItemStarted { item, kind: ItemKind::AssistantText, text: text.clone() },
@@ -163,7 +171,11 @@ fn an_item_that_fails_stands_failed_and_the_others_are_untouched() {
 #[test]
 fn a_waiting_message_joins_the_conversation_when_its_turn_starts_after_the_items_before_it() {
     let mut thread = Thread::new(ThreadId(1), "Test agent", "/");
-    let waiting = |item: u64, text: &str| ThreadEvent::MessageWaiting { item: ItemId(item), text: text.to_owned() };
+    let waiting = |item: u64, text: &str| ThreadEvent::MessageWaiting {
+        item: ItemId(item),
+        text: text.to_owned(),
+        send_id: None,
+    };
     for event in [
         waiting(0, "First"),
         ThreadEvent::TurnStarted { message: ItemId(0) },
@@ -184,7 +196,7 @@ fn a_waiting_message_joins_the_conversation_when_its_turn_starts_after_the_items
     let conversation = |thread: &Thread| -> Vec<(u64, ItemKind, String, ItemState)> {
         thread.items.iter().map(|item| (item.id.0, item.kind, item.text.clone(), item.state)).collect()
     };
-    assert_eq!(while_first_runs.waiting, [WaitingMessage { id: ItemId(1), text: "Second".to_owned() }]);
+    assert_eq!(while_first_runs.waiting, [WaitingMessage { id: ItemId(1), text: "Second".to_owned(), send_id: None }]);
     assert_eq!(while_first_runs.running_turn, Some(ItemId(0)));
     assert_eq!(
         conversation(&thread),
@@ -205,7 +217,7 @@ fn a_turn_the_agent_starts_by_itself_opens_with_its_reason_which_names_it() {
     let woke = ThreadEvent::Woke { item: ItemId(0), text: "A background task finished.".to_owned() };
     for event in [
         woke,
-        ThreadEvent::MessageWaiting { item: ItemId(1), text: "Second".to_owned() },
+        ThreadEvent::MessageWaiting { item: ItemId(1), text: "Second".to_owned(), send_id: None },
         ThreadEvent::ItemStarted { item: ItemId(2), kind: ItemKind::AssistantText, text: "It passed.".to_owned() },
     ] {
         thread.apply(&event);
@@ -219,7 +231,7 @@ fn a_turn_the_agent_starts_by_itself_opens_with_its_reason_which_names_it() {
         thread.items.iter().map(|item| (item.id.0, item.kind, item.text.clone(), item.state)).collect()
     };
     assert_eq!(while_woken.running_turn, Some(ItemId(0)));
-    assert_eq!(while_woken.waiting, [WaitingMessage { id: ItemId(1), text: "Second".to_owned() }]);
+    assert_eq!(while_woken.waiting, [WaitingMessage { id: ItemId(1), text: "Second".to_owned(), send_id: None }]);
     assert_eq!(
         conversation(&thread),
         [
@@ -250,13 +262,58 @@ fn a_content_hash_is_written_as_64_lowercase_hex_digits_and_read_only_in_that_fo
     }
 }
 
+/// An identifier is read only in the one form it is written in, so that no other spelling of it names another message,
+/// and one is made only from the system's randomness, each new: 128 bits, which a thousand made at once never repeat.
+#[test]
+fn a_send_id_is_32_lowercase_hex_digits_each_made_new_and_read_only_in_that_form() {
+    let made: Vec<SendId> = (0..1000).map(|_| SendId::new().unwrap()).collect();
+    let written: Vec<String> = made.iter().map(|id| String::from_utf8(encode(id)).unwrap()).collect();
+
+    let distinct: std::collections::HashSet<&SendId> = made.iter().collect();
+    assert_eq!(distinct.len(), made.len(), "an identifier was made twice");
+    for (id, line) in made.iter().zip(&written) {
+        let digits = line.trim_end().trim_matches('"');
+        assert!(digits.len() == 32 && digits.bytes().all(|digit| matches!(digit, b'0'..=b'9' | b'a'..=b'f')), "{line}");
+        assert_eq!(&decode::<SendId>(line).unwrap(), id);
+    }
+    let digits = written[0].trim_end().trim_matches('"').to_owned();
+    for malformed in [&digits[..31], &format!("{digits}0"), &digits.to_uppercase(), &format!(" {}", &digits[1..])] {
+        assert!(decode::<SendId>(&format!("{malformed:?}")).is_err(), "{malformed:?} was read as an identifier");
+    }
+    assert!(decode::<SendId>("7").is_err(), "a number was read as an identifier");
+}
+
+/// A thread holds a message by the identifier its client sent it with, waiting and once it joins the conversation,
+/// so a client can tell which of its messages a thread took without looking at their text.
+#[test]
+fn a_thread_holds_a_message_by_its_send_id_waiting_and_in_the_conversation() {
+    let (first, second, never) = (SendId::new().unwrap(), SendId::new().unwrap(), SendId::new().unwrap());
+    let mut thread = Thread::new(ThreadId(1), "Test agent", "/");
+    for event in [
+        ThreadEvent::MessageWaiting { item: ItemId(0), text: "Same".to_owned(), send_id: Some(first) },
+        ThreadEvent::MessageWaiting { item: ItemId(1), text: "Same".to_owned(), send_id: Some(second) },
+        ThreadEvent::MessageWaiting { item: ItemId(2), text: "Kept before identifiers".to_owned(), send_id: None },
+    ] {
+        thread.apply(&event);
+    }
+    let waiting = thread.clone();
+    thread.apply(&ThreadEvent::TurnStarted { message: ItemId(0) });
+
+    assert!(waiting.holds(first) && waiting.holds(second) && !waiting.holds(never));
+    assert!(thread.holds(first) && thread.holds(second) && !thread.holds(never));
+    assert_eq!((thread.items[0].text.as_str(), thread.items[0].send_id), ("Same", Some(first)));
+}
+
 /// What a line held may be conversation, and a decode error ends up in a log, so the error keeps only how the line
 /// failed and where.
 #[test]
 fn a_line_that_does_not_decode_is_described_by_how_and_where_it_failed_never_by_what_it_held() {
     for (line, how) in [
         (r#"{"type":"send","thread":1,"text":"MARKER-7Q"#, "cut short at column 43"),
-        (r#"{"type":"send","thread":1,"text":"x"} MARKER-7Q"#, "not JSON at column 39"),
+        (
+            r#"{"type":"send","thread":1,"text":"x","send_id":"0123456789abcdef0123456789abcdef"} MARKER-7Q"#,
+            "not JSON at column 84",
+        ),
         (r#"{"type":"MARKER-7Q"}"#, "not of the expected shape at column 19"),
         (r#"{"type":"send","thread":"MARKER-7Q","text":"x"}"#, "not of the expected shape"),
     ] {

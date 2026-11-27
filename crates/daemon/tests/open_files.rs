@@ -5,7 +5,7 @@
 mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
-use nullcode_protocol::{Attachment, ClientMessage, DaemonMessage, ItemKind, Thread, ThreadId};
+use nullcode_protocol::{Attachment, ClientMessage, DaemonMessage, ItemKind, SendId, Thread, ThreadId};
 use nullcoded::{Adapter, Agents, Claude, REPLY, TestAgent};
 use serde_json::{Value, json};
 use std::fs::File;
@@ -211,7 +211,12 @@ fn running_out_of_descriptors_fails_only_what_needed_one_and_says_why_and_the_da
         }
 
         client
-            .send(ClientMessage::Start { agent: Some("test".to_owned()), folder: temp_folder(), worktree: None })
+            .send(ClientMessage::Start {
+                agent: Some("test".to_owned()),
+                folder: temp_folder(),
+                worktree: None,
+                send_id: SendId::new().unwrap(),
+            })
             .await;
         let refused = match client.message().await {
             Some(DaemonMessage::Refused { reason }) => reason,
@@ -414,7 +419,13 @@ fn a_stop_that_cannot_sync_a_changed_file_says_so_and_ends_failing() {
             client.open(ThreadId(id)).await;
         }
         for id in 2..=threads {
-            client.send(ClientMessage::Send { thread: ThreadId(id), text: "Also".to_owned() }).await;
+            client
+                .send(ClientMessage::Send {
+                    thread: ThreadId(id),
+                    text: "Also".to_owned(),
+                    send_id: SendId::new().unwrap(),
+                })
+                .await;
         }
         let mut completed = 1;
         while completed < threads {

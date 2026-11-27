@@ -1254,9 +1254,9 @@ mod tests {
         let (app, _) = screen();
         let mut thread = Thread::new(THREAD, "test", "/home/someone/project");
         for event in [
-            ThreadEvent::MessageWaiting { item: ItemId(0), text: "Running".to_owned() },
+            ThreadEvent::MessageWaiting { item: ItemId(0), text: "Running".to_owned(), send_id: None },
             ThreadEvent::TurnStarted { message: ItemId(0) },
-            ThreadEvent::MessageWaiting { item: ItemId(1), text: "Next".to_owned() },
+            ThreadEvent::MessageWaiting { item: ItemId(1), text: "Next".to_owned(), send_id: None },
         ] {
             thread.apply(&event);
         }
@@ -1555,7 +1555,11 @@ mod tests {
     fn the_request_that_asks_stays_pinned_while_the_conversation_is_scrolled_away() {
         let mut thread = earlier();
         for id in 2..30 {
-            thread.apply(&ThreadEvent::MessageWaiting { item: ItemId(id), text: format!("Message {id:02}") });
+            thread.apply(&ThreadEvent::MessageWaiting {
+                item: ItemId(id),
+                text: format!("Message {id:02}"),
+                send_id: None,
+            });
             thread.apply(&ThreadEvent::TurnStarted { message: ItemId(id) });
             thread.apply(&ThreadEvent::TurnCompleted);
         }
@@ -2217,9 +2221,9 @@ mod tests {
         };
         let input = |id, text: &str| ThreadEvent::AttachmentAdded { item: ItemId(id), attachment: inline(text) };
         let events = [
-            ThreadEvent::MessageWaiting { item: item(2), text: text("Take notes") },
+            ThreadEvent::MessageWaiting { item: item(2), text: text("Take notes"), send_id: None },
             ThreadEvent::TurnStarted { message: item(2) },
-            ThreadEvent::MessageWaiting { item: item(3), text: text("And then?") },
+            ThreadEvent::MessageWaiting { item: item(3), text: text("And then?"), send_id: None },
             ThreadEvent::ItemStarted { item: item(4), kind: ItemKind::Thinking, text: text("Planning") },
             ThreadEvent::TextAppended { item: item(4), text: text(" the notes.") },
             ThreadEvent::ItemCompleted { item: item(4) },
@@ -2414,7 +2418,7 @@ mod tests {
     fn a_reply_that_failed_before_any_text_takes_no_rows_and_leaves_one_gap() {
         for (text, width) in ["", "\n \n"].into_iter().flat_map(|text| [100, 60, 30].map(|width| (text, width))) {
             let events = [
-                ThreadEvent::MessageWaiting { item: ItemId(2), text: "Ping".to_owned() },
+                ThreadEvent::MessageWaiting { item: ItemId(2), text: "Ping".to_owned(), send_id: None },
                 ThreadEvent::TurnStarted { message: ItemId(2) },
                 ThreadEvent::ItemStarted { item: ItemId(3), kind: ItemKind::AssistantText, text: text.to_owned() },
                 ThreadEvent::ItemFailed { item: ItemId(3) },
@@ -2526,7 +2530,7 @@ mod tests {
     fn a_change_of_width_redraws_only_what_was_cut_to_it_and_only_once() {
         let mut thread = earlier();
         for event in [
-            ThreadEvent::MessageWaiting { item: ItemId(2), text: "Run it".to_owned() },
+            ThreadEvent::MessageWaiting { item: ItemId(2), text: "Run it".to_owned(), send_id: None },
             ThreadEvent::TurnStarted { message: ItemId(2) },
             ThreadEvent::ItemStarted { item: ItemId(3), kind: ItemKind::ToolCall, text: "Bash ls".to_owned() },
             ThreadEvent::AttachmentAdded { item: ItemId(3), attachment: inline("notes.txt") },

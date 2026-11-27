@@ -39,6 +39,7 @@ pub(crate) fn earlier() -> Thread {
                 state: ItemState::Complete,
                 request: None,
                 questions: None,
+                send_id: None,
             },
             Item {
                 id: ItemId(1),
@@ -48,6 +49,7 @@ pub(crate) fn earlier() -> Thread {
                 state: ItemState::Complete,
                 request: None,
                 questions: None,
+                send_id: None,
             },
         ],
         waiting: Vec::new(),
@@ -115,7 +117,7 @@ pub(crate) fn event(event: ThreadEvent) -> DaemonMessage {
 }
 
 pub(crate) fn waiting(id: u64, text: &str) -> DaemonMessage {
-    event(ThreadEvent::MessageWaiting { item: ItemId(id), text: text.to_owned() })
+    event(ThreadEvent::MessageWaiting { item: ItemId(id), text: text.to_owned(), send_id: None })
 }
 
 pub(crate) fn started(id: u64, kind: ItemKind, text: &str) -> DaemonMessage {
