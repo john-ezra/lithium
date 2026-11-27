@@ -1075,7 +1075,9 @@ async fn a_line_that_is_not_utf8_is_passed_over_and_the_turn_goes_on() {
 }
 
 /// A line `agy` had begun to write as the next turn started it wrote before it read that turn's prompt, so it is
-/// dealt with as written between turns, however much of it comes after the turn has started.
+/// dealt with as written between turns, however much of it comes after the turn has started. The turn starts as the
+/// message waits, and opens in the conversation only once `agy` answers, so it is given time to start before the
+/// rest of the line comes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_line_begun_between_turns_and_finished_as_the_next_turn_starts_is_not_that_turns() {
     let go_on = Arc::new(Notify::new());
@@ -1101,7 +1103,8 @@ async fn a_line_begun_between_turns_and_finished_as_the_next_turn_starts_is_not_
 
     client.exchange(&mut thread, "First").await;
     client.send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned() }).await;
-    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Second")).await;
+    client.follow_until(&mut thread, |thread| thread.waiting.iter().any(|message| message.text == "Second")).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     go_on.notify_one();
     client.settle(&mut thread).await;
 
@@ -1201,7 +1204,8 @@ async fn an_agy_missing_from_the_path_fails_the_turn_saying_so() {
 /// answers the first prompt by starting a process that would outlive it, writing its own id, that process's, and its
 /// folder to the file named by its second argument, and replying in part; then `hangs` waits for ever, noting in
 /// the file named with `.asked` that it was asked to end, if it is, `dies` writes to its stderr and exits with
-/// status 3, and `floods` ends the turn well and then writes updates of another session without pause.
+/// status 3, and `floods` ends the turn well and then writes updates of another session without pause until it has
+/// read the next prompt, which it answers with "Two"; a line the flood was cut off in ends there, and is not JSON.
 const STAND_IN: &str = r#"
 MODE=$1 OUT=$2
 exec 2> /dev/null
@@ -1216,7 +1220,12 @@ printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":
 if [ "$MODE" = dies ]; then echo 'agy: MARKER-7Q went wrong' >&2; exit 3; fi
 if [ "$MODE" = floods ]; then
   printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}'
-  exec yes '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"elsewhere","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Flood"}}}}'
+  yes '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"elsewhere","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Flood"}}}}' &
+  FLOOD=$!
+  read -r _
+  kill $FLOOD; wait $FLOOD
+  printf '\n%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Two"}}}}'
+  printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
 fi
 while :; do sleep 1; done
 "#;
@@ -1351,7 +1360,7 @@ fn what_agy_writes_to_its_stderr_never_reaches_the_daemons_log_which_says_agy_wr
     assert_eq!(stderr.matches(noted).count(), 1, "the log does not say so once:\n{stderr}");
 }
 
-/// However fast `agy` writes between turns, through a real pipe, the next message's turn starts.
+/// However fast `agy` writes between turns, through a real pipe, the next message is answered by its own turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_is_answered_while_agy_writes_without_pause_between_turns() {
     let path = SocketPath::new();
@@ -1364,6 +1373,12 @@ async fn a_message_is_answered_while_agy_writes_without_pause_between_turns() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     client.send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned() }).await;
-    let started = |thread: &Thread| thread.items.iter().any(|item| item.kind == UserMessage && item.text == "Second");
-    client.follow_until(&mut thread, started).await;
+    let answered = |thread: &Thread| {
+        let sent = thread.items.iter().any(|item| item.kind == UserMessage && item.text == "Second");
+        sent && thread.running_turn.is_none() && thread.waiting.is_empty()
+    };
+    let answering = client.follow_until(&mut thread, answered);
+    tokio::time::timeout(Duration::from_secs(10), answering).await.expect("the message was never answered");
+
+    assert_eq!(conversation(&thread)[2..], [(UserMessage, "Second", false), (AssistantText, "Two", false)]);
 }

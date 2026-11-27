@@ -6,11 +6,12 @@
 //! its folder or in a new Git worktree the daemon makes for it, and a [`ClientMessage::Open`] for one the daemon
 //! already has, and the daemon answers either with the thread as [`DaemonMessage::Opened`], then a
 //! [`DaemonMessage::Event`] for each change to it; applying those events in order with [`Thread::apply`] keeps a
-//! copy of the thread equal to the daemon's. A message the user sends waits in
-//! [`Thread::waiting`] until the turns before it complete, and joins the conversation when its own turn starts, so
-//! every client sees it from the moment it is sent. An agent may also start a turn by itself, with no message to
-//! answer, as when a background task of its own finishes: that turn opens with the agent's reason for it,
-//! [`ThreadEvent::Woke`], and the messages sent while it runs wait behind it as behind any turn. Each turn is named by
+//! copy of the thread equal to the daemon's. A message the user sends waits in [`Thread::waiting`] until the turns
+//! before it complete and its agent takes it up, and joins the conversation when its own turn starts then, so every
+//! client sees it from the moment it is sent. An agent may also start a turn by itself, with no message to answer,
+//! as when a background task of its own finishes, even as it is being given a message: that turn opens with the
+//! agent's reason for it, [`ThreadEvent::Woke`], and the messages sent while it runs wait behind it as behind any
+//! turn. Each turn is named by
 //! the item that opened it, the user's message or the agent's reason, in [`Thread::running_turn`] and in a
 //! [`ClientMessage::Interrupt`]. An agent's request for the user's permission is an item too, a
 //! [`ItemKind::PermissionRequest`] that any client may answer with a [`ClientMessage::Answer`], and so are the
@@ -51,7 +52,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,8 +101,10 @@ pub enum ClientMessage {
     /// that turn is running when the daemon receives the interrupt: its agent is asked to stop, the permission
     /// requests still open end unanswered at once, as does any it asks after, and the turn ends as interrupted,
     /// keeping what it had done, with a [`ItemKind::Interruption`] that says so. The messages that wait are then
-    /// answered in order. An interrupt of a turn that is not running then, one that has ended or has yet to start,
-    /// changes nothing, then or later.
+    /// answered in order. A message's turn is running too while the daemon is giving the message to its agent, before
+    /// the agent has taken it up, when the message still waits, first in [`Thread::waiting`], and no turn runs. An
+    /// interrupt of a turn that is not running then, one that has ended or has yet to start, changes nothing, then or
+    /// later.
     Interrupt { thread: ThreadId, turn: ItemId },
     /// Answers the agent's [`ItemKind::PermissionRequest`] `item`, if it is still open when the daemon receives the
     /// answer: the answer reaches the agent and every client, as [`ThreadEvent::Answered`]. An answer to a request
@@ -236,7 +239,8 @@ pub enum ThreadEvent {
         item: ItemId,
         text: String,
     },
-    /// The turn that answers the waiting message `message` starts, and the message joins the conversation.
+    /// The turn that answers the waiting message `message` starts, as its agent takes the message up, and the message
+    /// joins the conversation.
     TurnStarted {
         message: ItemId,
     },

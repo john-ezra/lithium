@@ -519,7 +519,7 @@ impl Screen {
                 let (folder, agent) = (thread.folder.clone(), thread.agent.clone());
                 let (title, branch) =
                     (thread.title().into_owned(), branch_shown(app, thread.head.as_ref(), thread.worktree));
-                (title, folder, branch, agent, state, thread.running_turn.is_some(), conversation.enter_allows())
+                (title, folder, branch, agent, state, conversation.interrupts(), conversation.enter_allows())
             }
             Shown::New(New { agent, folder, stage }) => {
                 let state = if matches!(stage, Stage::Starting(_)) { "starting" } else { "idle" };

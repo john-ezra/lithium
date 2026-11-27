@@ -21,6 +21,11 @@ pub trait Agent: Send + 'static {
     /// agent panics, in this call or in the future, ends with the reason shown in the conversation, and the agent is
     /// given the next turn as usual.
     ///
+    /// A turn that answers the user's message opens in the conversation only once the agent takes the message up.
+    /// An agent that gives the message to a program of its own says when it hands it over, with
+    /// [`Turn::handing_over`], and when the program takes it up, with [`Turn::taken_up`]; until then the message
+    /// shows as waiting. Reporting anything of the turn, asking the user, or ending the turn takes it up too.
+    ///
     /// The agent may ask the user's permission with [`Turn::ask`], or ask the user questions with
     /// [`Turn::ask_questions`], and the user's answer or replies come from [`Turn::from_user`]. The user may interrupt
     /// the turn, which `from_user` also reports, and the agent should then stop soon. However the future ends after
@@ -58,6 +63,15 @@ pub type Constructor = Box<dyn Fn(&Path, Option<String>) -> Box<dyn Agent> + Sen
 /// Why a turn ended in failure, in words for the user.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnFailed(pub String);
+
+/// How a turn fails whose message is not given to the agent because the thread's file cannot be written, as `reason`
+/// says: a message the file did not hear of being given would be given again by a daemon that comes back.
+pub(crate) fn unsaved(reason: &str) -> TurnFailed {
+    TurnFailed(format!(
+        "This conversation cannot be saved, so the message was not sent to the agent: {reason}. Messages are answered \
+         again once it can be saved."
+    ))
+}
 
 /// Runs `agent`'s turn, and fails it if the agent panics, whether in the call that starts the turn or in the turn.
 pub(crate) async fn run_turn(agent: &mut dyn Agent, start: Start<'_>, turn: &mut Turn) -> Result<(), TurnFailed> {
@@ -104,6 +118,10 @@ pub struct Turn {
     record: Arc<Record>,
     store: Store,
     from_user: mpsc::UnboundedReceiver<FromUser>,
+    /// The item that opened the turn.
+    opening: ItemId,
+    /// Whether the turn was set aside, as [`Self::woke_first`] says.
+    set_aside: bool,
 }
 
 /// What the user did that the agent of a running turn must act on.
@@ -159,14 +177,45 @@ impl Turn {
     /// no longer be written, as once the store has closed: a turn the file never heard of would give the agent a
     /// message that is still waiting once the daemon comes back, and could not be told of then.
     pub(crate) fn begin(record: Arc<Record>, store: Store, opening: &Opening) -> Option<(Self, oneshot::Receiver<()>)> {
-        let (from_user, interrupted) = record.begin_turn(opening)?;
-        Some((Self { record, store, from_user }, interrupted))
+        let (opening, from_user, interrupted) = record.begin_turn(opening)?;
+        Some((Self { record, store, from_user, opening, set_aside: false }, interrupted))
     }
 
     /// The turn a daemon that stopped left running in the thread, if there is one.
     pub(crate) fn left_running(record: Arc<Record>, store: Store) -> Option<Self> {
-        record.running_turn()?;
-        Some(Self { record, store, from_user: mpsc::unbounded_channel().1 })
+        let opening = record.running_turn()?;
+        Some(Self { record, store, from_user: mpsc::unbounded_channel().1, opening, set_aside: false })
+    }
+
+    /// Records that the agent is about to give the message the turn answers to a program of its own, which it may do
+    /// only once this returns: a daemon that stops before the agent takes the message up then never gives it again,
+    /// and says that it does not know whether the agent took it. The error says why the message must not be given,
+    /// as when the thread's file cannot be written. For a turn that answers no message, or one already taken up, it
+    /// records nothing.
+    pub fn handing_over(&mut self) -> Result<(), TurnFailed> {
+        self.record.hand_over().map_err(|reason| unsaved(&reason))
+    }
+
+    /// The agent has taken up the message the turn answers, as its program says: the turn opens in the conversation,
+    /// and the message joins it. Does nothing for a turn already open.
+    pub fn taken_up(&mut self) {
+        self.record.take_up();
+    }
+
+    /// The agent's program began a turn by itself after it was handed the message and before it took the message up,
+    /// as one that wakes between turns does. Unless the user has interrupted this turn, or the message has been
+    /// taken up, the turn is set aside, and this returns true: nothing of it reaches the conversation, the message
+    /// still waits, the thread asks [`Agent::wake`] for the turn the program began, and after that turn gives the
+    /// message to [`Agent::run_turn`] again, when the agent must not hand it over a second time. The agent's future
+    /// should then end at once. Otherwise this returns false, and the turn goes on as the message's.
+    pub fn woke_first(&mut self) -> bool {
+        self.set_aside = self.record.set_aside();
+        self.set_aside
+    }
+
+    /// Whether the turn was set aside, as [`Self::woke_first`] says, so that it ends without a trace.
+    pub(crate) fn is_set_aside(&self) -> bool {
+        self.set_aside
     }
 
     /// The next thing the user does that the agent must act on: an interrupt of this turn, or an answer to one of
@@ -200,6 +249,7 @@ impl Turn {
             })),
             None => None,
         };
+        self.record.take_up();
         OpenItem(self.record.ask(text.to_owned(), call.map(OpenItem::id), deliberate, input))
     }
 
@@ -208,6 +258,7 @@ impl Turn {
     /// needs the replies, or when the turn ends without them. Questions asked after the user interrupted the turn are
     /// never replied to, and end at once.
     pub fn ask_questions(&mut self, questions: Vec<Question>) -> OpenItem {
+        self.record.take_up();
         OpenItem(self.record.ask_questions(questions))
     }
 
@@ -218,11 +269,12 @@ impl Turn {
 
     /// The item that opened the turn: the user's message it answers, or the agent's reason for starting it.
     pub fn opening(&self) -> ItemId {
-        self.record.running_turn().expect("a turn is running for as long as its agent holds it")
+        self.opening
     }
 
     /// Starts an item that holds `text` so far.
     pub fn start_item(&mut self, kind: ItemKind, text: &str) -> OpenItem {
+        self.record.take_up();
         let text = text.to_owned();
         OpenItem(self.record.start(|item| ThreadEvent::ItemStarted { item, kind, text }))
     }
@@ -267,6 +319,7 @@ impl Turn {
     /// or was interrupted fail with it, since they never finished, as do requests and questions no one answered; an
     /// item of its own then says why the turn ended.
     pub(crate) fn finish(self, ending: Ending) {
+        self.record.take_up();
         let why = match ending {
             Ending::Completed => None,
             Ending::Failed(TurnFailed(reason)) => Some((ItemKind::Failure, reason)),
