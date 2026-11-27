@@ -3,7 +3,7 @@
 //! what each SDK message means for the conversation.
 
 mod adapter;
-mod group;
+pub(crate) mod group;
 mod translate;
 
 pub use adapter::Adapter;
