@@ -406,7 +406,7 @@ fn a_thread_reopened_after_the_daemon_stops_resumes_its_codex_conversation() {
     assert_eq!(given.lock().unwrap()[1], launch(Some(conversation), [turn_start(3, conversation, &prompts[1])]));
 }
 
-/// Interrupted as its turn begins, once it has been sent the message, Codex ends the turn as interrupted, which the
+/// Interrupted as its turn begins, once it has named the turn, Codex ends the turn as interrupted, which the
 /// conversation says the user did.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_turn_the_user_interrupts_ends_as_interrupted() {
@@ -418,9 +418,7 @@ async fn a_recorded_turn_the_user_interrupts_ends_as_interrupted() {
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
     client.send(ClientMessage::Send { thread: thread.id, text: prompt.clone() }).await;
-    let sent = || given.lock().unwrap().iter().flatten().any(|line: &Value| line["method"] == "turn/start");
-    client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
-    until("Codex was sent the message", sent).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == UserMessage)).await;
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
 
