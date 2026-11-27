@@ -549,17 +549,25 @@ async fn a_filter_named_in_the_settings_while_git_read_them_never_runs() {
 }
 
 /// A file is told by its own name whatever it holds: a quote, a tab, a line break, or bytes that are not UTF-8, which
-/// are shown as UTF-8 shows what it cannot read; and its contents are the ones Git gave for that name.
+/// are shown as UTF-8 shows what it cannot read; and its contents are the ones Git gave for that name. A file system
+/// that holds names only in UTF-8, as macOS's does, refuses the name that is not, and the others are told apart there.
 #[tokio::test]
 async fn files_with_any_name_are_told_apart_and_shown_with_their_own_contents() {
     let path = SocketPath::new();
     start_daemon(&path, agents());
     let project = repository(&path, "project");
-    let names: [&[u8]; 4] = [b"we\"ird\tna b", b"line\nbreak", b"caf\xe9.txt", b"back\\slash"];
     let name = |bytes: &[u8]| project.join(std::ffi::OsStr::from_bytes(bytes));
-    for (number, bytes) in names.iter().enumerate() {
-        std::fs::write(name(bytes), format!("{number} before\n")).unwrap();
+    let mut names: Vec<&[u8]> = Vec::new();
+    for bytes in [&b"we\"ird\tna b"[..], b"line\nbreak", b"caf\xe9.txt", b"back\\slash"] {
+        match std::fs::write(name(bytes), format!("{} before\n", names.len())) {
+            Ok(()) => names.push(bytes),
+            Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {
+                eprintln!("not told: this file system holds no file named {bytes:?}: {error}");
+            }
+            Err(error) => panic!("{bytes:?} could not be made: {error}"),
+        }
     }
+    assert!(names.len() >= 3, "only {} names were made", names.len());
     git(&project, &["add", "."]);
     git(&project, &["commit", "--quiet", "--message", "Names"]);
     let mut client = Client::join(&path.0).await;
