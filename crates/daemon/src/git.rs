@@ -2,8 +2,8 @@
 //! thread. It is found on the daemon's `PATH` and runs as the user's own tool would: in the daemon's environment, but
 //! for the variables that would name another repository than the folder's, with its arguments passed as a list and
 //! never through a shell. Settings given to Git in that environment are the user's own, as his settings file is, and
-//! are kept, whatever a `git` is run for. What `git` prints is content: it reaches the user in a refusal and nowhere else, never the
-//! daemon's log.
+//! are kept, whatever a `git` is run for. What `git` prints is content: it reaches the user in a refusal and nowhere
+//! else, never the daemon's log.
 //!
 //! What Git may do for Null Code:
 //!
@@ -28,8 +28,8 @@
 //! - It starts nothing to go on in the background: no fsmonitor and no maintenance. Whatever is left in its session
 //!   when it ends, as of a hook's, is ended as an adapter's process group is, and so is everything in it when the
 //!   daemon stops, which then takes away whatever a start it cut off had made. A `git` is done once its session has
-//!   ended, with what it wrote by then, whatever still holds its output open, as a program it started that left the
-//!   session.
+//!   ended, or been given up on, with what it wrote by then, whatever still holds its output open, as a program it
+//!   started that left the session, or one that outlived being killed.
 //! - Making a worktree is a checkout, which runs the hooks and filters the user or the repository set up for one, as
 //!   the user's own `git worktree add` does; only that does.
 //! - A start that does not finish takes away what it made, and only that, as it knew it before Git ran: the folder
@@ -610,11 +610,11 @@ impl Git {
     }
 
     /// `git`, as [`command`](Self::command) makes it, given `settings` of the caller's own besides, each a name and a
-    /// value, which outrank every other of the same name but the daemon's own [`SETTINGS`], and leave all others as
-    /// they are, the user's given in the environment among them. Each is given on the command line, which is read
-    /// after every other way Git takes settings, with its value in the environment, so that its name may hold `=`, as
-    /// a filter's may. A caller that sets `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS` itself drops the user's
-    /// settings given there, and is outranked by those it does not drop.
+    /// value, which outrank every other of the same name but the daemon's own, and leave all others as they are, the
+    /// user's given in the environment among them. Each is given on the command line, which Git reads after every
+    /// other way it takes settings, with its value in the environment, so that its name may hold `=`, as a filter's
+    /// may. A caller that set `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS` itself would drop the user's settings given
+    /// there, and be outranked by those it did not drop.
     fn command_given(
         &self,
         folder: &Path,
@@ -917,9 +917,9 @@ mod tests {
     /// the user asked for is told nothing of what it may reach, which is the user's to say. A read, and finding what a
     /// worktree is to be made from, are also told to run no hook and no pager and to take no optional lock, and taking
     /// away what a start made to run no hook. Of the daemon's environment each is given all but the variables that
-    /// name a repository or say how to read a pathspec: nothing else is taken out, so the user's own settings for Git, such as who they are, the
-    /// transports they allow it, settings given in the environment, or a trace, are kept, but for those the daemon
-    /// replaces.
+    /// name a repository or say how to read a pathspec: nothing else is taken out, so the user's own settings for Git,
+    /// such as who they are, the transports they allow it, settings given in the environment, or a trace, are kept,
+    /// but for those the daemon replaces.
     #[test]
     fn git_never_asks_or_starts_anything_a_read_runs_nothing_and_only_a_making_may_reach_a_remote() {
         let all = ["-c", "core.fsmonitor=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0"];
@@ -1015,12 +1015,14 @@ mod tests {
         let folder = std::fs::canonicalize(&directory.0).unwrap();
         let (held, holds) = (folder.join("held"), folder.join("holds.sh"));
         // The program leaves the group, says so once it has, and ends once the test's folder is gone.
-        let leaves = r#"setpgrp(0, 0) or die; open(my $held, ">", $ARGV[0]) or die; print $held $$; close $held; sleep 1 while -d $ARGV[1]"#;
+        let leaves = concat!(
+            r#"setpgrp(0, 0) or die; open(my $held, ">", $ARGV[0]) or die; print $held $$; close $held; "#,
+            "sleep 1 while -d $ARGV[1]"
+        );
+        let (held_name, folder_name) = (held.display(), folder.display());
         let script = format!(
-            "#!/bin/sh\nperl -e '{leaves}' '{}' '{}' &\nwhile [ ! -s '{}' ]; do sleep 0.01; done\necho said; echo also >&2\n",
-            held.display(),
-            folder.display(),
-            held.display()
+            "#!/bin/sh\nperl -e '{leaves}' '{held_name}' '{folder_name}' &\n\
+             while [ ! -s '{held_name}' ]; do sleep 0.01; done\necho said; echo also >&2\n"
         );
         std::fs::write(&holds, script).unwrap();
         std::fs::set_permissions(&holds, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
