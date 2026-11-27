@@ -2741,7 +2741,8 @@ mod tests {
     }
 
     /// Ctrl+g chooses to start the new thread in a new worktree of its folder's repository, on a branch whose name the
-    /// user types, tab or enter going on to the message, which starts the thread there.
+    /// user types, tab or enter going on to the message, which starts the thread there. Until the daemon answers, which
+    /// may wait on Git fetching what the worktree needs, the thread shows starting, in the worktree it asked for.
     #[test]
     fn ctrl_g_starts_the_new_thread_in_a_new_worktree_on_the_branch_typed() {
         let (app, sent) = new_thread(Some("test"), PROJECT);
@@ -2754,7 +2755,10 @@ mod tests {
         app.type_text("Hello");
         let typing = settled(&app);
         app.press("enter");
+        let starting = settled(&app);
 
+        assert_eq!(rows(&starting)[0], "new thread · ~/project · test starting", "{starting}");
+        assert_eq!(choice(&starting), "in a new worktree on branch feat/login", "{starting}");
         assert!(!folder_itself.contains("worktree on"), "{folder_itself}");
         assert!(keys(&folder_itself).contains("ctrl+g worktree"), "{folder_itself}");
         assert_eq!(choice(&chosen), "in a new worktree on branch named by the daemon", "{chosen}");
