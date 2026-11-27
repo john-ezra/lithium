@@ -421,9 +421,9 @@ const UNREAD_ANSWER: &str = "Codex wrote something Null Code cannot read before 
 /// a kind Null Code does not answer is refused at once.
 ///
 /// Codex owes the answer to `turn/start` at once, and the turn cannot go on without it, so until it comes, a line
-/// Null Code cannot read, which may have been it, ends the turn, unless Codex had begun it before it was sent the
-/// request, as does no answer by the time it is due, and an interrupt, which has no turn to name to Codex, ends the
-/// turn at once. The app-server, which may have begun the turn, is dropped with it.
+/// Null Code cannot read, which may have been it, ends the turn, unless Codex had begun it before the request had been
+/// written to it whole, as does no answer by the time it is due, and an interrupt, which has no turn to name to Codex,
+/// ends the turn at once. The app-server, which may have begun the turn, is dropped with it.
 struct Following<'t> {
     server: Server,
     turn: &'t mut Turn,

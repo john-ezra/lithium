@@ -12,7 +12,7 @@ use std::convert::Infallible;
 use std::io;
 use std::pin::pin;
 use std::process::{ExitStatus, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -40,15 +40,16 @@ pub(crate) const ANSWER_WITHIN: Duration = Duration::from_secs(60);
 pub(crate) struct Owed {
     /// When the answer is due, after which it will not come.
     due: Instant,
-    /// How much of the output had arrived, in bytes from its start, when the program was sent the request. A line that
-    /// began before then was begun before the program was asked, and so is not the answer.
-    arrived: u64,
+    /// How much of the output had arrived, in bytes from its start, when the request's last byte was written to the
+    /// program, set by the writer then. No program can answer a request it has not been given whole, so a line that
+    /// began before then is not the answer, and while this is unset, no line read so far is.
+    given: Arc<OnceLock<u64>>,
 }
 
 /// What an adapter wrote next, as [`Adapter::awaiting`] reads it.
 pub(crate) enum Awaited {
     /// A line, and whether it may hold an answer owed: not when none is, nor when the program had begun the line
-    /// before it was asked.
+    /// before it had been given the request whole.
     Line { line: String, may_answer: bool },
     /// A line that is not UTF-8, which may have held the answer owed.
     Unreadable,
@@ -144,11 +145,37 @@ struct Input {
     unflushed: bool,
     /// Whether writing failed, as it does once the adapter has stopped reading, after which nothing is written.
     broken: bool,
+    /// How much has been written, in bytes from the start.
+    written: u64,
+    /// The marks of requests not yet written whole, each with how much will have been written once it is, in order.
+    marks: VecDeque<(u64, Arc<OnceLock<u64>>)>,
 }
 
 impl Input {
     fn new(pipe: impl AsyncWrite + Send + Unpin + 'static) -> Self {
-        Self { pipe: Box::new(pipe), unsent: Vec::new(), unflushed: false, broken: false }
+        Self {
+            pipe: Box::new(pipe),
+            unsent: Vec::new(),
+            unflushed: false,
+            broken: false,
+            written: 0,
+            marks: VecDeque::new(),
+        }
+    }
+
+    /// A mark for what has been sent, which [`given`](Self::given) sets once all of it has been written.
+    fn mark(&mut self) -> Arc<OnceLock<u64>> {
+        let mark = Arc::default();
+        self.marks.push_back((self.written + self.unsent.len() as u64, Arc::clone(&mark)));
+        mark
+    }
+
+    /// Sets to `arrived` the mark of each request that has now been written whole.
+    fn given(&mut self, arrived: u64) {
+        while self.marks.front().is_some_and(|&(whole, _)| whole <= self.written) {
+            let (_, mark) = self.marks.pop_front().expect("there is a first mark");
+            let _ = mark.set(arrived);
+        }
     }
 
     /// Writes some of what has been sent, or flushes what was written, and returns; or, with nothing to do, never
@@ -164,6 +191,7 @@ impl Input {
                 Ok(0) => Err(io::ErrorKind::WriteZero.into()),
                 Ok(written) => {
                     self.unsent.drain(..written);
+                    self.written += written as u64;
                     self.unflushed = true;
                     Ok(())
                 }
@@ -356,16 +384,25 @@ impl Adapter {
             if self.input.broken || self.process.as_ref().is_some_and(Process::has_exited) {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
-            tokio::select! {
-                line = self.output.next_line(self.named) => match line? {
-                    Some(Cut { at, text: Some(line) }) => self.unread.push_back((at, line)),
-                    Some(Cut { text: None, .. }) => {}
-                    None => return Err(io::ErrorKind::UnexpectedEof.into()),
-                },
-                () = self.input.write_some() => {}
-                () = ending(&mut self.process) => {}
+            match self.step().await.transpose()? {
+                Some(Some(Cut { at, text: Some(line) })) => self.unread.push_back((at, line)),
+                Some(Some(Cut { text: None, .. })) | None => {}
+                Some(None) => return Err(io::ErrorKind::UnexpectedEof.into()),
             }
         }
+    }
+
+    /// Reads the next line while writing some of what was sent, or noting that the adapter has ended, and returns the
+    /// line, or `None` if what came first was not one. Bytes of what was sent are written only here, so a request is
+    /// known to have been given whole the moment its last byte is written, and its mark is set then, to how much of
+    /// the output had arrived by that moment. Dropped before it returns, it has lost nothing.
+    async fn step(&mut self) -> Option<io::Result<Option<Cut>>> {
+        tokio::select! {
+            line = self.output.next_line(self.named) => return Some(line),
+            () = self.input.write_some() => self.input.given(self.output.arrived()),
+            () = ending(&mut self.process) => {}
+        }
+        None
     }
 
     /// The next line the adapter wrote, or `None` once its output has ended, in the middle of a line or not, or once it
@@ -409,28 +446,26 @@ impl Adapter {
                 return tokio::time::timeout_at(ended.reading_until, reading).await.unwrap_or(Ok(None));
             }
             // What it writes is still read while it ends, and what it is sent is written while it is read.
-            tokio::select! {
-                line = self.output.next_line(self.named) => return line,
-                () = self.input.write_some() => {}
-                () = ending(&mut self.process) => {}
+            if let Some(line) = self.step().await {
+                return line;
             }
         }
     }
 
     /// Sends `request`, to which the program owes an answer at once, and returns the answer owed: due within
-    /// [`ANSWER_WITHIN`], and in none of the lines the program had begun to write by then, as far as the daemon has
-    /// received them, whichever way such a line is read. A line still in the pipe, unreceived, cannot be told from one
-    /// written after the request.
+    /// [`ANSWER_WITHIN`], and in none of the lines the program had begun to write by the time the request's last byte
+    /// was written to it, as far as the daemon had received them then, whichever way such a line is read. What was
+    /// still in the pipe, unreceived, at that moment cannot be told from what was written after it.
     pub(crate) async fn ask(&mut self, request: &Value) -> Owed {
         // Whatever has arrived is taken in first, so that it is known to have come before the request.
         let _ = self.written().await;
-        let arrived = self.output.arrived();
         self.send(request);
-        Owed { due: Instant::now() + ANSWER_WITHIN, arrived }
+        Owed { due: Instant::now() + ANSWER_WITHIN, given: self.input.mark() }
     }
 
     /// The next line the adapter writes. While it owes the daemon an answer, `owed`, a line that is not UTF-8 may
-    /// have held the answer, and so is [`Awaited::Unreadable`], unless the adapter had begun it before it was asked,
+    /// have held the answer, and so is [`Awaited::Unreadable`], unless the adapter had begun it before it was given
+    /// the request whole,
     /// and nothing by the time the answer is due is [`Awaited::Late`]; otherwise such a line is passed over, as
     /// [`line`](Self::line) passes it. Dropped before it returns, it has lost nothing.
     pub(crate) async fn awaiting(&mut self, owed: Option<&mut Owed>) -> Awaited {
@@ -451,7 +486,7 @@ impl Adapter {
             };
             match cut {
                 Ok(Some(Cut { at, text })) => {
-                    let may_answer = at >= owed.arrived;
+                    let may_answer = owed.given.get().is_some_and(|&given| at >= given);
                     match text {
                         Some(line) => return Awaited::Line { line, may_answer },
                         None if may_answer => return Awaited::Unreadable,
@@ -824,8 +859,8 @@ pub(crate) mod tests {
     }
 
     /// While an answer is owed, a line that is not UTF-8 may have been it, unless the adapter had begun it before it was
-    /// asked, and nothing by the time it is due is no answer, though a line is ready after then; while none is owed,
-    /// such a line is passed over, and the adapter is read for as long as it writes nothing.
+    /// given the request whole, and nothing by the time it is due is no answer, though a line is ready after then;
+    /// while none is owed, such a line is passed over, and the adapter is read for as long as it writes nothing.
     #[tokio::test(start_paused = true)]
     async fn a_line_that_is_not_utf8_or_none_at_all_is_no_answer_only_while_one_is_owed() {
         let (daemon_input, _input) = tokio::io::duplex(1 << 16);
@@ -835,6 +870,7 @@ pub(crate) mod tests {
 
         output.write_all(b"earlier\n\xfd\nbegun \xc3").await.unwrap();
         let mut owed = adapter.ask(&request).await;
+        adapter.write_out().await.unwrap();
         output.write_all(b" and ended\n\xff\none\n").await.unwrap();
         let earlier = adapter.awaiting(Some(&mut owed)).await;
         let unreadable = adapter.awaiting(Some(&mut owed)).await;
@@ -894,6 +930,39 @@ pub(crate) mod tests {
         assert!(matches!(answer, Awaited::Unreadable), "the line in place of the answer was passed over");
     }
 
+    /// No program can answer a request it has not been given whole, so a line it begins before the request's last byte
+    /// has been written to it is not the answer either, though it began after the ask: here one that is not UTF-8,
+    /// written by a program that has read only the start of a request longer than the pipe holds.
+    #[tokio::test(start_paused = true)]
+    async fn a_line_begun_before_the_request_was_written_whole_is_not_the_answer() {
+        let (daemon_input, mut input) = tokio::io::duplex(64);
+        let (mut output, daemon_output) = tokio::io::duplex(1 << 16);
+        let mut adapter = Adapter::from_pipes(daemon_input, daemon_output, "a test's adapter");
+        let request = json!({"id": 0, "method": "ask", "params": "x".repeat(128 << 10)});
+
+        let mut owed = adapter.ask(&request).await;
+        // Never awaited: a daemon that takes the first line for the answer stops writing, and the program waits on.
+        let _program = tokio::spawn(async move {
+            let mut taken = vec![0; 64];
+            let read = input.read(&mut taken).await.unwrap();
+            taken.truncate(read);
+            output.write_all(b"\xff\n").await.unwrap();
+            while !taken.ends_with(b"\n") {
+                let mut chunk = [0; 4096];
+                let read = input.read(&mut chunk).await.unwrap();
+                taken.extend_from_slice(&chunk[..read]);
+            }
+            output.write_all(b"{\"id\":0,\"result\":{}}\n").await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let answer = adapter.awaiting(Some(&mut owed)).await;
+
+        assert!(
+            matches!(&answer, Awaited::Line { line, may_answer: true } if line == r#"{"id":0,"result":{}}"#),
+            "a line begun before the request was whole was taken for the answer"
+        );
+    }
+
     /// A line begun before the ask that another reader takes before the answer is awaited, as in reading the next
     /// line, is used up by that reader, and the line after it may be the answer.
     #[tokio::test(start_paused = true)]
@@ -904,6 +973,7 @@ pub(crate) mod tests {
 
         output.write_all(b"earl").await.unwrap();
         let mut owed = adapter.ask(&json!({"id": 0, "method": "ask"})).await;
+        adapter.write_out().await.unwrap();
         output.write_all(b"ier\nnot json\n").await.unwrap();
         let earlier = adapter.line().await.unwrap();
         let answer = adapter.awaiting(Some(&mut owed)).await;
