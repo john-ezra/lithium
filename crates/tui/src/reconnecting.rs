@@ -526,8 +526,8 @@ fn runs_a_terminal(daemon: &Daemon, places: &Places, thread: ThreadId) -> bool {
 }
 
 /// A daemon that restarts while the link to a thread's terminal shown is down ends the terminal, and comes back
-/// without it: the interface keeps what the terminal last drew, says it ended while disconnected, takes nothing typed,
-/// and starts no shell of its own accord. The link is cut first, so that the interface is not told of the end while
+/// without it: the interface keeps what the terminal last drew, says it ended while disconnected, and that the daemon
+/// cannot say all of it did, which the run before it ended, takes nothing typed, and starts no shell of its own accord. The link is cut first, so that the interface is not told of the end while
 /// it is up, as a daemon that stops with its connections still open may tell it.
 #[test]
 fn a_terminal_shown_as_its_daemon_restarts_keeps_what_it_drew_and_starts_no_shell() {
@@ -541,7 +541,7 @@ fn a_terminal_shown_as_its_daemon_restarts_keeps_what_it_drew_and_starts_no_shel
     daemon.stop();
     let daemon = Daemon::start(&places);
     relay.mend();
-    let ended = interface.once("the terminal ended", |frame| rows(frame)[0].contains("ended while disconnected"));
+    let ended = interface.once("the terminal ended", |frame| rows(frame)[0].contains("disconnected, maybe not all"));
     interface.app.type_text("echo typed.");
     interface.app.press("enter");
     std::thread::sleep(Duration::from_millis(500));

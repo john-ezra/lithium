@@ -5,7 +5,7 @@ use crate::head::Heads;
 use crate::store::Store;
 use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
-use nullcode_protocol::{NewWorktree, TerminalId, TerminalSize, ThreadId, ThreadSummary};
+use nullcode_protocol::{NewWorktree, TerminalId, TerminalSession, TerminalSize, ThreadId, ThreadSummary};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
@@ -80,8 +80,8 @@ impl Accounts {
 pub(crate) enum Opened {
     /// The terminal that runs, or was started, to follow.
     Terminal(Following, Feed),
-    /// The terminal asked for no longer runs, and the daemon gave up on some process in its session if `outlived`.
-    Ended { outlived: bool },
+    /// The terminal asked for no longer runs, with what the daemon knows of what ran in it.
+    Ended(TerminalSession),
     /// None could be started, for this reason, in words for the user.
     Failed(String),
 }
@@ -237,7 +237,8 @@ impl Daemon {
     }
 
     /// Follows the terminal `terminal` of the thread `id`, if it runs, for a client whose room for it is `size`,
-    /// starting none; or `None` if the daemon has no such thread.
+    /// starting none, or else says what the daemon still knows of it; or `None` if the daemon has no such thread. The
+    /// daemon keeps only a thread's last terminal, until another is opened.
     pub(crate) fn follow_terminal(&self, id: ThreadId, terminal: TerminalId, size: TerminalSize) -> Option<Opened> {
         let threads = self.lock();
         let kept = threads.get(&id)?.terminal.as_ref().filter(|kept| kept.id() == terminal);
@@ -246,9 +247,10 @@ impl Daemon {
                 let (following, feed) = kept.follow(size);
                 Opened::Terminal(following, feed)
             }
-            Some((_, Some(outlived))) => Opened::Ended { outlived },
-            // Ended long enough ago that another has been opened since, or by a daemon run before this one.
-            None => Opened::Ended { outlived: false },
+            Some((_, Some(session))) => Opened::Ended(session),
+            // Ended long enough ago that another has been opened since, or under a daemon run before this one, of
+            // which the daemon keeps nothing.
+            None => Opened::Ended(TerminalSession::Unknown),
         })
     }
 
@@ -597,5 +599,68 @@ mod tests {
         let kinds: Vec<_> = thread.items.iter().map(|item| item.kind).collect();
         assert_eq!(kinds, [ItemKind::UserMessage, ItemKind::Failure], "the handed message's turn: {thread:?}");
         assert!(image.exists(), "content the thread refers to was swept");
+    }
+
+    /// What a terminal's feed hands on, until `until` holds of all of it, as text.
+    async fn handed_until(feed: &mut Feed, until: impl Fn(&str) -> bool) -> (Option<TerminalId>, String) {
+        let (mut named, mut handed) = (None, String::new());
+        let waited = tokio::time::timeout(Duration::from_secs(30), async {
+            while !until(&handed) {
+                match feed.next().await.expect("the terminal ended") {
+                    nullcode_protocol::TerminalEvent::Screen { terminal, screen, .. } => {
+                        named = Some(terminal);
+                        handed.push_str(&String::from_utf8_lossy(&screen.0));
+                    }
+                    nullcode_protocol::TerminalEvent::Output { bytes } => {
+                        handed.push_str(&String::from_utf8_lossy(&bytes.0));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        waited.await.expect("the terminal never handed on what was waited for");
+        (named, handed)
+    }
+
+    /// A client back after its link dropped asks to follow the terminal it showed, which ended meanwhile with the
+    /// daemon giving up on a process in its session; and the daemon says so while it keeps that terminal, and once
+    /// another client has opened another in its place, says it no longer knows, never that all of it ended.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_terminal_that_ended_with_some_of_it_given_up_on_is_never_said_to_have_emptied_once_it_is_forgotten() {
+        let directory = TestDirectory::new();
+        let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
+        // Each shell says who it is, and the first exits once the test says so.
+        let script = "echo \"shell $$.\"; while [ ! -e go ]; do sleep 0.01; done; rm go; exit 0";
+        let terminals = Terminals::with_shell(["/bin/sh", "-c", script]);
+        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), terminals).unwrap();
+        let thread = daemon.start(None, directory.0.to_str().unwrap(), None).await.unwrap().id();
+        let size = TerminalSize { cols: 80, rows: 24 };
+        let shows_shell = |handed: &str| handed.split("shell ").skip(1).any(|after| after.contains('.'));
+
+        let Some(Opened::Terminal(showing, mut shown)) = daemon.open_terminal(thread, size) else {
+            panic!("no terminal was opened")
+        };
+        let (first, handed) = handed_until(&mut shown, shows_shell).await;
+        let shell: libc::pid_t =
+            handed.split("shell ").nth(1).and_then(|id| id.split('.').next()?.parse().ok()).unwrap();
+        let _given_up = crate::child::group::tests::untold(shell);
+        drop((showing, shown));
+        std::fs::write(directory.0.join("go"), "").unwrap();
+        let waited = Instant::now();
+        while !daemon.terminal_held(thread).is_some_and(|(ended, _)| ended) {
+            assert!(waited.elapsed() < Duration::from_secs(30), "the terminal never ended");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let first = first.unwrap();
+        let kept = daemon.follow_terminal(thread, first, size);
+        let Some(Opened::Terminal(_other, mut another)) = daemon.open_terminal(thread, size) else {
+            panic!("no other terminal was opened")
+        };
+        let (second, _) = handed_until(&mut another, shows_shell).await;
+        let forgotten = daemon.follow_terminal(thread, first, size);
+
+        assert!(matches!(kept, Some(Opened::Ended(TerminalSession::GivenUp))), "while kept");
+        assert_ne!(second, Some(first), "the same terminal was opened again");
+        assert!(matches!(forgotten, Some(Opened::Ended(TerminalSession::Unknown))), "once another was opened");
     }
 }

@@ -398,7 +398,7 @@ fn take_terminal(
             terminals.insert(thread, (terminal, task));
             return None;
         }
-        Some(Opened::Ended { outlived }) => TerminalEvent::Ended { outlived },
+        Some(Opened::Ended(session)) => TerminalEvent::Ended { session },
         Some(Opened::Failed(reason)) => TerminalEvent::Failed { reason },
         // A client may name a thread another has just deleted.
         None => TerminalEvent::Failed { reason: format!("this daemon has no thread {}", thread.0) },

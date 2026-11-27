@@ -44,11 +44,23 @@ pub enum TerminalEvent {
     Resized { size: TerminalSize },
     /// The terminal's shell exited, and what was left running in its session was ended; or, as the answer to a
     /// connection that asked to follow it, it had already. Nothing more comes of it. A connection that followed it as
-    /// it ended was sent it as it stood then, just before. `outlived` says whether the daemon gave up on some process
-    /// in its session, as on one that outlived being killed, which may still be running.
-    Ended { outlived: bool },
+    /// it ended was sent it as it stood then, just before. `session` says what the daemon knows of what ran in it.
+    Ended { session: TerminalSession },
     /// No terminal could be opened for the thread, for `reason`, in words for the user.
     Failed { reason: String },
+}
+
+/// What the daemon knows, of a terminal that has ended, of the processes in its shell's session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalSession {
+    /// Every one of them has ended.
+    Emptied,
+    /// The daemon gave up on some of them, as on one that outlived being killed, which may still be running.
+    GivenUp,
+    /// The daemon no longer knows: the terminal ended long enough before it was asked of that another has been opened
+    /// in its place since, or under a run of the daemon before this one, which kept nothing of it.
+    Unknown,
 }
 
 impl std::fmt::Debug for Bytes {

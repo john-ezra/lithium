@@ -70,7 +70,7 @@ pub use attachment::{Attachment, ContentHash};
 pub use frame::{DecodeError, decode, encode};
 pub use local::{LocalUser, local_socket_path};
 pub use log::log_panics_by_place_only;
-pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalSize};
+pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalSession, TerminalSize};
 
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -164,7 +164,7 @@ pub enum ClientMessage {
     /// Follows the terminal `terminal` of `thread`, as a client follows one it showed again on a new connection, from
     /// a connection whose room for it is `size`, which the terminal takes only while no other connection follows it.
     /// It starts none. The daemon answers as for [`ClientMessage::OpenTerminal`], or with [`TerminalEvent::Ended`] if
-    /// that terminal no longer runs, whatever runs for the thread in its place.
+    /// that terminal no longer runs, whatever runs for the thread in its place, saying what it still knows of it.
     FollowTerminal { thread: ThreadId, terminal: TerminalId, size: TerminalSize, following: u64 },
     /// Stops following the terminal of `thread`, which goes on running.
     LeaveTerminal { thread: ThreadId },

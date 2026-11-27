@@ -1,8 +1,8 @@
 use nullcode_protocol::{
     Answer, Attachment, Bytes, Choice, ClientMessage, ContentHash, DaemonMessage, Head, Heard, Hello, Item, ItemId,
     ItemKind, ItemState, Limit, Limits, Models, NewWorktree, Question, Questions, Reply, Request, Setting, Settings,
-    TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Used,
-    WaitingMessage, Window, decode, encode,
+    TerminalEvent, TerminalId, TerminalSession, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState,
+    ThreadSummary, Used, WaitingMessage, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -130,8 +130,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         TerminalEvent::Output { bytes },
         TerminalEvent::Output { bytes: Bytes::default() },
         TerminalEvent::Resized { size },
-        TerminalEvent::Ended { outlived: false },
-        TerminalEvent::Ended { outlived: true },
+        TerminalEvent::Ended { session: TerminalSession::Emptied },
+        TerminalEvent::Ended { session: TerminalSession::GivenUp },
+        TerminalEvent::Ended { session: TerminalSession::Unknown },
         TerminalEvent::Failed { reason: text.clone() },
     ] {
         round_trip(&DaemonMessage::Terminal { thread, following: 3, event });

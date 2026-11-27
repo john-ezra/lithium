@@ -25,7 +25,7 @@ mod shell;
 pub(crate) use shell::Shell;
 
 use crate::child::group::{ENDED_WITHIN, Groups};
-use nullcode_protocol::{Bytes, TerminalEvent, TerminalId, TerminalSize, ThreadId};
+use nullcode_protocol::{Bytes, TerminalEvent, TerminalId, TerminalSession, TerminalSize, ThreadId};
 use pty::{Ready, Wake};
 use screen::Screen;
 use std::collections::HashMap;
@@ -197,9 +197,9 @@ impl Terminal {
 
     /// Whether the terminal has ended, its shell having exited and every process in its session been ended, and if
     /// so, whether the daemon gave up on some of them, which may still be running.
-    pub(crate) fn ended(&self) -> Option<bool> {
+    pub(crate) fn ended(&self) -> Option<TerminalSession> {
         let state = self.shared.lock();
-        matches!(state.stage, Stage::Ended).then_some(state.outlived)
+        matches!(state.stage, Stage::Ended).then(|| state.session())
     }
 
     /// How many things hold the terminal but the daemon: each following of it, each feed, and, until each has
@@ -313,7 +313,7 @@ impl Feed {
                 Now::Following(events) => Some(events.recv().await),
                 Now::Ending => {
                     self.now = Now::Done;
-                    return Some(TerminalEvent::Ended { outlived: self.shared.lock().outlived });
+                    return Some(TerminalEvent::Ended { session: self.shared.lock().session() });
                 }
                 Now::Done => return None,
             };
@@ -406,6 +406,11 @@ impl Live {
 }
 
 impl State {
+    /// What is known of the shell's session, once the terminal has ended.
+    fn session(&self) -> TerminalSession {
+        if self.outlived { TerminalSession::GivenUp } else { TerminalSession::Emptied }
+    }
+
     fn drives(&self, id: u64) -> bool {
         self.followers.last().is_some_and(|follower| follower.id == id)
     }

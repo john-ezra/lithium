@@ -14,7 +14,9 @@
 //! give it focus.
 
 use crate::fit::{columns, cut_end, cut_start, one_line};
-use nullcode_protocol::{Bytes, ClientMessage, TerminalEvent, TerminalId, TerminalSize, ThreadId, ThreadState};
+use nullcode_protocol::{
+    Bytes, ClientMessage, TerminalEvent, TerminalId, TerminalSession, TerminalSize, ThreadId, ThreadState,
+};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::widget::{EmbeddedTerminalOptions, TerminalData};
@@ -48,6 +50,10 @@ const OPENING_DROPPED: &str = "the link to the daemon dropped before it opened";
 /// What the bar adds once the terminal has ended, where the daemon gave up on some process in its session: short
 /// enough that the bar of a terminal 60 columns wide still names the way back whole.
 const OUTLIVED: &str = ", some may run on";
+
+/// What the bar adds once the terminal has ended, where the daemon no longer knows whether everything in its session
+/// did, as short.
+const UNKNOWN: &str = ", maybe not all";
 
 /// The page that shows a thread's terminal in the thread's place, hidden until it does.
 pub struct TerminalPage {
@@ -86,10 +92,10 @@ enum Stage {
     /// Followed again on a new connection, which has yet to send it; it shows as it was last drawn until then.
     Following,
     /// No longer running, its shell having exited while it showed, or, if `unseen`, while the link was down; with
-    /// some process in its session given up on by the daemon, if `outlived`.
+    /// what the daemon knows of what ran in it.
     Ended {
         unseen: bool,
-        outlived: bool,
+        session: TerminalSession,
     },
     /// No terminal could be opened, for this reason, in words for the user.
     Failed(String),
@@ -265,9 +271,9 @@ impl TerminalPage {
                     fit(emulator, *size);
                 }
             }
-            TerminalEvent::Ended { outlived } => {
+            TerminalEvent::Ended { session } => {
                 let unseen = matches!(shown.stage, Stage::Following);
-                shown.stage = Stage::Ended { unseen, outlived: *outlived };
+                shown.stage = Stage::Ended { unseen, session: *session };
                 // Keys then go to the app, ctrl+c among them, and none to a shell that is gone: neither a key, a
                 // click, nor the app can give the emulator focus again.
                 if let Some(emulator) = &shown.emulator {
@@ -291,9 +297,14 @@ impl TerminalPage {
         let word = match (&shown.stage, down) {
             (_, Some(down)) => down.to_owned(),
             (_, None) if asking => "asking".to_owned(),
-            (Stage::Ended { unseen, outlived }, None) => {
+            (Stage::Ended { unseen, session }, None) => {
                 let ended = if *unseen { "ended while disconnected" } else { "shell exited" };
-                format!("{ended}{}", if *outlived { OUTLIVED } else { "" })
+                let known = match session {
+                    TerminalSession::Emptied => "",
+                    TerminalSession::GivenUp => OUTLIVED,
+                    TerminalSession::Unknown => UNKNOWN,
+                };
+                format!("{ended}{known}")
             }
             (_, None) => crate::list::state_word(state, &self.theme).0.to_owned(),
         };
@@ -369,7 +380,8 @@ impl From<&Typed> for ClientMessage {
 mod tests {
     use crate::testing::*;
     use nullcode_protocol::{
-        Bytes, ClientMessage, DaemonMessage, ItemId, TerminalEvent, TerminalId, TerminalSize, ThreadEvent,
+        Bytes, ClientMessage, DaemonMessage, ItemId, TerminalEvent, TerminalId, TerminalSession, TerminalSize,
+        ThreadEvent,
     };
     use opentui::testing::TestApp;
     use std::cell::RefCell;
@@ -394,7 +406,7 @@ mod tests {
         TerminalEvent::Screen { terminal: ID, size, screen: Bytes::from(screen) }
     }
 
-    const ENDED: TerminalEvent = TerminalEvent::Ended { outlived: false };
+    const ENDED: TerminalEvent = TerminalEvent::Ended { session: TerminalSession::Emptied };
 
     /// The shell's screen as a fresh terminal draws it: a command run, and its prompt.
     const LISTED: &[u8] = b"$ ls\r\nnotes.txt  src\r\n$ ";
@@ -538,27 +550,35 @@ mod tests {
     }
 
     /// A terminal that ended with the daemon unable to tell that everything its shell started had ended says so in
-    /// its bar, whether it ended while it showed or while the link was down.
+    /// its bar, whether it ended while it showed or while the link was down; and so does one the daemon no longer
+    /// knows that of, as when another has been opened in its place since, or the daemon has restarted.
     #[test]
     fn a_terminal_that_ended_with_some_of_it_maybe_still_running_says_so() {
-        let outlived = TerminalEvent::Ended { outlived: true };
-        let (app, _) = opened(100, 30);
-        terminal(&app, 1, outlived.clone());
-        let seen = settled(&app);
-        let (app, _) = opened(100, 30);
-        back_with(&app, DaemonMessage::Opened { thread: earlier() });
-        terminal(&app, 2, outlived);
-        let unseen = settled(&app);
+        let ended = |session| TerminalEvent::Ended { session };
+        let bar = |width, following, session| {
+            let (app, _) = opened(width, 20);
+            if following > 1 {
+                back_with(&app, DaemonMessage::Opened { thread: earlier() });
+            }
+            terminal(&app, following, ended(session));
+            rows(&settled(&app))[0].clone()
+        };
 
-        assert_eq!(rows(&seen)[0], "terminal · ~/project shell exited, some may run on · ctrl+] thread");
+        assert_eq!(
+            bar(100, 1, TerminalSession::GivenUp),
+            "terminal · ~/project shell exited, some may run on · ctrl+] thread"
+        );
         let said = "terminal · ~/project ended while disconnected, some may run on · ctrl+] thread";
-        assert_eq!(rows(&unseen)[0], said);
-        // The longest of the words, 60 columns wide, still names the way back.
-        let (app, _) = opened(60, 20);
-        back_with(&app, DaemonMessage::Opened { thread: earlier() });
-        terminal(&app, 2, TerminalEvent::Ended { outlived: true });
-        let narrow = settled(&app);
-        assert!(rows(&narrow)[0].ends_with("ended while disconnected, some may run on · ctrl+] thread"), "{narrow}");
+        assert_eq!(bar(100, 2, TerminalSession::GivenUp), said);
+        let said = "terminal · ~/project ended while disconnected, maybe not all · ctrl+] thread";
+        assert_eq!(bar(100, 2, TerminalSession::Unknown), said);
+        // The longest of the words, 60 columns wide, still name the way back.
+        for (session, words) in
+            [(TerminalSession::GivenUp, "some may run on"), (TerminalSession::Unknown, "maybe not all")]
+        {
+            let narrow = bar(60, 2, session);
+            assert!(narrow.ends_with(&format!("ended while disconnected, {words} · ctrl+] thread")), "{narrow}");
+        }
     }
 
     /// The interface asks the daemon for its room whenever it changes, and draws the terminal at the size the daemon
