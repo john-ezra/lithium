@@ -852,7 +852,7 @@ const STOPPED_LISTING: &str = "Claude's adapter stopped before saying which mode
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nullcode_protocol::{Stands, ThreadEvent};
+    use nullcode_protocol::{SendId, Stands, ThreadEvent};
 
     /// A Claude whose adapters print the environment they are started in as their output, from a daemon whose
     /// environment holds `PATH`, a variable no one reads, and a switch of the SDK's.
@@ -965,7 +965,7 @@ mod tests {
         while !matches!(events.recv().await.unwrap(), ThreadEvent::Offered { offer: Offer::Choices { .. } }) {}
 
         thread.choose(Part::Mode, "acceptEdits", false);
-        thread.send("After".to_owned());
+        thread.send("After".to_owned(), SendId::new().unwrap()).unwrap();
         let mut stood = Vec::new();
         loop {
             match events.recv().await.unwrap() {

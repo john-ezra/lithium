@@ -546,6 +546,7 @@ pub(crate) mod tests {
     use crate::store::Origin;
     use crate::store::tests::TestDirectory;
     use crate::thread::Thread;
+    use nullcode_protocol::SendId;
     use tokio::sync::broadcast;
     use tokio::time::{Duration, Instant};
 
@@ -571,7 +572,7 @@ pub(crate) mod tests {
         let sent = Instant::now();
         for batch in batches {
             for message in *batch {
-                thread.send((*message).to_owned());
+                thread.send((*message).to_owned(), SendId::new().unwrap()).unwrap();
             }
             for _ in *batch {
                 tokio::time::timeout(within, ended(&mut events)).await.ok()?;
@@ -594,7 +595,7 @@ pub(crate) mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let account = Account::new(agent.hears_limits());
-        let stored = store.create("test", "/", &Origin::default()).unwrap();
+        let stored = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
         let thread = Thread::start(stored, store.clone(), agent, broadcast::channel(1).0, account);
         let (_, events) = thread.subscribe().unwrap();
         Started { _directory: directory, store, thread, events }

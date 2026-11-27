@@ -1,25 +1,25 @@
 //! The messages the Null Code daemon and its clients exchange, and how they are framed.
 //!
-//! A connection carries one JSON message per line in each direction ([`encode`], [`decode`]). Each side's first
-//! line is a [`Hello`] naming its protocol version, and a side that cannot speak the other's version closes the
-//! connection. After that the client sends [`ClientMessage`]s. A [`ClientMessage::Start`] asks for a new thread, in
-//! its folder or in a new Git worktree the daemon makes for it, and a [`ClientMessage::Open`] for one the daemon
-//! already has, and the daemon answers either with the thread as [`DaemonMessage::Opened`], then a
-//! [`DaemonMessage::Event`] for each change to it; applying those events in order with [`Thread::apply`] keeps a
-//! copy of the thread equal to the daemon's. A message the user sends waits in [`Thread::waiting`] until the turns
-//! before it complete and its agent takes it up, and joins the conversation when its own turn starts then, so every
-//! client sees it from the moment it is sent. An agent may also start a turn by itself, with no message to answer,
-//! as when a background task of its own finishes, even as it is being given a message: that turn opens with the
-//! agent's reason for it, [`ThreadEvent::Woke`], and the messages sent while it runs wait behind it as behind any
-//! turn. Each turn is named by
-//! the item that opened it, the user's message or the agent's reason, in [`Thread::running_turn`] and in a
-//! [`ClientMessage::Interrupt`]. An agent's request for the user's permission is an item too, a
-//! [`ItemKind::PermissionRequest`] that any client may answer with a [`ClientMessage::Answer`], and so are the
-//! questions an agent asks the user, a [`ItemKind::Question`] that any client may reply to with a
-//! [`ClientMessage::Reply`] for each question. The agent's reply streams as [`ThreadEvent::TextAppended`] changes to
-//! its item, never as copies of the whole item. An image or a large output reaches an item as an [`Attachment`] that
-//! refers to content the daemon keeps once, by the content's hash. The daemon may send a fresh
-//! [`DaemonMessage::Snapshot`] of a thread at any time, which replaces the client's copy.
+//! A connection carries one JSON message per line in each direction ([`encode`], [`decode`]). The daemon reads a
+//! client's line only once its newline has come, so one the client never ended, as by going away part way through
+//! writing it, asks nothing. Each side's first line is a [`Hello`] naming its protocol version, and a side that cannot
+//! speak the other's version closes the connection. After that the client sends [`ClientMessage`]s. A
+//! [`ClientMessage::Start`] asks for a new thread, in its folder or in a new Git worktree the daemon makes for it, and
+//! a [`ClientMessage::Open`] for one the daemon already has, and the daemon answers either with the thread as
+//! [`DaemonMessage::Opened`], then a [`DaemonMessage::Event`] for each change to it; applying those events in order
+//! with [`Thread::apply`] keeps a copy of the thread equal to the daemon's. A message the user sends waits in
+//! [`Thread::waiting`] until the turns before it complete and its agent takes it up, and joins the conversation when
+//! its own turn starts then, so every client sees it from the moment it is sent. An agent may also start a turn by
+//! itself, with no message to answer, as when a background task of its own finishes, even as it is being given a
+//! message: that turn opens with the agent's reason for it, [`ThreadEvent::Woke`], and the messages sent while it runs
+//! wait behind it as behind any turn. Each turn is named by the item that opened it, the user's message or the agent's
+//! reason, in [`Thread::running_turn`] and in a [`ClientMessage::Interrupt`]. An agent's request for the user's
+//! permission is an item too, a [`ItemKind::PermissionRequest`] that any client may answer with a
+//! [`ClientMessage::Answer`], and so are the questions an agent asks the user, a [`ItemKind::Question`] that any client
+//! may reply to with a [`ClientMessage::Reply`] for each question. The agent's reply streams as
+//! [`ThreadEvent::TextAppended`] changes to its item, never as copies of the whole item. An image or a large output
+//! reaches an item as an [`Attachment`] that refers to content the daemon keeps once, by the content's hash. The daemon
+//! may send a fresh [`DaemonMessage::Snapshot`] of a thread at any time, which replaces the client's copy.
 //!
 //! A [`ClientMessage::Diff`] asks what differs in the repository of a thread's folder from the commit the folder was at
 //! when the thread started, which the daemon reads from Git each time it is asked, with a Git that can start no
@@ -35,6 +35,17 @@
 //! to every client that follows it and carried in its snapshot, whichever client asked. A [`ClientMessage::Choose`]
 //! chooses one, which the thread holds as its [`Pick`] of that [`Part`] until the agent takes it, and after: what the
 //! thread runs on is still only what the provider says, and a pick says only what was asked and how that went.
+//!
+//! A client names each message and each start it sends by a [`SendId`] of its own making, so that what it sends is
+//! safe to send again when it cannot tell whether the daemon took it, as when its connection drops just after it was
+//! written: the daemon takes a message, or starts a thread, once for each identifier, across connections and across
+//! its own restarts, and a repeat changes nothing. A message carries its identifier into [`Thread::waiting`] and
+//! into the conversation, so a client tells which of its messages a thread holds by the identifiers it holds, never
+//! by their text; a start sent again is answered with the thread the first one started. The start's identifier stays
+//! with its thread as [`Thread::started_by`], so a client tells the thread it holds a copy of from another of the
+//! same number, as a daemon on other state has, by that identifier, never by what the two hold. A message is taken
+//! only once the daemon has kept it in the thread's file; one it cannot keep it does not take, and says so with
+//! [`DaemonMessage::NotKept`].
 //!
 //! A [`ClientMessage::List`] asks for every thread the daemon has, each as a [`ThreadSummary`]: what it is about, where
 //! it works, on which agent and which branch, and where it stands. The daemon answers with the list as
@@ -75,8 +86,10 @@
 mod attachment;
 mod diff;
 mod frame;
+mod hex;
 mod local;
 mod log;
+mod send_id;
 mod terminal;
 
 pub use attachment::{Attachment, ContentHash};
@@ -84,6 +97,7 @@ pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 pub use frame::{DecodeError, decode, encode, written};
 pub use local::{LocalUser, local_socket_path};
 pub use log::log_panics_by_place_only;
+pub use send_id::SendId;
 pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalSession, TerminalSize};
 
 use serde::{Deserialize, Serialize};
@@ -115,17 +129,23 @@ impl Hello {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
-    /// Starts a thread answered by the agent the daemon knows by the name `agent`, or by the daemon's first agent
-    /// if it names none, working in `folder`, an absolute path on the daemon's machine. The daemon answers each
-    /// start, open, list, and delete, in the order they were sent, with [`DaemonMessage::Opened`],
-    /// [`DaemonMessage::List`], or [`DaemonMessage::Deleted`], or with [`DaemonMessage::Refused`]. With `worktree`,
-    /// the thread works in a new worktree of the repository `folder` is in, which the daemon makes for it, and a start
-    /// that cannot make one is refused, leaving nothing behind.
+    /// Starts a thread answered by the agent the daemon knows by the name `agent`, or by the daemon's first agent if it
+    /// names none, working in `folder`, an absolute path on the daemon's machine. The daemon answers each start, open,
+    /// list, and delete, in the order they were sent, with [`DaemonMessage::Opened`], [`DaemonMessage::List`], or
+    /// [`DaemonMessage::Deleted`], or with [`DaemonMessage::Refused`]. With `worktree`, the thread works in a new
+    /// worktree of the repository `folder` is in, which the daemon makes for it, and a start that cannot make one is
+    /// refused, leaving nothing behind. A start whose `send_id` started a thread the daemon still has, the one of
+    /// lowest id should several carry it, or one under way, is answered as that start is, with that thread as it stands
+    /// then, and starts nothing; one whose start was refused, or whose thread has been deleted, is carried out afresh,
+    /// as is one whose thread is deleted before the daemon answers it. On a connection that follows the thread already,
+    /// the answer takes the place of what came of the thread before it, as a [`DaemonMessage::Snapshot`] does, and the
+    /// thread's events go on after it, once each.
     Start {
         agent: Option<String>,
         folder: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree: Option<NewWorktree>,
+        send_id: SendId,
     },
     /// Follows the thread the daemon has as `thread`, as a start follows the thread it starts. A connection follows
     /// a thread once: opening one it already follows is refused, and its events go on arriving once each.
@@ -135,8 +155,11 @@ pub enum ClientMessage {
     /// follows the list once: asking again is refused.
     List,
     /// Adds the user's message to the thread, where it waits for the turns before it, and then gets a turn of its
-    /// own to answer it.
-    Send { thread: ThreadId, text: String },
+    /// own to answer it. A message whose `send_id` the thread holds already, waiting or in the conversation, changes
+    /// nothing, whatever its text: the thread shows the one it holds, as it would have had this been the first. One
+    /// the daemon cannot keep in the thread's file is not taken, and the daemon says so with
+    /// [`DaemonMessage::NotKept`].
+    Send { thread: ThreadId, text: String, send_id: SendId },
     /// Interrupts the turn that the item `turn` opened, the message it answers or the agent's [`ItemKind::Wake`], if
     /// that turn is running when the daemon receives the interrupt: its agent is asked to stop, the permission
     /// requests still open end unanswered at once, as does any it asks after, and the turn ends as interrupted,
@@ -327,6 +350,14 @@ pub enum DaemonMessage {
     Gone {
         thread: ThreadId,
     },
+    /// The message this connection sent to `thread` as `send_id` that the daemon could not keep in the thread's file,
+    /// and so has not taken: the thread does not hold it, and never comes to by that sending, so the same message sent
+    /// again is taken as a first would be. `reason` says why, in words for the user.
+    NotKept {
+        thread: ThreadId,
+        send_id: SendId,
+        reason: String,
+    },
 }
 
 /// A thread as a list shows it, kept by the daemon as the thread changes.
@@ -367,10 +398,13 @@ pub const TITLE_LIMIT: usize = 200;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ThreadEvent {
-    /// The user sent a message, which waits in [`Thread::waiting`] until the turns before it complete.
+    /// The user sent a message, which waits in [`Thread::waiting`] until the turns before it complete. `send_id` is
+    /// what its client named it by, which a message kept before identifiers were lacks.
     MessageWaiting {
         item: ItemId,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        send_id: Option<SendId>,
     },
     /// The turn that answers the waiting message `message` starts, as its agent takes the message up, and the message
     /// joins the conversation.
@@ -475,7 +509,12 @@ pub struct ItemId(pub u64);
 /// A conversation with an agent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Thread {
+    /// The thread's number, which names it only within one daemon's state.
     pub id: ThreadId,
+    /// What the client whose [`ClientMessage::Start`] made the thread named that start by, which is random and so
+    /// tells this thread from every other, of any daemon's state; a thread kept before starts were named lacks it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<SendId>,
     /// The name the daemon knows the thread's agent by, which a [`ClientMessage::Start`] gave.
     pub agent: String,
     /// The absolute path, on the daemon's machine, of the folder the agent works in.
@@ -793,6 +832,9 @@ pub struct WaitingMessage {
     pub id: ItemId,
     /// Exactly as typed.
     pub text: String,
+    /// What its client named it by, as [`ThreadEvent::MessageWaiting`] gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_id: Option<SendId>,
 }
 
 /// One entry in a thread's conversation.
@@ -812,6 +854,10 @@ pub struct Item {
     /// What a [`ItemKind::Question`] asks, and how the user replied; nothing for any other kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub questions: Option<Questions>,
+    /// What the client that sent a [`ItemKind::UserMessage`] named it by, as it waited with it; nothing for any other
+    /// kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_id: Option<SendId>,
 }
 
 /// The questions an agent asks the user at once, and the user's replies so far.
@@ -952,6 +998,7 @@ impl Thread {
     pub fn new(id: ThreadId, agent: impl Into<String>, folder: impl Into<String>) -> Self {
         Self {
             id,
+            started_by: None,
             agent: agent.into(),
             folder: folder.into(),
             items: Vec::new(),
@@ -971,13 +1018,13 @@ impl Thread {
     /// that starts for a message that is not waiting, which still runs.
     pub fn apply(&mut self, event: &ThreadEvent) {
         match event {
-            ThreadEvent::MessageWaiting { item, text } => {
-                self.waiting.push(WaitingMessage { id: *item, text: text.clone() });
+            ThreadEvent::MessageWaiting { item, text, send_id } => {
+                self.waiting.push(WaitingMessage { id: *item, text: text.clone(), send_id: *send_id });
             }
             ThreadEvent::TurnStarted { message } => {
                 self.running_turn = Some(*message);
                 if let Some(position) = self.waiting.iter().position(|waiting| waiting.id == *message) {
-                    let WaitingMessage { id, text } = self.waiting.remove(position);
+                    let WaitingMessage { id, text, send_id } = self.waiting.remove(position);
                     self.items.push(Item {
                         id,
                         kind: ItemKind::UserMessage,
@@ -986,6 +1033,7 @@ impl Thread {
                         state: ItemState::Complete,
                         request: None,
                         questions: None,
+                        send_id,
                     });
                 }
             }
@@ -999,6 +1047,7 @@ impl Thread {
                     state: ItemState::Complete,
                     request: None,
                     questions: None,
+                    send_id: None,
                 });
             }
             ThreadEvent::TurnCompleted => self.running_turn = None,
@@ -1017,6 +1066,7 @@ impl Thread {
                     state: ItemState::Open,
                     request: None,
                     questions: None,
+                    send_id: None,
                 });
             }
             ThreadEvent::Asked { item, text, call, deliberate, input } => {
@@ -1028,6 +1078,7 @@ impl Thread {
                     state: ItemState::Open,
                     request: Some(Request { call: *call, deliberate: *deliberate, answer: None }),
                     questions: None,
+                    send_id: None,
                 });
             }
             ThreadEvent::TextAppended { item, text } => {
@@ -1067,6 +1118,7 @@ impl Thread {
                     state: ItemState::Open,
                     request: None,
                     questions: Some(Questions { asked: questions.clone(), replies: Vec::new() }),
+                    send_id: None,
                 });
             }
             ThreadEvent::Replied { item, reply } => {
@@ -1085,6 +1137,12 @@ impl Thread {
     fn item_mut(&mut self, id: ItemId) -> Option<&mut Item> {
         // Events almost always concern the newest items.
         self.items.iter_mut().rev().find(|item| item.id == id)
+    }
+
+    /// Whether the thread holds the message its client named `send_id`, waiting or in the conversation.
+    pub fn holds(&self, send_id: SendId) -> bool {
+        let sent = |item: &Item| item.kind == ItemKind::UserMessage && item.send_id == Some(send_id);
+        self.waiting.iter().any(|message| message.send_id == Some(send_id)) || self.items.iter().any(sent)
     }
 
     /// What the thread is about: the first line of its first message that holds more than spaces, without the
@@ -1142,7 +1200,7 @@ mod tests {
     }
 
     fn waits(item: u64, text: &str) -> ThreadEvent {
-        ThreadEvent::MessageWaiting { item: ItemId(item), text: text.to_owned() }
+        ThreadEvent::MessageWaiting { item: ItemId(item), text: text.to_owned(), send_id: None }
     }
 
     fn turn(message: u64) -> ThreadEvent {

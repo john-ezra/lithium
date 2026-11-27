@@ -1,48 +1,60 @@
-//! What a thread the daemon sends says of the copy the interface held of it, and of the messages handed to the
-//! daemon for it.
+//! Whether a thread the daemon sends is the one the interface holds a copy of, under the same number.
 //!
 //! A thread number names a thread only within one daemon's state: a daemon that comes back on the same socket with
-//! other state numbers its own threads from the same start. The daemon's thread only ever grows, so the thread the
-//! interface held is still the daemon's only if what the daemon sends goes on from it, and only so far as the copy
-//! held can tell. The rule is one: what the daemon sends continues the copy if it begins with everything the copy
-//! holds and holds nothing the copy, and the messages handed to the daemon for it, cannot account for at its start. A
-//! copy that holds something tells its thread by it; a copy that holds nothing, as a new thread's before the daemon
-//! shows its first message, tells nothing, so it is continued only by a thread still empty, or by one whose first
-//! message is one handed to the daemon for it. Threads of two states that agree in everything the copy holds cannot
-//! be told apart until they differ in something it holds.
+//! other state numbers its own threads from the same start. A thread started since starts were named carries the
+//! identifier of its start, which is random, so it is the thread held if, and only if, it carries the one the copy
+//! carries, whatever either holds: what the daemon sends then replaces the copy, and the messages handed to the daemon
+//! for it that it does not hold are its to be sent again. A thread kept before starts were named carries none, and
+//! for it the interface can only guess, from what the copy holds: the daemon's thread only ever grows, so it is
+//! likely the one held if it goes on from the copy, so far as the copy can tell, and it is not sent anything again.
 
-use nullcode_protocol::{Item, ItemId, ItemKind, ItemState, Thread};
+use nullcode_protocol::{Item, ItemId, ItemKind, ItemState, SendId, Thread};
 
-/// Whether `sent`, the daemon's thread as a new connection opens it, continues `held`, the interface's copy of the
-/// thread of that number, for which `submitted` were handed to the daemon and not yet shown taken: of the same agent
-/// and folder, its items beginning with those held, each as it was or, for one still being written, as it went on,
-/// and every message held as waiting still there, waiting or in the conversation; and, where `held` holds nothing,
-/// still empty or beginning with a message of `submitted`.
-pub fn continues(held: &Thread, sent: &Thread, submitted: &[String]) -> bool {
+/// Whether `sent`, the daemon's thread as a new connection opens it, is the thread `held` is the interface's copy of,
+/// for which the messages named `submitted` were handed to the daemon and not yet shown taken: by the identifier of
+/// the start that made it, where both carry one, and by [`goes_on`] where neither does, for a thread kept before
+/// starts were named. A thread that carries one where the copy carries none, or the other way round, is another.
+pub fn same(held: &Thread, sent: &Thread, submitted: &[SendId]) -> bool {
+    match (held.started_by, sent.started_by) {
+        (Some(held_by), Some(sent_by)) => held_by == sent_by,
+        (None, None) => goes_on(held, sent, submitted),
+        _ => false,
+    }
+}
+
+/// Whether `sent` goes on from `held`, so far as `held` can tell: of the same agent and folder, its items beginning
+/// with those held, each as it was or, for one still being written, as it went on, and every message held as waiting
+/// still there, waiting or in the conversation, by the same name; and, where `held` holds nothing, still empty or
+/// beginning with a message of `submitted`. Threads that agree in everything the copy holds cannot be told apart this
+/// way until they differ in something it holds.
+fn goes_on(held: &Thread, sent: &Thread, submitted: &[SendId]) -> bool {
     let accounted = !held.items.is_empty()
         || !held.waiting.is_empty()
-        || messages(sent).next().is_none_or(|(_, first)| submitted.iter().any(|text| text == first));
+        || messages(sent).next().is_none_or(|(_, _, first)| first.is_some_and(|first| submitted.contains(&first)));
     held.agent == sent.agent
         && held.folder == sent.folder
         && accounted
         && held.items.len() <= sent.items.len()
-        && held.items.iter().zip(&sent.items).all(|(held, sent)| goes_on(held, sent))
-        && held.waiting.iter().all(|waiting| messages(sent).any(|(id, text)| id == waiting.id && text == waiting.text))
+        && held.items.iter().zip(&sent.items).all(|(held, sent)| item_goes_on(held, sent))
+        && held.waiting.iter().all(|waiting| {
+            messages(sent).any(|message| message == (waiting.id, waiting.text.as_str(), waiting.send_id))
+        })
 }
 
 /// Whether `sent` is the item `held` as it went on: an item that has ended is as it was, and one still being written
 /// may have grown, and ended, or been cut off: a daemon that stopped during it fails it, and may have lost the end of
 /// its text that it had not yet written, which is up to its last second. Questions still open grow by their replies
 /// in the same way, asking what they asked.
-fn goes_on(held: &Item, sent: &Item) -> bool {
-    let same = held.id == sent.id
+fn item_goes_on(held: &Item, sent: &Item) -> bool {
+    let alike = held.id == sent.id
         && held.kind == sent.kind
         && held.request.map(|request| (request.call, request.deliberate))
             == sent.request.map(|request| (request.call, request.deliberate));
     let cut_off = sent.state == ItemState::Failed;
     match held.state {
         ItemState::Open => {
-            same && (sent.text.starts_with(&held.text) || cut_off && held.text.starts_with(&sent.text))
+            alike
+                && (sent.text.starts_with(&held.text) || cut_off && held.text.starts_with(&sent.text))
                 && (sent.attachments.starts_with(&held.attachments)
                     || cut_off && held.attachments.starts_with(&sent.attachments))
                 && match (&held.questions, &sent.questions) {
@@ -58,28 +70,11 @@ fn goes_on(held: &Item, sent: &Item) -> bool {
     }
 }
 
-/// The user's messages in `thread`, waiting or in the conversation, by id and text, the first first.
-fn messages(thread: &Thread) -> impl Iterator<Item = (ItemId, &str)> {
+/// The user's messages in `thread`, waiting or in the conversation, by id, text, and name, the first first.
+fn messages(thread: &Thread) -> impl Iterator<Item = (ItemId, &str, Option<SendId>)> {
     let spoken = thread.items.iter().filter(|item| item.kind == ItemKind::UserMessage);
-    let spoken = spoken.map(|item| (item.id, item.text.as_str()));
-    spoken.chain(thread.waiting.iter().map(|waiting| (waiting.id, waiting.text.as_str())))
-}
-
-/// The messages `after`, a copy of a thread, holds that `before`, the copy it replaces, did not, in order.
-pub fn gained<'a>(before: &Thread, after: &'a Thread) -> Vec<&'a str> {
-    let known: Vec<ItemId> = messages(before).map(|(id, _)| id).collect();
-    messages(after).filter(|(id, _)| !known.contains(id)).map(|(_, text)| text).collect()
-}
-
-/// Takes it that the daemon took what `gained`, the messages a copy of the thread gained, shows it took of
-/// `submitted`, the texts handed to it for the thread and not yet shown taken: each message gained settles the first
-/// of them with its text. The daemon says nothing of whose a message is, so one of the same text is taken as it.
-pub fn settle<'a>(submitted: &mut Vec<String>, gained: impl IntoIterator<Item = &'a str>) {
-    for gained in gained {
-        if let Some(taken) = submitted.iter().position(|text| text == gained) {
-            submitted.remove(taken);
-        }
-    }
+    let spoken = spoken.map(|item| (item.id, item.text.as_str(), item.send_id));
+    spoken.chain(thread.waiting.iter().map(|waiting| (waiting.id, waiting.text.as_str(), waiting.send_id)))
 }
 
 #[cfg(test)]
@@ -97,10 +92,52 @@ mod tests {
 
     fn reply_started() -> Vec<ThreadEvent> {
         vec![
-            ThreadEvent::MessageWaiting { item: ItemId(2), text: "Next".to_owned() },
+            ThreadEvent::MessageWaiting { item: ItemId(2), text: "Next".to_owned(), send_id: None },
             ThreadEvent::TurnStarted { message: ItemId(2) },
             ThreadEvent::ItemStarted { item: ItemId(3), kind: ItemKind::AssistantText, text: "Hello from".to_owned() },
         ]
+    }
+
+    /// A thread named by its start is the thread held if, and only if, it carries the identifier the copy carries,
+    /// whatever either holds: one of another state, of the same number, agent, and folder, and empty as the copy is,
+    /// is another; the thread held, to which another client sent its first message while the link was down, is the
+    /// one held. A thread kept before starts were named is never taken for one named, nor the other way round.
+    #[test]
+    fn a_thread_named_by_its_start_is_the_one_held_by_that_name_alone() {
+        let empty = Thread { started_by: Some(SendId::new().unwrap()), ..Thread::new(ThreadId(1), "test", "/srv/p") };
+        let elsewhere = Thread { started_by: Some(SendId::new().unwrap()), ..empty.clone() };
+        let sent_meanwhile = changed(
+            empty.clone(),
+            &[ThreadEvent::MessageWaiting { item: ItemId(0), text: "From elsewhere".to_owned(), send_id: None }],
+        );
+        let kept_before = Thread { started_by: None, ..empty.clone() };
+
+        assert!(same(&empty, &sent_meanwhile, &[]), "the thread held, sent its first message meanwhile");
+        assert!(same(&sent_meanwhile, &empty, &[]), "the thread held, as it came back after losing what it held");
+        assert!(!same(&empty, &elsewhere, &[]), "another state's thread of the same number, as empty");
+        assert!(!same(&empty, &kept_before, &[]), "a thread kept before starts were named");
+        assert!(!same(&kept_before, &empty, &[]), "a thread named, for a copy of one kept before");
+        assert!(same(&kept_before, &kept_before.clone(), &[]), "a thread kept before, as it was");
+    }
+
+    /// For a thread kept before starts were named, a message held as waiting is told by its name as well as its
+    /// place and text: two messages of the same words, under different names, are two messages.
+    #[test]
+    fn a_message_held_as_waiting_goes_on_only_under_its_own_name() {
+        let [mine, theirs] = [(); 2].map(|()| SendId::new().unwrap());
+        let waiting = |send_id| {
+            changed(
+                earlier(),
+                &[ThreadEvent::MessageWaiting {
+                    item: ItemId(2),
+                    text: "Same words".to_owned(),
+                    send_id: Some(send_id),
+                }],
+            )
+        };
+
+        assert!(goes_on(&waiting(mine), &waiting(mine), &[]), "the same message");
+        assert!(!goes_on(&waiting(mine), &waiting(theirs), &[]), "another message of the same words");
     }
 
     /// The daemon's thread goes on from the copy held: a reply still arriving may have grown and ended, or, cut off
@@ -121,7 +158,7 @@ mod tests {
                         ThreadEvent::AttachmentAdded { item: ItemId(3), attachment: attached },
                         ThreadEvent::ItemCompleted { item: ItemId(3) },
                         ThreadEvent::TurnCompleted,
-                        ThreadEvent::MessageWaiting { item: ItemId(4), text: "Another".to_owned() },
+                        ThreadEvent::MessageWaiting { item: ItemId(4), text: "Another".to_owned(), send_id: None },
                     ],
                 ),
             ),
@@ -143,10 +180,10 @@ mod tests {
             ),
         ];
         for (how, sent) in cases {
-            assert!(continues(&held, &sent, &[]), "{how}");
+            assert!(goes_on(&held, &sent, &[]), "{how}");
         }
         let waiting = changed(earlier(), &reply_started()[..1]);
-        assert!(continues(&waiting, &held, &[]), "a message that waited joined the conversation");
+        assert!(goes_on(&waiting, &held, &[]), "a message that waited joined the conversation");
     }
 
     /// Another thread of the same number, as a daemon with another store has, does not continue the copy held.
@@ -180,40 +217,22 @@ mod tests {
             ("empty", &held, Thread::new(held.id, "test", held.folder.clone())),
         ];
         for (how, held, sent) in cases {
-            assert!(!continues(held, &sent, &[]), "{how}");
+            assert!(!goes_on(held, &sent, &[]), "{how}");
         }
     }
 
-    /// A message the daemon holds that the copy held did not is the mark that it took one handed to it, in order.
-    #[test]
-    fn a_message_handed_to_the_daemon_is_settled_by_a_message_the_thread_gains_of_its_text() {
-        let held = earlier();
-        let sent = changed(
-            earlier(),
-            &[
-                ThreadEvent::MessageWaiting { item: ItemId(2), text: "One".to_owned() },
-                ThreadEvent::TurnStarted { message: ItemId(2) },
-                ThreadEvent::MessageWaiting { item: ItemId(3), text: "Two".to_owned() },
-            ],
-        );
-        let mut submitted = ["Earlier question", "One", "Two", "Two", "Three"].map(str::to_owned).to_vec();
-
-        settle(&mut submitted, gained(&held, &sent));
-
-        assert_eq!(submitted, ["Earlier question", "Two", "Three"]);
-    }
-
     /// A copy that holds nothing tells nothing of its thread: it is continued by a thread still empty, or by one
-    /// whose first message was handed to the daemon for it, taken and answered while the link was down; any other
-    /// thread of its number, folder, and agent is another.
+    /// whose first message was handed to the daemon for it, taken and answered while the link was down, which it
+    /// tells by the message's name, never its text; any other thread of its number, folder, and agent is another.
     #[test]
     fn an_empty_copy_is_continued_only_by_what_it_can_account_for() {
         let empty = Thread::new(ThreadId(7), "test", "/srv/project");
-        let answered = |text: &str| {
+        let [handed, elsewhere] = [(); 2].map(|()| SendId::new().unwrap());
+        let answered = |send_id: Option<SendId>| {
             changed(
                 empty.clone(),
                 &[
-                    ThreadEvent::MessageWaiting { item: ItemId(0), text: text.to_owned() },
+                    ThreadEvent::MessageWaiting { item: ItemId(0), text: "Hello".to_owned(), send_id },
                     ThreadEvent::TurnStarted { message: ItemId(0) },
                     ThreadEvent::ItemStarted { item: ItemId(1), kind: ItemKind::AssistantText, text: "Hi".into() },
                     ThreadEvent::ItemCompleted { item: ItemId(1) },
@@ -221,12 +240,15 @@ mod tests {
                 ],
             )
         };
-        let submitted = ["Hello".to_owned()];
+        let submitted = [handed];
 
-        assert!(continues(&empty, &empty, &submitted), "a thread still empty");
-        assert!(continues(&empty, &answered("Hello"), &submitted), "its first message, taken and answered");
-        assert!(!continues(&empty, &answered("Another state's question"), &submitted), "another thread");
-        assert!(!continues(&empty, &answered("Another state's question"), &[]), "another, with a draft only");
+        assert!(goes_on(&empty, &empty, &submitted), "a thread still empty");
+        assert!(goes_on(&empty, &answered(Some(handed)), &submitted), "its first message, taken and answered");
+        let others = [("of the same text", Some(elsewhere)), ("of the same text, unnamed", None)];
+        for (how, send_id) in others {
+            assert!(!goes_on(&empty, &answered(send_id), &submitted), "another thread, its first message {how}");
+            assert!(!goes_on(&empty, &answered(send_id), &[]), "another, with a draft only, its first message {how}");
+        }
     }
 
     /// A reply still being written that comes back shorter was cut off, which the daemon says by failing it; one it
@@ -241,9 +263,9 @@ mod tests {
             sent
         };
 
-        assert!(continues(&held, &shorter(ItemState::Failed), &[]), "cut off");
-        assert!(!continues(&held, &shorter(ItemState::Open), &[]), "still being written");
-        assert!(!continues(&held, &shorter(ItemState::Complete), &[]), "complete");
+        assert!(goes_on(&held, &shorter(ItemState::Failed), &[]), "cut off");
+        assert!(!goes_on(&held, &shorter(ItemState::Open), &[]), "still being written");
+        assert!(!goes_on(&held, &shorter(ItemState::Complete), &[]), "complete");
     }
 
     /// Questions still open may have gained replies while the link was down, which continues them, as may questions
@@ -261,7 +283,7 @@ mod tests {
             let mut thread = changed(
                 earlier(),
                 &[
-                    ThreadEvent::MessageWaiting { item: ItemId(2), text: "Next".to_owned() },
+                    ThreadEvent::MessageWaiting { item: ItemId(2), text: "Next".to_owned(), send_id: None },
                     ThreadEvent::TurnStarted { message: ItemId(2) },
                     ThreadEvent::Questioned { item: ItemId(3), questions: vec![question("One?"), question("Two?")] },
                 ],
@@ -276,10 +298,10 @@ mod tests {
         let mut asked_otherwise = held.clone();
         asked_otherwise.items[3].questions.as_mut().unwrap().asked[1] = question("Three?");
 
-        assert!(continues(&held, &asking(1, ItemState::Open), &[]), "as it was");
-        assert!(continues(&held, &asking(2, ItemState::Complete), &[]), "replied to meanwhile");
-        assert!(continues(&held, &asking(0, ItemState::Failed), &[]), "cut off");
-        assert!(!continues(&held, &asking(0, ItemState::Open), &[]), "fewer replies, still open");
-        assert!(!continues(&held, &asked_otherwise, &[]), "asking otherwise");
+        assert!(goes_on(&held, &asking(1, ItemState::Open), &[]), "as it was");
+        assert!(goes_on(&held, &asking(2, ItemState::Complete), &[]), "replied to meanwhile");
+        assert!(goes_on(&held, &asking(0, ItemState::Failed), &[]), "cut off");
+        assert!(!goes_on(&held, &asking(0, ItemState::Open), &[]), "fewer replies, still open");
+        assert!(!goes_on(&held, &asked_otherwise, &[]), "asking otherwise");
     }
 }

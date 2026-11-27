@@ -6,7 +6,7 @@ mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
 use nullcode_protocol::{
-    Choosable, ClientMessage, DaemonMessage, Offer, Offered, Part, Pick, Stands, Thread, ThreadEvent,
+    Choosable, ClientMessage, DaemonMessage, Offer, Offered, Part, Pick, SendId, Stands, Thread, ThreadEvent,
 };
 use nullcoded::{Adapter, Agents, Claude, TestAgent};
 use serde_json::{Value, json};
@@ -307,7 +307,9 @@ async fn choose(client: &mut Client, thread: &mut Thread, part: Part, choice: &s
 /// Sends `text`, and reads until its turn has ended.
 async fn exchange(client: &mut Client, thread: &mut Thread, text: &str) {
     let replies = thread.items.len() + 2;
-    client.send(ClientMessage::Send { thread: thread.id, text: text.to_owned() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: text.to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     let ended = |thread: &Thread| thread.items.len() >= replies && thread.running_turn.is_none();
     until(client, thread, "the end of a turn", ended).await;
 }
@@ -516,12 +518,16 @@ async fn a_pick_and_a_message_wait_behind_a_held_message_and_a_refusal_answers_o
     client::start_daemon(&path, stand.agents());
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
     offered(&mut client, &mut thread).await;
-    client.send(ClientMessage::Send { thread: thread.id, text: OVERTAKEN.to_owned() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: OVERTAKEN.to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     let woke = |thread: &Thread| thread.items.iter().any(|item| item.text == "Mine");
     until(&mut client, &mut thread, "Claude's own turn", woke).await;
     client.send(ClientMessage::Choices { thread: thread.id }).await;
     choose(&mut client, &mut thread, Part::Model, "sonnet", |stands| *stands == Stands::Waiting).await;
-    client.send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     until(&mut client, &mut thread, "the second message waiting", |thread| thread.waiting.len() == 2).await;
     let held = stand.sent()[0].iter().filter(|line| line["type"] != "user").count();
 
@@ -555,11 +561,15 @@ async fn a_change_made_while_a_turn_runs_is_set_once_it_ends_and_before_the_next
     client::start_daemon(&path, stand.agents());
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
     offered(&mut client, &mut thread).await;
-    client.send(ClientMessage::Send { thread: thread.id, text: HELD.to_owned() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: HELD.to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     until(&mut client, &mut thread, "a turn that runs", |thread| thread.running_turn.is_some()).await;
 
     choose(&mut client, &mut thread, Part::Model, "sonnet", |stands| *stands == Stands::Waiting).await;
-    client.send(ClientMessage::Send { thread: thread.id, text: "Next".to_owned() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: "Next".to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     until(&mut client, &mut thread, "the next message waiting", |thread| !thread.waiting.is_empty()).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     let while_running = stand.calls("set_model").len();
@@ -866,7 +876,9 @@ async fn bypassing_permissions_lapses_with_a_claude_that_did_not_stop_when_inter
         let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
         offered(&mut client, &mut thread).await;
         choose(&mut client, &mut thread, Part::Mode, "bypassPermissions", |stands| *stands == Stands::Waiting).await;
-        client.send(ClientMessage::Send { thread: thread.id, text: text.to_owned() }).await;
+        client
+            .send(ClientMessage::Send { thread: thread.id, text: text.to_owned(), send_id: SendId::new().unwrap() })
+            .await;
         adapters(&mut client, &mut thread, &stand, 2).await;
         // What Claude says as it starts comes in its own time, after the adapter has started.
         let stood = |thread: &Thread| stands(thread, Part::Mode) == said.as_ref();
@@ -892,7 +904,9 @@ async fn a_change_waits_behind_a_message_claude_holds_through_a_turn_of_its_own(
     client::start_daemon(&path, stand.agents());
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
     offered(&mut client, &mut thread).await;
-    client.send(ClientMessage::Send { thread: thread.id, text: OVERTAKEN.to_owned() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: OVERTAKEN.to_owned(), send_id: SendId::new().unwrap() })
+        .await;
     let woke = |thread: &Thread| thread.items.iter().any(|item| item.text == "Mine");
     until(&mut client, &mut thread, "Claude's own turn", woke).await;
 
@@ -935,7 +949,9 @@ async fn a_claude_that_left_bypassing_permissions_in_a_turn_of_its_own_answers_t
         let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
         offered(&mut client, &mut thread).await;
         choose(&mut client, &mut thread, Part::Mode, "bypassPermissions", |stands| *stands == Stands::Waiting).await;
-        client.send(ClientMessage::Send { thread: thread.id, text: text.to_owned() }).await;
+        client
+            .send(ClientMessage::Send { thread: thread.id, text: text.to_owned(), send_id: SendId::new().unwrap() })
+            .await;
         let woke = |thread: &Thread| thread.items.iter().any(|item| item.text == "Mine");
         until(&mut client, &mut thread, "Claude's own turn", woke).await;
         stand.gate.notify_one();
@@ -1100,7 +1116,9 @@ fn a_pick_of_the_test_agents_left_waiting_as_the_daemon_stopped_is_taken_by_the_
     let id = run.block_on(async {
         let (mut client, mut thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
         offered(&mut client, &mut thread).await;
-        client.send(ClientMessage::Send { thread: thread.id, text: "Run".to_owned() }).await;
+        client
+            .send(ClientMessage::Send { thread: thread.id, text: "Run".to_owned(), send_id: SendId::new().unwrap() })
+            .await;
         until(&mut client, &mut thread, "a turn running", |thread| thread.running_turn.is_some()).await;
         choose(&mut client, &mut thread, Part::Model, "second", |stands| *stands == Stands::Waiting).await;
         thread.id

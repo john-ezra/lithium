@@ -4,7 +4,7 @@ mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
 use nullcode_protocol::{
-    Attachment, ClientMessage, DaemonMessage, ItemKind, Thread, ThreadEvent, ThreadId, ThreadSummary,
+    Attachment, ClientMessage, DaemonMessage, ItemKind, SendId, Thread, ThreadEvent, ThreadId, ThreadSummary,
 };
 use nullcoded::{Agent, Agents, EndedFuture, Start, TestAgent, Turn, TurnFuture};
 use std::path::{Path, PathBuf};
@@ -122,7 +122,9 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
         let mut watcher = Client::join(&path.0).await;
         assert_eq!(watcher.list().await.len(), 1);
         watcher.open(thread.id).await;
-        deleter.send(ClientMessage::Send { thread: thread.id, text: "Run it".to_owned() }).await;
+        deleter
+            .send(ClientMessage::Send { thread: thread.id, text: "Run it".to_owned(), send_id: SendId::new().unwrap() })
+            .await;
         let call = |message: &DaemonMessage| {
             matches!(
                 message,
@@ -144,7 +146,13 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
         let watcher_read = read_until(&mut watcher, &[&gone, &unlisted]).await;
         // Each asks what it may of the thread once it is gone, as a client that has yet to be told would.
         for client in [&mut deleter, &mut watcher] {
-            client.send(ClientMessage::Send { thread: running.id, text: "After".to_owned() }).await;
+            client
+                .send(ClientMessage::Send {
+                    thread: running.id,
+                    text: "After".to_owned(),
+                    send_id: SendId::new().unwrap(),
+                })
+                .await;
             client.send(ClientMessage::Interrupt { thread: running.id, turn: running.running_turn.unwrap() }).await;
             client.send(ClientMessage::Open { thread: running.id }).await;
         }
@@ -181,7 +189,8 @@ fn about(message: &DaemonMessage, thread: ThreadId) -> bool {
         DaemonMessage::Event { thread: id, .. }
         | DaemonMessage::Unlisted { thread: id }
         | DaemonMessage::Deleted { thread: id, .. }
-        | DaemonMessage::Gone { thread: id } => *id == thread,
+        | DaemonMessage::Gone { thread: id }
+        | DaemonMessage::NotKept { thread: id, .. } => *id == thread,
         DaemonMessage::Listed { thread: summary } => summary.id == thread,
         DaemonMessage::List { threads, .. } => threads.iter().any(|summary| summary.id == thread),
         // A terminal's messages are its own, which end with its own end, as a deleted thread's terminal's do.
@@ -200,7 +209,9 @@ fn nothing_of_a_thread_follows_the_answer_to_its_deletion() {
         let (mut client, thread) = Client::with_thread(&path.0, "running", &temp_folder()).await;
         client.list().await;
         // Nothing is read until the deletion is answered, so that the turn's events and summaries wait to be written.
-        client.send(ClientMessage::Send { thread: thread.id, text: "Run it".to_owned() }).await;
+        client
+            .send(ClientMessage::Send { thread: thread.id, text: "Run it".to_owned(), send_id: SendId::new().unwrap() })
+            .await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         let mut read = delete(&mut client, thread.id).await;
         while let Ok(message) = tokio::time::timeout(Duration::from_millis(300), client.message()).await {

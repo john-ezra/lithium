@@ -927,7 +927,7 @@ mod tests {
     use crate::agent::tests::{Started, answered_within, conversed, ended, items, started};
     use crate::child::tests::{LONGER_THAN_THE_PIPE, Script, deaf_after, playing};
     use nullcode_protocol::ItemKind::{Failure, Interruption, UserMessage};
-    use nullcode_protocol::ThreadEvent;
+    use nullcode_protocol::{SendId, ThreadEvent};
     use serde_json::{Value, json};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1174,7 +1174,7 @@ mod tests {
         let Started { _directory, store, thread, mut events } = started(Box::new(agent));
         let asked = || sent.lock().unwrap().iter().flatten().any(|line| line.contains("turn/start"));
 
-        thread.send("First".to_owned());
+        thread.send("First".to_owned(), SendId::new().unwrap()).unwrap();
         while !asked() {
             tokio::task::yield_now().await;
         }
@@ -1230,7 +1230,7 @@ mod tests {
         let let_go = Arc::default();
         let Started { _directory, thread, mut events, .. } = started(Box::new(deaf(answers(3), &let_go)));
 
-        thread.send(LONGER_THAN_THE_PIPE.to_owned());
+        thread.send(LONGER_THAN_THE_PIPE.to_owned(), SendId::new().unwrap()).unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;
         thread.interrupt(nullcode_protocol::ItemId(0));
         let in_time = tokio::time::timeout(Duration::from_secs(1), ended(&mut events)).await;
@@ -1256,7 +1256,7 @@ mod tests {
             started(Box::new(Codex::new(launch).agent(Path::new("/"), None)));
         let mut sent = BufReader::new(input).lines();
 
-        thread.send("First".to_owned());
+        thread.send("First".to_owned(), SendId::new().unwrap()).unwrap();
         while !sent.next_line().await.unwrap().unwrap().contains("turn/start") {}
         endless.store(true, Ordering::SeqCst);
         tokio::time::advance(ANSWER_WITHIN).await;
