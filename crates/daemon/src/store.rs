@@ -780,7 +780,6 @@ pub(crate) mod tests {
     use std::sync::atomic::AtomicU32;
     use std::time::Duration;
 
-    /// A directory of its own for one test, removed when dropped.
     /// A test's state directory, `0`, which is left for the store to make, inside a directory of the test's own that
     /// goes, with all it holds, once the test is done, so that whatever the test keeps [beside](Self::beside) the
     /// state goes with it.
