@@ -52,8 +52,11 @@ pub struct Changes {
     state: State,
     /// The number of the latest request for them, the only one whose answer is taken.
     asked: u64,
-    /// The path of the file chosen as they are read again, which stays chosen if it is among them.
+    /// The path of the file chosen as they are read again, which stays chosen if it is among them, as the daemon
+    /// sent it, since two paths may show alike.
     keep: Option<String>,
+    /// The paths of the files read, as the daemon sent them, in their order.
+    sent: Vec<String>,
     /// The file chosen, and the first of its rows shown.
     chosen: usize,
     top: usize,
@@ -66,6 +69,13 @@ pub struct Changes {
     colors: DiffColors,
 }
 
+/// How many rows of the page each part of the view gets, but the bar, the notes, and the keys.
+struct Room {
+    listed: usize,
+    rule: bool,
+    change: usize,
+}
+
 /// The rows of one file's change, laid out for a width, in one column or side by side.
 struct Laid {
     file: usize,
@@ -75,18 +85,22 @@ struct Laid {
     rows: Vec<Row>,
 }
 
+/// A line's number in a file, as a hunk counts it: from its header's, read as no more than `u32::MAX`, one more for each
+/// line after it, of which a hunk holds fewer than a `usize` counts, so that no count overflows.
+type Number = u64;
+
 /// A row of a file's change as it shows.
 enum Row {
     /// A hunk's opening line, or what is said of a change that does not show.
     Whole(String, Tone),
     /// One piece of a line in one column, with the lines it is in the file before and after, on its first piece.
-    Line { old: Option<u32>, new: Option<u32>, kind: Kind, text: String },
+    Line { old: Option<Number>, new: Option<Number>, kind: Kind, text: String },
     /// Side by side: what was on the left, and what is on the right.
     Pair(Option<Half>, Option<Half>),
 }
 
 struct Half {
-    number: Option<u32>,
+    number: Option<Number>,
     kind: Kind,
     text: String,
 }
@@ -108,7 +122,7 @@ enum Tone {
 
 /// A line of a file's hunks, as Git writes it.
 enum Hunked<'a> {
-    Header { old: u32, new: u32, text: &'a str },
+    Header { old: Number, new: Number, text: &'a str },
     Line(Kind, &'a str),
 }
 
@@ -154,6 +168,7 @@ impl Changes {
             state: State::Reading,
             asked: 0,
             keep: None,
+            sent: Vec::new(),
             chosen: 0,
             top: 0,
             files_top: 0,
@@ -168,8 +183,8 @@ impl Changes {
     /// and gives the number of the request that reads them, the one answer to which is taken.
     pub fn reading(&mut self, thread: ThreadId) -> u64 {
         if self.thread == Some(thread) {
-            if let State::Read(diff) = &self.state {
-                self.keep = diff.files.get(self.chosen).map(|file| file.path.clone());
+            if let State::Read(_) = &self.state {
+                self.keep = self.sent.get(self.chosen).cloned();
             }
         } else {
             (self.chosen, self.top, self.files_top, self.keep) = (0, 0, 0, None);
@@ -190,10 +205,10 @@ impl Changes {
         }
         self.state = match said {
             Ok(diff) => {
-                let diff = cleaned(app, diff);
-                let kept = self.keep.take().and_then(|path| diff.files.iter().position(|file| file.path == path));
+                self.sent = diff.files.iter().map(|file| file.path.clone()).collect();
+                let kept = self.keep.take().and_then(|path| self.sent.iter().position(|sent| *sent == path));
                 self.chosen = kept.unwrap_or(self.chosen).min(diff.files.len().saturating_sub(1));
-                State::Read(diff)
+                State::Read(cleaned(app, diff))
             }
             Err(reason) => refused(app, reason),
         };
@@ -237,7 +252,7 @@ impl Changes {
             (self.chosen, self.top) = (step(self.chosen, -1), 0);
             return None;
         }
-        let page = isize::try_from(self.room(app).1).unwrap_or(1).max(1);
+        let page = isize::try_from(self.room(app).change).unwrap_or(1).max(1);
         let by = match () {
             () if key.matches("up") => -1,
             () if key.matches("down") => 1,
@@ -251,16 +266,22 @@ impl Changes {
         None
     }
 
-    /// How many rows the list of files and the change of the file chosen each get, of the page's, but the bar's, the
-    /// notes', the rule's, and the keys'.
-    fn room(&self, app: &App) -> (usize, usize) {
+    /// How the page's rows go, but the bar's, the notes', and the keys': to the list of files, a third of them at
+    /// most but always the file chosen, then the rule, then the change of the file chosen; or, with no row left for
+    /// the change, all to the list, with no rule above nothing.
+    fn room(&self, app: &App) -> Room {
         let (width, height) = app.size();
         let notes = self.notes(app, width).len();
         let files = self.files_read();
-        let rest = usize::from(height).saturating_sub(2 + notes + usize::from(files > 0));
-        // A third of the rest at most, but always the file chosen.
-        let listed = files.min((rest / 3).max(1)).min(rest);
-        (listed, rest - listed)
+        let rest = usize::from(height).saturating_sub(2 + notes);
+        if files == 0 {
+            return Room { listed: 0, rule: false, change: rest };
+        }
+        let listed = files.min((rest.saturating_sub(1) / 3).max(1)).min(rest);
+        match rest - listed {
+            left if left >= 2 => Room { listed, rule: true, change: left - 1 },
+            _ => Room { listed: files.min(rest), rule: false, change: 0 },
+        }
     }
 
     /// How many files the changes hold, none until they are read.
@@ -279,7 +300,8 @@ impl Changes {
     /// What the view says under its bar, in lines of the page's width: that the changes are from the commit the
     /// folder is at now, each bound that cut them, and that a terminal too narrow shows one column. A page too short
     /// for them all whole keeps a line, cut to fit, of each that says the changes shown are not all of them, and
-    /// nothing of the others, so that the change gives way before they do.
+    /// nothing of the others, so that the change gives way before they do; and one too short even for those, as many
+    /// as leave a row for the bar and one for the keys.
     fn notes(&self, app: &App, width: u16) -> Vec<String> {
         // Each that says the changes shown are not all of them.
         let mut partial = Vec::new();
@@ -318,7 +340,8 @@ impl Changes {
         if lines.len() <= most {
             return lines;
         }
-        partial.iter().map(|note| cut_end(app, note, room)).collect()
+        let fits = usize::from(app.size().1).saturating_sub(2);
+        partial.iter().take(fits).map(|note| cut_end(app, note, room)).collect()
     }
 
     /// Draws the view as it stands, with the word for the link to the daemon while it is `down`, and the key that
@@ -352,8 +375,8 @@ impl Changes {
             .height(u16::try_from(notes.len()).unwrap_or(0))
             .visible(!notes.is_empty());
         let files = self.files_read();
-        let (listed, shown) = self.room(app);
-        let scrolls = self.chosen_rows(app) > shown;
+        let room = self.room(app);
+        let scrolls = room.change > 0 && self.chosen_rows(app) > room.change;
         let other_way = if self.side_by_side { "s one column" } else { "s side by side" };
         let keys = [
             Some("esc back"),
@@ -383,14 +406,14 @@ impl Changes {
         if let Some((said, color)) = said {
             self.rule.visible(false);
             self.files.height(0);
-            for line in wrapped(app, &said, inside).into_iter().take(shown) {
+            for line in wrapped(app, &said, inside).into_iter().take(room.change) {
                 self.rows.add(&Text::new(app, line).fg(color).padding_x(1).wrap(WrapMode::None));
             }
             return;
         }
-        self.draw_files(app, listed);
-        self.rule.visible(true).set_text("─".repeat(usize::from(width)));
-        self.draw_change(app, shown);
+        self.draw_files(app, room.listed);
+        self.rule.visible(room.rule).set_text("─".repeat(usize::from(width)));
+        self.draw_change(app, room.change);
     }
 
     /// Draws the list of files in `room` rows, from the one that keeps the file chosen in view.
@@ -464,7 +487,7 @@ impl Changes {
             }
             Row::Line { old, new, kind, text } => {
                 line.bg(background(*kind, colors));
-                let number = |number: &Option<u32>| match number {
+                let number = |number: &Option<Number>| match number {
                     Some(number) => format!("{number:>digits$}", digits = laid.digits),
                     None => " ".repeat(laid.digits),
                 };
@@ -658,8 +681,8 @@ fn lay_out(app: &App, file: &FileDiff, number: usize, width: u16, side_by_side: 
                         Kind::Removed => (Some(old), None),
                         Kind::Note => (None, None),
                     };
-                    old += u32::from(matches!(kind, Kind::Context | Kind::Removed));
-                    new += u32::from(matches!(kind, Kind::Context | Kind::Added));
+                    old += Number::from(matches!(kind, Kind::Context | Kind::Removed));
+                    new += Number::from(matches!(kind, Kind::Context | Kind::Added));
                     for (piece, text) in broken(app, &printable(text), room).into_iter().enumerate() {
                         let (old, new) = if piece == 0 { numbers } else { (None, None) };
                         rows.push(Row::Line { old, new, kind: *kind, text });
@@ -674,7 +697,7 @@ fn lay_out(app: &App, file: &FileDiff, number: usize, width: u16, side_by_side: 
 /// A line on one side of a change side by side, with its number on that side, if it has one.
 #[derive(Clone, Copy)]
 struct Side<'a> {
-    number: Option<u32>,
+    number: Option<Number>,
     kind: Kind,
     text: &'a str,
 }
@@ -760,7 +783,7 @@ fn hunked(hunks: &str) -> Vec<Hunked<'_>> {
                 let number = |mark: char| {
                     let from = line.find(mark)? + 1;
                     let digits = line[from..].split(|char: char| !char.is_ascii_digit()).next()?;
-                    digits.parse().ok()
+                    digits.parse::<u32>().ok().map(Number::from)
                 };
                 Hunked::Header { old: number('-').unwrap_or(0), new: number('+').unwrap_or(0), text: line }
             }
@@ -1072,6 +1095,88 @@ mod tests {
         for opening in ["This thread has no record", "The changes are longer", "Only the first 1000 files"] {
             assert!(said.iter().any(|row| row.starts_with(opening)), "{opening:?} is not said:\n{short}");
         }
+    }
+
+    /// On a page of five rows, with three notes and files, the bar, the notes, and the keys show, and the list of
+    /// files, the rule, and the change give way, in that order from the last.
+    #[test]
+    fn on_a_page_of_five_rows_the_notes_and_the_keys_show_and_the_rest_gives_way() {
+        let mut cut = changed();
+        cut.since = Since::Now("def5678".to_owned());
+        cut.cut = vec![Cut::Long { bytes: 4 * 1024 * 1024, every_file: true }, Cut::Untracked { listed: 1000 }];
+        let (app, _) = shown(60, 5, Ok(cut));
+        let short = settled(&app);
+
+        let said = rows(&short);
+        assert_eq!(said.len(), 5, "{short}");
+        assert!(said[0].starts_with("Changes since def5678"), "{short}");
+        for (row, opening) in
+            said[1..4].iter().zip(["This thread has no record", "The changes are longer", "Only the first"])
+        {
+            assert!(row.starts_with(opening), "{opening:?} is not said:\n{short}");
+        }
+        assert!(said[4].starts_with("esc back"), "{short}");
+    }
+
+    /// A page with no row for the change of the file chosen offers no scrolling, and no rule under the list of files
+    /// above nothing.
+    #[test]
+    fn a_page_with_no_row_for_the_change_offers_no_scrolling() {
+        let (app, _) = shown(100, 4, Ok(changed()));
+        let short = settled(&app);
+
+        let rule = "─".repeat(100);
+        assert_eq!(rows(&short)[1..3], ["› M crates/daemon/src/lib.rs +3 -1", "? notes.txt +2 -0"], "{short}");
+        assert!(!short.contains(&rule), "{short}");
+        assert!(!short.contains("scroll"), "{short}");
+    }
+
+    /// A hunk may name any line the daemon sends, and the lines after the last a number can say are numbered on, in
+    /// one column and side by side, without a panic.
+    #[test]
+    fn a_hunk_at_the_last_line_a_number_can_say_is_numbered_on() {
+        let hunk = "@@ -4294967295,2 +4294967295,2 @@\n-gone\n+come\n stays\n";
+        let diff = Diff {
+            since: Since::Started("abc1234".to_owned()),
+            files: vec![file("far.txt", Change::Modified, Some((1, 1)), hunks(hunk))],
+            cut: vec![],
+        };
+        let (app, _) = shown(100, 24, Ok(diff));
+        let one_column = settled(&app);
+        app.press("s");
+        let side_by_side = settled(&app);
+
+        let said = rows(&one_column);
+        for row in ["4294967295 - gone", "4294967295 + come", "4294967296 4294967296 stays"] {
+            assert!(said.contains(&row.to_owned()), "{row:?} is not shown:\n{one_column}");
+        }
+        let paired = rows(&side_by_side);
+        for row in ["4294967295 - gone │ 4294967295 + come", "4294967296 stays │ 4294967296 stays"] {
+            assert!(paired.contains(&row.to_owned()), "{row:?} is not shown:\n{side_by_side}");
+        }
+    }
+
+    /// After r, the file chosen is known by its path as the daemon sent it, so of two that show alike, the one chosen
+    /// stays chosen.
+    #[test]
+    fn the_file_chosen_is_known_again_by_its_path_as_sent_not_as_shown() {
+        let alike = || Diff {
+            since: Since::Started("abc1234".to_owned()),
+            files: vec![
+                file("x\rsame.txt", Change::Untracked, Some((1, 0)), hunks("@@ -0,0 +1 @@\n+one\n")),
+                file("same.txt", Change::Untracked, Some((2, 0)), hunks("@@ -0,0 +1,2 @@\n+one\n+two\n")),
+            ],
+            cut: vec![],
+        };
+        let (app, sent) = shown(100, 24, Ok(alike()));
+        app.press("tab");
+        let chosen = settled(&app);
+        app.press("r");
+        let again = answer(&app, &sent, Ok(alike()));
+
+        let row = "› ? same.txt +2 -0".to_owned();
+        assert!(rows(&chosen).contains(&row), "{chosen}");
+        assert!(rows(&again).contains(&row), "{again}");
     }
 
     /// What the daemon sends is cleaned as it enters the view, so a sentence is built only of clean parts: a carriage
