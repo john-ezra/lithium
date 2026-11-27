@@ -19,10 +19,11 @@
 //!   to one deadline, [`MAKING_LIMIT`] from when it began, so that a remote that never answers holds the user only
 //!   that long: a wait for the other start is ended then, no `git` of the start is begun after it, and one running
 //!   is ended at it.
-//! - It never asks the user anything: it is told not to prompt, has nothing to read on its input, and has no
-//!   terminal, as the leader of a session of its own. What the user's own settings give Git without asking, as a
-//!   credential helper, or an agent holding the user's keys, works as for the user's own `git`; what Git needed to
-//!   ask for and could not, it says in its refusal.
+//! - It never asks the user anything, by any route, whatever it is run for: it is told not to prompt at a terminal,
+//!   and to run no program to ask with, neither its own nor `ssh`'s, whatever the user's settings or environment name;
+//!   it has nothing to read on its input; and it has no terminal, as the leader of a session of its own. What the
+//!   user's own settings give Git without asking, as a credential helper, or an agent holding the user's keys, works
+//!   as for the user's own `git`; what Git needed to ask for and could not, it says at once in its refusal.
 //! - It starts nothing to go on in the background: no fsmonitor and no maintenance. Whatever is left in its session
 //!   when it ends, as of a hook's, is ended as an adapter's process group is, and so is everything in it when the
 //!   daemon stops, which then takes away whatever a start it cut off had made. A `git` is done once its session has
@@ -113,9 +114,18 @@ const MAKING_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// Each `git` as the log names it, should its group outlive being ended.
 const NAMED: &str = "a git the daemon ran";
 
-/// What every `git` the daemon runs is given in its environment, besides the daemon's: not to ask for a user name or
-/// a password at a terminal, which it has none of.
-const ENVIRONMENT: [(&str, &str); 1] = [("GIT_TERMINAL_PROMPT", "0")];
+/// What every `git` the daemon runs is given in its environment, in place of what the daemon's says of the same, so
+/// that it never asks anything, by any route, and so never waits on an answer no one is there to give. What the
+/// user's own settings answer with, without asking, as a credential helper or an agent holding his keys, still works.
+const ENVIRONMENT: [(&str, &str); 3] = [
+    // Not to ask for a user name or a password at a terminal, which it has none of.
+    ("GIT_TERMINAL_PROMPT", "0"),
+    // Nor to run a program to ask with, which could put a window on the screen of a machine no one is at. Set empty,
+    // it outranks the program `core.askPass` names, and `SSH_ASKPASS`, which Git would otherwise run.
+    ("GIT_ASKPASS", ""),
+    // Nor to have `ssh` run one, for a passphrase, a password, or a host it does not know, since OpenSSH 8.4.
+    ("SSH_ASKPASS_REQUIRE", "never"),
+];
 
 /// What every `git` the daemon runs of its own doing is given besides, in place of what the daemon's environment says
 /// of the same, so that it reaches no remote.
@@ -261,6 +271,15 @@ impl Git {
         let mut environment = vec![("GIT_CONFIG_GLOBAL".into(), file.clone()), ("GIT_CONFIG_SYSTEM".into(), file)];
         environment.extend(std::env::var_os("PATH").map(|path| ("PATH".into(), path)));
         Self { environment: Some(environment), ..Self::default() }
+    }
+
+    /// This, with `variables` in the environment every `git` starts from besides, as though the daemon had been
+    /// started where they are set.
+    #[cfg(test)]
+    fn given(mut self, variables: &[(&str, &OsStr)]) -> Self {
+        let environment = self.environment.as_mut().expect("only a test's git, with an environment of its own");
+        environment.extend(variables.iter().map(|(name, value)| (name.into(), value.into())));
+        self
     }
 
     /// Runs no more `git` but to take away what a start made, ends every `git` running, waits for every start it cut
@@ -839,7 +858,7 @@ mod tests {
         let read = [&["--no-pager"][..], &all, &["-c", "core.hooksPath=/dev/null", "status"]].concat();
         let make = [&all[..], &["status"]].concat();
         let undo = [&all[..], &["-c", "core.hooksPath=/dev/null", "status"]].concat();
-        let asks = [("GIT_TERMINAL_PROMPT", "0")];
+        let asks = [("GIT_TERMINAL_PROMPT", "0"), ("GIT_ASKPASS", ""), ("SSH_ASKPASS_REQUIRE", "never")];
         let reaches = [("GIT_ALLOW_PROTOCOL", ""), ("GIT_NO_LAZY_FETCH", "1")];
         let locks = [("GIT_OPTIONAL_LOCKS", "0")];
         let until = Instant::now();
@@ -1071,6 +1090,64 @@ mod tests {
                     begin this one";
         assert_eq!(reason.as_deref(), Some(said));
         nothing_left(&repository, &worktrees);
+    }
+
+    /// Answers whatever is asked at an address on this machine's loopback with `answer`, an HTTP response, until it is
+    /// dropped; and the address.
+    async fn answering(answer: &'static str) -> (tokio::task::JoinHandle<()>, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let answers = tokio::spawn(async move {
+            let mut answering = tokio::task::JoinSet::new();
+            while let Ok((mut asked, _)) = listener.accept().await {
+                answering.spawn(async move {
+                    let mut read = Vec::new();
+                    while !read.windows(4).any(|end| end == b"\r\n\r\n") {
+                        let mut chunk = [0; 1024];
+                        match asked.read(&mut chunk).await {
+                            Ok(got @ 1..) => read.extend_from_slice(&chunk[..got]),
+                            _ => return,
+                        }
+                    }
+                    let _ = asked.write_all(answer.as_bytes()).await;
+                });
+            }
+        });
+        (answers, address)
+    }
+
+    /// No `git` the daemon runs can ask anything, by any route: a making whose remote asks for a name and a password,
+    /// where the repository's settings and the daemon's environment each name a program to ask with, Git's and
+    /// `ssh`'s, runs none of them, and is refused at once, in Git's words.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_making_whose_remote_asks_for_a_password_runs_no_program_to_ask_with_and_is_refused_in_gits_words() {
+        let directory = TestDirectory::new();
+        let beside = &directory.0;
+        let url = format!("file://{}", origin(beside, "origin").display());
+        git(beside, &["clone", "--quiet", "--filter=blob:none", "--no-checkout", &url, "partial"]);
+        let partial = beside.join("partial");
+        let (asks, asked) = (beside.join("asks.sh"), beside.join("asked"));
+        std::fs::write(&asks, format!("#!/bin/sh\necho \"$*\" >> '{}'\necho secret\n", asked.display())).unwrap();
+        std::fs::set_permissions(&asks, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        git(&partial, &["config", "core.askPass", asks.to_str().unwrap()]);
+        let unauthorized = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\n\
+                            Content-Length: 0\r\nConnection: close\r\n\r\n";
+        let (answers, address) = answering(unauthorized).await;
+        git(&partial, &["config", "remote.origin.url", &format!("http://{address}/x.git")]);
+        let program = asks.as_os_str();
+        let given = [("GIT_ASKPASS", program), ("SSH_ASKPASS", program), ("SSH_ASKPASS_REQUIRE", OsStr::new("force"))];
+        let git_runs = Git::with_settings("/dev/null").given(&given);
+        let worktrees = beside.join("worktrees");
+
+        let made = tokio::time::timeout(HUNG, git_runs.make_worktree(&partial, None, &worktrees)).await;
+
+        answers.abort();
+        let reason = made.expect("the making waited for an answer").err().expect("the worktree was made");
+        assert!(reason.starts_with("Git would not make the worktree: "), "{reason}");
+        assert!(reason.contains("terminal prompts disabled"), "{reason}");
+        assert_eq!(std::fs::read_to_string(&asked).ok(), None, "a program was run to ask");
+        nothing_left(&partial, &worktrees);
     }
 
     /// No `git` of a making is started once the making's deadline has passed: not even looked for.
