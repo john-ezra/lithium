@@ -13,8 +13,9 @@
 //! The screen's state, and so its snapshot, ends at the last whole character or sequence written: the emulator holds
 //! the start of one that is yet to end, which shows nothing until it has. What the screen hands on of what it took ends
 //! there too, and it holds back the rest until it ends, so that a client given its snapshot and then what it hands
-//! on is given each character and sequence whole, never the tail of one as text. One scanner reads the bytes for that
-//! and for the character sets, as the emulator's parser does.
+//! on is given each character and sequence whole, never the tail of one as text; and of a sequence too long to hold
+//! back it hands on nothing. One scanner reads the bytes for that and for the character sets, as the emulator's parser
+//! does.
 
 use nullcode_protocol::TerminalSize;
 use std::num::NonZeroU16;
@@ -22,9 +23,10 @@ use std::num::NonZeroU16;
 /// The most columns and rows a terminal is given, whatever a client asks, which bounds what its screens keep.
 pub(crate) const LARGEST: TerminalSize = TerminalSize { cols: 512, rows: 256 };
 
-/// The most of a character or sequence yet to end that is held back from what is handed on, beyond which it is handed
-/// on as it stands: more than any but a string that carries data, such as an image, which would otherwise hold back
-/// everything after it for as long as it took to end.
+/// The most of a character or sequence yet to end that is held back from what is handed on, beyond which none of it is
+/// handed on, to anyone: more than any but a string that carries data, such as an image or a clipboard write, which
+/// would otherwise hold back everything after it for as long as it took to end. Handing on its beginning instead would
+/// leave a client that comes as it goes on, given a screen with no sequence under way, drawing the rest as text.
 const HELD_BACK: usize = 64 * 1024;
 
 /// What a terminal shows.
@@ -33,6 +35,8 @@ pub(crate) struct Screen {
     charsets: Charsets,
     /// What was taken since the last whole character or sequence, which is yet to be handed on.
     held: Vec<u8>,
+    /// Whether a sequence longer than [`HELD_BACK`] is under way, none of which is handed on.
+    passing_over: bool,
 }
 
 impl Screen {
@@ -42,19 +46,28 @@ impl Screen {
             parser: vt100::Parser::new_with_callbacks(rows, cols, 0, Modes::default()),
             charsets: Charsets::default(),
             held: Vec::new(),
+            passing_over: false,
         }
     }
 
     /// Takes in what the terminal's programs wrote, and returns what is to be handed on of it, and of what was held
-    /// back before: all of it up to where the screen's state now ends, or, past [`HELD_BACK`], all of it.
+    /// back before: all of it up to where the screen's state now ends, but for a sequence that goes past
+    /// [`HELD_BACK`], which is passed over up to where it ends, at its last byte or at an escape that begins another.
     pub(crate) fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         let mut translated = Vec::with_capacity(bytes.len());
-        // Where the bytes taken end at a whole character or sequence, counting those held back before.
+        // Where the bytes taken end at a whole character or sequence.
         let mut whole = None;
+        // Where a sequence passed over ends among them.
+        let mut resumes = (!self.passing_over).then_some(0);
         for (at, &byte) in bytes.iter().enumerate() {
+            if resumes.is_none() && byte == 0x1b {
+                resumes = Some(at);
+            }
             match self.charsets.next(byte) {
                 Scanned::Byte(byte) => translated.push(byte),
                 Scanned::Drawn(drawn) => translated.extend_from_slice(drawn.encode_utf8(&mut [0; 4]).as_bytes()),
+                Scanned::Ends => translated.extend_from_slice(b"\x1b\\"),
+                Scanned::Data => {}
                 // A full reset resets what is kept beside the emulator once the emulator has reached it.
                 Scanned::Reset => {
                     translated.push(byte);
@@ -65,14 +78,20 @@ impl Screen {
             }
             if self.charsets.is_between() {
                 whole = Some(at + 1);
+                resumes.get_or_insert(at + 1);
             }
         }
         self.parser.process(&translated);
+        let Some(resumes) = resumes else { return Vec::new() };
+        self.passing_over = false;
         let mut taken = std::mem::take(&mut self.held);
-        let handed = whole.map_or(0, |whole| taken.len() + whole);
-        taken.extend_from_slice(bytes);
+        let handed = whole.map_or(0, |whole| taken.len() + whole - resumes);
+        taken.extend_from_slice(&bytes[resumes..]);
         if taken.len() - handed <= HELD_BACK {
             self.held = taken.split_off(handed);
+        } else {
+            taken.truncate(handed);
+            self.passing_over = true;
         }
         taken
     }
@@ -221,7 +240,9 @@ impl vt100::Callbacks for Modes {
 /// Which characters the terminal draws for the letters a program writes, as it chose with designations and shifts:
 /// the main set, G0, or with a shift out, the second, G1, each ASCII or DEC Special Graphics; and where the bytes stand,
 /// within a character or a sequence, or between them. It reads the bytes as the emulator's parser does, `vte`'s
-/// rendering of DEC's own, to find the letters that are text, outside every sequence, and where each sequence ends.
+/// rendering of DEC's own, to find the letters that are text, outside every sequence, and where each sequence ends;
+/// but for where a lone string terminator of eight bits ends a string, which the two emulators read differently, and
+/// which it reads as the interface's does, giving the emulator here what makes it read the same.
 #[derive(Default)]
 struct Charsets {
     scan: Scan,
@@ -245,11 +266,11 @@ enum Scan {
     Control,
     /// A device control string's parameters and intermediate bytes, until its final byte begins its data.
     DeviceControl(Header),
-    /// A device control string's data, which ends at a string terminator.
+    /// A device control string's data, which ends at an escape, and so at the string terminator of seven bits.
     DeviceData,
-    /// An operating system command, such as a window's title, which ends at a bell or a string terminator.
+    /// An operating system command, such as a window's title, which ends at a bell or an escape.
     Command,
-    /// Another string, which only a string terminator ends.
+    /// Another string, which ends at an escape or at the string terminator of eight bits.
     String,
 }
 
@@ -272,6 +293,12 @@ enum Scanned {
     Drawn(char),
     /// The byte itself, which ends a full reset of the terminal.
     Reset,
+    /// A lone string terminator of eight bits that ends the string under way, as the interface's emulator reads it,
+    /// and the emulator here reads only the terminator of seven, an escape and a backslash, as doing so.
+    Ends,
+    /// A lone string terminator of eight bits that is data in the string under way, as the interface's emulator reads
+    /// it, and the emulator here would end the string at, so it is not given it.
+    Data,
 }
 
 impl Charsets {
@@ -327,7 +354,9 @@ impl Charsets {
             (Scan::DeviceControl(header), _) if header != Header::Ignored => {
                 (Scan::DeviceControl(header).after(byte), Scanned::Byte(byte))
             }
-            (Scan::DeviceData, 0x9c) | (Scan::Command, 0x07) => (Scan::Ground, Scanned::Byte(byte)),
+            (Scan::Command, 0x07) => (Scan::Ground, Scanned::Byte(byte)),
+            (Scan::String, 0x9c) => (Scan::Ground, Scanned::Ends),
+            (Scan::DeviceData, 0x9c) => (Scan::DeviceData, Scanned::Data),
             // Any other byte within a sequence goes on with it.
             (scan, _) => (scan, Scanned::Byte(byte)),
         };
@@ -501,7 +530,40 @@ mod tests {
         }
     }
 
-    /// What is held back of a sequence yet to end is bounded: past the bound it is handed on as it stands.
+    /// A sequence longer than what is held back, as a clipboard write or an image may be, is handed on to no one,
+    /// in part or whole, so that a client given the snapshot as it goes on, and then what is handed on, shows what one
+    /// given everything shows; whether it ends at the end of a string, or at an escape that begins another sequence,
+    /// which is handed on.
+    #[test]
+    fn a_client_that_comes_during_a_sequence_longer_than_is_held_back_shows_what_one_there_throughout_shows() {
+        let long = vec![b'A'; HELD_BACK + 100];
+        for (name, start, end) in [
+            ("clipboard", &b"text\x1b]52;c;"[..], &b"\x07after"[..]),
+            ("image", b"text\x1b_Gf=100;", b"\x1b\\after"),
+            ("cut short", b"text\x1b]52;c;", b"\x1b[31mred"),
+        ] {
+            let written = [start, &long, end].concat();
+            // Past the bound, partway through the sequence.
+            let joins = start.len() + HELD_BACK + 50;
+            let mut screen = Screen::new(SIZE);
+            let mut continuous = Screen::new(SIZE);
+
+            let before = screen.feed(&written[..joins]);
+            let mut late = fed(&screen.snapshot());
+            let after = screen.feed(&written[joins..]);
+            continuous.feed(&before);
+            continuous.feed(&after);
+            late.feed(&after);
+
+            let shown = |screen: &Screen| screen.parser.screen().contents_formatted();
+            assert_eq!(shown(&late), shown(&continuous), "{name}");
+            assert_eq!(shown(&continuous), shown(&fed(&[start, end].concat())), "{name}");
+            assert_eq!(before, b"text", "{name}");
+        }
+    }
+
+    /// What is held back of a sequence yet to end is bounded: past the bound it is passed over, and what follows its
+    /// end is handed on.
     #[test]
     fn what_is_held_back_of_a_sequence_yet_to_end_is_bounded() {
         let mut screen = Screen::new(SIZE);
@@ -510,8 +572,9 @@ mod tests {
         let data = screen.feed(&vec![b'A'; HELD_BACK]);
 
         assert_eq!(started, b"text");
-        assert_eq!(data.len(), "\x1b]52;c;".len() + HELD_BACK);
-        assert_eq!(screen.feed(b"\x07after"), b"\x07after");
+        assert_eq!(data, b"");
+        assert_eq!(screen.held.len(), 0);
+        assert_eq!(screen.feed(b"AA\x07after"), b"after");
     }
 
     /// The sets go on after sequences that end as the emulator ends them: a control sequence that an escape cut
@@ -533,6 +596,34 @@ mod tests {
             let screen = fed(&[sets, sequence].concat());
 
             assert_eq!(screen.contents(), drawn, "{}", sequence.escape_ascii());
+        }
+    }
+
+    /// A lone 0x9c, the string terminator of eight bits, which in UTF-8 is also the last byte of a character such as
+    /// `Ü`, ends a string as the interface's emulator ends it, as found by writing each to it: an application program
+    /// command, a privacy message, or a start of string, but neither an operating system command nor a device control
+    /// string, which go on to their escape and backslash. So the screen shows what follows such an end, and hands it
+    /// on, and holds back what follows the others.
+    #[test]
+    fn a_lone_string_terminator_of_eight_bits_ends_a_string_as_the_interfaces_emulator_ends_it() {
+        for (start, ends) in [
+            (&b"\x1b_x"[..], true),
+            (b"\x1b^x", true),
+            (b"\x1bXx", true),
+            (b"\x1b]0;t", false),
+            (b"\x1bPq", false),
+            (b"\x1bP$q", false),
+        ] {
+            let mut screen = Screen::new(SIZE);
+
+            let handed = screen.feed(&[b"a", start, b"in\x9cafter"].concat());
+
+            let name = start.escape_ascii();
+            let (shown, handed_on) = if ends { ("aafter", 6 + start.len() + 3) } else { ("a", 1) };
+            assert_eq!(screen.contents(), shown, "{name}");
+            assert_eq!(handed.len(), handed_on, "{name}");
+            screen.feed(b"\x1b\\more");
+            assert!(screen.contents().ends_with("more"), "{name}");
         }
     }
 
