@@ -35,7 +35,8 @@
 //! - A start that does not finish takes away what it made, and only that, as it knew it before Git ran: the folder
 //!   it made, known by its device and inode; Git's record of the worktree, found among the repository's records by
 //!   the folder it names; and the branch, which no branch had before, only while it points where the start put it.
-//!   Nothing in the worktree is followed to find any of them, and no hook runs as they are taken away. What Git
+//!   A record Git began since the start ran it and never finished names no folder, so it is said to be left, and
+//!   left. Nothing in the worktree is followed to find any of them, and no hook runs as they are taken away. What Git
 //!   fetched into the repository on the way is the repository's, as under the user's own `git`, and stays.
 //! - Reading where a folder stands, which the daemon does by itself, runs nothing: no hook, no pager, no fsmonitor,
 //!   and no filter, since neither command it runs converts a file's contents; it takes no lock it can do without, so
@@ -244,6 +245,17 @@ struct Making {
     /// first, each to take away once it is empty again: the repository's for its records, which Git makes, and the
     /// daemon's for the repository's worktrees, which [`reserve`] makes.
     holders: Vec<PathBuf>,
+    /// The names of the records Git kept of the repository's worktrees before the start ran it.
+    records: Vec<OsString>,
+}
+
+/// A record Git keeps of a worktree, as it bears on a start's.
+enum Record {
+    /// The one that names the start's worktree, and so the start's own.
+    Named(PathBuf),
+    /// One that names no worktree, which Git began after the start looked and did not finish, as when it is killed
+    /// between making the record's folder and naming the worktree in it, and which may be the start's.
+    Begun(PathBuf),
 }
 
 /// Where a folder that a worktree is made from stands in its repository.
@@ -371,7 +383,8 @@ impl Git {
             &folder_name(&branch, "worktree"),
         )?;
         let holders = records.into_iter().chain(holder).collect();
-        let made = Making { repository: real, directory, identity, branch, commit, holders };
+        let records = record_names(&real);
+        let made = Making { repository: real, directory, identity, branch, commit, holders, records };
         let Some(path) = made.directory.to_str().map(str::to_owned) else {
             let why = "the daemon's state directory has a name that is not UTF-8".to_owned();
             return Err(self.take_away(&made, why).await);
@@ -413,12 +426,13 @@ impl Git {
     }
 
     /// `why` a start failed, once what it `made` is taken away, with what is left of it, each named whole, if not all
-    /// of it can be: the worktree's folder, if it is still the one the start made; then Git's record of the worktree;
-    /// then the branch, if it still points where the start put it. Each goes only once all before it has, so that
-    /// nothing left is Git's record of, or the branch of, a worktree that is gone.
+    /// of it can be: the worktree's folder, if it is still the one the start made; then Git's record of the worktree,
+    /// or what Git began of one, which is only said, since nothing in it says whose it is; then the branch, if it
+    /// still points where the start put it. Each goes only once all before it has, so that nothing left is Git's
+    /// record of, or the branch of, a worktree that is gone.
     async fn take_away(&self, made: &Making, why: String) -> String {
         let directory = made.directory.display();
-        let record = record_of(&made.repository, &made.directory);
+        let record = record_of(&made.repository, &made.directory, &made.records);
         let mut left = Vec::new();
         match std::fs::symlink_metadata(&made.directory) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -431,8 +445,13 @@ impl Git {
         let records = made.repository.join("worktrees");
         match record {
             Ok(None) => {}
-            Ok(Some(record)) if left.is_empty() && std::fs::remove_dir_all(&record).is_ok() => {}
-            Ok(Some(record)) => left.push(format!("Git's record of the worktree at {}", record.display())),
+            Ok(Some(Record::Named(record))) if left.is_empty() && std::fs::remove_dir_all(&record).is_ok() => {}
+            Ok(Some(Record::Named(record))) => {
+                left.push(format!("Git's record of the worktree at {}", record.display()))
+            }
+            Ok(Some(Record::Begun(record))) => {
+                left.push(format!("what Git began of a record of a worktree at {}", record.display()));
+            }
             Err(()) => left.push(format!("whatever Git keeps of the worktree in {}", records.display())),
         }
         if left.is_empty() {
@@ -732,11 +751,19 @@ fn folder_name(name: &str, otherwise: &str) -> String {
     }
 }
 
+/// The names of the records Git keeps of the worktrees of the repository whose Git directory is `repository`, as far
+/// as they can be read.
+fn record_names(repository: &Path) -> Vec<OsString> {
+    let records = std::fs::read_dir(repository.join("worktrees")).into_iter().flatten();
+    records.filter_map(|record| Some(record.ok()?.file_name())).collect()
+}
+
 /// Git's record of the worktree whose folder is `directory`, among the records of the repository whose Git directory
 /// is `repository`, both with their links resolved: the one whose `gitdir` names the worktree's `.git`, by a path of
-/// its own or one from the record, as Git writes either. Nothing in the worktree is read. The error is a repository
-/// whose records cannot be read.
-fn record_of(repository: &Path, directory: &Path) -> Result<Option<PathBuf>, ()> {
+/// its own or one from the record, as Git writes either; or else one with no `gitdir` to read that is not among
+/// `known`, the records there were before Git ran. Nothing in the worktree is read. The error is a repository whose
+/// records cannot be read.
+fn record_of(repository: &Path, directory: &Path, known: &[OsString]) -> Result<Option<Record>, ()> {
     let records = match std::fs::read_dir(repository.join("worktrees")) {
         Ok(records) => records,
         // Where Git keeps no records, as when something else is there, it has none of this worktree.
@@ -746,14 +773,20 @@ fn record_of(repository: &Path, directory: &Path) -> Result<Option<PathBuf>, ()>
         Err(_) => return Err(()),
     };
     let named = directory.join(".git");
+    let mut begun = None;
     for record in records {
-        let record = record.map_err(drop)?.path();
-        let Ok(names) = std::fs::read_to_string(record.join("gitdir")) else { continue };
-        if lexically(&record.join(names.strip_suffix('\n').unwrap_or(&names))) == named {
-            return Ok(Some(record));
+        let record = record.map_err(drop)?;
+        let (name, record) = (record.file_name(), record.path());
+        match std::fs::read_to_string(record.join("gitdir")) {
+            Ok(names) if lexically(&record.join(names.strip_suffix('\n').unwrap_or(&names))) == named => {
+                return Ok(Some(Record::Named(record)));
+            }
+            Ok(_) => {}
+            Err(_) if !known.contains(&name) => begun = Some(Record::Begun(record)),
+            Err(_) => {}
         }
     }
-    Ok(None)
+    Ok(begun)
 }
 
 /// `path` with each `.` taken out and each `..` taking out the name before it, as the kernel reads them in a path
@@ -1316,6 +1349,43 @@ mod tests {
             let folder = worktrees.join(format!("project/nullcode-{}/src", number + 1));
             assert_eq!(made.folder, std::fs::canonicalize(folder).unwrap().to_str().unwrap(), "{variable}");
         }
+    }
+
+    /// A start that does not finish says, as what is left, a record of a worktree Git began and did not finish since
+    /// the start ran it, as Git leaves when it is killed between making the record's folder and naming the worktree
+    /// in it, which says too little for the start to know it for its own and take it away; and it says nothing of a
+    /// record no less unfinished that was there before.
+    #[tokio::test]
+    async fn a_start_says_what_git_began_of_a_record_since_it_ran_git_is_left() {
+        let directory = TestDirectory::new();
+        let repository = origin(&directory.0, "project");
+        let commit = git(&repository, &["rev-parse", "HEAD"]);
+        let records = std::fs::canonicalize(repository.join(".git")).unwrap().join("worktrees");
+        std::fs::create_dir_all(records.join("old")).unwrap();
+        std::fs::write(records.join("old/locked"), "initializing").unwrap();
+        let reserved = reserve(&directory.0.join("worktrees"), "project", "nullcode-1").unwrap();
+        let made = Making {
+            repository: records.parent().unwrap().to_owned(),
+            directory: reserved.directory,
+            identity: reserved.identity,
+            branch: "nullcode-1".to_owned(),
+            commit: commit.clone(),
+            holders: reserved.holder.into_iter().collect(),
+            records: record_names(records.parent().unwrap()),
+        };
+        git(&repository, &["branch", "nullcode-1", &commit]);
+        std::fs::create_dir(records.join("nullcode-1")).unwrap();
+        std::fs::write(records.join("nullcode-1/locked"), "initializing").unwrap();
+
+        let reason = Git::with_settings("/dev/null").take_away(&made, "Git would not make the worktree".into()).await;
+
+        let left = format!(
+            "Git would not make the worktree, and what Git began of a record of a worktree at {} and the branch \
+             nullcode-1 are left",
+            records.join("nullcode-1").display()
+        );
+        assert_eq!(reason, left);
+        assert!(records.join("old").is_dir(), "a record that was there before is gone");
     }
 
     /// No `git` of a making is started once the making's deadline has passed: not even looked for.
