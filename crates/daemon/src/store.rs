@@ -444,6 +444,7 @@ fn thread_ids(threads: &Path) -> io::Result<Vec<ThreadId>> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    pub(crate) use super::journal::tests::{Fault, Faults, failing_thread};
     use super::*;
     use nullcode_protocol::{Item, ItemId, ItemKind, ItemState};
     use std::sync::atomic::AtomicU32;

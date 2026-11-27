@@ -416,9 +416,9 @@ impl Record {
         item
     }
 
-    /// Why changes to the thread are missing from its file, if they are.
+    /// Why changes to the thread are missing from its file, if they still are once it has been tried again.
     fn unsaved(&self) -> Option<String> {
-        self.lock().journal.behind()
+        self.lock().journal.behind_now()
     }
 
     /// Records `kept` for the thread's agent alone: no client is sent it, and the thread does not hold it.
@@ -693,6 +693,44 @@ mod tests {
             [gate, bell],
             opened,
         )
+    }
+
+    /// A message is refused only while the file cannot be written: one whose turn comes just after a write failed, as
+    /// the turn before ended, is answered if the file can be written again by then, and the file has it all.
+    #[tokio::test]
+    async fn a_message_is_answered_once_the_file_can_be_written_again_though_the_last_write_failed() {
+        use crate::store::tests::{Fault, Faults, failing_thread};
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let faults = Faults::default();
+        let (gate, prompts) = (Arc::new(tokio::sync::Notify::new()), Arc::new(Mutex::new(Vec::new())));
+        let agent = Gated { gate: gate.clone(), prompts: prompts.clone() };
+        let thread = Thread::start(
+            failing_thread(&directory, &store, 1, faults.clone()),
+            store.clone(),
+            Box::new(agent),
+            unlisted(),
+        );
+        let (_, mut events) = thread.subscribe();
+        thread.send("First".to_owned());
+        while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnStarted { .. }) {}
+        thread.send("Second".to_owned());
+        waits(&mut events, "Second").await;
+
+        // The reply's start and end are written, and the end of the turn is not.
+        faults.lock().unwrap().extend([Fault::Succeeds, Fault::Succeeds, Fault::Refused]);
+        gate.notify_one();
+        let mut completed = 0;
+        while completed < 2 {
+            completed += usize::from(events.recv().await.unwrap() == ThreadEvent::TurnCompleted);
+        }
+
+        let answered = |text: &str| (ItemKind::AssistantText, text.to_owned());
+        let user = |text: &str| (ItemKind::UserMessage, text.to_owned());
+        let conversation = [user("First"), answered("Answered"), user("Second"), answered("Answered")];
+        assert_eq!(shown(&thread), conversation);
+        assert_eq!(*prompts.lock().unwrap(), [r#"Message("First")"#, r#"Message("Second")"#]);
+        assert_eq!(store.load(thread.id()).unwrap().thread, thread.subscribe().0, "the file lacks part of the thread");
     }
 
     /// The agent woke while a message waited, both behind the same turn. What the agent has started already comes

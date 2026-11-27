@@ -234,6 +234,16 @@ impl Journal {
     pub(crate) fn behind(&self) -> Option<String> {
         lock(&self.0).behind.clone()
     }
+
+    /// Why changes clients have seen are missing from the file, if they still are once the journal has tried to write
+    /// them now. Must be called inside a Tokio runtime.
+    pub(crate) fn behind_now(&self) -> Option<String> {
+        let mut open = lock(&self.0);
+        if !open.closed {
+            catch_up(&Arc::downgrade(&self.0), &mut open);
+        }
+        open.behind.clone().filter(|_| !open.pending.is_empty())
+    }
 }
 
 impl Shared {
@@ -422,11 +432,11 @@ fn lock(open: &Mutex<Open>) -> MutexGuard<'_, Open> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{COMBINE_FOR, FileId, Journal, Target, ThreadFile, Unwritten};
     use crate::store::open_files::OpenFiles;
     use crate::store::tests::{TestDirectory, header, held_open};
-    use crate::store::{LoadedThread, Store, VERSION};
+    use crate::store::{LoadedThread, Store, StoredThread, VERSION};
     use nullcode_protocol::{ItemId, ItemKind, Thread, ThreadEvent, ThreadId};
     use std::collections::VecDeque;
     use std::fs::File;
@@ -438,7 +448,7 @@ mod tests {
 
     /// How one write to a [`Failing`] file goes wrong.
     #[derive(Clone, Copy)]
-    enum Fault {
+    pub(crate) enum Fault {
         Succeeds,
         Refused,
         /// The first so many bytes land, and the rest do not.
@@ -449,9 +459,12 @@ mod tests {
     /// when it is synced to disk.
     struct Failing {
         file: File,
-        faults: Mutex<VecDeque<Fault>>,
+        faults: Faults,
         synced: Arc<AtomicBool>,
     }
+
+    /// How a [`Failing`] file's next writes go wrong, in order, to which more may be added as it is written.
+    pub(crate) type Faults = Arc<Mutex<VecDeque<Fault>>>;
 
     impl Target for Failing {
         fn cut(&self, length: u64) -> io::Result<()> {
@@ -487,16 +500,31 @@ mod tests {
         id: u64,
         faults: Vec<Fault>,
     ) -> (Journal, Arc<AtomicBool>) {
+        let (stored, synced) = failing_file(directory, store, id, Arc::new(Mutex::new(faults.into())));
+        (stored.journal, synced)
+    }
+
+    /// A new thread `id` as the store keeps it, over a file whose writes go wrong as `faults` say.
+    pub(crate) fn failing_thread(directory: &TestDirectory, store: &Store, id: u64, faults: Faults) -> StoredThread {
+        failing_file(directory, store, id, faults).0
+    }
+
+    fn failing_file(
+        directory: &TestDirectory,
+        store: &Store,
+        id: u64,
+        faults: Faults,
+    ) -> (StoredThread, Arc<AtomicBool>) {
         let path = directory.thread_file(id);
         std::fs::write(&path, header(id, VERSION)).unwrap();
         let file = File::options().append(true).open(&path).unwrap();
         let metadata = file.metadata().unwrap();
         let (file_id, whole) = (FileId::of(&metadata), metadata.len());
         let synced = Arc::new(AtomicBool::new(false));
-        let file = Arc::new(Failing { file, faults: Mutex::new(faults.into()), synced: synced.clone() });
+        let file = Arc::new(Failing { file, faults, synced: synced.clone() });
         let (thread, kept) = (Thread::new(ThreadId(id), "test", "/"), None);
         let file = ThreadFile { path, file, file_id, length: whole, whole };
-        (store.resume(LoadedThread { thread, next_item: 0, kept, handed: None, file }).journal, synced)
+        (store.resume(LoadedThread { thread, next_item: 0, kept, handed: None, file }), synced)
     }
 
     /// The changes of one exchange whose items start at `first`, the reply streamed in `pieces`.
