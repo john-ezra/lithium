@@ -656,6 +656,7 @@ fn others_in_group(_leader: libc::pid_t) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::tests::TestDirectory;
     use std::process::Stdio;
 
     /// Starts, as an adapter in `groups`, a command that, asked to end, takes a moment to, and then marks `done`, and
@@ -674,15 +675,11 @@ mod tests {
         child
     }
 
-    /// Where a test's command marks that it is done.
-    fn mark(name: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("nullcode-group-{name}-{}", std::process::id()))
-    }
-
     /// Whoever waits for a group to end may stop waiting; the group is still given the whole of its time to end.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_group_is_given_its_time_to_end_even_when_whoever_ended_it_stops_waiting() {
-        let (groups, done) = (Groups::default(), mark("given-time"));
+        let directory = TestDirectory::new();
+        let (groups, done) = (Groups::default(), directory.beside("given-time"));
         let child = ending_slowly(&groups, &done, false).await;
         let leader = child.id().unwrap() as libc::pid_t;
         let held = tokio::spawn(groups.clone().end_when(child, std::future::pending::<()>()));
@@ -691,17 +688,16 @@ mod tests {
         groups.end(leader).await;
 
         held.abort();
-        let ended_by_itself = done.exists();
-        let _ = std::fs::remove_file(&done);
-        assert!(ended_by_itself, "the group was killed before its time to end was up");
+        assert!(done.exists(), "the group was killed before its time to end was up");
     }
 
     /// A runtime shutting down cancels a task as it is spawned, once its workers have closed its list of tasks. A
     /// group whose ending is cancelled so is ended at once, and whoever ended it is not left waiting.
     #[test]
     fn a_group_ended_as_the_runtime_shuts_down_is_ended_at_once() {
-        let (groups, running) = (Groups::default(), tokio::runtime::Runtime::new().unwrap());
-        let mut child = running.block_on(ending_slowly(&groups, &mark("shut-down"), true));
+        let (groups, running, directory) =
+            (Groups::default(), tokio::runtime::Runtime::new().unwrap(), TestDirectory::new());
+        let mut child = running.block_on(ending_slowly(&groups, &directory.beside("shut-down"), true));
         let leader = child.id().unwrap() as libc::pid_t;
         let shut = tokio::runtime::Runtime::new().unwrap();
         let shutting = shut.handle().clone();
@@ -733,10 +729,10 @@ mod tests {
     /// tell is empty, which is said once, for the thread whose group it was.
     #[tokio::test(flavor = "multi_thread")]
     async fn ending_a_threads_groups_says_whether_each_is_known_to_have_ended() {
-        let groups = Groups::default();
+        let (groups, directory) = (Groups::default(), TestDirectory::new());
         let mut known = Vec::new();
         for untold in [false, true] {
-            let child = ending_slowly(&groups, &mark(&format!("told-{untold}")), false).await;
+            let child = ending_slowly(&groups, &directory.beside(&format!("told-{untold}")), false).await;
             let leader = child.id().unwrap() as libc::pid_t;
             if untold {
                 UNTOLD.lock().unwrap().push(leader);
@@ -747,17 +743,14 @@ mod tests {
             UNTOLD.lock().unwrap().retain(|&untold| untold != leader);
         }
         known.push(groups.end_all_of(ThreadId(1)).await);
-        for untold in [false, true] {
-            let _ = std::fs::remove_file(mark(&format!("told-{untold}")));
-        }
         assert_eq!(known, [true, false, true], "known to have ended, the group told and untold, then nothing left");
     }
 
     /// A daemon that cannot wait any longer for its adapters kills what is left of them as it goes.
     #[tokio::test(flavor = "multi_thread")]
     async fn killing_every_group_at_once_leaves_none() {
-        let groups = Groups::default();
-        let child = ending_slowly(&groups, &mark("killed"), true).await;
+        let (groups, directory) = (Groups::default(), TestDirectory::new());
+        let child = ending_slowly(&groups, &directory.beside("killed"), true).await;
         let leader = child.id().unwrap() as libc::pid_t;
         let held = tokio::spawn(groups.clone().end_when(child, std::future::pending::<()>()));
 
@@ -780,7 +773,8 @@ mod tests {
     /// gives up on the group once the program has written, while the program holds both pipes open.
     #[tokio::test]
     async fn what_a_program_wrote_is_read_until_its_ending_gives_up_and_no_longer() {
-        let written = mark("written");
+        let directory = TestDirectory::new();
+        let written = directory.beside("written");
         let mut command = Command::new("sh");
         command.arg("-c").arg(r#"echo out; echo err >&2; : > "$0"; exec sleep 60"#).arg(&written);
         let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
@@ -798,7 +792,6 @@ mod tests {
         let read = tokio::time::timeout(Duration::from_secs(50), reading).await;
 
         child.kill().await.unwrap();
-        let _ = std::fs::remove_file(&written);
         let (ended, read) = read.expect("the pipes were waited on to close");
         assert_eq!(ended.unwrap_err().to_string(), "it outlived being killed");
         read.unwrap();
@@ -888,7 +881,8 @@ mod tests {
     #[test]
     fn a_process_whose_name_is_not_utf8_is_still_found_in_its_group() {
         use std::os::unix::process::CommandExt;
-        let ready = std::env::temp_dir().join(format!("nullcode-named-{}", std::process::id()));
+        let directory = TestDirectory::new();
+        let ready = directory.beside("ready");
         // The member renames itself and stops, so that nothing else, named as programs usually are, is in the group.
         let member = r#"printf 'clean\377' > /proc/self/comm; : > "$0"; kill -STOP $$"#;
         let mut command = std::process::Command::new("sh");
@@ -904,7 +898,6 @@ mod tests {
         // SAFETY: kill takes integers, and the group is this test's.
         unsafe { libc::kill(-pid, libc::SIGKILL) };
         leader.wait().unwrap();
-        std::fs::remove_file(&ready).unwrap();
         assert_eq!(found, Some(true), "a process in the group was missed");
     }
 }

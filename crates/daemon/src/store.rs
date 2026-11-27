@@ -877,7 +877,7 @@ pub(crate) mod tests {
 
     impl Drop for TestDirectory {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.1);
+            crate::remove_test_folder(&self.1);
         }
     }
 

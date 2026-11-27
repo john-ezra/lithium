@@ -46,7 +46,7 @@ impl SocketPath {
 
 impl Drop for SocketPath {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
+        nullcoded::remove_test_folder(self.0.parent().unwrap());
     }
 }
 

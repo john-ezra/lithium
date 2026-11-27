@@ -510,9 +510,8 @@ async fn a_client_that_opens_a_thread_mid_reply_ends_with_the_whole_conversation
 async fn a_thread_starts_on_the_agent_named_in_the_folder_given_with_its_links_resolved() {
     let path = SocketPath::new();
     start_daemon(&path, agents(Duration::ZERO));
-    let folder = std::env::temp_dir().join(format!("nullcoded-folder-test-{}", std::process::id()));
+    let folder = path.0.with_file_name("folder");
     std::fs::create_dir_all(folder.join("real")).unwrap();
-    let _ = std::fs::remove_file(folder.join("link"));
     std::os::unix::fs::symlink(folder.join("real"), folder.join("link")).unwrap();
     let mut client = Client::join(&path.0).await;
 
@@ -522,7 +521,6 @@ async fn a_thread_starts_on_the_agent_named_in_the_folder_given_with_its_links_r
     client.exchange(&mut seen, "First").await;
     client.exchange(&mut seen, "Second").await;
     let real = std::fs::canonicalize(folder.join("real")).unwrap();
-    std::fs::remove_dir_all(&folder).unwrap();
 
     let real = real.to_str().unwrap();
     assert_eq!(first, fresh(first.id, "fails", real));
@@ -572,7 +570,7 @@ async fn the_list_names_the_agents_the_one_a_start_that_names_none_is_on_first()
 async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connection_goes_on() {
     let path = SocketPath::new();
     start_daemon(&path, agents(Duration::ZERO));
-    let file = std::env::temp_dir().join(format!("nullcoded-not-a-folder-{}", std::process::id()));
+    let file = path.0.with_file_name("not-a-folder");
     std::fs::write(&file, "").unwrap();
     let mut client = Client::join(&path.0).await;
 
@@ -599,7 +597,6 @@ async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connecti
         }
     }
     let started = client.start("test", &temp_folder()).await;
-    std::fs::remove_file(&file).unwrap();
 
     let expected = [
         "no agent named \"codex\"; it has asks, asks and holds on, asks and leaves, fails, panics, panics at once, test",
