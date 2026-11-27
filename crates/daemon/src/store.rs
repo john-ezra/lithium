@@ -487,9 +487,12 @@ impl Store {
     }
 
     /// Removes every stored content file no thread file refers to, unless not every entry among the threads has been
-    /// read to see what it refers to. Blocks on the disk.
+    /// read to see what it refers to. The thread files' directory is synced first, and nothing removed if it cannot
+    /// be, so that a thread's removal the last run could not sync is on disk before its content goes, and a power cut
+    /// never brings a thread back without it. Blocks on the disk.
     fn sweep(&self) -> io::Result<()> {
         let _open = self.writing()?;
+        sync_directory(&self.0.threads)?;
         self.0.content.sweep()
     }
 
@@ -1440,6 +1443,31 @@ pub(crate) mod tests {
             assert!(kept, "{elsewhere}: the content its file still refers to was removed");
             assert!(image.exists(), "{elsewhere}: the next start removed content a thread file refers to");
         }
+    }
+
+    /// A start removes content only once the disk keeps what the thread files' directory holds, so that a removal
+    /// the last run could not sync is on disk before the content it referred to goes: a start whose sync of it fails
+    /// removes nothing, and the next whose sync holds removes what no thread refers to.
+    #[tokio::test]
+    async fn a_start_removes_content_only_once_the_disk_keeps_the_thread_files_as_they_are() {
+        let directory = TestDirectory::new();
+        let store = started(&directory);
+        let (id, journal, image) = showing(&directory, &store, &[7; 1000]);
+        content::tests::FAILING.set(Some(directory.0.join("threads")));
+        store.delete(id, &journal).unwrap();
+        store.close();
+        drop((store, journal));
+
+        started(&directory);
+        let kept_unsynced = image.exists();
+        content::tests::FAILING.set(None);
+        content::tests::SYNCED.with_borrow_mut(Vec::clear);
+        started(&directory);
+
+        assert!(kept_unsynced, "a start that could not sync the thread files' directory removed content");
+        assert!(!image.exists(), "a start whose sync held kept content no thread refers to");
+        let synced: Vec<PathBuf> = content::tests::SYNCED.take().into_iter().map(|(synced, _)| synced).collect();
+        assert_eq!(synced, [directory.0.join("threads"), directory.0.join("content")]);
     }
 
     /// Content that cannot be removed as its last thread is deleted leaves the thread deleted, and the next daemon to
