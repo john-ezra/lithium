@@ -231,8 +231,8 @@ impl Turn {
 
     /// `content`, whose media type is `media_type`, as the daemon keeps it, which [`Self::attach`] describes.
     async fn kept(&self, media_type: &str, content: Vec<u8>) -> io::Result<Attachment> {
-        let (store, media_type) = (self.store.clone(), media_type.to_owned());
-        tokio::task::spawn_blocking(move || store.keep(&media_type, content)).await.map_err(io::Error::other)?
+        let (store, thread, media_type) = (self.store.clone(), self.thread(), media_type.to_owned());
+        tokio::task::spawn_blocking(move || store.keep(thread, &media_type, content)).await.map_err(io::Error::other)?
     }
 
     /// Keeps `kept` in the thread's record for the thread's agent, in place of whatever it kept before, such as the

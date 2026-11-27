@@ -1,8 +1,6 @@
 use crate::daemon::Daemon;
-use crate::thread::Thread;
-use nullcode_protocol::{
-    ClientMessage, DaemonMessage, DecodeError, Hello, ThreadEvent, ThreadId, ThreadSummary, decode, encode,
-};
+use crate::thread::{ListChange, Thread};
+use nullcode_protocol::{ClientMessage, DaemonMessage, DecodeError, Hello, ThreadEvent, decode, encode};
 use std::collections::HashSet;
 use std::io;
 use std::sync::Arc;
@@ -67,16 +65,31 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                         writer.write_all(&encode(&answer)).await?;
                         continue;
                     }
+                    // A client may name a thread another has just deleted, which it has yet to be told of.
                     ClientMessage::Send { thread: id, text } => {
-                        daemon.thread(id).ok_or_else(|| unknown(id))?.send(text);
+                        if let Some(thread) = daemon.thread(id) {
+                            thread.send(text);
+                        }
                         continue;
                     }
                     ClientMessage::Interrupt { thread: id, turn } => {
-                        daemon.thread(id).ok_or_else(|| unknown(id))?.interrupt(turn);
+                        if let Some(thread) = daemon.thread(id) {
+                            thread.interrupt(turn);
+                        }
                         continue;
                     }
                     ClientMessage::Answer { thread: id, item, answer } => {
-                        daemon.thread(id).ok_or_else(|| unknown(id))?.answer(item, answer);
+                        if let Some(thread) = daemon.thread(id) {
+                            thread.answer(item, answer);
+                        }
+                        continue;
+                    }
+                    ClientMessage::Delete { thread } => {
+                        let answer = match daemon.delete(thread).await {
+                            Ok(()) => DaemonMessage::Deleted { thread },
+                            Err(reason) => DaemonMessage::Refused { reason },
+                        };
+                        writer.write_all(&encode(&answer)).await?;
                         continue;
                     }
                 };
@@ -84,12 +97,14 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                     Ok(thread) if following.contains(&thread.id()) => DaemonMessage::Refused {
                         reason: format!("this connection already follows thread {}", thread.id().0),
                     },
-                    Ok(thread) => {
-                        following.insert(thread.id());
-                        let (snapshot, events) = thread.subscribe();
-                        followed.spawn(follow(thread, events, outbox.clone()));
-                        DaemonMessage::Opened { thread: snapshot }
-                    }
+                    Ok(thread) => match thread.subscribe() {
+                        Some((snapshot, events)) => {
+                            following.insert(thread.id());
+                            followed.spawn(follow(thread, events, outbox.clone()));
+                            DaemonMessage::Opened { thread: snapshot }
+                        }
+                        None => DaemonMessage::Refused { reason: format!("this daemon has no thread {}", thread.id().0) },
+                    },
                     Err(reason) => DaemonMessage::Refused { reason },
                 };
                 writer.write_all(&encode(&answer)).await?;
@@ -99,12 +114,6 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
     }
 }
 
-/// The failure of a client that names a thread the daemon does not have, which only a broken client can do, since
-/// a client learns of threads from the daemon.
-fn unknown(thread: ThreadId) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("no thread {}", thread.0))
-}
-
 /// The failure of the client's line `number`, counting its hello as the first, which says where and how it failed
 /// but not what it held, since the failure goes to the daemon's log.
 fn unreadable(number: u64, error: DecodeError) -> io::Error {
@@ -112,23 +121,28 @@ fn unreadable(number: u64, error: DecodeError) -> io::Error {
 }
 
 /// Hands each change to `thread` to the connection's `outbox`, and a fresh snapshot instead of the changes the
-/// connection fell too far behind to receive.
+/// connection fell too far behind to receive, until the thread is deleted, which it says last.
 async fn follow(
     thread: Arc<Thread>,
     mut events: broadcast::Receiver<ThreadEvent>,
     outbox: mpsc::Sender<DaemonMessage>,
 ) {
+    let id = thread.id();
     loop {
         let message = match events.recv().await {
-            Ok(event) => DaemonMessage::Event { thread: thread.id(), event },
-            Err(RecvError::Lagged(_)) => {
-                let snapshot;
-                (snapshot, events) = thread.subscribe();
-                DaemonMessage::Snapshot { thread: snapshot }
-            }
-            Err(RecvError::Closed) => return,
+            Ok(event) => DaemonMessage::Event { thread: id, event },
+            Err(RecvError::Lagged(_)) => match thread.subscribe() {
+                Some((snapshot, resubscribed)) => {
+                    events = resubscribed;
+                    DaemonMessage::Snapshot { thread: snapshot }
+                }
+                None => DaemonMessage::Gone { thread: id },
+            },
+            // A thread's events end only once it is deleted.
+            Err(RecvError::Closed) => DaemonMessage::Gone { thread: id },
         };
-        if outbox.send(message).await.is_err() {
+        let gone = matches!(message, DaemonMessage::Gone { .. });
+        if outbox.send(message).await.is_err() || gone {
             return;
         }
     }
@@ -138,12 +152,13 @@ async fn follow(
 /// connection fell too far behind to receive.
 async fn follow_list(
     daemon: Arc<Daemon>,
-    mut changes: broadcast::Receiver<ThreadSummary>,
+    mut changes: broadcast::Receiver<ListChange>,
     outbox: mpsc::Sender<DaemonMessage>,
 ) {
     loop {
         let message = match changes.recv().await {
-            Ok(thread) => DaemonMessage::Listed { thread },
+            Ok(ListChange::Listed(thread)) => DaemonMessage::Listed { thread },
+            Ok(ListChange::Unlisted(thread)) => DaemonMessage::Unlisted { thread },
             Err(RecvError::Lagged(_)) => {
                 let threads;
                 (threads, changes) = daemon.list();

@@ -1,6 +1,6 @@
 use crate::agent::{Agent, Constructor};
 use crate::store::Store;
-use crate::thread::{HeldSummary, Listing, Thread};
+use crate::thread::{HeldSummary, ListChange, Listing, Thread};
 use nullcode_protocol::{ThreadId, ThreadSummary};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -56,8 +56,9 @@ pub(crate) struct Daemon {
 
 impl Daemon {
     /// A daemon serving every thread in `store` whose agent is one of `agents`. A thread file that cannot be read,
-    /// or whose agent is not among them, is reported on stderr and left as it is. Must be called inside a Tokio
-    /// runtime; the error is the failure to list the store's threads.
+    /// or whose agent is not among them, is reported on stderr and left as it is. Stored content no thread file
+    /// refers to is removed. Must be called inside a Tokio runtime; the error is the failure to list the store's
+    /// threads or its content.
     pub(crate) fn open(store: Store, agents: Agents) -> io::Result<Self> {
         let mut threads = HashMap::new();
         let (list, _) = broadcast::channel(LIST_BACKLOG);
@@ -79,6 +80,9 @@ impl Daemon {
             let mut stored = store.resume(loaded);
             let agent = constructor(Path::new(&stored.thread.folder), stored.kept.take());
             threads.insert(id, Arc::new(Thread::start(stored, store.clone(), agent, list.clone())));
+        }
+        if let Err(error) = store.sweep() {
+            eprintln!("nullcoded: cannot remove the stored content no thread refers to: {error}");
         }
         Ok(Self { agents, store, threads: Mutex::new(threads), list })
     }
@@ -111,15 +115,30 @@ impl Daemon {
         self.lock().get(&id).cloned()
     }
 
+    /// Deletes the thread `id`, as [`Thread::delete`] says, and once it is gone from disk takes it out of the list.
+    /// The error says, for the user, why it was not deleted.
+    pub(crate) async fn delete(&self, id: ThreadId) -> Result<(), String> {
+        let thread = self.thread(id).ok_or_else(|| format!("this daemon has no thread {}", id.0))?;
+        let (store, deleting) = (self.store.clone(), thread.clone());
+        let deleted = tokio::task::spawn_blocking(move || deleting.delete(&store)).await;
+        deleted.map_err(io::Error::other).flatten().map_err(|error| error.to_string())?;
+        let mut threads = self.lock();
+        threads.remove(&id);
+        // Under the lock, so that a list taken holds the thread only if it is told of its leaving.
+        let _ = self.list.send(ListChange::Unlisted(id));
+        Ok(())
+    }
+
     /// The names of the agents threads start on, the first being the one a start that names none is on.
     pub(crate) fn agents(&self) -> Vec<String> {
         self.agents.names()
     }
 
-    /// Every thread's summary, in increasing order of id, and every summary sent from then on: each thread's that
-    /// starts, and each thread's whose summary changes. A summary may come again unchanged, but never after a later
-    /// one of its thread's, so a list that takes each as it comes ends as every thread stands.
-    pub(crate) fn list(&self) -> (Vec<ThreadSummary>, broadcast::Receiver<ThreadSummary>) {
+    /// Every thread's summary, in increasing order of id, and every change to the list from then on: the summary of
+    /// each thread that starts, and of each whose summary changes, and each thread deleted, after its last summary.
+    /// A summary may come again unchanged, but never after a later one of its thread's, so a list that takes each as
+    /// it comes ends as every thread stands.
+    pub(crate) fn list(&self) -> (Vec<ThreadSummary>, broadcast::Receiver<ListChange>) {
         let threads = self.lock();
         // Each summary is held as the list is followed, so that each change is either in the summary read or among
         // those that follow it, never both.
@@ -191,8 +210,9 @@ mod tests {
             });
 
             for (holds_it, mut changes) in taken {
-                let told =
-                    holds_it || std::iter::from_fn(|| changes.try_recv().ok()).any(|thread| thread.id == started);
+                let mut changes = std::iter::from_fn(|| changes.try_recv().ok());
+                let told = holds_it
+                    || changes.any(|change| matches!(change, ListChange::Listed(thread) if thread.id == started));
                 assert!(told, "round {round}: a list taken as thread {} started was never told of it", started.0);
             }
         }
@@ -282,7 +302,7 @@ mod tests {
             let now = thread.hold_summary().summary().clone();
             for (threads, mut changes) in taken {
                 let mut last = threads.into_iter().next_back();
-                while let Ok(change) = changes.try_recv() {
+                while let Ok(ListChange::Listed(change)) = changes.try_recv() {
                     last = Some(change);
                 }
                 assert_eq!(last.as_ref(), Some(&now), "turn {turn}: a list ended with the thread as it stood before");
@@ -337,7 +357,7 @@ mod tests {
             };
             for (threads, mut changes) in taken {
                 let mut seen: Vec<_> = threads.iter().filter(|listed| listed.id == thread.id()).map(stage).collect();
-                while let Ok(change) = changes.try_recv() {
+                while let Ok(ListChange::Listed(change)) = changes.try_recv() {
                     if change.id == thread.id() {
                         seen.push(stage(&change));
                     }

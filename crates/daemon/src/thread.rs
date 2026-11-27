@@ -4,6 +4,7 @@ use nullcode_protocol::{
     Answer, Attachment, Item, ItemId, ItemKind, ItemState, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary,
     WaitingMessage,
 };
+use std::io;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -13,8 +14,17 @@ use tokio::time::Instant;
 /// The most events a client may fall behind by before it is sent a fresh snapshot instead.
 const EVENT_BACKLOG: usize = 1024;
 
-/// Where threads send their summaries, to every client that follows the daemon's list.
-pub(crate) type Listing = broadcast::Sender<ThreadSummary>;
+/// Where threads send their summaries, and the daemon each thread deleted, to every client that follows its list.
+pub(crate) type Listing = broadcast::Sender<ListChange>;
+
+/// A change to the daemon's list of threads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ListChange {
+    /// A thread that started, or whose summary changed.
+    Listed(ThreadSummary),
+    /// A thread deleted, which nothing more comes of.
+    Unlisted(ThreadId),
+}
 
 /// How long an interrupted agent has to stop before the daemon ends its turn without it.
 pub(crate) const STOP_WITHIN: Duration = Duration::from_secs(5);
@@ -25,6 +35,8 @@ pub struct Thread {
     record: Arc<Record>,
     /// Tells the task that answers the thread's messages that a message waits.
     waiting: mpsc::UnboundedSender<()>,
+    /// Ends the task that answers the thread's messages, and with it the agent and any turn it is in.
+    answering: tokio::task::AbortHandle,
 }
 
 impl Thread {
@@ -40,16 +52,17 @@ impl Thread {
             )));
         }
         let (waiting, waits) = mpsc::unbounded_channel();
-        tokio::spawn(answer(record.clone(), store, agent, waits));
-        Self { id, record, waiting }
+        let answering = tokio::spawn(answer(record.clone(), store, agent, waits)).abort_handle();
+        Self { id, record, waiting, answering }
     }
 
     pub fn id(&self) -> ThreadId {
         self.id
     }
 
-    /// The thread as it stands, and every event that changes it from then on.
-    pub fn subscribe(&self) -> (Snapshot, broadcast::Receiver<ThreadEvent>) {
+    /// The thread as it stands, and every event that changes it from then on, which end once the thread is
+    /// deleted; or `None` once it has been.
+    pub fn subscribe(&self) -> Option<(Snapshot, broadcast::Receiver<ThreadEvent>)> {
         self.record.subscribe()
     }
 
@@ -76,6 +89,16 @@ impl Thread {
     /// Answers the permission request `item`, if it is open now and its turn has not been interrupted.
     pub fn answer(&self, item: ItemId, answer: Answer) {
         self.record.answer(item, answer);
+    }
+
+    /// Deletes the thread from `store`, as [`Store::delete`] says, once a change being made to it has been made, and
+    /// ends it: nothing more changes it, its events end, and its agent is dropped, in the middle of a turn or not,
+    /// which ends the agent's program. The error says why nothing was deleted, and the thread goes on as it was.
+    /// Blocks on the disk.
+    pub fn delete(&self, store: &Store) -> io::Result<()> {
+        self.record.delete(store)?;
+        self.answering.abort();
+        Ok(())
     }
 }
 
@@ -189,7 +212,8 @@ struct State {
     thread: Snapshot,
     next_item: u64,
     journal: Journal,
-    events: broadcast::Sender<ThreadEvent>,
+    /// `None` once the thread is deleted, which ends the events of each subscriber.
+    events: Option<broadcast::Sender<ThreadEvent>>,
     /// The thread's summary as last sent to `list`.
     summary: ThreadSummary,
     list: Listing,
@@ -216,10 +240,10 @@ impl State {
 impl Record {
     fn open(stored: StoredThread, list: Listing) -> Self {
         let StoredThread { thread, next_item, journal, .. } = stored;
-        let (events, _) = broadcast::channel(EVENT_BACKLOG);
+        let events = Some(broadcast::channel(EVENT_BACKLOG).0);
         let summary = thread.summary();
         // No one following the list is not a failure.
-        let _ = list.send(summary.clone());
+        let _ = list.send(ListChange::Listed(summary.clone()));
         Self { state: Mutex::new(State { thread, next_item, journal, events, summary, list, turn: None }) }
     }
 
@@ -384,9 +408,21 @@ impl Record {
         self.lock().thread.waiting.first().cloned()
     }
 
-    fn subscribe(&self) -> (Snapshot, broadcast::Receiver<ThreadEvent>) {
+    fn subscribe(&self) -> Option<(Snapshot, broadcast::Receiver<ThreadEvent>)> {
         let state = self.lock();
-        (state.thread.clone(), state.events.subscribe())
+        Some((state.thread.clone(), state.events.as_ref()?.subscribe()))
+    }
+
+    /// Deletes the thread from `store`, after which no change is made to it, and ends its events and its turn.
+    fn delete(&self, store: &Store) -> io::Result<()> {
+        let mut state = self.lock();
+        if state.events.is_none() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "it has been deleted already"));
+        }
+        store.delete(state.thread.id, &state.journal)?;
+        state.events = None;
+        state.turn = None;
+        Ok(())
     }
 
     fn publish_locked(state: &mut State, event: ThreadEvent) -> bool {
@@ -396,13 +432,15 @@ impl Record {
             return false;
         }
         state.thread.apply(&event);
-        // No subscribers is not a failure: the record still holds the change.
-        let _ = state.events.send(event);
+        // No subscribers is not a failure: the record still holds the change. A thread deleted records nothing.
+        if let Some(events) = &state.events {
+            let _ = events.send(event);
+        }
         // Most changes, such as appended text, leave the summary as it was, and are told apart from those that do
         // without building one.
         if state.thread.state() != state.summary.state || state.thread.title() != state.summary.title {
             state.summary = state.thread.summary();
-            let _ = state.list.send(state.summary.clone());
+            let _ = state.list.send(ListChange::Listed(state.summary.clone()));
         }
         true
     }
@@ -450,7 +488,7 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let agent = Box::new(Stuck { turns: 0 });
         let thread = Thread::start(store.create("test", "/").unwrap(), store.clone(), agent, unlisted());
-        let (_, mut events) = thread.subscribe();
+        let (_, mut events) = thread.subscribe().unwrap();
         thread.send("First".to_owned());
         thread.send("Second".to_owned());
         while !matches!(events.recv().await.unwrap(), ThreadEvent::ItemStarted { kind: ItemKind::ToolCall, .. }) {}
@@ -466,7 +504,7 @@ mod tests {
         let ended = tokio::time::timeout(STOP_WITHIN * 2, turns_end).await.expect("the stuck turn never ended");
 
         assert_eq!(ended, STOP_WITHIN, "the turn was not ended when its agent's time to stop ran out");
-        let conversation = thread.subscribe().0.items;
+        let conversation = thread.subscribe().unwrap().0.items;
         let conversation: Vec<_> =
             conversation.iter().map(|item| (item.kind, item.text.as_str(), item.state)).collect();
         let why = "You interrupted this turn. The agent had not stopped 5 seconds after being asked, so the daemon \
@@ -490,7 +528,7 @@ mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let record = Record::open(store.create("test", "/").unwrap(), unlisted());
-        let (_, mut events) = record.subscribe();
+        let (_, mut events) = record.subscribe().unwrap();
 
         store.close();
         record.publish(ThreadEvent::TurnCompleted);
@@ -500,7 +538,7 @@ mod tests {
             text: "Too late".to_owned(),
         });
 
-        assert_eq!(record.subscribe().0, Snapshot::new(ThreadId(1), "test", "/"));
+        assert_eq!(record.subscribe().unwrap().0, Snapshot::new(ThreadId(1), "test", "/"));
         assert!(events.try_recv().is_err(), "a client was sent a change the file never got");
     }
 
@@ -555,7 +593,7 @@ mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let (thread, gate, prompts) = gated(&store);
-        let (_, mut events) = thread.subscribe();
+        let (_, mut events) = thread.subscribe().unwrap();
         thread.send("First".to_owned());
         while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnStarted { .. }) {}
         thread.send("Second".to_owned());
@@ -640,7 +678,7 @@ mod tests {
             let directory = TestDirectory::new();
             let store = Store::open(&directory.0).unwrap();
             let (thread, [gate, bell], opened) = ringing(&store);
-            let (_, mut events) = thread.subscribe();
+            let (_, mut events) = thread.subscribe().unwrap();
             thread.send("First".to_owned());
             while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnStarted { .. }) {}
 
@@ -658,7 +696,7 @@ mod tests {
 
             assert!(ended.is_ok(), "the turns did not all run: {:?}", opened.lock().unwrap());
             assert_eq!(*opened.lock().unwrap(), [r#"Message("First")"#, "Woke", r#"Message("Second")"#]);
-            let items = thread.subscribe().0.items;
+            let items = thread.subscribe().unwrap().0.items;
             let kinds: Vec<_> = items.iter().map(|item| (item.kind, item.text.as_str())).collect();
             assert_eq!(
                 kinds,
@@ -690,7 +728,7 @@ mod tests {
         }
 
         assert!(opened.lock().unwrap().is_empty(), "a turn started that the file never got");
-        assert_eq!(thread.subscribe().0.items, []);
+        assert_eq!(thread.subscribe().unwrap().0.items, []);
     }
 
     /// An agent that panics each time it is asked to wait to wake, and counts the times in `asked`, and replies.
@@ -727,7 +765,7 @@ mod tests {
         let asked = Arc::<std::sync::atomic::AtomicUsize>::default();
         let agent = Panicking { asked: Arc::clone(&asked) };
         let thread = Thread::start(store.create("test", "/").unwrap(), store.clone(), Box::new(agent), unlisted());
-        let (_, mut events) = thread.subscribe();
+        let (_, mut events) = thread.subscribe().unwrap();
         let asked_at_least = |times| {
             let asked = Arc::clone(&asked);
             async move {
@@ -748,7 +786,7 @@ mod tests {
         let after = tokio::time::timeout(Duration::from_secs(5), answered).await;
 
         assert_eq!((before, after), (1, Ok(2)), "the agent was asked to wake again before it took a turn");
-        let items = thread.subscribe().0.items;
+        let items = thread.subscribe().unwrap().0.items;
         assert_eq!(items.iter().map(|item| item.text.as_str()).collect::<Vec<_>>(), ["First", "Answered"]);
     }
 
@@ -781,7 +819,7 @@ mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let thread = Thread::start(store.create("test", "/").unwrap(), store.clone(), Box::new(Flooding), unlisted());
-        let (_, mut events) = thread.subscribe();
+        let (_, mut events) = thread.subscribe().unwrap();
         // Long enough for the thread to be waiting for a message as the agent reads.
         tokio::time::sleep(Duration::from_millis(20)).await;
 
@@ -838,7 +876,7 @@ mod tests {
         let agent = Listening { heard: heard.clone(), fails_when_interrupted };
         let stored = store.create("test", "/").unwrap();
         let thread = Arc::new(Thread::start(stored, store.clone(), Box::new(agent), unlisted()));
-        let (_, mut events) = thread.subscribe();
+        let (_, mut events) = thread.subscribe().unwrap();
 
         // The two meet in a window of a few instructions, which enough rounds are all but certain to hit.
         for _ in 0..3000 {
@@ -866,7 +904,7 @@ mod tests {
             answering.join().unwrap();
             while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
 
-            let items = thread.subscribe().0.items;
+            let items = thread.subscribe().unwrap().0.items;
             let answered = items.iter().any(|item| item.id == request && item.state == ItemState::Complete);
             let heard = heard.lock().unwrap().clone();
             let expected: &[FromUser] = if answered {
@@ -890,7 +928,7 @@ mod tests {
             let directory = TestDirectory::new();
             let store = Store::open(&directory.0).unwrap();
             let (thread, gate, _) = gated(&store);
-            let (_, mut events) = thread.subscribe();
+            let (_, mut events) = thread.subscribe().unwrap();
             thread.send("First".to_owned());
             thread.send("Second".to_owned());
             let second = waits(&mut events, "Second").await;
@@ -902,9 +940,58 @@ mod tests {
                 completed += usize::from(events.recv().await.unwrap() == ThreadEvent::TurnCompleted);
             }
 
-            let items = thread.subscribe().0.items;
+            let items = thread.subscribe().unwrap().0.items;
             let kinds: Vec<_> = items.iter().map(|item| (item.kind, item.state)).collect();
             assert!(!kinds.iter().any(|(kind, _)| *kind == ItemKind::Interruption), "{items:#?}");
         }
+    }
+
+    /// An agent whose turn starts a tool call and never ends, and which says when it is dropped, as dropping an
+    /// agent ends its program.
+    struct Running {
+        dropped: Option<oneshot::Sender<()>>,
+    }
+
+    impl Agent for Running {
+        fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+            Box::pin(async move {
+                let _call = turn.start_item(ItemKind::ToolCall, "Bash sleep 60");
+                std::future::pending().await
+            })
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.dropped.take().map(|dropped| dropped.send(()));
+        }
+    }
+
+    /// A thread deleted as its turn runs leaves no agent's program running for it, and nothing of the turn reaches
+    /// the file or a client after: the agent is dropped, the turn's changes end, the file is gone, and the thread can
+    /// be neither opened nor deleted again.
+    #[tokio::test]
+    async fn a_thread_deleted_as_its_turn_runs_stops_its_agent_and_takes_no_more_changes() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (dropped, is_dropped) = oneshot::channel();
+        let agent = Box::new(Running { dropped: Some(dropped) });
+        let thread = Thread::start(store.create("test", "/").unwrap(), store.clone(), agent, unlisted());
+        let (_, mut events) = thread.subscribe().unwrap();
+        thread.send("First".to_owned());
+        while !matches!(events.recv().await.unwrap(), ThreadEvent::ItemStarted { kind: ItemKind::ToolCall, .. }) {}
+
+        thread.delete(&store).unwrap();
+        let agent_dropped = tokio::time::timeout(Duration::from_secs(5), is_dropped).await.is_ok();
+        thread.send("After".to_owned());
+        thread.interrupt(ItemId(0));
+        let after = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
+
+        assert!(agent_dropped, "the deleted thread's agent was not dropped");
+        assert_eq!(after, Ok(Err(broadcast::error::RecvError::Closed)), "the deleted thread's changes did not end");
+        assert!(!directory.thread_file(1).exists(), "the thread's file is still there");
+        assert!(thread.subscribe().is_none(), "the deleted thread can be opened");
+        assert!(thread.delete(&store).is_err(), "the thread was deleted twice");
+        assert!(store.close(), "the store does not say the disk has every change");
     }
 }

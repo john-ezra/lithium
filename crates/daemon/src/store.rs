@@ -4,10 +4,13 @@
 //! lock                   held by the one daemon using the directory
 //! threads/<id>.jsonl     each thread: a header line, then the changes that made it, one per line, only appended
 //! content/<sha256>       an image or a long output, kept once however many conversations refer to it
+//! last-thread            the highest id a thread has been given, once a thread has been deleted
 //! ```
 //!
 //! A thread's file is its only copy. Loading a thread replays its changes, and every later change is appended,
-//! so nothing on disk is ever rewritten.
+//! so nothing on disk is ever rewritten. Deleting a thread removes its file, and each content file no other thread
+//! refers to, and leaves no other trace of it. `last-thread` holds a number alone, so that the id of a thread deleted
+//! is never given again, though it was the highest.
 
 mod content;
 mod journal;
@@ -15,7 +18,7 @@ mod open_files;
 
 pub(crate) use journal::Journal;
 
-use content::Content;
+use content::{Content, sync_directory};
 use journal::{FileId, ThreadFile};
 use nullcode_protocol::{Attachment, Thread, ThreadEvent, ThreadId, decode, encode};
 use open_files::OpenFiles;
@@ -72,6 +75,8 @@ struct Inner {
     threads: PathBuf,
     content: Content,
     next_thread: AtomicU64,
+    /// Where the highest id given is written, and the highest written there, held while it is written.
+    last_thread: (PathBuf, Mutex<u64>),
     journals: Mutex<Vec<journal::Shared>>,
     files: Arc<OpenFiles>,
     /// Whether the store is open. Read while the store writes, so that closing waits for those writes and nothing
@@ -191,13 +196,18 @@ impl Store {
         })?;
         let threads = directory.join("threads");
         DirBuilder::new().recursive(true).mode(0o700).create(&threads)?;
-        let highest = thread_ids(&threads)?.into_iter().rev().find(|id| id.0 <= MAX_ID);
-        let next_thread = highest.map_or(1, |id| id.0 + 1);
+        let last_thread = directory.join("last-thread");
+        // What a daemon that died as it wrote `last-thread` left.
+        let _ = std::fs::remove_file(incoming(&last_thread));
+        let written = read_last_thread(&last_thread)?;
+        let highest = thread_ids(&threads)?.into_iter().rev().find(|id| id.0 <= MAX_ID).map_or(0, |id| id.0);
+        let next_thread = highest.max(written) + 1;
         let content = Content::open(directory.join("content"))?;
         Ok(Self(Arc::new(Inner {
             threads,
             content,
             next_thread: AtomicU64::new(next_thread),
+            last_thread: (last_thread, Mutex::new(written)),
             journals: Mutex::new(Vec::new()),
             files: Arc::new(files),
             open: RwLock::new(true),
@@ -260,7 +270,7 @@ impl Store {
             };
             // The thread is used only once its file is on disk, so it is never recorded into a file that is lost.
             let written = (&file).write_all(&encode(&header)).and_then(|()| file.sync_all());
-            let made = written.and_then(|()| File::open(&self.0.threads)?.sync_all()).and_then(|()| file.metadata());
+            let made = written.and_then(|()| sync_directory(&self.0.threads)).and_then(|()| file.metadata());
             let metadata = match made {
                 Ok(metadata) => metadata,
                 Err(error) => {
@@ -271,6 +281,7 @@ impl Store {
             };
             let (file_id, whole) = (FileId::of(&metadata), encode(&header).len() as u64);
             let file = ThreadFile { path, file: Arc::new(file), file_id, length: whole, whole };
+            self.0.content.refer(id, &[]);
             return Ok(StoredThread {
                 thread: Thread::new(id, agent, folder),
                 next_item: 0,
@@ -281,18 +292,29 @@ impl Store {
     }
 
     /// Reads the thread `id` back from its file by replaying its changes. A last line cut short, by a crash in the
-    /// middle of writing it, is passed over, and cut away once the thread is resumed and records a change.
+    /// middle of writing it, is passed over, and cut away once the thread is resumed and records a change. Whether
+    /// or not the file can be loaded, the stored content it refers to is noted, so that no other thread's deletion
+    /// takes it.
     pub(crate) fn load(&self, id: ThreadId) -> Result<LoadedThread, LoadError> {
         let path = self.thread_path(id);
         let refuse = |reason: String| LoadError { path: path.clone(), reason };
         let _open = self.writing().map_err(|error| refuse(error.to_string()))?;
+        let mut file = match OpenOptions::new().read(true).append(true).open(&path) {
+            Ok(file) => file,
+            Err(error) => {
+                self.refer_unopened(id, &path);
+                return Err(refuse(error.to_string()));
+            }
+        };
+        let mut contents = Vec::new();
+        if let Err(error) = file.read_to_end(&mut contents) {
+            self.0.content.cannot_tell(&path, &error);
+            return Err(refuse(error.to_string()));
+        }
+        self.0.content.refer(id, &contents);
         if id.0 > MAX_ID {
             return Err(refuse(format!("its id is above the largest a thread may have, {MAX_ID}")));
         }
-        let mut file =
-            OpenOptions::new().read(true).append(true).open(&path).map_err(|error| refuse(error.to_string()))?;
-        let mut contents = Vec::new();
-        file.read_to_end(&mut contents).map_err(|error| refuse(error.to_string()))?;
         let file_id = FileId::of(&file.metadata().map_err(|error| refuse(error.to_string()))?);
         let whole = contents.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
         let text = std::str::from_utf8(&contents[..whole]).map_err(|_| refuse("it is not UTF-8 text".to_owned()))?;
@@ -341,6 +363,19 @@ impl Store {
         Ok(LoadedThread { thread, next_item, kept, file })
     }
 
+    /// Notes the stored content the thread file at `path`, which could not be opened to load, refers to: whatever it
+    /// holds, if it can be read at all, and nothing if it is not a file, which holds no thread.
+    fn refer_unopened(&self, id: ThreadId, path: &Path) {
+        // Opening waits on nothing, as a pipe with no writer would have it wait.
+        let opened = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path);
+        let mut contents = Vec::new();
+        match opened.and_then(|mut file| file.read_to_end(&mut contents)) {
+            Ok(_) => self.0.content.refer(id, &contents),
+            Err(_) if !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) => {}
+            Err(error) => self.0.content.cannot_tell(path, &error),
+        }
+    }
+
     /// Goes on recording the thread `loaded` in the file it was read from. Only a thread that will be served is
     /// resumed, so that the store holds no file open that nothing can write to. Once the store has closed, the
     /// thread records nothing, as any thread then does.
@@ -356,11 +391,63 @@ impl Store {
     /// Keeps `bytes`, whose media type is `media_type`, for an item to refer to. Text of up to
     /// [`content::INLINE_LIMIT`] bytes stays in the conversation whole. Anything else is kept in a file named by its
     /// SHA-256, written under another name and renamed into place once it is on disk, so a file under a real name is
-    /// always whole; content already kept is not written again. Longer text keeps its opening as a preview. Blocks
-    /// on the disk.
-    pub(crate) fn keep(&self, media_type: &str, bytes: Vec<u8>) -> io::Result<Attachment> {
+    /// always whole; content already kept is not written again. Longer text keeps its opening as a preview. Only a
+    /// thread the store has made or loaded, and not deleted, keeps content, which it is then noted to refer to.
+    /// Blocks on the disk.
+    pub(crate) fn keep(&self, thread: ThreadId, media_type: &str, bytes: Vec<u8>) -> io::Result<Attachment> {
         let _open = self.writing()?;
-        self.0.content.keep(media_type, bytes)
+        self.0.content.keep(thread, media_type, bytes)
+    }
+
+    /// Removes every stored content file no thread file refers to, as a daemon that stopped part way through
+    /// deleting a thread leaves. Must be called only once every thread file has been loaded, since only then is all
+    /// that they refer to known. Blocks on the disk.
+    pub(crate) fn sweep(&self) -> io::Result<()> {
+        let _open = self.writing()?;
+        self.0.content.sweep()
+    }
+
+    /// Deletes the thread `id`, whose journal is `journal`, from disk: once its id is written as given, so that no
+    /// thread is given it again, its file is removed, as the journal's [`Journal::remove`] says, and its removal
+    /// synced to disk, and then each content file no other thread refers to is removed. A crash before the file's
+    /// removal is on disk leaves the thread whole, its file being written only by appending; one after leaves at
+    /// most content no thread refers to, which the next daemon's [`Self::sweep`] removes. The error says why nothing
+    /// was deleted. Blocks on the disk.
+    pub(crate) fn delete(&self, id: ThreadId, journal: &Journal) -> io::Result<()> {
+        let _open = self.writing()?;
+        self.write_last_thread()?;
+        let path = journal.remove()?;
+        if let Err(error) = sync_directory(&self.0.threads) {
+            eprintln!("nullcoded: cannot sync the removal of {} to disk: {error}", path.display());
+        }
+        self.0.journals.lock().expect("the list of journals is consistent").retain(|shared| !shared.is(journal));
+        self.0.content.forget(id);
+        Ok(())
+    }
+
+    /// Writes the highest id given to a thread so far in `last-thread`, unless it holds that already, in a file
+    /// renamed into its place once on disk, so that it is never found cut short.
+    fn write_last_thread(&self) -> io::Result<()> {
+        let (path, written) = &self.0.last_thread;
+        let mut written = written.lock().expect("the last thread's id is consistent");
+        let last = self.0.next_thread.load(Ordering::Relaxed) - 1;
+        if last <= *written {
+            return Ok(());
+        }
+        let incoming = incoming(path);
+        let write = || {
+            let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&incoming)?;
+            file.write_all(format!("{last}\n").as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&incoming, path)?;
+            sync_directory(path.parent().expect("the file is in the state directory"))
+        };
+        if let Err(error) = write() {
+            let _ = std::fs::remove_file(&incoming);
+            return Err(error);
+        }
+        *written = last;
+        Ok(())
     }
 
     /// The file of each thread the store records to, in the order it opened them.
@@ -384,6 +471,21 @@ impl Store {
         }
         journal
     }
+}
+
+/// Where `last-thread`, at `path`, is written before it is renamed into place.
+fn incoming(path: &Path) -> PathBuf {
+    path.with_extension("incoming")
+}
+
+/// The id `last-thread`, at `path`, says was the highest given, or 0 if it is not there.
+fn read_last_thread(path: &Path) -> io::Result<u64> {
+    let text = match std::fs::read_to_string(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        text => text?,
+    };
+    let id = text.strip_suffix('\n').and_then(|id| id.parse::<u64>().ok()).filter(|id| *id <= MAX_ID);
+    id.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("{} holds no thread id", path.display())))
 }
 
 /// The ids of the thread files in `threads`, in increasing order. Only a file named for an id as the id is written,
@@ -840,5 +942,158 @@ pub(crate) mod tests {
         );
         assert_eq!(resolve(None, None, os("/home/me")), Some(PathBuf::from("/home/me/.local/state/nullcode")));
         assert_eq!(resolve(None, None, None), None);
+    }
+
+    /// A thread kept by `store` that refers to `image`, which it keeps, and the image's file.
+    fn showing(directory: &TestDirectory, store: &Store, image: &[u8]) -> (ThreadId, Journal, PathBuf) {
+        let StoredThread { thread, journal, .. } = store.create("test", "/").unwrap();
+        let attachment = store.keep(thread.id, "image/png", image.to_vec()).unwrap();
+        let Attachment::Stored { sha256, .. } = &attachment else { panic!("the image was not stored: {attachment:?}") };
+        let file = directory.0.join("content").join(sha256.to_string());
+        journal.record(&ThreadEvent::AttachmentAdded { item: ItemId(0), attachment });
+        (thread.id, journal, file)
+    }
+
+    /// Once the store says a thread is deleted, its file is gone, and so is each content file only it referred to,
+    /// and the disk keeps both removals, a crash or a power cut after it bringing back neither: each directory is
+    /// synced once it no longer holds them.
+    #[tokio::test]
+    async fn deleting_a_thread_removes_its_file_and_its_content_and_syncs_their_directories() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (id, journal, image) = showing(&directory, &store, &[7; 1000]);
+        content::tests::SYNCED.with_borrow_mut(Vec::clear);
+
+        store.delete(id, &journal).unwrap();
+
+        assert!(!directory.thread_file(id.0).exists(), "the thread's file is still there");
+        assert!(!image.exists(), "the image only it referred to is still there");
+        let synced = content::tests::SYNCED.take();
+        let emptied = [directory.0.join("threads"), directory.0.join("content")].map(|emptied| (emptied, vec![]));
+        assert!(emptied.iter().all(|emptied| synced.contains(emptied)), "not synced once emptied: {synced:?}");
+        assert!(!journal.record(&ThreadEvent::TurnCompleted), "the thread deleted recorded a change");
+        assert!(!directory.thread_file(id.0).exists(), "the change wrote the thread's file back");
+        assert!(store.close(), "the store does not say the disk has every change");
+    }
+
+    /// The case the outline names: two conversations show the same image, which is one file. Deleting one leaves
+    /// the image for the other, and deleting the other takes it, whether the threads were made by this store or
+    /// read back by one opened since.
+    #[tokio::test]
+    async fn an_image_two_threads_show_stays_until_both_are_deleted_whether_or_not_the_store_was_opened_since() {
+        for reopened in [false, true] {
+            let directory = TestDirectory::new();
+            let mut store = Store::open(&directory.0).unwrap();
+            let (first, mut first_journal, image) = showing(&directory, &store, &[7; 1000]);
+            let (second, mut second_journal, same) = showing(&directory, &store, &[7; 1000]);
+            assert_eq!(image, same, "the same image is two files");
+            if reopened {
+                store.close();
+                drop((store, first_journal, second_journal));
+                store = Store::open(&directory.0).unwrap();
+                [first_journal, second_journal] =
+                    [first, second].map(|id| store.resume(store.load(id).unwrap()).journal);
+            }
+
+            store.delete(first, &first_journal).unwrap();
+            let after_first = image.exists();
+            store.delete(second, &second_journal).unwrap();
+
+            assert!(after_first, "reopened: {reopened}: the image went with the first thread");
+            assert!(!image.exists(), "reopened: {reopened}: the image stayed once neither thread was left");
+        }
+    }
+
+    /// A client that still holds a deleted thread's id must never be shown another conversation under it, nor a
+    /// provider's session be resumed under it, so no id is given twice, though the thread deleted had the highest.
+    #[tokio::test]
+    async fn a_deleted_threads_id_is_never_given_again_though_it_was_the_highest() {
+        let directory = TestDirectory::new();
+        let mut given = Vec::new();
+        for _ in 0..2 {
+            let store = Store::open(&directory.0).unwrap();
+            let StoredThread { thread, journal, .. } = store.create("test", "/").unwrap();
+            given.push(thread.id.0);
+            store.delete(thread.id, &journal).unwrap();
+            store.close();
+        }
+        given.push(Store::open(&directory.0).unwrap().create("test", "/").unwrap().thread.id.0);
+
+        assert_eq!(given, [1, 2, 3]);
+        assert_eq!(std::fs::read_to_string(directory.0.join("last-thread")).unwrap(), "2\n", "more than a number kept");
+    }
+
+    /// A daemon that stopped after a thread's file was removed, and before its content was, leaves content no thread
+    /// refers to, which the next daemon removes. Content a thread file it cannot read refers to stays, as does every
+    /// content while a thread file cannot be read at all, since what that refers to is unknown.
+    #[tokio::test]
+    async fn content_no_thread_file_refers_to_is_swept_and_content_one_it_cannot_load_refers_to_stays() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = TestDirectory::new();
+        let (orphan, kept) = {
+            let store = Store::open(&directory.0).unwrap();
+            let (orphaned, _journal, orphan) = showing(&directory, &store, &[1; 1000]);
+            let (_, _journal, kept) = showing(&directory, &store, &[2; 1000]);
+            store.close();
+            std::fs::remove_file(directory.thread_file(orphaned.0)).unwrap();
+            (orphan, kept)
+        };
+        // Of a later version, which this daemon refuses, yet refers to the second image as that version writes it.
+        let later =
+            format!("{}{{\"refers_to\":\"{}\"}}\n", header(2, VERSION + 1), kept.file_name().unwrap().display());
+        std::fs::write(directory.thread_file(2), later).unwrap();
+        let unreadable = directory.thread_file(3);
+        std::fs::write(&unreadable, header(3, VERSION)).unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let swept_with_one_unreadable = {
+            let store = Store::open(&directory.0).unwrap();
+            let loaded = store.thread_ids().unwrap().into_iter().map(|id| store.load(id).is_ok()).collect::<Vec<_>>();
+            assert_eq!(loaded, [false, false], "a thread file was loaded");
+            store.sweep().unwrap();
+            orphan.exists()
+        };
+        std::fs::remove_file(&unreadable).unwrap();
+        let store = Store::open(&directory.0).unwrap();
+        for id in store.thread_ids().unwrap() {
+            let _ = store.load(id);
+        }
+        store.sweep().unwrap();
+
+        assert!(swept_with_one_unreadable, "content was removed while a thread file could not be read");
+        assert!(!orphan.exists(), "content no thread refers to was kept");
+        assert!(kept.exists(), "content a thread file of a later version refers to was removed");
+    }
+
+    /// A thread deleted as its agent hands it content is never left referring to a file it lacks, nor content left
+    /// behind for it: content kept once it is deleted is refused, and nothing written.
+    #[tokio::test]
+    async fn a_thread_deleted_keeps_no_content() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let StoredThread { thread, journal, .. } = store.create("test", "/").unwrap();
+        store.delete(thread.id, &journal).unwrap();
+
+        let refused = store.keep(thread.id, "image/png", vec![7; 1000]);
+
+        assert!(refused.is_err(), "a thread deleted kept content");
+        assert_eq!(std::fs::read_dir(directory.0.join("content")).unwrap().count(), 0, "a content file was written");
+    }
+
+    /// A file put at a thread file's path by something other than the daemon is never the daemon's to remove: the
+    /// thread is not deleted, and says why.
+    #[tokio::test]
+    async fn a_thread_whose_file_was_replaced_is_not_deleted_and_the_file_put_there_stays() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let StoredThread { thread, journal, .. } = store.create("test", "/").unwrap();
+        let staged = directory.0.join("replacement");
+        std::fs::write(&staged, header(1, VERSION)).unwrap();
+        std::fs::rename(&staged, directory.thread_file(1)).unwrap();
+
+        let refused = store.delete(thread.id, &journal).err().map(|error| error.to_string()).unwrap_or_default();
+
+        assert!(refused.contains("replaced by another"), "the deletion does not say why it was refused: {refused}");
+        assert_eq!(std::fs::read_to_string(directory.thread_file(1)).unwrap(), header(1, VERSION));
     }
 }

@@ -23,6 +23,14 @@
 //! [`DaemonMessage::Listed`] for each thread that starts and each change to a thread's summary, so a client keeps a
 //! list of hundreds of threads current without following any of them.
 //!
+//! A [`ClientMessage::Delete`] deletes a thread: its agent is stopped and its record removed from disk, with the
+//! stored content no other thread refers to. The provider's own transcript of it, if the provider keeps one, is left
+//! alone. Once the thread is gone the daemon answers with [`DaemonMessage::Deleted`], ends the thread for each
+//! connection that follows it with [`DaemonMessage::Gone`], after its last event, and takes it out of the list for
+//! each that follows the list with [`DaemonMessage::Unlisted`], after its last summary. A thread's id is never given
+//! to another thread, so a client that still holds the id of one deleted is never shown another conversation under
+//! it.
+//!
 //! Nothing here opens a socket, so any transport that carries lines can carry the protocol.
 //!
 //! Both sides' logs hold no conversation content, so a [`DecodeError`] describes a line by how and where it fails,
@@ -42,7 +50,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,8 +75,8 @@ impl Hello {
 pub enum ClientMessage {
     /// Starts a thread answered by the agent the daemon knows by the name `agent`, or by the daemon's first agent
     /// if it names none, working in `folder`, an absolute path on the daemon's machine. The daemon answers each
-    /// start, open, and list, in the order they were sent, with [`DaemonMessage::Opened`] or [`DaemonMessage::List`],
-    /// or with [`DaemonMessage::Refused`].
+    /// start, open, list, and delete, in the order they were sent, with [`DaemonMessage::Opened`],
+    /// [`DaemonMessage::List`], or [`DaemonMessage::Deleted`], or with [`DaemonMessage::Refused`].
     Start { agent: Option<String>, folder: String },
     /// Follows the thread the daemon has as `thread`, as a start follows the thread it starts. A connection follows
     /// a thread once: opening one it already follows is refused, and its events go on arriving once each.
@@ -91,6 +99,10 @@ pub enum ClientMessage {
     /// answer: the answer reaches the agent and every client, as [`ThreadEvent::Answered`]. An answer to a request
     /// that has ended, or whose turn the user has interrupted, changes nothing.
     Answer { thread: ThreadId, item: ItemId, answer: Answer },
+    /// Deletes the thread: its turn, if one runs, ends where it is, its agent is stopped, and its record is removed
+    /// from disk, with every stored content no other thread refers to. The provider's own transcript of it is left
+    /// alone. A send, interrupt, or answer naming a thread the daemon no longer has changes nothing.
+    Delete { thread: ThreadId },
 }
 
 /// The user's answer to an agent's request for permission.
@@ -108,8 +120,8 @@ pub enum DaemonMessage {
     Opened {
         thread: Thread,
     },
-    /// A [`ClientMessage::Start`], [`ClientMessage::Open`], or [`ClientMessage::List`] the daemon will not carry out,
-    /// and why, in words for the user.
+    /// A [`ClientMessage::Start`], [`ClientMessage::Open`], [`ClientMessage::List`], or [`ClientMessage::Delete`] the
+    /// daemon will not carry out, and why, in words for the user.
     Refused {
         reason: String,
     },
@@ -131,6 +143,19 @@ pub enum DaemonMessage {
     /// A thread that started, or whose summary changed, which replaces any summary of it the client's list holds.
     Listed {
         thread: ThreadSummary,
+    },
+    /// A thread deleted, which leaves the client's list. Nothing more of it comes in the list.
+    Unlisted {
+        thread: ThreadId,
+    },
+    /// The thread a [`ClientMessage::Delete`] asked to delete, which is gone from disk.
+    Deleted {
+        thread: ThreadId,
+    },
+    /// A thread the connection follows that was deleted, after its last event: the daemon has it no more, and nothing
+    /// more of it comes.
+    Gone {
+        thread: ThreadId,
     },
 }
 
