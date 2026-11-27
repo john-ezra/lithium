@@ -643,18 +643,16 @@ mod tests {
     /// whether the daemon could not start one or the link dropped first.
     #[test]
     fn keys_pressed_while_a_terminal_that_does_not_open_opens_are_dropped_and_the_view_says_why() {
-        let failed = |app: &TestApp| {
+        fn failed(app: &TestApp) {
             let reason = "cannot start a shell in /home/someone/project: gone".to_owned();
             terminal(app, TerminalEvent::Failed { reason });
-        };
-        let dropped = |app: &TestApp| {
-            app.proxy().send(dropped()).unwrap();
-            app.proxy().send(crate::link::Reconnected).unwrap();
-            app.proxy().send(DaemonMessage::Opened { thread: earlier() }).unwrap();
-        };
-        let cases: [(&dyn Fn(&TestApp), &str); 2] = [
-            (&failed, "No terminal: cannot start a shell in /home/someone/project: gone"),
-            (&dropped, "No terminal: the link to the daemon dropped before it opened"),
+        }
+        fn link_drops(app: &TestApp) {
+            back_with(app, DaemonMessage::Opened { thread: earlier() });
+        }
+        let cases = [
+            (failed as fn(&TestApp), "No terminal: cannot start a shell in /home/someone/project: gone"),
+            (link_drops, "No terminal: the link to the daemon dropped before it opened"),
         ];
         for (fails, said) in cases {
             let (app, sent) = showing(100, 30, earlier());
