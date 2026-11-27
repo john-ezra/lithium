@@ -69,7 +69,7 @@ const UNTRACKED_LISTED: usize = 256 * 1024;
 const SAID: usize = 1024 * 1024;
 
 /// The longest reading a diff may take: twice what any one read of where a folder stands may, for a read that runs
-/// `git` four times and reads files besides.
+/// `git` seven times and reads files besides.
 const DIFF_LIMIT: Duration = Duration::from_secs(10);
 
 /// How much of a file Git looks at, as the daemon does for one Git does not track, to tell whether it is binary: by
@@ -143,7 +143,7 @@ impl Git {
         };
         match tokio::time::timeout_at(deadline.at, reading).await {
             Ok(Ok((files, long))) => (files, if long { Reached::Long } else { Reached::All }),
-            // The reading failed before it said anything.
+            // The reading thread ended without an answer, as by a panic.
             Ok(Err(_)) => (each(&named, Contents::Unreadable), Reached::All),
             Err(_) => (each(&named, Contents::Unread), Reached::Late),
         }
