@@ -173,7 +173,9 @@ fn a_daemon_started_after_a_deletion_lists_nothing_of_the_thread_and_never_gives
         let listed = client.list().await;
         client.send(ClientMessage::Open { thread: deleted }).await;
         let opened = client.message().await;
-        (listed, opened, client.start("test", &temp_folder()).await)
+        // Started on a connection of its own, as one that follows the list may hear of the thread before it opens.
+        let started = Client::join(&path.0).await.start("test", &temp_folder()).await;
+        (listed, opened, started)
     });
     second.stop();
 
