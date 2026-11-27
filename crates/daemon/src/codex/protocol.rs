@@ -422,9 +422,10 @@ pub enum SandboxKind {
     Other,
 }
 
-/// A value of the shape `T`, or else `None`, as for a value that is missing.
-fn lenient<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(given: D) -> Result<Option<T>, D::Error> {
-    Ok(Option::<Value>::deserialize(given)?.and_then(|value| T::deserialize(value).ok()))
+/// A value of the shape `T`, or else `None`, as for a value that is missing. It is taken unparsed, so that one that
+/// `serde_json`'s values cannot hold, such as a number out of range, is one more that is not of the shape.
+fn lenient<'de, D: serde::Deserializer<'de>, T: DeserializeOwned>(given: D) -> Result<Option<T>, D::Error> {
+    Ok(Option::<Box<RawValue>>::deserialize(given)?.and_then(|raw| serde_json::from_str(raw.get()).ok()))
 }
 
 /// Definition `v2/Thread`.
@@ -1018,7 +1019,8 @@ pub struct RateLimitsNotification {
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct RateLimitSnapshot {
-    #[serde(default, deserialize_with = "lenient")]
+    /// `None` only where the snapshot names no limit.
+    #[serde(default)]
     pub limit_id: Option<LimitId>,
     #[serde(default, deserialize_with = "lenient")]
     pub primary: Option<RateLimitWindow>,
@@ -1027,14 +1029,23 @@ pub struct RateLimitSnapshot {
 }
 
 /// The id of a snapshot's limit, as far as whether it is Codex's own, which every plan has: an id is otherwise kept
-/// by no one, since it is the provider's word for something of the account.
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+/// by no one, since it is the provider's word for something of the account. Any id there is read as one or the other,
+/// and one Null Code cannot read as `codex` is another limit's.
+#[derive(Debug, PartialEq, Eq)]
 #[cfg_attr(test, derive(Serialize))]
 pub enum LimitId {
-    #[serde(rename = "codex")]
+    #[cfg_attr(test, serde(rename = "codex"))]
     Codex,
-    #[serde(other)]
     Other,
+}
+
+impl<'de> Deserialize<'de> for LimitId {
+    fn deserialize<D: serde::Deserializer<'de>>(given: D) -> Result<Self, D::Error> {
+        Ok(match lenient::<D, String>(given)? {
+            Some(id) if id == "codex" => Self::Codex,
+            _ => Self::Other,
+        })
+    }
 }
 
 /// Definition `v2/RateLimitWindow`. Each member is read by itself, so one Null Code cannot read costs only itself.
