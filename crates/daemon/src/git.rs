@@ -46,8 +46,15 @@
 //! - Reading where a folder stands, which the daemon does by itself, runs nothing: no hook, no pager, no fsmonitor,
 //!   and no filter, since neither command it runs converts a file's contents; it takes no lock it can do without, so
 //!   it never writes the index; and a read that does not end in [`READ_LIMIT`] is ended.
+//! - Reading what changed in a folder, which the daemon does when the user asks, is a read as that is, in which Git
+//!   besides can start no program at all, nor on Linux a thread, so runs no filter, no program of the user's for
+//!   diffs, and nothing in a submodule, and is bounded in time and in what it reads, as [`diff`] says.
+//!   [`Purpose::Compare`] is where that is set up, in each `git`'s own process before it starts.
+//! - Git speaks untranslated, whatever the user's language, as the daemon reads some of what it says.
 
-use crate::child::group::{Groups, Kept};
+mod diff;
+
+use crate::child::group::{Groups, Kept, Written};
 use crate::store::Worktree;
 use nullcode_protocol::Head;
 use std::collections::HashMap;
@@ -168,10 +175,10 @@ const SAID: usize = 64 * 1024;
 const NAMED: &str = "a git the daemon ran";
 
 /// What every `git` the daemon runs is given in its environment, in place of what the daemon's says of the same, so
-/// that it never asks anything, by any route, and so never waits on an answer no one is there to give, and writes no
-/// trace. What the user's own settings answer with, without asking, as a credential helper or an agent holding his
+/// that it never asks anything, by any route, and so never waits on an answer no one is there to give, writes no
+/// trace, and speaks untranslated. What the user's own settings answer with, without asking, as a credential helper or an agent holding his
 /// keys, still works.
-const ENVIRONMENT: [(&str, &str); 6] = [
+const ENVIRONMENT: [(&str, &str); 7] = [
     // Not to ask for a user name or a password at a terminal, which it has none of.
     ("GIT_TERMINAL_PROMPT", "0"),
     // Nor to run a program to ask with, which could put a window on the screen of a machine no one is at. Set empty,
@@ -184,6 +191,9 @@ const ENVIRONMENT: [(&str, &str); 6] = [
     ("GIT_TRACE2", "0"),
     ("GIT_TRACE2_PERF", "0"),
     ("GIT_TRACE2_EVENT", "0"),
+    // Its words, and the system's it quotes, untranslated, as the daemon reads some of them: the marks [`refused`]
+    // takes away, and what [`diff`] tells a refused thread by. Only the language of messages: never how text is read.
+    ("LANGUAGE", "C"),
 ];
 
 /// What every `git` the daemon runs of its own doing is given besides, in place of what the daemon's environment says
@@ -198,7 +208,7 @@ const REACHES_NOTHING: [(&str, &str); 2] = [
 ];
 
 /// What a `git` command is run for, which decides all of how it runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 enum Purpose {
     /// To read where a folder stands, of the daemon's own doing, which runs nothing the user or the repository set
     /// up, changes nothing, and is ended after [`READ_LIMIT`].
@@ -213,6 +223,9 @@ enum Purpose {
     /// daemon stops, until every start it cut off has, and is begun only before, and ended at, the instant the taking
     /// away's deadline is.
     Undo(Instant),
+    /// To tell what changed in a folder, of the user's asking, which is a read as [`Self::Read`] is, but starts as
+    /// [`diff::Comparing`] says, so that it can start no program, and is ended at its deadline.
+    Compare(diff::Comparing),
 }
 
 impl Purpose {
@@ -240,6 +253,9 @@ pub struct Git {
     starts: Arc<watch::Sender<usize>>,
     /// Held by each read of where a folder stands while it runs.
     reading: Arc<tokio::sync::Semaphore>,
+    /// Held by each reading of the files Git does not track for a diff until it ends, which may be long after the diff
+    /// gave up on it, for a filesystem that does not answer.
+    reading_files: Arc<tokio::sync::Semaphore>,
 }
 
 impl Default for Git {
@@ -251,12 +267,20 @@ impl Default for Git {
             undoing: Groups::default(),
             starts: Arc::default(),
             reading: Arc::new(tokio::sync::Semaphore::new(READS_AT_ONCE)),
+            reading_files: Arc::new(tokio::sync::Semaphore::new(READS_AT_ONCE)),
         }
     }
 }
 
 /// A start under way, from the moment it begins to make a worktree until it is done with it: kept or taken away.
 pub(crate) struct Starting(Arc<watch::Sender<usize>>);
+
+impl Made {
+    /// The commit the worktree was made at, by its full id.
+    pub(crate) fn commit(&self) -> &str {
+        &self.made.commit
+    }
+}
 
 impl Starting {
     fn new(starts: &Arc<watch::Sender<usize>>) -> Self {
@@ -388,6 +412,15 @@ impl Git {
             }
             _ => None,
         }
+    }
+
+    /// The commit `folder` is at, by its full id, or `None` for a folder in no repository or one with no commit yet,
+    /// or when `git` cannot say.
+    pub(crate) async fn commit(&self, folder: &Path) -> Option<String> {
+        let _reading = self.reading.acquire().await.expect("the reads are never closed");
+        let at = ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"];
+        let at = self.run(folder, Purpose::Read, PRINTED, at).await.ok()?;
+        (at.code == Some(0)).then(|| at.value().to_owned())
     }
 
     /// Makes a worktree of the repository `folder` is in, in a folder of its own under `worktrees`, on a new branch
@@ -620,9 +653,8 @@ impl Git {
         Ok(branch.to_owned())
     }
 
-    /// Runs `git` in `folder` for `purpose` with `args`, in a session of its own, to its end and the end of its
-    /// session, with what it wrote by then, of which it reads no more than `printed` bytes of what it prints and the
-    /// last [`SAID`] of what it says. The error says, for the user, why it could not run, or why it was ended.
+    /// Runs `git` in `folder` for `purpose` with `args`, as [`output`](Self::output) does, given no settings of the
+    /// caller's own; and refuses it if it printed more than `printed` bytes.
     async fn run(
         &self,
         folder: &Path,
@@ -630,8 +662,29 @@ impl Git {
         printed: usize,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     ) -> Result<Ran, String> {
+        let written = self.output(folder, purpose, printed, &[], args).await?;
+        if written.cut {
+            return Err("Git printed more than the daemon reads of it, so the daemon ended it".to_owned());
+        }
+        let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
+        Ok(Ran { code: written.status.code(), stdout: text(written.stdout), stderr: text(written.stderr) })
+    }
+
+    /// Runs `git` in `folder` for `purpose` with `args`, given `settings` as [`command_given`](Self::command_given)
+    /// gives them, in a session of its own, to its end and the end of its session, with what it wrote by then, of which
+    /// it reads no more than `printed` bytes of what it prints, ending it past that, and the last [`SAID`] of what it
+    /// says. The error says, for the user, why it could not run, or why it was ended at its deadline.
+    async fn output(
+        &self,
+        folder: &Path,
+        purpose: Purpose,
+        printed: usize,
+        settings: &[(&OsStr, &OsStr)],
+        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    ) -> Result<Written, String> {
         let groups = if matches!(purpose, Purpose::Undo(_)) { &self.undoing } else { &self.groups };
         let cannot = |error: io::Error| match error.kind() {
+            _ if error.raw_os_error() == Some(diff::UNBOUND) => diff::UNBOUND_SAID.to_owned(),
             io::ErrorKind::NotFound if !folder.is_dir() => format!("{} is not there", folder.display()),
             io::ErrorKind::NotFound => "git is not installed, or not on the daemon's PATH".to_owned(),
             _ => format!("git cannot be run: {error}"),
@@ -639,6 +692,12 @@ impl Git {
         let overran = || match purpose {
             Purpose::Read => {
                 format!("Git did not answer within {} seconds, so the daemon ended it", READ_LIMIT.as_secs())
+            }
+            Purpose::Compare(comparing) => {
+                format!(
+                    "Git did not answer within {} seconds, so the daemon ended it",
+                    comparing.deadline.limit.as_secs()
+                )
             }
             Purpose::Undo(_) => {
                 format!("Git had not taken away what the start made after {} seconds", UNDO_LIMIT.as_secs())
@@ -652,11 +711,20 @@ impl Git {
         let deadline = match purpose {
             Purpose::Read => Instant::now() + READ_LIMIT,
             Purpose::Find(until) | Purpose::Make(until) | Purpose::Undo(until) => until,
+            Purpose::Compare(comparing) => comparing.deadline.at,
         };
         if deadline <= Instant::now() {
-            return Err(overran());
+            return Err(match purpose {
+                // No `git` was begun, so none was ended.
+                Purpose::Compare(comparing) => format!(
+                    "the {} seconds a diff is given ran out before the daemon could run Git for it",
+                    comparing.deadline.limit.as_secs()
+                ),
+                _ => overran(),
+            });
         }
-        let child = groups.start_session(NAMED, &mut self.command(folder, purpose, args)).map_err(cannot)?;
+        let mut command = self.command_given(folder, purpose, settings, args);
+        let child = groups.start_session(NAMED, &mut command).map_err(cannot)?;
         let ended = AtomicBool::new(false);
         let limit = async {
             tokio::time::sleep_until(deadline).await;
@@ -666,28 +734,18 @@ impl Git {
         if ended.load(Ordering::Relaxed) {
             return Err(overran());
         }
-        let written = written.map_err(cannot)?;
-        if written.cut {
-            return Err("Git printed more than the daemon reads of it, so the daemon ended it".to_owned());
-        }
-        let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
-        Ok(Ran { code: written.status.code(), stdout: text(written.stdout), stderr: text(written.stderr) })
+        written.map_err(cannot)
     }
 
     /// `git`, to run in `folder` for `purpose` with `args`, in the daemon's environment but for the variables that
     /// name a repository, say how to read a pathspec, turn on a trace, or name a program to ask with, and as this
-    /// module says Git may run for Null Code.
-    fn command(&self, folder: &Path, purpose: Purpose, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Command {
-        self.command_given(folder, purpose, &[], args)
-    }
-
-    /// `git`, as [`command`](Self::command) makes it, given `settings` of the caller's own besides, each a name and a
-    /// value, which outrank every other of the same name but the daemon's own, and leave all others as they are, the
-    /// user's given in the environment among them. Each is given on the command line, which Git reads after every
-    /// other way it takes settings, with its value in the environment, so that its name may hold `=`, as a filter's
-    /// may. The values are so in the environment of every program Git starts, as a hook or a filter, which may read
-    /// them, so nothing secret is given through it. A caller that set `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS`
-    /// itself would drop the user's settings given there, and be outranked by those it did not drop.
+    /// module says Git may run for Null Code; given `settings` of the caller's own besides, each a name and a value,
+    /// which outrank every other of the same name but the daemon's own, and leave all others as they are, the user's
+    /// given in the environment among them. Each is given on the command line, which Git reads after every other way
+    /// it takes settings, with its value in the environment, so that its name may hold `=`, as a filter's may. The
+    /// values are so in the environment of every program Git starts, as a hook or a filter, which may read them, so
+    /// nothing secret is given through it. A caller that set `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS` itself would
+    /// drop the user's settings given there, and be outranked by those it did not drop.
     fn command_given(
         &self,
         folder: &Path,
@@ -695,13 +753,24 @@ impl Git {
         settings: &[(&OsStr, &OsStr)],
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     ) -> Command {
-        let reads = matches!(purpose, Purpose::Read | Purpose::Find(_));
+        let reads = matches!(purpose, Purpose::Read | Purpose::Find(_) | Purpose::Compare(_));
         let mut command = Command::new("git");
         if let Some(environment) = &self.environment {
             command.env_clear().envs(environment.iter().map(|(name, value)| (name, value)));
         }
-        // Started in the folder, rather than told of it, as Git also looks at the folder it was started in.
-        command.current_dir(folder);
+        let mut held = false;
+        if let Purpose::Compare(comparing) = purpose {
+            // SAFETY: the closure runs in the forked child, where it makes system calls alone, as `Comparing::set_up`
+            // says.
+            unsafe {
+                command.pre_exec(move || comparing.set_up());
+            }
+            held = comparing.within.is_some();
+        }
+        if !held {
+            // Started in the folder, rather than told of it, as Git also looks at the folder it was started in.
+            command.current_dir(folder);
+        }
         if reads {
             command.arg("--no-pager");
         }
@@ -714,6 +783,11 @@ impl Git {
         for setting in SETTINGS {
             command.arg("-c").arg(setting);
         }
+        if matches!(purpose, Purpose::Compare(_)) {
+            for setting in diff::SINGLE_THREADED {
+                command.arg("-c").arg(setting);
+            }
+        }
         if !matches!(purpose, Purpose::Make(_)) {
             // No folder is named so, so no hook is found to run.
             command.arg("-c").arg("core.hooksPath=/dev/null");
@@ -725,6 +799,9 @@ impl Git {
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         for variable in REPOSITORY_VARIABLES.iter().chain(&PATHSPEC_VARIABLES).chain(&WORKINGS).chain(&[ASKS_WITH]) {
             command.env_remove(variable);
+        }
+        if held {
+            command.envs(diff::HELD_REPOSITORY);
         }
         let inherited: Vec<OsString> = match &self.environment {
             Some(environment) => environment.iter().map(|(name, _)| name.clone()).collect(),
@@ -752,29 +829,32 @@ impl Ran {
         if self.code == Some(0) { Ok(self) } else { Err(self.refused(context)) }
     }
 
-    /// Why the command failed, for the user: `context`, then what Git said, without the words that mark how
-    /// serious it is, without the hints, which name commands the user is not running, and without the name and
-    /// password of any address that has a password, whatever printed it. Each line Git wrote is a statement of its
-    /// own, set off from the next by a semicolon, but for one Git ended itself, as a line that introduces a list does
-    /// with a colon.
+    /// Why the command failed, for the user, as [`refused`] says.
     fn refused(&self, context: &str) -> String {
-        let said =
-            self.stderr.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with("hint:")).map(
-                |line| {
-                    ["fatal: ", "error: ", "warning: "].iter().find_map(|mark| line.strip_prefix(mark)).unwrap_or(line)
-                },
-            );
-        let mut joined = String::new();
-        for line in said {
-            if !joined.is_empty() {
-                joined += if joined.ends_with(['.', ':', ';', '!', '?']) { " " } else { "; " };
-            }
-            without_passwords(line, &mut joined);
+        refused(&self.stderr, context)
+    }
+}
+
+/// Why a command that said `stderr` failed, for the user: `context`, then what Git said, without the words that mark
+/// how serious it is, without the hints, which name commands the user is not running, and without the name and
+/// password of any address that has a password, whatever printed it. Each line Git wrote is a statement of its own,
+/// set off from the next by a semicolon, but for one Git ended itself, as a line that introduces a list does with a
+/// colon.
+fn refused(stderr: &str, context: &str) -> String {
+    let said =
+        stderr.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with("hint:")).map(|line| {
+            ["fatal: ", "error: ", "warning: "].iter().find_map(|mark| line.strip_prefix(mark)).unwrap_or(line)
+        });
+    let mut joined = String::new();
+    for line in said {
+        if !joined.is_empty() {
+            joined += if joined.ends_with(['.', ':', ';', '!', '?']) { " " } else { "; " };
         }
-        match joined.is_empty() {
-            true => context.to_owned(),
-            false => format!("{context}: {joined}"),
-        }
+        without_passwords(line, &mut joined);
+    }
+    match joined.is_empty() {
+        true => context.to_owned(),
+        false => format!("{context}: {joined}"),
     }
 }
 
@@ -1087,21 +1167,26 @@ mod tests {
             ("GIT_TRACE2", "0"),
             ("GIT_TRACE2_PERF", "0"),
             ("GIT_TRACE2_EVENT", "0"),
+            ("LANGUAGE", "C"),
             users[0],
             users[2],
         ];
         let reaches = [("GIT_ALLOW_PROTOCOL", ""), ("GIT_NO_LAZY_FETCH", "1")];
         let locks = [("GIT_OPTIONAL_LOCKS", "0")];
         let until = Instant::now();
+        let comparing = diff::tests::comparing();
+        let threads = ["-c", "core.preloadIndex=false", "-c", "index.threads=1"];
+        let compare = [&["--no-pager"][..], &all, &threads, &["-c", "core.hooksPath=/dev/null", "status"]].concat();
         let purposes = [
             (Purpose::Read, read.clone(), [&asks[..], &reaches, &locks].concat()),
+            (Purpose::Compare(comparing), compare, [&asks[..], &reaches, &locks].concat()),
             (Purpose::Find(until), read, [&asks[..], &locks, &users[1..2]].concat()),
             (Purpose::Make(until), make, [&asks[..], &users[1..2]].concat()),
             (Purpose::Undo(until), undo, [&asks[..], &reaches].concat()),
         ];
         for (purpose, args, set) in purposes {
             let git_runs = Git { environment: Some(daemons.clone()), ..Git::default() };
-            let command = git_runs.command(Path::new("/"), purpose, ["status"]);
+            let command = git_runs.command_given(Path::new("/"), purpose, &[], ["status"]);
             let command = command.as_std();
 
             let given: Vec<&OsStr> = command.get_args().collect();
@@ -1192,7 +1277,8 @@ mod tests {
         let directory = TestDirectory::new();
         let repository = origin(&directory.0, "project");
         let settings = own_settings(&directory.0, "");
-        let daemons = Git::with_settings(&settings).command(&repository, Purpose::Read, std::iter::empty::<&str>());
+        let daemons =
+            Git::with_settings(&settings).command_given(&repository, Purpose::Read, &[], std::iter::empty::<&str>());
         let mut own = Command::new("git");
         own.current_dir(&repository).envs(isolated());
 
@@ -1207,7 +1293,7 @@ mod tests {
 
     /// The whole environment of a `git` a test runs itself: the test's `PATH`, settings read from no file, and an empty
     /// list of credential helpers, given after every file, so that no helper a file named is asked.
-    fn isolated() -> Vec<(&'static str, OsString)> {
+    pub(super) fn isolated() -> Vec<(&'static str, OsString)> {
         let mut environment: Vec<(&str, OsString)> =
             vec![("GIT_CONFIG_GLOBAL", "/dev/null".into()), ("GIT_CONFIG_SYSTEM", "/dev/null".into())];
         environment.push(("GIT_CONFIG_NOSYSTEM", "1".into()));
@@ -1220,7 +1306,7 @@ mod tests {
 
     /// Runs `git` in `folder` with `args`, reading no one's settings and given nothing of the test's environment but
     /// its `PATH`, which must succeed.
-    fn git(folder: &Path, args: &[&str]) -> String {
+    pub(super) fn git(folder: &Path, args: &[&str]) -> String {
         let mut command = std::process::Command::new("git");
         command.current_dir(folder).args(args).env_clear().envs(isolated());
         let output = command.output().expect("git runs");

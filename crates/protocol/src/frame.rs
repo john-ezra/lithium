@@ -10,6 +10,28 @@ pub fn encode(message: &impl Serialize) -> Vec<u8> {
     line
 }
 
+/// How many bytes [`encode`] writes of `message`, but for the newline at its end, as a part of a message is written
+/// within it: counted as they are written, and kept nowhere.
+pub fn written(message: &impl Serialize) -> usize {
+    let mut counted = Counted(0);
+    serde_json::to_writer(&mut counted, message).expect("protocol messages have string keys and always encode");
+    counted.0
+}
+
+/// A writer that keeps only how many bytes it was given.
+struct Counted(usize);
+
+impl std::io::Write for Counted {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Decodes one line, with or without its newline.
 pub fn decode<T: DeserializeOwned>(line: &str) -> Result<T, DecodeError> {
     serde_json::from_str(line).map_err(|error| DecodeError {
@@ -60,5 +82,19 @@ impl std::error::Error for DecodeError {}
 impl From<DecodeError> for std::io::Error {
     fn from(error: DecodeError) -> Self {
         std::io::Error::new(std::io::ErrorKind::InvalidData, format!("a line is {error}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What [`written`] counts of a message is what [`encode`] writes of it, every character escaped as it is.
+    #[test]
+    fn what_is_counted_of_a_message_is_what_is_written_of_it() {
+        let every: String = (0..=0x7f).map(char::from).chain(['é', '→', '\u{fffd}', '😀']).collect();
+        for text in every.chars().map(String::from).chain([every.clone()]) {
+            assert_eq!(written(&text), encode(&text).len() - 1, "{text:?}");
+        }
     }
 }

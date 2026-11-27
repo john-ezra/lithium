@@ -147,10 +147,6 @@ impl Chooser {
         (self.confirming, self.drawn) = (None, None);
     }
 
-    pub fn is_shown(&self) -> bool {
-        self.view.is_visible()
-    }
-
     /// Says `said`, why a choice was not made, under the choices, until the next key.
     pub fn tell(&mut self, said: String) {
         self.said = Some(said);

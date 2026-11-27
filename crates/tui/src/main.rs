@@ -1,4 +1,5 @@
 mod catch_up;
+mod changes;
 mod chooser;
 mod confirm;
 mod conversation;
