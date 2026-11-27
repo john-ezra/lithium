@@ -141,6 +141,18 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                         }
                         continue;
                     }
+                    ClientMessage::Choices { thread: id } => {
+                        if let Some(thread) = daemon.thread(id) {
+                            thread.choices();
+                        }
+                        continue;
+                    }
+                    ClientMessage::Choose { thread: id, part, choice, confirmed } => {
+                        if let Some(thread) = daemon.thread(id) {
+                            thread.choose(part, &choice, confirmed);
+                        }
+                        continue;
+                    }
                 };
                 let answer = opened_answer(opened, &mut following, &mut followed, &outbox);
                 writer.write_all(&encode(&answer)).await?;

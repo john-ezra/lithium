@@ -4,7 +4,8 @@ use crate::account::Account;
 use crate::store::Store;
 use crate::thread::Record;
 use nullcode_protocol::{
-    Answer, Attachment, ItemId, ItemKind, Limit, Question, Reply, Settings, ThreadEvent, ThreadId, WaitingMessage,
+    Answer, Attachment, Choosable, ItemId, ItemKind, Limit, Offer, Part, Question, Reply, Settings, ThreadEvent,
+    ThreadId, WaitingMessage,
 };
 use std::any::Any;
 use std::future::Future;
@@ -37,12 +38,32 @@ pub trait Agent: Send + 'static {
     fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a>;
 
     /// Waits, between turns, until the agent starts a turn by itself, as it may when a background task of its own
-    /// finishes, and returns why, in words for the user, which open that turn in the conversation. The thread then
-    /// hands the turn to [`Self::run_turn`] as [`Start::Woke`]. The thread drops the future whenever a message is to
-    /// be answered first, so dropping it must lose nothing. An agent that panics here is not asked again until it has
-    /// taken a turn. By default an agent never starts a turn by itself.
+    /// finishes, and returns why, in words for the user, which open that turn in the conversation; the thread then
+    /// hands the turn to [`Self::run_turn`] as [`Start::Woke`]. Or until a program the agent ran has stopped, between
+    /// turns or in the turn before, which it says once for each program. The thread drops the future whenever a
+    /// message is to be answered first, or a choice handed over, so dropping it must lose nothing. An agent that
+    /// panics here is not asked again until it has taken a turn. By default an agent never starts a turn by itself.
     fn wake(&mut self) -> WakeFuture<'_> {
         Box::pin(std::future::pending())
+    }
+
+    /// What the user may choose for the agent to run on now, as its provider's program lists it, asked between turns
+    /// because a client asked. By default an agent offers nothing.
+    fn offer(&mut self) -> OfferFuture<'_> {
+        Box::pin(std::future::ready(Offer::Unavailable { reason: NOT_OFFERED.to_owned() }))
+    }
+
+    /// Has the agent run on `choice` for the `part` from the next turn on, a choice its last [`Self::offer`] held,
+    /// handed over between turns. What it runs on is what its program says, through `settling`, now or in a turn to
+    /// come; until then the choice waits. A program that refuses it says why through `settling`. A choice that
+    /// [skips permission checks](Choosable::skips_checks) must last no longer than the program that takes it, which
+    /// nothing but such a choice may start in it, and the agent must say when that program stops, by
+    /// [`Self::wake`]. It is called again, with no program running, for each choice that still waits as the daemon
+    /// loads the thread, but for one that skips checks, which has lapsed then; the agent must ask its provider nothing
+    /// then, as the daemon asks nothing as it starts.
+    fn choose<'a>(&'a mut self, _part: Part, _choice: &'a Choosable, settling: &'a mut Settling) -> ChooseFuture<'a> {
+        settling.refuse(NOT_OFFERED.to_owned());
+        Box::pin(std::future::ready(()))
     }
 
     /// Whether the agent's provider tells of the user's usage limits on its account during turns, which the agent
@@ -63,7 +84,24 @@ pub trait Agent: Send + 'static {
 
 pub type TurnFuture<'a> = Pin<Box<dyn Future<Output = Result<(), TurnFailed>> + Send + 'a>>;
 
-pub type WakeFuture<'a> = Pin<Box<dyn Future<Output = String> + Send + 'a>>;
+pub type WakeFuture<'a> = Pin<Box<dyn Future<Output = Woke> + Send + 'a>>;
+
+pub type OfferFuture<'a> = Pin<Box<dyn Future<Output = Offer> + Send + 'a>>;
+
+pub type ChooseFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+/// What an agent says between turns, as [`Agent::wake`] does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Woke {
+    /// It starts a turn by itself, for this reason, in words for the user.
+    Turn(String),
+    /// A program it ran has stopped, and what that program alone held, a choice that skips permission checks among
+    /// it, has gone with it.
+    Ended,
+}
+
+/// Why an agent that offers nothing to choose offers nothing.
+pub const NOT_OFFERED: &str = "Null Code cannot change the model or the permission mode of this agent yet.";
 
 pub type EndedFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
 
@@ -103,9 +141,25 @@ pub(crate) async fn run_turn(agent: &mut dyn Agent, start: Start<'_>, turn: &mut
     caught(starting).await.unwrap_or_else(|panic| Err(panicked(panic)))
 }
 
-/// Waits for `agent` to start a turn by itself, and returns why, or `None` if the agent panicked.
-pub(crate) async fn wake(agent: &mut dyn Agent) -> Option<String> {
+/// Waits for `agent` to start a turn by itself or say its program stopped, or `None` if the agent panicked.
+pub(crate) async fn wake(agent: &mut dyn Agent) -> Option<Woke> {
     caught(move || agent.wake()).await.ok()
+}
+
+/// What `agent` offers, or why it offers nothing, as when it panicked.
+pub(crate) async fn offer(agent: &mut dyn Agent) -> Offer {
+    caught(move || agent.offer()).await.unwrap_or_else(|panic| Offer::Unavailable { reason: panicked(panic).0 })
+}
+
+/// Hands `choice` of the `part` to `agent`, refusing it if the agent panics.
+pub(crate) async fn choose(agent: &mut dyn Agent, part: Part, choice: &Choosable, settling: &mut Settling) {
+    let chose = {
+        let lent = &mut *settling;
+        caught(move || agent.choose(part, choice, lent)).await
+    };
+    if let Err(panic) = chose {
+        settling.refuse(panicked(panic).0);
+    }
 }
 
 /// What the future `start` makes comes to, or the panic of the call that makes it or of the future.
@@ -130,6 +184,38 @@ fn panicked(panic: Box<dyn Any + Send>) -> TurnFailed {
         (None, None) => "it panicked",
     };
     TurnFailed(format!("The agent failed unexpectedly: {message}"))
+}
+
+/// A choice being handed to an agent, through which the agent says what its program says of it.
+pub struct Settling {
+    record: Arc<Record>,
+    refused: Option<String>,
+}
+
+impl Settling {
+    pub(crate) fn new(record: Arc<Record>) -> Self {
+        Self { record, refused: None }
+    }
+
+    /// The agent's program says what the agent runs on now, as [`Turn::settings`] says.
+    pub fn settings(&mut self, settings: Settings) {
+        self.record.settle(settings);
+    }
+
+    /// The agent's program refused the choice, for `reason`, in its words.
+    pub fn refuse(&mut self, reason: String) {
+        self.refused = Some(reason);
+    }
+
+    /// Keeps `kept` for the thread's agent, as [`Turn::keep`] does.
+    pub fn keep(&mut self, kept: &str) {
+        self.record.keep(kept);
+    }
+
+    /// Why the agent's program refused the choice, if it did.
+    pub(crate) fn refused(self) -> Option<String> {
+        self.refused
+    }
 }
 
 /// A turn in progress. Each report reaches the thread's record and every client as it is made. The record says which

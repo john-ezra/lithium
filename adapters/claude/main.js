@@ -1,7 +1,11 @@
 // Hosts Anthropic's Agent SDK for the Null Code daemon, which holds every decision. The first line on stdin is the
 // options for one query(), passed on untouched but for the permission callback, which JSON cannot carry. Each later
 // line is {"type":"interrupt"}, which interrupts the query; {"type":"permission_result","id":...,"result":...}, the
-// daemon's answer to a permission request; or else a user message for its prompt. Every message the SDK yields goes
+// daemon's answer to a permission request; a call of the query's, {"type":"supported_models","id":...,"fields":...},
+// {"type":"set_model","id":...,"model":...,"fields":...}, or {"type":"set_permission_mode","id":...,"mode":...,
+// "fields":...}, which the adapter answers with {"type":"call_result","id":...,"result":...}, holding only the fields
+// named of what the SDK answered, or with {"type":"call_error","id":...,"message":...}; or else a user message for its
+// prompt. Every message the SDK yields goes
 // to stdout whole, one line each, and when the query ends, the adapter exits. Each time the SDK asks permission, the
 // adapter writes {"type":"permission_request","id":...,"tool_name":...,"input":...,"options":...}, with what the
 // callback was given but its signal, and returns the result the daemon answers with; if the SDK withdraws the
@@ -88,6 +92,22 @@ function canUseTool(toolName, input, { signal, ...options }) {
   return new Promise((resolve) => asking.set(id, resolve));
 }
 
+/** `value` with only `fields` of each object it is, or holds as a list, and nothing that is not asked for. */
+function only(value, fields) {
+  if (Array.isArray(value)) return value.map((each) => only(each, fields));
+  if (value === null || typeof value !== "object") return null;
+  return Object.fromEntries(fields.filter((field) => Object.hasOwn(value, field)).map((field) => [field, value[field]]));
+}
+
+/** Answers the daemon's call `id` with what `calling` comes to, with only `fields` of it. */
+async function answer(id, fields, calling) {
+  try {
+    write({ type: "call_result", id, result: only((await calling()) ?? null, fields) });
+  } catch (error) {
+    write({ type: "call_error", id, message: error?.message ?? String(error) });
+  }
+}
+
 /** Hands each line after the options to `conversation`, the query, or to its prompt, until the input ends. */
 async function dispatch(conversation) {
   for await (const line of lines) {
@@ -102,6 +122,12 @@ async function dispatch(conversation) {
       // A request withdrawn before its answer came has gone.
       asking.get(message.id)?.(message.result);
       asking.delete(message.id);
+    } else if (message.type === "supported_models") {
+      answer(message.id, message.fields, () => conversation.supportedModels());
+    } else if (message.type === "set_model") {
+      answer(message.id, message.fields, () => conversation.setModel(message.model));
+    } else if (message.type === "set_permission_mode") {
+      answer(message.id, message.fields, () => conversation.setPermissionMode(message.mode));
     } else {
       waiting.push(message);
       wake();

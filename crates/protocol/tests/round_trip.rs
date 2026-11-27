@@ -1,7 +1,8 @@
 use nullcode_protocol::{
-    Answer, Attachment, Choice, ClientMessage, ContentHash, DaemonMessage, Head, Heard, Hello, Item, ItemId, ItemKind,
-    ItemState, Limit, Limits, Models, NewWorktree, Question, Questions, Reply, Request, Setting, Settings, Thread,
-    ThreadEvent, ThreadId, ThreadState, ThreadSummary, Used, WaitingMessage, Window, decode, encode,
+    Answer, Attachment, Choice, Choosable, Chosen, ClientMessage, ContentHash, DaemonMessage, Head, Heard, Hello, Item,
+    ItemId, ItemKind, ItemState, Limit, Limits, Models, NewWorktree, Offer, Part, Pick, Question, Questions, Reply,
+    Request, Setting, Settings, Stands, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Used,
+    WaitingMessage, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -55,6 +56,16 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             heard(window(10_080, Some(Models::Sonnet)), Some(100), None),
         ],
     };
+    let choosable = |skips_checks| Choosable {
+        id: text.clone(),
+        name: text.clone(),
+        description: text.clone(),
+        skips_checks,
+        said_as: Some(text.clone()),
+    };
+    let offer = Offer::Choices { models: vec![choosable(false)], modes: vec![choosable(false), choosable(true)] };
+    let picked = |stands| Pick { choice: choosable(true), stands };
+    let chosen = Chosen { model: Some(picked(Stands::Refused { reason: text.clone() })), mode: None };
 
     let snapshot = Thread {
         id: thread,
@@ -94,6 +105,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         worktree: true,
         settings: settings.clone(),
         limits: limits.clone(),
+        offer: offer.clone(),
+        chosen,
     };
 
     round_trip(&Hello::current());
@@ -114,6 +127,11 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::Answer { thread, item, answer: Answer::Deny });
     round_trip(&ClientMessage::Reply { thread, item, question: 1, reply: replies[0].clone() });
     round_trip(&ClientMessage::Look { thread });
+    round_trip(&ClientMessage::Choices { thread });
+    for confirmed in [false, true] {
+        round_trip(&ClientMessage::Choose { thread, part: Part::Mode, choice: text.clone(), confirmed });
+    }
+    round_trip(&ClientMessage::Choose { thread, part: Part::Model, choice: text.clone(), confirmed: false });
     round_trip(&DaemonMessage::Opened { thread: snapshot.clone() });
     round_trip(&DaemonMessage::Refused { reason: text.clone() });
     round_trip(&ClientMessage::List);
@@ -159,6 +177,13 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::LimitsChanged { limits },
         ThreadEvent::LimitsChanged { limits: Limits::NotYetKnown },
         ThreadEvent::LimitsChanged { limits: Limits::NoSource },
+        ThreadEvent::Offered { offer },
+        ThreadEvent::Offered { offer: Offer::NotAsked },
+        ThreadEvent::Offered { offer: Offer::Asking },
+        ThreadEvent::Offered { offer: Offer::Unavailable { reason: text.clone() } },
+        ThreadEvent::Picked { part: Part::Model, pick: picked(Stands::Waiting) },
+        ThreadEvent::Picked { part: Part::Mode, pick: picked(Stands::Taken) },
+        ThreadEvent::Picked { part: Part::Mode, pick: picked(Stands::Lapsed) },
     ] {
         round_trip(&DaemonMessage::Event { thread, event });
     }
@@ -188,6 +213,19 @@ fn a_limit_is_read_only_when_it_says_a_use_or_a_reset_and_only_by_a_window_of_nu
 /// a window is not said, from whichever provider it comes.
 /// A setting that is only white space says nothing, so it is read as one not said, as a thread's file written before
 /// that was held may hold it.
+/// A choice is confirmed only where the line says so: a line that leaves it out, as a client that never confirms
+/// writes, is read as unconfirmed, and an unconfirmed choice is written without it.
+#[test]
+fn a_choice_is_confirmed_only_where_its_line_says_so() {
+    let line = r#"{"type":"choose","thread":1,"part":"mode","choice":"plan"}"#;
+    let read = decode::<ClientMessage>(line).unwrap();
+
+    let unconfirmed =
+        ClientMessage::Choose { thread: ThreadId(1), part: Part::Mode, choice: "plan".to_owned(), confirmed: false };
+    assert_eq!(read, unconfirmed);
+    assert_eq!(encode(&unconfirmed), format!("{line}\n").into_bytes());
+}
+
 #[test]
 fn a_blank_setting_is_read_as_one_not_said() {
     let read = |line: &str| decode::<Settings>(line).unwrap();

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { test } from "node:test";
-import { ASKING, INPUT, TOOL } from "./stand-in-sdk.js";
+import { ASKING, INPUT, MODELS, TOOL } from "./stand-in-sdk.js";
 
 const adapter = new URL("../main.js", import.meta.url).pathname;
 const standIn = new URL("./use-stand-in.js", import.meta.url).pathname;
@@ -248,4 +248,45 @@ test("an adapter whose query ends exits once every line it wrote is out, though 
       { type: "stand_in_echo", message: first },
     ],
   );
+});
+
+// The adapter passes each call on and its answer back, by the id the daemon gave it, with only the fields the daemon
+// asked for: what the SDK holds beside them, such as the account it is signed in to, never reaches the daemon.
+test("the models are listed with only the fields asked for, and a model and a mode are set, by their ids", async () => {
+  const running = start();
+  running.send({ ...options, modeInForce: "default" });
+  await running.next();
+
+  running.send({ type: "supported_models", id: 1, fields: ["value", "displayName", "description", "resolvedModel"] });
+  const listed = await running.next();
+  running.send({ type: "set_model", id: 2, model: "sonnet", fields: [] });
+  const model = await running.next();
+  running.send({ type: "set_permission_mode", id: 3, mode: "acceptEdits", fields: ["mode"] });
+  const mode = await running.next();
+  running.end();
+
+  const fields = ({ value, displayName, description, resolvedModel }) => ({ value, displayName, description, resolvedModel });
+  const expected = MODELS.map(fields).map((model) => JSON.parse(JSON.stringify(model)));
+  assert.deepEqual(listed, { type: "call_result", id: 1, result: expected });
+  assert.deepEqual(model, { type: "call_result", id: 2, result: null });
+  assert.deepEqual(mode, { type: "call_result", id: 3, result: { mode: "default" } });
+  assert.doesNotMatch(JSON.stringify([listed, model, mode]), /MARK/);
+});
+
+test("a call the SDK refuses is answered with why, and the adapter goes on", async () => {
+  const running = start();
+  running.send({ ...options, refuses: ["opus", "plan"] });
+  await running.next();
+
+  running.send({ type: "set_model", id: 7, model: "opus", fields: [] });
+  const model = await running.next();
+  running.send({ type: "set_permission_mode", id: 8, mode: "plan", fields: ["mode"] });
+  const mode = await running.next();
+  running.send(message("After"));
+  const after = await running.next();
+  running.end();
+
+  assert.deepEqual(model, { type: "call_error", id: 7, message: "the stand-in SDK refuses opus" });
+  assert.deepEqual(mode, { type: "call_error", id: 8, message: "the stand-in SDK refuses plan" });
+  assert.deepEqual(after, { type: "stand_in_echo", message: message("After") });
 });

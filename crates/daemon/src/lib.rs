@@ -24,7 +24,10 @@ mod store;
 mod test_agent;
 mod thread;
 
-pub use agent::{Agent, Constructor, EndedFuture, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
+pub use agent::{
+    Agent, ChooseFuture, Constructor, EndedFuture, FromUser, NOT_OFFERED, OfferFuture, OpenItem, Settling, Start, Turn,
+    TurnFailed, TurnFuture, WakeFuture, Woke,
+};
 pub use antigravity::{Antigravity, AntigravityAgent};
 pub use child::Adapter;
 pub use claude::{ADAPTER as CLAUDE_ADAPTER, Claude, ClaudeAgent, takes_up as claude_takes_up};

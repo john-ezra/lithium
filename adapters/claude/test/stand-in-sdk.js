@@ -4,7 +4,8 @@
 // event handler might, with the message's text in the error. On "ask" it asks the permission callback, as Claude Code
 // asks before a tool runs, and yields {"type":"stand_in_permission","result":...} with what the callback returned;
 // on "ask and withdraw" it asks and then aborts the request, as when the turn is interrupted. As the SDK does, it
-// reads the prompt apart from the query, so a query that ends leaves the prompt being read.
+// reads the prompt apart from the query, so a query that ends leaves the prompt being read. It lists models and takes
+// a model or a permission mode as the SDK's calls do, as the comments by them say.
 export function query({ prompt, options }) {
   const messages = prompt[Symbol.asyncIterator]();
   let interrupt;
@@ -49,8 +50,28 @@ export function query({ prompt, options }) {
     if (options.refusesInterrupts) throw new Error("the stand-in SDK has no query to interrupt");
     interrupt();
   };
+  // The models are MODELS, which hold more than the daemon asks for, as the SDK's do. A model or a mode in the option
+  // `refuses` is refused, as the SDK rejects what claude refuses; a mode asked for is answered as the option
+  // `modeInForce` says, or else as asked, with more than the mode beside it.
+  const refusing = (asked) => {
+    if (options.refuses?.includes(asked)) throw new Error(`the stand-in SDK refuses ${asked}`);
+  };
+  conversation.supportedModels = async () => MODELS;
+  conversation.setModel = async (model) => refusing(model);
+  conversation.setPermissionMode = async (mode) => {
+    refusing(mode);
+    return { mode: options.modeInForce ?? mode, account: ACCOUNT };
+  };
   return conversation;
 }
+
+// What the stand-in says of the account, which the daemon never asks for, so that it is seen never to be passed on.
+export const ACCOUNT = { email: "MARK-ACCOUNT@example.com", organization: "MARK-ORGANIZATION" };
+
+export const MODELS = [
+  { value: "default", resolvedModel: "claude-opus-5", displayName: "Default", description: "Opus 5", account: ACCOUNT },
+  { value: "sonnet", displayName: "Sonnet", description: "Fast", supportsEffort: true },
+];
 
 // What the stand-in asks permission for: a tool, its input, and the options the callback is given besides its signal.
 export const TOOL = "Write";

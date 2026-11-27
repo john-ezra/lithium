@@ -6,7 +6,7 @@ mod translate;
 
 pub use translate::takes_up;
 
-use crate::agent::{Agent, EndedFuture, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
+use crate::agent::{Agent, EndedFuture, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture, Woke};
 use crate::child::Adapter;
 use crate::child::group::Groups;
 use nullcode_protocol::{Answer, ItemId, ThreadId};
@@ -660,7 +660,7 @@ impl Agent for ClaudeAgent {
                     if self.handed.as_ref().is_some_and(|handed| translate::takes_up(line, handed)) {
                         return std::future::pending().await;
                     }
-                    return kept.why_woken();
+                    return Woke::Turn(kept.why_woken());
                 }
                 if self.handed.is_some() {
                     return std::future::pending().await;
@@ -670,7 +670,7 @@ impl Agent for ClaudeAgent {
                     Ok(None) | Err(_) => Between::Failed,
                 };
                 match between {
-                    Between::Turn => return kept.why_woken(),
+                    Between::Turn => return Woke::Turn(kept.why_woken()),
                     Between::Failed => {
                         self.kept = None;
                         continue;

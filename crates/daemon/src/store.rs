@@ -900,6 +900,8 @@ pub(crate) mod tests {
             worktree: false,
             settings: Default::default(),
             limits: nullcode_protocol::Limits::NotYetKnown,
+            offer: Default::default(),
+            chosen: Default::default(),
         };
         (lines.map(|line| format!("{line}\n")).concat(), thread)
     }
