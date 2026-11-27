@@ -409,14 +409,16 @@ pub(super) mod tests {
     fn a_hash_is_found_as_json_reads_it_whether_its_digits_are_written_as_themselves_or_escaped() {
         let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         let found = |line: &str| mentions(line.as_bytes()).into_iter().map(|hash| hash.to_string()).collect::<Vec<_>>();
-        let escaped_first = format!(r#"{{"sha256":"b{}"}}"#, &hash[1..]);
-        let escaped_last = format!(r#"{{"sha256":"{}D"}}"#, &hash[..63]);
+        let escaped_first = format!(r#"{{"sha256":"\u0062{}"}}"#, &hash[1..]);
+        let escaped_last = format!(r#"{{"sha256":"{}\u0064"}}"#, &hash[..63]);
+        let escaped_capital = format!(r#"{{"sha256":"{}\u0044"}}"#, &hash[..63]);
         let after_backslash = format!(r#"{{"text":"\\{hash}"}}"#);
         let escape_written_out = format!(r#"{{"text":"\\u0062{}"}}"#, &hash[1..]);
 
         assert_eq!(found(&format!(r#"{{"sha256":"{hash}"}}"#)), [hash]);
         assert_eq!(found(&escaped_first), [hash]);
-        assert_eq!(found(&escaped_last), Vec::<String>::new(), "an escape of a capital letter was taken for a digit");
+        assert_eq!(found(&escaped_last), [hash]);
+        assert_eq!(found(&escaped_capital), Vec::<String>::new(), "an escape of a capital letter was taken for a digit");
         assert_eq!(found(&after_backslash), [hash]);
         assert_eq!(found(&escape_written_out), Vec::<String>::new(), "a backslash written out began an escape");
         assert_eq!(found(&format!("{hash}0")), Vec::<String>::new(), "65 digits were taken for a hash");
