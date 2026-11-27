@@ -1,8 +1,8 @@
 use crate::agent::{self, Agent, Ending, FromUser, Opening, Start, Turn, TurnFailed};
 use crate::store::{Journal, Store, StoredThread};
 use nullcode_protocol::{
-    Answer, Attachment, Item, ItemId, ItemKind, ItemState, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary,
-    WaitingMessage,
+    Answer, Attachment, Item, ItemId, ItemKind, ItemState, Question, Reply, Thread as Snapshot, ThreadEvent, ThreadId,
+    ThreadSummary, WaitingMessage,
 };
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -88,6 +88,12 @@ impl Thread {
     /// Answers the permission request `item`, if it is open now and its turn has not been interrupted.
     pub fn answer(&self, item: ItemId, answer: Answer) {
         self.record.answer(item, answer);
+    }
+
+    /// Replies to the question `question` that `item` asks, if the item is open now, its turn has not been
+    /// interrupted, and the question is the first without a reply, which `reply` fits.
+    pub fn reply(&self, item: ItemId, question: u32, reply: Reply) {
+        self.record.reply(item, question, reply);
     }
 }
 
@@ -357,14 +363,22 @@ impl Record {
         }
     }
 
-    /// The permission requests that are still open.
-    fn open_requests(state: &State) -> Vec<ItemId> {
-        let open = |item: &&Item| item.kind == ItemKind::PermissionRequest && item.state == ItemState::Open;
+    /// The permission requests and questions that are still open.
+    fn open_asking(state: &State) -> Vec<ItemId> {
+        let open = |item: &&Item| item.kind.asks_the_user() && item.state == ItemState::Open;
         state.thread.items.iter().filter(open).map(|item| item.id).collect()
     }
 
+    /// The item `id` that asks the user, if it is still open and the user may still answer it, as they may until they
+    /// interrupt its turn.
+    fn answerable(state: &State, id: ItemId) -> Option<&Item> {
+        let open = |item: &&Item| item.id == id && item.kind.asks_the_user() && item.state == ItemState::Open;
+        state.thread.items.iter().rev().find(open).filter(|_| !Self::interrupted(state))
+    }
+
     /// Records that the user interrupted the turn that the item `turn` opened, if that turn is running, taken up or
-    /// not, and has not been interrupted already, and tells its agent. The requests still open end unanswered then.
+    /// not, and has not been interrupted already, and tells its agent. The requests and questions still open end
+    /// unanswered then.
     fn interrupt(&self, turn: ItemId) {
         let mut state = self.lock();
         let pending = state.turn.as_ref().and_then(|running| running.pending);
@@ -374,28 +388,47 @@ impl Record {
         let Some(interrupt) = state.turn.as_mut().and_then(|running| running.interrupt.take()) else {
             return;
         };
-        for item in Self::open_requests(&state) {
+        for item in Self::open_asking(&state) {
             Self::publish_locked(&mut state, ThreadEvent::ItemFailed { item });
         }
         // An agent whose turn is ending as this comes no longer listens, and its turn ends as it would have.
         let _ = interrupt.send(());
-        if let Some(running) = &state.turn {
-            let _ = running.to_agent.send(FromUser::Interrupt);
-        }
+        Self::tell_agent(&state, FromUser::Interrupt);
     }
 
     /// Records the user's answer to the permission request `item`, if it is open and its turn has not been
     /// interrupted, and hands it to the turn's agent.
     fn answer(&self, item: ItemId, answer: Answer) {
         let mut state = self.lock();
-        if Self::interrupted(&state)
-            || !Self::open_requests(&state).contains(&item)
-            || !Self::publish_locked(&mut state, ThreadEvent::Answered { item, answer })
+        let request = Self::answerable(&state, item).is_some_and(|item| item.kind == ItemKind::PermissionRequest);
+        if request && Self::publish_locked(&mut state, ThreadEvent::Answered { item, answer }) {
+            Self::tell_agent(&state, FromUser::Answer { request: item, answer });
+        }
+    }
+
+    /// Records the user's reply to the question `question` that `item` asks, if the item is open, its turn has not
+    /// been interrupted, and the question is the first without a reply, which the reply fits; and once each question
+    /// has its reply, hands them all to the turn's agent.
+    fn reply(&self, item: ItemId, question: u32, reply: Reply) {
+        let mut state = self.lock();
+        let Some(questions) = Self::answerable(&state, item).and_then(|item| item.questions.as_ref()) else { return };
+        let mut replies = questions.replies.clone();
+        let last = replies.len() + 1 == questions.asked.len();
+        if !questions.takes(question, &reply)
+            || !Self::publish_locked(&mut state, ThreadEvent::Replied { item, reply: reply.clone() })
         {
             return;
         }
+        if last {
+            replies.push(reply);
+            Self::tell_agent(&state, FromUser::Reply { questions: item, replies });
+        }
+    }
+
+    /// Hands `action` to the agent of the running turn, if one is listening.
+    fn tell_agent(state: &State, action: FromUser) {
         if let Some(running) = &state.turn {
-            let _ = running.to_agent.send(FromUser::Answer { request: item, answer });
+            let _ = running.to_agent.send(action);
         }
     }
 
@@ -410,10 +443,24 @@ impl Record {
         let mut state = self.lock();
         let item = state.next_id();
         Self::publish_locked(&mut state, ThreadEvent::Asked { item, text, call, deliberate, input });
-        if Self::interrupted(&state) {
-            Self::publish_locked(&mut state, ThreadEvent::ItemFailed { item });
-        }
+        Self::fail_if_interrupted(&mut state, item);
         item
+    }
+
+    /// Starts the questions `questions`, which end unreplied at once if the user has interrupted their turn.
+    pub(crate) fn ask_questions(&self, questions: Vec<Question>) -> ItemId {
+        let mut state = self.lock();
+        let item = state.next_id();
+        Self::publish_locked(&mut state, ThreadEvent::Questioned { item, questions });
+        Self::fail_if_interrupted(&mut state, item);
+        item
+    }
+
+    /// Fails `item`, which asks the user, if the user has interrupted its turn, and so will answer nothing more.
+    fn fail_if_interrupted(state: &mut State, item: ItemId) {
+        if Self::interrupted(state) {
+            Self::publish_locked(state, ThreadEvent::ItemFailed { item });
+        }
     }
 
     /// Why changes to the thread are missing from its file, if they still are once it has been tried again.
@@ -906,7 +953,7 @@ mod tests {
                 let _request = turn.ask("Bash ls", None, false, None).await;
                 loop {
                     let action = turn.from_user().await;
-                    self.heard.lock().unwrap().push(action);
+                    self.heard.lock().unwrap().push(action.clone());
                     if action == FromUser::Interrupt {
                         return match self.fails_when_interrupted {
                             true => Err(TurnFailed("The agent's program stopped.".to_owned())),
@@ -980,6 +1027,92 @@ mod tests {
             let ended = items.iter().rev().find(|item| item.kind != ItemKind::PermissionRequest).map(|item| item.kind);
             assert_eq!(ended, Some(ItemKind::Interruption), "the turn did not end as interrupted");
         }
+    }
+
+    /// An agent whose turn asks permission and then asks one question, and notes what the user does, in `heard`, until
+    /// the user interrupts.
+    struct Questioning {
+        heard: Arc<Mutex<Vec<FromUser>>>,
+    }
+
+    impl Agent for Questioning {
+        fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+            Box::pin(async move {
+                let _request = turn.ask("Bash ls", None, false, None).await;
+                let choice =
+                    |label: &str| nullcode_protocol::Choice { label: label.to_owned(), description: String::new() };
+                let question = Question {
+                    header: "Library".to_owned(),
+                    text: "Which library?".to_owned(),
+                    choices: vec![choice("date-fns"), choice("Luxon")],
+                    several: false,
+                };
+                let _questions = turn.ask_questions(vec![question]);
+                loop {
+                    let action = turn.from_user().await;
+                    self.heard.lock().unwrap().push(action.clone());
+                    if action == FromUser::Interrupt {
+                        return Ok(());
+                    }
+                }
+            })
+        }
+    }
+
+    /// A question is no request for permission, and the reverse: an answer to questions, a reply to a request, a
+    /// reply that does not fit its question, one to a question that does not come next, and a second one to a
+    /// question replied to already change nothing, and the agent hears only replies that fit, which complete the
+    /// questions. Questions still open when the user interrupts end unreplied, as requests do.
+    #[tokio::test]
+    async fn only_replies_that_fit_reach_questions_and_only_answers_reach_requests() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let agent = Box::new(Questioning { heard: heard.clone() });
+        let thread = Thread::start(store.create("test", "/").unwrap(), store.clone(), agent, unlisted());
+        let (_, mut events) = thread.subscribe();
+        let asked = async |events: &mut broadcast::Receiver<ThreadEvent>| {
+            while !matches!(events.recv().await.unwrap(), ThreadEvent::Questioned { .. }) {}
+        };
+
+        thread.send("First".to_owned());
+        asked(&mut events).await;
+        let (request, questions) = (ItemId(1), ItemId(2));
+        thread.answer(questions, Answer::Allow);
+        thread.reply(request, 0, Reply::Chose(vec![0]));
+        let unfit = [(0, Reply::Chose(vec![2])), (0, Reply::Chose(vec![0, 1])), (0, Reply::Wrote(" ".into()))];
+        for (question, reply) in unfit.into_iter().chain([(1, Reply::Chose(vec![0]))]) {
+            thread.reply(questions, question, reply);
+        }
+        let open = thread.subscribe().0.items.iter().filter(|item| item.state == ItemState::Open).count();
+        thread.reply(questions, 0, Reply::Chose(vec![1]));
+        // A second reply that would fit, to a question replied to already.
+        thread.reply(questions, 0, Reply::Chose(vec![0]));
+        thread.interrupt(ItemId(0));
+        while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+        thread.send("Second".to_owned());
+        asked(&mut events).await;
+        thread.interrupt(ItemId(4));
+        while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+
+        assert_eq!(open, 2, "something the user did not mean was answered");
+        let replied = FromUser::Reply { questions, replies: vec![Reply::Chose(vec![1])] };
+        assert_eq!(*heard.lock().unwrap(), [replied, FromUser::Interrupt, FromUser::Interrupt]);
+        let items = thread.subscribe().0.items;
+        let states: Vec<_> = items.iter().map(|item| (item.kind, item.state)).collect();
+        assert_eq!(
+            states,
+            [
+                (ItemKind::UserMessage, ItemState::Complete),
+                (ItemKind::PermissionRequest, ItemState::Failed),
+                (ItemKind::Question, ItemState::Complete),
+                (ItemKind::Interruption, ItemState::Complete),
+                (ItemKind::UserMessage, ItemState::Complete),
+                (ItemKind::PermissionRequest, ItemState::Failed),
+                (ItemKind::Question, ItemState::Failed),
+                (ItemKind::Interruption, ItemState::Complete),
+            ]
+        );
     }
 
     /// The user can only mean the turn that was running when the interrupt came. One that names a message still

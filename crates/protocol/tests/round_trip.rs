@@ -1,6 +1,7 @@
 use nullcode_protocol::{
-    Answer, Attachment, ClientMessage, ContentHash, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Request,
-    Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, WaitingMessage, decode, encode,
+    Answer, Attachment, Choice, ClientMessage, ContentHash, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState,
+    Question, Questions, Reply, Request, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, WaitingMessage,
+    decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -29,6 +30,17 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         },
         Attachment::Stored { media_type: "image/png".to_owned(), sha256: ContentHash([7; 32]), size: 9, preview: None },
     ];
+    let choice = Choice { label: text.clone(), description: text.clone() };
+    let questions = vec![
+        Question {
+            header: text.clone(),
+            text: text.clone(),
+            choices: vec![choice.clone(), choice.clone()],
+            several: false,
+        },
+        Question { header: String::new(), text: text.clone(), choices: vec![choice.clone(), choice], several: true },
+    ];
+    let replies = vec![Reply::Wrote(text.clone()), Reply::Chose(vec![0, 1])];
 
     let snapshot = Thread {
         id: thread,
@@ -43,6 +55,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             ItemKind::Interruption,
             ItemKind::PermissionRequest,
             ItemKind::Wake,
+            ItemKind::Question,
         ]
         .into_iter()
         .zip(0..)
@@ -57,6 +70,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
                 deliberate: true,
                 answer: Some(Answer::Deny),
             }),
+            questions: (kind == ItemKind::Question)
+                .then(|| Questions { asked: questions.clone(), replies: replies.clone() }),
         })
         .collect(),
         waiting: vec![WaitingMessage { id: ItemId(5), text: text.clone() }],
@@ -71,6 +86,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::Interrupt { thread, turn: item });
     round_trip(&ClientMessage::Answer { thread, item, answer: Answer::Allow });
     round_trip(&ClientMessage::Answer { thread, item, answer: Answer::Deny });
+    round_trip(&ClientMessage::Reply { thread, item, question: 1, reply: replies[0].clone() });
     round_trip(&DaemonMessage::Opened { thread: snapshot.clone() });
     round_trip(&DaemonMessage::Refused { reason: text.clone() });
     round_trip(&ClientMessage::List);
@@ -101,6 +117,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         },
         ThreadEvent::Asked { item, text: text.clone(), call: None, deliberate: false, input: None },
         ThreadEvent::Answered { item, answer: Answer::Allow },
+        ThreadEvent::Questioned { item, questions: questions.clone() },
+        ThreadEvent::Replied { item, reply: replies[1].clone() },
         ThreadEvent::TurnCompleted,
     ] {
         round_trip(&DaemonMessage::Event { thread, event });
