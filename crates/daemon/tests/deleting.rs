@@ -188,7 +188,8 @@ fn about(message: &DaemonMessage, thread: ThreadId) -> bool {
         DaemonMessage::Event { thread: id, .. }
         | DaemonMessage::Unlisted { thread: id }
         | DaemonMessage::Deleted { thread: id, .. }
-        | DaemonMessage::Gone { thread: id } => *id == thread,
+        | DaemonMessage::Gone { thread: id }
+        | DaemonMessage::NotKept { thread: id, .. } => *id == thread,
         DaemonMessage::Listed { thread: summary } => summary.id == thread,
         DaemonMessage::List { threads, .. } => threads.iter().any(|summary| summary.id == thread),
         DaemonMessage::Refused { .. } => false,

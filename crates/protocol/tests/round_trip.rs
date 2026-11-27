@@ -59,6 +59,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
 
     let snapshot = Thread {
         id: thread,
+        started_by: Some(SendId::new().unwrap()),
         agent: "Test agent".to_owned(),
         folder: "/home/someone/a \"quoted\" folder".to_owned(),
         items: [
@@ -134,6 +135,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&DaemonMessage::Deleted { thread, ended: false });
     round_trip(&DaemonMessage::Unlisted { thread });
     round_trip(&DaemonMessage::Gone { thread });
+    round_trip(&DaemonMessage::NotKept { thread, send_id, reason: text.clone() });
+    round_trip(&DaemonMessage::Snapshot { thread: Thread { started_by: None, ..snapshot.clone() } });
     round_trip(&DaemonMessage::Snapshot { thread: snapshot });
     for event in [
         ThreadEvent::MessageWaiting { item, text: text.clone(), send_id: Some(send_id) },

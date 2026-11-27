@@ -80,6 +80,28 @@ impl Accounts {
 /// The outcome of a start, once it has one.
 type Starting = OnceCell<Result<Arc<Thread>, String>>;
 
+/// A start's making, which has the start no longer under way however it ends, a panic included, if the thread it made
+/// has not already, as it joined the table.
+struct Ending<'a> {
+    daemon: &'a Daemon,
+    send_id: SendId,
+    under_way: &'a Arc<Starting>,
+}
+
+impl Drop for Ending<'_> {
+    fn drop(&mut self) {
+        forget(&mut self.daemon.starting(), self.send_id, self.under_way);
+    }
+}
+
+/// Has the start named `send_id`, whose outcome `under_way` holds, no longer under way among `starting`, unless another
+/// of that name has taken its place there.
+fn forget(starting: &mut HashMap<SendId, Arc<Starting>>, send_id: SendId, under_way: &Arc<Starting>) {
+    if starting.get(&send_id).is_some_and(|other| Arc::ptr_eq(other, under_way)) {
+        starting.remove(&send_id);
+    }
+}
+
 /// A thread the daemon serves, and what reads where its folder stands in Git.
 struct Served {
     thread: Arc<Thread>,
@@ -134,9 +156,9 @@ impl Daemon {
 
     /// Starts a thread on the agent registered as `agent`, or on the first registered if `agent` is `None`, working
     /// in `folder`, or with `worktree` in a new worktree of the repository `folder` is in, unless the start its
-    /// client named `send_id` started one already, or is under way, when it is a start sent again, answered as the
-    /// first is. The error says, for the user, why there is none, and then there is no new worktree or branch
-    /// either, and the start, sent again, is carried out afresh. Must be called inside a Tokio runtime.
+    /// client named `send_id` started one the daemon still has, or is under way, when it is a start sent again,
+    /// answered as the first is. The error says, for the user, why there is none, and then there is no new worktree or
+    /// branch either, and the start, sent again, is carried out afresh. Must be called inside a Tokio runtime.
     pub(crate) async fn start(
         &self,
         send_id: SendId,
@@ -147,23 +169,29 @@ impl Daemon {
         let under_way = {
             let mut starting = self.starting();
             let threads = self.lock();
-            if let Some(served) = threads.values().find(|served| served.thread.started_by() == Some(send_id)) {
+            // A thread deleted stays in the table a moment after the list is told it left, and is passed over, as a
+            // start of it sent after that moment finds none.
+            let started = threads
+                .values()
+                .find(|served| served.thread.started_by() == Some(send_id) && served.thread.hold_summary().is_some());
+            if let Some(served) = started {
                 return Ok(served.thread.clone());
             }
             starting.entry(send_id).or_default().clone()
         };
-        let outcome = under_way.get_or_init(|| self.make(send_id, agent, folder, worktree)).await.clone();
-        let mut starting = self.starting();
-        // By now a thread started is among the threads, where a start sent later finds it.
-        if starting.get(&send_id).is_some_and(|other| Arc::ptr_eq(other, &under_way)) {
-            starting.remove(&send_id);
-        }
-        outcome
+        let outcome = under_way.get_or_init(|| async {
+            let _ending = Ending { daemon: self, send_id, under_way: &under_way };
+            self.make(send_id, &under_way, agent, folder, worktree).await
+        });
+        outcome.await.clone()
     }
 
+    /// Makes the thread a start named `send_id`, which `under_way` holds the outcome of, asks for, as
+    /// [`Self::start`] says, and has the start no longer under way in the moment the thread joins the table.
     async fn make(
         &self,
         send_id: SendId,
+        under_way: &Arc<Starting>,
         agent: Option<&str>,
         folder: &str,
         worktree: Option<&NewWorktree>,
@@ -201,12 +229,14 @@ impl Daemon {
         };
         let (id, agent) = (stored.thread.id, constructor(Path::new(&path), None));
         let account = self.accounts.of(&stored.thread.agent, agent.as_ref());
+        let mut starting = self.starting();
         let mut threads = self.lock();
         let thread = Thread::start(stored, self.store.clone(), agent, self.list.clone(), account);
         let served = Served::new(thread, &self.git);
         served.head.read();
         let thread = served.thread.clone();
         threads.insert(id, served);
+        forget(&mut starting, send_id, under_way);
         Ok(thread)
     }
 
@@ -417,7 +447,7 @@ mod tests {
                     })
                     .collect();
                 listing.wait();
-                thread.send(format!("message {turn}"), SendId::new().unwrap());
+                thread.send(format!("message {turn}"), SendId::new().unwrap()).unwrap();
                 let ended = Instant::now() + Duration::from_secs(10);
                 while thread.hold_summary().unwrap().summary().state != ThreadState::Idle {
                     assert!(Instant::now() < ended, "turn {turn} did not end within ten seconds");
@@ -470,7 +500,7 @@ mod tests {
                     })
                     .collect();
                 listing.wait();
-                thread.send(title.clone(), SendId::new().unwrap());
+                thread.send(title.clone(), SendId::new().unwrap()).unwrap();
                 let ended = Instant::now() + Duration::from_secs(10);
                 while thread.hold_summary().unwrap().summary().state != ThreadState::Idle {
                     assert!(Instant::now() < ended, "round {round}: the turn did not end within ten seconds");
@@ -566,5 +596,100 @@ mod tests {
         let kinds: Vec<_> = thread.items.iter().map(|item| item.kind).collect();
         assert_eq!(kinds, [ItemKind::UserMessage, ItemKind::Failure], "the handed message's turn: {thread:?}");
         assert!(image.exists(), "content the thread refers to was swept");
+    }
+
+    /// A daemon serving the test agent, as each agent `made` makes it, from a store of its own in `directory`, and
+    /// that directory as a folder to start threads in.
+    fn testing(
+        directory: &TestDirectory,
+        made: impl Fn() -> Box<dyn Agent> + Send + Sync + 'static,
+    ) -> (Arc<Daemon>, Store, String) {
+        let store = Store::open(&directory.0).unwrap();
+        let agents = Agents::new().register("test", move |_, _| made());
+        let daemon = Arc::new(Daemon::open(store.clone(), agents, isolated()).unwrap());
+        (daemon, store, directory.0.to_str().unwrap().to_owned())
+    }
+
+    /// A start sent again just after its thread was deleted, in the moment between the deletion's telling the list
+    /// and the daemon's letting go of the thread, finds no thread, as one sent once the daemon has let go does: it
+    /// starts another, which is not the one being deleted.
+    #[test]
+    fn a_start_sent_again_as_its_thread_is_being_deleted_starts_another() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let (daemon, store, folder) = testing(&directory, || Box::new(TestAgent::default()));
+        let send_id = SendId::new().unwrap();
+        let first = runtime.block_on(daemon.start(send_id, None, &folder, None)).unwrap();
+
+        // All that [`Daemon::delete`] does before it takes the thread out of the table.
+        runtime.block_on(first.delete(store)).unwrap();
+        let again = runtime.block_on(daemon.start(send_id, None, &folder, None)).unwrap();
+
+        assert_ne!(again.id(), first.id(), "the start sent again was given the thread being deleted");
+        assert!(again.subscribe().is_some(), "the thread started again cannot be followed");
+    }
+
+    /// Two starts of one identifier, the second sent while the first is still being made, are answered with the one
+    /// thread the first makes.
+    #[test]
+    fn a_start_sent_again_while_the_first_is_being_made_is_answered_with_the_thread_the_first_makes() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let (daemon, _store, folder) = testing(&directory, move || {
+            held.lock().unwrap().recv().unwrap();
+            Box::new(TestAgent::default())
+        });
+        let send_id = SendId::new().unwrap();
+        let start = || {
+            let (daemon, folder) = (daemon.clone(), folder.clone());
+            runtime.spawn(async move { daemon.start(send_id, None, &folder, None).await.map(|thread| thread.id()) })
+        };
+
+        let first = start();
+        let under_way = || daemon.starting().get(&send_id).map(Arc::strong_count);
+        // The start's own hold, and the table's.
+        while under_way() != Some(2) {
+            std::thread::yield_now();
+        }
+        let second = start();
+        while under_way() != Some(3) {
+            std::thread::yield_now();
+        }
+        release.send(()).unwrap();
+        let (first, second) = (runtime.block_on(first).unwrap(), runtime.block_on(second).unwrap());
+
+        assert_eq!(first, second, "two starts of one identifier were answered with two threads");
+        assert!(first.is_ok(), "{first:?}");
+        assert!(daemon.starting().is_empty(), "a start that ended is still under way");
+    }
+
+    /// A start that fails in the middle of its making, as one whose agent panics as it is made does, is no longer
+    /// under way however it ended: the daemon holds nothing of it, and the same start sent again is carried out.
+    #[test]
+    fn a_start_that_panicked_is_no_longer_under_way_and_is_carried_out_when_sent_again() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let first = AtomicBool::new(true);
+        let (daemon, _store, folder) = testing(&directory, move || {
+            assert!(!first.swap(false, Ordering::SeqCst), "the agent would not start");
+            Box::new(TestAgent::default())
+        });
+        let send_id = SendId::new().unwrap();
+
+        let panicked = runtime.block_on(runtime.spawn({
+            let (daemon, folder) = (daemon.clone(), folder.clone());
+            async move { daemon.start(send_id, None, &folder, None).await.map(|thread| thread.id()) }
+        }));
+        let left = daemon.starting().len();
+        let again = runtime.block_on(daemon.start(send_id, None, &folder, None));
+
+        assert!(panicked.is_err_and(|error| error.is_panic()), "the start did not panic");
+        assert_eq!(left, 0, "the start that panicked is still under way");
+        assert!(again.is_ok(), "the start sent again was not carried out");
     }
 }

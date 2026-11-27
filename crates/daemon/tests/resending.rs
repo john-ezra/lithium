@@ -4,7 +4,7 @@
 mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
-use nullcode_protocol::{ClientMessage, DaemonMessage, ItemKind, SendId, Thread, ThreadId};
+use nullcode_protocol::{ClientMessage, DaemonMessage, ItemKind, SendId, Thread, ThreadEvent, ThreadId};
 use nullcoded::{Agent, Agents, Start, Turn, TurnFuture};
 use std::sync::{Arc, Mutex};
 
@@ -23,6 +23,23 @@ impl Agent for Noting {
         }
         Box::pin(async move {
             let reply = turn.start_item(ItemKind::AssistantText, "Noted");
+            turn.complete(reply);
+            Ok(())
+        })
+    }
+}
+
+/// An agent that answers each message in many pieces at once, so that its thread's events are still on their way
+/// to a client as the client asks something more.
+struct Streaming;
+
+impl Agent for Streaming {
+    fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        Box::pin(async move {
+            let reply = turn.start_item(ItemKind::AssistantText, "");
+            for piece in 0..300 {
+                turn.append(&reply, &format!("{piece} "));
+            }
             turn.complete(reply);
             Ok(())
         })
@@ -197,42 +214,43 @@ async fn opened(client: &mut Client) -> Result<Thread, String> {
 }
 
 /// A start sent again, as an interface sends again one whose answer a dropped link lost, is answered as the first
-/// was, with the thread it started, at once or after the daemon comes back, and starts nothing more; and two sent
-/// at once, the first still under way, are answered with one thread. A start of another identifier starts another.
+/// was, with the thread it started, which carries the start's identifier, at once or after the daemon comes back, and
+/// starts nothing more. A start of another identifier starts another. One sent again while the first is still being
+/// made is the daemon's own test's, which can hold the first inside its making.
 #[test]
 fn a_start_sent_again_is_answered_with_the_thread_it_started_and_starts_nothing_more() {
     let path = SocketPath::new();
     let given = Given::default();
-    let (started, racing) = (SendId::new().unwrap(), SendId::new().unwrap());
+    let (started, other) = (SendId::new().unwrap(), SendId::new().unwrap());
     let folder = temp_folder();
     let daemon = Run::start(&path, noting(&given));
-    let (first, again, raced) = daemon.block_on(async {
+    let (first, again, another) = daemon.block_on(async {
         let mut client = Client::join(&path.0).await;
         client.send(start(&folder, started)).await;
         let first = opened(&mut client).await.unwrap();
-        let mut other = Client::join(&path.0).await;
-        other.send(start(&folder, started)).await;
-        let again = opened(&mut other).await.unwrap();
-        let (mut one, mut two) = (Client::join(&path.0).await, Client::join(&path.0).await);
-        tokio::join!(one.send(start(&folder, racing)), two.send(start(&folder, racing)));
-        let (one, two) = tokio::join!(opened(&mut one), opened(&mut two));
-        (first.id, again.id, [one.unwrap().id, two.unwrap().id])
+        let mut repeating = Client::join(&path.0).await;
+        repeating.send(start(&folder, started)).await;
+        let again = opened(&mut repeating).await.unwrap();
+        repeating.send(start(&folder, other)).await;
+        let another = opened(&mut repeating).await.unwrap();
+        (first, again.id, another.id)
     });
     daemon.stop();
     let daemon = Run::start(&path, noting(&given));
     let (after_restart, listed) = daemon.block_on(async {
         let mut client = Client::join(&path.0).await;
         client.send(start(&folder, started)).await;
-        let after_restart = opened(&mut client).await.unwrap().id;
+        let after_restart = opened(&mut client).await.unwrap();
         let mut lister = Client::join(&path.0).await;
         (after_restart, lister.list().await.iter().map(|thread| thread.id).collect::<Vec<_>>())
     });
     daemon.stop();
 
-    assert_eq!((again, after_restart), (first, first), "a start sent again started another thread");
-    assert_eq!(raced[0], raced[1], "two starts of one identifier, sent at once, started two threads");
-    assert_ne!(raced[0], first);
-    assert_eq!(listed, [first, raced[0]]);
+    assert_eq!(first.started_by, Some(started), "the thread does not carry the identifier of the start that made it");
+    assert_eq!((again, after_restart.id), (first.id, first.id), "a start sent again started another thread");
+    assert_eq!(after_restart.started_by, Some(started));
+    assert_ne!(another, first.id);
+    assert_eq!(listed, [first.id, another]);
 }
 
 /// A start the daemon refused left nothing behind, so the same start sent again is carried out afresh, and a thread
@@ -261,4 +279,53 @@ async fn a_start_refused_or_whose_thread_was_deleted_is_carried_out_afresh_when_
     assert!(refused.is_err(), "a start in a folder not there was carried out: {refused:?}");
     let (started, after_deleting) = (started.unwrap().id, after_deleting.unwrap().id);
     assert_ne!(started, after_deleting, "a deleted thread was opened again by its start");
+}
+
+/// A start sent again on the connection that follows its thread already, as a client that cannot tell whether its
+/// answer came may send it, is answered as the first was, with the thread as it stands then, which takes the place of
+/// what came of the thread before it; and the thread's events go on after it, once each. A client that takes the
+/// answer as its copy, and applies what follows, ends with the thread as the daemon has it, though the thread's events
+/// were still on their way as the start came again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_sent_again_on_the_connection_that_follows_its_thread_is_answered_as_the_first_was() {
+    let path = SocketPath::new();
+    client::start_daemon(&path, Agents::new().register("streaming", |_, _| Box::new(Streaming)));
+    let mut client = Client::join(&path.0).await;
+    let (started, last, folder) = (SendId::new().unwrap(), SendId::new().unwrap(), temp_folder());
+    let start = ClientMessage::Start {
+        agent: Some("streaming".to_owned()),
+        folder: folder.clone(),
+        worktree: None,
+        send_id: started,
+    };
+
+    client.send(start.clone()).await;
+    let first = opened(&mut client).await.unwrap();
+    client.send(send(first.id, "Stream", SendId::new().unwrap())).await;
+    client.send(start).await;
+    let mut copy = loop {
+        match client.message().await {
+            Some(DaemonMessage::Opened { thread }) => break thread,
+            Some(DaemonMessage::Event { .. } | DaemonMessage::Snapshot { .. }) => {}
+            other => panic!("the start sent again was not answered as the first was: {other:?}"),
+        }
+    };
+    client.send(send(first.id, "Last", last)).await;
+    let mut waited = 0;
+    while !answered(last)(&copy) {
+        match client.message().await {
+            Some(DaemonMessage::Event { event, .. }) => {
+                let waits = matches!(&event, ThreadEvent::MessageWaiting { send_id: Some(id), .. } if *id == last);
+                waited += usize::from(waits);
+                copy.apply(&event);
+            }
+            Some(DaemonMessage::Snapshot { thread }) => copy = thread,
+            other => panic!("the daemon sent something other than the thread: {other:?}"),
+        }
+    }
+    let reopened = Client::join(&path.0).await.open(first.id).await;
+
+    assert_eq!(copy.id, first.id, "the start sent again was answered with another thread");
+    assert_eq!(waited, 1, "the thread's events came more than once after the start was sent again");
+    assert_eq!(copy, reopened, "the copy taken from the answer and what followed it is not the daemon's thread");
 }

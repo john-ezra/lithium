@@ -30,7 +30,11 @@
 //! written: the daemon takes a message, or starts a thread, once for each identifier, across connections and across
 //! its own restarts, and a repeat changes nothing. A message carries its identifier into [`Thread::waiting`] and
 //! into the conversation, so a client tells which of its messages a thread holds by the identifiers it holds, never
-//! by their text; a start sent again is answered with the thread the first one started.
+//! by their text; a start sent again is answered with the thread the first one started. The start's identifier stays
+//! with its thread as [`Thread::started_by`], so a client tells the thread it holds a copy of from another of the
+//! same number, as a daemon on other state has, by that identifier, never by what the two hold. A message is taken
+//! only once the daemon has kept it in the thread's file; one it cannot keep it does not take, and says so with
+//! [`DaemonMessage::NotKept`].
 //!
 //! A [`ClientMessage::List`] asks for every thread the daemon has, each as a [`ThreadSummary`]: what it is about, where
 //! it works, on which agent and which branch, and where it stands. The daemon answers with the list as
@@ -106,8 +110,10 @@ pub enum ClientMessage {
     /// [`DaemonMessage::List`], or [`DaemonMessage::Deleted`], or with [`DaemonMessage::Refused`]. With `worktree`,
     /// the thread works in a new worktree of the repository `folder` is in, which the daemon makes for it, and a start
     /// that cannot make one is refused, leaving nothing behind. A start whose `send_id` started a thread the daemon
-    /// still has, or one under way, is answered as that start is, with that thread, and starts nothing; one whose
-    /// start was refused is carried out afresh.
+    /// still has, or one under way, is answered as that start is, with that thread as it stands then, and starts
+    /// nothing; one whose start was refused, or whose thread has been deleted, is carried out afresh. On a connection
+    /// that follows the thread already, the answer takes the place of what came of the thread before it, as a
+    /// [`DaemonMessage::Snapshot`] does, and the thread's events go on after it, once each.
     Start {
         agent: Option<String>,
         folder: String,
@@ -124,7 +130,9 @@ pub enum ClientMessage {
     List,
     /// Adds the user's message to the thread, where it waits for the turns before it, and then gets a turn of its
     /// own to answer it. A message whose `send_id` the thread holds already, waiting or in the conversation, changes
-    /// nothing, whatever its text: the thread shows the one it holds, as it would have had this been the first.
+    /// nothing, whatever its text: the thread shows the one it holds, as it would have had this been the first. One
+    /// the daemon cannot keep in the thread's file is not taken, and the daemon says so with
+    /// [`DaemonMessage::NotKept`].
     Send { thread: ThreadId, text: String, send_id: SendId },
     /// Interrupts the turn that the item `turn` opened, the message it answers or the agent's [`ItemKind::Wake`], if
     /// that turn is running when the daemon receives the interrupt: its agent is asked to stop, the permission
@@ -230,6 +238,14 @@ pub enum DaemonMessage {
     /// more of it comes.
     Gone {
         thread: ThreadId,
+    },
+    /// The message this connection sent to `thread` as `send_id` that the daemon could not keep in the thread's file,
+    /// and so has not taken: the thread does not hold it, and never comes to by that sending, so the same message sent
+    /// again is taken as a first would be. `reason` says why, in words for the user.
+    NotKept {
+        thread: ThreadId,
+        send_id: SendId,
+        reason: String,
     },
 }
 
@@ -367,7 +383,12 @@ pub struct ItemId(pub u64);
 /// A conversation with an agent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Thread {
+    /// The thread's number, which names it only within one daemon's state.
     pub id: ThreadId,
+    /// What the client whose [`ClientMessage::Start`] made the thread named that start by, which is random and so
+    /// tells this thread from every other, of any daemon's state; a thread kept before starts were named lacks it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<SendId>,
     /// The name the daemon knows the thread's agent by, which a [`ClientMessage::Start`] gave.
     pub agent: String,
     /// The absolute path, on the daemon's machine, of the folder the agent works in.
@@ -732,6 +753,7 @@ impl Thread {
     pub fn new(id: ThreadId, agent: impl Into<String>, folder: impl Into<String>) -> Self {
         Self {
             id,
+            started_by: None,
             agent: agent.into(),
             folder: folder.into(),
             items: Vec::new(),

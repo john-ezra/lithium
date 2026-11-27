@@ -21,7 +21,7 @@ mod content;
 mod journal;
 mod open_files;
 
-pub(crate) use journal::Journal;
+pub(crate) use journal::{Journal, Unrecorded};
 
 use content::{Content, sync_directory};
 use journal::{FileId, Removal, ThreadFile};
@@ -120,9 +120,6 @@ pub(crate) struct LoadedThread {
     /// The waiting message last handed to the thread's agent, if it still waits: the daemon stopped after handing it
     /// over and before the agent took it up.
     pub handed: Option<ItemId>,
-    /// What the client whose start made the thread named that start by, which a thread kept before identifiers were
-    /// lacks.
-    pub started_by: Option<SendId>,
     file: ThreadFile,
 }
 
@@ -136,8 +133,6 @@ pub(crate) struct StoredThread {
     /// The waiting message last handed to the thread's agent, if it still waits: the daemon stopped after handing it
     /// over and before the agent took it up.
     pub handed: Option<ItemId>,
-    /// As [`LoadedThread::started_by`] gives it.
-    pub started_by: Option<SendId>,
     pub journal: Journal,
 }
 
@@ -400,11 +395,14 @@ impl Store {
             let file = ThreadFile { path, file: Arc::new(file), file_id, length: whole, whole };
             self.0.content.begin(id);
             return Ok(StoredThread {
-                thread: Thread { worktree: worktree.is_some(), ..Thread::new(id, agent, folder) },
+                thread: Thread {
+                    started_by: Some(send_id),
+                    worktree: worktree.is_some(),
+                    ..Thread::new(id, agent, folder)
+                },
                 next_item: 0,
                 kept: None,
                 handed: None,
-                started_by: Some(send_id),
                 journal: self.journal(&open, file),
             });
         }
@@ -448,24 +446,24 @@ impl Store {
             return Err(refuse(format!("its id is above the largest a thread may have, {MAX_ID}")));
         }
         let file_id = FileId::of(metadata);
-        let Replayed { thread, kept, handed, started_by, whole } = replay(id, &contents).map_err(refuse)?;
+        let Replayed { thread, kept, handed, whole } = replay(id, &contents).map_err(refuse)?;
         let ids = thread.items.iter().map(|item| item.id).chain(thread.waiting.iter().map(|message| message.id));
         let next_item = ids.map(|id| id.0 + 1).max().unwrap_or(0);
         let (length, whole) = (contents.len() as u64, whole as u64);
         let file = ThreadFile { path, file: Arc::new(file), file_id, length, whole };
-        Ok(LoadedThread { thread, next_item, kept, handed, started_by, file })
+        Ok(LoadedThread { thread, next_item, kept, handed, file })
     }
 
     /// Goes on recording the thread `loaded` in the file it was read from. Only a thread that will be served is
     /// resumed, so that the store holds no file open that nothing can write to. Once the store has closed, the
     /// thread records nothing, as any thread then does.
     pub(crate) fn resume(&self, loaded: LoadedThread) -> StoredThread {
-        let LoadedThread { thread, next_item, kept, handed, started_by, file } = loaded;
+        let LoadedThread { thread, next_item, kept, handed, file } = loaded;
         let open = self.0.open.read().expect("the store's state is consistent");
         if file.length > file.whole && *open {
             eprintln!("nullcoded: {} ends in a line cut short, which is dropped", file.path.display());
         }
-        StoredThread { thread, next_item, kept, handed, started_by, journal: self.journal(&open, file) }
+        StoredThread { thread, next_item, kept, handed, journal: self.journal(&open, file) }
     }
 
     /// Keeps `bytes`, whose media type is `media_type`, for an item to refer to. Text of up to
@@ -719,7 +717,6 @@ struct Replayed {
     thread: Thread,
     kept: Option<String>,
     handed: Option<ItemId>,
-    started_by: Option<SendId>,
     /// The length of the file's whole lines, all that was read.
     whole: usize,
 }
@@ -748,7 +745,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
     }
 
     let worktree = header.worktree.is_some();
-    let mut thread = Thread { worktree, ..Thread::new(id, header.agent, header.folder) };
+    let mut thread = Thread { started_by: header.send_id, worktree, ..Thread::new(id, header.agent, header.folder) };
     let (mut kept, mut handed) = (None, None);
     for (number, line) in (2..).zip(lines) {
         let change: Change = decode(line).map_err(|error| format!("line {number} is {error}"))?;
@@ -771,7 +768,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
         }
     }
     let handed = handed.filter(|handed| thread.waiting.iter().any(|message| message.id == *handed));
-    Ok(Replayed { thread, kept, handed, started_by: header.send_id, whole })
+    Ok(Replayed { thread, kept, handed, whole })
 }
 
 /// The ids of the thread files in `threads`, in increasing order, each named as [`thread_id`] says.
@@ -906,6 +903,7 @@ pub(crate) mod tests {
         ];
         let thread = Thread {
             id: ThreadId(1),
+            started_by: None,
             agent: "test".to_owned(),
             folder: "/".to_owned(),
             items: vec![
@@ -971,7 +969,9 @@ pub(crate) mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let (changes, thread) = one_exchange();
-        let journal = store.create("test", "/", None, SendId::new().unwrap()).unwrap().journal;
+        let send_id = SendId::new().unwrap();
+        let journal = store.create("test", "/", None, send_id).unwrap().journal;
+        let thread = Thread { started_by: Some(send_id), ..thread };
         for line in changes.lines() {
             journal.record(&serde_json::from_str(line).unwrap());
             if line.contains("turn_started") {
@@ -1001,13 +1001,14 @@ pub(crate) mod tests {
         store.close();
         drop(store);
 
-        assert_eq!(created.thread, Thread::new(ThreadId(1), "test", "/"));
+        assert_eq!(created.thread, Thread { started_by: Some(send_id), ..Thread::new(ThreadId(1), "test", "/") });
         let header = format!(
             "{{\"format\":\"nullcode-thread\",\"version\":{VERSION},\"id\":1,\"agent\":\"test\",\"folder\":\"/\",\"send_id\":\"{send_id}\"}}\n"
         );
         assert_eq!(std::fs::read_to_string(directory.thread_file(1)).unwrap(), header);
         let loaded = Store::open(&directory.0).unwrap().load(ThreadId(1)).unwrap();
-        assert_eq!((loaded.thread, loaded.next_item, loaded.started_by), (created.thread, 0, Some(send_id)));
+        assert_eq!(loaded.thread.started_by, Some(send_id));
+        assert_eq!((loaded.thread, loaded.next_item), (created.thread, 0));
     }
 
     #[tokio::test]

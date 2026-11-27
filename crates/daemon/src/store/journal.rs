@@ -68,6 +68,15 @@ pub(super) struct ThreadFile {
     pub whole: u64,
 }
 
+/// Why a change that holds only once the file has it was not recorded.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Unrecorded {
+    /// The store has closed, as it does when the daemon stops, or the thread has been deleted.
+    Closed,
+    /// Writing the file failed, as this says, in words for the user.
+    Failed(String),
+}
+
 /// An append that failed after its first `landed` bytes reached the file.
 pub(super) struct Unwritten {
     pub landed: usize,
@@ -213,15 +222,30 @@ impl Journal {
     }
 
     /// Records that the daemon is handing the waiting message `message` to the thread's agent, in its place among the
-    /// changes, once the file has it, or else says why not: the store has closed, or writing the file failed, which
-    /// leaves nothing of the hand-over to be written later. Must be called inside a Tokio runtime.
+    /// changes, once the file has it, or else says why not, as [`Self::record_whole`] does. Must be called inside a
+    /// Tokio runtime.
     pub(crate) fn hand_over(&self, message: ItemId) -> Result<(), String> {
+        self.write_whole(&Change::HandedOver(HandedOver { message })).map_err(|unrecorded| match unrecorded {
+            Unrecorded::Closed => "the daemon is stopping".to_owned(),
+            Unrecorded::Failed(why) => why,
+        })
+    }
+
+    /// Records `event`, a change that holds only once the file has it, as a message the thread takes does, in its
+    /// place among the changes, once the file has it whole; or else records nothing of it, now or later, and says why
+    /// not: the store has closed, or writing the file failed. What was recorded before it is written as
+    /// [`Self::record`] says, whatever comes of it. Must be called inside a Tokio runtime.
+    pub(crate) fn record_whole(&self, event: &ThreadEvent) -> Result<(), Unrecorded> {
+        self.write_whole(&Change::Thread(event.clone()))
+    }
+
+    fn write_whole(&self, change: &Change) -> Result<(), Unrecorded> {
         let mut open = lock(&self.0);
         if open.closed {
-            return Err("the daemon is stopping".to_owned());
+            return Err(Unrecorded::Closed);
         }
         open.end_run();
-        let line = encode(&Change::HandedOver(HandedOver { message }));
+        let line = encode(change);
         open.pending.extend(&line);
         catch_up(&Arc::downgrade(&self.0), &mut open);
         if open.pending.is_empty() {
@@ -234,7 +258,7 @@ impl Journal {
         if open.pending.is_empty() {
             open.behind = None;
         }
-        Err(why)
+        Err(Unrecorded::Failed(why))
     }
 
     /// Whether the store has closed, after which nothing is recorded.
@@ -568,7 +592,7 @@ pub(super) mod tests {
         let file = Arc::new(Failing { file, faults, synced: synced.clone() });
         let (thread, kept) = (Thread::new(ThreadId(id), "test", "/"), None);
         let file = ThreadFile { path, file, file_id, length: whole, whole };
-        (store.resume(LoadedThread { thread, next_item: 0, kept, handed: None, started_by: None, file }), synced)
+        (store.resume(LoadedThread { thread, next_item: 0, kept, handed: None, file }), synced)
     }
 
     /// The changes of one exchange whose items start at `first`, the reply streamed in `pieces`.
