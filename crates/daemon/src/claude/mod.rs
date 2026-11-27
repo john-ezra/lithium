@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::process::Command;
-use translate::{Between, NamelessFailure, Step, Taking, Translator};
+use translate::{Between, Key, NamelessFailure, Step, Taking, Translator};
 
 /// What Claude is told when the user denies it permission.
 const DENIED: &str = "The user denied permission to use this tool.";
@@ -145,15 +145,7 @@ impl Claude {
     /// An agent for a thread whose folder is `folder`, an absolute path that is valid UTF-8, resuming `session`, the
     /// identifier of the thread's session, if it has one.
     pub fn agent(&self, folder: &Path, session: Option<String>) -> ClaudeAgent {
-        ClaudeAgent {
-            claude: self.clone(),
-            folder: folder.to_owned(),
-            session,
-            adapter: None,
-            held: VecDeque::new(),
-            handed: None,
-            notified: Vec::new(),
-        }
+        ClaudeAgent { claude: self.clone(), folder: folder.to_owned(), session, kept: None, handed: None }
     }
 }
 
@@ -177,16 +169,87 @@ pub struct ClaudeAgent {
     folder: PathBuf,
     session: Option<String>,
     /// The adapter of the last turn, kept only when that turn ended as Claude said it did, or was set aside.
-    adapter: Option<Adapter>,
-    /// What the kept adapter wrote that the next turn is to read first: the lines of a turn Claude began by itself
-    /// while it had yet to take up the user's message, or the line with which Claude took the message up into a turn
-    /// of its own.
-    held: VecDeque<String>,
-    /// The identifier of the message written to the kept adapter whose turn was set aside, as Claude began a turn of
-    /// its own before taking it up. Its turn comes next, and the message is not written again.
+    kept: Option<Kept>,
+    /// The identifier of the message handed to Claude whose turn was set aside, as Claude began a turn of its own
+    /// before taking it up. Its turn comes next, and the message is not written again: if the adapter it went to has
+    /// gone, no one knows whether Claude took it.
     handed: Option<String>,
-    /// What Claude has said, since its last turn, of each task of its own that ended, in words for the user.
+}
+
+/// An adapter kept from the last turn, with what it wrote that is still to be read, which goes with it.
+struct Kept {
+    adapter: Adapter,
+    /// What the next turn reads before the adapter's next line: the lines of a turn Claude began by itself before
+    /// taking up the message handed over, or the line with which Claude took the message up into a turn of its own.
+    held: VecDeque<String>,
+    /// What Claude has said, since it last began a turn, of each task of its own that ended, in words for the user:
+    /// why the next turn began, if Claude began it by itself.
     notified: Vec<String>,
+}
+
+impl Kept {
+    fn new(adapter: Adapter) -> Self {
+        Self { adapter, held: VecDeque::new(), notified: Vec::new() }
+    }
+
+    /// The next line: one held, or else the adapter's next, having passed on meanwhile what the user does: an
+    /// interrupt, and the user's answers to the requests `asked`, the adapter's id for each and the input Claude
+    /// asked to use, by the item of each.
+    async fn line(&mut self, turn: &mut Turn, asked: &mut HashMap<ItemId, (u64, Value)>) -> io::Result<Option<String>> {
+        if let Some(line) = self.held.pop_front() {
+            return Ok(Some(line));
+        }
+        loop {
+            let line = tokio::select! {
+                line = self.adapter.line() => line,
+                action = turn.from_user() => {
+                    let line = match action {
+                        FromUser::Interrupt => json!({"type": "interrupt"}),
+                        FromUser::Answer { request, answer } => {
+                            let Some((id, input)) = asked.remove(&request) else {
+                                continue;
+                            };
+                            match answer {
+                                Answer::Allow => json!({"type": "permission_result", "id": id,
+                                    "result": {"behavior": "allow", "updatedInput": input}}),
+                                Answer::Deny => denial(id, DENIED),
+                            }
+                        }
+                    };
+                    self.adapter.send(&line);
+                    continue;
+                }
+            };
+            return line;
+        }
+    }
+
+    /// Why Claude started a turn by itself, in words for the user: what it said of the tasks of its own that ended
+    /// since it last began a turn, if anything.
+    fn why_woken(&mut self) -> String {
+        let notified = std::mem::take(&mut self.notified);
+        if notified.is_empty() { WOKEN.to_owned() } else { notified.join("\n") }
+    }
+}
+
+/// What a turn has read so far.
+struct Reading {
+    translator: Translator,
+    items: HashMap<Key, OpenItem>,
+    /// The requests the user has yet to answer: the adapter's id for each, and the input Claude asked to use.
+    asked: HashMap<ItemId, (u64, Value)>,
+}
+
+/// Where a line leaves the turn that read it.
+enum Read {
+    /// Going on.
+    On,
+    /// Claude ended it, as the result says.
+    Ended(Result<(), String>),
+    /// The adapter failed, as it says.
+    AdapterFailed(String),
+    /// Null Code does not follow it, for this reason.
+    Unfollowable(String),
 }
 
 /// The identifier the user's message `message` in `thread` is sent to Claude with, by which Claude says which turn
@@ -240,17 +303,17 @@ impl ClaudeAgent {
     /// An adapter that has taken `message`, the message `turn` answers, and whether it was kept from the last turn:
     /// that one, unless it is known to have ended or reported its own failure since, or else a new one, which resumes
     /// the session if there is one. The message is written once, whichever it is.
-    async fn deliver(&mut self, turn: &mut Turn, message: &Value) -> Result<(Adapter, bool), TurnFailed> {
-        if let Some(mut adapter) = self.adapter.take()
-            && adapter.written().await.is_some_and(|mut lines| !lines.any(translate::reports_failure))
+    async fn deliver(&mut self, turn: &mut Turn, message: &Value) -> Result<(Kept, bool), TurnFailed> {
+        if let Some(mut kept) = self.kept.take()
+            && kept.adapter.written().await.is_some_and(|mut lines| !lines.any(translate::reports_failure))
         {
             if let Err(failed) = turn.handing_over() {
-                self.adapter = Some(adapter);
+                self.kept = Some(kept);
                 return Err(failed);
             }
-            adapter.send(message);
-            if adapter.write_out().await.is_ok() {
-                return Ok((adapter, true));
+            kept.adapter.send(message);
+            if kept.adapter.write_out().await.is_ok() {
+                return Ok((kept, true));
             }
         }
         let mut adapter = (self.claude.launch)(turn.thread())
@@ -260,189 +323,161 @@ impl ClaudeAgent {
         turn.handing_over()?;
         adapter.send(message);
         match adapter.write_out().await {
-            Ok(()) => Ok((adapter, false)),
+            Ok(()) => Ok((Kept::new(adapter), false)),
             Err(_) => Err(TurnFailed(adapter.stopped(None).await)),
         }
     }
 
-    /// Reports the turn `adapter`'s lines describe, the one that answers the message sent with the identifier
+    /// Reports the turn `kept`'s lines describe, the one that answers the message sent with the identifier
     /// `answering`, or else one Claude started by itself, until Claude ends it, which keeps the adapter for the next
     /// turn, or the adapter fails, passing on the user's interrupt and answers. Until then the adapter is this
     /// future's alone, so that dropping the future ends it.
     ///
-    /// The message's turn opens once Claude takes the message up. Until then, what Claude writes is read as between
-    /// turns, but for a turn Claude begins meanwhile: if its first reply is not the message's, the turn is set aside,
-    /// the adapter is kept with that turn's lines held for it, and the message is handed over still. A turn Claude
-    /// started by itself ends where Claude takes up a message handed over before it, folding the message into it,
-    /// and the message's turn goes on from there.
-    async fn follow(
-        &mut self,
-        mut adapter: Adapter,
-        turn: &mut Turn,
-        answering: Option<String>,
-    ) -> Result<(), Unfinished> {
-        let mut translator = Translator::answering(answering.clone());
-        let mut items: HashMap<_, OpenItem> = HashMap::new();
-        // The requests the user has yet to answer: the adapter's id for each, and the input Claude asked to use.
-        let mut asked = HashMap::new();
-        // The message, until Claude takes it up, and the lines of a turn Claude has begun meanwhile, until its first
-        // reply says whose it is.
+    /// The message's turn opens once Claude takes the message up. Until then, what Claude writes is read as
+    /// [`translate::taking`] says: as between turns, but for a turn Claude begins meanwhile, whose lines are held
+    /// until one says whose it is. A turn that is another's sets the message's turn aside, and the adapter is kept
+    /// with that turn's lines held for it, the message handed over still. A turn Claude started by itself ends where
+    /// Claude takes up a message handed over before it, folding the message into it, and the message's turn goes on
+    /// from there.
+    async fn follow(&mut self, mut kept: Kept, turn: &mut Turn, answering: Option<String>) -> Result<(), Unfinished> {
+        let mut reading = Reading {
+            translator: Translator::answering(answering.clone()),
+            items: HashMap::new(),
+            asked: HashMap::new(),
+        };
+        // The message, until Claude takes it up, and the lines of a turn Claude has begun meanwhile, until one says
+        // whose it is.
         let (mut taking, mut begun) = (answering.clone(), None::<Vec<String>>);
         loop {
-            let line = match self.held.pop_front() {
-                Some(line) => Ok(Some(line)),
-                None => self.next_line(&mut adapter, turn, &mut asked).await,
-            };
-            let line = match line {
-                Ok(Some(line)) => line,
-                Ok(None) | Err(_) => return Err(Unfinished::stopped(adapter.stopped(None).await, &translator)),
-            };
-            let lines = match (&taking, &self.handed) {
-                (Some(message), _) => match translate::taking(&line, message, begun.is_some()) {
-                    Taking::Begun => {
-                        begun = Some(vec![line]);
-                        continue;
-                    }
-                    Taking::Another if turn.woke_first() => {
-                        let mut held: VecDeque<_> = begun.into_iter().flatten().chain([line]).collect();
-                        held.append(&mut self.held);
-                        (self.held, self.handed, self.adapter) = (held, taking, Some(adapter));
+            let (lines, ended) = match kept.line(turn, &mut reading.asked).await {
+                Ok(Some(line)) => match (&taking, &self.handed) {
+                    (Some(message), _) => match translate::taking(&line, message, begun.is_some()) {
+                        Taking::Begun => {
+                            begun = Some(vec![line]);
+                            continue;
+                        }
+                        Taking::Held => {
+                            begun.get_or_insert_default().push(line);
+                            continue;
+                        }
+                        Taking::Another if turn.woke_first() => {
+                            let set_aside = begun.into_iter().flatten().chain([line]);
+                            kept.held = set_aside.chain(std::mem::take(&mut kept.held)).collect();
+                            (self.kept, self.handed) = (Some(kept), taking);
+                            return Ok(());
+                        }
+                        Taking::Up | Taking::Another => {
+                            turn.taken_up();
+                            // Claude took the message up and not a task of its own, of which nothing is left to say.
+                            kept.notified.clear();
+                            taking = None;
+                            (begun.take().into_iter().flatten().chain([line]).collect(), false)
+                        }
+                        Taking::Own => (begun.take().into_iter().flatten().chain([line]).collect(), false),
+                        Taking::Between(between) => {
+                            match between {
+                                Between::Notified(why) => kept.notified.push(why),
+                                Between::Asked(id) => {
+                                    eprintln!(
+                                        "nullcoded: denied a permission request Claude's adapter made while no turn ran"
+                                    );
+                                    kept.adapter.send(&denial(id, UNASKABLE));
+                                }
+                                Between::Skipped(what) => {
+                                    eprintln!("nullcoded: skipped {what} from Claude's adapter between turns")
+                                }
+                                Between::Turn | Between::Failed | Between::Nothing => {}
+                            }
+                            continue;
+                        }
+                    },
+                    (None, Some(handed)) if answering.is_none() && translate::takes_up(&line, handed) => {
+                        kept.held.push_front(line);
+                        deny_open(&mut kept.adapter, reading.asked);
+                        self.kept = Some(kept);
                         return Ok(());
                     }
-                    Taking::Up | Taking::Another => {
-                        turn.taken_up();
-                        taking = None;
-                        begun.take().into_iter().flatten().chain([line]).collect()
-                    }
-                    Taking::Unsaid => match (&mut begun, translate::between(&line)) {
-                        (Some(begun), _) => {
-                            begun.push(line);
-                            continue;
-                        }
-                        (None, Between::Notified(why)) => {
-                            self.notified.push(why);
-                            continue;
-                        }
-                        (None, Between::Asked(id)) => {
-                            eprintln!("nullcoded: denied a permission request Claude's adapter made while no turn ran");
-                            adapter.send(&denial(id, UNASKABLE));
-                            continue;
-                        }
-                        (None, _) => vec![line],
-                    },
+                    (None, _) => (vec![line], false),
                 },
-                (None, Some(handed)) if answering.is_none() && translate::takes_up(&line, handed) => {
-                    self.held.push_front(line);
-                    deny_open(&mut adapter, asked);
-                    self.adapter = Some(adapter);
-                    return Ok(());
-                }
-                (None, _) => vec![line],
+                // What a turn not yet known to be the message's began with is the message's to hear as the adapter
+                // stops, whoever's the turn was.
+                Ok(None) | Err(_) => (begun.take().unwrap_or_default(), true),
             };
             for line in lines {
-                let steps = translator.read(&line).unwrap_or_else(|error| {
-                    eprintln!("nullcoded: skipped a line from Claude's adapter, which is {error}");
-                    Vec::new()
-                });
-                for step in steps {
-                    match step {
-                        // Reporting anything of the turn takes the message up.
-                        Step::Start { key, kind, text } => {
-                            taking = None;
-                            items.insert(key, turn.start_item(kind, &text));
-                        }
-                        Step::Append { key, text } => {
-                            if let Some(item) = items.get(&key) {
-                                turn.append(item, &text);
-                            }
-                        }
-                        Step::Complete { key } => {
-                            if let Some(item) = items.remove(&key) {
-                                turn.complete(item);
-                            }
-                        }
-                        Step::Fail { key } => {
-                            if let Some(item) = items.remove(&key) {
-                                // A request fails when Claude withdraws it, and is then no longer open.
-                                asked.remove(&item.id());
-                                turn.fail(item);
-                            }
-                        }
-                        Step::Attach { key, media_type, content } => {
-                            if let Some(item) = items.get(&key) {
-                                attach(turn, item, &media_type, content).await;
-                            }
-                        }
-                        Step::Ask { key, request, text, detail, input, call, deliberate } => {
-                            taking = None;
-                            let call = call.and_then(|call| items.get(&call));
-                            let item = turn.ask(&text, call, deliberate, detail.as_deref()).await;
-                            asked.insert(item.id(), (request, input));
-                            // Failed if Claude withdraws it, which changes nothing once it is answered.
-                            items.insert(key, item);
-                        }
-                        Step::Session(session) => {
-                            if self.session.as_ref() != Some(&session) {
-                                turn.keep(&session);
-                                self.session = Some(session);
-                            }
-                        }
-                        Step::TurnEnded(outcome) => {
-                            deny_open(&mut adapter, asked);
-                            self.adapter = Some(adapter);
-                            return outcome.map_err(|why| Unfinished::Failed(TurnFailed(why)));
-                        }
-                        Step::AdapterFailed(reason) => {
-                            return Err(Unfinished::stopped(adapter.stopped(Some(reason)).await, &translator));
-                        }
-                        // Dropped, the adapter is ended.
-                        Step::Unfollowable(why) => return Err(Unfinished::Failed(TurnFailed(why))),
-                        Step::Skipped(what) => eprintln!("nullcoded: skipped {what} from Claude's adapter"),
+                match self.read(&mut reading, turn, &line).await {
+                    Read::On => {}
+                    Read::Ended(outcome) => {
+                        deny_open(&mut kept.adapter, reading.asked);
+                        self.kept = Some(kept);
+                        return outcome.map_err(|why| Unfinished::Failed(TurnFailed(why)));
                     }
+                    Read::AdapterFailed(reason) => {
+                        return Err(Unfinished::stopped(kept.adapter.stopped(Some(reason)).await, &reading.translator));
+                    }
+                    // Dropped, the adapter is ended.
+                    Read::Unfollowable(why) => return Err(Unfinished::Failed(TurnFailed(why))),
                 }
+            }
+            if ended {
+                return Err(Unfinished::stopped(kept.adapter.stopped(None).await, &reading.translator));
             }
         }
     }
 
-    /// Why Claude started a turn by itself, in words for the user: what it said of the tasks of its own that ended
-    /// since its last turn, if anything.
-    fn why_woken(&mut self) -> String {
-        let notified = std::mem::take(&mut self.notified);
-        if notified.is_empty() { WOKEN.to_owned() } else { notified.join("\n") }
-    }
-
-    /// The next line `adapter` writes, having passed on meanwhile what the user does: an interrupt, and the user's
-    /// answers to the requests `asked`, the adapter's id for each and the input Claude asked to use, by the item
-    /// of each.
-    async fn next_line(
-        &mut self,
-        adapter: &mut Adapter,
-        turn: &mut Turn,
-        asked: &mut HashMap<ItemId, (u64, Value)>,
-    ) -> io::Result<Option<String>> {
-        loop {
-            let line = tokio::select! {
-                line = adapter.line() => line,
-                action = turn.from_user() => {
-                    let line = match action {
-                        FromUser::Interrupt => json!({"type": "interrupt"}),
-                        FromUser::Answer { request, answer } => {
-                            let Some((id, input)) = asked.remove(&request) else {
-                                continue;
-                            };
-                            match answer {
-                                Answer::Allow => json!({"type": "permission_result", "id": id,
-                                    "result": {"behavior": "allow", "updatedInput": input}}),
-                                Answer::Deny => denial(id, DENIED),
-                            }
-                        }
-                    };
-                    adapter.send(&line);
-                    continue;
+    /// Reports what `line` says of the turn `reading` has read so far.
+    async fn read(&mut self, reading: &mut Reading, turn: &mut Turn, line: &str) -> Read {
+        let steps = reading.translator.read(line).unwrap_or_else(|error| {
+            eprintln!("nullcoded: skipped a line from Claude's adapter, which is {error}");
+            Vec::new()
+        });
+        let Reading { items, asked, .. } = reading;
+        for step in steps {
+            match step {
+                Step::Start { key, kind, text } => {
+                    items.insert(key, turn.start_item(kind, &text));
                 }
-            };
-            return line;
+                Step::Append { key, text } => {
+                    if let Some(item) = items.get(&key) {
+                        turn.append(item, &text);
+                    }
+                }
+                Step::Complete { key } => {
+                    if let Some(item) = items.remove(&key) {
+                        turn.complete(item);
+                    }
+                }
+                Step::Fail { key } => {
+                    if let Some(item) = items.remove(&key) {
+                        // A request fails when Claude withdraws it, and is then no longer open.
+                        asked.remove(&item.id());
+                        turn.fail(item);
+                    }
+                }
+                Step::Attach { key, media_type, content } => {
+                    if let Some(item) = items.get(&key) {
+                        attach(turn, item, &media_type, content).await;
+                    }
+                }
+                Step::Ask { key, request, text, detail, input, call, deliberate } => {
+                    let call = call.and_then(|call| items.get(&call));
+                    let item = turn.ask(&text, call, deliberate, detail.as_deref()).await;
+                    asked.insert(item.id(), (request, input));
+                    // Failed if Claude withdraws it, which changes nothing once it is answered.
+                    items.insert(key, item);
+                }
+                Step::Session(session) => {
+                    if self.session.as_ref() != Some(&session) {
+                        turn.keep(&session);
+                        self.session = Some(session);
+                    }
+                }
+                Step::TurnEnded(outcome) => return Read::Ended(outcome),
+                Step::AdapterFailed(reason) => return Read::AdapterFailed(reason),
+                Step::Unfollowable(why) => return Read::Unfollowable(why),
+                Step::Skipped(what) => eprintln!("nullcoded: skipped {what} from Claude's adapter"),
+            }
         }
+        Read::On
     }
 }
 
@@ -522,21 +557,19 @@ impl Unfinished {
 impl Agent for ClaudeAgent {
     fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
-            // What Claude said of its tasks before a turn is about that turn alone.
-            self.notified.clear();
             let Start::Message(prompt) = start else {
                 // A turn Claude started by itself is read from the adapter that started it, which is kept.
-                let Some(adapter) = self.adapter.take() else {
+                let Some(kept) = self.kept.take() else {
                     return Ok(());
                 };
-                return self.follow(adapter, turn, None).await.map_err(Unfinished::why);
+                return self.follow(kept, turn, None).await.map_err(Unfinished::why);
             };
             let uuid = message_uuid(turn.thread(), turn.opening());
-            let (adapter, kept) = match self.handed.take() {
+            let (kept, was_kept) = match self.handed.take() {
                 // Claude began a turn of its own before taking the message up, and has the message still, unless its
                 // adapter has stopped since, when no one knows whether Claude took it.
-                Some(handed) if handed == uuid => match self.adapter.take() {
-                    Some(adapter) => (adapter, true),
+                Some(handed) if handed == uuid => match self.kept.take() {
+                    Some(kept) => (kept, true),
                     None => return Err(TurnFailed(UNANSWERED.to_owned())),
                 },
                 _ => {
@@ -545,46 +578,45 @@ impl Agent for ClaudeAgent {
                     self.deliver(turn, &message).await?
                 }
             };
-            self.follow(adapter, turn, Some(uuid)).await.map_err(|unfinished| unfinished.reason(kept))
+            self.follow(kept, turn, Some(uuid)).await.map_err(|unfinished| unfinished.reason(was_kept))
         })
     }
 
     /// Reads what the kept adapter writes between turns until Claude starts a turn by itself, leaving that turn's
-    /// first line for the turn to read. An adapter that ends or fails meanwhile is dropped, and the next message
-    /// starts another, which resumes the session. While a message handed to Claude waits for its turn, that turn
-    /// reads what Claude writes, so Claude has woken only if it began a turn of its own before taking the message
-    /// up, whose lines are held.
+    /// first line for the turn to read. An adapter that ends or fails meanwhile is dropped, with all it wrote, and
+    /// the next message starts another, which resumes the session. While a message handed to Claude waits for its
+    /// turn, that turn reads what Claude writes, so Claude has woken only if it began a turn of its own before taking
+    /// the message up, whose lines are held.
     fn wake(&mut self) -> WakeFuture<'_> {
         Box::pin(async move {
-            let woke = match (self.held.front(), &self.handed) {
-                (Some(line), Some(handed)) => !translate::takes_up(line, handed),
-                (held, _) => held.is_some(),
-            };
-            if woke {
-                return self.why_woken();
-            }
-            if self.handed.is_some() {
-                return std::future::pending().await;
-            }
             loop {
-                let Some(adapter) = &mut self.adapter else {
+                let Some(kept) = &mut self.kept else {
                     return std::future::pending().await;
                 };
-                let between = match adapter.peek().await {
+                if let Some(line) = kept.held.front() {
+                    if self.handed.as_ref().is_some_and(|handed| translate::takes_up(line, handed)) {
+                        return std::future::pending().await;
+                    }
+                    return kept.why_woken();
+                }
+                if self.handed.is_some() {
+                    return std::future::pending().await;
+                }
+                let between = match kept.adapter.peek().await {
                     Ok(Some(line)) => translate::between(line),
                     Ok(None) | Err(_) => Between::Failed,
                 };
                 match between {
-                    Between::Turn => return self.why_woken(),
+                    Between::Turn => return kept.why_woken(),
                     Between::Failed => {
-                        self.adapter = None;
+                        self.kept = None;
                         continue;
                     }
-                    Between::Notified(why) => self.notified.push(why),
+                    Between::Notified(why) => kept.notified.push(why),
                     Between::Asked(id) => {
-                        adapter.skip();
+                        kept.adapter.skip();
                         eprintln!("nullcoded: denied a permission request Claude's adapter made while no turn ran");
-                        adapter.send(&denial(id, UNASKABLE));
+                        kept.adapter.send(&denial(id, UNASKABLE));
                         continue;
                     }
                     Between::Nothing => {}
@@ -592,7 +624,7 @@ impl Agent for ClaudeAgent {
                         eprintln!("nullcoded: skipped {what} from Claude's adapter between turns")
                     }
                 }
-                adapter.skip();
+                kept.adapter.skip();
             }
         })
     }

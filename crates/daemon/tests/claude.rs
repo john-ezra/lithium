@@ -91,6 +91,10 @@ fn conversation(thread: &Thread) -> Vec<(ItemKind, &str, bool)> {
 /// Claude echoes it.
 const MESSAGE_UUID: &str = "MESSAGE-UUID";
 
+/// Stands, in a line a scripted adapter writes, for the identifier of the message the daemon sent it before the
+/// last.
+const EARLIER_UUID: &str = "EARLIER-UUID";
+
 /// The version of the Claude Code these tests stand in for, one that names the message each turn answers.
 const CLAUDE_CODE: &str = "2.1.332";
 
@@ -298,7 +302,8 @@ fn scripted(processes: Vec<Vec<Vec<String>>>, given: Arc<Mutex<Vec<Vec<Value>>>>
 }
 
 /// Plays one recorded adapter process: it reads the options, then answers each message with the next turn's
-/// lines, echoing the identifier of the message last sent where they hold [`MESSAGE_UUID`]. Its input closes before
+/// lines, echoing the identifier of the message last sent where they hold [`MESSAGE_UUID`], and of the one before it
+/// where they hold [`EARLIER_UUID`]. Its input closes before
 /// the last turn's lines, as a process that has exited stops reading, so that a daemon that writes to it again sees
 /// it gone.
 async fn play(
@@ -310,23 +315,26 @@ async fn play(
     let (last, earlier) = turns.split_last().expect("a recorded process answers at least one message");
     let mut lines = BufReader::new(input).lines();
     let mut launch = vec![next(&mut lines).await];
-    let mut uuid = String::new();
+    let (mut uuid, mut before) = (String::new(), String::new());
     let mut read = async |lines: &mut _, launch: &mut Vec<Value>| {
         let line = next(lines).await;
         if let Some(sent) = line["uuid"].as_str() {
-            uuid = sent.to_owned();
+            before = std::mem::replace(&mut uuid, sent.to_owned());
         }
         launch.push(line);
-        uuid.clone()
+        (uuid.clone(), before.clone())
+    };
+    let named = |turn: &[String], before: &str| -> Vec<String> {
+        turn.iter().map(|line| line.replace(EARLIER_UUID, before)).collect()
     };
     for turn in earlier {
-        let uuid = read(&mut lines, &mut launch).await;
-        write(&mut output, turn, &uuid).await;
+        let (uuid, before) = read(&mut lines, &mut launch).await;
+        write(&mut output, &named(turn, &before), &uuid).await;
     }
-    let uuid = read(&mut lines, &mut launch).await;
+    let (uuid, before) = read(&mut lines, &mut launch).await;
     drop(lines);
     given.lock().unwrap().push(launch);
-    write(&mut output, last, &uuid).await;
+    write(&mut output, &named(last, &before), &uuid).await;
 }
 
 async fn next(lines: &mut Lines<BufReader<DuplexStream>>) -> Value {
@@ -1779,6 +1787,145 @@ async fn a_line_of_a_turn_that_has_ended_begins_no_turn() {
         let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
         assert_eq!(launches, [vec![options(None), user("First"), unaskable(1), user("Second")]]);
     }
+}
+
+/// What Claude writes once it has been handed a message and before it takes it up is read with the adapter it came
+/// from, and goes with it: an adapter that fails in a turn it began before saying whose the turn is fails the
+/// message's turn, which it may or may not have reached, and nothing it wrote is read again; the next message goes
+/// to a new adapter, which resumes the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_that_fails_in_a_turn_not_yet_known_to_be_the_messages_takes_what_it_wrote_with_it() {
+    let failing = vec![init().to_string(), failure(), unnamed_reply("Mine")];
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![reply("One"), failing], vec![reply("Three")]], given.clone()));
+
+    let thread = converse_settled(&path.0, &["First", "Second", "Third"]).await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "One", false),
+            (UserMessage, "Second", false),
+            (Failure, UNANSWERED, false),
+            (UserMessage, "Third", false),
+            (AssistantText, "Three", false),
+        ]
+    );
+    let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
+    assert_eq!(launches, [vec![options(None), user("First"), user("Second")], vec![options(Some("s")), user("Third")]]);
+}
+
+/// An adapter may stop in a turn it has begun before saying whose the turn is. However it stops, the message's turn
+/// fails as one the message may or may not have reached, with what the adapter said of why, and what the turn began
+/// with is kept: the next adapter resumes the session it named.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_that_stops_in_a_turn_not_yet_known_to_be_the_messages_says_why_and_keeps_its_session() {
+    let failed = format!("{UNANSWERED}\n\nClaude's adapter failed: the script failed");
+    for (begun, why) in [(vec![init().to_string(), failure()], Some(failed.as_str())), (vec![init().to_string()], None)]
+    {
+        let given = Arc::new(Mutex::new(Vec::new()));
+        let path = SocketPath::new();
+        start_daemon(&path, scripted(vec![vec![begun.clone()], vec![reply("Two")]], given.clone()));
+
+        let thread = converse_settled(&path.0, &["First", "Second"]).await;
+
+        let shown = conversation(&thread);
+        let (kind, said, _) = shown[1];
+        let explained = why.map_or(said.starts_with(UNANSWERED), |why| said == why);
+        assert!(kind == Failure && explained, "after {begun:?} the turn says {said:?}");
+        assert_eq!(shown[2..], [(UserMessage, "Second", false), (AssistantText, "Two", false)]);
+        assert_eq!(given.lock().unwrap()[1][0], options(Some("s")), "after {begun:?}");
+    }
+}
+
+/// Claude asks permission in a turn only once it has replied in it, so a request that comes in a turn Claude has
+/// begun before it says whose the turn is can only be one a subagent of Claude's makes in the background: it is
+/// denied at once, as between turns, so that nothing waits on it, and the turn goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_permission_request_before_claude_says_whose_its_turn_is_is_denied_at_once() {
+    let answered = vec![
+        stamped(serde_json::from_str(&unnamed_reply("Two")).unwrap()),
+        named(json!({"type": "result", "subtype": "success", "is_error": false, "result": "Two"})).to_string(),
+    ];
+    let asking = vec![init().to_string(), asks_for_ls(1)];
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![reply("One"), asking, answered]], given.clone()));
+
+    let thread = converse_settled(&path.0, &["First", "Second"]).await;
+
+    assert_eq!(conversation(&thread), ANSWERED);
+    let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
+    assert_eq!(launches, [vec![options(None), user("First"), user("Second"), unaskable(1)]]);
+}
+
+/// A line that names an earlier message is of that message's turn, which has ended, and never of the turn of a
+/// message handed to Claude since, even while that message waits to be taken up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_line_naming_an_earlier_message_is_never_the_next_messages() {
+    let late = json!({"type": "assistant", "parent_tool_use_id": null, "user_message_uuid": EARLIER_UUID,
+        "message": {"id": "late", "content": [{"type": "text", "text": "Late"}]}});
+    let second = [vec![late.to_string()], reply("Two")].concat();
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![reply("One"), second]], Arc::default()));
+
+    let thread = converse_settled(&path.0, &["First", "Second"]).await;
+
+    assert_eq!(conversation(&thread), ANSWERED);
+}
+
+/// Claude says why it starts a turn by itself just before it does. A message the user sends in between is handed to
+/// Claude, which may begin that turn first; the turn still opens with why.
+#[tokio::test(flavor = "multi_thread")]
+async fn why_claude_starts_a_turn_by_itself_is_kept_for_that_turn_though_a_message_comes_between() {
+    let mut first = reply("One");
+    first.push(notified("Command \"Wait\" completed"));
+    let second = [own_turn(Some("Mine"), succeeded()), reply("Two")].concat();
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![first, second]], Arc::default()));
+
+    let thread = converse_settled(&path.0, &["First", "Second"]).await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "One", false),
+            (Wake, "Command \"Wait\" completed", false),
+            (AssistantText, "Mine", false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Two", false),
+        ]
+    );
+}
+
+/// What Claude says of a task of its own that ended is why the next turn it begins began, and nothing else's: when
+/// that turn is the message's, it is spent, and a later turn Claude starts by itself says nothing of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn why_claude_would_start_a_turn_is_spent_once_it_takes_up_a_message_instead() {
+    let second = [vec![notified("Command \"Wait\" completed")], reply("Two"), own_turn(Some("Later"), succeeded())];
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![reply("One"), second.concat()]], Arc::default()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    client.exchange(&mut thread, "First").await;
+    client.send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned() }).await;
+    let later = |thread: &Thread| thread.running_turn.is_none() && thread.items.iter().any(|item| item.text == "Later");
+    tokio::time::timeout(Duration::from_secs(10), client.follow_until(&mut thread, later)).await.unwrap();
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "One", false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Two", false),
+            (Wake, "Claude started this turn by itself.", false),
+            (AssistantText, "Later", false),
+        ]
+    );
 }
 
 /// What Claude Code says of a failure in a result that names no message: `why`, and whether it refused to start.

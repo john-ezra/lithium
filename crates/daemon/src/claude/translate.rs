@@ -199,48 +199,63 @@ pub fn between(line: &str) -> Between {
 }
 
 /// What a line Claude's adapter writes means for the user's message sent with the identifier `message`, once the
-/// message has been handed to Claude and before Claude has taken it up, given whether a turn has `begun` since
-/// then that names no message or another. Claude Code names the message it takes up: in the lines of its way through
+/// message has been handed to Claude and before Claude has taken it up, given whether a turn has `begun` since then
+/// whose lines have yet to say whose it is. Claude Code names the message it takes up: in the lines of its way through
 /// Claude Code's queue past the one that queues it, in the line that begins its turn, and in the turn's first reply,
-/// as the Agent SDK declares. Claude may begin a turn of its own while the message waits in its queue, which says
-/// whose it is in its first reply.
+/// as the Agent SDK declares. Claude may begin a turn of its own while the message waits in its queue, and that turn
+/// names no message, or another, in its first reply. Until a turn begins, a reply that names no message is the
+/// message's, and every other line is read as between turns, but the adapter's failure, which is the message's to
+/// hear whoever's the turn turns out to be.
 pub fn taking(line: &str, message: &str, begun: bool) -> Taking {
     if takes_up(line, message) {
         return Taking::Up;
     }
     let Ok(Kind { kind, subtype, parent_tool_use_id, claude_code_version, event, .. }) = serde_json::from_str(line)
     else {
-        return Taking::Unsaid;
+        return Taking::Between(between(line));
     };
-    let reply = match kind.as_str() {
-        "stream_event" => event.is_some_and(|event| event.kind != "ping"),
-        "assistant" | "result" => true,
-        _ => false,
-    };
+    let of_another = decode::<Names>(line).map(Names::all).unwrap_or_default().iter().any(|named| named != message);
+    let reply = parent_tool_use_id.is_none()
+        && match kind.as_str() {
+            "stream_event" => event.is_some_and(|event| event.kind != "ping"),
+            "assistant" | "result" => true,
+            _ => false,
+        };
     match (kind.as_str(), subtype.as_deref()) {
         ("system", Some("init")) if !begun => match claude_code_version.as_deref().is_some_and(names_its_first_reply) {
+            _ if of_another => Taking::Another,
             true => Taking::Begun,
             // Claude Code that says which message a turn answers only in the turn's result cannot be told from its
             // lines before then, and the turn is most likely the message's.
             false => Taking::Up,
         },
-        _ if begun && reply && parent_tool_use_id.is_none() => Taking::Another,
-        _ => Taking::Unsaid,
+        ("adapter_error", _) => Taking::Own,
+        _ if begun && (of_another || reply) => Taking::Another,
+        // A reply of a turn Claude Code wrote no beginning for, which cannot be told from the message's.
+        _ if reply && !of_another => Taking::Up,
+        // Claude asks in a turn only once it has replied in it, so a request before then is one made in the
+        // background, which cannot wait for the turn to say whose it is.
+        _ if begun && kind != "permission_request" => Taking::Held,
+        _ => Taking::Between(between(line)),
     }
 }
 
 /// What a line means for a message handed to Claude and not yet taken up, as [`taking`] says.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Taking {
-    /// Claude has taken the message up.
+    /// Claude has taken the message up, and the line, after those of the turn begun, is of the message's turn.
     Up,
     /// The line begins a turn whose first reply will say whose it is.
     Begun,
-    /// The line is the first reply of the turn begun, and names no message or another, so that turn is one Claude
-    /// began by itself before taking the message up.
+    /// The turn begun, or the one this line begins, is not the message's: Claude began it by itself, or it is of
+    /// another message.
     Another,
-    /// The line says nothing of the message.
-    Unsaid,
+    /// The line is of the turn begun, and says nothing of whose it is.
+    Held,
+    /// The line is the adapter's own, which the message's turn hears at once, after the lines of the turn begun.
+    Own,
+    /// The line is of no turn: as between turns.
+    Between(Between),
 }
 
 /// Whether `line` says that Claude has taken up the message sent with the identifier `message`, by naming it in a
@@ -426,6 +441,10 @@ impl Translator {
             self.taken = true;
             // A failure that came before was not of this turn, or this turn has gone on past it.
             self.nameless_failure = None;
+        }
+        // Of the turns of the messages it names, none of them this turn's.
+        if !named.is_empty() && !self.of_this_turn(&named) {
+            return Ok(steps);
         }
         match message {
             Message::System { subtype, session_id, claude_code_version } if subtype == "init" => {
@@ -1413,7 +1432,10 @@ mod tests {
 
     /// Claude takes up a message by naming it in any line but the one that queues it. A turn begun while the message
     /// waits, by a Claude Code that names the message in a turn's first reply, is the message's only if that reply
-    /// names it; one of an older Claude Code cannot be told apart, and is taken as the message's.
+    /// names it, and else another's, as it is if a line names another message; one of an older Claude Code cannot be
+    /// told apart, and is taken as the message's. Until a reply says whose the turn begun is, its lines are held, but
+    /// a request, which comes only from the background then, and a failure of the adapter's. With no turn begun, a reply
+    /// of no message's is the message's, and any other line is read as between turns, but for those failures.
     #[test]
     fn claude_takes_a_message_up_by_naming_it_past_its_queue_or_in_the_first_reply_of_the_turn_begun() {
         let init = |version: &str| json!({"type": "system", "subtype": "init", "claude_code_version": version});
@@ -1421,27 +1443,57 @@ mod tests {
             "event": {"type": "message_start", "message": {"id": "m"}}});
         let mut stamped = start.clone();
         stamped["user_message_uuid"] = json!("u");
+        let mut earlier = start.clone();
+        earlier["user_message_uuid"] = json!("v");
         let mut subagents = start.clone();
         subagents["parent_tool_use_id"] = json!("toolu_1");
         let ping = json!({"type": "stream_event", "parent_tool_use_id": null, "event": {"type": "ping"}});
         let mut named_init = init("2.1.332");
         named_init["user_message_uuids"] = json!(["u"]);
+        let mut init_of_another = init("2.1.332");
+        init_of_another["user_message_uuids"] = json!(["v"]);
+        let status = json!({"type": "system", "subtype": "status", "status": "requesting"});
+        let asks = json!({"type": "permission_request", "id": 1, "tool_name": "Bash", "input": {}});
+        let failed = json!({"type": "adapter_error", "message": "broke"});
+        let between = |line: &serde_json::Value| Taking::Between(between(&line.to_string()));
         let cases = [
-            (json!({"type": "command_lifecycle", "command_uuid": "u", "state": "queued"}), false, Taking::Unsaid),
+            (
+                json!({"type": "command_lifecycle", "command_uuid": "u", "state": "queued"}),
+                false,
+                Taking::Between(Between::Nothing),
+            ),
             (json!({"type": "command_lifecycle", "command_uuid": "u", "state": "started"}), false, Taking::Up),
-            (json!({"type": "command_lifecycle", "command_uuid": "v", "state": "started"}), false, Taking::Unsaid),
+            (
+                json!({"type": "command_lifecycle", "command_uuid": "v", "state": "started"}),
+                false,
+                Taking::Between(Between::Nothing),
+            ),
             (named_init, false, Taking::Up),
+            (init_of_another, false, Taking::Another),
             (init("2.1.332"), false, Taking::Begun),
             (init("2.1.282"), false, Taking::Begun),
             (init("2.1.281"), false, Taking::Up),
-            (init("2.1.332"), true, Taking::Unsaid),
-            (json!({"type": "system", "subtype": "status", "status": "requesting"}), true, Taking::Unsaid),
-            (ping, true, Taking::Unsaid),
-            (subagents, true, Taking::Unsaid),
-            (start.clone(), false, Taking::Unsaid),
+            (init("2.1.332"), true, Taking::Held),
+            (status.clone(), true, Taking::Held),
+            (status.clone(), false, between(&status)),
+            (ping, true, Taking::Held),
+            (subagents, true, Taking::Held),
+            (start.clone(), false, Taking::Up),
+            (earlier.clone(), false, between(&earlier)),
             (start, true, Taking::Another),
+            (earlier, true, Taking::Another),
             (stamped, true, Taking::Up),
+            (asks.clone(), true, Taking::Between(Between::Asked(1))),
+            (asks, false, Taking::Between(Between::Asked(1))),
+            (failed.clone(), true, Taking::Own),
+            (failed, false, Taking::Own),
             (serde_json::from_str(&result(json!({}))).unwrap(), true, Taking::Another),
+            (serde_json::from_str(&result(json!({}))).unwrap(), false, Taking::Up),
+            (
+                serde_json::from_str(&result(json!({"user_message_uuid": "v"}))).unwrap(),
+                false,
+                Taking::Between(Between::Skipped("a line of a turn that had ended")),
+            ),
             (serde_json::from_str(&result(json!({"user_message_uuid": "u"}))).unwrap(), true, Taking::Up),
         ];
         for (line, begun, meant) in cases {
