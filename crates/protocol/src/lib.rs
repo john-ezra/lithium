@@ -29,7 +29,11 @@
 //! it works, on which agent and which branch, and where it stands. The daemon answers with the list as
 //! [`DaemonMessage::List`], which also names the agents a thread can start on, then a [`DaemonMessage::Listed`] for
 //! each thread that starts and each change to a thread's summary, so a client keeps a list of hundreds of threads
-//! current without following any of them.
+//! current without following any of them. The list tells of these changes, and of each thread's leaving it, in the
+//! order they happened, across threads as within one: the daemon tells the list of a change to a thread before anyone
+//! who follows the thread, so a change made once a client has heard of another, by that client or by anything it set
+//! going, comes after it in the list. How the list's messages and a thread's events interleave on one connection is
+//! not promised.
 //!
 //! A thread may have a terminal, which runs the user's shell on the daemon's machine, in the thread's folder, and goes
 //! on running whoever follows it. A [`ClientMessage::OpenTerminal`] follows it, or starts one if the user asks, and the

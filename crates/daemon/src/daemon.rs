@@ -244,20 +244,14 @@ impl Daemon {
         self.lock().values().for_each(|served| served.head.read());
     }
 
-    /// Deletes the thread `id`, as [`Thread::delete`] says, and once it is gone from disk takes it out of the list,
+    /// Deletes the thread `id`, as [`Thread::delete`] says, and once it is gone from disk takes it out of the table,
     /// and returns once nothing its agent started still runs, nor anything in its terminal, with whether that is
     /// known, as [`Thread::stop`] and [`Terminals::end_all_of`] say. The error says, for the user, why it was not
     /// deleted.
     pub(crate) async fn delete(&self, id: ThreadId) -> Result<bool, String> {
         let thread = self.thread(id).ok_or_else(|| format!("this daemon has no thread {}", id.0))?;
         thread.delete(self.store.clone()).await.map_err(|error| error.to_string())?;
-        let served = {
-            let mut threads = self.lock();
-            let served = threads.remove(&id);
-            // Under the lock, so that a list taken holds the thread only if it is told of its leaving.
-            let _ = self.list.send(ListChange::Unlisted(id));
-            served
-        };
+        let served = self.lock().remove(&id);
         // Its terminal, if one runs, begins to end as it is dropped, as every follower of it is told.
         drop(served);
         let (agent, terminal) = tokio::join!(thread.stop(), self.terminals.end_all_of(id));
@@ -276,8 +270,9 @@ impl Daemon {
     pub(crate) fn list(&self) -> (Vec<ThreadSummary>, broadcast::Receiver<ListChange>) {
         let threads = self.lock();
         // Each summary is held as the list is followed, so that each change is either in the summary read or among
-        // those that follow it, never both.
-        let held: Vec<HeldSummary> = threads.values().map(|served| served.thread.hold_summary()).collect();
+        // those that follow it, never both. A thread deleted stays in the table a moment after the list is told it
+        // left, and is left out.
+        let held: Vec<HeldSummary> = threads.values().filter_map(|served| served.thread.hold_summary()).collect();
         let changes = self.list.subscribe();
         let mut summaries: Vec<ThreadSummary> = held.iter().map(|held| held.summary().clone()).collect();
         drop(held);
@@ -436,7 +431,7 @@ mod tests {
                 listing.wait();
                 thread.send(format!("message {turn}"));
                 let ended = Instant::now() + Duration::from_secs(10);
-                while thread.hold_summary().summary().state != ThreadState::Idle {
+                while thread.hold_summary().unwrap().summary().state != ThreadState::Idle {
                     assert!(Instant::now() < ended, "turn {turn} did not end within ten seconds");
                     std::thread::yield_now();
                 }
@@ -444,7 +439,7 @@ mod tests {
                 listers.into_iter().flat_map(|lister| lister.join().unwrap()).collect()
             });
 
-            let now = thread.hold_summary().summary().clone();
+            let now = thread.hold_summary().unwrap().summary().clone();
             for (threads, mut changes) in taken {
                 let mut last = threads.into_iter().next_back();
                 while let Ok(ListChange::Listed(change)) = changes.try_recv() {
@@ -487,7 +482,7 @@ mod tests {
                 listing.wait();
                 thread.send(title.clone());
                 let ended = Instant::now() + Duration::from_secs(10);
-                while thread.hold_summary().summary().state != ThreadState::Idle {
+                while thread.hold_summary().unwrap().summary().state != ThreadState::Idle {
                     assert!(Instant::now() < ended, "round {round}: the turn did not end within ten seconds");
                     std::thread::yield_now();
                 }
