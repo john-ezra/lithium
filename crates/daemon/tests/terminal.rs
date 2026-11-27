@@ -352,6 +352,21 @@ impl Spawned {
         (descriptors, relays)
     }
 
+    /// What the daemon holds once it is quiet, having held the same for a third of a second, as it does once nothing
+    /// it runs for a moment, such as `git` reading where a thread's folder stands, is under way.
+    #[cfg(target_os = "linux")]
+    fn holds_once_quiet(&self) -> (usize, usize) {
+        let (mut held, mut since) = (self.holds(), std::time::Instant::now());
+        while since.elapsed() < Duration::from_millis(330) {
+            std::thread::sleep(Duration::from_millis(10));
+            let now = self.holds();
+            if now != held {
+                (held, since) = (now, std::time::Instant::now());
+            }
+        }
+        held
+    }
+
     /// Stops the daemon as a signal does, and returns how it ended and what it wrote to its log.
     fn stop(mut self) -> (std::process::ExitStatus, String) {
         let ended = self.signal_and_wait();
@@ -460,7 +475,7 @@ fn nothing_of_a_terminal_stays_in_the_daemon_once_it_has_ended_and_each_follower
     let typed = Bytes::from(&b"exit\r"[..]);
     client.send(&ClientMessage::TerminalInput { thread: threads[0], bytes: typed, reply: false });
     client.until(&mut [Shown::new(threads[0])], |shown| shown.ended && shown.running == Some(false));
-    let before = daemon.holds();
+    let before = daemon.holds_once_quiet();
     // Another client follows only the threads, which say when their terminals have ended, and leaves before the
     // daemon is looked at again.
     let mut watcher = Connection::join(&path);
@@ -483,8 +498,9 @@ fn nothing_of_a_terminal_stays_in_the_daemon_once_it_has_ended_and_each_follower
         assert!(shows_line("last.")(shown), "a follower was not sent its last screen:\n{}", shown.contents());
     }
     drop(watcher);
-    let waited = std::time::Instant::now();
-    while daemon.holds() != before {
+    // What else the daemon was doing as it was first looked at may have ended since, so it may hold less, never more.
+    let (waited, more) = (std::time::Instant::now(), |held: (usize, usize)| held.0 > before.0 || held.1 > before.1);
+    while more(daemon.holds()) {
         assert!(
             waited.elapsed() < HUNG,
             "the daemon holds {:?} of its ended terminals, from {before:?}",
