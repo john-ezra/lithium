@@ -51,10 +51,12 @@ export function query({ prompt, options }) {
     interrupt();
   };
   // The models are MODELS, which hold more than the daemon asks for, as the SDK's do. A model or a mode in the option
-  // `refuses` is refused, as the SDK rejects what claude refuses; a mode asked for is answered as the option
-  // `modeInForce` says, or else as asked, with more than the mode beside it.
+  // `refuses` is refused, as the SDK rejects what claude refuses, in words that name the account; a mode asked for is
+  // answered as the option `modeInForce` says, or else as asked, with more than the mode beside it.
   const refusing = (asked) => {
-    if (options.refuses?.includes(asked)) throw new Error(`the stand-in SDK refuses ${asked}`);
+    if (options.refuses?.includes(asked)) {
+      throw new Error(`${asked} is not available to ${ACCOUNT.organization} (${ACCOUNT.email})`);
+    }
   };
   conversation.supportedModels = async () => MODELS;
   conversation.setModel = async (model) => refusing(model);

@@ -273,7 +273,9 @@ test("the models are listed with only the fields asked for, and a model and a mo
   assert.doesNotMatch(JSON.stringify([listed, model, mode]), /MARK/);
 });
 
-test("a call the SDK refuses is answered with why, and the adapter goes on", async () => {
+// What the SDK's error says is free-form and may name the account, so nothing of it crosses: only that the call
+// failed.
+test("a call the SDK refuses is answered as failed, with nothing of why, and the adapter goes on", async () => {
   const running = start();
   running.send({ ...options, refuses: ["opus", "plan"] });
   await running.next();
@@ -284,9 +286,11 @@ test("a call the SDK refuses is answered with why, and the adapter goes on", asy
   const mode = await running.next();
   running.send(message("After"));
   const after = await running.next();
-  running.end();
+  running.send(message("end"));
+  const { lines, stderr } = await running.rest();
 
-  assert.deepEqual(model, { type: "call_error", id: 7, message: "the stand-in SDK refuses opus" });
-  assert.deepEqual(mode, { type: "call_error", id: 8, message: "the stand-in SDK refuses plan" });
+  assert.deepEqual(model, { type: "call_error", id: 7 });
+  assert.deepEqual(mode, { type: "call_error", id: 8 });
   assert.deepEqual(after, { type: "stand_in_echo", message: message("After") });
+  assert.doesNotMatch(JSON.stringify([model, mode, ...lines]) + stderr, /MARK/);
 });

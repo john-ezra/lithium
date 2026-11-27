@@ -4,7 +4,8 @@
 // daemon's answer to a permission request; a call of the query's, {"type":"supported_models","id":...,"fields":...},
 // {"type":"set_model","id":...,"model":...,"fields":...}, or {"type":"set_permission_mode","id":...,"mode":...,
 // "fields":...}, which the adapter answers with {"type":"call_result","id":...,"result":...}, holding only the fields
-// named of what the SDK answered, or with {"type":"call_error","id":...,"message":...}; or else a user message for its
+// named of what the SDK answered, or with {"type":"call_error","id":...}, which says nothing of why, since what the
+// SDK's error says is free-form and may name the account; or else a user message for its
 // prompt. Every message the SDK yields goes to stdout whole, one line each, and when the query ends, the adapter
 // exits. Each time the SDK asks permission, the
 // adapter writes {"type":"permission_request","id":...,"tool_name":...,"input":...,"options":...}, with what the
@@ -99,12 +100,12 @@ function only(value, fields) {
   return Object.fromEntries(fields.filter((field) => Object.hasOwn(value, field)).map((field) => [field, value[field]]));
 }
 
-/** Answers the daemon's call `id` with what `calling` comes to, with only `fields` of it. */
+/** Answers the daemon's call `id` with what `calling` comes to, with only `fields` of it, or else that it failed. */
 async function answer(id, fields, calling) {
   try {
     write({ type: "call_result", id, result: only((await calling()) ?? null, fields) });
-  } catch (error) {
-    write({ type: "call_error", id, message: error?.message ?? String(error) });
+  } catch {
+    write({ type: "call_error", id });
   }
 }
 
