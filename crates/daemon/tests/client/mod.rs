@@ -5,10 +5,10 @@
 use nullcode_protocol::{
     ClientMessage, DaemonMessage, Hello, SendId, Thread, ThreadEvent, ThreadId, ThreadSummary, decode, encode,
 };
+use nullcode_testing::TestFolder;
 use nullcoded::{Agents, Git, LocalSocket, Store, Terminals, serve};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
@@ -19,24 +19,17 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 /// daemon may send nothing, and a refused start's every `git` among it.
 pub const HUNG: Duration = Duration::from_secs(120);
 
-/// The longest a socket's path may be: macOS allows 104 bytes with the zero that ends it, and Linux 108.
-const LONGEST_SOCKET: usize = 104 - 1;
+/// The name of the socket in a [`SocketPath`]'s folder.
+const SOCKET: &str = "nullcoded.sock";
 
-/// A socket path in a directory of its own, and every daemon [`start_daemon`] serves at it, which are stopped when it
-/// is dropped, and waited for, before the directory is removed.
-pub struct SocketPath(pub PathBuf, std::sync::Mutex<Vec<Run>>);
+/// A socket path in a [`TestFolder`] of its own, and every daemon [`start_daemon`] serves at it, which are stopped
+/// when it is dropped, and waited for, before the folder goes.
+pub struct SocketPath(pub PathBuf, std::sync::Mutex<Vec<Run>>, TestFolder);
 
 impl SocketPath {
-    /// One in the temporary directory or, where the path there would be too long for the system, in `/tmp`.
     pub fn new() -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let own = format!("nullcoded-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-        let path = std::env::temp_dir().join(&own).join("nullcoded.sock");
-        if path.as_os_str().len() <= LONGEST_SOCKET {
-            Self(path, Default::default())
-        } else {
-            Self(Path::new("/tmp").join(own).join("nullcoded.sock"), Default::default())
-        }
+        let folder = TestFolder::new("nullcoded-test", "/".len() + SOCKET.len());
+        Self(folder.path().join(SOCKET), Default::default(), folder)
     }
 
     /// The daemon's state directory, beside the socket.
@@ -55,7 +48,6 @@ impl Drop for SocketPath {
         {
             std::panic::resume_unwind(panicked);
         }
-        nullcoded::remove_test_folder(self.0.parent().unwrap());
     }
 }
 

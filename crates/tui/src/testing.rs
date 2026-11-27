@@ -8,10 +8,10 @@ use nullcode_protocol::{
     Attachment, Choice, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Question, SendId, Thread,
     ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode,
 };
+use nullcode_testing::TestFolder;
 use opentui::testing::TestApp;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 pub(crate) const THREAD: ThreadId = ThreadId(1);
 
@@ -319,31 +319,20 @@ pub(crate) fn rows(frame: &str) -> Vec<String> {
     rows.filter(|row| !row.is_empty()).collect()
 }
 
-/// The longest a test's directory's path may be, so that a socket of a name up to 20 bytes long fits in it: macOS
-/// allows a socket's path 104 bytes with the zero that ends it, and Linux 108.
-const LONGEST_DIRECTORY: usize = 104 - 1 - "/".len() - 20;
+/// The longest name of a socket a test binds in its [`TestDirectory`].
+const LONGEST_SOCKET_NAME: usize = 20;
 
-/// A private directory of its own for one test, removed when dropped.
-pub(crate) struct TestDirectory(pub(crate) std::path::PathBuf);
+/// A private directory of its own for one test, `0`, which is a [`TestFolder`] that goes when dropped.
+pub(crate) struct TestDirectory(
+    pub(crate) std::path::PathBuf,
+    #[expect(dead_code, reason = "held only to be dropped with the test directory, which removes the folder")]
+    TestFolder,
+);
 
 impl TestDirectory {
-    /// Makes one named for `name`, in the temporary directory or, where a socket's path in it could be too long for
-    /// the kernel, in `/tmp`.
+    /// Makes one named for `name`, in which a socket of a name up to [`LONGEST_SOCKET_NAME`] bytes long fits.
     pub(crate) fn new(name: &str) -> Self {
-        use std::os::unix::fs::DirBuilderExt;
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let own = format!("nullcode-{name}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-        let mut path = std::env::temp_dir().join(&own);
-        if path.as_os_str().len() > LONGEST_DIRECTORY {
-            path = std::path::Path::new("/tmp").join(own);
-        }
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for TestDirectory {
-    fn drop(&mut self) {
-        nullcoded::remove_test_folder(&self.0);
+        let folder = TestFolder::new(&format!("nullcode-{name}"), "/".len() + LONGEST_SOCKET_NAME);
+        Self(folder.path().to_owned(), folder)
     }
 }

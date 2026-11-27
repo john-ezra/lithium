@@ -24,7 +24,6 @@ mod socket;
 mod store;
 mod terminal;
 mod test_agent;
-mod test_folder;
 mod thread;
 
 pub use agent::{Agent, Constructor, EndedFuture, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
@@ -39,7 +38,6 @@ pub use socket::LocalSocket;
 pub use store::{Store, VERSION as THREAD_VERSION, read_thread, state_directory};
 pub use terminal::Terminals;
 pub use test_agent::{REPLY, TestAgent};
-pub use test_folder::remove_test_folder;
 
 use daemon::Daemon;
 use std::convert::Infallible;

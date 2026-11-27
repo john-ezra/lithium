@@ -11,5 +11,6 @@ opentui.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
+nullcode-testing.workspace = true
 # For the daemon itself, which the tests stop and start again under a running interface.
 nullcoded = { path = "../daemon" }
