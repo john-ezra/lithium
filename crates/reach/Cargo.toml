@@ -8,9 +8,10 @@ default-run = "nullcode-reach"
 
 [dependencies]
 libc.workspace = true
-# For the reply its test agent gives, which the check waits to see drawn.
+# For the reply its test agent gives, which the check waits to see drawn, and for reading a thread's file as the
+# daemon reads it back, which the check does to prove the conversation.
 nullcoded = { path = "../daemon" }
-# For the daemon's hello, and the changes a thread's file records, which the check reads to prove the conversation.
+# For the daemon's hello, and the thread a thread's file holds.
 nullcode-protocol = { path = "../protocol" }
 # For the lines of JSON the stand-in for `claude` reads and writes, and the SDK's version the check reads.
 serde_json.workspace = true

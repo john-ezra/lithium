@@ -8,6 +8,7 @@ mod translate;
 
 pub use adapter::Adapter;
 use group::Groups;
+pub use translate::takes_up;
 
 use crate::agent::{Agent, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
 use nullcode_protocol::{Answer, ItemId, ThreadId};

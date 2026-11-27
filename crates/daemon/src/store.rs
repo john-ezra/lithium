@@ -33,7 +33,7 @@ const FORMAT: &str = "nullcode-thread";
 
 /// The version of the thread file's shape. Any change this daemon's readers would misread raises it, including a
 /// change to how the protocol writes a `ThreadEvent`, which is how the file writes each change clients see.
-const VERSION: u32 = 4;
+pub const VERSION: u32 = 4;
 
 /// The largest id a thread or an item may have, and so the largest a file may name. It is the largest integer a
 /// JavaScript number holds exactly, so a web client reads every id right, and counting on from it cannot reach the
@@ -311,48 +311,7 @@ impl Store {
         let mut contents = Vec::new();
         file.read_to_end(&mut contents).map_err(|error| refuse(error.to_string()))?;
         let file_id = FileId::of(&file.metadata().map_err(|error| refuse(error.to_string()))?);
-        let whole = contents.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
-        let text = std::str::from_utf8(&contents[..whole]).map_err(|_| refuse("it is not UTF-8 text".to_owned()))?;
-        let mut lines = text.lines();
-
-        let first = lines.next().ok_or_else(|| refuse("it has no header".to_owned()))?;
-        let identity: Identity = decode(first).map_err(|error| refuse(format!("its header, line 1, is {error}")))?;
-        if identity.format != FORMAT {
-            return Err(refuse("its header, line 1, names a format other than a Null Code thread's".to_owned()));
-        }
-        if identity.version != VERSION {
-            return Err(refuse(format!(
-                "it is written in thread format version {}, and this nullcoded reads only version {VERSION}",
-                identity.version
-            )));
-        }
-        let header: Header = decode(first).map_err(|error| refuse(format!("its header, line 1, is {error}")))?;
-        if header.id != id {
-            return Err(refuse(format!("its header names thread {}", header.id.0)));
-        }
-
-        let mut thread = Thread::new(id, header.agent, header.folder);
-        let (mut kept, mut handed) = (None, None);
-        for (number, line) in (2..).zip(lines) {
-            let change: Change = decode(line).map_err(|error| refuse(format!("line {number} is {error}")))?;
-            match change {
-                Change::Thread(
-                    ThreadEvent::ItemStarted { item, .. }
-                    | ThreadEvent::Asked { item, .. }
-                    | ThreadEvent::Woke { item, .. }
-                    | ThreadEvent::MessageWaiting { item, .. },
-                ) if item.0 > MAX_ID => {
-                    return Err(refuse(format!(
-                        "line {number} starts item {}, above the largest id an item may have, {MAX_ID}",
-                        item.0
-                    )));
-                }
-                Change::Thread(event) => thread.apply(&event),
-                Change::Kept(Kept { kept: value }) => kept = Some(value),
-                Change::HandedOver(HandedOver { message }) => handed = Some(message),
-            }
-        }
-        let handed = handed.filter(|handed| thread.waiting.iter().any(|message| message.id == *handed));
+        let Replayed { thread, kept, handed, whole } = replay(id, &contents).map_err(refuse)?;
         let ids = thread.items.iter().map(|item| item.id).chain(thread.waiting.iter().map(|message| message.id));
         let next_item = ids.map(|id| id.0 + 1).max().unwrap_or(0);
         let (length, whole) = (contents.len() as u64, whole as u64);
@@ -403,6 +362,70 @@ impl Store {
         }
         journal
     }
+}
+
+/// The thread `id` as its file's `contents` hold them, read as the daemon reads the file back, or why they hold no
+/// thread, for a tool that follows a thread the daemon is writing. A last line the daemon has yet to finish is passed
+/// over.
+pub fn read_thread(id: ThreadId, contents: &[u8]) -> Result<Thread, String> {
+    replay(id, contents).map(|replayed| replayed.thread)
+}
+
+/// What a thread file holds.
+struct Replayed {
+    thread: Thread,
+    kept: Option<String>,
+    handed: Option<ItemId>,
+    /// The length of the file's whole lines, all that was read.
+    whole: usize,
+}
+
+/// Reads the thread `id` back from its file's `contents` by replaying its changes, passing over a last line cut
+/// short, or says why they hold no thread.
+fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
+    let whole = contents.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
+    let text = std::str::from_utf8(&contents[..whole]).map_err(|_| "it is not UTF-8 text".to_owned())?;
+    let mut lines = text.lines();
+
+    let first = lines.next().ok_or_else(|| "it has no header".to_owned())?;
+    let identity: Identity = decode(first).map_err(|error| format!("its header, line 1, is {error}"))?;
+    if identity.format != FORMAT {
+        return Err("its header, line 1, names a format other than a Null Code thread's".to_owned());
+    }
+    if identity.version != VERSION {
+        return Err(format!(
+            "it is written in thread format version {}, and this nullcoded reads only version {VERSION}",
+            identity.version
+        ));
+    }
+    let header: Header = decode(first).map_err(|error| format!("its header, line 1, is {error}"))?;
+    if header.id != id {
+        return Err(format!("its header names thread {}", header.id.0));
+    }
+
+    let mut thread = Thread::new(id, header.agent, header.folder);
+    let (mut kept, mut handed) = (None, None);
+    for (number, line) in (2..).zip(lines) {
+        let change: Change = decode(line).map_err(|error| format!("line {number} is {error}"))?;
+        match change {
+            Change::Thread(
+                ThreadEvent::ItemStarted { item, .. }
+                | ThreadEvent::Asked { item, .. }
+                | ThreadEvent::Woke { item, .. }
+                | ThreadEvent::MessageWaiting { item, .. },
+            ) if item.0 > MAX_ID => {
+                return Err(format!(
+                    "line {number} starts item {}, above the largest id an item may have, {MAX_ID}",
+                    item.0
+                ));
+            }
+            Change::Thread(event) => thread.apply(&event),
+            Change::Kept(Kept { kept: value }) => kept = Some(value),
+            Change::HandedOver(HandedOver { message }) => handed = Some(message),
+        }
+    }
+    let handed = handed.filter(|handed| thread.waiting.iter().any(|message| message.id == *handed));
+    Ok(Replayed { thread, kept, handed, whole })
 }
 
 /// The ids of the thread files in `threads`, in increasing order. Only a file named for an id as the id is written,

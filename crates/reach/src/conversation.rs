@@ -3,7 +3,7 @@
 //! them observed, and everything they reached judged, each conversation's by the rules of what it runs.
 
 use crate::terminal::Terminal;
-use nullcode_protocol::{Answer, Hello, ItemKind, ItemState, Thread, ThreadEvent, ThreadId, decode};
+use nullcode_protocol::{Answer, Hello, ItemKind, ItemState, Thread, ThreadId, decode};
 use nullcode_reach::stand_in::{CALL_A_TOOL, RAN, REFUSED, RESUMED, STOPPED, WAIT as WAIT_TO_BE_INTERRUPTED, WAITING};
 use nullcode_reach::{Address, Allowed, ClaudeAdapter, Observation, Observed, Opened, Places, Reach, Reached, SDK};
 use std::cell::RefCell;
@@ -551,11 +551,12 @@ impl ThreadFile {
         stored_thread(&self.state, &self.others)
     }
 
+    /// The thread, as the file holds it, read as the daemon reads it back.
     fn read(&self) -> Result<Thread, String> {
-        let (_, file) = self.found()?;
-        let text =
-            std::fs::read_to_string(&file).map_err(|error| format!("cannot read {}: {error}", file.display()))?;
-        thread_of(&text).map_err(|error| format!("{}: {error}", file.display()))
+        let (id, file) = self.found()?;
+        let id = id.parse().map(ThreadId).map_err(|_| format!("{} is named for no thread id", file.display()))?;
+        let contents = std::fs::read(&file).map_err(|error| format!("cannot read {}: {error}", file.display()))?;
+        nullcoded::read_thread(id, &contents).map_err(|error| format!("{}: {error}", file.display()))
     }
 
     /// Whether the thread holds just `turns`, each ended.
@@ -610,7 +611,6 @@ impl ThreadFile {
     ) -> Result<(), String> {
         let deadline = Instant::now() + WAIT;
         loop {
-            // A line the daemon has yet to finish writing leaves the file unreadable until it has.
             if self.read().is_ok_and(|thread| holds(&thread)) {
                 return Ok(());
             }
@@ -622,25 +622,6 @@ impl ThreadFile {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-}
-
-/// The thread a thread's file's `text` holds. After the header, each line is a change to the thread, as the daemon
-/// sends it to clients, or what the thread's agent keeps for itself, which no client sees, as Claude keeps its
-/// session.
-fn thread_of(text: &str) -> Result<Thread, String> {
-    let mut lines = text.lines();
-    lines.next().ok_or("it is empty")?;
-    let mut thread = Thread::new(ThreadId(0), "", "");
-    for (number, line) in lines.enumerate() {
-        let kept = serde_json::from_str::<serde_json::Value>(line).is_ok_and(|line| line["type"] == "agent_kept");
-        if kept {
-            continue;
-        }
-        let change =
-            decode::<ThreadEvent>(line).map_err(|error| format!("line {} is no change: {error}", number + 2))?;
-        thread.apply(&change);
-    }
-    Ok(thread)
 }
 
 /// Each item of `thread`, as the check reads it.
@@ -823,6 +804,7 @@ impl Drop for Scratch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nullcode_protocol::ThreadEvent;
     use nullcode_reach::{Held, Named};
     use std::os::unix::process::ExitStatusExt;
 
@@ -899,13 +881,23 @@ mod tests {
         assert!(!answers(&Listening::new("older", Some("{\"protocol\":0}\n")).socket, deadline()));
     }
 
-    const HEADER: &str =
-        "{\"format\":\"nullcode-thread\",\"version\":1,\"id\":1,\"agent\":\"test\",\"folder\":\"/\"}\n";
+    /// The header of thread 1's file.
+    fn header() -> String {
+        let version = nullcoded::THREAD_VERSION;
+        format!(
+            "{{\"format\":\"nullcode-thread\",\"version\":{version},\"id\":1,\"agent\":\"test\",\"folder\":\"/\"}}\n"
+        )
+    }
 
     /// A thread file of `events`.
     fn file_of(events: &[ThreadEvent]) -> String {
         let change = |event: &ThreadEvent| String::from_utf8(nullcode_protocol::encode(event)).unwrap();
-        events.iter().fold(HEADER.to_owned(), |file, event| file + &change(event))
+        events.iter().fold(header(), |file, event| file + &change(event))
+    }
+
+    /// The thread 1 a thread file's `text` holds, read as [`ThreadFile::read`] reads it.
+    fn thread_of(text: &str) -> Result<Thread, String> {
+        nullcoded::read_thread(ThreadId(1), text.as_bytes())
     }
 
     fn item(id: u64) -> nullcode_protocol::ItemId {
@@ -937,7 +929,7 @@ mod tests {
 
         assert_eq!(held_in(&file_of(&replied(0, reply, true)), &exchange()), Ok(()));
         assert!(held_in("", &exchange()).is_err(), "an empty file");
-        assert!(held_in(HEADER, &exchange()).is_err(), "a thread with nothing in it");
+        assert!(held_in(&header(), &exchange()).is_err(), "a thread with nothing in it");
         let half = "Hello from the built-in test agent.";
         assert!(held_in(&file_of(&replied(0, half, true)), &exchange()).is_err(), "half the reply");
         assert!(
@@ -951,6 +943,21 @@ mod tests {
         let running = thread_of(&file_of(&replied(0, reply, false))).unwrap();
         assert_eq!(turns_ended(&running), 0, "a turn still running");
         assert_eq!(turns_ended(&thread_of(&file_of(&next)).unwrap()), 1, "a turn ended and one running");
+    }
+
+    /// The check reads a thread's file as the daemon reads it back, so that a line only the daemon reads, which the
+    /// conversation with the test agent may never write, is read as the daemon reads it here too.
+    #[test]
+    fn a_thread_file_reads_whatever_the_daemon_keeps_in_it_for_itself() {
+        let reply = nullcoded::REPLY;
+        let waiting = ThreadEvent::MessageWaiting { item: item(2), text: MESSAGE.to_owned() };
+        let file = file_of(&[replied(0, reply, true), vec![waiting]].concat())
+            + "{\"type\":\"agent_kept\",\"kept\":\"session\"}\n"
+            + "{\"type\":\"handed_over\",\"message\":2}\n";
+
+        let thread = thread_of(&file).unwrap();
+        assert_eq!(turns_ended(&thread), 1);
+        assert_eq!(thread.waiting.iter().map(|message| message.id).collect::<Vec<_>>(), [item(2)]);
     }
 
     #[test]

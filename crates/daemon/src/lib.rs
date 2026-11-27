@@ -20,11 +20,11 @@ mod thread;
 
 pub use agent::{Agent, Constructor, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
 pub use antigravity::{Antigravity, AntigravityAgent};
-pub use claude::{ADAPTER as CLAUDE_ADAPTER, Adapter, Claude, ClaudeAgent};
+pub use claude::{ADAPTER as CLAUDE_ADAPTER, Adapter, Claude, ClaudeAgent, takes_up as claude_takes_up};
 pub use codex::{Codex, CodexAgent};
 pub use daemon::Agents;
 pub use socket::LocalSocket;
-pub use store::{Store, state_directory};
+pub use store::{Store, VERSION as THREAD_VERSION, read_thread, state_directory};
 pub use test_agent::{REPLY, TestAgent};
 
 use daemon::Daemon;
