@@ -33,10 +33,6 @@ const UNASKABLE: &str = "The user cannot be asked while no turn is running.";
 /// ends its turn, so that the user may still read them, in what Claude says next.
 const UNASKABLE_QUESTIONS: &str = "The user cannot be asked while no turn is running. Ask them in your reply instead.";
 
-/// What Claude is told of questions it asks in an input Null Code cannot read, which it can still ask in its reply.
-const UNREADABLE_QUESTIONS: &str =
-    "Null Code could not read these questions, so they were not put to the user. Ask them in your reply instead.";
-
 /// The answer to the adapter's permission request `id` that denies it, telling Claude `why`.
 fn denial(id: u64, why: &str) -> Value {
     json!({"type": "permission_result", "id": id, "result": {"behavior": "deny", "message": why}})
@@ -362,9 +358,11 @@ impl ClaudeAgent {
                         asked.insert(item.id(), Asked { request, input, questions: true });
                         items.insert(key, item);
                     }
-                    Step::Unreadable { request } => {
-                        eprintln!("nullcoded: refused questions from Claude's adapter that it could not read");
-                        adapter.send(&denial(request, UNREADABLE_QUESTIONS));
+                    Step::Refuse { request, why } => {
+                        eprintln!(
+                            "nullcoded: refused a request from Claude's adapter that it could not put to the user"
+                        );
+                        adapter.send(&denial(request, why));
                     }
                     Step::Session(session) => {
                         if self.session.as_ref() != Some(&session) {
@@ -376,7 +374,11 @@ impl ClaudeAgent {
                         // A request still open, as one a subagent of Claude's makes in the background, can no longer
                         // be asked, and what made it would wait for an answer for ever.
                         for asked in asked.into_values() {
-                            eprintln!("nullcoded: denied a permission request still open when Claude's turn ended");
+                            if asked.questions {
+                                eprintln!("nullcoded: denied questions still open when Claude's turn ended");
+                            } else {
+                                eprintln!("nullcoded: denied a permission request still open when Claude's turn ended");
+                            }
                             adapter.send(&asked.unaskable());
                         }
                         self.adapter = Some(adapter);
