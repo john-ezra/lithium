@@ -619,8 +619,8 @@ impl Record {
         item
     }
 
-    /// Adds the user's message to those that wait for a turn.
-    /// Whether the message waits now that did not before.
+    /// Adds the user's message to those that wait for a turn, unless the thread holds one of its name already, and
+    /// says whether it added it.
     fn wait(&self, text: String, send_id: SendId) -> bool {
         let mut state = self.lock();
         if state.thread.holds(send_id) {
