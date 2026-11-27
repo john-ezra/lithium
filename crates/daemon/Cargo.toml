@@ -15,6 +15,4 @@ sha2.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 
 [dev-dependencies]
-# Recorded sessions replay each line exactly as recorded, which needs it unparsed.
-serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { workspace = true, features = ["test-util"] }

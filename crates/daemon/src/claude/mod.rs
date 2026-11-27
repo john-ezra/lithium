@@ -35,7 +35,7 @@ fn denial(id: u64, why: &str) -> Value {
 }
 
 /// The adapter in this repository.
-const ADAPTER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../adapters/claude/main.js");
+pub const ADAPTER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../adapters/claude/main.js");
 
 /// The only variables of the daemon's environment an adapter process is started with. The adapter is Null Code's
 /// own part, so Null Code chooses its environment, and no switch of Node's or the SDK's that would have it write
@@ -105,7 +105,7 @@ impl Claude {
             move |thread| -> Pin<Box<dyn Future<Output = _> + Send>> {
                 let (mut command, groups) = (command(), groups.clone());
                 command.env_clear().envs(adapters.iter().cloned());
-                Box::pin(async move { Adapter::spawn(&mut command, thread, &groups).await })
+                Box::pin(async move { Adapter::spawn(&mut command, "Claude's adapter", thread, &groups).await })
             }
         };
         // As Node reads an environment that is not UTF-8.
