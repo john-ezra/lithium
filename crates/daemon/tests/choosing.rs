@@ -442,17 +442,7 @@ async fn a_refusal_answers_only_its_own_change_and_not_the_same_choice_made_agai
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    let again =
-        ClientMessage::Choose { thread: thread.id, part: Part::Model, choice: "sonnet".to_owned(), confirmed: false };
-    client.send(again).await;
-    // The pick made again is told as the first was, as one that waits.
-    loop {
-        match tokio::time::timeout(Duration::from_secs(5), client.message()).await.expect("the pick was not told") {
-            Some(DaemonMessage::Event { event: event @ ThreadEvent::Picked { .. }, .. }) => break thread.apply(&event),
-            Some(DaemonMessage::Event { event, .. }) => thread.apply(&event),
-            other => panic!("expected an event, got {other:?}"),
-        }
-    }
+    pick_again(&mut client, &mut thread, "sonnet").await;
     stand.gate.notify_one();
     let set_twice = |stand: &Stand| stand.calls("set_model").len() == 2;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -466,6 +456,21 @@ async fn a_refusal_answers_only_its_own_change_and_not_the_same_choice_made_agai
 
     assert_eq!(before, Some(Stands::Waiting), "the choice made again was refused by the refusal of the first");
     assert_eq!((model(&thread), stands(&thread, Part::Model)), (Some("claude-sonnet-5"), Some(&Stands::Taken)));
+}
+
+/// Picks the model `model` again, as it was picked before, and reads until the thread tells of it, as it tells of a
+/// pick made again as of the first, as one that waits.
+async fn pick_again(client: &mut Client, thread: &mut Thread, model: &str) {
+    let again =
+        ClientMessage::Choose { thread: thread.id, part: Part::Model, choice: model.to_owned(), confirmed: false };
+    client.send(again).await;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), client.message()).await.expect("the pick was not told") {
+            Some(DaemonMessage::Event { event: event @ ThreadEvent::Picked { .. }, .. }) => break thread.apply(&event),
+            Some(DaemonMessage::Event { event, .. }) => thread.apply(&event),
+            other => panic!("expected an event, got {other:?}"),
+        }
+    }
 }
 
 /// Waits until the stand-in's adapters have been sent `count` lines of `kind`.
@@ -499,7 +504,7 @@ async fn a_pick_and_a_message_wait_behind_a_held_message_and_a_refusal_answers_o
 
     stand.gate.notify_one();
     sent_calls(&stand, "set_model", 1).await;
-    choose(&mut client, &mut thread, Part::Model, "sonnet", |stands| *stands == Stands::Waiting).await;
+    pick_again(&mut client, &mut thread, "sonnet").await;
     stand.gate.notify_one();
     sent_calls(&stand, "set_model", 2).await;
     let answered = |thread: &Thread| thread.waiting.is_empty() && thread.running_turn.is_none();
