@@ -29,7 +29,11 @@
 //!   named it: as a folder, through no link at its last part, and without waiting, should a pipe be there by then.
 //!   Every other `git` starts in that open folder, told the repository is the one whose `.git` is there and looking
 //!   for none above it, as [`HELD_REPOSITORY`] says, and the daemon reads the files Git does not track from it, so
-//!   they are read from the very folder Git listed them in, whatever its path names by then.
+//!   they are read from the very folder Git listed them in, whatever its path names by then. Before anything is read
+//!   there, that repository must be the one Git found for the thread's folder, by its Git directory, or the diff is
+//!   refused, as for a repository whose settings name another repository's folder as its work tree: so a linked
+//!   worktree, whose `.git` names its Git directory within the main repository's, a folder below the top, and a
+//!   `.git` that is a link have their diff, each named alike both ways.
 //! - Of the files Git does not track, Git only lists those it does not ignore. The daemon reads each itself, reached
 //!   from the top it holds through folders alone, never a link, and only if it is a file: a link is shown by where it
 //!   points, as Git shows one, and a repository within, which Git names as a folder, is not read.
@@ -46,8 +50,9 @@
 //! daemon reads it, as any file may while it is read; what is read is then what is at that path below the top, never
 //! anything outside it, and it may be a file Git ignores. The `.git` in the top, and what it names by path, a linked
 //! worktree's folder of the repository's, and the stores of objects it borrows, are found anew by each `git`: another
-//! put in its place between two of them is read by the next, which may be another repository's. Only a repository
-//! whose `.git` is in its top has a diff, so one whose settings name its work tree from elsewhere does not.
+//! put in its place between two of them is read by the next, which may be another repository's, as may one put in its
+//! place between the first `git`, which names the repository it found for the thread's folder, and the next, which the
+//! daemon has say which repository is in the top it holds, so that Git compares only what the first found.
 
 use super::{Git, PRINTED, Purpose, refused};
 use crate::child::group::Written;
@@ -373,15 +378,36 @@ impl<'a> Reader<'a> {
     /// What [`Self::new`] makes, with each `git` it runs learning by `binding` whether the limit on processes binds it.
     async fn bound(git: &'a Git, folder: &Path, deadline: Deadline, binding: Binding) -> Result<Self, String> {
         let comparing = Comparing { deadline, within: None, binding };
-        let top = ["rev-parse", "--show-toplevel"];
-        let top = git.output(folder, Purpose::Compare(comparing), PRINTED, &[], top).await?;
-        if top.status.code() != Some(0) || top.cut {
-            return Err(refused(&said(&top), "Git finds no repository for the thread's folder"));
+        let found = ["rev-parse", "--show-toplevel", "--absolute-git-dir"];
+        let found = git.output(folder, Purpose::Compare(comparing), PRINTED, &[], found).await?;
+        if found.status.code() != Some(0) || found.cut {
+            return Err(refused(&said(&found), "Git finds no repository for the thread's folder"));
         }
-        let path = PathBuf::from(OsStr::from_bytes(top.stdout.strip_suffix(b"\n").unwrap_or(&top.stdout)));
+        let printed = found.stdout.strip_suffix(b"\n").unwrap_or(&found.stdout);
+        let [top, repository] = printed.split(|byte| *byte == b'\n').collect::<Vec<_>>()[..] else {
+            return Err(BROKEN_PATH.to_owned());
+        };
+        let path = PathBuf::from(OsStr::from_bytes(top));
         let held = hold(&path).map_err(|error| format!("the daemon cannot open the top of the repository: {error}"))?;
         let comparing = Comparing { within: Some(held.as_raw_fd()), ..comparing };
-        Ok(Self { git, top: Top { path, held }, comparing })
+        let reader = Self { git, top: Top { path, held }, comparing };
+        reader.holds(repository).await?;
+        Ok(reader)
+    }
+
+    /// Whether the repository whose `.git` is in the top as it is held is `found`, the one Git found for the thread's
+    /// folder, by its Git directory as Git names it, from the system's own name for each folder on the way: else the
+    /// diff is refused, as for a repository whose settings name another repository's folder as its work tree, which
+    /// would have every other `git` read that other repository.
+    async fn holds(&self, found: &[u8]) -> Result<(), String> {
+        let held = self.read(&["rev-parse", "--absolute-git-dir"], PRINTED).await?;
+        if held.status.code() != Some(0) || held.cut {
+            return Err(refused(&said(&held), "Git finds no repository in the top of the thread's repository"));
+        }
+        match held.stdout.strip_suffix(b"\n") == Some(found) {
+            true => Ok(()),
+            false => Err(ELSEWHERE.to_owned()),
+        }
     }
 
     /// The commit to tell what changed from, by its full id, and as the diff says it: `started_at`, if the thread
@@ -490,6 +516,16 @@ impl<'a> Reader<'a> {
 /// The settings that have Git do with one thread what it would start more for where a setting turns them off: compare
 /// the files of a large index, and read an index written so that threads can.
 pub(super) const SINGLE_THREADED: [&str; 2] = ["core.preloadIndex=false", "index.threads=1"];
+
+/// What a diff says where the repository whose `.git` is in the top Git named is not the one Git found for the thread's
+/// folder.
+const ELSEWHERE: &str = "the thread's repository keeps its files in a folder other than its own, which its settings \
+                         name as its work tree, so the daemon does not compare what changed there";
+
+/// What a diff says where Git named the repository by a path with a line break in it, which the daemon cannot tell
+/// from the line after it.
+const BROKEN_PATH: &str =
+    "the repository's folder has a line break in its path, which the daemon cannot read apart from what Git says next";
 
 /// What each `git` of a diff started in the top the daemon holds is given in its environment, in place of looking for
 /// a repository upward from there: the repository is the one whose `.git` is in that top, a folder or a file naming
@@ -1163,6 +1199,62 @@ pub(super) mod tests {
 
         let said = "Git cannot tell which commit to tell what changed from: not a git repository: '.git'";
         assert_eq!(since.err().as_deref(), Some(said));
+    }
+
+    /// A repository whose settings name another repository's folder as its work tree has no diff, whether or not the
+    /// other shares the commit the thread started at: the diff is refused, saying why, and never told of the other.
+    #[tokio::test]
+    async fn a_repository_whose_work_tree_is_another_repositorys_folder_has_no_diff() {
+        let directory = TestDirectory::new();
+        std::fs::create_dir_all(&directory.0).unwrap();
+        let base = std::fs::canonicalize(&directory.0).unwrap();
+        let thread = base.join("thread");
+        repository(&thread);
+        let shared = run_git(&thread, &["rev-parse", "HEAD"]);
+        let (sharing, apart) = (base.join("sharing"), base.join("apart"));
+        run_git(&base, &["clone", "--quiet", thread.to_str().unwrap(), sharing.to_str().unwrap()]);
+        repository(&apart);
+        for other in [&sharing, &apart] {
+            std::fs::write(other.join("README.md"), "Another repository's change\n").unwrap();
+        }
+        let git = Git::with_settings("/dev/null");
+
+        let mut said = Vec::new();
+        for (other, started_at) in [(&sharing, Some(shared.trim())), (&apart, None)] {
+            run_git(&thread, &["config", "core.worktree", other.to_str().unwrap()]);
+            said.push(git.diff(&thread, started_at).await.err());
+        }
+
+        for said in said {
+            assert_eq!(said.as_deref(), Some(ELSEWHERE));
+        }
+    }
+
+    /// A folder below the top, a linked worktree, whose Git directory is within the main repository's, and a
+    /// repository whose `.git` is a link each have their diff, each repository named alike from the thread's folder
+    /// and from its top.
+    #[tokio::test]
+    async fn a_folder_below_the_top_a_linked_worktree_and_a_git_that_is_a_link_have_their_diff() {
+        let directory = TestDirectory::new();
+        std::fs::create_dir_all(&directory.0).unwrap();
+        let base = std::fs::canonicalize(&directory.0).unwrap();
+        let (main, linked, linking) = (base.join("main"), base.join("linked"), base.join("linking"));
+        repository(&main);
+        std::fs::create_dir(main.join("below")).unwrap();
+        run_git(&main, &["worktree", "add", "--quiet", "-b", "other", linked.to_str().unwrap()]);
+        repository(&linking);
+        std::fs::rename(linking.join(".git"), base.join("elsewhere.git")).unwrap();
+        std::os::unix::fs::symlink(base.join("elsewhere.git"), linking.join(".git")).unwrap();
+        for top in [&main, &linked, &linking] {
+            std::fs::write(top.join("README.md"), "A project, changed\n").unwrap();
+        }
+        let git = Git::with_settings("/dev/null");
+
+        for folder in [main.join("below"), linked, linking] {
+            let diff = git.diff(&folder, None).await.unwrap_or_else(|error| panic!("{}: {error}", folder.display()));
+            let changed: Vec<_> = diff.files.iter().map(|file| file.path.as_str()).collect();
+            assert_eq!(changed, ["README.md"], "{}", folder.display());
+        }
     }
 
     /// The folder Git lists the files it does not track in is the one the daemon reads them from, though another is
