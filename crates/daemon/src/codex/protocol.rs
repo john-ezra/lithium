@@ -1,0 +1,1615 @@
+//! The messages of Codex's app-server protocol that Null Code speaks, written by hand against the schema that
+//! `codex app-server generate-json-schema` prints. Each type reads or writes only what Null Code uses.
+//! `schema/schema.json` holds the schema's definitions of these messages as the Codex named in [`SCHEMA_OF`] printed
+//! them, and a test holds every type here to it; `bin/codex-schema` makes the file again from the `codex` on `PATH`,
+//! and says whether these types still match what that Codex prints.
+//!
+//! The protocol is JSON-RPC, one message per line, without the `jsonrpc` member. A message is read in two steps: as
+//! it comes, its kind and Codex's ids for the conversation and turn it is of, leniently, so that whose it is can be
+//! judged before anything else in it is read; and then, only once it is known to be the turn's, the rest. What Codex
+//! sends is read leniently: a field Null Code does not read is left unread, and a kind of item or a status it does not
+//! know reads as `Other`, so a newer Codex that adds them is still followed. A request Null Code puts to the user is the
+//! exception: every member of it is read, since what it asks beyond what Null Code knows must not go unseen.
+
+use nullcode_protocol::{DecodeError, decode};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use serde_json::value::RawValue;
+use std::collections::BTreeMap;
+
+/// The Codex whose schema `schema/schema.json` holds, as `codex --version` names it.
+pub const SCHEMA_OF: &str = "codex-cli 0.172.0";
+
+/// The id of a request, which Codex gives as a number or as text, and an answer gives back as it came.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RequestId {
+    Number(i64),
+    Text(String),
+}
+
+/// A line Codex writes.
+#[derive(Debug)]
+pub enum Incoming {
+    /// The answer to the request Null Code sent as `id`: its result, or Codex's error.
+    Response { id: RequestId, outcome: Result<Box<RawValue>, RpcError> },
+    /// Codex asks Null Code something of a kind Null Code answers, and waits for the answer to `id`.
+    Request { id: RequestId, kind: Asking, message: Unread },
+    /// Codex asks Null Code something of a kind Null Code does not answer, and waits for the answer to `id`.
+    Unanswered { id: RequestId },
+    /// Codex tells of something Null Code follows.
+    Notification { kind: Telling, message: Unread },
+    /// Codex tells of something that changes nothing in the conversation.
+    Other,
+}
+
+/// Codex's ids for the conversation, and for the turn, that a message is of, read by themselves and leniently: an id
+/// that is missing, or is not text, is no id.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct About {
+    pub conversation: Option<String>,
+    pub turn: Option<String>,
+}
+
+/// Where in its parameters a message names the turn it is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// It names it as `turnId`.
+    TurnId,
+    /// It is about the turn itself, which it gives as `turn`, named by its `id`.
+    Turn,
+    /// It is of the conversation, and names no turn.
+    Conversation,
+}
+
+impl About {
+    /// The ids in `params`, as a message that names its turn at `place` gives them.
+    fn read(params: Option<&RawValue>, place: Place) -> Self {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Ids<'a> {
+            #[serde(borrow, default)]
+            thread_id: Option<&'a RawValue>,
+            #[serde(borrow, default)]
+            turn_id: Option<&'a RawValue>,
+            #[serde(borrow, default)]
+            turn: Option<&'a RawValue>,
+        }
+        #[derive(Deserialize)]
+        struct TurnIds<'a> {
+            #[serde(borrow, default)]
+            id: Option<&'a RawValue>,
+        }
+        let text = |raw: Option<&RawValue>| raw.and_then(|raw| serde_json::from_str::<String>(raw.get()).ok());
+        let Some(ids) = params.and_then(|params| serde_json::from_str::<Ids>(params.get()).ok()) else {
+            return Self::default();
+        };
+        let turn = match place {
+            Place::TurnId => text(ids.turn_id),
+            Place::Turn => ids
+                .turn
+                .and_then(|turn| serde_json::from_str::<TurnIds>(turn.get()).ok())
+                .and_then(|turn| text(turn.id)),
+            Place::Conversation => None,
+        };
+        Self { conversation: text(ids.thread_id), turn }
+    }
+}
+
+/// A request or notification of a kind Null Code follows, of which only whose it is has been read.
+#[derive(Debug)]
+pub struct Unread {
+    pub about: About,
+    params: Option<Box<RawValue>>,
+}
+
+impl Unread {
+    fn new(params: Option<Box<RawValue>>, place: Place) -> Self {
+        Self { about: About::read(params.as_deref(), place), params }
+    }
+
+    /// How much of Codex's line it holds, in bytes.
+    pub fn size(&self) -> usize {
+        self.params.as_ref().map_or(0, |params| params.get().len())
+    }
+
+    /// The parameters as `T`; absent, they read as `null` would.
+    fn read<T: DeserializeOwned>(&self) -> Result<T, DecodeError> {
+        decode(self.params.as_deref().map_or("null", RawValue::get))
+    }
+}
+
+/// A JSON-RPC error, as Codex sends one, or as Null Code answers a request it does not take. Definition
+/// `JSONRPCErrorError`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+}
+
+/// The error code JSON-RPC gives a method the receiver does not have.
+pub const METHOD_NOT_FOUND: i64 = -32601;
+
+/// The error code JSON-RPC gives parameters the receiver cannot read.
+pub const INVALID_PARAMS: i64 = -32602;
+
+/// The error codes JSON-RPC gives a request whose shape the receiver does not take, which are about the protocol
+/// rather than what was asked: an invalid request, an unknown method, and invalid parameters.
+pub const PROTOCOL_ERRORS: [i64; 3] = [-32600, METHOD_NOT_FOUND, INVALID_PARAMS];
+
+/// The members of a line by which it is told apart, before its parameters are read.
+#[derive(Deserialize)]
+struct Envelope {
+    id: Option<RequestId>,
+    method: Option<String>,
+    params: Option<Box<RawValue>>,
+    result: Option<Box<RawValue>>,
+    error: Option<RpcError>,
+}
+
+impl Incoming {
+    /// What `line` is, or, if it is no JSON-RPC message, how it fails, by where and how, never by what it held.
+    pub fn read(line: &str) -> Result<Self, DecodeError> {
+        // How a line that is no envelope fails is said as the protocol crate says it of any line.
+        let no_message = || match decode::<Never>(line) {
+            Err(error) => error,
+            Ok(never) => match never {},
+        };
+        let envelope: Envelope = serde_json::from_str(line).map_err(|_| no_message())?;
+        let Envelope { id, method, params, result, error } = envelope;
+        Ok(match (id, method) {
+            (Some(id), None) => {
+                let outcome = match (error, result) {
+                    (Some(error), _) => Err(error),
+                    (None, Some(result)) => Ok(result),
+                    (None, None) => Ok(RawValue::NULL.to_owned()),
+                };
+                Self::Response { id, outcome }
+            }
+            (Some(id), Some(method)) => match Asking::of(&method) {
+                Some(kind) => Self::Request { id, kind, message: Unread::new(params, Place::TurnId) },
+                None => Self::Unanswered { id },
+            },
+            (None, Some(method)) => match Telling::of(&method) {
+                Some(kind) => Self::Notification { kind, message: Unread::new(params, kind.place()) },
+                None => Self::Other,
+            },
+            (None, None) => return Err(no_message()),
+        })
+    }
+}
+
+/// Reads as nothing, so that decoding it always fails, as a line that is no message does.
+#[derive(Debug, Deserialize)]
+enum Never {}
+
+/// What Null Code asks of Codex. Definition `ClientRequest`, each by its `method`.
+#[derive(Debug, Serialize)]
+#[serde(tag = "method", content = "params")]
+pub enum ClientRequest {
+    #[serde(rename = "initialize")]
+    Initialize(InitializeParams),
+    #[serde(rename = "account/read")]
+    AccountRead(AccountReadParams),
+    #[serde(rename = "thread/start")]
+    ThreadStart(ThreadStartParams),
+    #[serde(rename = "thread/resume")]
+    ThreadResume(ThreadResumeParams),
+    #[serde(rename = "turn/start")]
+    TurnStart(TurnStartParams),
+    #[serde(rename = "turn/interrupt")]
+    TurnInterrupt(TurnInterruptParams),
+}
+
+/// The line that sends `request` as the request `id`.
+pub fn request(id: i64, request: ClientRequest) -> serde_json::Value {
+    let mut line = serde_json::to_value(request).expect("a request is plain data");
+    line["id"] = id.into();
+    line
+}
+
+/// The one notification Null Code sends, once Codex has answered `initialize`. Definition `ClientNotification`.
+pub fn initialized() -> serde_json::Value {
+    serde_json::json!({"method": "initialized"})
+}
+
+/// The line that answers Codex's request `id` with `result`.
+pub fn answer(id: &RequestId, result: &impl Serialize) -> serde_json::Value {
+    serde_json::json!({"id": id, "result": result})
+}
+
+/// The line that refuses Codex's request `id`, with the error code `code`, saying `why`. Definition `JSONRPCError`.
+pub fn refusal(id: &RequestId, code: i64, why: &str) -> serde_json::Value {
+    serde_json::json!({"id": id, "error": RpcError { code, message: why.to_owned() }})
+}
+
+/// Definition `InitializeParams`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InitializeParams {
+    pub client_info: ClientInfo,
+}
+
+/// Definition `ClientInfo`.
+#[derive(Debug, Serialize)]
+pub struct ClientInfo {
+    pub name: String,
+    pub version: String,
+}
+
+/// Definition `v2/GetAccountParams`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountReadParams {
+    /// Whether Codex is to refresh the sign-in it has, which Null Code never asks, since that would reach OpenAI.
+    pub refresh_token: bool,
+}
+
+/// Definition `v2/AskForApproval`, of which Null Code uses one policy.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub enum AskForApproval {
+    /// Codex runs without asking only what it knows to be safe to, and asks before anything else.
+    #[serde(rename = "untrusted")]
+    Untrusted,
+}
+
+/// Definition `v2/ThreadStartParams`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadStartParams {
+    pub cwd: String,
+    pub approval_policy: AskForApproval,
+}
+
+/// Definition `v2/ThreadResumeParams`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadResumeParams {
+    pub thread_id: String,
+    pub approval_policy: AskForApproval,
+    /// Leaves the thread's turns out of the answer, which would otherwise hold the whole conversation.
+    pub exclude_turns: bool,
+}
+
+/// Definition `v2/TurnStartParams`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnStartParams {
+    pub thread_id: String,
+    pub input: Vec<UserInput>,
+}
+
+/// Definition `v2/UserInput`, of which Null Code sends text alone.
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum UserInput {
+    Text { text: String },
+}
+
+/// Definition `v2/TurnInterruptParams`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnInterruptParams {
+    pub thread_id: String,
+    pub turn_id: String,
+}
+
+/// Definition `InitializeResponse`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct InitializeResponse {
+    /// The originator Null Code named in its `clientInfo`, Codex's own version after a slash, and then what Codex
+    /// says of the system it runs on.
+    pub user_agent: String,
+}
+
+impl InitializeResponse {
+    /// The version of Codex its user agent gives, if it gives one.
+    pub fn version(&self) -> Option<&str> {
+        let (_, after) = self.user_agent.split_once('/')?;
+        after.split_whitespace().next().filter(|version| version.starts_with(|first: char| first.is_ascii_digit()))
+    }
+}
+
+/// Definition `v2/GetAccountResponse`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct AccountResponse {
+    /// The account signed in, if any is.
+    pub account: Option<Account>,
+    /// Whether the model provider Codex is set up for needs a sign-in to OpenAI.
+    pub requires_openai_auth: bool,
+}
+
+/// Definition `v2/Account`: someone signed in, in each of the ways the schema gives, read as far as to know it is one
+/// of them, so that anything else is not taken for a sign-in.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum Account {
+    ApiKey,
+    /// A ChatGPT account, which the schema always gives an email, null or not, and a plan; Null Code reads neither, but
+    /// for their being there.
+    Chatgpt {
+        #[serde(rename = "email", deserialize_with = "nullable")]
+        _email: Option<String>,
+        #[serde(rename = "planType")]
+        _plan_type: String,
+    },
+    AmazonBedrock,
+    Gcp,
+}
+
+/// A member that must be there, as null or a value: unlike a plain `Option`, it is not taken as null when absent.
+fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(given: D) -> Result<Option<T>, D::Error> {
+    Option::deserialize(given)
+}
+
+impl AccountResponse {
+    /// Whether Codex has what it needs to take a message: someone signed in, with an API key or an account, or a
+    /// provider that needs no sign-in to OpenAI.
+    pub fn signed_in(&self) -> bool {
+        self.account.is_some() || !self.requires_openai_auth
+    }
+}
+
+/// Definitions `v2/ThreadStartResponse` and `v2/ThreadResumeResponse`, which agree in what Null Code reads.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct ThreadResponse {
+    pub thread: ThreadRef,
+}
+
+/// Definition `v2/Thread`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct ThreadRef {
+    pub id: String,
+}
+
+/// Definition `v2/TurnStartResponse`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct TurnStartResponse {
+    pub turn: TurnRef,
+}
+
+/// Definition `v2/Turn`, as far as naming it.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct TurnRef {
+    pub id: String,
+}
+
+/// The kinds of request Null Code answers, each of a turn. Definition `ServerRequest`, by `method`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asking {
+    Command,
+    FileChange,
+    Permissions,
+}
+
+impl Asking {
+    /// The kind of request whose method is `method`, if Null Code answers it.
+    fn of(method: &str) -> Option<Self> {
+        Some(match method {
+            "item/commandExecution/requestApproval" => Self::Command,
+            "item/fileChange/requestApproval" => Self::FileChange,
+            "item/permissions/requestApproval" => Self::Permissions,
+            _ => return None,
+        })
+    }
+
+    /// The whole of `message`, a request of this kind.
+    pub fn read(self, message: &Unread) -> Result<ServerRequest, DecodeError> {
+        Ok(match self {
+            Self::Command => ServerRequest::Command(message.read()?),
+            Self::FileChange => ServerRequest::FileChange(message.read()?),
+            Self::Permissions => ServerRequest::Permissions(message.read()?),
+        })
+    }
+}
+
+/// What Codex asks of Null Code, besides whose it is. Definition `ServerRequest`, each by its `method`.
+#[derive(Debug)]
+#[cfg_attr(test, derive(Serialize))]
+#[cfg_attr(test, serde(tag = "method", content = "params"))]
+pub enum ServerRequest {
+    #[cfg_attr(test, serde(rename = "item/commandExecution/requestApproval"))]
+    Command(CommandApprovalParams),
+    #[cfg_attr(test, serde(rename = "item/fileChange/requestApproval"))]
+    FileChange(FileChangeApprovalParams),
+    #[cfg_attr(test, serde(rename = "item/permissions/requestApproval"))]
+    Permissions(PermissionsApprovalParams),
+}
+
+/// The members of a message that its type does not name, by name, so that what a request asks beyond what Null Code
+/// knows of it is never left unread.
+#[derive(Debug, Default, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(transparent)]
+pub struct Others(BTreeMap<String, Value>);
+
+impl Others {
+    /// Whether a member other than those named `passed_over` says anything.
+    pub fn any_but(&self, passed_over: &[&str]) -> bool {
+        self.0.iter().any(|(name, value)| !value.is_null() && !passed_over.contains(&name.as_str()))
+    }
+}
+
+/// Definition `CommandExecutionRequestApprovalParams`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct CommandApprovalParams {
+    /// The call the request is of, which may run more than the command asked about.
+    pub item_id: String,
+    /// Set when the request is about one of several commands a call runs, or input for one already running.
+    #[serde(default)]
+    pub approval_id: Option<String>,
+    #[serde(default)]
+    pub kind: CommandKind,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub command_actions: Option<Vec<AskedAction>>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// Where the command runs, when it is not where Codex itself does.
+    #[serde(default)]
+    pub environment_id: Option<String>,
+    /// The host the command asks to reach, when it is that which is asked.
+    #[serde(default)]
+    pub network_approval_context: Option<NetworkContext>,
+    /// Codex's own words for why it asks.
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(flatten)]
+    pub others: Others,
+}
+
+/// Definition `v2/CommandAction`, read whole, as a request gives it: one of the commands a shell command is made of, as
+/// Codex parsed it.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct AskedAction {
+    #[serde(rename = "type")]
+    pub kind: ActionKind,
+    pub command: String,
+    #[serde(flatten)]
+    pub others: Others,
+}
+
+/// The members of a command action that describe, for display, what its command does, and so grant nothing besides.
+pub const ACTION_DESCRIBED: [&str; 3] = ["name", "path", "query"];
+
+/// The kinds of `v2/CommandAction`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub enum ActionKind {
+    Read,
+    ListFiles,
+    Search,
+    Unknown,
+    /// A kind the schema does not give, as `Unknown` is one it does.
+    #[serde(other)]
+    Other,
+}
+
+/// Definition `CommandExecutionApprovalKind`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub enum CommandKind {
+    #[default]
+    Command,
+    /// Input to send to a command already running.
+    WriteStdin,
+    #[serde(other)]
+    Other,
+}
+
+/// Definition `NetworkApprovalContext`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct NetworkContext {
+    pub host: String,
+    pub protocol: NetworkProtocol,
+    #[serde(flatten)]
+    pub others: Others,
+}
+
+/// Definition `v2/NetworkApprovalProtocol`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub enum NetworkProtocol {
+    Http,
+    Https,
+    Socks5Tcp,
+    Socks5Udp,
+    #[serde(other)]
+    Other,
+}
+
+/// Definition `FileChangeRequestApprovalParams`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct FileChangeApprovalParams {
+    pub item_id: String,
+    /// A folder under which Codex asks to write anything for the rest of the session.
+    #[serde(default)]
+    pub grant_root: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(flatten)]
+    pub others: Others,
+}
+
+/// Definition `PermissionsRequestApprovalParams`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionsApprovalParams {
+    pub item_id: String,
+    /// The folder against which the paths asked for are resolved.
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub environment_id: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// What Codex asks to be granted, which allowing it grants as asked, and which [`PermissionProfile`] reads.
+    pub permissions: Value,
+    #[serde(flatten)]
+    pub others: Others,
+}
+
+/// Definition `v2/RequestPermissionProfile`, read whole: a member it does not name is one Null Code cannot show.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PermissionProfile {
+    #[serde(default)]
+    pub file_system: Option<FileSystemPermissions>,
+    #[serde(default)]
+    pub network: Option<NetworkPermissions>,
+}
+
+/// Definition `v2/AdditionalFileSystemPermissions`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FileSystemPermissions {
+    #[serde(default)]
+    pub read: Option<Vec<String>>,
+    #[serde(default)]
+    pub write: Option<Vec<String>>,
+    #[serde(default)]
+    pub entries: Option<Vec<FileSystemEntry>>,
+    /// How many folders deep Codex looks for files that match a pattern.
+    #[serde(default)]
+    pub glob_scan_max_depth: Option<u64>,
+}
+
+/// Definition `v2/AdditionalNetworkPermissions`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(deny_unknown_fields)]
+pub struct NetworkPermissions {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+/// Definition `v2/FileSystemSandboxEntry`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(deny_unknown_fields)]
+pub struct FileSystemEntry {
+    pub access: Access,
+    pub path: FileSystemPath,
+}
+
+/// Definition `v2/FileSystemAccessMode`.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub enum Access {
+    Read,
+    Write,
+    Deny,
+}
+
+/// Definition `v2/FileSystemPath`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FileSystemPath {
+    Path { path: String },
+    GlobPattern { pattern: String },
+    Special { value: SpecialPath },
+}
+
+/// Definition `v2/FileSystemSpecialPath`, but for the kind it calls unknown, which Null Code cannot show.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SpecialPath {
+    Root,
+    Minimal,
+    ProjectRoots {
+        #[serde(default)]
+        subpath: Option<String>,
+    },
+    Tmpdir,
+    SlashTmp,
+}
+
+/// Definitions `CommandExecutionRequestApprovalResponse` and `FileChangeRequestApprovalResponse`.
+#[derive(Debug, Serialize)]
+pub struct DecisionResponse {
+    pub decision: Decision,
+}
+
+/// Definitions `CommandExecutionApprovalDecision` and `FileChangeApprovalDecision`, of which Null Code gives the
+/// two that decide this request alone.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Decision {
+    Accept,
+    /// Codex does without it, and carries on with the turn.
+    Decline,
+}
+
+/// Definition `PermissionsRequestApprovalResponse`: the permissions granted, for this turn alone.
+#[derive(Debug, Serialize)]
+pub struct PermissionsResponse<'a> {
+    pub permissions: &'a Value,
+    pub scope: Scope,
+}
+
+/// Definition `PermissionGrantScope`, of which Null Code grants for the turn alone.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Scope {
+    Turn,
+}
+
+/// The kinds of notification Null Code follows. Definition `ServerNotification`, by `method`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Telling {
+    TurnStarted,
+    TurnCompleted,
+    ItemStarted,
+    ItemCompleted,
+    AgentMessageDelta,
+    ReasoningSummaryTextDelta,
+    ReasoningSummaryPartAdded,
+    Error,
+    ServerRequestResolved,
+}
+
+impl Telling {
+    /// The kind of notification whose method is `method`, if Null Code follows it.
+    fn of(method: &str) -> Option<Self> {
+        Some(match method {
+            "turn/started" => Self::TurnStarted,
+            "turn/completed" => Self::TurnCompleted,
+            "item/started" => Self::ItemStarted,
+            "item/completed" => Self::ItemCompleted,
+            "item/agentMessage/delta" => Self::AgentMessageDelta,
+            "item/reasoning/summaryTextDelta" => Self::ReasoningSummaryTextDelta,
+            "item/reasoning/summaryPartAdded" => Self::ReasoningSummaryPartAdded,
+            "error" => Self::Error,
+            "serverRequest/resolved" => Self::ServerRequestResolved,
+            _ => return None,
+        })
+    }
+
+    /// Where a notification of this kind names its turn.
+    pub fn place(self) -> Place {
+        match self {
+            Self::TurnStarted | Self::TurnCompleted => Place::Turn,
+            Self::ServerRequestResolved => Place::Conversation,
+            _ => Place::TurnId,
+        }
+    }
+
+    /// The whole of `message`, a notification of this kind.
+    pub fn read(self, message: &Unread) -> Result<Notification, DecodeError> {
+        Ok(match self {
+            Self::TurnStarted => Notification::TurnStarted,
+            Self::TurnCompleted => Notification::TurnCompleted(message.read()?),
+            Self::ItemStarted => Notification::ItemStarted(message.read()?),
+            Self::ItemCompleted => Notification::ItemCompleted(message.read()?),
+            Self::AgentMessageDelta => Notification::AgentMessageDelta(message.read()?),
+            Self::ReasoningSummaryTextDelta => Notification::ReasoningSummaryTextDelta(message.read()?),
+            Self::ReasoningSummaryPartAdded => Notification::ReasoningSummaryPartAdded(message.read()?),
+            Self::Error => Notification::Error(message.read()?),
+            Self::ServerRequestResolved => Notification::ServerRequestResolved(message.read()?),
+        })
+    }
+}
+
+/// What Codex tells Null Code, as far as the conversation goes, besides whose it is. Definition
+/// `ServerNotification`, each by its `method`.
+#[derive(Debug)]
+#[cfg_attr(test, derive(Serialize))]
+#[cfg_attr(test, serde(tag = "method", content = "params"))]
+pub enum Notification {
+    /// Codex began the turn, which tells nothing more once the turn is known to be this one.
+    #[cfg_attr(test, serde(rename = "turn/started"))]
+    TurnStarted,
+    #[cfg_attr(test, serde(rename = "turn/completed"))]
+    TurnCompleted(TurnNotification),
+    #[cfg_attr(test, serde(rename = "item/started"))]
+    ItemStarted(ItemNotification),
+    #[cfg_attr(test, serde(rename = "item/completed"))]
+    ItemCompleted(ItemNotification),
+    #[cfg_attr(test, serde(rename = "item/agentMessage/delta"))]
+    AgentMessageDelta(DeltaNotification),
+    #[cfg_attr(test, serde(rename = "item/reasoning/summaryTextDelta"))]
+    ReasoningSummaryTextDelta(DeltaNotification),
+    #[cfg_attr(test, serde(rename = "item/reasoning/summaryPartAdded"))]
+    ReasoningSummaryPartAdded(SummaryPartNotification),
+    #[cfg_attr(test, serde(rename = "error"))]
+    Error(ErrorNotification),
+    #[cfg_attr(test, serde(rename = "serverRequest/resolved"))]
+    ServerRequestResolved(ResolvedNotification),
+}
+
+/// Definition `v2/TurnCompletedNotification`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct TurnNotification {
+    pub turn: Turn,
+}
+
+/// Definition `v2/Turn`, but for its id, which says whose it is.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct Turn {
+    pub status: TurnStatus,
+    #[serde(default)]
+    pub error: Option<TurnError>,
+}
+
+/// Definition `v2/TurnStatus`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub enum TurnStatus {
+    Completed,
+    Interrupted,
+    Failed,
+    InProgress,
+    #[serde(other)]
+    Other,
+}
+
+/// Definition `v2/TurnError`.
+#[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct TurnError {
+    pub message: String,
+}
+
+/// Definitions `v2/ItemStartedNotification` and `v2/ItemCompletedNotification`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct ItemNotification {
+    pub item: ThreadItem,
+}
+
+/// Definition `v2/ThreadItem`, of which Null Code shows these kinds.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ThreadItem {
+    AgentMessage {
+        id: String,
+        text: String,
+    },
+    Reasoning {
+        id: String,
+        #[serde(default)]
+        summary: Vec<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    CommandExecution {
+        id: String,
+        command: String,
+        #[serde(default)]
+        command_actions: Vec<CommandAction>,
+        status: ToolStatus,
+        #[serde(default)]
+        aggregated_output: Option<String>,
+    },
+    FileChange {
+        id: String,
+        changes: Vec<FileChange>,
+        status: ToolStatus,
+    },
+    McpToolCall {
+        id: String,
+        server: String,
+        tool: String,
+        status: ToolStatus,
+        #[serde(default)]
+        result: Option<McpResult>,
+        #[serde(default)]
+        error: Option<TurnError>,
+    },
+    WebSearch {
+        id: String,
+        query: String,
+    },
+    ImageView {
+        id: String,
+        path: String,
+    },
+    #[serde(other)]
+    Other,
+}
+
+/// Definition `v2/CommandAction`: one of the commands a shell command is made of, as Codex parsed it, each kind of
+/// which gives the command's own text.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct CommandAction {
+    pub command: String,
+}
+
+/// Definitions `v2/CommandExecutionStatus`, `v2/PatchApplyStatus`, and `v2/McpToolCallStatus`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub enum ToolStatus {
+    InProgress,
+    Completed,
+    Failed,
+    /// The user declined it, so it never ran.
+    Declined,
+    #[serde(other)]
+    Other,
+}
+
+/// Definition `v2/FileUpdateChange`.
+#[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct FileChange {
+    pub path: String,
+    pub diff: String,
+}
+
+/// Definition `v2/McpToolCallResult`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct McpResult {
+    /// The tool's content blocks, which the schema leaves open, and of which Null Code keeps text.
+    pub content: Vec<serde_json::Value>,
+}
+
+impl McpResult {
+    /// The text of each block of text, in order.
+    pub fn texts(&self) -> impl Iterator<Item = &str> {
+        self.content.iter().filter(|block| block["type"] == "text").filter_map(|block| block["text"].as_str())
+    }
+}
+
+/// Definitions `v2/AgentMessageDeltaNotification` and `v2/ReasoningSummaryTextDeltaNotification`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct DeltaNotification {
+    pub item_id: String,
+    pub delta: String,
+}
+
+/// Definition `v2/ReasoningSummaryPartAddedNotification`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct SummaryPartNotification {
+    pub item_id: String,
+    pub summary_index: i64,
+}
+
+/// Definition `v2/ErrorNotification`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorNotification {
+    pub error: TurnError,
+    /// Whether Codex is trying again, so that the turn goes on.
+    pub will_retry: bool,
+}
+
+/// Definition `v2/ServerRequestResolvedNotification`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedNotification {
+    pub request_id: RequestId,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::collections::BTreeSet;
+
+    /// The schema the types are held to: `schema/schema.json`, or the file `NULLCODE_CODEX_SCHEMA` names, as
+    /// `bin/codex-schema --check` names one it has just made from a newer Codex.
+    fn schema() -> Value {
+        let text = match std::env::var_os("NULLCODE_CODEX_SCHEMA") {
+            Some(path) => std::fs::read_to_string(path).expect("the schema named can be read"),
+            None => include_str!("schema/schema.json").to_owned(),
+        };
+        serde_json::from_str(&text).expect("the schema is JSON")
+    }
+
+    /// Whether a value is what Codex writes, so that only what Null Code reads of it need be there, or what Null
+    /// Code writes, which must hold everything the schema requires. A value read may be asked of one member alone,
+    /// by its path, whether the schema requires it.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Direction<'p> {
+        Read(Option<&'p str>),
+        Written,
+    }
+
+    /// Checks `value` against `schema`, a part of `root`, as `direction` says, reporting where it fails by `path`.
+    /// A member that no part of the schema applying to the value names fails, unless the schema says what other
+    /// members may be, so that a field misspelt, or one a newer Codex drops, is caught.
+    fn check(root: &Value, schema: &Value, value: &Value, direction: Direction, path: &str) -> Result<(), String> {
+        let known = fits(root, schema, value, direction, path)?;
+        if let (Value::Object(members), Known::Named(names)) = (value, known)
+            && let Some(name) = members.keys().find(|name| !names.contains(name.as_str()))
+        {
+            return Err(format!("{path}.{name}: the schema has no such member"));
+        }
+        Ok(())
+    }
+
+    /// Which members of an object the parts of a schema that apply to it account for.
+    enum Known<'a> {
+        Named(BTreeSet<&'a str>),
+        Any,
+    }
+
+    impl<'a> Known<'a> {
+        fn add(&mut self, other: Known<'a>) {
+            match (&mut *self, other) {
+                (Known::Named(names), Known::Named(more)) => names.extend(more),
+                (_, Known::Any) => *self = Known::Any,
+                (Known::Any, _) => {}
+            }
+        }
+    }
+
+    /// Checks `value` against `schema` alone, leaving its unnamed members to `check`, and says which members the
+    /// schema accounts for: its own properties, and those of what it refers to, of every part of it, and of each
+    /// branch of a union that the value matches.
+    fn fits<'a>(
+        root: &'a Value,
+        schema: &'a Value,
+        value: &Value,
+        direction: Direction,
+        path: &str,
+    ) -> Result<Known<'a>, String> {
+        let mut known = Known::Named(BTreeSet::new());
+        let schema = match schema {
+            Value::Bool(true) => return Ok(Known::Any),
+            Value::Bool(false) => return Err(format!("{path}: the schema allows nothing here")),
+            schema => schema,
+        };
+        if let Some(Value::String(target)) = schema.get("$ref") {
+            let pointer = target.strip_prefix('#').expect("refs are within the schema");
+            let Some(target) = root.pointer(pointer) else {
+                return Err(format!("{path}: {pointer} is not in the schema; add it to examples/codex-schema.rs"));
+            };
+            known.add(fits(root, target, value, direction, path)?);
+        }
+        for part in schema.get("allOf").and_then(Value::as_array).into_iter().flatten() {
+            known.add(fits(root, part, value, direction, path)?);
+        }
+        for union in ["anyOf", "oneOf"] {
+            let Some(branches) = schema.get(union).and_then(Value::as_array) else { continue };
+            let mut failures = Vec::new();
+            let mut matched = 0;
+            for branch in branches {
+                match fits(root, branch, value, direction, path) {
+                    Ok(names) => {
+                        matched += 1;
+                        known.add(names);
+                    }
+                    Err(failure) => failures.push(failure),
+                }
+            }
+            // What Null Code reads holds only what it reads, which may fit several branches; whether a branch lets
+            // what it reads be absent or null is what `read_check` asks.
+            if union == "oneOf" && direction == Direction::Written && matched > 1 {
+                return Err(format!("{path}: matches {matched} branches of a oneOf, which must match one alone"));
+            }
+            if matched == 0 {
+                // The branch whose tag the value carries says best why it does not match.
+                let tagged = branches.iter().zip(&failures).find(|(branch, _)| {
+                    ["type", "method"].iter().any(|tag| {
+                        let named = branch.pointer(&format!("/properties/{tag}/enum/0"));
+                        named.is_some() && named == value.get(*tag)
+                    })
+                });
+                return Err(match tagged {
+                    Some((_, failure)) => failure.clone(),
+                    None => {
+                        format!("{path}: matches none of the {} branches the schema has: {failures:?}", failures.len())
+                    }
+                });
+            }
+        }
+        if let Some(allowed) = schema.get("enum").and_then(Value::as_array)
+            && !allowed.contains(value)
+        {
+            return Err(format!("{path}: {value} is not one of {allowed:?}"));
+        }
+        if let Some(constant) = schema.get("const")
+            && constant != value
+        {
+            return Err(format!("{path}: {value} is not {constant}"));
+        }
+        if let Some(types) = schema.get("type") {
+            let types: Vec<&str> = match types {
+                Value::String(one) => vec![one],
+                types => types.as_array().unwrap().iter().map(|one| one.as_str().unwrap()).collect(),
+            };
+            let is = |kind: &str| match kind {
+                "null" => value.is_null(),
+                "boolean" => value.is_boolean(),
+                "integer" => value.is_i64() || value.is_u64(),
+                "number" => value.is_number(),
+                "string" => value.is_string(),
+                "array" => value.is_array(),
+                "object" => value.is_object(),
+                other => panic!("the schema has a type {other} the check does not know"),
+            };
+            if !types.iter().any(|kind| is(kind)) {
+                return Err(format!("{path}: {value} is not of type {types:?}"));
+            }
+        }
+        if let Value::Object(members) = value {
+            let properties = schema.get("properties").and_then(Value::as_object);
+            let others = schema.get("additionalProperties");
+            if let Some(properties) = properties {
+                known.add(Known::Named(properties.keys().map(String::as_str).collect()));
+            }
+            if others.is_some() {
+                known.add(Known::Any);
+            }
+            for (name, member) in members {
+                let inner = format!("{path}.{name}");
+                match (properties.and_then(|properties| properties.get(name)), others) {
+                    (Some(property), _) => check(root, property, member, direction, &inner)?,
+                    (None, Some(others)) => check(root, others, member, direction, &inner)?,
+                    (None, None) => {}
+                }
+            }
+            for required in schema.get("required").and_then(Value::as_array).into_iter().flatten() {
+                let required = required.as_str().unwrap();
+                let asked = match direction {
+                    Direction::Written => true,
+                    Direction::Read(focus) => focus == Some(format!("{path}.{required}").as_str()),
+                };
+                if asked && !members.contains_key(required) {
+                    return Err(format!("{path}: the schema requires {required}, which is not there"));
+                }
+            }
+        }
+        if let (Value::Array(values), Some(items)) = (value, schema.get("items")) {
+            for (index, item) in values.iter().enumerate() {
+                check(root, items, item, direction, &format!("{path}[{index}]"))?;
+            }
+        }
+        Ok(known)
+    }
+
+    /// Checks `value` against the definition `name` of the schema `root`, collecting the failure in `failures`.
+    fn holds(root: &Value, failures: &mut Vec<String>, name: &str, value: &Value, direction: Direction) {
+        let Some(definition) = root.pointer(&format!("/definitions/{name}")) else {
+            failures.push(format!("{name} is not in the schema; add it to examples/codex-schema.rs"));
+            return;
+        };
+        if let Err(failure) = check(root, definition, value, direction, name) {
+            failures.push(failure);
+        }
+    }
+
+    fn value(serializable: impl Serialize) -> Value {
+        serde_json::to_value(serializable).unwrap()
+    }
+
+    /// Every message Null Code writes, as it writes it.
+    fn written() -> Vec<(&'static str, Value)> {
+        let thread = || "thread".to_owned();
+        let policy = AskForApproval::Untrusted;
+        let requests = [
+            ClientRequest::Initialize(InitializeParams {
+                client_info: ClientInfo { name: "nullcode".to_owned(), version: "0.1.0".to_owned() },
+            }),
+            ClientRequest::AccountRead(AccountReadParams { refresh_token: false }),
+            ClientRequest::ThreadStart(ThreadStartParams { cwd: "/work".to_owned(), approval_policy: policy }),
+            ClientRequest::ThreadResume(ThreadResumeParams {
+                thread_id: thread(),
+                approval_policy: policy,
+                exclude_turns: true,
+            }),
+            ClientRequest::TurnStart(TurnStartParams {
+                thread_id: thread(),
+                input: vec![UserInput::Text { text: "Hello".to_owned() }],
+            }),
+            ClientRequest::TurnInterrupt(TurnInterruptParams { thread_id: thread(), turn_id: "turn".to_owned() }),
+        ];
+        let mut written: Vec<_> = requests.into_iter().map(|one| ("ClientRequest", request(7, one))).collect();
+        written.push(("ClientNotification", initialized()));
+        for decision in [Decision::Accept, Decision::Decline] {
+            let response = value(DecisionResponse { decision });
+            written.push(("CommandExecutionRequestApprovalResponse", response.clone()));
+            written.push(("FileChangeRequestApprovalResponse", response));
+        }
+        for asked in [json!({"fileSystem": {"write": ["/work/out"]}, "network": {"enabled": true}}), json!({})] {
+            let response = value(PermissionsResponse { permissions: &asked, scope: Scope::Turn });
+            written.push(("PermissionsRequestApprovalResponse", response));
+        }
+        for id in [RequestId::Number(3), RequestId::Text("three".to_owned())] {
+            let answered = answer(&id, &DecisionResponse { decision: Decision::Accept });
+            assert_eq!(answered["id"], value(&id));
+            written.push(("JSONRPCError", refusal(&id, METHOD_NOT_FOUND, "Null Code does not answer this.")));
+        }
+        written
+    }
+
+    /// How Null Code reads a line of a message: what it read, written again as the test-only `Serialize` writes it,
+    /// or why it could not.
+    type Reader = fn(&str) -> Result<Value, String>;
+
+    /// A line read as Null Code reads what Codex writes, through [`Incoming::read`] and then whole: what it read,
+    /// with the ids that say whose it is put back where Codex gave them; or why it could not, as it cannot when the
+    /// line does not say whose it is, which Null Code passes over as not this turn's.
+    fn incoming(line: &str) -> Result<Value, String> {
+        let (read, about, place) = match Incoming::read(line) {
+            Ok(Incoming::Request { id, kind, message }) => {
+                let mut read = value(kind.read(&message).map_err(|error| error.to_string())?);
+                read["id"] = value(id);
+                (read, message.about, Place::TurnId)
+            }
+            Ok(Incoming::Notification { kind, message }) => {
+                (value(kind.read(&message).map_err(|error| error.to_string())?), message.about, kind.place())
+            }
+            Ok(other) => return Err(format!("read as {other:?}")),
+            Err(error) => return Err(error.to_string()),
+        };
+        let conversation = about.conversation.ok_or("it does not say its conversation")?;
+        let turn = match place {
+            Place::Conversation => None,
+            _ => Some(about.turn.ok_or("it does not say its turn")?),
+        };
+        Ok(with_ids(read, &conversation, turn.as_deref(), place))
+    }
+
+    /// `line`, a request or notification without Codex's ids for the conversation and turn it is of, with them, at
+    /// `place`.
+    fn with_ids(mut line: Value, conversation: &str, turn: Option<&str>, place: Place) -> Value {
+        let params = &mut line["params"];
+        params["threadId"] = json!(conversation);
+        match (place, turn) {
+            (Place::TurnId, Some(turn)) => params["turnId"] = json!(turn),
+            (Place::Turn, Some(turn)) => params["turn"]["id"] = json!(turn),
+            _ => {}
+        }
+        line
+    }
+
+    /// `line`, a notification Null Code reads written without its ids, with them, as of the turn "turn" of the
+    /// conversation "thread".
+    fn told(line: Value) -> Value {
+        let place = Telling::of(line["method"].as_str().unwrap()).unwrap().place();
+        with_ids(line, "thread", Some("turn"), place)
+    }
+
+    /// A line read as Null Code reads an answer, or a part of a message, of the type `T`.
+    fn typed<T: DeserializeOwned + Serialize>(line: &str) -> Result<Value, String> {
+        serde_json::from_str::<T>(line).map(value).map_err(|error| error.to_string())
+    }
+
+    /// Every member within `value`, at `path` as `check` names it and `pointer` points to it: the pointer to the
+    /// object that holds it, its name, and its path.
+    fn members(value: &Value, pointer: &str, path: &str, found: &mut Vec<(String, String, String)>) {
+        match value {
+            Value::Object(members) => {
+                for (name, member) in members {
+                    let inner = format!("{pointer}/{}", name.replace('~', "~0").replace('/', "~1"));
+                    found.push((pointer.to_owned(), name.clone(), format!("{path}.{name}")));
+                    self::members(member, &inner, &format!("{path}.{name}"), found);
+                }
+            }
+            Value::Array(values) => {
+                for (index, item) in values.iter().enumerate() {
+                    self::members(item, &format!("{pointer}/{index}"), &format!("{path}[{index}]"), found);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Checks `line`, a message of the definition `name` that Null Code reads with `reader`, against `root`: that the
+    /// schema has every member of it, that the real reader reads it back as it was written, and that wherever the
+    /// schema lets one of its members be absent or null, Null Code still reads the message.
+    fn read_check(root: &Value, failures: &mut Vec<String>, name: &str, line: &Value, reader: Reader) {
+        holds(root, failures, name, line, Direction::Read(None));
+        match reader(&line.to_string()) {
+            Ok(read) if read == *line => {}
+            Ok(read) => failures.push(format!("{name}: {line} reads back as {read}")),
+            Err(why) => failures.push(format!("{name}: {line} cannot be read: {why}")),
+        }
+        let Some(definition) = root.pointer(&format!("/definitions/{name}")) else { return };
+        let mut found = Vec::new();
+        members(line, "", name, &mut found);
+        for (holder, member, path) in found {
+            let mut absent = line.clone();
+            absent.pointer_mut(&holder).and_then(Value::as_object_mut).unwrap().remove(&member);
+            let mut null = line.clone();
+            null.pointer_mut(&holder).and_then(Value::as_object_mut).unwrap()[&member] = Value::Null;
+            for (mutant, how) in [(absent, "absent"), (null, "null")] {
+                let allowed = check(root, definition, &mutant, Direction::Read(Some(&path)), name).is_ok();
+                if allowed && let Err(why) = reader(&mutant.to_string()) {
+                    failures
+                        .push(format!("{path}: the schema lets it be {how}, and Null Code cannot read it so: {why}"));
+                }
+            }
+        }
+    }
+
+    /// Every message Null Code reads, with every member it reads, of every kind and status it tells apart.
+    fn read() -> Vec<(&'static str, Value, Reader)> {
+        let turn = || "turn".to_owned();
+        let user_agent = "nullcode/0.172.0 (Linux)".to_owned();
+        let mut read: Vec<(&str, Value, Reader)> = vec![
+            ("InitializeResponse", value(InitializeResponse { user_agent }), typed::<InitializeResponse>),
+            (
+                "v2/TurnStartResponse",
+                value(TurnStartResponse { turn: TurnRef { id: turn() } }),
+                typed::<TurnStartResponse>,
+            ),
+        ];
+        let chatgpt = Account::Chatgpt { _email: Some("user@example.com".to_owned()), _plan_type: "plus".to_owned() };
+        for account in [Account::ApiKey, chatgpt, Account::AmazonBedrock, Account::Gcp] {
+            let answer = AccountResponse { account: Some(account), requires_openai_auth: true };
+            read.push(("v2/GetAccountResponse", value(answer), typed::<AccountResponse>));
+        }
+        for name in ["v2/ThreadStartResponse", "v2/ThreadResumeResponse"] {
+            let response = ThreadResponse { thread: ThreadRef { id: "thread".to_owned() } };
+            read.push((name, value(response), typed::<ThreadResponse>));
+        }
+        let (reason, some) = (|| Some("Codex's reason".to_owned()), |text: &str| Some(text.to_owned()));
+        let protocols =
+            [NetworkProtocol::Http, NetworkProtocol::Https, NetworkProtocol::Socks5Tcp, NetworkProtocol::Socks5Udp];
+        let mut requests: Vec<_> = protocols
+            .into_iter()
+            .zip([CommandKind::Command, CommandKind::WriteStdin].into_iter().cycle())
+            .map(|(protocol, kind)| {
+                let actions = [ActionKind::Read, ActionKind::ListFiles, ActionKind::Search, ActionKind::Unknown]
+                    .map(|kind| AskedAction { kind, command: "ls".to_owned(), others: Others::default() });
+                let context = NetworkContext { host: "crates.io".to_owned(), protocol, others: Others::default() };
+                ServerRequest::Command(CommandApprovalParams {
+                    item_id: "item".to_owned(),
+                    approval_id: some("approval"),
+                    kind,
+                    command: some("ls"),
+                    command_actions: Some(actions.into()),
+                    cwd: some("/work"),
+                    environment_id: some("local"),
+                    network_approval_context: Some(context),
+                    reason: reason(),
+                    others: Others::default(),
+                })
+            })
+            .collect();
+        requests.extend([
+            ServerRequest::FileChange(FileChangeApprovalParams {
+                item_id: "item".to_owned(),
+                grant_root: some("/work"),
+                reason: reason(),
+                others: Others::default(),
+            }),
+            ServerRequest::Permissions(PermissionsApprovalParams {
+                item_id: "item".to_owned(),
+                cwd: some("/work"),
+                environment_id: some("local"),
+                reason: reason(),
+                permissions: json!({"network": {"enabled": true}}),
+                others: Others::default(),
+            }),
+        ]);
+        let path = |path: &str| FileSystemPath::Path { path: path.to_owned() };
+        let special = |value: SpecialPath| FileSystemPath::Special { value };
+        let places = [
+            path("/work/out"),
+            FileSystemPath::GlobPattern { pattern: "**/*.rs".to_owned() },
+            special(SpecialPath::Root),
+            special(SpecialPath::Minimal),
+            special(SpecialPath::ProjectRoots { subpath: some("src") }),
+            special(SpecialPath::Tmpdir),
+            special(SpecialPath::SlashTmp),
+        ];
+        let accesses = [Access::Read, Access::Write, Access::Deny].into_iter().cycle();
+        let entries = accesses.zip(places).map(|(access, path)| FileSystemEntry { access, path }).collect();
+        let profile = PermissionProfile {
+            file_system: Some(FileSystemPermissions {
+                read: Some(vec!["/work".to_owned()]),
+                write: Some(vec!["/work/out".to_owned()]),
+                entries: Some(entries),
+                glob_scan_max_depth: Some(3),
+            }),
+            network: Some(NetworkPermissions { enabled: Some(true) }),
+        };
+        read.push(("v2/RequestPermissionProfile", value(profile), typed::<PermissionProfile>));
+        for request in requests {
+            let mut line = with_ids(value(request), "thread", Some("turn"), Place::TurnId);
+            line["id"] = json!(0);
+            read.push(("ServerRequest", line, incoming));
+        }
+        let mut items = vec![
+            ThreadItem::AgentMessage { id: "item".to_owned(), text: "Hi".to_owned() },
+            ThreadItem::Reasoning { id: "item".to_owned(), summary: vec!["Thinking".to_owned()] },
+            ThreadItem::WebSearch { id: "item".to_owned(), query: "rust".to_owned() },
+            ThreadItem::ImageView { id: "item".to_owned(), path: "/work/a.png".to_owned() },
+        ];
+        let statuses = [ToolStatus::InProgress, ToolStatus::Completed, ToolStatus::Failed, ToolStatus::Declined];
+        for status in statuses {
+            items.push(ThreadItem::CommandExecution {
+                id: "item".to_owned(),
+                command: "/bin/sh -lc ls".to_owned(),
+                command_actions: vec![CommandAction { command: "ls".to_owned() }],
+                status,
+                aggregated_output: Some("a.txt\n".to_owned()),
+            });
+            items.push(ThreadItem::FileChange {
+                id: "item".to_owned(),
+                changes: vec![FileChange { path: "/work/a.txt".to_owned(), diff: "+a\n".to_owned() }],
+                status,
+            });
+        }
+        for status in &statuses[..3] {
+            items.push(ThreadItem::McpToolCall {
+                id: "item".to_owned(),
+                server: "docs".to_owned(),
+                tool: "search".to_owned(),
+                status: *status,
+                result: Some(McpResult { content: vec![json!({"type": "text", "text": "Found"})] }),
+                error: Some(TurnError { message: "Failed".to_owned() }),
+            });
+        }
+        let mut notifications = Vec::new();
+        for item in items {
+            let started = value(Notification::ItemStarted(ItemNotification { item }));
+            let mut completed = started.clone();
+            completed["method"] = json!("item/completed");
+            notifications.extend([started, completed]);
+        }
+        for status in [TurnStatus::Completed, TurnStatus::Interrupted, TurnStatus::Failed, TurnStatus::InProgress] {
+            let error = Some(TurnError { message: "Failed".to_owned() });
+            notifications.push(value(Notification::TurnCompleted(TurnNotification { turn: Turn { status, error } })));
+        }
+        notifications.push(value(Notification::TurnStarted));
+        let (item_id, delta) = (|| "item".to_owned(), || "Hi".to_owned());
+        notifications.extend([
+            value(Notification::AgentMessageDelta(DeltaNotification { item_id: item_id(), delta: delta() })),
+            value(Notification::ReasoningSummaryTextDelta(DeltaNotification { item_id: item_id(), delta: delta() })),
+            value(Notification::ReasoningSummaryPartAdded(SummaryPartNotification {
+                item_id: item_id(),
+                summary_index: 1,
+            })),
+            value(Notification::Error(ErrorNotification {
+                error: TurnError { message: "Failed".to_owned() },
+                will_retry: false,
+            })),
+        ]);
+        for request_id in [RequestId::Number(0), RequestId::Text("zero".to_owned())] {
+            notifications.push(value(Notification::ServerRequestResolved(ResolvedNotification { request_id })));
+        }
+        read.extend(
+            notifications
+                .into_iter()
+                .map(|notification| ("ServerNotification", told(notification), incoming as Reader)),
+        );
+        read
+    }
+
+    /// The types are Codex's own: every message Null Code writes is one the schema describes, whole, and every member
+    /// Null Code reads is one the schema has, of the type it gives, as is every kind and status Null Code tells
+    /// apart.
+    #[test]
+    fn every_message_null_code_speaks_is_held_to_codexs_schema() {
+        let (root, mut failures) = (schema(), Vec::new());
+        for (name, value) in written() {
+            holds(&root, &mut failures, name, &value, Direction::Written);
+        }
+        failures.extend(read_failures(&root));
+        assert!(failures.is_empty(), "the types no longer match Codex's schema:\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn the_checked_in_schema_is_of_the_codex_the_types_name() {
+        let schema: Value = serde_json::from_str(include_str!("schema/schema.json")).unwrap();
+        assert_eq!(
+            schema["codex"], SCHEMA_OF,
+            "bin/codex-schema made schema/schema.json from another Codex; say so in SCHEMA_OF"
+        );
+    }
+
+    /// A check that let anything through would hold nothing, so it is seen to catch a member misspelt, a value of
+    /// the wrong type, an unknown kind, and a required member left out.
+    #[test]
+    fn the_check_catches_what_does_not_match() {
+        let started = |item: Value| json!({"method": "item/started", "params": {"turnId": "turn", "item": item}});
+        let cases = [
+            (
+                "ServerNotification",
+                started(json!({"type": "agentMessage", "id": "a", "txt": "Hi"})),
+                Direction::Read(None),
+                "ServerNotification.params.item.txt: the schema has no such member",
+            ),
+            (
+                "ServerNotification",
+                started(json!({"type": "agentMessage", "id": "a", "text": 7})),
+                Direction::Read(None),
+                "ServerNotification.params.item.text: 7 is not of type",
+            ),
+            (
+                "ServerNotification",
+                started(json!({"type": "dream", "id": "a"})),
+                Direction::Read(None),
+                "matches none of",
+            ),
+            (
+                "ServerNotification",
+                json!({"method": "turn/dreamt", "params": {}}),
+                Direction::Read(None),
+                "matches none of",
+            ),
+            (
+                "ClientRequest",
+                json!({"id": 1, "method": "turn/interrupt", "params": {"threadId": "t"}}),
+                Direction::Written,
+                "ClientRequest.params: the schema requires turnId, which is not there",
+            ),
+            (
+                "CommandExecutionRequestApprovalResponse",
+                json!({"decision": "maybe"}),
+                Direction::Written,
+                "CommandExecutionRequestApprovalResponse.decision: matches none of",
+            ),
+        ];
+        for (name, value, direction, why) in cases {
+            let mut failures = Vec::new();
+            holds(&schema(), &mut failures, name, &value, direction);
+            assert!(matches!(&failures[..], [failure] if failure.contains(why)), "{value}: {failures:?}");
+        }
+    }
+
+    /// The failures of every message Null Code reads, held to `root`.
+    fn read_failures(root: &Value) -> Vec<String> {
+        let mut failures = Vec::new();
+        for (name, line, reader) in read() {
+            read_check(root, &mut failures, name, &line, reader);
+        }
+        failures
+    }
+
+    /// The schema with its `agentMessage` item changed by `change`.
+    fn with_agent_message(change: impl FnOnce(&mut Value, &mut Vec<Value>)) -> Value {
+        let mut root = schema();
+        let branches = root.pointer_mut("/definitions/v2/ThreadItem/oneOf").and_then(Value::as_array_mut).unwrap();
+        let index =
+            branches.iter().position(|branch| branch["properties"]["type"]["enum"][0] == "agentMessage").unwrap();
+        let mut branch = branches[index].clone();
+        let mut added = Vec::new();
+        change(&mut branch, &mut added);
+        branches[index] = branch;
+        branches.extend(added);
+        root
+    }
+
+    /// A schema that lets a member Null Code reads be null, or absent, or that gives a kind of message Null Code reads
+    /// a second shape without it, is one Null Code cannot follow, so the check fails against it.
+    #[test]
+    fn the_check_fails_where_codex_may_leave_out_what_null_code_reads() {
+        let nullable = with_agent_message(|branch, _| branch["properties"]["text"]["type"] = json!(["string", "null"]));
+        let optional = with_agent_message(|branch, _| {
+            branch["required"].as_array_mut().unwrap().retain(|name| name != "text");
+        });
+        let second = with_agent_message(|branch, added| {
+            let mut without = branch.clone();
+            without["properties"].as_object_mut().unwrap().remove("text");
+            without["required"].as_array_mut().unwrap().retain(|name| name != "text");
+            added.push(without);
+        });
+        let missed: Vec<_> = [(nullable, "null"), (optional, "absent"), (second, "absent")]
+            .into_iter()
+            .filter(|(schema, why)| {
+                !read_failures(schema)
+                    .iter()
+                    .any(|failure| failure.contains("params.item.text") && failure.contains(why))
+            })
+            .map(|(_, why)| why)
+            .collect();
+        assert!(missed.is_empty(), "the check let these through: {missed:?}");
+    }
+
+    #[test]
+    fn a_line_reads_as_a_response_a_request_or_a_notification_and_an_unknown_method_as_other() {
+        let response = Incoming::read(r#"{"id":4,"result":{"turn":{"id":"t"}}}"#).unwrap();
+        let failed = Incoming::read(r#"{"id":"x","error":{"code":-32601,"message":"no such method"}}"#).unwrap();
+        let asked = Incoming::read(r#"{"id":0,"method":"item/tool/call","params":{"anything":1}}"#).unwrap();
+        let told = Incoming::read(r#"{"method":"thread/tokenUsage/updated","params":{},"emittedAtMs":1}"#).unwrap();
+
+        let Incoming::Response { id: RequestId::Number(4), outcome: Ok(result) } = response else {
+            panic!("{response:?}")
+        };
+        assert_eq!(result.get(), r#"{"turn":{"id":"t"}}"#);
+        let Incoming::Response { outcome: Err(error), .. } = failed else { panic!("{failed:?}") };
+        assert_eq!(error, RpcError { code: METHOD_NOT_FOUND, message: "no such method".to_owned() });
+        assert!(matches!(asked, Incoming::Unanswered { id: RequestId::Number(0) }));
+        assert!(matches!(told, Incoming::Other));
+        assert!(Incoming::read(r#"{"emittedAtMs":1}"#).is_err());
+        assert!(Incoming::read("Codex says hello").is_err());
+        let changed = Incoming::read(r#"{"method":"item/started","params":{"item":7}}"#).unwrap();
+        let Incoming::Notification { kind, message } = changed else { panic!("{changed:?}") };
+        assert!(kind.read(&message).is_err());
+    }
+
+    /// Whose a message is is read by itself, and leniently, so that it is known even when nothing else in the
+    /// message can be read; an id that is not text is no id.
+    #[test]
+    fn whose_a_message_is_is_read_whatever_else_it_holds() {
+        let about = |line: &str| match Incoming::read(line).unwrap() {
+            Incoming::Notification { message, .. } | Incoming::Request { message, .. } => message.about,
+            other => panic!("{other:?}"),
+        };
+        let ids = |conversation: Option<&str>, turn: Option<&str>| About {
+            conversation: conversation.map(str::to_owned),
+            turn: turn.map(str::to_owned),
+        };
+
+        for delta in ["7", "1e9999", r#""a","delta":"b""#, r#"{"deep":[[[[[[[[]]]]]]]]}"#] {
+            let line = format!(
+                r#"{{"method":"item/agentMessage/delta","params":{{"threadId":"t","turnId":"u","itemId":"i","delta":{delta}}}}}"#
+            );
+            assert_eq!(about(&line), ids(Some("t"), Some("u")), "{line}");
+        }
+        let ended = r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"u","status":7}}}"#;
+        assert_eq!(about(ended), ids(Some("t"), Some("u")));
+        let asked = r#"{"id":0,"method":"item/fileChange/requestApproval","params":{"threadId":"t","turnId":"u"}}"#;
+        assert_eq!(about(asked), ids(Some("t"), Some("u")));
+        let resolved = r#"{"method":"serverRequest/resolved","params":{"threadId":"t","turnId":"u","requestId":0}}"#;
+        assert_eq!(about(resolved), ids(Some("t"), None));
+        let numbered = r#"{"method":"item/started","params":{"threadId":7,"turnId":["u"]}}"#;
+        assert_eq!(about(numbered), ids(None, None));
+        assert_eq!(about(r#"{"method":"item/started","params":"t"}"#), ids(None, None));
+        assert_eq!(about(r#"{"method":"item/started"}"#), ids(None, None));
+    }
+
+    #[test]
+    fn the_version_of_codex_is_read_from_its_user_agent() {
+        let version = |agent: &str| InitializeResponse { user_agent: agent.to_owned() }.version().map(str::to_owned);
+
+        assert_eq!(version("nullcode/0.172.0 (Arch Linux; x86_64) ghostty"), Some("0.172.0".to_owned()));
+        assert_eq!(version("nullcode"), None);
+        assert_eq!(version("nullcode/ (x)"), None);
+    }
+}

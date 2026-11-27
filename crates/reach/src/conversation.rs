@@ -1,12 +1,13 @@
-//! The check: a conversation through the interface with the daemon's built-in test agent, in a thread started in a
-//! new worktree of a repository, every program in it observed, the git the daemon starts among them, and everything
-//! they reached judged.
+//! The check: a conversation through the interface with the daemon's built-in test agent, and, where the Agent SDK is
+//! installed, another with Claude, through its adapter and the SDK, with a stand-in for `claude`; every program in
+//! them observed, and everything they reached judged, each conversation's by the rules of what it runs.
 
 use crate::terminal::Terminal;
-use nullcode_protocol::{Hello, ItemKind, ItemState, Thread, ThreadEvent, ThreadId, decode};
-use nullcode_reach::{Address, Allowed, Observation, Observed, Opened, Places, Reach};
+use nullcode_protocol::{Answer, Hello, ItemKind, ItemState, Thread, ThreadEvent, ThreadId, decode};
+use nullcode_reach::stand_in::{CALL_A_TOOL, RAN, REFUSED, RESUMED, STOPPED, WAIT as WAIT_TO_BE_INTERRUPTED, WAITING};
+use nullcode_reach::{Address, Allowed, ClaudeAdapter, Observation, Observed, Opened, Places, Reach, Reached, SDK};
 use std::cell::RefCell;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -36,18 +37,17 @@ enum Expected {
     Bind(PathBuf),
     Connect(PathBuf),
     Open(PathBuf),
-    Exec(PathBuf),
+    /// Start the program by this name.
+    Start(PathBuf),
 }
 
 impl Expected {
-    fn seen_in(&self, reaches: &[Reach]) -> bool {
-        reaches.iter().any(|reach| match (self, reach) {
-            (Self::Bind(socket), Reach::Address { call: "bind", address: Address::Unix(path) })
-            | (Self::Connect(socket), Reach::Address { call: "connect", address: Address::Unix(path) }) => {
-                path.written == *socket
-            }
+    fn seen_in(&self, reaches: &[Reached]) -> bool {
+        reaches.iter().any(|reached| match (self, &reached.reach) {
+            (Self::Bind(name), Reach::Address { call: "bind", address: Address::Unix(path) })
+            | (Self::Connect(name), Reach::Address { call: "connect", address: Address::Unix(path) })
+            | (Self::Start(name), Reach::Exec { path }) => path.written == *name,
             (Self::Open(file), Reach::Open { opened: Opened::File(opened), .. }) => opened == file,
-            (Self::Exec(program), Reach::Exec { path }) => path.written == *program,
             _ => false,
         })
     }
@@ -59,7 +59,7 @@ impl fmt::Display for Expected {
             Self::Bind(socket) => write!(formatter, "bind its socket at {}", socket.display()),
             Self::Connect(socket) => write!(formatter, "connect to the socket at {}", socket.display()),
             Self::Open(file) => write!(formatter, "open {}", file.display()),
-            Self::Exec(program) => write!(formatter, "start {}", program.display()),
+            Self::Start(program) => write!(formatter, "start {}", program.display()),
         }
     }
 }
@@ -69,7 +69,7 @@ fn missing(run: &Run) -> Vec<&Expected> {
     run.expected.iter().filter(|expected| !expected.seen_in(&run.observation.reaches)).collect()
 }
 
-pub fn check(daemon: &Path, interface: &Path) -> ExitCode {
+pub fn check(daemon: &Path, interface: &Path, stand_in: &Path) -> ExitCode {
     let scratch = match Scratch::new() {
         Ok(scratch) => scratch,
         Err(error) => return failed(format!("cannot make a directory to run in: {error}")),
@@ -78,43 +78,67 @@ pub fn check(daemon: &Path, interface: &Path) -> ExitCode {
         Ok(places) => places,
         Err(error) => return failed(error),
     };
-    let allowed = match Allowed::new(&places) {
-        Ok(allowed) => allowed,
-        Err(error) => return failed(format!("cannot work out what the programs are allowed: {error}")),
+    let claude = match Claude::installed(&scratch, &places, stand_in) {
+        Ok(claude) => claude,
+        Err(error) => return failed(error),
     };
+    let with_the_test_agent = match allowed(&places, None) {
+        Ok(allowed) => allowed,
+        Err(error) => return failed(error),
+    };
+    let with_claude = match claude.as_ref().map(|claude| allowed(&places, Some(claude))).transpose() {
+        Ok(allowed) => allowed,
+        Err(error) => return failed(error),
+    };
+    let log = scratch.0.join("daemon.log");
     let runs = RefCell::new(Vec::new());
-    let conversation = converse(&places, &scratch.0.join("daemon.log"), &runs);
-    let runs = runs.into_inner();
+    let mut conversation = converse_with_the_test_agent(&places, &log, &runs);
+    let mut conversations = vec![(&with_the_test_agent, runs.into_inner())];
+    if let (Ok(others), Some(claude), Some(with_claude)) = (&conversation, &claude, &with_claude) {
+        let runs = RefCell::new(Vec::new());
+        conversation = converse_with_claude(&places, claude, others, &log, &runs).map(|()| others.clone());
+        conversations.push((with_claude, runs.into_inner()));
+    }
 
-    println!(
-        "nullcode-reach: what each program reached in a conversation with the test agent, in the order first reached:"
-    );
+    println!("nullcode-reach: what each program reached in the conversations, in the order first reached:");
     let mut breaches = Vec::new();
     let mut unseen = Vec::new();
-    for run in &runs {
-        println!("  {}", run.name);
-        if let Some(call) = &run.observation.ended_at {
-            println!("    ended by the observer, before the kernel ran it, at: {call}");
-        }
-        let mut seen = Vec::new();
-        for reach in &run.observation.reaches {
-            if !seen.contains(&reach) {
-                seen.push(reach);
-                println!("    {reach}");
+    for (allowed, runs) in &conversations {
+        for run in runs {
+            println!("  {}", run.name);
+            if let Some(Reached { by, reach }) = &run.observation.ended_at {
+                println!(
+                    "    ended by the observer, before the kernel ran it, at: {}: {reach}",
+                    program(by.as_deref())
+                );
             }
-        }
-        breaches.extend(allowed.breaches(&run.observation.reaches).into_iter().map(|breach| (run.name, breach)));
-        // What a conversation that did not happen did not do proves nothing.
-        if conversation.is_ok() {
-            unseen.extend(missing(run).into_iter().map(|expected| (run.name, expected)));
+            for (by, reaches) in by_program(&run.observation.reaches) {
+                println!("    {}", program(by));
+                for reach in reaches {
+                    println!("      {reach}");
+                }
+            }
+            breaches.extend(allowed.breaches(&run.observation.reaches).into_iter().map(|breach| (run.name, breach)));
+            // What a conversation that did not happen did not do proves nothing.
+            if conversation.is_ok() {
+                unseen.extend(missing(run).into_iter().map(|expected| (run.name, expected)));
+            }
         }
     }
     if let Err(error) = &conversation {
-        let log = std::fs::read_to_string(scratch.0.join("daemon.log")).unwrap_or_default();
+        let log = std::fs::read_to_string(&log).unwrap_or_default();
         eprintln!("nullcode-reach: FAILED: the conversation failed: {error}\nthe daemon's log:\n{log}");
     }
     if conversation.is_ok() && breaches.is_empty() && unseen.is_empty() {
         println!("nullcode-reach: every system call made, every path named, and every address reached is allowed");
+        if claude.is_none() {
+            println!(
+                "nullcode-reach: NOT OBSERVED: what Claude's adapter reaches, since the Agent SDK is not installed \
+                 in {}; `(cd adapters/claude && npm ci)` installs it",
+                adapter_directory().display()
+            );
+            return ExitCode::from(3);
+        }
         return ExitCode::SUCCESS;
     }
     if !unseen.is_empty() {
@@ -126,11 +150,50 @@ pub fn check(daemon: &Path, interface: &Path) -> ExitCode {
     if !breaches.is_empty() {
         eprintln!("nullcode-reach: FAILED: the programs reached what they are not allowed to:");
         for (name, breach) in breaches {
-            eprintln!("  {name}: {breach}");
+            eprintln!("  {name}: {}: {breach}", program(breach.by.as_deref()));
         }
-        eprintln!("The rules are in crates/reach/src/allowed.rs, and the call table in crates/reach/src/calls.rs.");
+        eprintln!(
+            "The rules are in crates/reach/src/allowed.rs, those of Claude's adapter in crates/reach/src/adapter.rs, \
+             and the call table in crates/reach/src/calls.rs."
+        );
     }
     ExitCode::FAILURE
+}
+
+/// What the programs of a conversation may reach: every program's rules, and the rules of each program the
+/// conversation runs besides the daemon and the interface, and of what the daemon does to run it: Claude's adapter,
+/// in the conversation with `claude`. Neither conversation is judged by rules only the other needs.
+fn allowed(places: &Places, claude: Option<&Claude>) -> Result<Allowed, String> {
+    let allowed = Allowed::new(places);
+    let allowed = match claude {
+        Some(claude) => allowed.and_then(|allowed| allowed.with_adapter(&claude.adapter)),
+        None => allowed,
+    };
+    allowed.map_err(|error| format!("cannot work out what the programs are allowed: {error}"))
+}
+
+/// Each program that made any of `reaches`, and what it reached, each once, in the order first reached.
+fn by_program(reaches: &[Reached]) -> Vec<(Option<&Path>, Vec<&Reach>)> {
+    let mut programs: Vec<(Option<&Path>, Vec<&Reach>)> = Vec::new();
+    for Reached { by, reach } in reaches {
+        let by = by.as_deref();
+        let at = match programs.iter().position(|(program, _)| *program == by) {
+            Some(at) => at,
+            None => {
+                programs.push((by, Vec::new()));
+                programs.len() - 1
+            }
+        };
+        if !programs[at].1.contains(&reach) {
+            programs[at].1.push(reach);
+        }
+    }
+    programs
+}
+
+/// How the report names the program `by`.
+fn program(by: Option<&Path>) -> String {
+    by.map_or_else(|| "a program the observer could not name".to_owned(), |by| by.display().to_string())
 }
 
 fn failed(error: String) -> ExitCode {
@@ -157,9 +220,6 @@ fn places(scratch: &Scratch, daemon: &Path, interface: &Path) -> Result<Places, 
     let canonical = |path: &Path| std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()));
     let folder = scratch.0.join("folder");
     std::fs::create_dir(&folder).map_err(|error| format!("cannot make the thread's folder: {error}"))?;
-    repository(&folder)?;
-    let git = found_on_path("git").ok_or("git is not on PATH, and the daemon runs it")?;
-    let exec_path = git_exec_path(&git)?;
     let run = scratch.0.join("run");
     std::fs::DirBuilder::new()
         .mode(0o700)
@@ -173,69 +233,19 @@ fn places(scratch: &Scratch, daemon: &Path, interface: &Path) -> Result<Places, 
         socket,
         folder,
         programs: vec![canonical(daemon)?, canonical(interface)?],
-        started: vec![git.clone(), exec_path.join("git")],
     })
 }
 
-/// Makes `folder` a Git repository on `main` with one commit, as a project is, by the `git` on `PATH`, unobserved,
-/// with no settings but its own.
-fn repository(folder: &Path) -> Result<(), String> {
-    let git = |args: &[&str]| {
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(folder)
-            .args(args)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|error| format!("cannot run git to make the thread's repository: {error}"))?;
-        match status.success() {
-            true => Ok(()),
-            false => Err(format!("git {} ended with {status}, making the thread's repository", args.join(" "))),
-        }
-    };
-    git(&["init", "--quiet", "--initial-branch=main"])?;
-    git(&["config", "user.name", "Null Code"])?;
-    git(&["config", "user.email", "check@nullcode.invalid"])?;
-    std::fs::write(folder.join("README.md"), "A project.\n").map_err(|error| format!("cannot write: {error}"))?;
-    git(&["add", "README.md"])?;
-    git(&["commit", "--quiet", "--message", "Begin"])
-}
-
-/// Where `git` keeps the programs it starts itself, its own among them, which it finds there first.
-fn git_exec_path(git: &Path) -> Result<PathBuf, String> {
-    let output = Command::new(git)
-        .arg("--exec-path")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("cannot ask git where its programs are: {error}"))?;
-    let path = String::from_utf8(output.stdout).map_err(|_| "git's programs are at a path that is not UTF-8")?;
-    match output.status.success() {
-        true => Ok(PathBuf::from(path.trim_end())),
-        false => Err(format!("git --exec-path ended with {}", output.status)),
-    }
-}
-
-/// The first `name` in a directory of `PATH`, as a program started by that name is found.
-fn found_on_path(name: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|directory| directory.join(name)).find(|program| {
-        program.metadata().is_ok_and(|found| found.is_file() && found.permissions().mode() & 0o111 != 0)
-    })
-}
-
-/// Holds the conversation, recording each program's run in `runs` as it ends, or, if the conversation fails, once it
-/// has been ended, so that what each reached is judged either way.
-fn converse(places: &Places, log: &Path, runs: &RefCell<Vec<Run>>) -> Result<(), String> {
+/// Holds the conversation with the daemon's built-in test agent, recording each program's run in `runs` as it ends,
+/// or, if the conversation fails, once it has been ended, so that what each reached is judged either way. It starts a
+/// thread, sends a message, and waits for the turn that answers it to end; then starts the daemon again and opens the
+/// thread, which the daemon reads back. Its result is the thread's id.
+fn converse_with_the_test_agent(places: &Places, log: &Path, runs: &RefCell<Vec<Run>>) -> Result<String, String> {
     let [daemon, interface] = places.programs.as_slice() else { unreachable!("the places name both programs") };
     let reply_ends = nullcoded::REPLY.split_whitespace().last().expect("the reply has words");
     let connects = || vec![Expected::Connect(places.socket.clone())];
 
-    let first = Running::new("nullcoded, first run", start_daemon(places, daemon, log)?, runs);
+    let first = Running::new("nullcoded, first run", start_daemon(places, daemon, None, log)?, runs);
     first.until_it_answers(&places.socket)?;
     let (starting, mut terminal) =
         start_interface(places, interface, &["--agent".as_ref(), "test".as_ref(), places.folder.as_os_str()])?;
@@ -243,33 +253,24 @@ fn converse(places: &Places, log: &Path, runs: &RefCell<Vec<Run>>) -> Result<(),
     // The bar names the folder of the new thread, and says it is idle after it, once the interface has connected.
     terminal.wait_for(&places.folder.to_string_lossy(), WAIT)?;
     terminal.wait_for("idle", WAIT)?;
-    // The thread starts in a new worktree, on a branch the daemon names: enter leaves the branch empty.
-    terminal.type_keys(CONTROL_G).map_err(|error| format!("cannot type into the interface: {error}"))?;
-    terminal.wait_for("worktree on branch", WAIT)?;
-    terminal.type_keys(format!("\r{MESSAGE}\r").as_bytes()).map_err(|error| format!("cannot type: {error}"))?;
+    let file = ThreadFile::new(&places.state, &[]);
+    send(&mut terminal, MESSAGE)?;
     terminal.wait_for(reply_ends, WAIT)?;
+    file.wait_until("the end of its turn", |thread| turns_ended(thread) == 1)?;
     terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
     starting.finish(connects())?;
     first.signal(libc::SIGTERM)?;
-    let (thread, file) = stored_thread(&places.state)?;
-    let git = places.started.clone().into_iter().map(Expected::Exec);
-    let made =
-        vec![Expected::Bind(places.socket.clone()), Expected::Open(file.clone())].into_iter().chain(git).collect();
-    first.finish(made)?;
-    recorded(&file)?;
-    let worktree = places.state.join("worktrees/folder").join(BRANCH);
-    if !worktree.join("README.md").is_file() {
-        return Err(format!("the thread's worktree is not at {}, with the repository's commit", worktree.display()));
-    }
-    let keeps = || vec![Expected::Bind(places.socket.clone()), Expected::Open(file.clone())];
+    let (thread, kept) = file.found()?;
+    let keeps = || vec![Expected::Bind(places.socket.clone()), Expected::Open(kept.clone())];
+    first.finish(keeps())?;
+    let exchange = [Turn { message: MESSAGE, items: vec![said(nullcoded::REPLY)] }];
+    file.holds(&exchange)?;
 
-    let second = Running::new("nullcoded, second run", start_daemon(places, daemon, log)?, runs);
+    let second = Running::new("nullcoded, second run", start_daemon(places, daemon, None, log)?, runs);
     second.until_it_answers(&places.socket)?;
     let (opening, mut terminal) = start_interface(places, interface, &["--thread".as_ref(), thread.as_ref()])?;
     let opening = Running::new("nullcode, opening the thread again", opening, runs);
-    // The bar names the worktree's branch, then each word of the reply, in order, as the interface draws it from the
-    // thread the daemon read back.
-    terminal.wait_for(&format!("worktree {BRANCH}"), WAIT)?;
+    // Each word of the reply, in order, as the interface draws it from the thread the daemon read back.
     for word in drawn_words(nullcoded::REPLY) {
         terminal.wait_for(&word, WAIT)?;
     }
@@ -277,7 +278,201 @@ fn converse(places: &Places, log: &Path, runs: &RefCell<Vec<Run>>) -> Result<(),
     opening.finish(connects())?;
     second.signal(libc::SIGTERM)?;
     second.finish(keeps())?;
-    Ok(())
+    Ok(thread)
+}
+
+/// Holds a conversation with Claude, in a thread of its own beside `others`, through `claude`'s adapter and the SDK,
+/// with the stand-in for `claude`, in which each turn takes a path the daemon takes with Claude: a tool call the user
+/// allows, one the user denies, and a turn the user interrupts. Then the daemon is started again, and a message sent
+/// in the thread is answered by a new adapter in the session it resumes.
+fn converse_with_claude(
+    places: &Places,
+    claude: &Claude,
+    others: &str,
+    log: &Path,
+    runs: &RefCell<Vec<Run>>,
+) -> Result<(), String> {
+    let [daemon, interface] = places.programs.as_slice() else { unreachable!("the places name both programs") };
+    let connects = || vec![Expected::Connect(places.socket.clone())];
+
+    let started = Running::new("nullcoded, with Claude", start_daemon(places, daemon, Some(&claude.path), log)?, runs);
+    started.until_it_answers(&places.socket)?;
+    let (starting, mut terminal) =
+        start_interface(places, interface, &["--agent".as_ref(), "claude".as_ref(), places.folder.as_os_str()])?;
+    let starting =
+        Running::new("nullcode, holding turns with Claude: answered, denied, and interrupted", starting, runs);
+    terminal.wait_for(&places.folder.to_string_lossy(), WAIT)?;
+    terminal.wait_for("idle", WAIT)?;
+    let file = ThreadFile::new(&places.state, &[others]);
+    for (turn, answer) in [(1, CONTROL_Y), (2, CONTROL_N)] {
+        send(&mut terminal, CALL_A_TOOL)?;
+        file.wait_until("a request for permission", |thread| answered(thread) == turn - 1 && asks(thread))?;
+        file.answer(&mut terminal, answer, |thread| answered(thread) == turn)?;
+        file.wait_until("the end of its turn", |thread| turns_ended(thread) == turn)?;
+    }
+    send(&mut terminal, WAIT_TO_BE_INTERRUPTED)?;
+    let began = |thread: &Thread| thread.items.iter().any(|item| item.text == WAITING);
+    file.wait_until("the stand-in's reply begun", |thread| turns_ended(thread) == 2 && began(thread))?;
+    file.press_until(&mut terminal, ESCAPE, "the end of its turn, interrupted", |thread| turns_ended(thread) == 3)?;
+    terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    starting.finish(connects())?;
+    started.signal(libc::SIGTERM)?;
+    let (thread, kept) = file.found()?;
+    let adapter = || {
+        vec![
+            Expected::Start(claude.adapter.node.clone()),
+            Expected::Open(claude.sdk.clone()),
+            Expected::Start(claude.adapter.claude.clone()),
+            Expected::Open(kept.clone()),
+        ]
+    };
+    started.finish(adapter())?;
+
+    let resumed = Running::new(
+        "nullcoded, with Claude, second run",
+        start_daemon(places, daemon, Some(&claude.path), log)?,
+        runs,
+    );
+    resumed.until_it_answers(&places.socket)?;
+    let (opening, mut terminal) = start_interface(places, interface, &["--thread".as_ref(), thread.as_ref()])?;
+    let opening = Running::new("nullcode, opening the thread on Claude again and sending a message", opening, runs);
+    terminal.wait_for("idle", WAIT)?;
+    send(&mut terminal, MESSAGE)?;
+    file.wait_until("the end of its turn", |thread| turns_ended(thread) == 4)?;
+    terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    opening.finish(connects())?;
+    resumed.signal(libc::SIGTERM)?;
+    resumed.finish(adapter())?;
+    file.holds(&[
+        Turn { message: CALL_A_TOOL, items: vec![called(ItemState::Complete), asked(Answer::Allow), said(RAN)] },
+        Turn { message: CALL_A_TOOL, items: vec![called(ItemState::Failed), asked(Answer::Deny), said(REFUSED)] },
+        // The stand-in says it stopped only once the SDK's request to stop reaches it, which an interrupt the daemon
+        // gave up waiting on never does.
+        Turn { message: WAIT_TO_BE_INTERRUPTED, items: vec![said(WAITING), said(STOPPED), interrupted()] },
+        Turn { message: MESSAGE, items: vec![said(RESUMED)] },
+    ])
+}
+
+/// What the interface quits on, and the keys that allow a request, deny it, and interrupt a turn.
+const CONTROL_C: &[u8] = b"\x03";
+const CONTROL_Y: &[u8] = b"\x19";
+const CONTROL_N: &[u8] = b"\x0e";
+const ESCAPE: &[u8] = b"\x1b";
+
+/// Types `message` into the interface's message box, and sends it.
+fn send(terminal: &mut Terminal, message: &str) -> Result<(), String> {
+    terminal.type_keys(format!("{message}\r").as_bytes()).map_err(|error| format!("cannot type: {error}"))
+}
+
+/// How many turns of `thread` have ended: each a message opened, but the one that runs.
+fn turns_ended(thread: &Thread) -> usize {
+    let opened = thread.items.iter().filter(|item| item.kind == ItemKind::UserMessage).count();
+    opened.saturating_sub(usize::from(thread.running_turn.is_some()))
+}
+
+/// Whether a request for permission in `thread` asks, unanswered.
+fn asks(thread: &Thread) -> bool {
+    thread
+        .items
+        .iter()
+        .any(|item| item.state == ItemState::Open && item.request.is_some_and(|asked| asked.answer.is_none()))
+}
+
+/// How many requests for permission in `thread` the user has answered.
+fn answered(thread: &Thread) -> usize {
+    thread.items.iter().filter(|item| item.request.is_some_and(|asked| asked.answer.is_some())).count()
+}
+
+/// The conversation with Claude, where the Agent SDK is installed at the version its lockfile pins.
+struct Claude {
+    adapter: ClaudeAdapter,
+    /// The `PATH` the daemon runs with, on which `node` and `claude` are found first where the check put them.
+    path: OsString,
+    /// The SDK's entry, which Node must be seen to open.
+    sdk: PathBuf,
+}
+
+/// The directory of the daemon's adapter, without the `..` the daemon names it by where it can be followed.
+fn adapter_directory() -> PathBuf {
+    let directory = Path::new(nullcoded::CLAUDE_ADAPTER).parent().expect("the adapter is a file in a directory");
+    std::fs::canonicalize(directory).unwrap_or_else(|_| directory.to_owned())
+}
+
+impl Claude {
+    /// The conversation with Claude, with `stand_in` for `claude` and the first `node` on `PATH`, or `None` where the
+    /// SDK is not installed. Installed at another version than its lockfile pins, it is not the SDK to observe.
+    fn installed(scratch: &Scratch, places: &Places, stand_in: &Path) -> Result<Option<Self>, String> {
+        let directory = adapter_directory();
+        if pinned_sdk(&directory)?.is_none() {
+            return Ok(None);
+        }
+        let here = std::env::current_dir().map_err(|error| format!("cannot learn the working directory: {error}"))?;
+        let found = std::env::var_os("PATH").and_then(|path| first_on(&path, "node", &here));
+        let node = found.ok_or("the Agent SDK is installed, but no `node` is on PATH to run its adapter")?;
+        let canonical =
+            |path: &Path| std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()));
+        let bin = scratch.0.join("bin");
+        let link = |target: &Path, name: &str| {
+            std::os::unix::fs::symlink(target, bin.join(name))
+                .map(|()| bin.join(name))
+                .map_err(|error| format!("cannot put {name} on the daemon's PATH: {error}"))
+        };
+        std::fs::create_dir(&bin).map_err(|error| format!("cannot make a directory for PATH: {error}"))?;
+        let (node, claude) = (link(&node, "node")?, link(&canonical(stand_in)?, "claude")?);
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&path)))
+            .map_err(|error| format!("cannot make the daemon's PATH: {error}"))?;
+        Ok(Some(Self {
+            adapter: ClaudeAdapter {
+                daemon: places.programs[0].clone(),
+                node,
+                program: nullcoded::CLAUDE_ADAPTER.into(),
+                claude,
+            },
+            path,
+            sdk: canonical(&directory.join(SDK))?.join("sdk.mjs"),
+        }))
+    }
+}
+
+/// The version of the Agent SDK installed in the adapter's `directory`, or `None` if none is. Installed at another
+/// version than its lockfile pins, it is not the SDK to observe; and without the lockfile, which installing it needs,
+/// whatever is installed, the check fails.
+fn pinned_sdk(directory: &Path) -> Result<Option<String>, String> {
+    let lock = directory.join("package-lock.json");
+    let locked = std::fs::read_to_string(&lock).map_err(|error| format!("cannot read {}: {error}", lock.display()))?;
+    let locked = version(&locked, &["packages", SDK, "version"])
+        .ok_or_else(|| format!("{} pins no version of the Agent SDK", lock.display()))?;
+    let package = directory.join(SDK).join("package.json");
+    let installed = match std::fs::read_to_string(&package) {
+        Ok(text) => version(&text, &["version"]),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot read {}: {error}", package.display())),
+    };
+    if installed.as_ref() != Some(&locked) {
+        return Err(format!(
+            "the Agent SDK installed in {} is not the version its lockfile pins, {locked}; \
+             `(cd adapters/claude && npm ci)` installs that",
+            directory.display(),
+        ));
+    }
+    Ok(installed)
+}
+
+/// The string at `at` in the JSON `text`, if it is one.
+fn version(text: &str, at: &[&str]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    at.iter().try_fold(&value, |value, key| value.get(key))?.as_str().map(str::to_owned)
+}
+
+/// The first executable file called `name` in a folder on `path`, a folder named relatively taken from `here`.
+fn first_on(path: &OsStr, name: &str, here: &Path) -> Option<PathBuf> {
+    std::env::split_paths(path).map(|folder| here.join(folder).join(name)).find(|program| is_executable(program))
+}
+
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
 }
 
 /// The words of the Markdown `text` as they are drawn: without the marks that make them bold, and without the
@@ -286,30 +481,202 @@ fn drawn_words(text: &str) -> Vec<String> {
     text.split_whitespace().map(|word| word.replace('*', "")).filter(|word| word != "-").collect()
 }
 
-/// Whether the thread's `file` records the exchange: the message sent and the test agent's whole reply, each
-/// complete.
-fn recorded(file: &Path) -> Result<(), String> {
-    let text = std::fs::read_to_string(file).map_err(|error| format!("cannot read {}: {error}", file.display()))?;
-    holds_the_exchange(&text).map_err(|error| format!("{}: {error}", file.display()))
+/// A turn a thread must hold: the message that opened it, and the items that answered it, in any order, since a tool's
+/// call and the request to use it may come either way round.
+#[derive(Debug)]
+struct Turn {
+    message: &'static str,
+    items: Vec<Expect>,
 }
 
-fn holds_the_exchange(text: &str) -> Result<(), String> {
+/// An item a turn must hold: its kind, its text where the check knows it, how it ended, and, for a request for
+/// permission, the user's answer.
+#[derive(Debug)]
+struct Expect {
+    kind: ItemKind,
+    text: Option<&'static str>,
+    state: ItemState,
+    answer: Option<Answer>,
+}
+
+impl Expect {
+    fn is(&self, item: &nullcode_protocol::Item) -> bool {
+        let answer = item.request.and_then(|request| request.answer);
+        (self.kind, self.state, self.answer) == (item.kind, item.state, answer)
+            && self.text.is_none_or(|text| text == item.text)
+    }
+}
+
+/// The agent's reply, `text`, whole.
+fn said(text: &'static str) -> Expect {
+    Expect { kind: ItemKind::AssistantText, text: Some(text), state: ItemState::Complete, answer: None }
+}
+
+/// A tool's call, ended as `state` says.
+fn called(state: ItemState) -> Expect {
+    Expect { kind: ItemKind::ToolCall, text: None, state, answer: None }
+}
+
+/// A request for permission, answered with `answer`.
+fn asked(answer: Answer) -> Expect {
+    Expect { kind: ItemKind::PermissionRequest, text: None, state: ItemState::Complete, answer: Some(answer) }
+}
+
+fn interrupted() -> Expect {
+    Expect { kind: ItemKind::Interruption, text: None, state: ItemState::Complete, answer: None }
+}
+
+/// The file of the one thread the daemon keeps in `state` besides those whose ids are `others`, which it writes as
+/// the thread changes, from the thread's first message on.
+struct ThreadFile {
+    state: PathBuf,
+    others: Vec<String>,
+}
+
+/// How long Esc is given to interrupt a turn before it is pressed again, should the interface not yet have known the
+/// turn ran. It acts as soon as it is pressed, so pressing it again cannot hold it up.
+const PRESS_AGAIN: Duration = Duration::from_millis(600);
+
+/// The last of the keys the interface draws for a request that asks, which it draws only once they act: a key pressed
+/// sooner only starts its wait for them over.
+const ANSWER_KEYS: &str = "ctrl+n deny";
+
+impl ThreadFile {
+    fn new(state: &Path, others: &[&str]) -> Self {
+        Self { state: state.to_owned(), others: others.iter().map(|other| (*other).to_owned()).collect() }
+    }
+
+    /// The thread's id and its file, once the daemon keeps it.
+    fn found(&self) -> Result<(String, PathBuf), String> {
+        stored_thread(&self.state, &self.others)
+    }
+
+    fn read(&self) -> Result<Thread, String> {
+        let (_, file) = self.found()?;
+        let text =
+            std::fs::read_to_string(&file).map_err(|error| format!("cannot read {}: {error}", file.display()))?;
+        thread_of(&text).map_err(|error| format!("{}: {error}", file.display()))
+    }
+
+    /// Whether the thread holds just `turns`, each ended.
+    fn holds(&self, turns: &[Turn]) -> Result<(), String> {
+        holds(&self.read()?, turns).map_err(|error| format!("the thread: {error}"))
+    }
+
+    /// Waits until the thread, as the file holds it, is as `holds` asks: `what`.
+    fn wait_until(&self, what: &str, holds: impl Fn(&Thread) -> bool) -> Result<(), String> {
+        self.until(what, || Ok(()), holds)
+    }
+
+    /// Answers the request that asks with `key`, pressed in the interface's `terminal` each time it draws the keys
+    /// that answer it, until the thread, as the file holds it, is as `answered` asks. A drawing of them that was not
+    /// the request's last, and a press that came too soon for it, only bring another.
+    fn answer(&self, terminal: &mut Terminal, key: &[u8], answered: impl Fn(&Thread) -> bool) -> Result<(), String> {
+        let press = || {
+            if !terminal.take(ANSWER_KEYS) {
+                return Ok(());
+            }
+            terminal.type_keys(key).map_err(|error| format!("cannot type into the interface: {error}"))
+        };
+        self.until("the request answered", press, answered)
+    }
+
+    /// Presses `keys` in the interface's `terminal`, again each [`PRESS_AGAIN`], until the thread, as the file holds
+    /// it, is as `holds` asks: `what`.
+    fn press_until(
+        &self,
+        terminal: &mut Terminal,
+        keys: &[u8],
+        what: &str,
+        holds: impl Fn(&Thread) -> bool,
+    ) -> Result<(), String> {
+        let mut pressed: Option<Instant> = None;
+        let press = || {
+            if pressed.is_some_and(|at| at.elapsed() < PRESS_AGAIN) {
+                return Ok(());
+            }
+            pressed = Some(Instant::now());
+            terminal.type_keys(keys).map_err(|error| format!("cannot type into the interface: {error}"))
+        };
+        self.until(what, press, holds)
+    }
+
+    /// Waits until the thread, as the file holds it, is as `holds` asks: `what`, calling `press` each time it looks.
+    fn until(
+        &self,
+        what: &str,
+        mut press: impl FnMut() -> Result<(), String>,
+        holds: impl Fn(&Thread) -> bool,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            // A line the daemon has yet to finish writing leaves the file unreadable until it has.
+            if self.read().is_ok_and(|thread| holds(&thread)) {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                let now = self.read().map(|thread| format!("{:?}", held(&thread))).unwrap_or_else(|error| error);
+                return Err(format!("the thread did not come to {what} within {WAIT:?}, but holds {now}"));
+            }
+            press()?;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// The thread a thread's file's `text` holds. After the header, each line is a change to the thread, as the daemon
+/// sends it to clients, or what the thread's agent keeps for itself, which no client sees, as Claude keeps its
+/// session.
+fn thread_of(text: &str) -> Result<Thread, String> {
     let mut lines = text.lines();
     lines.next().ok_or("it is empty")?;
-    // After the header, each line is a change to the thread, as the daemon sends it to clients.
     let mut thread = Thread::new(ThreadId(0), "", "");
     for (number, line) in lines.enumerate() {
+        let kept = serde_json::from_str::<serde_json::Value>(line).is_ok_and(|line| line["type"] == "agent_kept");
+        if kept {
+            continue;
+        }
         let change =
             decode::<ThreadEvent>(line).map_err(|error| format!("line {} is no change: {error}", number + 2))?;
         thread.apply(&change);
     }
-    let held: Vec<_> = thread.items.iter().map(|item| (item.kind, item.text.as_str(), item.state)).collect();
-    let exchange = [
-        (ItemKind::UserMessage, MESSAGE, ItemState::Complete),
-        (ItemKind::AssistantText, nullcoded::REPLY, ItemState::Complete),
-    ];
-    if held != exchange {
-        return Err(format!("it does not hold the message sent and the whole reply, but {held:?}"));
+    Ok(thread)
+}
+
+/// Each item of `thread`, as the check reads it.
+fn held(thread: &Thread) -> Vec<(ItemKind, &str, ItemState, Option<Answer>)> {
+    let answer = |item: &nullcode_protocol::Item| item.request.and_then(|request| request.answer);
+    thread.items.iter().map(|item| (item.kind, item.text.as_str(), item.state, answer(item))).collect()
+}
+
+/// Whether `thread` holds just `turns`, each ended.
+fn holds(thread: &Thread, turns: &[Turn]) -> Result<(), String> {
+    let not = || format!("it holds {:?}, running {:?}, not the turns {turns:?}", held(thread), thread.running_turn);
+    if thread.running_turn.is_some() || !thread.waiting.is_empty() {
+        return Err(not());
+    }
+    let mut opened: Vec<Vec<&nullcode_protocol::Item>> = Vec::new();
+    for item in &thread.items {
+        match opened.last_mut() {
+            Some(turn) if item.kind != ItemKind::UserMessage => turn.push(item),
+            None if item.kind != ItemKind::UserMessage => return Err(not()),
+            _ => opened.push(vec![item]),
+        }
+    }
+    let matches = |turn: &Turn, items: &[&nullcode_protocol::Item]| {
+        let [message, answer @ ..] = items else { return false };
+        let mut left: Vec<&Expect> = turn.items.iter().collect();
+        let all = answer.iter().all(|item| match left.iter().position(|expect| expect.is(item)) {
+            Some(at) => {
+                left.remove(at);
+                true
+            }
+            None => false,
+        });
+        message.text == turn.message && message.state == ItemState::Complete && all && left.is_empty()
+    };
+    if opened.len() != turns.len() || !turns.iter().zip(&opened).all(|(turn, items)| matches(turn, items)) {
+        return Err(not());
     }
     Ok(())
 }
@@ -369,18 +736,10 @@ impl Drop for Running<'_> {
     }
 }
 
-/// What the interface quits on.
-const CONTROL_C: &[u8] = b"\x03";
-
-/// What chooses, on a new thread's page, to start it in a new worktree.
-const CONTROL_G: &[u8] = b"\x07";
-
-/// The branch the daemon names the first worktree's.
-const BRANCH: &str = "nullcode-1";
-
 /// `program` set to run in an environment of only what the conversation needs, with the user's own home directory,
-/// so that whatever a program would read there is reached for where it really is.
-fn command(places: &Places, program: &Path) -> Command {
+/// so that whatever a program would read there is reached for where it really is, and with `path` as its `PATH`, or
+/// else the check's own.
+fn command(places: &Places, program: &Path, path: Option<&OsStr>) -> Command {
     let mut command = Command::new(program);
     command
         .env_clear()
@@ -388,18 +747,16 @@ fn command(places: &Places, program: &Path) -> Command {
         .env("TERM", "xterm-256color")
         .env("NULLCODE_STATE_DIR", &places.state)
         .env("NULLCODE_SOCKET", &places.socket);
-    // Only where the daemon's git is, so that its search for git reaches into no other directory of the user's
-    // PATH, some of which lie in the home directory.
-    if let Some(git) = places.started.first().and_then(|git| git.parent()) {
-        command.env("PATH", git);
+    if let Some(path) = path.map(OsStr::to_owned).or_else(|| std::env::var_os("PATH")) {
+        command.env("PATH", path);
     }
     command
 }
 
-/// The daemon at `program`, observed.
-fn start_daemon(places: &Places, program: &Path, log: &Path) -> Result<Observed, String> {
+/// The daemon at `program`, observed, with `path` as its `PATH`, or else the check's own.
+fn start_daemon(places: &Places, program: &Path, path: Option<&OsStr>, log: &Path) -> Result<Observed, String> {
     let log = File::options().create(true).append(true).open(log).map_err(|error| format!("cannot log: {error}"))?;
-    let mut daemon = command(places, program);
+    let mut daemon = command(places, program, path);
     daemon.stdin(Stdio::null()).stdout(log.try_clone().map_err(|error| error.to_string())?).stderr(log);
     Observed::start(daemon).map_err(|error| format!("cannot start the daemon: {error}"))
 }
@@ -420,19 +777,23 @@ fn answers(socket: &Path, deadline: Instant) -> bool {
 
 /// The interface at `program`, observed, in a terminal of its own.
 fn start_interface(places: &Places, program: &Path, args: &[&OsStr]) -> Result<(Observed, Terminal), String> {
-    let mut terminal = Terminal::open(160, 30).map_err(|error| format!("cannot open a terminal: {error}"))?;
-    let mut interface = command(places, program);
+    let mut terminal = Terminal::open(100, 30).map_err(|error| format!("cannot open a terminal: {error}"))?;
+    let mut interface = command(places, program, None);
     interface.args(args);
     terminal.attach(&mut interface).map_err(|error| format!("cannot open a terminal: {error}"))?;
     let interface = Observed::start(interface).map_err(|error| format!("cannot start the interface: {error}"))?;
     Ok((interface, terminal))
 }
 
-/// The id of the one thread the daemon keeps in `state`, and the file it keeps it in.
-fn stored_thread(state: &Path) -> Result<(String, PathBuf), String> {
+/// The id of the one thread the daemon keeps in `state` besides those whose ids are `others`, and the file it keeps
+/// it in.
+fn stored_thread(state: &Path, others: &[String]) -> Result<(String, PathBuf), String> {
     let threads = state.join("threads");
     let listed = std::fs::read_dir(&threads).map_err(|error| format!("cannot list the threads: {error}"))?;
-    let names: Vec<String> = listed.filter_map(|entry| entry.ok()?.file_name().into_string().ok()).collect();
+    let names: Vec<String> = listed
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| !others.iter().any(|other| name.strip_suffix(".jsonl") == Some(other.as_str())))
+        .collect();
     match names.as_slice() {
         [name] => match name.strip_suffix(".jsonl") {
             Some(id) => Ok((id.to_owned(), threads.join(name))),
@@ -462,10 +823,11 @@ impl Drop for Scratch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nullcode_reach::Named;
+    use nullcode_reach::{Held, Named};
     use std::os::unix::process::ExitStatusExt;
 
     fn run(reaches: Vec<Reach>) -> Run {
+        let reaches = reaches.into_iter().map(|reach| Reached { by: None, reach }).collect();
         let observation = Observation { reaches, status: std::process::ExitStatus::from_raw(0), ended_at: None };
         let expected = vec![Expected::Bind("/run/d.sock".into()), Expected::Open("/state/threads/1.jsonl".into())];
         Run { name: "nullcoded", observation, expected }
@@ -537,35 +899,194 @@ mod tests {
         assert!(!answers(&Listening::new("older", Some("{\"protocol\":0}\n")).socket, deadline()));
     }
 
-    /// A thread file of the conversation, with the reply its agent gave.
-    fn thread_file(reply: &str) -> String {
+    const HEADER: &str =
+        "{\"format\":\"nullcode-thread\",\"version\":1,\"id\":1,\"agent\":\"test\",\"folder\":\"/\"}\n";
+
+    /// A thread file of `events`.
+    fn file_of(events: &[ThreadEvent]) -> String {
         let change = |event: &ThreadEvent| String::from_utf8(nullcode_protocol::encode(event)).unwrap();
-        let (message, answer) = (nullcode_protocol::ItemId(0), nullcode_protocol::ItemId(1));
-        let mut file = String::from(
-            "{\"format\":\"nullcode-thread\",\"version\":1,\"id\":1,\"agent\":\"test\",\"folder\":\"/\"}\n",
-        );
-        for event in [
+        events.iter().fold(HEADER.to_owned(), |file, event| file + &change(event))
+    }
+
+    fn item(id: u64) -> nullcode_protocol::ItemId {
+        nullcode_protocol::ItemId(id)
+    }
+
+    /// The events of a turn, opened by item `first`, in which the agent gives `reply`, ended if `ended`.
+    fn replied(first: u64, reply: &str, ended: bool) -> Vec<ThreadEvent> {
+        let (message, answer) = (item(first), item(first + 1));
+        let mut events = vec![
             ThreadEvent::MessageWaiting { item: message, text: MESSAGE.to_owned() },
             ThreadEvent::TurnStarted { message },
             ThreadEvent::ItemStarted { item: answer, kind: ItemKind::AssistantText, text: String::new() },
             ThreadEvent::TextAppended { item: answer, text: reply.to_owned() },
             ThreadEvent::ItemCompleted { item: answer },
-            ThreadEvent::TurnCompleted,
-        ] {
-            file.push_str(&change(&event));
-        }
-        file
+        ];
+        events.extend(ended.then_some(ThreadEvent::TurnCompleted));
+        events
+    }
+
+    fn held_in(text: &str, turns: &[Turn]) -> Result<(), String> {
+        holds(&thread_of(text)?, turns)
     }
 
     #[test]
-    fn only_a_thread_file_holding_the_message_and_the_whole_reply_records_the_exchange() {
-        let header = "{\"format\":\"nullcode-thread\",\"version\":1,\"id\":1,\"agent\":\"test\",\"folder\":\"/\"}\n";
+    fn only_a_thread_file_holding_the_message_and_the_whole_reply_holds_the_exchange() {
+        let reply = nullcoded::REPLY;
+        let exchange = || [Turn { message: MESSAGE, items: vec![said(nullcoded::REPLY)] }];
 
-        assert_eq!(holds_the_exchange(&thread_file(nullcoded::REPLY)), Ok(()));
-        assert!(holds_the_exchange("").is_err(), "an empty file");
-        assert!(holds_the_exchange(header).is_err(), "a thread with nothing in it");
-        assert!(holds_the_exchange(&thread_file("Hello from the built-in test agent.")).is_err(), "half the reply");
-        assert!(holds_the_exchange(&(thread_file(nullcoded::REPLY) + "arrives.\n")).is_err(), "a line not a change");
+        assert_eq!(held_in(&file_of(&replied(0, reply, true)), &exchange()), Ok(()));
+        assert!(held_in("", &exchange()).is_err(), "an empty file");
+        assert!(held_in(HEADER, &exchange()).is_err(), "a thread with nothing in it");
+        let half = "Hello from the built-in test agent.";
+        assert!(held_in(&file_of(&replied(0, half, true)), &exchange()).is_err(), "half the reply");
+        assert!(
+            held_in(&(file_of(&replied(0, reply, true)) + "arrives.\n"), &exchange()).is_err(),
+            "a line not a change"
+        );
+        let kept = file_of(&replied(0, reply, true)) + "{\"type\":\"agent_kept\",\"kept\":\"session\"}\n";
+        assert_eq!(held_in(&kept, &exchange()), Ok(()), "what the agent keeps for itself");
+        let next = [replied(0, reply, true), replied(2, reply, false)].concat();
+        assert!(held_in(&file_of(&next), &exchange()).is_err(), "a turn more, still running");
+        let running = thread_of(&file_of(&replied(0, reply, false))).unwrap();
+        assert_eq!(turns_ended(&running), 0, "a turn still running");
+        assert_eq!(turns_ended(&thread_of(&file_of(&next)).unwrap()), 1, "a turn ended and one running");
+    }
+
+    #[test]
+    fn a_turn_holds_a_tools_call_and_the_request_to_use_it_either_way_round_and_each_as_it_ended() {
+        let (message, call, request, reply) = (item(0), item(1), item(2), item(3));
+        let call_events = vec![
+            ThreadEvent::ItemStarted { item: call, kind: ItemKind::ToolCall, text: "Bash".to_owned() },
+            ThreadEvent::ItemFailed { item: call },
+        ];
+        let request_events = |answer| {
+            let asked = ThreadEvent::Asked {
+                item: request,
+                text: "Bash".to_owned(),
+                call: None,
+                deliberate: false,
+                input: None,
+            };
+            vec![asked, ThreadEvent::Answered { item: request, answer }, ThreadEvent::ItemCompleted { item: request }]
+        };
+        let turn = |first: Vec<ThreadEvent>, then: Vec<ThreadEvent>| {
+            let opened = [
+                ThreadEvent::MessageWaiting { item: message, text: CALL_A_TOOL.to_owned() },
+                ThreadEvent::TurnStarted { message },
+            ];
+            let replied = [
+                ThreadEvent::ItemStarted { item: reply, kind: ItemKind::AssistantText, text: REFUSED.to_owned() },
+                ThreadEvent::ItemCompleted { item: reply },
+                ThreadEvent::TurnCompleted,
+            ];
+            file_of(&[opened.to_vec(), first, then, replied.to_vec()].concat())
+        };
+        let denied = || {
+            [Turn { message: CALL_A_TOOL, items: vec![called(ItemState::Failed), asked(Answer::Deny), said(REFUSED)] }]
+        };
+
+        assert_eq!(held_in(&turn(call_events.clone(), request_events(Answer::Deny)), &denied()), Ok(()));
+        assert_eq!(held_in(&turn(request_events(Answer::Deny), call_events.clone()), &denied()), Ok(()));
+        assert!(held_in(&turn(call_events, request_events(Answer::Allow)), &denied()).is_err(), "allowed");
+    }
+
+    /// Each conversation is judged by the rules of what it runs, and the test agent's runs no adapter.
+    #[test]
+    fn the_conversation_with_the_test_agent_gives_the_daemon_none_of_the_rules_it_has_to_run_claudes_adapter() {
+        let program = std::env::current_exe().unwrap();
+        let places = Places {
+            home: "/home/user".into(),
+            state: "/var/state".into(),
+            socket: "/run/test/nullcoded.sock".into(),
+            folder: "/srv/project".into(),
+            programs: vec![program.clone(), program.clone()],
+        };
+
+        let allowed = allowed(&places, None).unwrap();
+
+        let stat = Reach::Open { path: named("/proc/1/stat"), opened: Opened::File("/proc/1/stat".into()) };
+        assert!(allowed.judge(Some(&program), &stat).is_some(), "the daemon may read a process's stat line");
+        let held = [
+            Held::Renumbers,
+            Held::LeadsANewGroup,
+            Held::WatchesChildren,
+            Held::WaitsForChildren,
+            Held::SignalsChildren,
+        ];
+        for held in held {
+            let reach = Reach::Held { call: "call", held };
+            assert!(allowed.judge(Some(&program), &reach).is_some(), "the daemon may make a call {held}");
+        }
+    }
+
+    /// An adapter's directory of the test's own, removed with everything in it when dropped.
+    struct AdapterDirectory(PathBuf);
+
+    impl AdapterDirectory {
+        fn new(test: &str) -> Self {
+            let directory = std::env::temp_dir().join(format!("nullcode-reach-sdk-{test}-{}", std::process::id()));
+            std::fs::create_dir_all(&directory).unwrap();
+            Self(directory)
+        }
+
+        fn lock(&self, version: &str) {
+            let lock = serde_json::json!({"packages": {SDK: {"version": version}}});
+            std::fs::write(self.0.join("package-lock.json"), lock.to_string()).unwrap();
+        }
+
+        fn install(&self, version: &str) {
+            std::fs::create_dir_all(self.0.join(SDK)).unwrap();
+            let package = serde_json::json!({"version": version});
+            std::fs::write(self.0.join(SDK).join("package.json"), package.to_string()).unwrap();
+        }
+    }
+
+    impl Drop for AdapterDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn the_sdk_is_observed_only_at_the_version_its_lockfile_pins_and_without_a_lockfile_the_check_fails() {
+        let (pinned, absent, other, unlocked, bare) = (
+            AdapterDirectory::new("pinned"),
+            AdapterDirectory::new("absent"),
+            AdapterDirectory::new("other"),
+            AdapterDirectory::new("unlocked"),
+            AdapterDirectory::new("bare"),
+        );
+        let unpinned = AdapterDirectory::new("unpinned");
+        std::fs::write(unpinned.0.join("package-lock.json"), "{\"packages\": {}}").unwrap();
+        pinned.lock("0.3.332");
+        pinned.install("0.3.332");
+        absent.lock("0.3.332");
+        other.lock("0.3.332");
+        other.install("0.3.331");
+        unlocked.install("0.3.332");
+
+        assert_eq!(pinned_sdk(&pinned.0), Ok(Some("0.3.332".to_owned())));
+        assert_eq!(pinned_sdk(&absent.0), Ok(None), "an SDK not installed");
+        assert!(pinned_sdk(&other.0).is_err(), "an SDK of another version");
+        assert!(pinned_sdk(&unlocked.0).is_err(), "an SDK installed with no lockfile");
+        assert!(pinned_sdk(&bare.0).is_err(), "no SDK and no lockfile, which `npm ci` needs");
+        assert!(pinned_sdk(&unpinned.0).is_err(), "no SDK and a lockfile that pins none");
+    }
+
+    #[test]
+    fn a_program_on_path_is_found_where_it_is_however_its_folder_is_named() {
+        let base = AdapterDirectory::new("path");
+        std::fs::create_dir(base.0.join("bin")).unwrap();
+        std::fs::write(base.0.join("bin/node"), "").unwrap();
+        let mut permissions = std::fs::metadata(base.0.join("bin/node")).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+        std::fs::set_permissions(base.0.join("bin/node"), permissions).unwrap();
+
+        let found = first_on(OsStr::new("nowhere:bin"), "node", &base.0);
+
+        assert_eq!(found, Some(base.0.join("bin/node")), "a folder on PATH named relatively");
+        assert_eq!(first_on(OsStr::new("nowhere"), "node", &base.0), None);
     }
 
     #[test]

@@ -10,7 +10,9 @@
 //! never asks which one it holds.
 
 mod agent;
+mod antigravity;
 mod claude;
+mod codex;
 mod connection;
 mod daemon;
 mod git;
@@ -21,7 +23,9 @@ mod test_agent;
 mod thread;
 
 pub use agent::{Agent, Constructor, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
-pub use claude::{Adapter, Claude, ClaudeAgent};
+pub use antigravity::{Antigravity, AntigravityAgent};
+pub use claude::{ADAPTER as CLAUDE_ADAPTER, Adapter, Claude, ClaudeAgent};
+pub use codex::{Codex, CodexAgent};
 pub use daemon::Agents;
 pub use git::Git;
 pub use socket::LocalSocket;

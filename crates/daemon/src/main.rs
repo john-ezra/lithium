@@ -1,5 +1,6 @@
 use nullcode_protocol::{local_socket_path, log_panics_by_place_only};
-use nullcoded::{Agents, Claude, Git, LocalSocket, Store, TestAgent, serve, state_directory};
+use nullcoded::{Agents, Antigravity, Claude, Codex, Git, LocalSocket, Store, TestAgent, serve, state_directory};
+use std::io::Write;
 use std::process::ExitCode;
 use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
@@ -35,9 +36,9 @@ async fn main() -> ExitCode {
         eprintln!("nullcoded: cannot watch for signals");
         return ExitCode::FAILURE;
     };
-    let claude = Claude::installed();
+    let (claude, codex, antigravity) = (Claude::installed(), Codex::installed(), Antigravity::installed());
     tokio::select! {
-        result = serve(socket, store.clone(), agents(&claude), Git::installed()) => {
+        result = serve(socket, store.clone(), agents(&claude, &codex, &antigravity), Git::installed()) => {
             let Err(error) = result;
             eprintln!("nullcoded: cannot read the stored threads: {error}");
             return ExitCode::FAILURE;
@@ -45,25 +46,105 @@ async fn main() -> ExitCode {
         _ = interrupt.recv() => {}
         _ = terminate.recv() => {}
     }
-    // Stopping goes in this order: no new client, as serving ends; every thread's file written and synced to disk as
-    // the store closes, after which nothing more is recorded; and only then the agents ended, so that a turn they are
-    // cut off in reads back as cut off by the daemon stopping.
-    store.close();
-    if tokio::time::timeout(STOPPED_WITHIN, claude.stop()).await.is_err() {
+    // Stopping goes in this order: no new client, as serving ends; every thread file the daemon changed written and
+    // synced to disk as the store closes, after which nothing more is recorded; and only then the agents ended, so
+    // that a turn they are cut off in reads back as cut off by the daemon stopping.
+    let saved = store.close();
+    let stopping = async { tokio::join!(claude.stop(), codex.stop(), antigravity.stop()) };
+    let kill_now = || {
         claude.kill_now();
-        eprintln!("nullcoded: stopped without waiting any longer for its agents to end what they started");
+        codex.kill_now();
+        antigravity.kill_now();
+    };
+    match end_agents(saved, stopping, kill_now, STOPPED_WITHIN, &mut std::io::stderr()).await {
+        Ending::Stopped => ExitCode::SUCCESS,
+        Ending::Failed => ExitCode::FAILURE,
         // Returning would wait for the runtime's tasks, which are what has not ended.
-        std::process::exit(1);
+        Ending::Now => std::process::exit(1),
     }
-    eprintln!("nullcoded: stopped");
-    ExitCode::SUCCESS
+}
+
+/// How a daemon that has stopped ends.
+#[derive(Debug, PartialEq, Eq)]
+enum Ending {
+    /// It returns, having stopped cleanly.
+    Stopped,
+    /// It returns with a failing status.
+    Failed,
+    /// It exits at once with a failing status, without waiting for what has not ended.
+    Now,
+}
+
+/// Ends the agents once the store has closed, `saved` saying whether the disk has every change the store recorded:
+/// waits for `stopping` to end them, for at most `within`, and otherwise kills them with `kill_now`. Writes to `log`
+/// how the stop went.
+async fn end_agents(
+    saved: bool,
+    stopping: impl Future,
+    kill_now: impl FnOnce(),
+    within: Duration,
+    log: &mut impl Write,
+) -> Ending {
+    let killed = tokio::time::timeout(within, stopping).await.is_err();
+    // There is no one to tell of a log that cannot be written.
+    if killed {
+        kill_now();
+        let _ = writeln!(log, "nullcoded: stopped without waiting any longer for its agents to end what they started");
+    }
+    // Whether every change is on disk is said last, however the agents ended. Which changes the disk lacks has been
+    // said already, a line for each thread's file.
+    if !saved {
+        let _ = writeln!(log, "nullcoded: stopped before every change it made was on disk");
+    } else if !killed {
+        let _ = writeln!(log, "nullcoded: stopped");
+    }
+    match (killed, saved) {
+        (true, _) => Ending::Now,
+        (false, true) => Ending::Stopped,
+        (false, false) => Ending::Failed,
+    }
 }
 
 /// The agents a client can start threads on, by name, the first also for a client that names none. Each provider is
 /// registered here and nowhere else.
-fn agents(claude: &Claude) -> Agents {
-    let claude = claude.clone();
+fn agents(claude: &Claude, codex: &Codex, antigravity: &Antigravity) -> Agents {
+    let (claude, codex, antigravity) = (claude.clone(), codex.clone(), antigravity.clone());
     Agents::new()
         .register("claude", move |folder, session| Box::new(claude.agent(folder, session)))
+        .register("codex", move |folder, conversation| Box::new(codex.agent(folder, conversation)))
+        .register("antigravity", move |folder, session| Box::new(antigravity.agent(folder, session)))
         .register("test", |_, _| Box::new(TestAgent::default()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Ending, STOPPED_WITHIN, end_agents};
+
+    /// The last line of a stop says whether the disk has every change, whether the agents stopped when asked or were
+    /// killed for not stopping, and a stop that kills them ends at once, failing.
+    #[tokio::test(start_paused = true)]
+    async fn the_last_line_of_a_stop_says_whether_every_change_is_on_disk_though_the_agents_would_not_stop() {
+        let waited = "nullcoded: stopped without waiting any longer for its agents to end what they started";
+        let unsaved = "nullcoded: stopped before every change it made was on disk";
+        let cases = [
+            (true, false, Ending::Stopped, vec!["nullcoded: stopped"]),
+            (false, false, Ending::Failed, vec![unsaved]),
+            (true, true, Ending::Now, vec![waited]),
+            (false, true, Ending::Now, vec![waited, unsaved]),
+        ];
+        for (saved, ignoring, ending, lines) in cases {
+            let (mut log, mut killed) = (Vec::new(), false);
+            // A provider that ignores being asked to stop never ends of itself.
+            let stopping = async move {
+                if ignoring {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let ended = end_agents(saved, stopping, || killed = true, STOPPED_WITHIN, &mut log).await;
+            let log = String::from_utf8(log).unwrap();
+            let case = format!("saved: {saved}, ignoring the stop: {ignoring}");
+            assert_eq!((ended, killed), (ending, ignoring), "{case}");
+            assert_eq!(log.lines().collect::<Vec<_>>(), lines, "{case}");
+        }
+    }
 }

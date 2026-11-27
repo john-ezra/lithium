@@ -1,11 +1,13 @@
 //! Every system call Null Code's programs may make, and how each is judged. A call this table does not list is
 //! refused, whatever it is, so a call the kernel adds later is refused until a rule here says what it does.
 //!
-//! The calls allowed outright are the ones the daemon, the interface, and the git the daemon starts are seen to make
-//! in a conversation, each listed for what it does: it reaches nothing outside what the process already holds. Every call that names a path
-//! or an address is listed to be judged by what it names, against the rules in `allowed.rs`.
+//! The calls allowed outright are the ones the daemon and the interface are seen to make in a conversation, each
+//! listed for what it does: it reaches nothing outside what the process already holds. Every call that names a path
+//! or an address is listed to be judged by what it names, against the rules in `allowed.rs`. A call only some
+//! programs make, or one use of a call, is [`Held`]: judged as any other, and then allowed only to the programs whose
+//! own rules say they make it, so that a program that never does is given no room to.
 
-use libc::c_long;
+use libc::{c_int, c_long};
 
 /// How a call is judged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,17 +32,102 @@ pub(crate) enum Treatment {
     Start(Flags),
     /// Acts on the process or thread in argument `pid`: allowed for this process and its own threads.
     OwnProcess { pid: usize },
-    /// Acts on the process in argument `pid`: allowed for a process this one started.
+    /// Reads the capabilities of the process named in the header argument `header` points to: allowed for this
+    /// process and its own threads.
+    OwnCapabilities { header: usize },
+    /// Acts on the process in argument `pid`: allowed only for a child of this process's own.
     OwnChild { pid: usize },
-    /// Makes the request in its second argument of the descriptor in its first: allowed only for those [`REQUESTS`]
-    /// lists, which are a terminal's, and only of a terminal, as the descriptor really is, since the same number
-    /// can mean another thing to another device.
+    /// Moves the process in argument `pid` into the group in argument `group`: allowed only for a process making
+    /// itself, by 0 or its own id, the leader of a new group of its own id, by 0 or that id.
+    OwnNewGroup { pid: usize, group: usize },
+    /// Sends the signal in argument `signal` to the process, or the group by its negated id, in argument `pid`:
+    /// allowed only of one of those `signals`, and only to a child of this process's own or to the group such a
+    /// child leads.
+    SignalsOwnChild { pid: usize, signal: usize, signals: &'static [c_int] },
+    /// Sends the signal in argument `signal` to the thread in argument `thread` of the process in argument
+    /// `process`: allowed only of one of those `signals`, and only to the thread that makes the call, as a C
+    /// library's `raise` does.
+    SignalsCallingThread { process: usize, thread: usize, signal: usize, signals: &'static [c_int] },
+    /// Makes the request in its second argument of the descriptor in its first: allowed for those [`REQUESTS`]
+    /// lists, which are a terminal's, only of a terminal, as the descriptor really is, since the same number can mean
+    /// another thing to another device; and held, for those [`OF_ANY`] lists, of any descriptor, and for those
+    /// [`OF_A_PIPE`] lists, of a pipe.
     TerminalRequest,
-    /// Allowed only when argument `argument`, the `what` it asks for, is one of those `listed`: a call that with
-    /// some arguments reaches nothing beyond what the process holds, and with others reaches more.
-    Listed { argument: usize, what: &'static str, listed: &'static [u32] },
+    /// Allowed only when argument `argument`, the `what` it asks for, is one of those `listed`, or judged as the
+    /// treatment beside it when it is one of those `uses`: a call that with some arguments reaches nothing beyond what
+    /// the process holds, and with others reaches more.
+    Listed { argument: usize, what: &'static str, listed: &'static [u32], uses: &'static [(u32, Treatment)] },
+    /// Judged as the treatment it holds, and then allowed only to the programs whose own rules say they make it.
+    Only(Held, &'static Treatment),
     /// Refused, for this reason.
     Refused(&'static str),
+    /// Made to fail before the kernel runs it, as a kernel without the call fails it, so that a program that can do
+    /// without it does.
+    Denied,
+}
+
+/// What a call only some programs make, or one use of a call, is made for, by the programs whose own rules, in
+/// `allowed.rs` and `adapter.rs`, say they make it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Held {
+    /// Reading its own process's id, or its parent's.
+    ProcessIds,
+    /// Reading whether it runs with more rights than its user's: its user and group, real and effective, and its own
+    /// capabilities.
+    Rights,
+    /// Reading the name and version of the system it runs on.
+    SystemName,
+    /// Reading where its working directory is.
+    WorkingDirectory,
+    /// Reading its own threads' scheduling policy and priority.
+    Scheduling,
+    /// Giving up the processor to another thread, which reaches nothing.
+    Yields,
+    /// Raising a signal at the thread that makes the call.
+    SignalsItself,
+    /// Setting the sizes of the buffers for sending and receiving of a socket it holds, which can only be of the
+    /// Unix family.
+    SocketBuffers,
+    /// Giving a descriptor it holds another number.
+    Renumbers,
+    /// Setting a descriptor to be closed when a program starts.
+    ClosedOnStart,
+    /// Setting whether a descriptor is read and written without waiting.
+    NoWaiting,
+    /// Asking whether a pipe is a terminal, by reading the terminal settings a pipe does not have.
+    AsksIfATerminal,
+    /// Making itself the leader of a process group of its own.
+    LeadsANewGroup,
+    /// Waiting for a child of its own to end.
+    WaitsForChildren,
+    /// Holding a descriptor that refers to a child of its own.
+    WatchesChildren,
+    /// Signalling a child of its own, or the group one leads.
+    SignalsChildren,
+}
+
+impl std::fmt::Display for Held {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = match self {
+            Self::ProcessIds => "reading its own process's id, or its parent's",
+            Self::Rights => "reading whether it runs with more rights than its user's",
+            Self::SystemName => "reading the system's name and version",
+            Self::WorkingDirectory => "reading where its working directory is",
+            Self::Scheduling => "reading its own threads' scheduling",
+            Self::Yields => "giving up the processor to another thread",
+            Self::SignalsItself => "raising a signal at the thread that makes the call",
+            Self::SocketBuffers => "setting the sizes of a socket's buffers",
+            Self::Renumbers => "giving a descriptor it holds another number",
+            Self::ClosedOnStart => "setting a descriptor to be closed when a program starts",
+            Self::NoWaiting => "setting whether a descriptor is read and written without waiting",
+            Self::AsksIfATerminal => "asking whether a pipe is a terminal",
+            Self::LeadsANewGroup => "making itself the leader of a process group of its own",
+            Self::WaitsForChildren => "waiting for a child of its own to end",
+            Self::WatchesChildren => "holding a descriptor that refers to a child of its own",
+            Self::SignalsChildren => "signalling a child of its own, or the group one leads",
+        };
+        formatter.write_str(what)
+    }
 }
 
 /// A path argument, read from the directory open as argument `directory`, or from the current directory.
@@ -90,15 +177,23 @@ pub(crate) const REQUESTS: &[u32] = &[
     libc::TIOCGWINSZ as u32,
 ];
 
-/// The requests by which a C library asks whether a descriptor is a terminal, which only read its settings: allowed
-/// of a pipe too, which has none and says so, as git asks of the pipes the daemon gives it for its output.
-pub(crate) const ASKS_IF_TERMINAL: &[u32] = &[libc::TCGETS as u32, libc::TCGETS2 as u32];
+/// The requests held of any descriptor, which the kernel answers alike for every descriptor, before any device
+/// sees them.
+pub(crate) const OF_ANY: &[(u32, Held)] = &[
+    // Sets whether it is read and written without waiting, as `F_SETFL` does.
+    (libc::FIONBIO as u32, Held::NoWaiting),
+];
+
+/// The requests held of a pipe, which takes none of a terminal's requests, and fails them: reading a terminal's
+/// settings, which is how a C library asks whether a descriptor is a terminal, by the first or the second by its
+/// version.
+pub(crate) const OF_A_PIPE: &[(u32, Held)] =
+    &[(libc::TCGETS as u32, Held::AsksIfATerminal), (libc::TCGETS2 as u32, Held::AsksIfATerminal)];
 
 /// The commands allowed of a descriptor the program holds.
 const COMMANDS: &[u32] = &[
-    // Reads and changes whether the descriptor is closed when a program starts.
+    // Reads whether the descriptor is closed when a program starts.
     libc::F_GETFD as u32,
-    libc::F_SETFD as u32,
     // Reads and changes how it is read and written, as without waiting. Asking there to be signalled when it is
     // ready signals no process until one is named, which only the refused `F_SETOWN` and `F_SETOWN_EX` do.
     libc::F_GETFL as u32,
@@ -106,6 +201,31 @@ const COMMANDS: &[u32] = &[
     // Makes a second descriptor for the same file, closed when a program starts.
     libc::F_DUPFD_CLOEXEC as u32,
 ];
+
+/// The commands held of a descriptor the program holds.
+const HELD_COMMANDS: &[(u32, Treatment)] = &[
+    // Sets whether the descriptor is closed when a program starts, held only to set it, which takes the descriptor
+    // from what that program gets; clearing it would hand the descriptor on.
+    (
+        libc::F_SETFD as u32,
+        Treatment::Only(
+            Held::ClosedOnStart,
+            &Treatment::Listed { argument: 2, what: "descriptor flags", listed: &[libc::FD_CLOEXEC as u32], uses: &[] },
+        ),
+    ),
+];
+
+/// The levels of socket options held, each of which lists the options it holds: the sizes of a socket's buffers for
+/// sending and receiving.
+const SOCKET_LEVELS: &[(u32, Treatment)] = &[(
+    libc::SOL_SOCKET as u32,
+    Treatment::Listed {
+        argument: 2,
+        what: "option",
+        listed: &[libc::SO_SNDBUF as u32, libc::SO_RCVBUF as u32],
+        uses: &[],
+    },
+)];
 
 /// The options of its own process the program may set.
 const OPTIONS: &[u32] = &[
@@ -118,6 +238,7 @@ macro_rules! calls {
         /// The name of the call numbered `nr` and how it is judged, or `None` for a call no rule lists.
         pub(crate) fn treatment(nr: c_long) -> Option<(&'static str, Treatment)> {
             use Treatment::*;
+            use Held::*;
             $(
                 $(#[$only])*
                 {
@@ -141,8 +262,8 @@ calls! {
         => Contained;
     #[cfg(target_arch = "x86_64")]
     SYS_arch_prctl => Contained;
-    // Its own signals, and a timer that signals it, as git's to say how far a long checkout has come.
-    SYS_rt_sigaction | SYS_rt_sigprocmask | SYS_rt_sigreturn | SYS_sigaltstack | SYS_setitimer => Contained;
+    // Its own signals.
+    SYS_rt_sigaction | SYS_rt_sigprocmask | SYS_rt_sigreturn | SYS_sigaltstack => Contained;
     // Descriptors it holds: reading and writing them, syncing them to disk, waiting on them, and making new ones
     // that name nothing, a pipe, an event counter, and a waiting list.
     SYS_read | SYS_write | SYS_writev | SYS_lseek | SYS_close | SYS_fstat | SYS_getdents64 | SYS_fsync
@@ -150,27 +271,17 @@ calls! {
         | SYS_epoll_pwait | SYS_epoll_pwait2 => Contained;
     #[cfg(target_arch = "x86_64")]
     SYS_poll | SYS_epoll_wait => Contained;
-    // Descriptors it holds, again under another number, as a process about to start git sets its input and output.
-    SYS_dup | SYS_dup3 => Contained;
-    #[cfg(target_arch = "x86_64")]
-    SYS_dup2 => Contained;
     // Sockets it holds: listening and accepting on one bound already, and receiving, and its options. Listening on
     // one not yet bound gives an Internet socket an address of the kernel's choosing, but making one is refused.
     SYS_listen | SYS_accept4 | SYS_recvfrom | SYS_getsockopt | SYS_shutdown => Contained;
     // Time, randomness, and which user it runs as.
     SYS_clock_nanosleep | SYS_getrandom | SYS_geteuid => Contained;
-    // The directory it works in, which git asks for as it finds its repository, and its own process's number.
-    SYS_getcwd | SYS_getpid => Contained;
 
     // Which processors it may run on, and its own limits.
     SYS_sched_getaffinity | SYS_prlimit64 => OwnProcess { pid: 0 };
-    // A descriptor that stands for a process it started, git, by which it learns when that ends.
-    SYS_pidfd_open => OwnChild { pid: 0 };
-    // Waiting for a process it started to end, as no process can wait for one it did not.
-    SYS_wait4 | SYS_waitid => Contained;
     SYS_ioctl => TerminalRequest;
-    SYS_fcntl => Listed { argument: 1, what: "command", listed: COMMANDS };
-    SYS_prctl => Listed { argument: 0, what: "option", listed: OPTIONS };
+    SYS_fcntl => Listed { argument: 1, what: "command", listed: COMMANDS, uses: HELD_COMMANDS };
+    SYS_prctl => Listed { argument: 0, what: "option", listed: OPTIONS, uses: &[] };
     SYS_clone => Start(Flags::Argument(0));
     SYS_clone3 => Start(Flags::Structure(0));
     #[cfg(target_arch = "x86_64")]
@@ -220,10 +331,33 @@ calls! {
         | SYS_shmctl | SYS_mq_open | SYS_mq_unlink | SYS_mq_timedsend | SYS_mq_timedreceive | SYS_mq_notify
         => Refused(MESSAGES);
     SYS_process_vm_readv | SYS_process_vm_writev | SYS_ptrace | SYS_pidfd_getfd => Refused(OTHER_PROCESSES);
-    SYS_io_uring_setup | SYS_io_uring_enter | SYS_io_uring_register | SYS_open_by_handle_at | SYS_name_to_handle_at
+    // Makes a ring through which the kernel opens, reads, and writes files, and makes and connects sockets, out of the
+    // observer's sight. It fails as on a kernel without it, so that libuv, Node's event loop, does each of those by a
+    // call of its own; using a ring, which nothing then has, is refused.
+    SYS_io_uring_setup => Denied;
+    SYS_io_uring_enter | SYS_io_uring_register | SYS_open_by_handle_at | SYS_name_to_handle_at
         => Refused(UNSEEN_OPENS);
     #[cfg(target_arch = "x86_64")]
     SYS_uselib => Refused(UNSEEN_OPENS);
+
+    // Held: each allowed only to the programs whose own rules say they make it.
+    SYS_getpid | SYS_getppid => Only(ProcessIds, &Contained);
+    SYS_getuid | SYS_getgid | SYS_getegid => Only(Rights, &Contained);
+    SYS_capget => Only(Rights, &OwnCapabilities { header: 0 });
+    SYS_uname => Only(SystemName, &Contained);
+    SYS_getcwd => Only(WorkingDirectory, &Contained);
+    SYS_sched_getparam | SYS_sched_getscheduler => Only(Scheduling, &OwnProcess { pid: 0 });
+    SYS_sched_yield => Only(Yields, &Contained);
+    SYS_tgkill => Only(SignalsItself, &SignalsCallingThread { process: 0, thread: 1, signal: 2, signals: &[libc::SIGTERM] });
+    SYS_setsockopt => Only(SocketBuffers, &Listed { argument: 1, what: "level", listed: &[], uses: SOCKET_LEVELS });
+    #[cfg(target_arch = "x86_64")]
+    SYS_dup2 => Only(Renumbers, &Contained);
+    SYS_setpgid => Only(LeadsANewGroup, &OwnNewGroup { pid: 0, group: 1 });
+    // Only a process's own children can be waited for.
+    SYS_waitid | SYS_wait4 => Only(WaitsForChildren, &Contained);
+    SYS_pidfd_open => Only(WatchesChildren, &OwnChild { pid: 0 });
+    // Asking a process to end, and ending it.
+    SYS_kill => Only(SignalsChildren, &SignalsOwnChild { pid: 0, signal: 1, signals: &[libc::SIGTERM, libc::SIGKILL] });
 }
 
 #[cfg(test)]

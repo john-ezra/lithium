@@ -152,7 +152,9 @@ async fn waiting(record: &Record, waits: &mut mpsc::UnboundedReceiver<()>) -> Op
         if let Some(message) = record.first_waiting() {
             return Some(message);
         }
-        waits.recv().await?;
+        // Outside the task's budget, so that an agent whose wake spends all of it each time, reading without pause,
+        // cannot hold off a message that has been sent: Tokio's channels wait while no budget is left.
+        tokio::task::unconstrained(waits.recv()).await?;
     }
 }
 
@@ -790,6 +792,46 @@ mod tests {
         assert_eq!((before, after), (1, Ok(2)), "the agent was asked to wake again before it took a turn");
         let items = thread.subscribe().0.items;
         assert_eq!(items.iter().map(|item| item.text.as_str()).collect::<Vec<_>>(), ["First", "Answered"]);
+    }
+
+    /// An agent that is always ready to read more between turns, as one whose program writes without pause, and
+    /// never wakes, and replies.
+    struct Flooding;
+
+    impl Agent for Flooding {
+        fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+            Box::pin(async move {
+                let reply = turn.start_item(ItemKind::AssistantText, "Answered");
+                turn.complete(reply);
+                Ok(())
+            })
+        }
+
+        fn wake(&mut self) -> crate::agent::WakeFuture<'_> {
+            // Each read of a pipe that always has more takes from the task's budget, and waits only once it is spent.
+            Box::pin(async {
+                loop {
+                    tokio::task::consume_budget().await;
+                }
+            })
+        }
+    }
+
+    /// However much an agent reads between turns, a message that waits is answered.
+    #[tokio::test]
+    async fn a_message_is_answered_however_much_the_agent_reads_between_turns() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let thread =
+            Thread::start(store.create("test", "/", None).unwrap(), store.clone(), Box::new(Flooding), unlisted());
+        let (_, mut events) = thread.subscribe();
+        // Long enough for the thread to be waiting for a message as the agent reads.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        thread.send("First".to_owned());
+        let answered = async { while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {} };
+
+        assert!(tokio::time::timeout(Duration::from_secs(5), answered).await.is_ok(), "the message was never answered");
     }
 
     /// An agent whose every turn asks once and then notes what the user does, in `heard`, until the user interrupts.

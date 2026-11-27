@@ -1,15 +1,18 @@
 //! What Null Code's programs may reach, in one place.
 //!
 //! A path is judged by the [`rules`](Allowed::new) below, read top to bottom: the first that covers it decides it,
-//! and a path none covers is not allowed. Every path a call names is judged three ways, and each must be allowed: as
-//! the program wrote it, by where it really leads, and by where each link the kernel reads on the way lies. An open
-//! is judged a fourth way, by the file the kernel opened. A call that only looks at a path may also look at any
-//! directory on the way to a place a rule allows, and at nothing else there. Everything else a program can reach is
-//! judged by [`Allowed::judge`] alone: Unix sockets, and of their addresses only the daemon's own; no other program
-//! than those the daemon [starts](Places::started); no call the call table refuses; and nothing the observer cannot
+//! and a path none covers is not allowed. A program may have rules of its own besides, read before these, as Claude's
+//! adapter has in `adapter.rs`; every other program is judged by these alone. Every path a call names is judged
+//! three ways, and each must be allowed: as the program wrote it, by where it really leads, and by where each link
+//! the kernel reads on the way lies. An open is judged a fourth way, by the file the kernel opened. A call that only
+//! looks at a path may also look at any directory on the way to a place a rule allows, and at nothing else there.
+//! Everything else a program can reach is judged by [`Allowed::judge`] alone: Unix sockets, and of their addresses
+//! only the daemon's own; no other program but those a program's own rules say it starts; no call only some programs
+//! make but those a program's own rules say it makes; no call the call table refuses; and nothing the observer cannot
 //! see.
 
-use crate::reach::{Address, Named, Opened, Reach};
+use crate::calls::Held;
+use crate::reach::{Address, Named, Opened, Reach, Reached};
 use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, Read};
@@ -29,43 +32,80 @@ pub struct Places {
     pub folder: PathBuf,
     /// The programs observed.
     pub programs: Vec<PathBuf>,
-    /// The programs the daemon starts, where it finds them: the user's own `git`.
-    pub started: Vec<PathBuf>,
 }
 
 pub struct Allowed {
+    /// What every program is judged by.
+    every: Table,
+    /// The programs with rules of their own, each with what it is judged by: its own rules, then every program's.
+    own: Vec<(Program, Table)>,
+    socket: PathBuf,
+}
+
+/// Rules, read top to bottom, the programs they allow to be started, and the calls only some programs make that
+/// they allow.
+struct Table {
     rules: Vec<Rule>,
     /// Every directory on the way to a place a rule allows.
     on_the_way: HashSet<PathBuf>,
-    socket: PathBuf,
-    /// Where each program the daemon starts really is.
-    started: Vec<PathBuf>,
+    starts: Vec<Start>,
+    makes: Vec<Held>,
 }
 
-struct Rule {
-    covers: Covers,
-    verdict: Verdict,
-    reason: &'static str,
+/// The rules of a program's own.
+pub(crate) struct Program {
+    /// The program, as the kernel names the file its process runs.
+    pub program: PathBuf,
+    pub rules: Vec<Rule>,
+    pub starts: Vec<Start>,
+    /// The calls only some programs make that it makes.
+    pub makes: Vec<Held>,
 }
 
-enum Covers {
+#[derive(Clone)]
+pub(crate) struct Rule {
+    pub covers: Covers,
+    pub verdict: Verdict,
+    pub reason: &'static str,
+}
+
+#[derive(Clone)]
+pub(crate) enum Covers {
     /// A directory and everything in it.
     Under(PathBuf),
     /// These files.
     Each(Vec<PathBuf>),
+    /// This file of every process's own directory in `/proc`: `/proc/<id>/<file>`, by any process's id in decimal
+    /// digits, and `/proc/self/<file>`, as the observer names the program's own.
+    OfEachProcess(&'static str),
+}
+
+/// A program another may start, by the one name it is started by, leading where it leads now through the links on
+/// the way now: started by any other name, or through anything changed on the way, it is not allowed.
+#[derive(Clone)]
+pub(crate) struct Start {
+    named: Named,
+}
+
+impl Start {
+    pub fn by(name: &Path) -> io::Result<Self> {
+        let (leads_to, links) = walked(name)?;
+        Ok(Self { named: Named { written: name.to_owned(), leads_to, links } })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Verdict {
+pub(crate) enum Verdict {
     Allowed,
     /// Allowed to calls that only look at what is there.
     Looks,
     Never,
 }
 
-/// A reach that is not allowed, and why.
+/// A reach that is not allowed, the program that made it, and why.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Breach {
+    pub by: Option<PathBuf>,
     pub reach: Reach,
     pub why: String,
 }
@@ -92,27 +132,12 @@ impl Allowed {
     /// in are read from the system.
     pub fn new(places: &Places) -> io::Result<Self> {
         let mut libraries = Vec::new();
-        for program in places.programs.iter().chain(&places.started) {
+        for program in &places.programs {
             libraries.extend(libraries_of(program)?);
         }
-        let programs =
-            places.programs.iter().chain(&places.started).flat_map(|program| on_the_way_to(program)).collect();
-        let started = places
-            .started
-            .iter()
-            .map(|program| crate::observe::walk(std::process::id() as libc::pid_t, program).0)
-            .collect();
+        let programs = places.programs.iter().map(|program| on_the_way_to(program)).collect::<io::Result<Vec<_>>>()?;
+        let programs = programs.into_iter().flatten().collect();
         let group = control_group()?;
-        // Where git looks for them when no setting says otherwise, and, for each there, every link on the way to it
-        // and where it leads.
-        let git_settings = [".gitconfig", ".config/git/config", ".config/git/ignore", ".config/git/attributes"]
-            .map(|file| places.home.join(file))
-            .into_iter()
-            .flat_map(|file| match file.canonicalize() {
-                Ok(_) => on_the_way_to(&file),
-                Err(_) => vec![file],
-            })
-            .collect();
         let mut socket = vec![places.socket.clone()];
         socket.extend(places.socket.parent().map(Path::to_owned));
         let rules = vec![
@@ -134,13 +159,7 @@ impl Allowed {
             Rule {
                 covers: Covers::Each(programs),
                 verdict: Verdict::Allowed,
-                reason: "the programs themselves, and those the daemon starts, which the kernel maps to run them",
-            },
-            Rule {
-                covers: Covers::Each(git_settings),
-                verdict: Verdict::Allowed,
-                reason: "the user's own settings for git, and the files of names it ignores and of attributes it gives \
-                         paths, which the daemon's git reads as the user's git does",
+                reason: "the programs themselves, which the kernel maps to run them",
             },
             Rule {
                 covers: Covers::Under(places.home.clone()),
@@ -152,27 +171,6 @@ impl Allowed {
                 covers: Covers::Each(libraries),
                 verdict: Verdict::Allowed,
                 reason: "the shared libraries the programs are linked against, as the dynamic loader finds them",
-            },
-            Rule {
-                covers: Covers::Each(vec!["/dev/null".into()]),
-                verdict: Verdict::Allowed,
-                reason: "the empty device, which the daemon gives git as its input, having none to give",
-            },
-            Rule {
-                covers: Covers::Each(vec!["/etc/gitconfig".into(), "/etc/gitattributes".into()]),
-                verdict: Verdict::Allowed,
-                reason: "the system's settings for git, and its file of the attributes git gives paths, which git \
-                         reads before the user's",
-            },
-            Rule {
-                covers: Covers::Each(on_the_way_to(Path::new("/etc/localtime"))),
-                verdict: Verdict::Allowed,
-                reason: "the system's time zone, which git reads to say in a branch's log when it was made",
-            },
-            Rule {
-                covers: Covers::Each(vec!["/usr/share/locale".into()]),
-                verdict: Verdict::Looks,
-                reason: "where git's translations are, which it looks for as it starts",
             },
             Rule {
                 covers: Covers::Each(vec!["/etc/ld.so.cache".into()]),
@@ -188,14 +186,14 @@ impl Allowed {
             Rule {
                 covers: Covers::Each(vec!["/proc/self/maps".into()]),
                 verdict: Verdict::Allowed,
-                reason: "the program's own memory map, which glibc reads to find the main thread's stack when Rust \
-                         asks where it is, to guard against its overflow",
+                reason: "the program's own memory map, which glibc reads to find the main thread's stack when Rust, \
+                         or V8 in Node, asks where it is, to guard against its overflow",
             },
             Rule {
                 covers: Covers::Each(vec!["/proc/self/cgroup".into()]),
                 verdict: Verdict::Allowed,
                 reason: "the program's own control group, which Rust reads when the daemon's runtime asks how many \
-                         processors it may use",
+                         processors it may use, and libuv in Node to find the group's memory limits",
             },
             Rule {
                 covers: Covers::Each(group.iter().map(|group| group.join("cgroup.controllers")).collect()),
@@ -214,65 +212,101 @@ impl Allowed {
                 reason: "which processors are online, which glibc reads when it counts them",
             },
         ];
-        let mut allowed = Self { rules, on_the_way: HashSet::new(), socket: places.socket.clone(), started };
-        let places: Vec<PathBuf> = allowed
+        Ok(Self { every: Table::new(rules, Vec::new(), Vec::new()), own: Vec::new(), socket: places.socket.clone() })
+    }
+
+    /// These rules, and `programs`, each judged by its own rules before those of every program. A program given rules
+    /// of its own already has these besides, after them.
+    pub(crate) fn with(mut self, programs: Vec<Program>) -> Self {
+        let mut own: Vec<Program> = std::mem::take(&mut self.own).into_iter().map(|(program, _)| program).collect();
+        for added in programs {
+            match own.iter_mut().find(|own| own.program == added.program) {
+                Some(own) => {
+                    own.rules.extend(added.rules);
+                    own.starts.extend(added.starts);
+                    own.makes.extend(added.makes);
+                }
+                None => own.push(added),
+            }
+        }
+        for program in own {
+            let rules = program.rules.iter().chain(&self.every.rules).cloned().collect();
+            let table = Table::new(rules, program.starts.clone(), program.makes.clone());
+            self.own.push((program, table));
+        }
+        self
+    }
+
+    /// Why `reach`, made by the program `by`, is not allowed, if it is not.
+    pub fn judge(&self, by: Option<&Path>, reach: &Reach) -> Option<String> {
+        let table =
+            self.own.iter().find(|(own, _)| Some(own.program.as_path()) == by).map_or(&self.every, |own| &own.1);
+        match reach {
+            Reach::Open { path, opened } => table.judge_named(path, false).or_else(|| match opened {
+                Opened::Nothing => None,
+                Opened::File(file) if *file == path.leads_to => None,
+                Opened::File(file) => table.judge_path(file, false).map(|why| as_at("it opened", file, why)),
+                Opened::Unknown => Some("the observer could not learn what it opened".to_owned()),
+            }),
+            Reach::Path { path, looks, .. } => table.judge_named(path, *looks),
+            Reach::Socket { family: libc::AF_UNIX } => None,
+            Reach::Socket { .. } => Some("only local sockets, of the Unix family, are allowed".to_owned()),
+            Reach::Address { address: Address::Unix(path), .. }
+                if path.written == self.socket && path.leads_to == self.socket =>
+            {
+                table.judge_links(path)
+            }
+            Reach::Address { .. } => Some("the only address allowed is the daemon's own socket".to_owned()),
+            Reach::Exec { path } if table.starts.iter().any(|start| start.named == *path) => None,
+            Reach::Exec { .. } => Some("the conversation starts no other program".to_owned()),
+            Reach::Refused { why, .. } => Some((*why).to_owned()),
+            Reach::Denied { .. } => None,
+            Reach::Held { held, .. } if table.makes.contains(held) => None,
+            Reach::Held { .. } => Some("only a program whose own rules say it makes this call may".to_owned()),
+            Reach::Unseen { .. } => Some("what it reached cannot be seen, so it cannot be allowed".to_owned()),
+        }
+    }
+
+    /// Everything in `reaches` that is not allowed, each once for each program that made it.
+    pub fn breaches(&self, reaches: &[Reached]) -> Vec<Breach> {
+        let mut breaches: Vec<Breach> = Vec::new();
+        for Reached { by, reach } in reaches {
+            if !breaches.iter().any(|breach| breach.by == *by && breach.reach == *reach)
+                && let Some(why) = self.judge(by.as_deref(), reach)
+            {
+                breaches.push(Breach { by: by.clone(), reach: reach.clone(), why });
+            }
+        }
+        breaches
+    }
+}
+
+impl Table {
+    fn new(rules: Vec<Rule>, starts: Vec<Start>, makes: Vec<Held>) -> Self {
+        let mut table = Self { rules, on_the_way: HashSet::new(), starts, makes };
+        let places: Vec<PathBuf> = table
             .rules
             .iter()
             .filter(|rule| rule.verdict == Verdict::Allowed)
             .flat_map(|rule| match &rule.covers {
                 Covers::Under(directory) => std::slice::from_ref(directory),
                 Covers::Each(files) => files.as_slice(),
+                Covers::OfEachProcess(_) => &[],
             })
-            .filter(|place| allowed.judge_path(place, false).is_none())
+            .filter(|place| table.judge_path(place, false).is_none())
             .cloned()
             .collect();
-        allowed.on_the_way = places.iter().flat_map(|place| place.ancestors().skip(1)).map(Path::to_owned).collect();
-        Ok(allowed)
-    }
-
-    /// Why `reach` is not allowed, if it is not.
-    pub fn judge(&self, reach: &Reach) -> Option<String> {
-        match reach {
-            Reach::Open { path, opened } => self.judge_named(path, false).or_else(|| match opened {
-                Opened::Nothing => None,
-                Opened::File(file) if *file == path.leads_to => None,
-                Opened::File(file) => self.judge_path(file, false).map(|why| as_at("it opened", file, why)),
-                Opened::Unknown => Some("the observer could not learn what it opened".to_owned()),
-            }),
-            Reach::Path { path, looks, .. } => self.judge_named(path, *looks),
-            Reach::Socket { family: libc::AF_UNIX } => None,
-            Reach::Socket { .. } => Some("only local sockets, of the Unix family, are allowed".to_owned()),
-            Reach::Address { address: Address::Unix(path), .. }
-                if path.written == self.socket && path.leads_to == self.socket =>
-            {
-                self.judge_links(path)
-            }
-            Reach::Address { .. } => Some("the only address allowed is the daemon's own socket".to_owned()),
-            Reach::Exec { path } if self.started.contains(&path.leads_to) => self.judge_named(path, false),
-            Reach::Exec { .. } => Some("the conversation starts no other program than the daemon's git".to_owned()),
-            Reach::Refused { why, .. } => Some((*why).to_owned()),
-            Reach::Unseen { .. } => Some("what it reached cannot be seen, so it cannot be allowed".to_owned()),
-        }
-    }
-
-    /// Everything in `reaches` that is not allowed, each once.
-    pub fn breaches(&self, reaches: &[Reach]) -> Vec<Breach> {
-        let mut breaches: Vec<Breach> = Vec::new();
-        for reach in reaches {
-            if !breaches.iter().any(|breach| breach.reach == *reach)
-                && let Some(why) = self.judge(reach)
-            {
-                breaches.push(Breach { reach: reach.clone(), why });
-            }
-        }
-        breaches
+        table.on_the_way = places.iter().flat_map(|place| place.ancestors().skip(1)).map(Path::to_owned).collect();
+        table
     }
 
     fn judge_named(&self, path: &Named, looks: bool) -> Option<String> {
         if let Some(why) = self.judge_path(&path.written, looks) {
             return Some(why.to_owned());
         }
-        if let Some(why) = self.judge_path(&path.leads_to, looks) {
+        // Stopped short at a part that is missing, through no link, the kernel reached no more than the name says.
+        let stopped_short = path.links.is_empty() && path.written.starts_with(&path.leads_to);
+        if !stopped_short && let Some(why) = self.judge_path(&path.leads_to, looks) {
             return Some(as_at("it leads to", &path.leads_to, why));
         }
         self.judge_links(path)
@@ -287,6 +321,7 @@ impl Allowed {
         let rule = self.rules.iter().find(|rule| match &rule.covers {
             Covers::Under(directory) => path.starts_with(directory),
             Covers::Each(files) => files.iter().any(|file| file == path),
+            Covers::OfEachProcess(file) => is_of_a_process(path, file),
         });
         match rule {
             Some(rule) if rule.verdict == Verdict::Allowed => None,
@@ -299,21 +334,46 @@ impl Allowed {
     }
 }
 
+/// Whether `path` is `/proc/<id>/<file>`, by an id of decimal digits alone, or `/proc/self/<file>`.
+fn is_of_a_process(path: &Path, file: &str) -> bool {
+    let Ok(within) = path.strip_prefix("/proc") else { return false };
+    let parts: Option<Vec<_>> = within.iter().map(|part| part.to_str()).collect();
+    match parts.as_deref().unwrap_or_default() {
+        [process, named] if named == &file => {
+            *process == "self" || (!process.is_empty() && process.bytes().all(|byte| byte.is_ascii_digit()))
+        }
+        _ => false,
+    }
+}
+
 fn as_at(role: &str, path: &Path, why: &str) -> String {
     format!("{role} {}: {why}", path.display())
 }
 
 /// `path`, every link the kernel reads on the way along it, and where it leads, as the observer follows each path a
 /// program names, so that a file allowed by its name is allowed however the observer finds it reached.
-fn on_the_way_to(path: &Path) -> Vec<PathBuf> {
-    let (leads_to, links) = crate::observe::walk(std::process::id() as libc::pid_t, path);
-    [path.to_owned()].into_iter().chain(links).chain([leads_to]).collect()
+pub(crate) fn on_the_way_to(path: &Path) -> io::Result<Vec<PathBuf>> {
+    let (leads_to, links) = walked(path)?;
+    Ok([path.to_owned()].into_iter().chain(links).chain([leads_to]).collect())
+}
+
+/// Where `path` leads, followed from here, and the links on the way, or why a link on the way cannot be read.
+fn walked(path: &Path) -> io::Result<(PathBuf, Vec<PathBuf>)> {
+    crate::observe::walk(std::process::id() as libc::pid_t, path).map_err(|part| {
+        io::Error::other(format!(
+            "cannot look at the {} at {} on the way to {}: {}",
+            part.what,
+            part.at.display(),
+            path.display(),
+            part.error
+        ))
+    })
 }
 
 /// The shared libraries `program` is linked against, as the system's own dynamic loader finds them, by the names it
 /// gives them and every link on the way to each, asked without running the program: a program built without a loader
 /// links none.
-fn libraries_of(program: &Path) -> io::Result<Vec<PathBuf>> {
+pub(crate) fn libraries_of(program: &Path) -> io::Result<Vec<PathBuf>> {
     let Some(loader) = interpreter(&std::fs::read(program)?) else { return Ok(Vec::new()) };
     if loader != Path::new(LOADER) {
         let named = loader.display();
@@ -322,7 +382,8 @@ fn libraries_of(program: &Path) -> io::Result<Vec<PathBuf>> {
     let listing = listed(Command::new(&loader).arg("--list").arg(program).env_clear()).map_err(|error| {
         io::Error::other(format!("{LOADER} cannot list the libraries of {}: {error}", program.display()))
     })?;
-    Ok(listed_libraries(&listing).into_iter().chain([loader]).flat_map(|library| on_the_way_to(&library)).collect())
+    let found = listed_libraries(&listing).into_iter().chain([loader]).map(|library| on_the_way_to(&library));
+    Ok(found.collect::<io::Result<Vec<_>>>()?.into_iter().flatten().collect())
 }
 
 /// The paths of the libraries in the loader's `listing`.
@@ -384,7 +445,7 @@ fn interpreter(elf: &[u8]) -> Option<PathBuf> {
 
 /// The directory of the control group this process is in, which the programs inherit, if the system has the
 /// unified hierarchy.
-fn control_group() -> io::Result<Option<PathBuf>> {
+pub(crate) fn control_group() -> io::Result<Option<PathBuf>> {
     let groups = std::fs::read_to_string("/proc/self/cgroup")?;
     // The unified hierarchy's line is `0::<group>`.
     let group = groups.lines().find_map(|line| line.strip_prefix("0::"));
@@ -407,7 +468,6 @@ mod tests {
             socket: "/run/test/nullcoded.sock".into(),
             folder: folder.into(),
             programs: Vec::new(),
-            started: Vec::new(),
         })
         .unwrap()
     }
@@ -433,9 +493,9 @@ mod tests {
     fn the_state_directory_is_allowed_inside_the_home_directory_and_nothing_else_there_is() {
         let allowed = allowed("/home/user", "/home/user/.local/state/nullcode", "/srv/project");
 
-        assert_eq!(allowed.judge(&open(plain("/home/user/.local/state/nullcode/threads/1.jsonl"))), None);
+        assert_eq!(allowed.judge(None, &open(plain("/home/user/.local/state/nullcode/threads/1.jsonl"))), None);
         for elsewhere in ["/home/user/.local/state/nullcode-other/x", "/home/user/.config/some-tool/credentials"] {
-            let why = allowed.judge(&open(plain(elsewhere)));
+            let why = allowed.judge(None, &open(plain(elsewhere)));
             assert!(why.as_ref().is_some_and(|why| why.contains("home directory")), "{elsewhere} was judged {why:?}");
         }
     }
@@ -444,22 +504,8 @@ mod tests {
     fn the_threads_folder_is_allowed_inside_the_home_directory_as_projects_are_kept_there() {
         let allowed = allowed("/home/user", "/home/user/.local/state/nullcode", "/home/user/Projects/app");
 
-        assert_eq!(allowed.judge(&open(plain("/home/user/Projects/app/src/main.rs"))), None);
-        assert!(allowed.judge(&open(plain("/home/user/Projects/other/notes"))).is_some());
-    }
-
-    /// The daemon's git reads the user's own settings for git, as the user's git does, and nothing else beside them.
-    #[test]
-    fn the_users_git_settings_are_allowed_in_the_home_directory_and_nothing_beside_them_is() {
-        let allowed = allowed("/home/user", "/home/user/.local/state/nullcode", "/srv/project");
-
-        for settings in ["/home/user/.gitconfig", "/home/user/.config/git/config", "/home/user/.config/git/ignore"] {
-            assert_eq!(allowed.judge(&open(plain(settings))), None, "{settings}");
-        }
-        for beside in ["/home/user/.git-credentials", "/home/user/.config/git/credentials", "/home/user/.config/git"] {
-            let why = allowed.judge(&open(plain(beside)));
-            assert!(why.as_ref().is_some_and(|why| why.contains("home directory")), "{beside} was judged {why:?}");
-        }
+        assert_eq!(allowed.judge(None, &open(plain("/home/user/Projects/app/src/main.rs"))), None);
+        assert!(allowed.judge(None, &open(plain("/home/user/Projects/other/notes"))).is_some());
     }
 
     #[test]
@@ -467,13 +513,13 @@ mod tests {
         let allowed = allowed("/home/user", "/var/state", "/srv/project");
 
         let into_home = named("/srv/project/link", "/home/user/.ssh/id_ed25519", &["/srv/project/link"]);
-        assert!(allowed.judge(&open(into_home)).unwrap().contains("home directory"));
+        assert!(allowed.judge(None, &open(into_home)).unwrap().contains("home directory"));
         let through_home = named("/srv/project/a/b", "/srv/project/notes", &["/srv/project/a", "/home/user/x/b"]);
-        assert!(allowed.judge(&open(through_home)).unwrap().contains("/home/user/x/b"));
+        assert!(allowed.judge(None, &open(through_home)).unwrap().contains("/home/user/x/b"));
         let opened_elsewhere = Reach::Open { path: plain("/srv/project/notes"), opened: Opened::File("/etc/x".into()) };
-        assert!(allowed.judge(&opened_elsewhere).unwrap().contains("it opened /etc/x"));
+        assert!(allowed.judge(None, &opened_elsewhere).unwrap().contains("it opened /etc/x"));
         let unnamed = Reach::Open { path: plain("/srv/project/notes"), opened: Opened::Unknown };
-        assert!(allowed.judge(&unnamed).is_some());
+        assert!(allowed.judge(None, &unnamed).is_some());
     }
 
     #[test]
@@ -481,12 +527,12 @@ mod tests {
         let allowed = allowed("/home/user", "/home/user/.local/state/nullcode", "/srv/project");
 
         for on_the_way in ["/home/user", "/home/user/.local", "/home", "/run/test", "/"] {
-            assert_eq!(allowed.judge(&look(on_the_way)), None, "{on_the_way}");
+            assert_eq!(allowed.judge(None, &look(on_the_way)), None, "{on_the_way}");
         }
-        assert!(allowed.judge(&open(plain("/home/user"))).is_some());
-        assert!(allowed.judge(&look("/home/user/.ssh")).is_some());
+        assert!(allowed.judge(None, &open(plain("/home/user"))).is_some());
+        assert!(allowed.judge(None, &look("/home/user/.config")).is_some());
         let made = Reach::Path { call: "mkdir", path: plain("/home/user/.local"), looks: false };
-        assert!(allowed.judge(&made).is_some());
+        assert!(allowed.judge(None, &made).is_some());
     }
 
     #[test]
@@ -504,15 +550,14 @@ mod tests {
             socket: "/run/test/nullcoded.sock".into(),
             folder: "/srv/project".into(),
             programs: vec![named.clone()],
-            started: Vec::new(),
         })
         .unwrap();
-        let (leads_to, links) = crate::observe::walk(std::process::id() as libc::pid_t, &named);
+        let (leads_to, links) = walked(&named).unwrap();
         std::fs::remove_dir_all(&base).unwrap();
 
         assert_eq!(links.len(), 2, "the layout is not as the test means it: {links:?}");
         let path = Named { written: named, leads_to, links };
-        assert_eq!(allowed.judge(&open(path)), None);
+        assert_eq!(allowed.judge(None, &open(path)), None);
     }
 
     #[test]
@@ -534,10 +579,40 @@ mod tests {
         let address = |address| Reach::Address { call: "connect", address };
         let socket = "/run/test/nullcoded.sock";
 
-        assert_eq!(allowed.judge(&address(Address::Unix(plain(socket)))), None);
-        assert!(allowed.judge(&address(Address::Unix(named(socket, "/run/other.sock", &[socket])))).is_some());
-        assert!(allowed.judge(&address(Address::Unix(plain("/run/systemd/resolve/io.systemd.Resolve")))).is_some());
-        assert!(allowed.judge(&address(Address::Abstract(Vec::new()))).is_some());
-        assert!(allowed.judge(&address(Address::Inet("127.0.0.1:9".parse().unwrap()))).is_some());
+        assert_eq!(allowed.judge(None, &address(Address::Unix(plain(socket)))), None);
+        assert!(allowed.judge(None, &address(Address::Unix(named(socket, "/run/other.sock", &[socket])))).is_some());
+        assert!(
+            allowed.judge(None, &address(Address::Unix(plain("/run/systemd/resolve/io.systemd.Resolve")))).is_some()
+        );
+        assert!(allowed.judge(None, &address(Address::Abstract(Vec::new()))).is_some());
+        assert!(allowed.judge(None, &address(Address::Inet("127.0.0.1:9".parse().unwrap()))).is_some());
+    }
+
+    /// Each kind of program the daemon runs adds what the daemon does to run it, so the daemon's rules are those of
+    /// every kind added, together.
+    #[test]
+    fn rules_given_a_program_twice_are_its_rules_together() {
+        let daemon = PathBuf::from("/bin/nullcoded");
+        let given = |path: &str, makes: Held| Program {
+            program: daemon.clone(),
+            rules: vec![Rule {
+                covers: Covers::Each(vec![path.into()]),
+                verdict: Verdict::Allowed,
+                reason: "a file the test allows",
+            }],
+            starts: Vec::new(),
+            makes: vec![makes],
+        };
+        let allowed = allowed("/home/user", "/var/state", "/srv/project")
+            .with(vec![given("/etc/first", Held::LeadsANewGroup)])
+            .with(vec![given("/etc/second", Held::WaitsForChildren)]);
+
+        for path in ["/etc/first", "/etc/second"] {
+            assert_eq!(allowed.judge(Some(&daemon), &open(plain(path))), None, "{path}");
+        }
+        for held in [Held::LeadsANewGroup, Held::WaitsForChildren] {
+            assert_eq!(allowed.judge(Some(&daemon), &Reach::Held { call: "call", held }), None, "{held}");
+        }
+        assert!(allowed.judge(None, &open(plain("/etc/first"))).is_some(), "another program was given its rules");
     }
 }
