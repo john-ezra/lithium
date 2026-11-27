@@ -277,15 +277,18 @@ impl Changes {
     }
 
     /// What the view says under its bar, in lines of the page's width: that the changes are from the commit the
-    /// folder is at now, each bound that cut them, and that a terminal too narrow shows one column.
+    /// folder is at now, each bound that cut them, and that a terminal too narrow shows one column. A page too short
+    /// for them all whole keeps a line, cut to fit, of each that says the changes shown are not all of them, and
+    /// nothing of the others, so that the change gives way before they do.
     fn notes(&self, app: &App, width: u16) -> Vec<String> {
-        let mut notes = Vec::new();
+        // Each that says the changes shown are not all of them.
+        let mut partial = Vec::new();
         if let State::Read(diff) = &self.state {
             if let Since::Now(_) = diff.since {
-                notes.push("This thread has no record of the commit it started at, so these are the changes since the commit its folder is at now.".to_owned());
+                partial.push("This thread has no record of the commit it started at, so these are the changes since the commit its folder is at now.".to_owned());
             }
             for cut in &diff.cut {
-                notes.push(match cut {
+                partial.push(match cut {
                     Cut::Long { bytes, every_file: true } => format!(
                         "The changes are longer than the {} the daemon reads, so those it did not reach show no lines.",
                         size(*bytes)
@@ -303,14 +306,16 @@ impl Changes {
                 });
             }
         }
-        if self.side_by_side && width < SIDE_BY_SIDE_LEAST {
-            notes.push(format!("Side by side needs {SIDE_BY_SIDE_LEAST} columns, so this shows one column."));
-        }
+        let narrow = (self.side_by_side && width < SIDE_BY_SIDE_LEAST)
+            .then(|| format!("Side by side needs {SIDE_BY_SIDE_LEAST} columns, so this shows one column."));
         let room = usize::from(width).saturating_sub(2);
-        let lines: Vec<String> = notes.iter().flat_map(|note| wrapped(app, note, room)).collect();
+        let lines: Vec<String> = partial.iter().chain(&narrow).flat_map(|note| wrapped(app, note, room)).collect();
         // No more than leaves the change some rows.
         let most = usize::from(app.size().1).saturating_sub(6) / 2;
-        lines.into_iter().take(most).collect()
+        if lines.len() <= most {
+            return lines;
+        }
+        partial.iter().map(|note| cut_end(app, note, room)).collect()
     }
 
     /// Draws the view as it stands, with the word for the link to the daemon while it is `down`, and the key that
@@ -344,19 +349,20 @@ impl Changes {
             .height(u16::try_from(notes.len()).unwrap_or(0))
             .visible(!notes.is_empty());
         let files = self.files_read();
+        let (listed, shown) = self.room(app);
+        let scrolls = self.chosen_rows(app) > shown;
         let other_way = if self.side_by_side { "s one column" } else { "s side by side" };
         let keys = [
             Some("esc back"),
             (files > 1).then_some("tab file"),
             (files > 0 && width >= SIDE_BY_SIDE_LEAST).then_some(other_way),
-            (files > 0).then_some("↑↓ scroll"),
+            scrolls.then_some("↑↓ scroll"),
             reachable.then_some("r read again"),
             Some("ctrl+t threads"),
             Some("ctrl+c quit"),
         ];
         let keys: Vec<&str> = keys.into_iter().flatten().collect();
         self.keys.set_text(fitted(app, &keys, usize::from(width)));
-        let (listed, shown) = self.room(app);
         self.files.clear();
         self.rows.clear();
         let said = match &self.state {
@@ -412,11 +418,11 @@ impl Changes {
         }
     }
 
-    /// Draws the change of the file chosen in `room` rows, from the first shown, laying it out first if it has not
-    /// been for this width and way.
-    fn draw_change(&mut self, app: &App, room: usize) {
-        let State::Read(diff) = &self.state else { return };
-        let Some(file) = diff.files.get(self.chosen) else { return };
+    /// How many rows the change of the file chosen takes, laying it out first if it has not been for this width and
+    /// way; none if no file is chosen.
+    fn chosen_rows(&mut self, app: &App) -> usize {
+        let State::Read(diff) = &self.state else { return 0 };
+        let Some(file) = diff.files.get(self.chosen) else { return 0 };
         let width = app.size().0;
         let side_by_side = self.shows_side_by_side(width);
         let fresh = self
@@ -425,6 +431,14 @@ impl Changes {
             .is_some_and(|laid| (laid.file, laid.width, laid.side_by_side) == (self.chosen, width, side_by_side));
         if !fresh {
             self.laid = Some(lay_out(app, file, self.chosen, width, side_by_side));
+        }
+        self.laid.as_ref().map_or(0, |laid| laid.rows.len())
+    }
+
+    /// Draws the change of the file chosen in `room` rows, from the first shown, as [`Self::chosen_rows`] laid it out.
+    fn draw_change(&mut self, app: &App, room: usize) {
+        if self.chosen_rows(app) == 0 {
+            return;
         }
         let laid = self.laid.as_ref().expect("laid out above");
         self.top = self.top.min(laid.rows.len().saturating_sub(room));
@@ -940,7 +954,7 @@ mod tests {
 
         assert!(narrow.contains("Side by side needs 80 columns, so this shows one column."), "{narrow}");
         assert!(rows(&narrow).contains(&"2 - fn main() {}".to_owned()), "{narrow}");
-        assert_eq!(rows(&narrow).last().unwrap(), "esc back · tab file · ↑↓ scroll · r read again", "{narrow}");
+        assert_eq!(rows(&narrow).last().unwrap(), "esc back · tab file · r read again · ctrl+t threads", "{narrow}");
         assert_eq!(pressed, narrow);
         assert!(!wide.contains("Side by side needs"), "{wide}");
         assert!(rows(&wide).contains(&"2 - fn main() {} │ 2 + fn main() {".to_owned()), "{wide}");
@@ -1000,26 +1014,46 @@ mod tests {
         }
     }
 
-    /// The view offers only the keys that do something: Tab while there is another file to choose, and s and the
-    /// arrows while a change shows.
+    /// The view offers only the keys that do something: Tab while there is another file to choose, s while a change
+    /// shows, and the arrows while the change chosen is longer than its rows.
     #[test]
     fn the_view_offers_only_the_keys_that_do_something() {
         let keys = |said: Result<Diff, &str>| {
             let (app, _) = shown(100, 24, said);
             rows(&settled(&app)).last().unwrap().clone()
         };
+        let mut long = changed();
+        let lines: String = (1..=40).map(|line| format!("+line {line}\n")).collect();
+        long.files[0].contents = hunks(&format!("@@ -0,0 +1,40 @@\n{lines}"));
         let mut one = changed();
         one.files.truncate(1);
         let nothing = Diff { since: Since::Started("abc1234".to_owned()), files: vec![], cut: vec![] };
 
         let all = "esc back · tab file · s side by side · ↑↓ scroll · r read again · ctrl+t threads · ctrl+c quit";
-        assert_eq!(keys(Ok(changed())), all);
+        assert_eq!(keys(Ok(long)), all);
         assert_eq!(
-            keys(Ok(one)),
-            "esc back · s side by side · ↑↓ scroll · r read again · ctrl+t threads · ctrl+c quit"
+            keys(Ok(changed())),
+            "esc back · tab file · s side by side · r read again · ctrl+t threads · ctrl+c quit"
         );
+        assert_eq!(keys(Ok(one)), "esc back · s side by side · r read again · ctrl+t threads · ctrl+c quit");
         assert_eq!(keys(Ok(nothing)), "esc back · r read again · ctrl+t threads · ctrl+c quit");
         assert_eq!(keys(Err("Git cannot tell what changed")), "esc back · r read again · ctrl+t threads · ctrl+c quit");
+    }
+
+    /// A note that says the changes shown are not all of them never gives way: on a page too short for every note
+    /// whole, each such note keeps a line, cut to fit, and the change gives way first.
+    #[test]
+    fn a_note_that_says_the_changes_are_not_all_shown_keeps_a_line_on_any_page() {
+        let mut cut = changed();
+        cut.since = Since::Now("def5678".to_owned());
+        cut.cut = vec![Cut::Long { bytes: 4 * 1024 * 1024, every_file: true }, Cut::Untracked { listed: 1000 }];
+        let (app, _) = shown(60, 7, Ok(cut));
+        let short = settled(&app);
+
+        let said = rows(&short);
+        for opening in ["This thread has no record", "The changes are longer", "Only the first 1000 files"] {
+            assert!(said.iter().any(|row| row.starts_with(opening)), "{opening:?} is not said:\n{short}");
+        }
     }
 
     /// What the daemon sends is cleaned as it enters the view, so a sentence is built only of clean parts: a carriage
