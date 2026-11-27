@@ -119,7 +119,7 @@ async fn a_shell_runs_in_its_folder_and_what_is_typed_reaches_it_and_what_it_wri
     let scratch = Scratch::new();
     let (tell, told) = told();
     let terminal = scratch.terminals(&[]).start(&scratch.folder, SIZE, tell).unwrap();
-    let (following, feed) = terminal.follow(SIZE);
+    let (following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
 
     following.type_in(b"echo \"in $(pwd) as $TERM $COLORTERM\".\r", false);
@@ -137,14 +137,14 @@ async fn a_shell_runs_in_its_folder_and_what_is_typed_reaches_it_and_what_it_wri
 async fn a_client_that_follows_a_terminal_again_is_shown_it_as_it_stands() {
     let scratch = Scratch::new();
     let terminal = scratch.terminals(&[]).start(&scratch.folder, SIZE, |_| {}).unwrap();
-    let (following, feed) = terminal.follow(SIZE);
+    let (following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
     following.type_in(b"echo first.; sleep 1; printf '\\033[?1049h\\033[Hdrawn on the alternate screen.'\r", false);
     watching.until(|shown| shown.lines().any(|line| line == "first.")).await;
 
     drop(following);
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    let (following, feed) = terminal.follow(SIZE);
+    let (following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
 
     assert!(watching.screen.contents().starts_with("drawn on the alternate screen."), "{}", watching.screen.contents());
@@ -159,7 +159,7 @@ async fn a_shell_that_exits_ends_its_terminal() {
     let scratch = Scratch::new();
     let (tell, told) = told();
     let terminal = scratch.terminals(&[]).start(&scratch.folder, SIZE, tell).unwrap();
-    let (following, feed) = terminal.follow(SIZE);
+    let (following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
 
     following.type_in(b"echo bye.; exit\r", false);
@@ -169,7 +169,7 @@ async fn a_shell_that_exits_ends_its_terminal() {
     assert_eq!((told.recv_timeout(HUNG), told.recv_timeout(HUNG)), (Ok(true), Ok(false)));
     assert!(terminal.ended());
     // Who follows it only after it ended is told only that it did.
-    let (_, mut after) = terminal.follow(SIZE);
+    let (_, mut after) = terminal.open(SIZE);
     assert_eq!((after.next().await, after.next().await), (Some(TerminalEvent::Ended), None));
 }
 
@@ -179,9 +179,9 @@ async fn a_shell_that_exits_ends_its_terminal() {
 async fn a_follower_behind_as_the_shell_exits_is_handed_its_last_screen_once_then_that_it_ended() {
     let scratch = Scratch::new();
     let terminal = scratch.terminals(&[]).start(&scratch.folder, SIZE, |_| {}).unwrap();
-    let (following, feed) = terminal.follow(SIZE);
+    let (following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
-    let (_behind, mut behind) = terminal.follow(SIZE);
+    let (_behind, mut behind) = terminal.open(SIZE);
     assert!(matches!(behind.next().await, Some(TerminalEvent::Screen { .. })));
 
     following.type_in(b"yes | head -c 4000000; echo last.; exit\r", false);
@@ -220,7 +220,7 @@ async fn a_terminal_that_cannot_be_waited_on_ends_its_session_before_it_is_said_
     };
     let (tell, told) = told();
     let terminal = scratch.terminals(&[]).start_waiting(&scratch.folder, SIZE, tell, wait).unwrap();
-    let (following, feed) = terminal.follow(SIZE);
+    let (following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
     following.type_in(b"echo \"ids $$.\"\r", false);
     let shell = ids(&mut watching, "ids").await[0];
@@ -244,7 +244,7 @@ async fn a_dropped_terminal_ends_its_session_a_stopped_job_and_a_shell_that_igno
                   while :; do sleep 1; done";
     let (tell, told) = told();
     let terminal = scratch.terminals(&["-c", script]).start(&scratch.folder, SIZE, tell).unwrap();
-    let (_following, feed) = terminal.follow(SIZE);
+    let (_following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
     let ids = ids(&mut watching, "ids").await;
     let (shell, job) = (ids[0], ids[1]);
@@ -276,7 +276,7 @@ async fn a_process_that_left_the_session_is_not_ended_and_the_terminal_still_end
     // The process says it has left once it has.
     let script = "setsid sh -c 'echo \"left $$.\"; exec sleep 600' & while :; do sleep 1; done";
     let terminal = scratch.terminals(&["-c", script]).start(&scratch.folder, SIZE, |_| {}).unwrap();
-    let (_following, feed) = terminal.follow(SIZE);
+    let (_following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
     let left = ids(&mut watching, "left").await[0];
 
@@ -296,8 +296,8 @@ async fn the_terminal_takes_its_drivers_size_and_only_its_drivers_replies() {
     let scratch = Scratch::new();
     let terminal = scratch.terminals(&[]).start(&scratch.folder, SIZE, |_| {}).unwrap();
     let (wide, narrow) = (TerminalSize { cols: 100, rows: 30 }, TerminalSize { cols: 60, rows: 20 });
-    let (first, _) = terminal.follow(wide);
-    let (second, feed) = terminal.follow(narrow);
+    let (first, _) = terminal.open(wide);
+    let (second, feed) = terminal.open(narrow);
     let mut watching = Watching::new(feed).await;
 
     first.type_in(b"echo \"not a reply.\"\r", true);
@@ -310,13 +310,34 @@ async fn the_terminal_takes_its_drivers_size_and_only_its_drivers_replies() {
     assert_eq!(ids(&mut watching, "narrow").await, [20, 60]);
 }
 
+/// A client that only follows a terminal another drives, or resizes it while the other drives it, changes nothing of
+/// its size: its room is remembered, and taken once it types.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follower_that_does_not_drive_the_terminal_changes_its_size_only_once_it_types() {
+    let scratch = Scratch::new();
+    let terminal = scratch.terminals(&[]).start(&scratch.folder, SIZE, |_| {}).unwrap();
+    let (wide, narrow) = (TerminalSize { cols: 100, rows: 30 }, TerminalSize { cols: 60, rows: 20 });
+    let (driver, _) = terminal.open(wide);
+    let (other, feed) = terminal.follow(narrow);
+    let mut watching = Watching::new(feed).await;
+
+    driver.type_in(b"echo \"joined $(stty size).\"\r", false);
+    assert_eq!(ids(&mut watching, "joined").await, [30, 100]);
+    other.resize(TerminalSize { cols: 70, rows: 22 });
+    // As a reply, which reaches the shell only from the driver, and leaves who drives as it was.
+    driver.type_in(b"echo \"resized $(stty size).\"\r", true);
+    assert_eq!(ids(&mut watching, "resized").await, [30, 100]);
+    other.type_in(b"echo \"typed $(stty size).\"\r", false);
+    assert_eq!(ids(&mut watching, "typed").await, [22, 70]);
+}
+
 /// What is typed into a terminal whose programs read none of it waits up to a bound, beyond which it is dropped.
 #[tokio::test(flavor = "multi_thread")]
 async fn typing_into_a_terminal_that_reads_nothing_keeps_a_bounded_amount() {
     let scratch = Scratch::new();
     let terminal =
         scratch.terminals(&["-c", "echo ready.; exec sleep 600"]).start(&scratch.folder, SIZE, |_| {}).unwrap();
-    let (following, feed) = terminal.follow(SIZE);
+    let (following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
     watching.until(|shown| shown.contains("ready.")).await;
 

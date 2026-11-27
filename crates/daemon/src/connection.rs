@@ -1,4 +1,4 @@
-use crate::daemon::Daemon;
+use crate::daemon::{Daemon, Opened};
 use crate::terminal::{Feed, Following};
 use crate::thread::Thread;
 use nullcode_protocol::{
@@ -110,21 +110,22 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                         daemon.thread(id).ok_or_else(|| unknown(id))?.reply(item, question, reply);
                         continue;
                     }
-                    ClientMessage::OpenTerminal { thread: id, size } => {
-                        let opened = daemon.open_terminal(id, size).ok_or_else(|| unknown(id))?;
+                    ClientMessage::OpenTerminal { thread: id, size, start } => {
                         if let Some((_, task)) = terminals.remove(&id) {
                             task.abort();
                         }
-                        match opened {
-                            Ok((terminal, feed)) => {
+                        let event = match daemon.open_terminal(id, size, start) {
+                            Some(Opened::Terminal(terminal, feed)) => {
                                 let task = followed.spawn(follow_terminal(id, feed, outbox.clone()));
                                 terminals.insert(id, (terminal, task));
+                                continue;
                             }
-                            Err(reason) => {
-                                let event = TerminalEvent::Failed { reason };
-                                writer.write_all(&encode(&DaemonMessage::Terminal { thread: id, event })).await?;
-                            }
-                        }
+                            Some(Opened::NoneRuns) => TerminalEvent::Ended,
+                            Some(Opened::Failed(reason)) => TerminalEvent::Failed { reason },
+                            // A client may name a thread another has just deleted.
+                            None => TerminalEvent::Failed { reason: NO_SUCH_THREAD.to_owned() },
+                        };
+                        writer.write_all(&encode(&DaemonMessage::Terminal { thread: id, event })).await?;
                         continue;
                     }
                     ClientMessage::LeaveTerminal { thread: id } => {
@@ -178,6 +179,9 @@ fn opened_answer(
         Err(reason) => DaemonMessage::Refused { reason },
     }
 }
+
+/// Why the daemon answers a request about a thread it does not have, in words for the user.
+const NO_SUCH_THREAD: &str = "the daemon has no such thread";
 
 /// The failure of a client that names a thread the daemon does not have, which only a broken client can do, since
 /// a client learns of threads from the daemon.

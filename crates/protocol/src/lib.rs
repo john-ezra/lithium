@@ -28,7 +28,7 @@
 //! current without following any of them.
 //!
 //! A thread may have a terminal, which runs the user's shell on the daemon's machine, in the thread's folder, and goes
-//! on running whoever follows it. A [`ClientMessage::OpenTerminal`] follows it, starting one if none runs, and the
+//! on running whoever follows it. A [`ClientMessage::OpenTerminal`] follows it, or starts one if the user asks, and the
 //! daemon answers with the terminal's screen as it stands, then what its programs write, each as a
 //! [`DaemonMessage::Terminal`]; what a client types reaches it as [`ClientMessage::TerminalInput`]. Whether a terminal
 //! runs is part of the thread, [`Thread::terminal`], so every client of the thread knows, following it or not.
@@ -122,12 +122,15 @@ pub enum ClientMessage {
     /// shows a thread it follows again. The daemon answers only with a [`ThreadEvent::HeadChanged`], once Git has
     /// said, if Git says otherwise than before.
     Look { thread: ThreadId },
-    /// Follows the terminal of `thread`, starting one at `size` if none runs, and makes this connection the one whose
-    /// room the terminal takes, so that it is resized to `size`. The daemon answers with a [`TerminalEvent::Screen`],
-    /// or with a [`TerminalEvent::Failed`] if no terminal can be started, and then sends each change to it, until the
-    /// connection leaves it, or its shell exits. Opening a terminal the connection follows already sends its screen
-    /// again.
-    OpenTerminal { thread: ThreadId, size: TerminalSize },
+    /// Follows the terminal of `thread` that runs, or, with `start`, one started at `size` if none runs, from a
+    /// connection whose room for it is `size`. A client starts one only as the user asks for it, and follows one
+    /// again, as on a new connection, without `start`. The daemon answers with a [`TerminalEvent::Screen`], then each
+    /// change to the terminal until the connection leaves it or its shell exits; or with [`TerminalEvent::Ended`] if
+    /// none runs and none was to start, or [`TerminalEvent::Failed`] if none could be started or the daemon has no
+    /// such thread. With `start`, the connection opens the terminal, which takes its room, as typing into it does;
+    /// without, the terminal takes its room only while no other connection follows it. Opening a terminal the
+    /// connection follows already sends its screen again.
+    OpenTerminal { thread: ThreadId, size: TerminalSize, start: bool },
     /// Stops following the terminal of `thread`, which goes on running.
     LeaveTerminal { thread: ThreadId },
     /// Hands `bytes` to the programs in the terminal of `thread` that this connection follows, as if typed: the keys
@@ -138,7 +141,7 @@ pub enum ClientMessage {
     /// takes, and do not make it that connection.
     TerminalInput { thread: ThreadId, bytes: Bytes, reply: bool },
     /// Says the room this connection has for the terminal of `thread` that it follows is now `size`, which the
-    /// terminal is resized to, and makes the connection the one whose room it takes.
+    /// terminal is resized to if it takes this connection's room, and else once it does.
     ResizeTerminal { thread: ThreadId, size: TerminalSize },
 }
 

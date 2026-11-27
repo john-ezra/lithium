@@ -34,9 +34,11 @@ pub enum TerminalEvent {
     /// The terminal is now `size` columns and rows, as the connection whose room it takes asked. The output after it
     /// is drawn at that size.
     Resized { size: TerminalSize },
-    /// The terminal's shell exited, and what was left running in its session was ended. Nothing more comes of it.
+    /// The terminal's shell exited, and what was left running in its session was ended; or, as the answer to a
+    /// connection that asked to follow it, it had already. Nothing more comes of it. A connection that followed it as
+    /// it ended was sent it as it stood then, just before.
     Ended,
-    /// No terminal could be started for the thread, for `reason`, in words for the user.
+    /// No terminal could be opened for the thread, for `reason`, in words for the user.
     Failed { reason: String },
 }
 

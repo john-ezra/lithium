@@ -102,7 +102,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     // Every byte there is, as a terminal's programs may write any.
     let bytes = Bytes((0..=255).collect());
     let size = TerminalSize { cols: 100, rows: 29 };
-    round_trip(&ClientMessage::OpenTerminal { thread, size });
+    round_trip(&ClientMessage::OpenTerminal { thread, size, start: true });
     round_trip(&ClientMessage::LeaveTerminal { thread });
     round_trip(&ClientMessage::TerminalInput { thread, bytes: bytes.clone(), reply: false });
     round_trip(&ClientMessage::TerminalInput { thread, bytes: Bytes(b"\x1b[?62c".to_vec()), reply: true });

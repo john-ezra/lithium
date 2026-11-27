@@ -148,13 +148,24 @@ impl Terminal {
         matches!(self.shared.lock().stage, Stage::Ended)
     }
 
-    /// Follows the terminal from a client whose room for it is `size`, which the terminal takes now. The follower
-    /// types into it and resizes it; the feed hands on the terminal as it stands, then each change to it.
+    /// Opens the terminal from a client whose room for it is `size`, which drives it from now on. The follower types
+    /// into it and resizes it; the feed hands on the terminal as it stands, then each change to it.
+    pub(crate) fn open(&self, size: TerminalSize) -> (Following, Feed) {
+        self.join(size, |followers, follower| followers.push(follower))
+    }
+
+    /// Follows the terminal as [`Terminal::open`] does, from a client that drives it only once every other follower
+    /// has left, or once it types into it.
     pub(crate) fn follow(&self, size: TerminalSize) -> (Following, Feed) {
+        self.join(size, |followers, follower| followers.insert(0, follower))
+    }
+
+    /// Adds a follower whose room is `size`, which `place` puts among the others.
+    fn join(&self, size: TerminalSize, place: impl FnOnce(&mut Vec<Follower>, Follower)) -> (Following, Feed) {
         let mut state = self.shared.lock();
         let id = state.next_follower;
         state.next_follower += 1;
-        state.followers.push(Follower { id, size: screen::fitted(size), last: None });
+        place(&mut state.followers, Follower { id, size: screen::fitted(size), last: None });
         state.fit();
         let feed = Feed { shared: self.shared.clone(), id, now: Now::Starting };
         (Following { shared: self.shared.clone(), id }, feed)
@@ -167,8 +178,9 @@ impl Drop for Terminal {
     }
 }
 
-/// A client's following of a terminal. The client that last followed it, resized it, or typed into it drives it:
-/// the terminal takes its size, and only its replies to what the terminal's programs ask of a terminal reach them.
+/// A client's following of a terminal. The client that last opened it or typed into it, of those that follow it,
+/// drives it: the terminal takes its size, and only its replies to what the terminal's programs ask of a terminal
+/// reach them.
 pub(crate) struct Following {
     shared: Arc<Shared>,
     id: u64,
@@ -183,7 +195,7 @@ impl Following {
             return;
         }
         if !reply {
-            state.lead(self.id, None);
+            state.lead(self.id);
             state.fit();
         }
         let Stage::Running(live) = &mut state.stage else { return };
@@ -192,10 +204,13 @@ impl Following {
         live.wake.wake();
     }
 
-    /// Takes `size` as this follower's room for the terminal, which makes it the terminal's driver.
+    /// Takes `size` as this follower's room for the terminal, which the terminal takes if this follower drives it,
+    /// and else once it does.
     pub(crate) fn resize(&self, size: TerminalSize) {
         let mut state = self.shared.lock();
-        state.lead(self.id, Some(screen::fitted(size)));
+        if let Some(follower) = state.followers.iter_mut().find(|follower| follower.id == self.id) {
+            follower.size = screen::fitted(size);
+        }
         state.fit();
     }
 }
@@ -330,11 +345,10 @@ impl State {
         self.followers.last().is_some_and(|follower| follower.id == id)
     }
 
-    /// Makes the follower `id` the driver, with `size` as its room if given.
-    fn lead(&mut self, id: u64, size: Option<TerminalSize>) {
+    /// Makes the follower `id` the driver.
+    fn lead(&mut self, id: u64) {
         if let Some(at) = self.followers.iter().position(|follower| follower.id == id) {
-            let mut follower = self.followers.remove(at);
-            follower.size = size.unwrap_or(follower.size);
+            let follower = self.followers.remove(at);
             self.followers.push(follower);
         }
     }

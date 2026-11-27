@@ -105,7 +105,7 @@ fn a_terminal_runs_in_its_threads_folder_and_outlives_the_client_that_opened_it(
     let folder = folder(&path);
     let thread = run.block_on(async {
         let (mut client, thread) = Client::with_thread(&path.0, "test", &folder).await;
-        client.send(ClientMessage::OpenTerminal { thread: thread.id, size: SIZE }).await;
+        client.send(ClientMessage::OpenTerminal { thread: thread.id, size: SIZE, start: true }).await;
         let mut shown = Shown::new(thread.id);
         shown.until(&mut client, |shown| shown.screens == 1 && shown.running == Some(true)).await;
         type_in(&mut client, thread.id, "echo \"in $(pwd).\"; sleep 1; echo later.\r").await;
@@ -117,7 +117,7 @@ fn a_terminal_runs_in_its_threads_folder_and_outlives_the_client_that_opened_it(
         let mut client = Client::join(&path.0).await;
         let opened = client.open(thread).await;
         assert!(opened.terminal, "a thread whose terminal runs says none does");
-        client.send(ClientMessage::OpenTerminal { thread, size: SIZE }).await;
+        client.send(ClientMessage::OpenTerminal { thread, size: SIZE, start: true }).await;
         let mut shown = Shown::new(thread);
         shown.until(&mut client, |shown| shown.screens == 1).await;
         assert!(
@@ -132,6 +132,57 @@ fn a_terminal_runs_in_its_threads_folder_and_outlives_the_client_that_opened_it(
     run.stop();
 }
 
+/// A client that asks to follow a thread's terminal, as one coming back on a new connection does, starts none: it is
+/// told only that none runs, as it is once one that ran has ended. Only a client that asks to start one starts one.
+#[test]
+fn following_a_terminal_starts_none_and_is_told_when_none_runs() {
+    let path = SocketPath::new();
+    let run = Run::start(&path, agents());
+    let folder = folder(&path);
+    run.block_on(async {
+        let (mut client, thread) = Client::with_thread(&path.0, "test", &folder).await;
+        let mut shown = Shown::new(thread.id);
+
+        client.send(ClientMessage::OpenTerminal { thread: thread.id, size: SIZE, start: false }).await;
+        shown.until(&mut client, |shown| shown.ended).await;
+        assert_eq!((shown.screens, shown.running), (0, None), "following started a terminal");
+
+        client.send(ClientMessage::OpenTerminal { thread: thread.id, size: SIZE, start: true }).await;
+        let mut shown = Shown::new(thread.id);
+        shown.until(&mut client, |shown| shown.screens == 1 && shown.running == Some(true)).await;
+        type_in(&mut client, thread.id, "exit\r").await;
+        shown.until(&mut client, |shown| shown.ended && shown.running == Some(false)).await;
+
+        client.send(ClientMessage::OpenTerminal { thread: thread.id, size: SIZE, start: false }).await;
+        let mut shown = Shown::new(thread.id);
+        shown.until(&mut client, |shown| shown.ended).await;
+        assert_eq!((shown.screens, shown.running), (0, None), "following a terminal that ended started another");
+    });
+    run.stop();
+}
+
+/// A client may ask for the terminal of a thread the daemon does not have, as one another client has just deleted:
+/// it is told so, and its connection goes on.
+#[test]
+fn a_terminal_asked_for_a_thread_the_daemon_does_not_have_is_answered_and_the_connection_kept() {
+    let path = SocketPath::new();
+    let run = Run::start(&path, agents());
+    run.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        let thread = ThreadId(7);
+
+        client.send(ClientMessage::OpenTerminal { thread, size: SIZE, start: true }).await;
+
+        let answer = client.message().await;
+        let Some(DaemonMessage::Terminal { thread: answered, event: TerminalEvent::Failed { reason } }) = answer else {
+            panic!("the daemon did not answer for the terminal: {answer:?}")
+        };
+        assert_eq!((answered, reason.as_str()), (thread, "the daemon has no such thread"));
+        assert!(client.list().await.is_empty());
+    });
+    run.stop();
+}
+
 /// A client that cannot keep up with a terminal's output is sent the terminal as it stands instead of what it
 /// missed, and ends showing what the terminal shows.
 #[test]
@@ -141,7 +192,7 @@ fn a_client_that_falls_behind_a_terminal_is_sent_it_as_it_stands() {
     let folder = folder(&path);
     run.block_on(async {
         let (mut client, thread) = Client::with_thread(&path.0, "test", &folder).await;
-        client.send(ClientMessage::OpenTerminal { thread: thread.id, size: SIZE }).await;
+        client.send(ClientMessage::OpenTerminal { thread: thread.id, size: SIZE, start: true }).await;
         let mut shown = Shown::new(thread.id);
         shown.until(&mut client, |shown| shown.screens == 1).await;
 
@@ -308,7 +359,7 @@ fn nothing_of_a_terminal_stays_in_the_daemon_once_it_has_ended_and_each_follower
     let large = TerminalSize { cols: 512, rows: 256 };
     let threads: Vec<ThreadId> = (0..5).map(|_| client.thread(&folder)).collect();
     // A terminal opened and ended first, so that whatever the daemon makes once for terminals at all is made.
-    client.send(&ClientMessage::OpenTerminal { thread: threads[0], size: large });
+    client.send(&ClientMessage::OpenTerminal { thread: threads[0], size: large, start: true });
     let typed = Bytes::from(&b"exit\r"[..]);
     client.send(&ClientMessage::TerminalInput { thread: threads[0], bytes: typed, reply: false });
     client.until(&mut [Shown::new(threads[0])], |shown| shown.ended && shown.running == Some(false));
@@ -322,7 +373,7 @@ fn nothing_of_a_terminal_stays_in_the_daemon_once_it_has_ended_and_each_follower
 
     let typed = Bytes::from(&b"yes | head -c 2000000; echo last.; exit\r"[..]);
     for &thread in &threads {
-        client.send(&ClientMessage::OpenTerminal { thread, size: large });
+        client.send(&ClientMessage::OpenTerminal { thread, size: large, start: true });
         client.send(&ClientMessage::TerminalInput { thread, bytes: typed.clone(), reply: false });
     }
     // The client reads nothing until every terminal has ended, so it is far behind each as it ends.
@@ -357,7 +408,7 @@ fn nothing_typed_into_a_terminal_or_written_by_it_reaches_the_daemons_log() {
     let folder = folder(&path);
     let (daemon, mut client) = Spawned::start(&path);
     let thread = client.thread(&folder);
-    client.send(&ClientMessage::OpenTerminal { thread, size: SIZE });
+    client.send(&ClientMessage::OpenTerminal { thread, size: SIZE, start: true });
     let typed = Bytes::from(&b"echo \"MARKER-$((6 * 7))\"\r"[..]);
     client.send(&ClientMessage::TerminalInput { thread, bytes: typed, reply: false });
     client.until(&mut [Shown::new(thread)], shows_line("MARKER-42"));

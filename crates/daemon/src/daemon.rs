@@ -60,6 +60,16 @@ pub(crate) struct Daemon {
     list: Listing,
 }
 
+/// A thread's terminal, as a client that asked for it is given it.
+pub(crate) enum Opened {
+    /// The terminal that runs, or was started, to follow.
+    Terminal(Following, Feed),
+    /// None runs, and none was to be started.
+    NoneRuns,
+    /// None could be started, for this reason, in words for the user.
+    Failed(String),
+}
+
 /// A thread the daemon serves, what reads where its folder stands in Git, and its terminal, if it has had one, which
 /// ends as it is dropped.
 struct Served {
@@ -167,21 +177,30 @@ impl Daemon {
         Some(served.thread.clone())
     }
 
-    /// Follows the terminal of the thread `id`, if there is such a thread, from a client whose room for it is `size`,
-    /// starting one in the thread's folder if none runs. The error says, for the user, why none could be started.
-    pub(crate) fn open_terminal(&self, id: ThreadId, size: TerminalSize) -> Option<Result<(Following, Feed), String>> {
+    /// Follows the terminal of the thread `id`, if there is such a thread, from a client whose room for it is `size`:
+    /// the one that runs, or, if `start`, one started in the thread's folder if none runs. Only a client that
+    /// `start`s it opens it, and drives it; one that only follows it drives it only while no other client follows it.
+    pub(crate) fn open_terminal(&self, id: ThreadId, size: TerminalSize, start: bool) -> Option<Opened> {
         let mut threads = self.lock();
         let served = threads.get_mut(&id)?;
-        if let Some(terminal) = served.terminal.as_ref().filter(|terminal| !terminal.ended()) {
-            return Some(Ok(terminal.follow(size)));
+        served.terminal.take_if(|terminal| terminal.ended());
+        if let Some(terminal) = &served.terminal {
+            let (following, feed) = if start { terminal.open(size) } else { terminal.follow(size) };
+            return Some(Opened::Terminal(following, feed));
+        }
+        if !start {
+            return Some(Opened::NoneRuns);
         }
         let folder = served.thread.folder();
         // The terminal tells a thread that has gone nothing, and does not keep it.
         let thread = Arc::downgrade(&served.thread);
         let told = move |running| thread.upgrade().into_iter().for_each(|thread| thread.set_terminal(running));
         Some(match self.terminals.start(Path::new(&folder), size, told) {
-            Ok(terminal) => Ok(served.terminal.insert(terminal).follow(size)),
-            Err(error) => Err(format!("cannot start a shell in {folder}: {error}")),
+            Ok(terminal) => {
+                let (following, feed) = served.terminal.insert(terminal).open(size);
+                Opened::Terminal(following, feed)
+            }
+            Err(error) => Opened::Failed(format!("cannot start a shell in {folder}: {error}")),
         })
     }
 
