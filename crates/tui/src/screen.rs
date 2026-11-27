@@ -162,9 +162,11 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
                     screen.list.remove(*thread);
                     screen.list_changed(app);
                 }
-                DaemonMessage::Deleted { thread } => {
-                    if let Some(Opening::Delete(asked)) = screen.opening.pop_front() {
-                        screen.list.answered(app, asked, asked == *thread);
+                DaemonMessage::Deleted { thread, ended } => {
+                    match screen.opening.pop_front() {
+                        Some(Opening::Delete(asked)) if asked == *thread => screen.list.deleted(app, asked, *ended),
+                        Some(Opening::Delete(asked)) => screen.list.not_deleted(asked),
+                        _ => {}
                     }
                     screen.list_changed(app);
                 }
@@ -885,7 +887,7 @@ impl Screen {
             Opening::Thread(_) => {}
             Opening::Again(id) => self.let_go(app, id, shown_reason(app, reason)),
             Opening::Delete(id) => {
-                self.list.answered(app, id, false);
+                self.list.not_deleted(id);
                 self.list.tell(format!("Cannot delete it: {}", shown_reason(app, reason)));
             }
         }
@@ -1054,7 +1056,7 @@ impl Screen {
                 Opening::Thread(_) => self.refused(app, asked, DROPPED),
                 Opening::Again(_) => {}
                 Opening::Delete(id) if deletes_unsent.contains(&id) => {
-                    self.list.answered(app, id, false);
+                    self.list.not_deleted(id);
                     self.list.tell(DELETE_NOT_SENT.to_owned());
                 }
                 // It awaits its answer until the link is back, when the list shows it, or says it will not be.
@@ -2889,7 +2891,7 @@ mod tests {
         app.press("down");
         app.press("enter");
         app.proxy().send(DaemonMessage::Unlisted { thread: ThreadId(4) }).unwrap();
-        app.proxy().send(DaemonMessage::Deleted { thread: ThreadId(4) }).unwrap();
+        app.proxy().send(DaemonMessage::Deleted { thread: ThreadId(4), ended: true }).unwrap();
         app.proxy().send(DaemonMessage::Refused { reason: "this daemon has no thread 2".to_owned() }).unwrap();
         let refused = settled(&app);
 

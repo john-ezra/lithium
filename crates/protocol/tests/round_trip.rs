@@ -108,7 +108,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&DaemonMessage::List { agents: Vec::new(), threads: Vec::new() });
     round_trip(&DaemonMessage::Listed { thread: summaries[2].clone() });
     round_trip(&ClientMessage::Delete { thread });
-    round_trip(&DaemonMessage::Deleted { thread });
+    round_trip(&DaemonMessage::Deleted { thread, ended: false });
     round_trip(&DaemonMessage::Unlisted { thread });
     round_trip(&DaemonMessage::Gone { thread });
     round_trip(&DaemonMessage::Snapshot { thread: snapshot });

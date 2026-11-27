@@ -105,7 +105,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                     }
                     ClientMessage::Delete { thread } => {
                         let answer = match daemon.delete(thread).await {
-                            Ok(()) => DaemonMessage::Deleted { thread },
+                            Ok(ended) => DaemonMessage::Deleted { thread, ended },
                             Err(reason) => DaemonMessage::Refused { reason },
                         };
                         writer.write_all(&encode(&answer)).await?;

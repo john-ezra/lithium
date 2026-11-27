@@ -10,7 +10,7 @@
 //! last has ended, and none is started once its provider is stopping.
 
 use nullcode_protocol::ThreadId;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -44,6 +44,9 @@ struct State {
     groups: HashMap<libc::pid_t, Group>,
     /// Whether the provider is stopping, after which no adapter starts.
     stopping: bool,
+    /// The threads a group of whose was taken as ended without being known to be empty, as when a process in it
+    /// outlived being killed, until ending the thread's groups says so.
+    outlived: HashSet<ThreadId>,
 }
 
 struct Group {
@@ -165,8 +168,9 @@ impl Groups {
         }
     }
 
-    /// Ends the group of every adapter `thread` has had, and returns once each has ended.
-    pub(crate) async fn end_all_of(&self, thread: ThreadId) {
+    /// Ends the group of every adapter `thread` has had, and returns once each has ended, with whether every group
+    /// the thread has had is known to have been left empty.
+    pub(crate) async fn end_all_of(&self, thread: ThreadId) -> bool {
         let leaders: Vec<_> = self
             .lock()
             .groups
@@ -177,12 +181,20 @@ impl Groups {
         for leader in leaders {
             self.end(leader).await;
         }
+        !self.lock().outlived.remove(&thread)
     }
 
-    /// Takes the group of `leader` as ended, and wakes whoever waits for it.
-    fn ended(&self, leader: libc::pid_t) {
-        if let Some(group) = self.lock().groups.get_mut(&leader) {
-            group.stage = Stage::Ended;
+    /// Takes the group of `leader` as ended, `emptied` or not, and wakes whoever waits for it.
+    fn ended(&self, leader: libc::pid_t, emptied: bool) {
+        {
+            let mut state = self.lock();
+            let State { groups, outlived, .. } = &mut *state;
+            if let Some(group) = groups.get_mut(&leader) {
+                group.stage = Stage::Ended;
+                if let (false, Some(thread)) = (emptied, group.thread) {
+                    outlived.insert(thread);
+                }
+            }
         }
         self.0.ended.notify_waiters();
     }
@@ -194,14 +206,17 @@ impl Groups {
             return;
         }
         let killing = std::time::Instant::now() + KILLED_WITHIN;
-        while std::time::Instant::now() < killing {
+        let emptied = loop {
             self.signal(leader, libc::SIGKILL);
             if Self::emptied(leader) {
-                break;
+                break true;
+            }
+            if std::time::Instant::now() >= killing {
+                break false;
             }
             std::thread::sleep(Duration::from_millis(1));
-        }
-        self.ended(leader);
+        };
+        self.ended(leader, emptied);
     }
 
     /// Holds `child`, an adapter this started, until `asked` is ready or the adapter exits, then ends its group and
@@ -280,12 +295,12 @@ impl Ending {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let killing = Instant::now() + KILLED_WITHIN;
-        loop {
+        let emptied = loop {
             groups.signal(leader, libc::SIGKILL);
             // A process forking as the signal comes can leave a child the signal missed.
             let others = others_in(leader);
             if exited(leader) && others == Some(false) {
-                break;
+                break true;
             }
             if Instant::now() >= killing {
                 let named = self.named;
@@ -293,11 +308,11 @@ impl Ending {
                     None => eprintln!("nullcoded: could not tell whether the group of {named} had ended"),
                     Some(_) => eprintln!("nullcoded: a process in the group of {named} outlived being killed"),
                 }
-                break;
+                break false;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        groups.ended(leader);
+        };
+        groups.ended(leader, emptied);
     }
 }
 
@@ -349,8 +364,16 @@ fn reports_an_exit(info: &libc::siginfo_t) -> bool {
 
 /// Whether a process other than `leader`, and other than one that has exited and waits to be reaped, is in the
 /// process group of `leader`, or `None` if the system cannot tell.
-#[cfg(target_os = "linux")]
 fn others_in(leader: libc::pid_t) -> Option<bool> {
+    #[cfg(test)]
+    if tests::UNTOLD.lock().unwrap().contains(&leader) {
+        return None;
+    }
+    others_in_group(leader)
+}
+
+#[cfg(target_os = "linux")]
+fn others_in_group(leader: libc::pid_t) -> Option<bool> {
     // The fields of /proc/<pid>/stat after the program's name, in parentheses that it may hold itself, are its
     // state, its parent's id, and its group's id. Nothing else of a process is read. The name is whatever bytes
     // the program chose, so the line is read as bytes.
@@ -387,7 +410,7 @@ fn others_in(leader: libc::pid_t) -> Option<bool> {
 }
 
 #[cfg(target_os = "macos")]
-fn others_in(leader: libc::pid_t) -> Option<bool> {
+fn others_in_group(leader: libc::pid_t) -> Option<bool> {
     unsafe extern "C" {
         // From libproc, part of the system's own library: the ids of the processes of a kind, here of one group.
         fn proc_listpids(kind: u32, typeinfo: u32, buffer: *mut libc::c_void, size: libc::c_int) -> libc::c_int;
@@ -424,7 +447,7 @@ fn others_in(leader: libc::pid_t) -> Option<bool> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn others_in(_leader: libc::pid_t) -> Option<bool> {
+fn others_in_group(_leader: libc::pid_t) -> Option<bool> {
     None
 }
 
@@ -497,6 +520,34 @@ mod tests {
         unsafe { libc::kill(-leader, libc::SIGKILL) };
         running.block_on(child.wait()).unwrap();
         assert_eq!(ended, Ok(true), "whoever ended the group was left waiting");
+    }
+
+    /// The leaders of the groups of which the system is taken, in these tests, to be unable to tell whether anything
+    /// else is in them.
+    pub(super) static UNTOLD: Mutex<Vec<libc::pid_t>> = Mutex::new(Vec::new());
+
+    /// Ending every group a thread has had says whether each is known to have ended: not so for one the system cannot
+    /// tell is empty, which is said once, for the thread whose group it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ending_a_threads_groups_says_whether_each_is_known_to_have_ended() {
+        let groups = Groups::default();
+        let mut known = Vec::new();
+        for untold in [false, true] {
+            let child = ending_slowly(&groups, &mark(&format!("told-{untold}")), false).await;
+            let leader = child.id().unwrap() as libc::pid_t;
+            if untold {
+                UNTOLD.lock().unwrap().push(leader);
+            }
+            let held = tokio::spawn(groups.clone().end_when(child, std::future::pending::<()>()));
+            known.push(groups.end_all_of(ThreadId(1)).await);
+            let _ = held.await;
+            UNTOLD.lock().unwrap().retain(|&untold| untold != leader);
+        }
+        known.push(groups.end_all_of(ThreadId(1)).await);
+        for untold in [false, true] {
+            let _ = std::fs::remove_file(mark(&format!("told-{untold}")));
+        }
+        assert_eq!(known, [true, false, true], "known to have ended, the group told and untold, then nothing left");
     }
 
     /// A daemon that cannot wait any longer for its adapters kills what is left of them as it goes.

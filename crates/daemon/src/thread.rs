@@ -123,15 +123,14 @@ impl Thread {
     }
 
     /// Drops the agent of the thread, deleted, in the middle of a turn or not, and returns once nothing the agent
-    /// started still runs.
-    pub async fn stop(&self) {
+    /// started still runs, with whether that is known, as [`Agent::ended`] says.
+    pub async fn stop(&self) -> bool {
         let ending = self.ending.lock().expect("the thread's ending is taken once").take();
-        if let Some((answering, ended)) = ending {
-            answering.abort();
-            // Once the task has ended, the agent has been dropped, and starts nothing more.
-            let _ = answering.await;
-            ended.await;
-        }
+        let Some((answering, ended)) = ending else { return true };
+        answering.abort();
+        // Once the task has ended, the agent has been dropped, and starts nothing more.
+        let _ = answering.await;
+        ended.await
     }
 
     /// Replies to the question `question` that `item` asks, if the item is open now, its turn has not been

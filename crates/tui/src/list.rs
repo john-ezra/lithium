@@ -63,6 +63,11 @@ pub struct List {
     theme: Theme,
 }
 
+/// What follows the thread's name where the daemon deleted it without knowing that everything its agent started had
+/// ended.
+pub const DELETED_OUTLIVED: &str =
+    ", though the daemon could not tell that everything its agent started had ended: some of it may still be running.";
+
 /// A deletion sent to the daemon that has yet to be answered.
 struct Deletion {
     /// The thread's title as it was when the deletion was confirmed.
@@ -199,10 +204,7 @@ impl List {
         let said = match settled.as_slice() {
             [] => return,
             [(thread, Deletion { title, .. })] => {
-                let named = match one_line(app, title).as_str() {
-                    "" => "the new thread".to_owned(),
-                    title => format!("“{title}”"),
-                };
+                let named = named(app, title);
                 let lists = if self.threads.contains_key(thread) { "still lists" } else { "no longer lists" };
                 format!(
                     "The link to the daemon dropped before it answered the deletion of {named}, which the daemon {lists}."
@@ -274,17 +276,19 @@ impl List {
         self.deleting.insert(thread, Deletion { title, dropped: false });
     }
 
-    /// Takes it that the daemon has answered the deletion of `thread`, or will not, having carried it out if
-    /// `deleted`, which the list then says, taking the thread out if it has yet to.
-    pub fn answered(&mut self, app: &App, thread: ThreadId, deleted: bool) {
+    /// Takes it that the daemon has carried out the deletion of `thread`, which the list then says, taking the
+    /// thread out if it has yet to, and saying too, unless `ended`, that something its agent started may still run.
+    pub fn deleted(&mut self, app: &App, thread: ThreadId, ended: bool) {
         let Some(Deletion { title, .. }) = self.deleting.remove(&thread) else { return };
-        if deleted {
-            self.remove(thread);
-            let title = one_line(app, &title);
-            let said =
-                if title.is_empty() { "Deleted the new thread.".to_owned() } else { format!("Deleted “{title}”.") };
-            self.said = Some(Said { text: said, refusing: false });
-        }
+        self.remove(thread);
+        let named = named(app, &title);
+        let said = if ended { format!("Deleted {named}.") } else { format!("Deleted {named}{DELETED_OUTLIVED}") };
+        self.said = Some(Said { text: said, refusing: false });
+    }
+
+    /// Takes it that the deletion of `thread` was not carried out, and that whatever stopped it says why.
+    pub fn not_deleted(&mut self, thread: ThreadId) {
+        self.deleting.remove(&thread);
     }
 
     /// Whether a deletion the daemon has yet to answer awaits it.
@@ -590,6 +594,14 @@ impl List {
         self.notice.set_text(shown.into_iter().take(rows).collect::<Vec<_>>().join("\n"));
         // Until the key acts its row is kept, so that nothing moves as it comes.
         self.keys.set_text(if armed { keys } else { " ".to_owned() });
+    }
+}
+
+/// A thread, by its title `title` on one line, as what the list says of its deletion names it.
+fn named(app: &App, title: &str) -> String {
+    match one_line(app, title).as_str() {
+        "" => "the new thread".to_owned(),
+        title => format!("“{title}”"),
     }
 }
 
@@ -1082,12 +1094,26 @@ mod tests {
         let (app, _) = confirming(80, 24);
         app.advance(ARM_AFTER);
         app.press("ctrl+y");
-        app.proxy().send(DaemonMessage::Deleted { thread: ThreadId(4) }).unwrap();
+        app.proxy().send(DaemonMessage::Deleted { thread: ThreadId(4), ended: true }).unwrap();
         let deleted = settled(&app);
 
         assert!(deleted.contains("Deleted “Write the notes”."), "{deleted}");
         assert!(!deleted.contains("deleting"), "{deleted}");
         assert!(rows(&deleted).iter().all(|row| !row.ends_with("Write the notes test")), "{deleted}");
+    }
+
+    /// A deletion the daemon carried out without knowing that everything its agent started has ended says so, as the
+    /// thread leaves the list.
+    #[test]
+    fn a_deletion_of_which_something_may_still_run_says_so() {
+        let (app, _) = confirming(80, 24);
+        app.advance(ARM_AFTER);
+        app.press("ctrl+y");
+        app.proxy().send(DaemonMessage::Deleted { thread: ThreadId(4), ended: false }).unwrap();
+        let deleted = rows(&settled(&app)).join(" ");
+
+        assert!(deleted.contains(DELETED_OUTLIVED), "{deleted}");
+        assert!(!deleted.contains("deleting") && !deleted.contains("Write the notes test"), "{deleted}");
     }
 
     /// A refusal that comes once the user has left the list shows when the list next shows.

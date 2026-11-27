@@ -26,14 +26,15 @@
 //! each thread that starts and each change to a thread's summary, so a client keeps a list of hundreds of threads
 //! current without following any of them.
 //!
-//! A [`ClientMessage::Delete`] deletes a thread: its agent is stopped and its record removed from disk, with the
-//! stored content no other thread refers to. The provider's own transcript of it, if the provider keeps one, is left
-//! alone. Once the thread is gone the daemon answers with [`DaemonMessage::Deleted`], ends the thread for each
-//! connection that follows it with [`DaemonMessage::Gone`], after its last event, and takes it out of the list for
-//! each that follows the list with [`DaemonMessage::Unlisted`], after its last summary. A daemon never gives a
-//! deleted thread's id to another thread of the same state, so a client that still holds it is never shown another
-//! conversation under it by that daemon, or by one that comes back on that state. A daemon on other state numbers
-//! its threads by its own count, so an id names a thread only within one daemon's state.
+//! A [`ClientMessage::Delete`] deletes a thread: its agent is stopped and its record removed from disk, with the stored
+//! content no other thread refers to. The provider's own transcript of it, if the provider keeps one, is left alone.
+//! Once the thread is gone the daemon answers with [`DaemonMessage::Deleted`], saying whether everything its agent
+//! started is known to have ended, ends the thread for each connection that follows it with [`DaemonMessage::Gone`],
+//! after its last event, and takes it out of the list for each that follows the list with [`DaemonMessage::Unlisted`],
+//! after its last summary. A daemon never gives a deleted thread's id to another thread of the same state, so a client
+//! that still holds it is never shown another conversation under it by that daemon, or by one that comes back on that
+//! state. A daemon on other state numbers its threads by its own count, so an id names a thread only within one
+//! daemon's state.
 //!
 //! Nothing here opens a socket, so any transport that carries lines can carry the protocol.
 //!
@@ -190,10 +191,12 @@ pub enum DaemonMessage {
     Unlisted {
         thread: ThreadId,
     },
-    /// The thread a [`ClientMessage::Delete`] asked to delete, which is gone from disk, and of which nothing its agent
-    /// started still runs.
+    /// The thread a [`ClientMessage::Delete`] asked to delete, which is gone from disk. Its agent has been stopped,
+    /// and `ended` says whether everything the agent started is known to have ended: false when the daemon gave up
+    /// on some of it, as on a process that outlived being killed, which may still be running.
     Deleted {
         thread: ThreadId,
+        ended: bool,
     },
     /// A thread the connection follows that was deleted, after its last event: the daemon has it no more, and nothing
     /// more of it comes.

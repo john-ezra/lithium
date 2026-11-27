@@ -38,11 +38,12 @@ pub trait Agent: Send + 'static {
     }
 
     /// Returns, once the agent has been dropped, when nothing it started for `thread` still runs, such as a
-    /// provider's program and what that program started, ending what has yet to end. The thread waits for it as it
-    /// is deleted, so that nothing of a conversation deleted goes on. By default an agent starts nothing that
-    /// outlives it.
+    /// provider's program and what that program started, ending what has yet to end, with whether all of it is known
+    /// to have ended, rather than given up on, as a process that outlives being killed is. The thread waits for it as
+    /// it is deleted, so that nothing of a conversation deleted goes on, or the deletion says it may. By default an
+    /// agent starts nothing that outlives it.
     fn ended(&self, _thread: ThreadId) -> EndedFuture {
-        Box::pin(std::future::ready(()))
+        Box::pin(std::future::ready(true))
     }
 }
 
@@ -50,7 +51,7 @@ pub type TurnFuture<'a> = Pin<Box<dyn Future<Output = Result<(), TurnFailed>> + 
 
 pub type WakeFuture<'a> = Pin<Box<dyn Future<Output = String> + Send + 'a>>;
 
-pub type EndedFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+pub type EndedFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
 
 /// What opened a turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

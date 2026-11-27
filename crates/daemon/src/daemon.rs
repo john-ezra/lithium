@@ -184,8 +184,9 @@ impl Daemon {
     }
 
     /// Deletes the thread `id`, as [`Thread::delete`] says, and once it is gone from disk takes it out of the list,
-    /// and returns once nothing its agent started still runs. The error says, for the user, why it was not deleted.
-    pub(crate) async fn delete(&self, id: ThreadId) -> Result<(), String> {
+    /// and returns once nothing its agent started still runs, with whether that is known, as [`Thread::stop`] says.
+    /// The error says, for the user, why it was not deleted.
+    pub(crate) async fn delete(&self, id: ThreadId) -> Result<bool, String> {
         let thread = self.thread(id).ok_or_else(|| format!("this daemon has no thread {}", id.0))?;
         thread.delete(self.store.clone()).await.map_err(|error| error.to_string())?;
         {
@@ -194,8 +195,7 @@ impl Daemon {
             // Under the lock, so that a list taken holds the thread only if it is told of its leaving.
             let _ = self.list.send(ListChange::Unlisted(id));
         }
-        thread.stop().await;
-        Ok(())
+        Ok(thread.stop().await)
     }
 
     /// The names of the agents threads start on, the first being the one a start that names none is on.
