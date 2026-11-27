@@ -75,7 +75,7 @@ async fn a_thread_the_daemon_does_not_have_is_answered_and_the_connection_kept()
     client.send(ClientMessage::Diff { thread: ThreadId(4242), request: 7 }).await;
     let (thread, request, said) = answer(&mut client).await;
 
-    assert_eq!((thread, request, said), (ThreadId(4242), 7, Err("the daemon has no such thread".to_owned())));
+    assert_eq!((thread, request, said), (ThreadId(4242), 7, Err("this daemon has no thread 4242".to_owned())));
     assert!(client.list().await.is_empty(), "the connection did not go on");
 }
 

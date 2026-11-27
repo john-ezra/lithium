@@ -5,7 +5,7 @@
 use nullcode_protocol::{
     ClientMessage, DaemonMessage, Hello, SendId, Thread, ThreadEvent, ThreadId, ThreadSummary, decode, encode,
 };
-use nullcoded::{Agents, Git, LocalSocket, Store, serve};
+use nullcoded::{Agents, Git, LocalSocket, Store, Terminals, serve};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -54,7 +54,16 @@ impl Drop for SocketPath {
 pub fn start_daemon(path: &SocketPath, agents: Agents) {
     let socket = LocalSocket::bind(&path.0).expect("bind the socket");
     let store = Store::open(&path.state()).expect("open the state");
-    tokio::spawn(serve(socket, store, agents, isolated_git()));
+    tokio::spawn(serve(socket, store, agents, isolated_git(), isolated_terminals(path)));
+}
+
+/// The terminals a test's daemon opens, whose shell is `sh` at home beside the socket, so that it reads no one's
+/// start-up files and keeps any history there.
+pub fn isolated_terminals(path: &SocketPath) -> Terminals {
+    let home = path.0.parent().unwrap().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let home = format!("HOME={}", home.display());
+    Terminals::with_shell(["/usr/bin/env", &home, "ENV=", "HISTFILE=/dev/null", "PS1=$ ", "/bin/sh"])
 }
 
 /// The `git` a test's daemon runs, which reads no one's settings and is given nothing of the test's environment but
@@ -69,6 +78,7 @@ pub struct Run {
     runtime: tokio::runtime::Runtime,
     store: Store,
     git: Git,
+    terminals: Terminals,
     serving: tokio::task::JoinHandle<std::io::Result<std::convert::Infallible>>,
 }
 
@@ -77,9 +87,9 @@ impl Run {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let store = Store::open(&path.state()).expect("open the state");
         let socket = runtime.block_on(async { LocalSocket::bind(&path.0) }).expect("bind the socket");
-        let git = isolated_git();
-        let serving = runtime.spawn(serve(socket, store.clone(), agents, git.clone()));
-        Self { runtime, store, git, serving }
+        let (git, terminals) = (isolated_git(), isolated_terminals(path));
+        let serving = runtime.spawn(serve(socket, store.clone(), agents, git.clone(), terminals.clone()));
+        Self { runtime, store, git, terminals, serving }
     }
 
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
@@ -87,7 +97,8 @@ impl Run {
     }
 
     /// Stops the daemon as a signal does: it stops serving, letting go of every thread no client holds, closes its
-    /// store, so what it held back is written, and the disk has it all, and then ends every `git` it runs. Returns
+    /// store, so what it held back is written, and the disk has it all, and then ends every `git` and terminal it
+    /// runs. Returns
     /// whether the store said the disk has every change it recorded.
     pub fn stop(self) -> bool {
         self.stopping(|| {}, async {}).0
@@ -112,7 +123,8 @@ impl Run {
         let _ = self.runtime.block_on(self.serving);
         between();
         let saved = self.store.close();
-        let (stopped, ()) = self.runtime.block_on(async { tokio::join!(stopping, self.git.stop()) });
+        let (stopped, (), ()) =
+            self.runtime.block_on(async { tokio::join!(stopping, self.git.stop(), self.terminals.stop()) });
         (saved, stopped)
     }
 

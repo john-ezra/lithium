@@ -1,5 +1,5 @@
 //! The screen: a thread, or a view that takes its place, as the list of the daemon's threads does, which ctrl+t
-//! shows, and what has changed in the thread's folder, which ctrl+o shows.
+//! shows, what has changed in the thread's folder, which ctrl+o shows, and the thread's terminal, which ctrl+] shows.
 //!
 //! A thread shows as a bar, a row under it of what its agent runs on and its limits, its conversation, and a message
 //! box. The screen decides which shows, and keeps what the connection follows: a thread opened once stays followed, so
@@ -16,6 +16,7 @@ use crate::limits::{self, Form, Said};
 use crate::link::{Disconnected, Reconnected};
 use crate::list::{Chosen, List, branch_shown, state_word};
 use crate::page;
+use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
 use nullcode_protocol::{
     ClientMessage, DaemonMessage, NewWorktree, Reply, SendId, Setting, Thread, ThreadEvent, ThreadId,
@@ -96,7 +97,8 @@ pub fn build(
         .child(&message_box);
     let list = List::new(app, home.clone());
     let changes = Changes::new(app);
-    app.root().add(&page).add(&list.view).add(&changes.view);
+    let terminal = TerminalPage::new(app);
+    app.root().add(&page).add(&list.view).add(&changes.view).add(&terminal.view);
     let mut following = HashSet::new();
     let shown = match start {
         Start::Thread(thread) => {
@@ -122,6 +124,7 @@ pub fn build(
         first_agent: None,
         list,
         changes,
+        terminal,
         home,
         disconnected: None,
         theme,
@@ -215,6 +218,21 @@ pub fn build(
                 }
                 DaemonMessage::Gone { thread } => screen.gone(app, *thread),
                 DaemonMessage::NotKept { thread, send_id, reason } => screen.not_kept(app, *thread, *send_id, reason),
+                DaemonMessage::Terminal { thread, following, event } if screen.terminal.thread() == Some(*thread) => {
+                    screen.terminal.take(app, *following, event);
+                    screen.draw_over(app);
+                }
+                DaemonMessage::Terminal { .. } => {}
+            }
+        }
+    });
+    app.on_message({
+        let screen = screen.clone();
+        move |_, typed: &Typed| {
+            let mut screen = screen.borrow_mut();
+            // What is typed while the link is down, or once the terminal no longer shows or runs, goes nowhere.
+            if screen.reachable() && screen.terminal.takes(typed) {
+                (screen.send)(typed.into());
             }
         }
     });
@@ -229,6 +247,16 @@ pub fn build(
     app.on_resize({
         let screen = screen.clone();
         move |cx, _, _| screen.borrow_mut().redraw(cx.app())
+    });
+    // Reached by every paste, after the widget with focus, if one has it; while the terminal opens, none has.
+    app.on_paste({
+        let screen = screen.clone();
+        move |_, text| {
+            let mut screen = screen.borrow_mut();
+            if matches!(screen.over, Some(Over::Terminal)) {
+                screen.terminal.paste(text);
+            }
+        }
     });
     app.on_key_capture({
         let screen = screen.clone();
@@ -294,6 +322,8 @@ enum Over {
     List,
     /// What has changed in the folder of the thread shown.
     Changes,
+    /// The terminal of the thread shown, which has ctrl+c too while its shell runs.
+    Terminal,
 }
 
 impl Over {
@@ -301,7 +331,7 @@ impl Over {
     fn is_about_the_thread(self) -> bool {
         match self {
             Self::List => false,
-            Self::Changes => true,
+            Self::Changes | Self::Terminal => true,
         }
     }
 }
@@ -497,6 +527,7 @@ struct Screen {
     first_agent: Option<String>,
     list: List,
     changes: Changes,
+    terminal: TerminalPage,
     /// The home directory, which folders show from as `~`.
     home: Option<String>,
     /// Why the link to the daemon is down, while it is.
@@ -646,18 +677,19 @@ fn down_said(app: &App, Disconnected { reason, retrying, .. }: &Disconnected) ->
 impl Screen {
     /// Acts on `key` before the message box sees it, and says whether it did: in the view that shows in the page's
     /// place, if one does, and else ctrl+t, which shows the list there, ctrl+o, which shows what changed in the
-    /// thread's folder there, a new thread's worktree choice, and the conversation's keys.
+    /// thread's folder there, ctrl+], which shows the thread's terminal there, a new thread's worktree choice, and the
+    /// conversation's keys.
     fn key(&mut self, app: &App, key: &KeyEvent) -> bool {
         if key.kind == KeyEventKind::Release {
             return false;
         }
         if let Some(over) = self.over {
-            let did = match over {
-                Over::List => self.list_key(app, key),
-                Over::Changes => self.changes_key(app, key),
+            return match over {
+                // The app's own keys, such as ctrl+c, still reach it.
+                Over::List => self.list_key(app, key) && !key.matches("ctrl+c"),
+                Over::Changes => self.changes_key(app, key) && !key.matches("ctrl+c"),
+                Over::Terminal => self.terminal_key(app, key),
             };
-            // The app's own keys, such as ctrl+c, still reach it.
-            return did && !key.matches("ctrl+c");
         }
         if key.matches("ctrl+t") {
             if !self.starting() {
@@ -674,6 +706,10 @@ impl Screen {
                 self.read_changes(app, thread);
                 self.cover(app, Over::Changes);
             }
+            return true;
+        }
+        if key.matches("ctrl+]") {
+            self.show_terminal(app);
             return true;
         }
         let conversation = match &self.shown {
@@ -703,9 +739,10 @@ impl Screen {
         }
     }
 
-    /// Shows where the thread stands in the bar, or the link while it is down, what the page says of the daemon, the
-    /// notice of other threads that ask, and under the message box the keys that work now but for those that answer a
-    /// request, which the panel names, as many as fit; and shares the page's rows among them.
+    /// Shows where the thread stands in the bar, and in the terminal's while it shows, or the link while it is down,
+    /// what the page says of the daemon, the notice of other threads that ask, and under the message box the keys that
+    /// work now but for those that answer a request, which the panel names, as many as fit; and shares the page's rows
+    /// among them.
     fn refresh(&self, app: &App) {
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_typed(app, self.message.text());
@@ -727,9 +764,14 @@ impl Screen {
                 (String::new(), folder.clone(), String::new(), agent, state, false, false)
             }
         };
-        let status = self.disconnected.as_ref().map_or(state, down_word);
+        let terminal = matches!(&self.shown, Shown::Thread(conversation) if conversation.borrow().thread().terminal);
+        let status = match &self.disconnected {
+            Some(disconnected) => down_word(disconnected).to_owned(),
+            None if terminal => format!("{state} · terminal open"),
+            None => state.to_owned(),
+        };
         // The bar's margins.
-        let status = cut_end(app, status, width.saturating_sub(2));
+        let status = cut_end(app, &status, width.saturating_sub(2));
         let (title, agent) = (one_line(app, &title), one_line(app, &agent));
         let title = if title.is_empty() { "new thread" } else { &title };
         let folder = one_line(app, &folder_as_shown(&folder, self.home.as_deref()));
@@ -745,17 +787,20 @@ impl Screen {
         let reachable = self.reachable();
         let choosing = matches!(&self.shown, Shown::New(New { stage, .. }) if !matches!(stage, Stage::Starting(_)));
         let (worktree, naming) = (choosing && self.choice.is_on(), choosing && self.choice.has_keyboard());
+        // The views of a thread the daemon has, which it is asked for.
+        let views = reachable && self.shown_id().is_some();
         let hints = [
             (reachable && running).then_some("esc interrupt"),
             Some("ctrl+t threads"),
             (!self.kept.is_empty()).then_some("ctrl+r kept"),
             // Enter allows the request ctrl+y was pressed for.
             (reachable && !enter_allows && !naming).then_some("enter send"),
-            (reachable && self.shown_id().is_some()).then_some("ctrl+o changes"),
+            views.then_some("ctrl+o changes"),
             naming.then_some("tab message"),
             (worktree && !naming).then_some("tab branch"),
             choosing.then_some(if worktree { "ctrl+g no worktree" } else { "ctrl+g worktree" }),
             Some("ctrl+c quit"),
+            views.then_some("ctrl+] terminal"),
             (!naming).then_some("shift+enter new line"),
         ];
         let hints: Vec<&str> = hints.into_iter().flatten().collect();
@@ -776,6 +821,9 @@ impl Screen {
         let notice = said.is_some();
         self.others.set_text(said.unwrap_or_default());
         self.lay_out(app, about.as_deref(), notice, session);
+        if self.over == Some(Over::Terminal) {
+            self.draw_terminal(app);
+        }
     }
 
     /// Has the session row say what the thread shown runs on and its limits, in a terminal `width` columns wide, and
@@ -805,10 +853,10 @@ impl Screen {
         Some((left, right.map(|form| form.0.clone()).unwrap_or_default()))
     }
 
-    /// Has the session row say again what it says of the limits, as time has aged it, if nothing covers the page, the
-    /// page has room for the row, and what it would say has changed: the rest of the page is left as it is, unless the
-    /// row comes to say something where it said nothing, or the other way round, which changes the rows the page shares
-    /// out. A page uncovered is drawn again whole, the row with it.
+    /// Has the session row say again what it says of the limits, as time has aged it, if the page shows, has room for
+    /// the row, and what the row would say has changed: the rest of the page is left as it is, unless the row comes to
+    /// say something where it said nothing, or the other way round, which changes the rows the page shares out. While
+    /// a view covers the page, the row is said again as the page shows again.
     fn age(&self, app: &App) {
         if self.over.is_some() || !self.session_room.get() {
             return;
@@ -999,14 +1047,26 @@ impl Screen {
         }
         self.page.visible(false);
         app.blur();
-        let (shown, reachable) = (self.shown_id(), self.reachable());
-        let down = self.disconnected.as_ref().map(down_word);
         match over {
-            Over::List => self.list.show(app, shown, down),
+            Over::List => self.list.show(app, self.shown_id(), self.disconnected.as_ref().map(down_word)),
             Over::Changes => {
                 self.changes.view.visible(true);
-                self.changes.draw(app, down, reachable);
+                self.draw_over(app);
             }
+            Over::Terminal => {
+                self.terminal.view.visible(true);
+                self.draw_over(app);
+            }
+        }
+    }
+
+    /// Shows the terminal of the thread shown in the page's place, or in the place of the view that shows there,
+    /// asking the daemon for it, if the thread is one the daemon has and the daemon can be asked.
+    fn show_terminal(&mut self, app: &App) {
+        if let Some(thread) = self.shown_id().filter(|_| self.reachable()) {
+            let open = self.terminal.open(app, thread);
+            (self.send)(open);
+            self.cover(app, Over::Terminal);
         }
     }
 
@@ -1020,12 +1080,19 @@ impl Screen {
         was
     }
 
-    /// Hides `over`, which shows in the page's place.
+    /// Hides `over`, which no longer shows in the page's place. A terminal goes on in the daemon, which is told the
+    /// interface no longer follows it.
     fn hide(&mut self, over: Over) {
         match over {
             Over::List => self.list.hide(),
             Over::Changes => {
                 self.changes.view.visible(false);
+            }
+            Over::Terminal => {
+                self.terminal.view.visible(false);
+                if let Some(leave) = self.terminal.close().filter(|_| self.disconnected.is_none()) {
+                    (self.send)(leave);
+                }
             }
         }
     }
@@ -1036,7 +1103,26 @@ impl Screen {
         match self.over {
             Some(Over::List) => self.list.draw(app, down),
             Some(Over::Changes) => self.changes.draw(app, down, self.reachable()),
+            Some(Over::Terminal) => {
+                // Only while the daemon can be told, so that a new room it was not told is asked for once it can be.
+                if self.reachable()
+                    && let Some(resize) = self.terminal.resized(app)
+                {
+                    (self.send)(resize);
+                }
+                self.draw_terminal(app);
+            }
             None => {}
+        }
+    }
+
+    /// Draws the terminal page for the thread shown, whose bar says where the thread stands, as the page's does.
+    fn draw_terminal(&self, app: &App) {
+        if let Shown::Thread(conversation) = &self.shown {
+            let conversation = conversation.borrow();
+            let thread = conversation.thread();
+            let folder = one_line(app, &folder_as_shown(&thread.folder, self.home.as_deref()));
+            self.terminal.draw(app, &folder, thread.state(), self.disconnected.as_ref().map(down_word));
         }
     }
 
@@ -1088,6 +1174,7 @@ impl Screen {
         match self.changes.key(app, key) {
             Some(Asked::Back) => self.reveal(app),
             Some(Asked::Threads) => self.show_list(app),
+            Some(Asked::Terminal) => self.show_terminal(app),
             Some(Asked::Read) => {
                 if let Some(thread) = self.shown_id().filter(|_| self.reachable()) {
                     self.read_changes(app, thread);
@@ -1114,6 +1201,16 @@ impl Screen {
         if self.changes.answered(app, request, said.map_err(String::as_str)) && self.over == Some(Over::Changes) {
             self.draw_over(app);
         }
+    }
+
+    /// Acts on `key` while the terminal is shown, and says whether it did: ctrl+] gives the page back, and every other
+    /// key goes on to the terminal while it opens or its shell runs, and else to the app.
+    fn terminal_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        if key.matches("ctrl+]") {
+            self.reveal(app);
+            return true;
+        }
+        self.terminal.key(key)
     }
 
     /// Shows the thread `id`, at once if the screen follows it already, asking the daemon to look where its folder
@@ -1179,6 +1276,9 @@ impl Screen {
                 self.install(app, thread);
                 if let Some(conversation) = self.conversation_of(id) {
                     conversation.borrow_mut().set_reachable(app, true);
+                }
+                if let Some(follow) = self.terminal.follow_again(app, id) {
+                    (self.send)(follow);
                 }
                 if named {
                     // Caught up, so what the thread does not hold it has yet to take, if ever: sent again, it is
@@ -1586,12 +1686,14 @@ impl Screen {
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_reachable(app, false);
         }
+        self.terminal.disconnected();
         self.redraw(app);
     }
 
-    /// Takes it that the link is back, on a new connection that follows nothing, and asks it for the list and for
+    /// Takes it that the link is back, on a new connection that follows nothing, and asks it for the list, and for
     /// every thread the screen follows, the one shown first, each to take the place of what the screen holds of it;
-    /// and sends again the start of the new thread shown, if the daemon has yet to answer it.
+    /// and sends again the start of the new thread shown, if the daemon has yet to answer it. The terminal shown, if
+    /// one is, is followed again only once the daemon has said its thread is the one shown.
     fn reconnect(&mut self, app: &App) {
         self.disconnected = None;
         // A deletion the connection that ended never answered waits for the list this one brings to show how it ended.
@@ -1646,8 +1748,8 @@ mod tests {
     use crate::conversation::ARM_AFTER;
     use crate::testing::*;
     use nullcode_protocol::{
-        Answer, Head, Heard, ItemId, ItemKind, Limit, Limits, Models, NewWorktree, Question, Reply, Settings,
-        ThreadEvent, ThreadState, Used, Window,
+        Answer, Bytes, Head, Heard, ItemId, ItemKind, Limit, Limits, Models, NewWorktree, Question, Reply, Settings,
+        TerminalEvent, TerminalId, TerminalSize, ThreadEvent, ThreadState, Used, Window,
     };
     use opentui::testing::TestApp;
     use std::collections::HashMap;
@@ -1672,13 +1774,15 @@ mod tests {
     fn the_keys_drop_from_the_least_important_end_until_they_fit_the_terminal() {
         let (app, _) = asked();
         let mut shown = Vec::new();
-        for width in [103, 102, 80, 79, 66, 65, 49, 48, 36, 35, 19, 18] {
+        for width in [121, 120, 98, 97, 80, 79, 66, 65, 49, 48, 36, 35, 19, 18] {
             app.resize(width, 30);
             shown.push(keys(&settled(&app)).to_owned());
         }
 
         let expected = [
-            "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit · shift+enter new line",
+            "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit · ctrl+] terminal · shift+enter new line",
+            "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit · ctrl+] terminal",
+            "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit · ctrl+] terminal",
             "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit",
             "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit",
             "esc interrupt · ctrl+t threads · enter send · ctrl+o changes",
@@ -2607,6 +2711,51 @@ mod tests {
         app.press("enter");
 
         assert!(rows(&covered)[0].starts_with("Changes"), "{covered}");
+        assert!(in_order(&given_back, &["│ Not kept", "│ Half typed"]), "{given_back}");
+        assert!(rows(&given_back).join(" ").contains("It is in the box"), "{given_back}");
+        let again = sent.borrow()[before..].to_vec();
+        assert!(again.first() == Some(&first), "the message back in the box was not sent again as itself: {again:?}");
+        assert_eq!(unnamed(&again[1..]), [message(THREAD, "New: Half typed")]);
+    }
+
+    /// A message that comes back while the thread's terminal shows in the page's place is back in the box the thread
+    /// is given back with, as one that comes back while the page shows is; and the keys pressed meanwhile, as the
+    /// terminal opens and once it has, go to the terminal and none to the box.
+    #[test]
+    fn a_message_back_while_the_terminal_shows_is_in_the_box_the_thread_is_given_back_with() {
+        let (app, sent) = screen();
+        app.type_text("Not kept");
+        app.press("enter");
+        let first = sent.borrow()[0].clone();
+        let ClientMessage::Send { send_id, .. } = first else { panic!("{:?}", sent.borrow()) };
+        app.type_text("Half typed");
+        app.press("ctrl+]");
+        app.type_text("ls");
+        let reason = "File too large (os error 27)".to_owned();
+        app.proxy().send(DaemonMessage::NotKept { thread: THREAD, send_id, reason }).unwrap();
+        settled(&app);
+        let screen = Bytes::from(&b"$ "[..]);
+        let event =
+            TerminalEvent::Screen { terminal: TerminalId(5), size: TerminalSize { cols: 80, rows: 19 }, screen };
+        app.proxy().send(DaemonMessage::Terminal { thread: THREAD, following: 1, event }).unwrap();
+        settled(&app);
+        app.type_text("pwd");
+        let covered = settled(&app);
+        app.press("ctrl+]");
+        let given_back = settled(&app);
+        let before = sent.borrow().len();
+        app.type_text("New: ");
+        app.press("enter");
+
+        assert!(rows(&covered)[0].starts_with("terminal"), "{covered}");
+        let typed: Vec<u8> = (sent.borrow()[..before].iter())
+            .filter_map(|message| match message {
+                ClientMessage::TerminalInput { bytes, .. } => Some(bytes.0.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(typed, b"lspwd");
         assert!(in_order(&given_back, &["│ Not kept", "│ Half typed"]), "{given_back}");
         assert!(rows(&given_back).join(" ").contains("It is in the box"), "{given_back}");
         let again = sent.borrow()[before..].to_vec();
@@ -4000,6 +4149,27 @@ mod tests {
         assert!(!short.0.contains("7d") && !short.2.contains("7d"), "{}\n{}", short.0, short.2);
         assert_eq!(short.1, 0, "the clock woke a page with no room for the session row:\n{}", short.2);
         assert!(!tall.0.contains("7d") && rows(&tall.2)[1] == "7d has reset", "{}\n{}", tall.0, tall.2);
+    }
+
+    /// The clock wakes nothing while the thread's terminal, what changed in its folder, or the list covers the page,
+    /// however the row's words age meanwhile; once the page shows again, the row says them as they stand.
+    #[test]
+    fn the_clock_wakes_nothing_while_a_view_covers_the_page() {
+        let resetting = || Limits::Heard { windows: vec![heard_of(WEEK, None, None, Some(5 * 86_400))] };
+        for cover in ["ctrl+]", "ctrl+o", "ctrl+t"] {
+            let (app, _) = showing(40, 10, in_session(Settings::default(), resetting()));
+            app.press(cover);
+            let covered = settled(&app);
+            set_now(EPOCH + 6 * 86_400);
+            let refreshes = app.idle(AGES_EVERY * 2).frames;
+            app.press(if cover == "ctrl+]" { "ctrl+]" } else { "esc" });
+            let back = settled(&app);
+            set_now(EPOCH);
+
+            assert!(!covered.contains("7d"), "{covered}");
+            assert_eq!(refreshes, 0, "the clock woke the page under {cover}:\n{covered}");
+            assert!(rows(&back)[1].starts_with("7d has reset"), "{back}");
+        }
     }
 
     /// The session row is the thread's, so the list covers it with the rest of the page; and on a terminal too short

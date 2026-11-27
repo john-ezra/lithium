@@ -15,13 +15,15 @@ pub struct Terminal {
     screen: Arc<(Mutex<Drawn>, Condvar)>,
 }
 
-#[derive(Default)]
 struct Drawn {
     /// The text drawn, without the escape sequences that placed and styled it.
     text: Vec<u8>,
     /// How much of `text` an earlier wait has matched.
     seen: usize,
     escape: Escape,
+    /// The screen as the program has drawn it. A program that draws only what changed can leave a cell as it was,
+    /// between the words it draws, so a line it shows need not be drawn as one run of `text`.
+    screen: vt100::Parser,
 }
 
 impl Drawn {
@@ -53,7 +55,13 @@ impl Terminal {
             unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
         }
         let keyboard = File::from(ours.try_clone()?);
-        let screen = Arc::new((Mutex::new(Drawn::default()), Condvar::new()));
+        let shown = vt100::Parser::new(
+            rows.try_into().map_err(io::Error::other)?,
+            columns.try_into().map_err(io::Error::other)?,
+            0,
+        );
+        let drawn = Drawn { text: Vec::new(), seen: 0, escape: Escape::default(), screen: shown };
+        let screen = Arc::new((Mutex::new(drawn), Condvar::new()));
         let drawing = Arc::clone(&screen);
         std::thread::spawn(move || read_screen(File::from(ours), &drawing));
         Ok(Self { keyboard, program_side: Some(theirs), screen })
@@ -85,6 +93,24 @@ impl Terminal {
         self.screen.0.lock().expect("the screen is consistent").take(text)
     }
 
+    /// Waits until a line of the screen, as the program shows it, holds `text`, whatever an earlier wait matched.
+    pub fn wait_until_shown(&self, text: &str, within: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + within;
+        let (drawn, drawing) = &*self.screen;
+        let mut drawn = drawn.lock().expect("the screen is consistent");
+        loop {
+            let shown = drawn.screen.screen().contents();
+            if shown.lines().any(|line| line.contains(text)) {
+                return Ok(());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(format!("\"{text}\" was not shown within {within:?}; the screen shows:\n{shown}"));
+            }
+            drawn = drawing.wait_timeout(drawn, left).expect("the screen is consistent").0;
+        }
+    }
+
     /// Waits until `text` is drawn after whatever an earlier wait matched.
     pub fn wait_for(&self, text: &str, within: Duration) -> Result<(), String> {
         let deadline = Instant::now() + within;
@@ -111,6 +137,7 @@ fn read_screen(mut output: File, screen: &(Mutex<Drawn>, Condvar)) {
     while let Ok(read @ 1..) = output.read(&mut buffer) {
         let mut drawn = screen.0.lock().expect("the screen is consistent");
         let drawn = &mut *drawn;
+        drawn.screen.process(&buffer[..read]);
         for &byte in &buffer[..read] {
             if let Some(byte) = drawn.escape.feed(byte) {
                 drawn.text.push(byte);

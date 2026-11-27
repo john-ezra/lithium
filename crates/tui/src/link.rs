@@ -353,7 +353,7 @@ async fn receive(lines: &mut Lines<BufReader<OwnedReadHalf>>, mut received: u64,
 mod tests {
     use super::*;
     use crate::testing::TestDirectory;
-    use nullcode_protocol::{NewWorktree, SendId};
+    use nullcode_protocol::{Bytes, NewWorktree, SendId};
     use std::io::Read;
 
     /// A dropped link is tried again at once, then after waits that double to a few seconds and stay there; one that
@@ -518,8 +518,8 @@ mod tests {
 
     /// When the connection ends, what the link was handed and never wrote whole is told back, so the app can say it
     /// was not sent and send it again: what it wrote none of, and what it wrote only part of, which the daemon never
-    /// reads, as a line is a request only once its newline comes, a message's or a start's. What it wrote whole is
-    /// not, since only the daemon can tell whether it was read.
+    /// reads, as a line is a request only once its newline comes, a message's, a start's, or a paste into a terminal's.
+    /// What it wrote whole is not, since only the daemon can tell whether it was read.
     #[test]
     fn a_connection_that_ends_tells_back_what_it_was_handed_and_never_wrote_whole() {
         // Each far longer than a socket holds, so that the daemon going away cuts it part way.
@@ -531,6 +531,11 @@ mod tests {
                 folder: "/cut".repeat(4 << 20),
                 worktree: Some(NewWorktree { branch: None }),
                 send_id: send_id(),
+            },
+            ClientMessage::TerminalInput {
+                thread: ThreadId(1),
+                bytes: Bytes::from(&[b'x'; 16 << 20][..]),
+                reply: false,
             },
         ];
         for cut in cut {

@@ -9,6 +9,7 @@ mod page;
 #[cfg(test)]
 mod reconnecting;
 mod screen;
+mod terminal;
 #[cfg(test)]
 mod testing;
 mod worktree;

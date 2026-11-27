@@ -26,6 +26,8 @@ pub enum Asked {
     Back,
     /// Show the list of threads.
     Threads,
+    /// Show the thread's terminal.
+    Terminal,
     /// Ask the daemon what changed in the thread's folder again.
     Read,
 }
@@ -231,6 +233,9 @@ impl Changes {
         if key.matches("ctrl+t") {
             return Some(Asked::Threads);
         }
+        if key.matches("ctrl+]") {
+            return Some(Asked::Terminal);
+        }
         if key.matches("r") {
             return Some(Asked::Read);
         }
@@ -344,8 +349,8 @@ impl Changes {
         partial.iter().take(fits).map(|note| cut_end(app, note, room)).collect()
     }
 
-    /// Draws the view as it stands, with the word for the link to the daemon while it is `down`, and the key that
-    /// reads the changes again only while the daemon is `reachable`.
+    /// Draws the view as it stands, with the word for the link to the daemon while it is `down`, and the keys that
+    /// read the changes again and show the thread's terminal only while the daemon is `reachable`.
     pub fn draw(&mut self, app: &App, down: Option<&str>, reachable: bool) {
         let (width, _) = app.size();
         let inside = usize::from(width).saturating_sub(2);
@@ -386,6 +391,7 @@ impl Changes {
             reachable.then_some("r read again"),
             Some("ctrl+t threads"),
             Some("ctrl+c quit"),
+            reachable.then_some("ctrl+] terminal"),
         ];
         let keys: Vec<&str> = keys.into_iter().flatten().collect();
         self.keys.set_text(fitted(app, &keys, usize::from(width)));
@@ -1056,13 +1062,15 @@ mod tests {
     }
 
     /// The view offers only the keys that do something: Tab while there is another file to choose, s while a change
-    /// shows, and the arrows while the change chosen is longer than its rows.
+    /// shows, and the arrows while the change chosen is longer than its rows; the thread's terminal, the least of
+    /// them, gives way first.
     #[test]
     fn the_view_offers_only_the_keys_that_do_something() {
-        let keys = |said: Result<Diff, &str>| {
-            let (app, _) = shown(100, 24, said);
+        let keys_at = |width: u16, said: Result<Diff, &str>| {
+            let (app, _) = shown(width, 24, said);
             rows(&settled(&app)).last().unwrap().clone()
         };
+        let keys = |said: Result<Diff, &str>| keys_at(120, said);
         let mut long = changed();
         let lines: String = (1..=40).map(|line| format!("+line {line}\n")).collect();
         long.files[0].contents = hunks(&format!("@@ -0,0 +1,40 @@\n{lines}"));
@@ -1070,15 +1078,16 @@ mod tests {
         one.files.truncate(1);
         let nothing = Diff { since: Since::Started("abc1234".to_owned()), files: vec![], cut: vec![] };
 
-        let all = "esc back · tab file · s side by side · ↑↓ scroll · r read again · ctrl+t threads · ctrl+c quit";
-        assert_eq!(keys(Ok(long)), all);
+        let then = "r read again · ctrl+t threads · ctrl+c quit · ctrl+] terminal";
+        assert_eq!(keys(Ok(long)), format!("esc back · tab file · s side by side · ↑↓ scroll · {then}"));
         assert_eq!(
-            keys(Ok(changed())),
+            keys_at(100, Ok(changed())),
             "esc back · tab file · s side by side · r read again · ctrl+t threads · ctrl+c quit"
         );
-        assert_eq!(keys(Ok(one)), "esc back · s side by side · r read again · ctrl+t threads · ctrl+c quit");
-        assert_eq!(keys(Ok(nothing)), "esc back · r read again · ctrl+t threads · ctrl+c quit");
-        assert_eq!(keys(Err("Git cannot tell what changed")), "esc back · r read again · ctrl+t threads · ctrl+c quit");
+        assert_eq!(keys(Ok(changed())), format!("esc back · tab file · s side by side · {then}"));
+        assert_eq!(keys(Ok(one)), format!("esc back · s side by side · {then}"));
+        assert_eq!(keys(Ok(nothing)), format!("esc back · {then}"));
+        assert_eq!(keys(Err("Git cannot tell what changed")), format!("esc back · {then}"));
     }
 
     /// A note that says the changes shown are not all of them never gives way: on a page too short for every note
