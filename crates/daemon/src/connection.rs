@@ -567,8 +567,10 @@ mod tests {
     }
 
     /// A writer to one end of a Unix socket pair, which lets a client go once its socket has taken none of a line for
-    /// `stalled_after`; the client's end; and a line far longer than the socket holds.
-    fn socket(stalled_after: Duration) -> (Writer<tokio::net::unix::OwnedWriteHalf>, tokio::net::UnixStream, String) {
+    /// `stalled_after`; the client's end; a line far longer than the socket holds; and how much the socket holds.
+    fn socket(
+        stalled_after: Duration,
+    ) -> (Writer<tokio::net::unix::OwnedWriteHalf>, tokio::net::UnixStream, String, usize) {
         use std::os::fd::AsRawFd;
         let (served, client) = tokio::net::UnixStream::pair().unwrap();
         let (mut held, mut room) = (0, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
@@ -577,26 +579,29 @@ mod tests {
             libc::getsockopt(served.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, (&raw mut held).cast(), &mut room)
         };
         assert_eq!(read, 0, "{}", io::Error::last_os_error());
-        let line = "x".repeat((16 * usize::try_from(held).unwrap()).max(1 << 20));
-        (Writer { half: served.into_split().1, stalled_after }, client, line)
+        let held = usize::try_from(held).unwrap();
+        (Writer { half: served.into_split().1, stalled_after }, client, "x".repeat(16 * held), held)
     }
 
     /// A client that takes whatever waits for it each time it reads, with a pause between that is shorter than the
     /// time given, is never let go, though a line takes it far longer than that to take; it is sent all of it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_client_that_takes_all_that_waits_whenever_it_reads_is_never_let_go() {
-        let (mut writer, client, line) = socket(Duration::from_secs(1));
+        let (mut writer, client, line, held) = socket(Duration::from_secs(1));
         let length = line.len();
         let sending = tokio::spawn(async move { writer.send(&line).await });
         let (mut taken, mut chunk, started) = (0, vec![0; 1 << 16], tokio::time::Instant::now());
 
-        // Until the writer is done with the line, and gone.
+        // Until the writer is done with the line, and gone. Each time it takes all that waits, up to what the socket
+        // holds, so that the line takes it sixteen times at least.
         'reading: loop {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            loop {
-                match client.try_read(&mut chunk) {
+            let mut room = held;
+            while room > 0 {
+                let chunk = &mut chunk[..room.min(1 << 16)];
+                match client.try_read(chunk) {
                     Ok(0) => break 'reading,
-                    Ok(count) => taken += count,
+                    Ok(count) => (taken, room) = (taken + count, room - count),
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                     Err(error) => panic!("{error}"),
                 }
@@ -614,7 +619,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_client_that_reads_on_but_too_little_to_make_room_is_let_go() {
-        let (mut writer, client, line) = socket(Duration::from_secs(1));
+        let (mut writer, client, line, _) = socket(Duration::from_secs(1));
         let sending = tokio::spawn(async move { writer.send(&line).await });
         let mut chunk = [0; 1024];
 
