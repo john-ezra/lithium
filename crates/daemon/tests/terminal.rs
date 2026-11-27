@@ -132,6 +132,56 @@ fn a_terminal_runs_in_its_threads_folder_and_outlives_the_client_that_opened_it(
     run.stop();
 }
 
+/// The terminal is the client's that last opened it or typed into it: another client of another size, which has
+/// fallen behind a program that asked to hear of focus, as Vim does, and so is sent the terminal as it stands, takes
+/// nothing of it by what its copy says of itself, a report of focus, nor by resizing: its programs hear none of it, and
+/// the terminal keeps the size of the client that drives it.
+#[test]
+fn a_client_behind_under_focus_reporting_takes_nothing_of_the_terminal_another_drives() {
+    let path = SocketPath::new();
+    let run = Run::start(&path, agents());
+    let folder = folder(&path);
+    run.block_on(async {
+        let (mut driver, thread) = Client::with_thread(&path.0, "test", &folder).await;
+        let mut other = Client::join(&path.0).await;
+        other.open(thread.id).await;
+        let (wide, narrow) = (TerminalSize { cols: 100, rows: 30 }, TerminalSize { cols: 60, rows: 20 });
+        driver.send(ClientMessage::OpenTerminal { thread: thread.id, size: wide, start: true }).await;
+        let mut shown = Shown::new(thread.id);
+        shown.until(&mut driver, |shown| shown.screens == 1).await;
+        other.send(ClientMessage::OpenTerminal { thread: thread.id, size: narrow, start: false }).await;
+        let mut behind = Shown::new(thread.id);
+        behind.until(&mut other, |shown| shown.screens == 1).await;
+
+        type_in(&mut driver, thread.id, "printf '\\033[?1004h'; yes | head -c 4000000; echo flooded.\r").await;
+        shown.until(&mut driver, shows_line("flooded.")).await;
+        behind.until(&mut other, |shown| shows_line("flooded.")(shown)).await;
+        assert!(behind.screens > 1, "the client behind was sent every byte, never the terminal as it stands");
+        // What reads every byte typed shows any focus report that reaches it.
+        type_in(&mut driver, thread.id, "od -c\r").await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let report = Bytes::from(&b"\x1b[O\x1b[I"[..]);
+        other.send(ClientMessage::TerminalInput { thread: thread.id, bytes: report, reply: true }).await;
+        other
+            .send(ClientMessage::ResizeTerminal { thread: thread.id, size: TerminalSize { cols: 70, rows: 22 } })
+            .await;
+        // As replies, which reach the programs only from the client that drives the terminal, and leave who does as
+        // it was.
+        for typed in [&b"z\r\x04"[..], b"echo \"size $(stty size).\"\r"] {
+            driver
+                .send(ClientMessage::TerminalInput { thread: thread.id, bytes: Bytes::from(typed), reply: true })
+                .await;
+        }
+        shown.until(&mut driver, |shown| shown.contents().contains("0000002")).await;
+        shown.until(&mut driver, shows_line("size 30 100.")).await;
+
+        let read = shown.contents();
+        let dumped = read.lines().find(|line| line.starts_with("0000000")).unwrap_or_default();
+        assert_eq!(dumped.split_whitespace().collect::<Vec<_>>(), ["0000000", "z", "\\n"], "{read}");
+    });
+    run.stop();
+}
+
 /// A client that asks to follow a thread's terminal, as one coming back on a new connection does, starts none: it is
 /// told only that none runs, as it is once one that ran has ended. Only a client that asks to start one starts one.
 #[test]
