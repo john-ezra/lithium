@@ -303,6 +303,9 @@ impl Changes {
                     Cut::Late { seconds } => format!(
                         "The files Git does not track could not be read within {seconds} seconds, so they show no lines."
                     ),
+                    Cut::Failed => {
+                        "The daemon could not read the files Git does not track, so they show no lines.".to_owned()
+                    }
                 });
             }
         }
@@ -1010,6 +1013,21 @@ mod tests {
             "The changes are longer than the 4 MiB the daemon reads or sends, so those it did not reach show no",
             "Only the first 1000 files Git does not track are listed.",
         ] {
+            assert!(noted.contains(said), "{said:?} is not said:\n{noted}");
+        }
+    }
+
+    /// A diff whose files Git does not track were not read says why: too late, or the daemon could not.
+    #[test]
+    fn a_diff_whose_files_git_does_not_track_were_not_read_says_why() {
+        for (cut, said) in [
+            (Cut::Late { seconds: 10 }, "The files Git does not track could not be read within 10 seconds, so they"),
+            (Cut::Failed, "The daemon could not read the files Git does not track, so they show no lines."),
+        ] {
+            let mut diff = changed();
+            diff.cut = vec![cut];
+            let (app, _) = shown(100, 24, Ok(diff));
+            let noted = settled(&app);
             assert!(noted.contains(said), "{said:?} is not said:\n{noted}");
         }
     }

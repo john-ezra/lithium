@@ -114,15 +114,17 @@ impl Git {
         if more {
             cut.push(Cut::Untracked { listed });
         }
-        if reached == Reached::Late {
-            cut.push(Cut::Late { seconds: limit.as_secs() });
+        match reached {
+            Reached::Late => cut.push(Cut::Late { seconds: limit.as_secs() }),
+            Reached::Failed => cut.push(Cut::Failed),
+            Reached::All | Reached::Long => {}
         }
         Ok(Diff { since, files, cut })
     }
 
     /// The files Git does not track at `paths`, below the top of their repository, held as `top`, as
     /// [`read_untracked`] reads them with no more than `left` of them, and how far it reached; or, should it not have
-    /// finished by `deadline`, each unread. They are read on a thread of their own, which waits for one of the places
+    /// finished by `deadline` or at all, each unread. They are read on a thread of their own, which waits for one of the places
     /// for that, but only once there is a file to read.
     async fn untracked_files(
         &self,
@@ -143,15 +145,25 @@ impl Git {
             return (each(&named, Contents::Unread), Reached::Late);
         };
         let place = place.expect("the places are never closed");
-        let Ok(reading) = detached(place, move || read_untracked(&top, paths, left)) else {
-            return (each(&named, Contents::Unreadable), Reached::All);
-        };
-        match tokio::time::timeout_at(deadline.at, reading).await {
-            Ok(Ok((files, long))) => (files, if long { Reached::Long } else { Reached::All }),
-            // The reading thread ended without an answer, as by a panic.
-            Ok(Err(_)) => (each(&named, Contents::Unreadable), Reached::All),
-            Err(_) => (each(&named, Contents::Unread), Reached::Late),
-        }
+        read_out(&named, detached(place, move || read_untracked(&top, paths, left)), deadline).await
+    }
+}
+
+/// The files Git does not track at `named`, as the thread `reading` them, if it started, answers by `deadline`, and
+/// how far it reached; or each unread, should it not have.
+async fn read_out(
+    named: &[Vec<u8>],
+    reading: io::Result<tokio::sync::oneshot::Receiver<(Vec<Named>, bool)>>,
+    deadline: Deadline,
+) -> (Vec<Named>, Reached) {
+    let Ok(reading) = reading else {
+        return (each(named, Contents::Unread), Reached::Failed);
+    };
+    match tokio::time::timeout_at(deadline.at, reading).await {
+        Ok(Ok((files, long))) => (files, if long { Reached::Long } else { Reached::All }),
+        // The reading thread ended without an answer, as by a panic.
+        Ok(Err(_)) => (each(named, Contents::Unread), Reached::Failed),
+        Err(_) => (each(named, Contents::Unread), Reached::Late),
     }
 }
 
@@ -226,6 +238,8 @@ enum Reached {
     Long,
     /// None, as it did not finish within the diff's limit.
     Late,
+    /// None, as it could not start or ended without an answer.
+    Failed,
 }
 
 /// Each file Git does not track at `paths` as a file added, with `contents`, but a repository within, which shows as
@@ -939,6 +953,33 @@ mod tests {
             [("README.md", Change::Modified, &changed), ("new.txt", Change::Untracked, &Contents::Unread)]
         );
         assert_eq!(diff.cut, [Cut::Late { seconds: 2 }]);
+    }
+
+    /// A reading of the files Git does not track that cannot start, or that ends without an answer, as by a panic,
+    /// leaves each unread, and says it failed, rather than that each was read and could not be.
+    #[tokio::test]
+    async fn a_reading_that_fails_leaves_each_file_unread_and_says_so() {
+        let paths = vec![b"new.txt".to_vec(), b"within/".to_vec()];
+        let added = |path: &str, contents| FileDiff {
+            path: path.into(),
+            from: None,
+            change: Change::Untracked,
+            lines: None,
+            contents,
+        };
+        let unread = [added("new.txt", Contents::Unread), added("within/", Contents::Repository)];
+        let deadline = Deadline::after(Duration::from_secs(10));
+        let place = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.unwrap();
+        // Unwound without the panic hook, which would print it among the tests' output.
+        let panicked = detached(place, || std::panic::resume_unwind(Box::new(())));
+        let not_started = Err(io::Error::from(io::ErrorKind::WouldBlock));
+
+        for reading in [panicked, not_started] {
+            let (files, reached) = read_out(&paths, reading, deadline).await;
+            let files: Vec<FileDiff> = files.into_iter().map(|named| named.file).collect();
+            assert_eq!(files, unread);
+            assert!(reached == Reached::Failed);
+        }
     }
 
     /// A top is held only as a folder: a link put at its path is not followed, and a pipe is not waited on.
