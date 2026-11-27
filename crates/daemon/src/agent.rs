@@ -2,7 +2,7 @@
 
 use crate::store::Store;
 use crate::thread::Record;
-use nullcode_protocol::{Answer, Attachment, ItemId, ItemKind, ThreadEvent, ThreadId, WaitingMessage};
+use nullcode_protocol::{Answer, Attachment, ItemId, ItemKind, Question, Reply, ThreadEvent, ThreadId, WaitingMessage};
 use std::any::Any;
 use std::future::Future;
 use std::io;
@@ -21,11 +21,11 @@ pub trait Agent: Send + 'static {
     /// agent panics, in this call or in the future, ends with the reason shown in the conversation, and the agent is
     /// given the next turn as usual.
     ///
-    /// The agent may ask the user's permission with [`Turn::ask`], and the user's answer comes from
-    /// [`Turn::from_user`]. The user may interrupt the turn, which `from_user` also reports, and the agent should then
-    /// stop soon. However the future ends after that, the turn ends as interrupted, keeping what it reported. A future
-    /// that has not ended a few seconds later is dropped, and the agent must take the next turn as usual after that
-    /// too.
+    /// The agent may ask the user's permission with [`Turn::ask`], or ask the user questions with
+    /// [`Turn::ask_questions`], and the user's answer or replies come from [`Turn::from_user`]. The user may interrupt
+    /// the turn, which `from_user` also reports, and the agent should then stop soon. However the future ends after
+    /// that, the turn ends as interrupted, keeping what it reported. A future that has not ended a few seconds later is
+    /// dropped, and the agent must take the next turn as usual after that too.
     fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a>;
 
     /// Waits, between turns, until the agent starts a turn by itself, as it may when a background task of its own
@@ -107,12 +107,15 @@ pub struct Turn {
 }
 
 /// What the user did that the agent of a running turn must act on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FromUser {
     /// Stop the turn.
     Interrupt,
     /// The user answered the request [`Turn::ask`] made as the item `request`.
     Answer { request: ItemId, answer: Answer },
+    /// The user replied to the questions [`Turn::ask_questions`] asked as the item `questions`, one reply each, in
+    /// their order, each fitting its question.
+    Reply { questions: ItemId, replies: Vec<Reply> },
 }
 
 /// What opens a turn in the thread's record.
@@ -167,8 +170,9 @@ impl Turn {
     }
 
     /// The next thing the user does that the agent must act on: an interrupt of this turn, or an answer to one of
-    /// its requests, which the thread holds already. An interrupt has already ended the requests that were open, and
-    /// no answer comes after it. It never comes for a turn no one can interrupt.
+    /// its requests or the replies to its questions, which the thread holds already. An interrupt has already ended
+    /// the requests and the questions that were open, and no answer or reply comes after it. It never comes for a
+    /// turn no one can interrupt.
     pub async fn from_user(&mut self) -> FromUser {
         match self.from_user.recv().await {
             Some(action) => action,
@@ -197,6 +201,14 @@ impl Turn {
             None => None,
         };
         OpenItem(self.record.ask(text.to_owned(), call.map(OpenItem::id), deliberate, input))
+    }
+
+    /// Asks the user `questions` at once, as [`ItemKind::Question`] says. The questions are an item that stays open
+    /// until the user's replies come from [`Self::from_user`], and fails as a request does: when the agent no longer
+    /// needs the replies, or when the turn ends without them. Questions asked after the user interrupted the turn are
+    /// never replied to, and end at once.
+    pub fn ask_questions(&mut self, questions: Vec<Question>) -> OpenItem {
+        OpenItem(self.record.ask_questions(questions))
     }
 
     /// The thread the turn is in.
@@ -252,8 +264,8 @@ impl Turn {
     }
 
     /// Ends the turn as `ending` says. The items the agent left open are completed, and those of a turn that failed
-    /// or was interrupted fail with it, since they never finished, as do requests no one answered; an item of its own
-    /// then says why the turn ended.
+    /// or was interrupted fail with it, since they never finished, as do requests and questions no one answered; an
+    /// item of its own then says why the turn ended.
     pub(crate) fn finish(self, ending: Ending) {
         let why = match ending {
             Ending::Completed => None,
@@ -261,7 +273,7 @@ impl Turn {
             Ending::Interrupted(reason) => Some((ItemKind::Interruption, reason)),
         };
         self.record.end_open(|item, kind| match why {
-            None if kind != ItemKind::PermissionRequest => ThreadEvent::ItemCompleted { item },
+            None if !kind.asks_the_user() => ThreadEvent::ItemCompleted { item },
             _ => ThreadEvent::ItemFailed { item },
         });
         if let Some((kind, why)) = why {

@@ -92,6 +92,12 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                         writer.write_all(&encode(&answer)).await?;
                         continue;
                     }
+                    ClientMessage::Reply { thread: id, item, question, reply } => {
+                        if let Some(thread) = daemon.thread(id) {
+                            thread.reply(item, question, reply);
+                        }
+                        continue;
+                    }
                 };
                 let answer = match opened {
                     Ok(thread) if following.contains(&thread.id()) => DaemonMessage::Refused {

@@ -12,7 +12,7 @@ use crate::fit::{
 use crate::link::{Disconnected, Reconnected};
 use crate::list::{Chosen, List, state_word};
 use crate::page;
-use nullcode_protocol::{ClientMessage, DaemonMessage, Thread, ThreadEvent, ThreadId};
+use nullcode_protocol::{ClientMessage, DaemonMessage, Reply, Thread, ThreadEvent, ThreadId};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -119,6 +119,13 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
                 DaemonMessage::Snapshot { thread } => screen.install(app, thread.clone()),
                 DaemonMessage::Event { thread, event } if let Some(conversation) = screen.conversation_of(*thread) => {
                     conversation.borrow_mut().apply(app, event);
+                    // Words sent as a reply leave the box only once the thread has taken them, so a reply refused
+                    // loses nothing typed.
+                    if let ThreadEvent::Replied { reply: Reply::Wrote(words), .. } = event
+                        && screen.message.text() == *words
+                    {
+                        screen.message.set_text("");
+                    }
                     screen.refresh(app);
                 }
                 DaemonMessage::Event { thread, event } => {
@@ -450,6 +457,9 @@ impl Screen {
     /// notice of other threads that ask, and under the message box the keys that work now but for those that answer a
     /// request, which the panel names, as many as fit; and shares the page's rows among them.
     fn refresh(&self, app: &App) {
+        if let Shown::Thread(conversation) = &self.shown {
+            conversation.borrow_mut().set_typed(app, self.message.text());
+        }
         let width = usize::from(app.size().0);
         let (title, folder, agent, state, running, enter_allows) = match &self.shown {
             Shown::Thread(conversation) => {
@@ -1023,7 +1033,7 @@ mod tests {
     use super::*;
     use crate::conversation::ARM_AFTER;
     use crate::testing::*;
-    use nullcode_protocol::{Answer, ItemId, ItemKind, ThreadEvent, ThreadState};
+    use nullcode_protocol::{Answer, ItemId, ItemKind, Question, Reply, ThreadEvent, ThreadState};
     use opentui::testing::TestApp;
     use std::time::Duration;
 
@@ -1331,6 +1341,82 @@ mod tests {
         assert!(!shown.contains("No link"), "{shown}");
         assert_eq!(rows(&other)[0], "Write the notes · ~/project · test idle", "{other}");
         assert!(!other.contains("ctrl+y"), "the request that ended meanwhile still asks:\n{other}");
+    }
+
+    /// The thread [`earlier`] once its next turn has put `questions` to the user, as the item 3, which `replies`
+    /// have been given to, in order.
+    fn questioning(questions: Vec<Question>, replies: &[Reply]) -> Thread {
+        let mut events = vec![
+            ThreadEvent::MessageWaiting { item: ItemId(2), text: "Pick a date library".to_owned() },
+            ThreadEvent::TurnStarted { message: ItemId(2) },
+            ThreadEvent::Questioned { item: ItemId(3), questions },
+        ];
+        events.extend(replies.iter().map(|reply| ThreadEvent::Replied { item: ItemId(3), reply: reply.clone() }));
+        changed(earlier(), &events)
+    }
+
+    /// A reply handed to the link that the daemon never took, whether the link wrote it or not, is let go without
+    /// words, as an answer to a request is: once caught up the question still asks, the words typed are still in the
+    /// box, and the keys reply again after their moment.
+    #[test]
+    fn a_reply_lost_as_the_link_drops_leaves_the_question_asking_and_the_words_in_the_box() {
+        for written in [true, false] {
+            let (app, sent) = questioned(80, 30, vec![library()]);
+            app.type_text("Neither");
+            for key in ["shift+tab", "ctrl+y"] {
+                app.press(key);
+            }
+            let reply = sent.borrow().last().cloned().unwrap();
+            let mut down = dropped();
+            if !written {
+                down.unsent = vec![reply.clone()];
+            }
+            app.proxy().send(down).unwrap();
+            app.proxy().send(Reconnected).unwrap();
+            app.proxy().send(DaemonMessage::Opened { thread: questioning(vec![library()], &[]) }).unwrap();
+            let caught_up = settled(&app);
+            app.press("ctrl+y");
+            let sent_at_once = sent.borrow().clone();
+            app.advance(ARM_AFTER);
+            let armed = settled(&app);
+            app.press("ctrl+y");
+
+            assert!(caught_up.contains("┃ ? Which library?\n"), "{caught_up}");
+            assert!(caught_up.contains("┃   In your own words · Neither"), "{caught_up}");
+            assert!(armed.contains("┃ › In your own words · Neither"), "{armed}");
+            assert!(caught_up.contains("│ Neither"), "the words typed left the box:\n{caught_up}");
+            assert_eq!(rows(&caught_up)[1], "┃ Earlier question", "the page says something of the reply:\n{caught_up}");
+            let open = ClientMessage::Open { thread: THREAD };
+            assert_eq!(sent_at_once, [reply.clone(), ClientMessage::List, open.clone()], "written: {written}");
+            assert_eq!(*sent.borrow(), [reply.clone(), ClientMessage::List, open, reply], "written: {written}");
+        }
+    }
+
+    /// Questions replied to while the link was down continue the copy held, and once caught up the next question
+    /// asks, its mark on its first row, whatever row was marked before, and its keys act after their moment.
+    #[test]
+    fn questions_replied_to_while_the_link_was_down_show_the_next_once_caught_up_with_a_fresh_mark() {
+        let (app, sent) = questioned(80, 30, vec![features(), library()]);
+        for key in ["tab", "ctrl+y"] {
+            app.press(key);
+        }
+        app.proxy().send(dropped()).unwrap();
+        app.proxy().send(Reconnected).unwrap();
+        let meanwhile = questioning(vec![features(), library()], &[Reply::Chose(vec![0])]);
+        app.proxy().send(DaemonMessage::Opened { thread: meanwhile }).unwrap();
+        let caught_up = settled(&app);
+        app.press("ctrl+y");
+        let sent_at_once = sent.borrow().len();
+        app.advance(ARM_AFTER);
+        let armed = settled(&app);
+        app.press("ctrl+y");
+
+        assert!(!caught_up.contains("no longer has"), "the copy held was let go:\n{caught_up}");
+        assert!(in_order(&caught_up, &["Answered: Which features?", "  Dark mode", "? 2 of 2 · Which library?"]));
+        assert!(armed.contains("┃ › date-fns · Small and modular"), "{armed}");
+        assert_eq!(sent_at_once, 2, "a key acted the moment the thread was caught up");
+        let reply = ClientMessage::Reply { thread: THREAD, item: ItemId(3), question: 1, reply: Reply::Chose(vec![0]) };
+        assert_eq!(sent.borrow().last(), Some(&reply));
     }
 
     /// Until the thread shown is caught up on the new connection, which then follows it, nothing is sent to it, and

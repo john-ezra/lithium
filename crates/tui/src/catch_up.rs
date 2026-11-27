@@ -32,7 +32,8 @@ pub fn continues(held: &Thread, sent: &Thread, submitted: &[String]) -> bool {
 
 /// Whether `sent` is the item `held` as it went on: an item that has ended is as it was, and one still being written
 /// may have grown, and ended, or been cut off: a daemon that stopped during it fails it, and may have lost the end of
-/// its text that it had not yet written, which is up to its last second.
+/// its text that it had not yet written, which is up to its last second. Questions still open grow by their replies
+/// in the same way, asking what they asked.
 fn goes_on(held: &Item, sent: &Item) -> bool {
     let same = held.id == sent.id
         && held.kind == sent.kind
@@ -44,6 +45,14 @@ fn goes_on(held: &Item, sent: &Item) -> bool {
             same && (sent.text.starts_with(&held.text) || cut_off && held.text.starts_with(&sent.text))
                 && (sent.attachments.starts_with(&held.attachments)
                     || cut_off && held.attachments.starts_with(&sent.attachments))
+                && match (&held.questions, &sent.questions) {
+                    (Some(held), Some(sent)) => {
+                        held.asked == sent.asked
+                            && (sent.replies.starts_with(&held.replies)
+                                || cut_off && held.replies.starts_with(&sent.replies))
+                    }
+                    (held, sent) => held.is_none() && sent.is_none(),
+                }
         }
         ItemState::Complete | ItemState::Failed => held == sent,
     }
@@ -77,7 +86,7 @@ pub fn settle<'a>(submitted: &mut Vec<String>, gained: impl IntoIterator<Item = 
 mod tests {
     use super::*;
     use crate::testing::earlier;
-    use nullcode_protocol::{Attachment, ItemId, ItemKind, ThreadEvent, ThreadId};
+    use nullcode_protocol::{Attachment, Choice, ItemId, ItemKind, Question, Reply, ThreadEvent, ThreadId};
 
     fn changed(mut thread: Thread, events: &[ThreadEvent]) -> Thread {
         for event in events {
@@ -235,5 +244,42 @@ mod tests {
         assert!(continues(&held, &shorter(ItemState::Failed), &[]), "cut off");
         assert!(!continues(&held, &shorter(ItemState::Open), &[]), "still being written");
         assert!(!continues(&held, &shorter(ItemState::Complete), &[]), "complete");
+    }
+
+    /// Questions still open may have gained replies while the link was down, which continues them, as may questions
+    /// a stopping daemon failed having lost replies it had not yet written; questions that ask otherwise, or that
+    /// come back with fewer replies and still open, are not the ones held.
+    #[test]
+    fn open_questions_go_on_by_gaining_replies_and_come_back_with_fewer_only_as_cut_off() {
+        let question = |text: &str| Question {
+            header: String::new(),
+            text: text.to_owned(),
+            choices: ["A", "B"].map(|label| Choice { label: label.to_owned(), description: String::new() }).to_vec(),
+            several: false,
+        };
+        let asking = |replies: usize, state| {
+            let mut thread = changed(
+                earlier(),
+                &[
+                    ThreadEvent::MessageWaiting { item: ItemId(2), text: "Next".to_owned() },
+                    ThreadEvent::TurnStarted { message: ItemId(2) },
+                    ThreadEvent::Questioned { item: ItemId(3), questions: vec![question("One?"), question("Two?")] },
+                ],
+            );
+            for reply in [Reply::Chose(vec![0]), Reply::Chose(vec![1])].into_iter().take(replies) {
+                thread.apply(&ThreadEvent::Replied { item: ItemId(3), reply });
+            }
+            thread.items[3].state = state;
+            thread
+        };
+        let held = asking(1, ItemState::Open);
+        let mut asked_otherwise = held.clone();
+        asked_otherwise.items[3].questions.as_mut().unwrap().asked[1] = question("Three?");
+
+        assert!(continues(&held, &asking(1, ItemState::Open), &[]), "as it was");
+        assert!(continues(&held, &asking(2, ItemState::Complete), &[]), "replied to meanwhile");
+        assert!(continues(&held, &asking(0, ItemState::Failed), &[]), "cut off");
+        assert!(!continues(&held, &asking(0, ItemState::Open), &[]), "fewer replies, still open");
+        assert!(!continues(&held, &asked_otherwise, &[]), "asking otherwise");
     }
 }
