@@ -2560,15 +2560,18 @@ fn a_line_from_claudes_adapter_that_is_passed_over_is_logged_by_where_and_how_ne
             ]
             .map(str::to_owned),
         );
-        let mut second = vec![
-            r#"{"type":"result","subtype":"MARKER-7Q","is_error":"MARKER-7Q"}"#.to_owned(),
-            "MARKER-7Q".to_owned(),
-            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "x", "content": [
-                {"type": "text", "text": ["MARKER-7Q"]}
-            ]}})
-            .to_string(),
-        ];
-        second.extend(reply("Two"));
+        let mut second = reply("Two");
+        second.splice(
+            1..1,
+            [
+                r#"{"type":"result","subtype":"MARKER-7Q","is_error":"MARKER-7Q"}"#.to_owned(),
+                "MARKER-7Q".to_owned(),
+                json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "x", "content": [
+                    {"type": "text", "text": ["MARKER-7Q"]}
+                ]}})
+                .to_string(),
+            ],
+        );
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         let thread = runtime.block_on(async {
             let path = SocketPath::new();

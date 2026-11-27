@@ -204,8 +204,8 @@ pub fn between(line: &str) -> Between {
 /// Claude Code's queue past the one that queues it, in the line that begins its turn, and in the turn's first reply,
 /// as the Agent SDK declares. Claude may begin a turn of its own while the message waits in its queue, and that turn
 /// names no message, or another, in its first reply. Until a turn begins, a reply that names no message is the
-/// message's, and every other line is read as between turns, but the adapter's failure, which is the message's to
-/// hear whoever's the turn turns out to be.
+/// message's, and every other line is read as between turns, but a failure of the adapter's or Claude Code's, which is
+/// the message's to hear whoever's the turn turns out to be.
 pub fn taking(line: &str, message: &str, begun: bool) -> Taking {
     if takes_up(line, message) {
         return Taking::Up;
@@ -231,6 +231,8 @@ pub fn taking(line: &str, message: &str, begun: bool) -> Taking {
         },
         ("adapter_error", _) => Taking::Own,
         _ if begun && (of_another || reply) => Taking::Another,
+        // Claude Code's own account of a failure, if it is one, which says nothing of whether it took the message.
+        ("result", _) if !of_another => Taking::Own,
         // A reply of a turn Claude Code wrote no beginning for, which cannot be told from the message's.
         _ if reply && !of_another => Taking::Up,
         // Claude asks in a turn only once it has replied in it, so a request before then is one made in the
@@ -252,7 +254,8 @@ pub enum Taking {
     Another,
     /// The line is of the turn begun, and says nothing of whose it is.
     Held,
-    /// The line is the adapter's own, which the message's turn hears at once, after the lines of the turn begun.
+    /// The line is the adapter's or Claude Code's own, which the message's turn hears at once, after the lines of
+    /// the turn begun.
     Own,
     /// The line is of no turn: as between turns.
     Between(Between),
@@ -1435,7 +1438,8 @@ mod tests {
     /// names it, and else another's, as it is if a line names another message; one of an older Claude Code cannot be
     /// told apart, and is taken as the message's. Until a reply says whose the turn begun is, its lines are held, but
     /// a request, which comes only from the background then, and a failure of the adapter's. With no turn begun, a reply
-    /// of no message's is the message's, and any other line is read as between turns, but for those failures.
+    /// of no message's is the message's, and any other line is read as between turns, but for that failure and a
+    /// result of no message's, Claude Code's own account of one.
     #[test]
     fn claude_takes_a_message_up_by_naming_it_past_its_queue_or_in_the_first_reply_of_the_turn_begun() {
         let init = |version: &str| json!({"type": "system", "subtype": "init", "claude_code_version": version});
@@ -1488,7 +1492,7 @@ mod tests {
             (failed.clone(), true, Taking::Own),
             (failed, false, Taking::Own),
             (serde_json::from_str(&result(json!({}))).unwrap(), true, Taking::Another),
-            (serde_json::from_str(&result(json!({}))).unwrap(), false, Taking::Up),
+            (serde_json::from_str(&result(json!({}))).unwrap(), false, Taking::Own),
             (
                 serde_json::from_str(&result(json!({"user_message_uuid": "v"}))).unwrap(),
                 false,
