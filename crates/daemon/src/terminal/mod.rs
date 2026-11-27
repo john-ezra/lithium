@@ -115,8 +115,9 @@ impl Terminals {
     }
 
     /// Starts a terminal of `thread` of `size` whose shell runs in `folder`. It tells `told` that it runs, with
-    /// `true`, and then once it has ended, with `false`, before any follower is told so. Must be called inside a
-    /// Tokio runtime.
+    /// `true`, and then once it has ended, with `false`, holding nothing of the terminal either time; so it may tell
+    /// it has ended after another terminal started in its place has told it runs. Must be called inside a Tokio
+    /// runtime.
     pub(crate) fn start(
         &self,
         thread: ThreadId,
@@ -356,9 +357,9 @@ impl Feed {
 struct Shared {
     id: TerminalId,
     /// Held only to read or change the terminal, never while waiting on anything or telling anything outside it, so
-    /// that what holds a lock of its own as it reaches for a terminal, as the daemon's table of threads is held as a
-    /// terminal is opened, followed, or dropped, never waits on what the terminal tells: the relay tells that it runs
-    /// and that it has ended, which takes the thread's record, without it.
+    /// that whatever holds a lock of its own as it reaches for a terminal, as the daemon's table of threads is held as
+    /// a terminal is opened, followed, or dropped, never waits on what the terminal tells: the relay tells that it runs
+    /// and that it has ended, which takes the thread's record, without it. While it is held nothing is reached but the terminal's own screen, pipes, and channels.
     state: Mutex<State>,
     /// Told when every process in the shell's session has ended.
     closed: Condvar,
@@ -466,8 +467,8 @@ impl Shared {
 }
 
 /// Relays the terminal whose master is `master`, waiting on it, and on `wake`, with `wait`, until every process in
-/// its shell's session has ended, then reads what they last wrote, tells `told` it has ended, and then the
-/// followers. It tells `told` first that it runs. A wait that fails ends the shell's session first, as only a
+/// its shell's session has ended, then reads what they last wrote, takes the terminal to have ended, which its
+/// followers are told, and then tells `told`. It tells `told` first that it runs. A wait that fails ends the shell's session first, as only a
 /// terminal whose session has ended has ended. The master closes as it returns, which hangs up the terminal on any
 /// process that left the session but kept it.
 fn relay(
@@ -516,9 +517,6 @@ fn relay(
             break;
         }
     }
-    // Told before the terminal is taken to have ended, so before any follower is told so and before another terminal
-    // can be started in its place, which tells that it runs; and told holding nothing of the terminal.
-    told(false);
     let mut state = shared.lock();
     let Stage::Closing(live) = std::mem::replace(&mut state.stage, Stage::Ended) else {
         unreachable!("the relay ends only once the shell's session has")
@@ -528,6 +526,10 @@ fn relay(
         follower.last = Some(last.clone());
     }
     state.ends = None;
+    drop(state);
+    // Told once the terminal is taken to have ended, so that whatever acts on it, as a client that opens the thread's
+    // terminal again once told none runs, finds it so, and holding nothing of the terminal.
+    told(false);
 }
 
 /// Where a daemon's count of the terminals it starts begins, chosen at random for each run of the daemon, so that the

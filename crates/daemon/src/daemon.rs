@@ -217,7 +217,7 @@ impl Daemon {
         let folder = served.thread.folder();
         // The terminal tells a thread that has gone nothing, and does not keep it.
         let thread = Arc::downgrade(&served.thread);
-        let told = move |running| thread.upgrade().into_iter().for_each(|thread| thread.set_terminal(running));
+        let told = move |running| thread.upgrade().into_iter().for_each(|thread| thread.terminal_running(running));
         Some(match self.terminals.start(id, Path::new(&folder), size, told) {
             Ok(terminal) => {
                 let (following, feed) = served.terminal.insert(terminal).open(size);

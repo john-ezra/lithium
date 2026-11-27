@@ -112,10 +112,14 @@ impl Thread {
         }
     }
 
-    /// Tells the thread's clients whether a terminal runs for the thread, if it did not before. A terminal runs only
-    /// while the daemon does, so this is not recorded in the thread's file.
-    pub fn set_terminal(&self, running: bool) {
+    /// Takes it that one of the thread's terminals has begun to run, if `running`, or has ended, and tells the
+    /// thread's clients whether a terminal runs for the thread, if it did not before. Each terminal tells both, in
+    /// that order, but one may tell it has ended after the next has begun, so the thread counts those that run. A
+    /// terminal runs only while the daemon does, so this is not recorded in the thread's file.
+    pub fn terminal_running(&self, running: bool) {
         let mut state = self.record.lock();
+        state.terminals = if running { state.terminals + 1 } else { state.terminals.saturating_sub(1) };
+        let running = state.terminals > 0;
         if state.thread.terminal != running {
             Record::tell_locked(&mut state, ThreadEvent::Terminal { running });
         }
@@ -304,6 +308,8 @@ struct State {
     /// any turn set aside before the agent takes it. The file records the handing once, however many adapters the
     /// agent writes the message to.
     handed: Option<ItemId>,
+    /// How many of the thread's terminals have said they run and are yet to say they have ended.
+    terminals: usize,
 }
 
 /// A running turn, as the record hands it what the user does. What the record takes in, it hands over under the same
@@ -332,7 +338,17 @@ impl Record {
         // No one following the list is not a failure.
         let _ = list.send(ListChange::Listed(summary.clone()));
         Self {
-            state: Mutex::new(State { thread, next_item, journal, events, summary, list, turn: None, handed: None }),
+            state: Mutex::new(State {
+                thread,
+                next_item,
+                journal,
+                events,
+                summary,
+                list,
+                turn: None,
+                handed: None,
+                terminals: 0,
+            }),
         }
     }
 
@@ -723,6 +739,27 @@ mod tests {
                 Ok(())
             })
         }
+    }
+
+    /// A thread says a terminal runs while any of its terminals does: one that tells it has ended after the next has
+    /// told it runs, as one whose relay is slow to finish may, leaves the thread saying one runs.
+    #[tokio::test]
+    async fn a_thread_says_a_terminal_runs_while_any_of_its_terminals_does() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let stored = store.create("test", "/", None).unwrap();
+        let thread = Thread::start(stored, store.clone(), Box::new(Slow), unlisted(), Account::new(false));
+        let (_, mut events) = thread.subscribe().unwrap();
+
+        thread.terminal_running(true);
+        thread.terminal_running(true);
+        thread.terminal_running(false);
+        let after_one = thread.subscribe().unwrap().0.terminal;
+        thread.terminal_running(false);
+
+        assert!(after_one, "the thread said no terminal runs while one did");
+        let told: Vec<ThreadEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert_eq!(told, [ThreadEvent::Terminal { running: true }, ThreadEvent::Terminal { running: false }]);
     }
 
     /// An agent that stops late, but within its time to stop, ends the turn itself, when it stops and not before, as
