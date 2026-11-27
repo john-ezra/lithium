@@ -1,6 +1,6 @@
 use crate::daemon::Daemon;
 use crate::thread::{ListChange, Thread};
-use nullcode_protocol::{ClientMessage, DaemonMessage, DecodeError, Hello, ThreadEvent, decode, encode};
+use nullcode_protocol::{ClientMessage, DaemonMessage, DecodeError, Hello, ThreadEvent, ThreadId, decode, encode};
 use std::collections::HashSet;
 use std::io;
 use std::sync::Arc;
@@ -116,6 +116,11 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                 writer.write_all(&encode(&answer)).await?;
             }
             Some(message) = queue.recv() => writer.write_all(&encode(&message)).await?,
+            Some(done) = followed.join_next(), if !followed.is_empty() => {
+                if let Ok(Some(gone)) = done {
+                    following.remove(&gone);
+                }
+            }
         }
     }
 }
@@ -127,12 +132,13 @@ fn unreadable(number: u64, error: DecodeError) -> io::Error {
 }
 
 /// Hands each change to `thread` to the connection's `outbox`, and a fresh snapshot instead of the changes the
-/// connection fell too far behind to receive, until the thread is deleted, which it says last.
+/// connection fell too far behind to receive, until the thread is deleted, which it says last, returning the thread
+/// then, as the connection no longer follows it.
 async fn follow(
     thread: Arc<Thread>,
     mut events: broadcast::Receiver<ThreadEvent>,
     outbox: mpsc::Sender<DaemonMessage>,
-) {
+) -> Option<ThreadId> {
     let id = thread.id();
     loop {
         let message = match events.recv().await {
@@ -148,8 +154,11 @@ async fn follow(
             Err(RecvError::Closed) => DaemonMessage::Gone { thread: id },
         };
         let gone = matches!(message, DaemonMessage::Gone { .. });
-        if outbox.send(message).await.is_err() || gone {
-            return;
+        if outbox.send(message).await.is_err() {
+            return None;
+        }
+        if gone {
+            return Some(id);
         }
     }
 }
@@ -160,7 +169,7 @@ async fn follow_list(
     daemon: Arc<Daemon>,
     mut changes: broadcast::Receiver<ListChange>,
     outbox: mpsc::Sender<DaemonMessage>,
-) {
+) -> Option<ThreadId> {
     loop {
         let message = match changes.recv().await {
             Ok(ListChange::Listed(thread)) => DaemonMessage::Listed { thread },
@@ -170,10 +179,10 @@ async fn follow_list(
                 (threads, changes) = daemon.list();
                 DaemonMessage::List { agents: daemon.agents(), threads }
             }
-            Err(RecvError::Closed) => return,
+            Err(RecvError::Closed) => return None,
         };
         if outbox.send(message).await.is_err() {
-            return;
+            return None;
         }
     }
 }
