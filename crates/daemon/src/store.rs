@@ -24,7 +24,7 @@ mod open_files;
 pub(crate) use journal::Journal;
 
 use content::{Content, sync_directory};
-use journal::{FileId, ThreadFile};
+use journal::{FileId, Removal, ThreadFile};
 use nullcode_protocol::{Attachment, Thread, ThreadEvent, ThreadId, decode, encode};
 use open_files::OpenFiles;
 use serde::{Deserialize, Serialize};
@@ -495,8 +495,9 @@ impl Store {
 
     /// Deletes the thread `id`, whose journal is `journal`, from disk: once its id is written as given, so that no
     /// thread is given it again, its file is removed, as the journal's [`Journal::remove`] says, and its removal
-    /// synced to disk, and then, once the disk keeps the removal, each content file no other thread refers to is
-    /// removed. A crash before the file's removal is on disk leaves the thread whole, its file being written only by
+    /// synced to disk, and then, once the disk keeps the removal of the file's last name, each content file no other
+    /// thread refers to is removed. A file that was not at its name, or had another, may still be read, so its
+    /// content is left for the next start, which reads every entry among the thread files. A crash before the file's removal is on disk leaves the thread whole, its file being written only by
     /// appending; one after leaves at most content no thread refers to, which the next daemon's [`Self::sweep`]
     /// removes. Where the removal cannot be synced, or a content file cannot be removed, the thread is deleted all
     /// the same, and its content left for that sweep: a power cut may then bring the thread back, whole. The error
@@ -504,11 +505,19 @@ impl Store {
     pub(crate) fn delete(&self, id: ThreadId, journal: &Journal) -> io::Result<()> {
         let _open = self.writing()?;
         self.write_last_thread()?;
-        journal.remove()?;
+        let removal = journal.remove()?;
         self.0.journals.lock().expect("the list of journals is consistent").retain(|shared| !shared.is(journal));
-        match sync_directory(&self.0.threads) {
-            Ok(()) => self.0.content.forget(id),
-            Err(error) => {
+        match (removal, sync_directory(&self.0.threads)) {
+            (Removal::Gone, Ok(())) => self.0.content.forget(id),
+            (Removal::Elsewhere, _) => {
+                eprintln!(
+                    "nullcoded: thread {}'s file was not at its name, or had another, so the stored content it \
+                     referred to stays until the daemon starts again",
+                    id.0
+                );
+                self.0.content.hold(id);
+            }
+            (Removal::Gone, Err(error)) => {
                 eprintln!(
                     "nullcoded: cannot sync a thread's removal to disk, so the stored content it referred to stays \
                      until the daemon starts again: {error}"
@@ -1402,6 +1411,35 @@ pub(crate) mod tests {
         drop((store, journal));
         started(&directory);
         assert!(!image.exists(), "the next start kept content no thread refers to");
+    }
+
+    /// A deletion is sure of its thread's file only when it removed that very file, its last name: one whose file
+    /// has gone from its name, as renamed, or that has another name, as a link made by hand, may still be read, so it
+    /// removes no content, the thread being deleted all the same, and the next start, which reads every entry, sees
+    /// what the file refers to wherever it is among the thread files.
+    #[tokio::test]
+    async fn a_deletion_whose_file_is_elsewhere_or_has_another_name_removes_no_content() {
+        for elsewhere in ["renamed", "linked"] {
+            let directory = TestDirectory::new();
+            let store = started(&directory);
+            let (id, journal, image) = showing(&directory, &store, &[7; 1000]);
+            let saved = directory.0.join("threads").join("saved.jsonl");
+            match elsewhere {
+                "renamed" => std::fs::rename(directory.thread_file(id.0), &saved).unwrap(),
+                _ => std::fs::hard_link(directory.thread_file(id.0), &saved).unwrap(),
+            }
+
+            let deleted = store.delete(id, &journal);
+            let kept = image.exists();
+            store.close();
+            drop((store, journal));
+            started(&directory);
+
+            assert!(deleted.is_ok(), "{elsewhere}: the thread was not taken as deleted: {deleted:?}");
+            assert!(!directory.thread_file(id.0).exists(), "{elsewhere}: the thread's file is still at its name");
+            assert!(kept, "{elsewhere}: the content its file still refers to was removed");
+            assert!(image.exists(), "{elsewhere}: the next start removed content a thread file refers to");
+        }
     }
 
     /// Content that cannot be removed as its last thread is deleted leaves the thread deleted, and the next daemon to

@@ -49,6 +49,15 @@ impl FileId {
     }
 }
 
+/// What removing a journal's file came to.
+#[derive(Debug, PartialEq)]
+pub(super) enum Removal {
+    /// The file is gone: it was removed at its path, which was its only name.
+    Gone,
+    /// The file was not at its path, or had another name besides, so it may still be read there.
+    Elsewhere,
+}
+
 /// A thread's file as the store read or made it: open, which file it is, its length, and how much of that is whole
 /// lines, any part of a line after them having been cut short by a crash.
 pub(super) struct ThreadFile {
@@ -210,24 +219,28 @@ impl Journal {
 
     /// Removes the journal's file, once a write it has under way has ended, and ends the journal: it records nothing
     /// more, drops what it held back, and closes the file, which nothing opens again. A file put at its path by
-    /// something other than the daemon is never removed, and the journal goes on as it was; a file already gone from
-    /// its path is taken as removed. Returns the path the file had. Must be called only while the store is open.
-    pub(super) fn remove(&self) -> io::Result<PathBuf> {
+    /// something other than the daemon is never removed, and the journal goes on as it was. Says whether the file is
+    /// gone: removed at its path, its only name, or else not at its path, or known by another name besides, and so
+    /// perhaps still there to be read. Must be called only while the store is open.
+    pub(super) fn remove(&self) -> io::Result<Removal> {
         let mut open = lock(&self.0);
-        match std::fs::symlink_metadata(&open.path) {
+        let removal = match std::fs::symlink_metadata(&open.path) {
             Ok(there) if FileId::of(&there) != open.file_id => {
                 return Err(io::Error::other("its file has been replaced by another, which is left as it is"));
             }
-            Ok(_) => std::fs::remove_file(&open.path)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(there) => {
+                std::fs::remove_file(&open.path)?;
+                if there.nlink() == 1 { Removal::Gone } else { Removal::Elsewhere }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Removal::Elsewhere,
             Err(error) => return Err(error),
-        }
+        };
         open.closed = true;
         open.run = None;
         open.pending.clear();
         open.unsynced = false;
         open.files.release(open.key);
-        Ok(open.path.clone())
+        Ok(removal)
     }
 }
 
