@@ -1583,10 +1583,16 @@ pub(super) mod tests {
 
     /// A `git` of a diff starts unable to gain rights as it starts a program, as is every program it could start, which
     /// inherits that; on Linux, which can say so. A program that reads its own status stands in for Git, which can
-    /// start none to read it.
+    /// start none to read it. Where the test itself runs unable to gain rights, that tells nothing, and it says so.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_diffs_git_starts_unable_to_gain_rights() {
+        let none: libc::c_ulong = 0;
+        // SAFETY: prctl only reads a flag of this process's own, given each argument as wide as the call takes it.
+        if unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, none, none, none, none) } == 1 {
+            eprintln!("not told: this test runs unable to gain rights already, so what it starts would be too");
+            return;
+        }
         let binding = Binding { exempt: || false, tries: || Ok(Tried::Refused) };
         let comparing = Comparing { binding, ..comparing() };
         let mut reading = std::process::Command::new("cat");
@@ -1675,10 +1681,28 @@ pub(super) mod tests {
         assert_eq!(reading.recv_timeout(Duration::from_secs(5)), Ok(0));
     }
 
-    /// A link is counted, by how far it points, before where it points is read: with less left than that, it is not
-    /// read and the reading stops there; with as much, it shows as Git shows a link added.
+    /// Each read is counted before it is made, so one past what is left is never made: told of a link longer than is
+    /// left, or of a file whose first part is, the daemon has no answer of the system's to read it, as it has none for
+    /// a link that is not one or a file opened only to write, and says only that it is past what is left.
     #[test]
-    fn a_link_is_read_only_within_what_is_left() {
+    fn a_read_past_what_is_left_is_never_made() {
+        let directory = TestDirectory::new();
+        std::fs::create_dir_all(&directory.0).unwrap();
+        std::fs::write(directory.0.join("not a link"), "text\n").unwrap();
+        let top = hold(&directory.0).unwrap();
+        let unreadable = std::fs::OpenOptions::new().write(true).open(directory.0.join("not a link")).unwrap();
+
+        let link = read_link(&top, c"not a link", 10, &mut Allowance(9));
+        let file = read_file(unreadable, &mut Allowance(4));
+
+        assert!(matches!(link, Ok(Held::Over)), "the link was read: {:?}", link.err());
+        assert!(matches!(file, Ok(Held::Over)), "the file was read: {:?}", file.err());
+    }
+
+    /// A link shows where it points only within what is left of what is read: with less left than how far it points,
+    /// it is not shown and the reading stops there; with as much, it shows as Git shows a link added.
+    #[test]
+    fn a_link_shows_where_it_points_only_within_what_is_left() {
         let directory = TestDirectory::new();
         std::fs::create_dir_all(&directory.0).unwrap();
         let target = "somewhere/else.txt";
