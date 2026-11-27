@@ -86,6 +86,7 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
     }
     let screen = Rc::new(RefCell::new(Screen {
         shown,
+        cover: None,
         followed: HashMap::new(),
         following,
         submitted: HashMap::new(),
@@ -251,6 +252,14 @@ enum Stage {
     Starting(String),
 }
 
+/// What shows in the place of the thread's page, while something does. Each takes the keys while it shows, but for
+/// those the app acts on itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cover {
+    /// The list of the daemon's threads.
+    List,
+}
+
 /// What was typed for a page that no longer holds it and was not sent, which the screen keeps until the user puts it
 /// in a box, and `whose` page it was, in words for the user.
 struct Kept {
@@ -302,6 +311,8 @@ const START_DROPPED: &str = "Cannot start the thread: the link to the daemon dro
 /// The thread shown, the others followed, the list, and the widgets that show them.
 struct Screen {
     shown: Shown,
+    /// What shows in the page's place, if anything does.
+    cover: Option<Cover>,
     /// Every other thread the screen follows, as the daemon last told it.
     followed: HashMap<ThreadId, Thread>,
     /// The threads the connection follows, the shown thread or those in `followed`, which the daemon has opened on it.
@@ -424,18 +435,20 @@ fn down_said(app: &App, Disconnected { reason, retrying, .. }: &Disconnected) ->
 }
 
 impl Screen {
-    /// Acts on `key` before the message box sees it, and says whether it did: in the list while it shows, and else
-    /// ctrl+t, which shows it, a new thread's worktree choice, and the conversation's keys.
+    /// Acts on `key` before the message box sees it, and says whether it did: in what covers the page while something
+    /// does, and else ctrl+t, which shows the list, a new thread's worktree choice, and the conversation's keys.
     fn key(&mut self, app: &App, key: &KeyEvent) -> bool {
         if key.kind == KeyEventKind::Release {
             return false;
         }
-        if self.list.view.is_visible() {
-            return self.list_key(app, key);
+        if let Some(cover) = self.cover {
+            return match cover {
+                Cover::List => self.list_key(app, key),
+            };
         }
         if key.matches("ctrl+t") {
             if !self.starting() {
-                self.show_list(app);
+                self.cover(app, Cover::List);
             }
             return true;
         }
@@ -688,23 +701,39 @@ impl Screen {
         self.reveal(app);
     }
 
-    /// Shows the list in place of the thread, choosing the first thread that asks the user's permission, if another
-    /// does, and else the thread shown.
-    fn show_list(&mut self, app: &App) {
+    /// Shows `cover` in place of the page, or of what covers it: the list, choosing the first thread that asks the
+    /// user's permission, if another does, and else the thread shown.
+    fn cover(&mut self, app: &App, cover: Cover) {
+        self.uncover();
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_showing(app, false);
         }
-        self.list.choose_for(self.shown_id());
         self.page.visible(false);
-        self.list.view.visible(true);
         app.blur();
-        self.list.draw(app, self.disconnected.as_ref().map(down_word));
+        self.cover = Some(cover);
+        match cover {
+            Cover::List => {
+                self.list.choose_for(self.shown_id());
+                self.list.view.visible(true);
+                self.list.draw(app, self.disconnected.as_ref().map(down_word));
+            }
+        }
     }
 
-    /// Shows the page, in the list's place if the list shows, with the conversation on it on screen.
+    /// Hides what covers the page, if anything does, leaving the page hidden too.
+    fn uncover(&mut self) {
+        let Some(cover) = self.cover.take() else { return };
+        match cover {
+            Cover::List => {
+                self.list.view.visible(false);
+            }
+        }
+    }
+
+    /// Shows the page, in the place of what covers it, with the conversation on it on screen.
     fn reveal(&mut self, app: &App) {
         self.wanted = None;
-        self.list.view.visible(false);
+        self.uncover();
         self.page.visible(true);
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_showing(app, true);
@@ -1027,7 +1056,7 @@ impl Screen {
 
     /// Redraws what shows the list: the list, if it is shown, and the thread's word of the others that ask.
     fn list_changed(&mut self, app: &App) {
-        if self.list.view.is_visible() {
+        if self.cover == Some(Cover::List) {
             self.list.draw(app, self.disconnected.as_ref().map(down_word));
         }
         self.refresh(app);
