@@ -405,7 +405,7 @@ enum Way {
     /// Back in its thread's box, for the reason the page gives, and sent again, by the same name, only when the user
     /// sends it as it came back. It is that message for as long as the box holds it as it came back, at the top,
     /// among those back in the box in the order they were first sent.
-    Back(String),
+    Back(Why),
     /// Back in the box once, and since changed, or sent with something else, as what the user typed, which is
     /// theirs: should the daemon show it took it after all, the page says so.
     Changed,
@@ -415,6 +415,56 @@ impl Way {
     /// Handed to the connection now up, if it took it, or else to be sent again.
     fn handed(taken: bool) -> Self {
         if taken { Self::Handed } else { Self::Unsent }
+    }
+}
+
+/// Why a message is back in its box, which the page says once of all that the box holds as they came back for it.
+#[derive(Clone, PartialEq, Eq)]
+enum Why {
+    /// The daemon could not keep it, for the reason given, as the page shows it.
+    NotKept(String),
+    /// The link knows it never sent it, and will not come back to send it again.
+    NotSent,
+    /// A connection that dropped may have written it before the daemon showed it took it, and the link will not come
+    /// back to show whether it did, or to send it again.
+    NeverKnown,
+    /// A connection that dropped may have written it before the daemon showed it took it, to a thread caught up that
+    /// does not hold it and that carries no name of its start to be known by for certain, as one kept before starts
+    /// were named: nothing is sent to such a thread again by itself.
+    MayArrive,
+}
+
+impl Why {
+    /// What the page says of the `count` messages back in the box for this reason.
+    fn said(&self, count: usize) -> String {
+        let one = count == 1;
+        match self {
+            Self::NotKept(reason) if one => {
+                format!("Not taken, as the daemon could not keep it: {reason}. It is in the box.")
+            }
+            Self::NotKept(reason) => {
+                format!("Not taken, as the daemon could not keep them: {reason}. They are in the box.")
+            }
+            Self::NotSent if one => NOT_SENT.to_owned(),
+            Self::NotSent => "Not sent, as the link to the daemon dropped: they are in the box.".to_owned(),
+            Self::NeverKnown => format!(
+                "The link to the daemon dropped before the daemon showed it took what is back in the box, and nullcode \
+                 will not reconnect to see whether it did. {}",
+                if one {
+                    "It may have arrived, so look before sending it again."
+                } else {
+                    "They may have arrived, so look before sending them again."
+                }
+            ),
+            Self::MayArrive if one => "The link to the daemon dropped before the daemon showed it took what is back \
+                                       in the box, and the thread does not hold it. It may still arrive, so look \
+                                       before sending it again."
+                .to_owned(),
+            Self::MayArrive => "The link to the daemon dropped before the daemon showed it took what is back in the \
+                                box, and the thread does not hold them. They may still arrive, so look before sending \
+                                them again."
+                .to_owned(),
+        }
     }
 }
 
@@ -447,15 +497,9 @@ enum Opening {
 /// Why the daemon will not answer what it was asked on a connection that ended.
 const DROPPED: &str = "the link to the daemon dropped before it answered";
 
-/// What the page says of what is back in its box that the link knows it never sent, once the link will not come
+/// What the page says of a message back in its box that the link knows it never sent, once the link will not come
 /// back to send it again.
 const NOT_SENT: &str = "Not sent, as the link to the daemon dropped: it is in the box.";
-
-/// What the page says of what is back in its box that a connection that dropped may have written before the daemon
-/// showed it took it, once the link will not come back to show whether it did, or to send it again.
-const NEVER_KNOWN: &str = "The link to the daemon dropped before the daemon showed it took what is back in the box, \
-                           and nullcode will not reconnect to see whether it did. It may have arrived, so look before \
-                           sending it again.";
 
 /// Why the daemon no longer has a thread it deleted, as the page and what is kept of the thread say.
 const DELETED: &str = "this conversation was deleted";
@@ -472,12 +516,6 @@ const DELETE_DROPPED: &str = "The link to the daemon dropped before it answered 
 /// was carried out.
 const DELETE_NEVER_KNOWN: &str = "The link to the daemon dropped before it answered the deletion, and nullcode will not \
                                   reconnect to see whether it was carried out.";
-
-/// What the page says of a message back in its box that a connection that dropped may have written before the daemon
-/// showed it took it, to a thread caught up that does not hold it and that carries no name of its start to be known by
-/// for certain, as one kept before starts were named: nothing is sent to such a thread again by itself.
-const MAY_ARRIVE: &str = "The link to the daemon dropped before the daemon showed it took what is back in the box, and \
-                          the thread does not hold it. It may still arrive, so look before sending it again.";
 
 /// What the page says of a message that was back in its box, as it was, when the daemon showed it holds it after all,
 /// from a sending before the one that came back: the box gives it up.
@@ -890,14 +928,15 @@ impl Screen {
             };
             format!("Kept: what you had typed for {whose}. ctrl+r puts it in the box.{more}")
         });
-        let mut back = Vec::new();
+        let mut back: Vec<(&Why, usize)> = Vec::new();
         for submitted in self.shown_id().and_then(|id| self.submitted.get(&id)).into_iter().flatten() {
-            if let Way::Back(why) = &submitted.way
-                && !back.contains(why)
-            {
-                back.push(why.clone());
+            let Way::Back(why) = &submitted.way else { continue };
+            match back.iter_mut().find(|(said, _)| *said == why) {
+                Some((_, count)) => *count += 1,
+                None => back.push((why, 1)),
             }
         }
+        let back = back.into_iter().map(|(why, count)| why.said(count));
         let about: Vec<String> = link.into_iter().chain(self.notes.iter().cloned()).chain(back).chain(kept).collect();
         (!about.is_empty()).then(|| about.join("\n"))
     }
@@ -1295,7 +1334,7 @@ impl Screen {
                         }
                     }
                 } else {
-                    self.give_back(app, id, MAY_ARRIVE);
+                    self.give_back(app, id, &Why::MayArrive);
                 }
                 self.redraw(app);
             }
@@ -1355,8 +1394,7 @@ impl Screen {
     /// keep, for `reason`, and so did not take from that sending: it is back in its box, saying so, and still the
     /// message it was, as an earlier sending of it may yet reach the daemon.
     fn not_kept(&mut self, app: &App, id: ThreadId, send_id: SendId, reason: &str) {
-        let why =
-            format!("Not taken, as the daemon could not keep it: {}. It is in the box.", shown_reason(app, reason));
+        let why = Why::NotKept(shown_reason(app, reason));
         self.put_back(app, id, |submitted| (submitted.send_id == send_id).then(|| why.clone()));
     }
 
@@ -1385,16 +1423,16 @@ impl Screen {
     /// Puts what the daemon has yet to show it took for the thread `id`, and is to be sent again, back in its box, as
     /// the messages it is: saying `reached` of one a connection may have written whole to the daemon, and else that it
     /// was not sent.
-    fn give_back(&mut self, app: &App, id: ThreadId, reached: &str) {
+    fn give_back(&mut self, app: &App, id: ThreadId, reached: &Why) {
         self.put_back(app, id, |submitted| {
-            let why = if submitted.reached { reached } else { NOT_SENT };
-            (submitted.way == Way::Unsent).then(|| why.to_owned())
+            let why = if submitted.reached { reached } else { &Why::NotSent };
+            (submitted.way == Way::Unsent).then(|| why.clone())
         });
     }
 
     /// Puts each message handed to the daemon for the thread `id` for which `why` gives a reason back in its box,
     /// among those back in it in the order first sent, above whatever else it holds, and refreshes the page.
-    fn put_back(&mut self, app: &App, id: ThreadId, why: impl Fn(&Submitted) -> Option<String>) {
+    fn put_back(&mut self, app: &App, id: ThreadId, why: impl Fn(&Submitted) -> Option<Why>) {
         let rest = self.split_box(Some(id));
         let mut changed = false;
         for submitted in self.submitted.get_mut(&id).into_iter().flatten() {
@@ -1655,7 +1693,7 @@ impl Screen {
             let mut unsettled: Vec<ThreadId> = self.submitted.keys().copied().collect();
             unsettled.sort_by_key(|thread| thread.0);
             for thread in unsettled {
-                self.give_back(app, thread, NEVER_KNOWN);
+                self.give_back(app, thread, &Why::NeverKnown);
             }
             if let Shown::New(New { stage: Stage::Starting(Starting { reached, .. }), .. }) = &self.shown {
                 let note = if *reached { START_NEVER_KNOWN } else { NOT_SENT };
@@ -2783,6 +2821,45 @@ mod tests {
         }
     }
 
+    /// What the page says of the messages back in the box for one reason is said of as many as the box holds as they
+    /// came back: "it" of one, and "they" of more, whichever of them has left it since.
+    #[test]
+    fn what_the_page_says_of_messages_back_in_the_box_is_said_of_as_many_as_are_there() {
+        let (app, sent) = screen();
+        for text in ["First back", "Second back"] {
+            app.type_text(text);
+            app.press("enter");
+        }
+        let first_sent = sent.borrow().clone();
+        for message in &first_sent {
+            let ClientMessage::Send { send_id, .. } = message else { panic!("{first_sent:?}") };
+            let reason = "File too large (os error 27)".to_owned();
+            app.proxy().send(DaemonMessage::NotKept { thread: THREAD, send_id: *send_id, reason }).unwrap();
+        }
+        let both = settled(&app);
+        app.press("backspace");
+        app.type_text(" changed");
+        let one = settled(&app);
+        let (app, _) = screen();
+        for text in ["First asked", "Second asked"] {
+            app.type_text(text);
+            app.press("enter");
+        }
+        app.proxy().send(Disconnected { retrying: false, ..dropped() }).unwrap();
+        let never_known = settled(&app);
+
+        let said = |frame: &str| rows(frame).join(" ");
+        let them = "Not taken, as the daemon could not keep them: File too large (os error 27). They are in the box.";
+        assert!(said(&both).contains(them) && !said(&both).contains("It is in"), "{both}");
+        let it = "Not taken, as the daemon could not keep it: File too large (os error 27). It is in the box.";
+        assert!(said(&one).contains(it) && !said(&one).contains("They are"), "{one}");
+        let them = "The link to the daemon dropped before the daemon showed it took what is back in the box, and \
+                    nullcode will not reconnect to see whether it did. They may have arrived, so look before sending \
+                    them again.";
+        assert!(in_order(&never_known, &["│ First asked", "│ Second asked"]), "{never_known}");
+        assert!(said(&never_known).contains(them), "{never_known}");
+    }
+
     /// Messages back in the box one after the other are there in the order they were first sent, above what was typed
     /// meanwhile, and each is still the message it was: Enter sends each again by its own name, in that order, and what
     /// was typed below them as a message of its own.
@@ -2944,7 +3021,7 @@ mod tests {
 
         assert_eq!(again[2..], unsent);
         assert!(in_order(&frame, &["│ First sent", "│ Second sent"]), "{frame}");
-        assert!(frame.contains("Not sent, as the link to the daemon dropped: it is in the box."), "{frame}");
+        assert!(frame.contains("Not sent, as the link to the daemon dropped: they are in the box."), "{frame}");
     }
 
     /// What was typed for a thread the daemon no longer has is kept by the screen, whatever shows as it is let go and
