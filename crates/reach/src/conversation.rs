@@ -37,6 +37,8 @@ enum Expected {
     Bind(PathBuf),
     Connect(PathBuf),
     Open(PathBuf),
+    /// Remove the file at this path.
+    Remove(PathBuf),
     /// Start the program by this name.
     Start(PathBuf),
 }
@@ -48,6 +50,7 @@ impl Expected {
             | (Self::Connect(name), Reach::Address { call: "connect", address: Address::Unix(path) })
             | (Self::Start(name), Reach::Exec { path }) => path.written == *name,
             (Self::Open(file), Reach::Open { opened: Opened::File(opened), .. }) => opened == file,
+            (Self::Remove(file), Reach::Path { call: "unlink" | "unlinkat", path, .. }) => path.leads_to == *file,
             _ => false,
         })
     }
@@ -59,6 +62,7 @@ impl fmt::Display for Expected {
             Self::Bind(socket) => write!(formatter, "bind its socket at {}", socket.display()),
             Self::Connect(socket) => write!(formatter, "connect to the socket at {}", socket.display()),
             Self::Open(file) => write!(formatter, "open {}", file.display()),
+            Self::Remove(file) => write!(formatter, "remove {}", file.display()),
             Self::Start(program) => write!(formatter, "start {}", program.display()),
         }
     }
@@ -239,7 +243,7 @@ fn places(scratch: &Scratch, daemon: &Path, interface: &Path) -> Result<Places, 
 /// Holds the conversation with the daemon's built-in test agent, recording each program's run in `runs` as it ends,
 /// or, if the conversation fails, once it has been ended, so that what each reached is judged either way. It starts a
 /// thread, sends a message, and waits for the turn that answers it to end; then starts the daemon again and opens the
-/// thread, which the daemon reads back. Its result is the thread's id.
+/// thread, which the daemon reads back, and deletes it from the list. Its result is the thread's id.
 fn converse_with_the_test_agent(places: &Places, log: &Path, runs: &RefCell<Vec<Run>>) -> Result<String, String> {
     let [daemon, interface] = places.programs.as_slice() else { unreachable!("the places name both programs") };
     let reply_ends = nullcoded::REPLY.split_whitespace().last().expect("the reply has words");
@@ -269,15 +273,22 @@ fn converse_with_the_test_agent(places: &Places, log: &Path, runs: &RefCell<Vec<
     let second = Running::new("nullcoded, second run", start_daemon(places, daemon, None, log)?, runs);
     second.until_it_answers(&places.socket)?;
     let (opening, mut terminal) = start_interface(places, interface, &["--thread".as_ref(), thread.as_ref()])?;
-    let opening = Running::new("nullcode, opening the thread again", opening, runs);
+    let opening = Running::new("nullcode, opening the thread again and deleting it", opening, runs);
     // Each word of the reply, in order, as the interface draws it from the thread the daemon read back.
     for word in drawn_words(nullcoded::REPLY) {
         terminal.wait_for(&word, WAIT)?;
     }
+    terminal.type_keys(CONTROL_T).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.wait_for("d delete", WAIT)?;
+    terminal.type_keys(b"d").map_err(|error| format!("cannot type into the interface: {error}"))?;
+    // Drawn only once the key that confirms acts.
+    terminal.wait_for("ctrl+y delete", WAIT)?;
+    terminal.type_keys(CONTROL_Y).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    wait_until_gone(&kept)?;
     terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
     opening.finish(connects())?;
     second.signal(libc::SIGTERM)?;
-    second.finish(keeps())?;
+    second.finish(vec![Expected::Bind(places.socket.clone()), Expected::Open(kept.clone()), Expected::Remove(kept)])?;
     Ok(thread)
 }
 
@@ -353,8 +364,21 @@ fn converse_with_claude(
     ])
 }
 
-/// What the interface quits on, and the keys that allow a request, deny it, and interrupt a turn.
+/// Waits until nothing is at `file`'s path, as once the daemon has deleted its thread.
+fn wait_until_gone(file: &Path) -> Result<(), String> {
+    let deadline = Instant::now() + WAIT;
+    while std::fs::symlink_metadata(file).is_ok() {
+        if Instant::now() > deadline {
+            return Err(format!("{} was still there {WAIT:?} after its thread was deleted", file.display()));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+/// What the interface quits on, shows the list by, and the keys that allow a request, deny it, and interrupt a turn.
 const CONTROL_C: &[u8] = b"\x03";
+const CONTROL_T: &[u8] = b"\x14";
 const CONTROL_Y: &[u8] = b"\x19";
 const CONTROL_N: &[u8] = b"\x0e";
 const ESCAPE: &[u8] = b"\x1b";
