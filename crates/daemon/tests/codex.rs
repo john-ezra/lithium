@@ -410,7 +410,7 @@ fn a_thread_reopened_after_the_daemon_stops_resumes_its_codex_conversation() {
     assert_eq!(given.lock().unwrap()[1], launch(Some(conversation), [turn_start(3, conversation, &prompts[1])]));
 }
 
-/// Interrupted as its turn begins, once it has been sent the message, Codex ends the turn as interrupted, which the
+/// Interrupted as its turn begins, once it has named the turn, Codex ends the turn as interrupted, which the
 /// conversation says the user did.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_turn_the_user_interrupts_ends_as_interrupted() {
@@ -422,9 +422,7 @@ async fn a_recorded_turn_the_user_interrupts_ends_as_interrupted() {
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
     client.send(ClientMessage::Send { thread: thread.id, text: prompt.clone() }).await;
-    let sent = || given.lock().unwrap().iter().flatten().any(|line: &Value| line["method"] == "turn/start");
-    client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
-    until("Codex was sent the message", sent).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == UserMessage)).await;
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
 
@@ -782,12 +780,12 @@ async fn a_message_codex_will_not_take_fails_with_its_reason_and_the_next_goes_t
     assert_eq!(given, [turn_start(3, "conversation", "One"), turn_start(4, "conversation", "Two")]);
 }
 
-/// A line from the app-server that is not UTF-8 is no message, and is passed over by itself wherever it comes: as
-/// the app-server starts, in a turn, and between turns. The turn goes on, and so does the app-server.
+/// A line from the app-server that is not UTF-8 is no message, and is passed over by itself wherever Codex owes no
+/// answer it could have been: in a turn Codex has named, and between turns. The turn goes on, and so does the
+/// app-server.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_line_that_is_not_utf8_is_passed_over_wherever_it_comes() {
+async fn a_line_that_is_not_utf8_is_passed_over_where_no_answer_is_owed() {
     let mut process = greeted(false);
-    process[0].written.insert(0, NOT_UTF8.to_owned());
     let [replied, completed] = reply("one", "One.");
     let first = [turn_started(3, "one"), replied, completed].map(|line| line.to_string());
     let [replied, completed] = reply("two", "Two.");
@@ -822,54 +820,85 @@ async fn a_line_that_is_not_utf8_is_passed_over_wherever_it_comes() {
     assert_eq!(played(&given).await.len(), 1, "the app-server was not kept");
 }
 
-/// The conversation with one app-server whose answer to `turn/start` is lost, written as `lost` in its place, and
-/// what the app-server was sent after its handshake, once the user has interrupted the turn. The app-server goes on
-/// with the turn's reply and end, and then asks, of another conversation, what the daemon declines, so that the
-/// interrupt comes once the daemon has read all of it; and it keeps both its pipes open until the daemon lets it go.
-async fn interrupted_after_losing_the_answer(lost: &str) -> (Thread, Vec<Value>) {
-    let [replied, completed] = reply("turn", "One.");
-    let written = [replied, completed, of_conversation(asks_to_run(0, "turn"), "another")].map(|line| line.to_string());
-    let exchanges = [
-        Exchange {
+/// How a turn fails when Codex wrote a line Null Code cannot read while it owed the answer to `turn/start`.
+const UNREAD_ANSWER: &str = "Codex wrote something Null Code cannot read before saying whether it took this message, \
+                             so Null Code stopped it. This message may or may not have reached Codex; if you still \
+                             want it answered, send it again.";
+
+/// Codex answers `turn/start` at once, so a line Null Code cannot read in place of the answer, one that is not UTF-8
+/// or one that is not JSON, may have been the answer, and the turn cannot go on without it: the turn fails as the line
+/// comes, without waiting on the user, and the app-server, which may have begun the turn, is stopped, though it would
+/// go on with the turn's reply and end and keep its pipes open. Codex never named the turn, so the next message goes
+/// to a new app-server, which starts a conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_whose_answer_is_lost_in_a_line_null_code_cannot_read_fails_at_once_and_stops_the_app_server() {
+    for lost in [NOT_UTF8, "not JSON"] {
+        let [replied, completed] = reply("turn", "One.");
+        let lost_answer = Exchange {
             sent: json!({"id": 3, "method": "turn/start"}),
-            written: [vec![lost.to_owned()], written.into()].concat(),
-        },
-        exchange(decided(0, "decline"), []),
-        exchange(json!({"method": "never sent"}), []),
-    ];
-    let given = Arc::new(Mutex::new(Vec::new()));
-    let path = SocketPath::new();
-    start_daemon(&path, scripted(vec![greeted(false).into_iter().chain(exchanges).collect()], given.clone()));
-    let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
+            written: vec![lost.to_owned(), replied.to_string(), completed.to_string()],
+        };
+        let first = greeted(false).into_iter().chain([lost_answer, exchange(json!({"method": "never sent"}), [])]);
+        let second = greeted(false).into_iter().chain([exchange(json!({"id": 3, "method": "turn/start"}), {
+            let [replied, completed] = reply("two", "Two.");
+            [turn_started(3, "two"), replied, completed]
+        })]);
+        let given = Arc::new(Mutex::new(Vec::new()));
+        let path = SocketPath::new();
+        start_daemon(&path, scripted(vec![first.collect(), second.collect()], given.clone()));
 
-    client.send(ClientMessage::Send { thread: thread.id, text: "One".to_owned() }).await;
-    client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
-    let declined = || given.lock().unwrap().iter().flatten().any(|line| *line == decided(0, "decline"));
-    until("the daemon never declined what the app-server asked", declined).await;
-    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
-    client.settle(&mut thread).await;
-    (thread, played(&given).await[0][4..].to_vec())
+        let conversed = converse(&path.0, &["One", "Two"]);
+        let thread = tokio::time::timeout(Duration::from_secs(20), conversed).await.expect(lost);
+
+        assert_eq!(
+            conversation(&thread),
+            [
+                (UserMessage, "One", false),
+                (Failure, UNREAD_ANSWER, false),
+                (UserMessage, "Two", false),
+                (AssistantText, "Two.", false)
+            ],
+            "{lost}"
+        );
+        let played = played(&given).await;
+        assert_eq!(played[0][4..], [turn_start(3, "conversation", "One")], "{lost}");
+        assert_eq!(played[1][3]["method"], "thread/start", "{lost}");
+    }
 }
 
-/// A turn whose answer to `turn/start` is lost, in a line that is not UTF-8 or one that is not JSON, is never named,
-/// so what Codex writes of it is held, the message is never taken up, and the interrupt has no turn to name; the
-/// user's interrupt still ends it, once Codex has had its time to stop, and the conversation says so.
+/// Codex answers each request of its handshake at once, so a line Null Code cannot read in place of an answer may have
+/// been the answer: the turn fails as the line comes, saying the message did not reach Codex, which is stopped, and
+/// the next message goes to a new app-server.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_turn_whose_answer_is_lost_in_a_line_that_is_not_utf8_is_ended_by_the_users_interrupt() {
-    let (thread, given) = interrupted_after_losing_the_answer(NOT_UTF8).await;
+async fn a_line_null_code_cannot_read_as_codex_starts_fails_the_turn_before_the_message_is_sent() {
+    for lost in [NOT_UTF8, "not JSON"] {
+        let mut first = greeted(false);
+        first[2].written = vec![lost.to_owned()];
+        let second = greeted(false).into_iter().chain([exchange(json!({"id": 3, "method": "turn/start"}), {
+            let [replied, completed] = reply("two", "Two.");
+            [turn_started(3, "two"), replied, completed]
+        })]);
+        let given = Arc::new(Mutex::new(Vec::new()));
+        let path = SocketPath::new();
+        start_daemon(&path, scripted(vec![first, second.collect()], given.clone()));
 
-    assert_eq!(conversation(&thread), [(UserMessage, "One", false), (Interruption, STOPPED_LATE, false)]);
-    assert_eq!(given, [turn_start(3, "conversation", "One"), decided(0, "decline")]);
-}
+        let conversed = converse(&path.0, &["One", "Two"]);
+        let thread = tokio::time::timeout(Duration::from_secs(20), conversed).await.expect(lost);
 
-/// As [`a_turn_whose_answer_is_lost_in_a_line_that_is_not_utf8_is_ended_by_the_users_interrupt`], for a line that is
-/// UTF-8 but not JSON.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_turn_whose_answer_is_lost_in_a_line_that_is_not_json_is_ended_by_the_users_interrupt() {
-    let (thread, given) = interrupted_after_losing_the_answer("not JSON").await;
-
-    assert_eq!(conversation(&thread), [(UserMessage, "One", false), (Interruption, STOPPED_LATE, false)]);
-    assert_eq!(given, [turn_start(3, "conversation", "One"), decided(0, "decline")]);
+        let unread = "This message did not reach Codex. Codex wrote something Null Code cannot read as it started, so \
+                      Null Code stopped it.";
+        assert_eq!(
+            conversation(&thread),
+            [
+                (UserMessage, "One", false),
+                (Failure, unread, false),
+                (UserMessage, "Two", false),
+                (AssistantText, "Two.", false)
+            ],
+            "{lost}"
+        );
+        assert_eq!(played(&given).await[0], handshake(None)[..3], "{lost}");
+    }
 }
 
 /// How the conversation tells of a turn the user interrupted whose app-server had not stopped in time.
@@ -1589,8 +1618,8 @@ async fn answering_recorded(recording: Recording, answer: Answer) -> (Thread, Ve
 /// as a `codex` without the app-server does; `mute` never says who is signed in to it, and `late` says only a second
 /// after it is asked; `unwelcoming` refuses to begin a session; `garbles` writes a line that is no JSON-RPC before its
 /// reply; `misshapes` writes the start of an item of the turn in a shape Codex does not write it in; `waits` stops
-/// partway through the reply until it is interrupted; `slow` answers the message only a second after it is sent, and
-/// then waits as `waits` does; and `ignores` starts a process, writes its own id, which is its group's, and that
+/// partway through the reply until it is interrupted; `unanswering` takes the message and never says it took it,
+/// staying open; and `ignores` starts a process, writes its own id, which is its group's, and that
 /// process's to the file named by the first argument with `.child` after it, and stops partway through the reply,
 /// ignoring both the interrupt and the request to end, as its process does.
 /// It is POSIX sh, for macOS as for Linux.
@@ -1625,11 +1654,10 @@ while read -r line; do
         turns=$((turns + 1))
         turn=turn-$turns
         if this swallows; then exit 0; fi
-        if this slow; then sleep 1; fi
+        if this unanswering; then continue; fi
         printf '{"id":%s,"result":{"turn":{"id":"%s","items":[],"status":"inProgress","error":null}}}\n' "$id" "$turn"
         if this garbles; then echo 'Codex says hello'; fi
         if this misshapes; then tell item/started '"item":7'; continue; fi
-        if this slow; then continue; fi
         if this ignores; then
             trap '' TERM
             sleep 600 < /dev/null > /dev/null 2>&1 &
@@ -1926,23 +1954,36 @@ async fn a_turn_codex_ends_once_interrupted_keeps_its_app_server_for_the_next_me
     assert_eq!(sent_to(&launches, 1), launch(None, lines));
 }
 
-/// An interrupt that comes before Codex has named the turn reaches Codex once it has.
+/// Until Codex names the turn there is nothing to ask it to stop, so an interrupt then ends the turn at once, as
+/// interrupted, rather than once Codex has had its time to stop, and stops the app-server, which may have begun the
+/// turn; nothing more is sent to it, and the next message goes to a new one.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_interrupt_before_codex_names_the_turn_reaches_codex_once_it_does() {
+async fn an_interrupt_before_codex_names_the_turn_ends_it_at_once_and_stops_the_app_server() {
     let path = SocketPath::new();
     let launches = path.0.with_file_name("launches");
-    start_daemon(&path, stand_in(&launches, "slow"));
+    start_daemon(&path, stand_in(&launches, "unanswering"));
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
     client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
     client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
     until("Codex was sent the message", || sent_to(&launches, 1).len() == 5).await;
+    let interrupted = std::time::Instant::now();
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
+    let ended = interrupted.elapsed();
+    client.exchange(&mut thread, "Second").await;
 
-    assert_eq!(conversation(&thread)[1..], [(Interruption, "You interrupted this turn.", false)]);
-    let lines = [turn_start(3, "conversation-1", "First"), turn_interrupt(4, "conversation-1", "turn-1")];
-    assert_eq!(sent_to(&launches, 1), launch(None, lines));
+    assert_eq!(
+        conversation(&thread)[1..],
+        [
+            (Interruption, "You interrupted this turn.", false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Partial reply", false)
+        ]
+    );
+    assert!(ended < Duration::from_secs(3), "the turn ended {ended:?} after the interrupt");
+    assert_eq!(sent_to(&launches, 1), launch(None, [turn_start(3, "conversation-1", "First")]));
+    assert_eq!(sent_to(&launches, 2)[3]["method"], "thread/start");
 }
 
 /// The group of a [`STAND_IN`] process that notes its launches in `launches`, and the process it started, which are

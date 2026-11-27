@@ -3,8 +3,9 @@
 //! the protocol's own types; what it reads is read only as far as telling one kind of message from another, so that
 //! a message of any shape still reaches whoever reads its parameters.
 
+use crate::jsonrpc::{self, Message};
 use agent_client_protocol_schema::v1::{Error, ErrorCode, JsonRpcMessage, Notification, Request, RequestId, Response};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
 use std::collections::HashSet;
@@ -52,27 +53,6 @@ pub(crate) struct Refusal {
 #[derive(Debug, PartialEq)]
 pub(crate) struct Unreadable;
 
-/// A message as JSON-RPC frames it, each part kept unread.
-#[derive(Deserialize)]
-struct Envelope {
-    #[serde(default)]
-    id: Option<RequestId>,
-    #[serde(default)]
-    method: Option<String>,
-    #[serde(default)]
-    params: Option<Box<RawValue>>,
-    /// Present whatever it holds, `null` included, which the protocol allows of some results.
-    #[serde(default, deserialize_with = "present")]
-    result: Option<Box<RawValue>>,
-    #[serde(default)]
-    error: Option<Box<RawValue>>,
-}
-
-/// A member that is there, whatever it holds.
-fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Box<RawValue>>, D::Error> {
-    Box::<RawValue>::deserialize(deserializer).map(Some)
-}
-
 impl Calls {
     /// The line that calls `method` with `params`, and the call's id.
     pub(crate) fn call(&mut self, method: &'static str, params: impl Serialize) -> (i64, Value) {
@@ -83,25 +63,20 @@ impl Calls {
         (id, to_line(&JsonRpcMessage::wrap(request)))
     }
 
-    /// What the agent's line `line` is. An answer is matched to its call once: the same answer again is stray.
+    /// What the agent's line `line` is, a message only as JSON-RPC 2.0 frames one, which names its version. An
+    /// answer is matched to its call once: the same answer again is stray.
     pub(crate) fn read(&mut self, line: &str) -> Result<Incoming, Unreadable> {
-        let envelope: Envelope = serde_json::from_str(line).map_err(|_| Unreadable)?;
-        match (envelope.method, envelope.id) {
-            (Some(method), Some(id)) => Ok(Incoming::Request { id, method, params: envelope.params }),
-            (Some(method), None) => Ok(Incoming::Notification { method, params: envelope.params }),
-            (None, Some(id)) => {
-                let outcome = match (envelope.result, envelope.error) {
-                    (Some(result), None) => Ok(result),
-                    (None, Some(error)) => Err(refusal(&error)),
-                    _ => return Err(Unreadable),
-                };
+        match jsonrpc::read::<RequestId>(line, Some("2.0")).map_err(|_| Unreadable)? {
+            Message::Request { id, method, params } => Ok(Incoming::Request { id, method, params }),
+            Message::Notification { method, params } => Ok(Incoming::Notification { method, params }),
+            Message::Response { id, outcome } => {
+                let outcome = outcome.map_err(|error| refusal(&error));
                 let RequestId::Number(id) = id else { return Ok(Incoming::Stray) };
                 match self.waiting.remove(&id) {
                     true => Ok(Incoming::Answer { id, outcome }),
                     false => Ok(Incoming::Stray),
                 }
             }
-            (None, None) => Err(Unreadable),
         }
     }
 }

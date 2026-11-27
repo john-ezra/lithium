@@ -212,6 +212,14 @@ impl Allowed {
                 verdict: Verdict::Allowed,
                 reason: "which processors are online, which glibc reads when it counts them",
             },
+            Rule {
+                covers: Covers::Each(vec!["/proc/sys/vm/overcommit_memory".into()]),
+                verdict: Verdict::Allowed,
+                reason: "the kernel's setting of how it lends memory, which glibc reads, once, the first time enough is \
+                         freed, by any thread, in a heap it made for a thread other than the main one for part of that \
+                         heap to be given back to the system, to learn whether to give it back by mapping it anew or by \
+                         telling the kernel it is not needed",
+            },
         ];
         Ok(Self { every: Table::new(rules, Vec::new(), Vec::new()), own: Vec::new(), socket: places.socket.clone() })
     }

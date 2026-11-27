@@ -435,6 +435,19 @@ fn the_terminal_requests_every_c_library_makes_for_the_terminals_settings_pass()
     }
 }
 
+#[test]
+fn the_overcommit_setting_glibc_reads_as_a_thread_gives_part_of_its_heap_back_passes() {
+    let probed = Probed::new("give-back");
+
+    // Each block is under the 128 KiB from which glibc maps a block apart, and the two freed together are over the
+    // 128 KiB it keeps free at the top of a thread's heap, past which it gives the rest back.
+    let (reached, breaches) = probed.run(&["in-thread", "free", &(100 * 1024).to_string()]);
+
+    let read = "open /proc/sys/vm/overcommit_memory";
+    assert!(reached.iter().any(|reach| reach.to_string() == read), "the setting was not read: {reached:#?}");
+    assert!(breaches.is_empty(), "reading the setting was refused: {breaches:#?}");
+}
+
 /// Node asks whether each standard stream is a terminal, which the daemon gives it as pipes.
 #[test]
 fn asking_whether_a_pipe_is_a_terminal_is_held_and_any_other_terminal_request_of_one_fails() {
