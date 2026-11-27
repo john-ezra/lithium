@@ -45,6 +45,7 @@ if ! codex_alone app-server generate-json-schema --out "$work/printed" > /dev/nu
         cannot "$version has no app-server schema generator, so it is older than any codex Null Code follows"
     cannot "$version failed to print its app-server schema"
 fi
+[ -f "$work/printed/codex_app_server_protocol.schemas.json" ] || cannot "$version printed no app-server schema"
 cargo build --offline --locked --quiet -p nullcoded --example codex-schema 2> "$work/building" ||
     cannot "cargo could not build the tool that picks out the schema"
 "$target/debug/examples/codex-schema" "$work/printed" "$version" > "$work/schema.json" 2> "$work/picking"

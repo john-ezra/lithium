@@ -4,6 +4,9 @@
 //! definition those refer to, however deeply.
 //!
 //! cargo run --example codex-schema -- <folder> <version>
+//!
+//! It exits 1 only when the schema lacks a method or definition Null Code speaks, which `bin/codex-schema` reports as
+//! the types no longer matching; when it cannot read the schema at all it exits 2, which compares nothing.
 
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
@@ -56,11 +59,12 @@ fn main() {
         std::process::exit(2);
     };
     let path = std::path::Path::new(folder).join("codex_app_server_protocol.schemas.json");
-    let bundle: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|error| {
-        eprintln!("codex-schema: cannot read {}: {error}", path.display());
-        std::process::exit(1);
-    }))
-    .expect("codex writes its schema as JSON");
+    let read = std::fs::read_to_string(&path).map_err(|error| error.to_string());
+    let bundle: Value =
+        read.and_then(|text| serde_json::from_str(&text).map_err(|error| error.to_string())).unwrap_or_else(|error| {
+            eprintln!("codex-schema: cannot read {}: {error}", path.display());
+            std::process::exit(2);
+        });
 
     let mut kept = Map::new();
     let mut wanted: Vec<String> = ANSWERS.iter().map(|name| name.to_string()).collect();
@@ -87,8 +91,22 @@ fn main() {
         wanted.extend(refs(&definition));
         put(&mut kept, &name, definition);
     }
-    let subset = json!({"codex": version, "definitions": kept});
+    let mut subset = json!({"codex": version, "definitions": kept});
+    sorted(&mut subset);
     println!("{}", serde_json::to_string_pretty(&subset).unwrap());
+}
+
+/// Puts every object's members within `value` in name order, so that the same schema is always written the same,
+/// whichever order a build of `serde_json` keeps members in.
+fn sorted(value: &mut Value) {
+    match value {
+        Value::Object(members) => {
+            members.sort_keys();
+            members.values_mut().for_each(sorted);
+        }
+        Value::Array(values) => values.iter_mut().for_each(sorted),
+        _ => {}
+    }
 }
 
 /// The definition `name`, such as `v2/Thread`, in the bundle, or else the tool stops saying it is missing.
