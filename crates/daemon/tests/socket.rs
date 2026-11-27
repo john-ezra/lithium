@@ -775,7 +775,6 @@ async fn the_daemon_listens_at_a_socket_in_a_directory_others_can_enter() {
     use std::os::unix::fs::PermissionsExt;
     let path = SocketPath::new();
     let directory = path.0.parent().unwrap();
-    std::fs::create_dir(directory).unwrap();
     std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     start_daemon(&path, agents(Duration::ZERO));
