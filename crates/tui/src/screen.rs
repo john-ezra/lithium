@@ -175,8 +175,8 @@ pub fn build(app: &App, start: Start, home: Option<String>, send: impl FnMut(Cli
         let screen = screen.clone();
         move |_, typed: &Typed| {
             let mut screen = screen.borrow_mut();
-            // What is typed while the link is down, or once the terminal no longer shows, goes nowhere.
-            if screen.reachable() && screen.terminal.thread() == Some(typed.thread) {
+            // What is typed while the link is down, or once the terminal no longer shows or runs, goes nowhere.
+            if screen.reachable() && screen.terminal.takes(typed) {
                 (screen.send)(typed.into());
             }
         }
@@ -263,6 +263,16 @@ enum Over {
     List,
     /// The terminal of the thread shown, which has ctrl+c too while its shell runs.
     Terminal,
+}
+
+impl Over {
+    /// Whether it is about the thread shown, and so goes when the thread does.
+    fn is_about_the_thread(self) -> bool {
+        match self {
+            Self::List => false,
+            Self::Terminal => true,
+        }
+    }
 }
 
 /// A thread yet to start, which its first message starts on `agent`, or on the daemon's first agent, in `folder`.
@@ -464,13 +474,11 @@ impl Screen {
         if key.kind == KeyEventKind::Release {
             return false;
         }
-        if let Some(over) = self.over {
-            let did = match over {
-                Over::List => self.list_key(app, key),
-                Over::Terminal => self.terminal_key(app, key),
-            };
+        match self.over {
             // The app's own keys, such as ctrl+c, still reach it.
-            return did && !key.matches("ctrl+c");
+            Some(Over::List) => return self.list_key(app, key) && !key.matches("ctrl+c"),
+            Some(Over::Terminal) => return self.terminal_key(app, key),
+            None => {}
         }
         if key.matches("ctrl+t") {
             if !self.starting() {
@@ -718,7 +726,7 @@ impl Screen {
                 None
             }
         };
-        match std::mem::replace(&mut self.shown, shown) {
+        match self.replace_shown(app, shown) {
             Shown::Thread(left) => {
                 let left = left.borrow().thread().clone();
                 if !typed.text.is_empty() || !typed.notes.is_empty() {
@@ -764,6 +772,16 @@ impl Screen {
         self.view_of(over).visible(true);
         app.blur();
         self.draw_over(app);
+    }
+
+    /// Puts `shown` on the page in place of what was there, which it gives back. A view over the page that is about
+    /// the thread goes, since the thread it is about is no longer the one shown, and the page shows in its place.
+    fn replace_shown(&mut self, app: &App, shown: Shown) -> Shown {
+        let was = std::mem::replace(&mut self.shown, shown);
+        if self.over.is_some_and(Over::is_about_the_thread) {
+            self.reveal(app);
+        }
+        was
     }
 
     /// The widget that shows `over`.
@@ -849,13 +867,13 @@ impl Screen {
     }
 
     /// Acts on `key` while the terminal is shown, and says whether it did: ctrl+] gives the page back, and every other
-    /// key goes on to the terminal while its shell runs, and else to the app.
+    /// key goes on to the terminal while it opens or its shell runs, and else to the app.
     fn terminal_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        let back = key.matches("ctrl+]");
-        if back {
+        if key.matches("ctrl+]") {
             self.reveal(app);
+            return true;
         }
-        back
+        self.terminal.key(key)
     }
 
     /// Shows the thread `id`, at once if the screen follows it already, asking the daemon to look where its folder
@@ -895,7 +913,7 @@ impl Screen {
                 self.choice.reset();
                 let conversation = Conversation::new(app, thread, true);
                 self.body.add(&conversation.borrow().view);
-                let first = match std::mem::replace(&mut self.shown, Shown::Thread(conversation)) {
+                let first = match self.replace_shown(app, Shown::Thread(conversation)) {
                     Shown::New(New { stage: Stage::Starting(first), .. }) => first,
                     _ => unreachable!("a thread starts only from the new thread shown, which shows until it has"),
                 };
@@ -920,6 +938,9 @@ impl Screen {
                 self.install(app, thread);
                 if let Some(conversation) = self.conversation_of(id) {
                     conversation.borrow_mut().set_reachable(app, true);
+                }
+                if let Some(follow) = self.terminal.follow_again(app, id) {
+                    (self.send)(follow);
                 }
                 // Caught up, so what the thread does not hold was not taken while the link was down.
                 let untaken = self.submitted.remove(&id).unwrap_or_default();
@@ -1054,7 +1075,7 @@ impl Screen {
                 texts.push(self.message.text());
                 self.body.clear();
                 let (agent, folder) = (Some(thread.agent.clone()), thread.folder.clone());
-                self.shown = Shown::New(New { agent, folder, stage: Stage::Typing });
+                self.replace_shown(app, Shown::New(New { agent, folder, stage: Stage::Typing }));
                 self.message.set_text("");
                 self.notes =
                     vec![format!("The daemon no longer has this thread: {why}. Enter starts a new thread here.")];
@@ -1131,12 +1152,13 @@ impl Screen {
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_reachable(app, false);
         }
+        self.terminal.disconnected();
         self.redraw(app);
     }
 
-    /// Takes it that the link is back, on a new connection that follows nothing, and asks it for the list, for every
-    /// thread the screen follows, the one shown first, each to take the place of what the screen holds of it, and for
-    /// the terminal shown, if one is.
+    /// Takes it that the link is back, on a new connection that follows nothing, and asks it for the list, and for every
+    /// thread the screen follows, the one shown first, each to take the place of what the screen holds of it. The
+    /// terminal shown, if one is, is followed again only once the daemon has said its thread is the one shown.
     fn reconnect(&mut self, app: &App) {
         self.disconnected = None;
         (self.send)(ClientMessage::List);
@@ -1145,9 +1167,6 @@ impl Screen {
         for id in self.shown_id().into_iter().chain(others) {
             self.opening.push_back(Opening::Again(id));
             (self.send)(ClientMessage::Open { thread: id });
-        }
-        if let Some(open) = self.terminal.reopen(app) {
-            (self.send)(open);
         }
         self.redraw(app);
     }

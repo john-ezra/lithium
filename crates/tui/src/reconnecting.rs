@@ -498,3 +498,99 @@ fn a_threads_terminal_outlives_the_interface_and_shows_again_once_it_is_back() {
         "the thread says its terminal is open once its shell exited:\n{after}"
     );
 }
+
+/// The interface showing a new thread's terminal through `socket`, the shell having written `drawn.`.
+fn showing_a_terminal(places: &Places, socket: PathBuf) -> Interface {
+    let start = || Start::New { agent: Some("test".to_owned()), folder: places.folder() };
+    let interface = Interface::showing(socket, |_, _| start());
+    interface.send("First question");
+    interface.stands("idle", 1);
+    interface.app.press("ctrl+]");
+    interface.once("the shell's prompt", |frame| rows(frame).get(1).is_some_and(|row| row == "$"));
+    interface.app.type_text("echo drawn.");
+    interface.app.press("enter");
+    interface.once("the shell's output", |frame| rows(frame).iter().any(|row| row == "drawn."));
+    interface
+}
+
+/// Whether the daemon runs a terminal for the thread `thread`, as a client that opens the thread is told.
+fn runs_a_terminal(daemon: &Daemon, places: &Places, thread: ThreadId) -> bool {
+    daemon.runtime.block_on(async {
+        let mut client = Client::join(places).await;
+        client.send(ClientMessage::Open { thread }).await;
+        match client.message().await {
+            DaemonMessage::Opened { thread } => thread.terminal,
+            other => panic!("the daemon did not open the thread: {other:?}"),
+        }
+    })
+}
+
+/// A daemon that restarts while its thread's terminal shows ends the terminal, and comes back without it: the
+/// interface keeps what the terminal last drew, says it ended while disconnected, takes nothing typed, and starts no
+/// shell of its own accord.
+#[test]
+fn a_terminal_shown_as_its_daemon_restarts_keeps_what_it_drew_and_starts_no_shell() {
+    let places = Places::new();
+    let daemon = Daemon::start(&places);
+    let interface = showing_a_terminal(&places, places.socket());
+
+    daemon.stop();
+    interface.once("the link down", |frame| rows(frame)[0].contains("reconnecting"));
+    let daemon = Daemon::start(&places);
+    let ended = interface.once("the terminal ended", |frame| rows(frame)[0].contains("ended while disconnected"));
+    interface.app.type_text("echo typed.");
+    interface.app.press("enter");
+    std::thread::sleep(Duration::from_millis(500));
+    let after = settled(&interface.app);
+    let running = runs_a_terminal(&daemon, &places, ThreadId(1));
+    drop(interface);
+    daemon.stop();
+
+    assert!(rows(&ended).iter().any(|row| row == "drawn."), "what the terminal drew is gone:\n{ended}");
+    assert_eq!(rows(&after), rows(&ended), "the ended terminal took what was typed");
+    assert!(!running, "the interface started a shell as it reconnected");
+}
+
+/// A daemon that comes back without the thread whose terminal shows, or with another conversation under its number,
+/// takes the terminal away with the thread: the explanation shows at once, the interface stays connected, and no shell
+/// starts, in the other conversation's folder or anywhere.
+#[test]
+fn a_terminal_shown_goes_with_its_thread_when_the_daemon_comes_back_without_it() {
+    for another in [false, true] {
+        let places = Places::new();
+        let daemon = Daemon::start(&places);
+        let mut relay = Relay::new(&places);
+        let interface = showing_a_terminal(&places, relay.path.clone());
+
+        relay.cut();
+        interface.once("the link down", |frame| rows(frame)[0].contains("reconnecting"));
+        daemon.stop();
+        std::fs::remove_dir_all(places.state()).unwrap();
+        let daemon = Daemon::start(&places);
+        if another {
+            let elsewhere = places.directory.0.join("elsewhere");
+            std::fs::create_dir_all(&elsewhere).unwrap();
+            let elsewhere = std::fs::canonicalize(elsewhere).unwrap().into_os_string().into_string().unwrap();
+            daemon.runtime.block_on(async {
+                let mut client = Client::join(&places).await;
+                client
+                    .send(ClientMessage::Start { agent: Some("test".to_owned()), folder: elsewhere, worktree: None })
+                    .await;
+                assert!(matches!(client.message().await, DaemonMessage::Opened { .. }));
+            });
+        }
+        relay.mend();
+        let gone = interface.once("the thread let go", |frame| frame.contains("The daemon no longer has this thread"));
+        // Past the longest wait between tries, so that a connection the daemon had closed would have been tried again.
+        std::thread::sleep(LONGEST_WAIT + Duration::from_secs(1));
+        let later = settled(&interface.app);
+        let running = another && runs_a_terminal(&daemon, &places, ThreadId(1));
+        drop(interface);
+        daemon.stop();
+
+        assert!(!rows(&gone)[0].starts_with("terminal"), "the terminal stayed:\n{gone}");
+        assert!(!rows(&later)[0].contains("reconnecting"), "the interface lost its link:\n{later}");
+        assert!(later.contains("The daemon no longer has this thread"), "{later}");
+        assert!(!running, "a shell started in the other conversation");
+    }
+}
