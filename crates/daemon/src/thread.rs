@@ -217,6 +217,9 @@ struct Running {
     interrupt: Option<oneshot::Sender<()>>,
     /// The waiting message the turn answers, until the agent takes it up, when the turn opens in the conversation.
     pending: Option<ItemId>,
+    /// Whether the file records that the message is being handed to the agent, which it records once, however many
+    /// adapters the agent writes it to.
+    handed_over: bool,
 }
 
 impl State {
@@ -276,7 +279,7 @@ impl Record {
             }
         };
         let ((to_agent, from_user), (interrupt, interrupted)) = (mpsc::unbounded_channel(), oneshot::channel());
-        state.turn = Some(Running { to_agent, interrupt: Some(interrupt), pending });
+        state.turn = Some(Running { to_agent, interrupt: Some(interrupt), pending, handed_over: false });
         Some((item, from_user, interrupted))
     }
 
@@ -289,15 +292,22 @@ impl Record {
     }
 
     /// Records that the message the running turn answers is being handed to the agent, if the turn has yet to take it
-    /// up, or else why the file does not have that.
+    /// up and has not recorded that already, or else says why the file does not have that.
     pub(crate) fn hand_over(&self) -> Result<(), String> {
-        let state = self.lock();
-        let Some(message) = state.turn.as_ref().and_then(|turn| turn.pending) else {
+        let mut state = self.lock();
+        let State { turn, journal, .. } = &mut *state;
+        let Some(turn) = turn.as_mut().filter(|turn| !turn.handed_over) else {
             return Ok(());
         };
-        match state.journal.hand_over(message) {
-            true => Ok(()),
-            false => Err(state.journal.behind().unwrap_or_else(|| "the daemon is stopping".to_owned())),
+        let Some(message) = turn.pending else {
+            return Ok(());
+        };
+        match journal.hand_over(message) {
+            true => {
+                turn.handed_over = true;
+                Ok(())
+            }
+            false => Err(journal.behind().unwrap_or_else(|| "the daemon is stopping".to_owned())),
         }
     }
 

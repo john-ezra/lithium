@@ -1928,6 +1928,44 @@ async fn why_claude_would_start_a_turn_is_spent_once_it_takes_up_a_message_inste
     );
 }
 
+/// A message is handed to the agent once, however many adapters it is written to: the kept adapter, which has
+/// stopped reading but not yet ended its output, and then a new one. The thread's file records the hand-over once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_written_to_a_kept_adapter_that_stopped_reading_and_then_to_a_new_one_is_handed_over_once() {
+    let first = Mutex::new(true);
+    let launch = move || {
+        let (daemon_input, input) = tokio::io::duplex(1 << 16);
+        let (mut output, daemon_output) = tokio::io::duplex(1 << 16);
+        let turns = vec![reply("One")];
+        match std::mem::replace(&mut *first.lock().unwrap(), false) {
+            true => drop(tokio::spawn(async move {
+                let mut lines = BufReader::new(input).lines();
+                next(&mut lines).await;
+                let uuid = next(&mut lines).await["uuid"].as_str().unwrap().to_owned();
+                drop(lines);
+                write(&mut output, &turns[0], &uuid).await;
+                std::future::pending::<()>().await;
+            })),
+            false => drop(tokio::spawn(play(vec![reply("Two")], input, output, Arc::default()))),
+        }
+        Ok(Adapter::from_pipes(daemon_input, daemon_output, "Claude's adapter"))
+    };
+    let path = SocketPath::new();
+    start_daemon(&path, Claude::new(launch, Some(PROGRAM.to_owned())));
+
+    let thread = converse_settled(&path.0, &["First", "Second"]).await;
+
+    let shown: Vec<_> = conversation(&thread).iter().map(|&(kind, text, _)| (kind, text)).collect();
+    assert_eq!(
+        shown,
+        [(UserMessage, "First"), (AssistantText, "One"), (UserMessage, "Second"), (AssistantText, "Two")]
+    );
+    let second = thread.items[2].id.0;
+    let file = std::fs::read_to_string(path.state().join("threads").join(format!("{}.jsonl", thread.id.0))).unwrap();
+    let handed = format!(r#"{{"type":"handed_over","message":{second}}}"#);
+    assert_eq!(file.lines().filter(|line| *line == handed).count(), 1, "in the thread's file:\n{file}");
+}
+
 /// What Claude Code says of a failure in a result that names no message: `why`, and whether it refused to start.
 fn nameless_failure(why: &str, refused: bool) -> String {
     let mut result = json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "errors": [why]});
