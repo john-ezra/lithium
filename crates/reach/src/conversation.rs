@@ -307,7 +307,7 @@ fn converse_with_claude(
     for (turn, answer) in [(1, CONTROL_Y), (2, CONTROL_N)] {
         send(&mut terminal, CALL_A_TOOL)?;
         file.wait_until("a request for permission", |thread| answered(thread) == turn - 1 && asks(thread))?;
-        file.press_until(&mut terminal, answer, "the request answered", |thread| answered(thread) == turn)?;
+        file.answer(&mut terminal, answer, |thread| answered(thread) == turn)?;
         file.wait_until("the end of its turn", |thread| turns_ended(thread) == turn)?;
     }
     send(&mut terminal, WAIT_TO_BE_INTERRUPTED)?;
@@ -533,9 +533,13 @@ struct ThreadFile {
     others: Vec<String>,
 }
 
-/// How long a key pressed for the interface is given to act before it is pressed again: longer than the interface
-/// waits before it takes a key as an answer to a request, so that one pressed before it would is pressed again.
+/// How long Esc is given to interrupt a turn before it is pressed again, should the interface not yet have known the
+/// turn ran. It acts as soon as it is pressed, so pressing it again cannot hold it up.
 const PRESS_AGAIN: Duration = Duration::from_millis(600);
+
+/// The last of the keys the interface draws for a request that asks, which it draws only once they act: a key pressed
+/// sooner only starts its wait for them over.
+const ANSWER_KEYS: &str = "ctrl+n deny";
 
 impl ThreadFile {
     fn new(state: &Path, others: &[&str]) -> Self {
@@ -564,6 +568,19 @@ impl ThreadFile {
         self.until(what, || Ok(()), holds)
     }
 
+    /// Answers the request that asks with `key`, pressed in the interface's `terminal` each time it draws the keys
+    /// that answer it, until the thread, as the file holds it, is as `answered` asks. A drawing of them that was not
+    /// the request's last, and a press that came too soon for it, only bring another.
+    fn answer(&self, terminal: &mut Terminal, key: &[u8], answered: impl Fn(&Thread) -> bool) -> Result<(), String> {
+        let press = || {
+            if !terminal.take(ANSWER_KEYS) {
+                return Ok(());
+            }
+            terminal.type_keys(key).map_err(|error| format!("cannot type into the interface: {error}"))
+        };
+        self.until("the request answered", press, answered)
+    }
+
     /// Presses `keys` in the interface's `terminal`, again each [`PRESS_AGAIN`], until the thread, as the file holds
     /// it, is as `holds` asks: `what`.
     fn press_until(
@@ -573,10 +590,18 @@ impl ThreadFile {
         what: &str,
         holds: impl Fn(&Thread) -> bool,
     ) -> Result<(), String> {
-        let press = || terminal.type_keys(keys).map_err(|error| format!("cannot type into the interface: {error}"));
+        let mut pressed: Option<Instant> = None;
+        let press = || {
+            if pressed.is_some_and(|at| at.elapsed() < PRESS_AGAIN) {
+                return Ok(());
+            }
+            pressed = Some(Instant::now());
+            terminal.type_keys(keys).map_err(|error| format!("cannot type into the interface: {error}"))
+        };
         self.until(what, press, holds)
     }
 
+    /// Waits until the thread, as the file holds it, is as `holds` asks: `what`, calling `press` each time it looks.
     fn until(
         &self,
         what: &str,
@@ -584,7 +609,6 @@ impl ThreadFile {
         holds: impl Fn(&Thread) -> bool,
     ) -> Result<(), String> {
         let deadline = Instant::now() + WAIT;
-        let mut pressed: Option<Instant> = None;
         loop {
             // A line the daemon has yet to finish writing leaves the file unreadable until it has.
             if self.read().is_ok_and(|thread| holds(&thread)) {
@@ -594,10 +618,7 @@ impl ThreadFile {
                 let now = self.read().map(|thread| format!("{:?}", held(&thread))).unwrap_or_else(|error| error);
                 return Err(format!("the thread did not come to {what} within {WAIT:?}, but holds {now}"));
             }
-            if pressed.is_none_or(|at| at.elapsed() >= PRESS_AGAIN) {
-                press()?;
-                pressed = Some(Instant::now());
-            }
+            press()?;
             std::thread::sleep(Duration::from_millis(10));
         }
     }
