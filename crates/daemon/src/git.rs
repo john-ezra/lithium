@@ -9,14 +9,18 @@
 //! - It never contacts a remote. Every transport is refused it, whatever its version, and it is told not to fetch
 //!   what a partial clone lacks, so a worktree that needs what the repository has not fetched is refused instead.
 //!   A new branch starts from the commit the folder is at.
-//! - It never asks the user anything: it is told not to, and has nothing to read on its input.
-//! - It starts nothing to go on in the background: no fsmonitor and no maintenance.
+//! - It never asks the user anything: it is told not to, has nothing to read on its input, and has no terminal, as
+//!   the leader of a session of its own.
+//! - It starts nothing to go on in the background: no fsmonitor and no maintenance. Whatever is left in its session
+//!   when it ends, as of a hook's, is ended as an adapter's process group is, and so is everything in it when the
+//!   daemon stops, which then takes away whatever a start it cut off had made.
 //! - Making a worktree is a checkout, which runs the hooks and filters the user or the repository set up for one, as
 //!   the user's own `git worktree add` does; only that does.
 //! - Reading where a folder stands, which the daemon does by itself, runs nothing: no hook, no pager, no fsmonitor,
 //!   and no filter, since neither command it runs converts a file's contents; and it takes no lock it can do without,
 //!   so it never writes the index.
 
+use crate::claude::group::Groups;
 use crate::store::Worktree;
 use nullcode_protocol::Head;
 use std::collections::HashMap;
@@ -25,7 +29,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tokio::sync::watch;
 
 /// The prefix of the branches the daemon names itself, each followed by a number. It has no slash, so that no one
 /// branch can stand in the way of every number, as a branch `nullcode` would of every `nullcode/<number>`.
@@ -68,6 +74,11 @@ const SETTINGS: [&str; 4] = [
     "gc.auto=0",
 ];
 
+/// How many reads of where a folder stands run at once, however many threads ask, so that a client that follows the
+/// list of hundreds of threads, each of which it asks of, starts a few `git` at a time rather than hundreds, and their
+/// descriptors are kept within what the daemon may open.
+const READS_AT_ONCE: usize = 4;
+
 /// What every `git` the daemon runs is given in its environment, besides the daemon's.
 const ENVIRONMENT: [(&str, &str); 2] = [
     // Not to fetch what a partial clone lacks, which Git honors since 2.45, and an older Git is refused by the
@@ -82,18 +93,57 @@ const ENVIRONMENT: [(&str, &str); 2] = [
 enum Purpose {
     /// To read what Git says, which runs nothing the user or the repository set up and changes nothing.
     Read,
-    /// To make or take away a worktree or a branch, as the user asked.
+    /// To make a worktree or a branch, as the user asked.
     Make,
+    /// To take away what a start made, which goes on while the daemon stops, until every start it cut off has.
+    Undo,
 }
 
 /// How the daemon runs `git`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone)]
 pub struct Git {
     /// The one file `git` takes its settings from, in place of the user's and the system's, if not the usual ones.
     settings: Option<PathBuf>,
     /// For each repository, by its Git directory, what is held while a worktree of it is made, so that no two starts
     /// pick the same branch. Starts in different repositories wait on nothing of each other's.
     making: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// The sessions of every `git` run to read or to make, and of those run to undo.
+    groups: Groups,
+    undoing: Groups,
+    /// How many starts are making a worktree, or else taking away what they made, which the daemon waits for as it
+    /// stops.
+    starts: Arc<watch::Sender<usize>>,
+    /// Held by each read of where a folder stands while it runs.
+    reading: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for Git {
+    fn default() -> Self {
+        Self {
+            settings: None,
+            making: Arc::default(),
+            groups: Groups::default(),
+            undoing: Groups::default(),
+            starts: Arc::default(),
+            reading: Arc::new(tokio::sync::Semaphore::new(READS_AT_ONCE)),
+        }
+    }
+}
+
+/// A start under way, from the moment it begins to make a worktree until it is done with it: kept or taken away.
+pub(crate) struct Starting(Arc<watch::Sender<usize>>);
+
+impl Starting {
+    fn new(starts: &Arc<watch::Sender<usize>>) -> Self {
+        starts.send_modify(|starts| *starts += 1);
+        Self(starts.clone())
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        self.0.send_modify(|starts| *starts -= 1);
+    }
 }
 
 /// A worktree made for a thread, and where in it the thread works.
@@ -102,6 +152,8 @@ pub(crate) struct Made {
     /// its repository.
     pub folder: String,
     pub worktree: Worktree,
+    /// Held until the start is done with the worktree.
+    _starting: Starting,
 }
 
 /// Where a folder that a worktree is made from stands in its repository.
@@ -134,9 +186,25 @@ impl Git {
         Self { settings: Some(file.into()), ..Self::default() }
     }
 
+    /// Runs no more `git` but to take away what a start made, ends every `git` running, waits for every start it cut
+    /// off to take away what it made, and then ends the last of those too. It returns once every session has ended,
+    /// which each ending bounds, as does the undoing, which runs `git` only to delete a branch.
+    pub async fn stop(&self) {
+        self.groups.stop().await;
+        let _ = self.starts.subscribe().wait_for(|starts| *starts == 0).await;
+        self.undoing.stop().await;
+    }
+
+    /// Kills every process in the session of every `git` running, at once, for a daemon that cannot wait any longer.
+    pub fn kill_now(&self) {
+        self.groups.kill_all();
+        self.undoing.kill_all();
+    }
+
     /// Where `folder` stands in Git now: on a branch, or at a commit and on none; or `None` for a folder in no
     /// repository, or when `git` cannot say, as when it is not installed or its settings cannot be read.
     pub(crate) async fn head(&self, folder: &Path) -> Option<Head> {
+        let _reading = self.reading.acquire().await.expect("the reads are never closed");
         let on = self.run(folder, Purpose::Read, ["symbolic-ref", "--quiet", "--short", "HEAD"]).await.ok()?;
         match on.code {
             Some(0) => Some(Head::Branch(on.value().to_owned())),
@@ -160,6 +228,7 @@ impl Git {
         branch: Option<&str>,
         worktrees: &Path,
     ) -> Result<Made, String> {
+        let starting = Starting::new(&self.starts);
         let Found { repository, prefix, commit } = self.find(folder).await?;
         let making = self
             .making
@@ -205,7 +274,7 @@ impl Git {
         }
         let folder =
             working.to_str().expect("a folder in a UTF-8 folder, named in UTF-8, is named in UTF-8").to_owned();
-        Ok(Made { folder, worktree })
+        Ok(Made { folder, worktree, _starting: starting })
     }
 
     /// `why` a start failed, once the worktree `made` from `folder` is taken away, and what is left if it cannot be.
@@ -242,7 +311,7 @@ impl Git {
                 _ => {}
             }
         }
-        let deleted = self.run(folder, Purpose::Make, ["branch", "-D", made.branch.as_str()]).await;
+        let deleted = self.run(folder, Purpose::Undo, ["branch", "-D", made.branch.as_str()]).await;
         if !deleted.is_ok_and(|deleted| deleted.code == Some(0)) {
             return Err(format!("the branch {} is left", made.branch));
         }
@@ -310,21 +379,28 @@ impl Git {
         Ok(branch.to_owned())
     }
 
-    /// Runs `git` in `folder` for `purpose` with `args`, to its end. The error says, for the user, why it could not
-    /// run.
+    /// Runs `git` in `folder` for `purpose` with `args`, in a session of its own, to its end and the end of its
+    /// session. The error says, for the user, why it could not run.
     async fn run(
         &self,
         folder: &Path,
         purpose: Purpose,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     ) -> Result<Ran, String> {
-        let output = self.command(folder, purpose, args).output().await.map_err(|error| match error.kind() {
+        let groups = if purpose == Purpose::Undo { &self.undoing } else { &self.groups };
+        let cannot = |error: io::Error| match error.kind() {
             io::ErrorKind::NotFound if !folder.is_dir() => format!("{} is not there", folder.display()),
             io::ErrorKind::NotFound => "git is not installed, or not on the daemon's PATH".to_owned(),
             _ => format!("git cannot be run: {error}"),
-        })?;
+        };
+        let mut child = groups.start_session(&mut self.command(folder, purpose, args)).map_err(cannot)?;
+        let (mut out, mut err) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let read = async { tokio::try_join!(out.read_to_end(&mut stdout), err.read_to_end(&mut stderr)) };
+        let (read, status) = tokio::join!(read, groups.clone().end_when(child, std::future::pending::<()>()));
+        let status = read.and(status).map_err(cannot)?;
         let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
-        Ok(Ran { code: output.status.code(), stdout: text(output.stdout), stderr: text(output.stderr) })
+        Ok(Ran { code: status.code(), stdout: text(stdout), stderr: text(stderr) })
     }
 
     /// `git`, to run in `folder` for `purpose` with `args`, in the daemon's environment but for the variables local

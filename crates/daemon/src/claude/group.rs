@@ -47,8 +47,8 @@ struct State {
 }
 
 struct Group {
-    /// The thread the adapter answers.
-    thread: ThreadId,
+    /// The thread the adapter answers, or none for a program of no thread's.
+    thread: Option<ThreadId>,
     stage: Stage,
 }
 
@@ -78,13 +78,13 @@ impl Groups {
                 let left: Vec<_> = state
                     .groups
                     .iter()
-                    .filter(|(_, group)| group.thread == thread && group.stage != Stage::Ended)
+                    .filter(|(_, group)| group.thread == Some(thread) && group.stage != Stage::Ended)
                     .map(|(&leader, _)| leader)
                     .collect();
                 if left.is_empty() {
                     let child = command.process_group(0).kill_on_drop(true).spawn()?;
                     let leader = child.id().expect("a process just started is unreaped") as libc::pid_t;
-                    state.groups.insert(leader, Group { thread, stage: Stage::Running });
+                    state.groups.insert(leader, Group { thread: Some(thread), stage: Stage::Running });
                     return Ok(child);
                 }
                 left
@@ -93,6 +93,23 @@ impl Groups {
                 self.end(leader).await;
             }
         }
+    }
+
+    /// Starts `command` as the leader of a session of its own, and so of a process group of its own and with no
+    /// controlling terminal, for no thread, beside any number of others. It fails once this is stopping.
+    pub(crate) fn start_session(&self, command: &mut Command) -> io::Result<Child> {
+        let mut state = self.lock();
+        if state.stopping {
+            return Err(io::Error::other("the daemon is stopping"));
+        }
+        // SAFETY: the closure runs in the forked child, and setsid is safe to call there.
+        unsafe {
+            command.pre_exec(|| if libc::setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) });
+        }
+        let child = command.kill_on_drop(true).spawn()?;
+        let leader = child.id().expect("a process just started is unreaped") as libc::pid_t;
+        state.groups.insert(leader, Group { thread: None, stage: Stage::Running });
+        Ok(child)
     }
 
     /// Sends `signal` to every process in the group of `leader`, if the leader is unreaped.

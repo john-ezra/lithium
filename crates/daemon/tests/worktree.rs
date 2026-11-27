@@ -835,3 +835,116 @@ async fn a_client_that_looks_at_a_thread_again_is_told_where_its_folder_stands_n
 
     until_on(&mut client, &mut thread, branch("renamed")).await;
 }
+
+/// Whether the process `pid` is still there, waiting at most a second for it to go, as a process killed a moment ago
+/// may not yet have.
+fn still_there(pid: libc::pid_t) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    // SAFETY: a signal of 0 is never sent; kill only checks that the process is there to take one.
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        if std::time::Instant::now() > deadline {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+/// A start the daemon's stopping cuts off takes away all it made, and nothing Git started outlives the daemon: the
+/// checkout hook still running, and what the hook left running beside it, are ended.
+#[test]
+fn a_start_cut_off_by_the_daemon_stopping_takes_away_all_it_made_and_leaves_nothing_of_git_running() {
+    let path = SocketPath::new();
+    let project = repository(&path, "project");
+    let beside = path.0.parent().unwrap().to_owned();
+    let pids = beside.join("pids");
+    // Both end too once the test's folder is gone, as when the test fails.
+    let waits = format!("while [ -d '{}' ]; do sleep 0.05; done", beside.display());
+    hook(&path, &project, "post-checkout", &format!("({waits}) & echo $! $$ > '{}'; {waits}", pids.display()));
+    let run = Run::start(&path, agents());
+    let (_client, pids) = run.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        let worktree = Some(NewWorktree { branch: None });
+        let folder = text(&project).to_owned();
+        client.send(ClientMessage::Start { agent: Some("where".to_owned()), folder, worktree }).await;
+        loop {
+            let pids = std::fs::read_to_string(&pids).unwrap_or_default();
+            if let [left, hook] = pids.split_whitespace().collect::<Vec<_>>()[..] {
+                break (client, [left.parse::<libc::pid_t>().unwrap(), hook.parse().unwrap()]);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+
+    run.stop();
+
+    assert_eq!(kept(&path), (Vec::new(), Vec::new()), "the worktree's folder is left");
+    assert_eq!(git(&project, &["for-each-ref", "--format=%(refname)"]), "refs/heads/main", "its branch is left");
+    let records = std::fs::read_dir(project.join(".git/worktrees")).map_or(0, Iterator::count);
+    assert_eq!(records, 0, "Git's record of the worktree is left");
+    assert!(!still_there(pids[1]), "the hook outlived the daemon");
+    assert!(!still_there(pids[0]), "what the hook left running outlived the daemon");
+}
+
+/// Git never has a terminal to ask on: even a daemon started in one, as by hand, runs each `git` with no controlling
+/// terminal, so neither Git nor a hook it runs can open `/dev/tty`. This runs the daemon itself, in a terminal of its
+/// own, since a test's process has none to give it.
+#[test]
+fn git_has_no_terminal_to_ask_on_even_when_the_daemon_runs_in_one() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    let path = SocketPath::new();
+    let project = repository(&path, "project");
+    let asked = path.0.parent().unwrap().join("asked");
+    let opens = format!("if (: < /dev/tty) 2>/dev/null; then echo opened; else echo none; fi > '{}'", asked.display());
+    hook(&path, &project, "post-checkout", &opens);
+    let (mut ours, mut theirs) = (0, 0);
+    // SAFETY: both descriptors are written by the call, and no name, settings, or size is given.
+    let opened =
+        unsafe { libc::openpty(&mut ours, &mut theirs, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) };
+    assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: openpty made both, and nothing else owns them.
+    let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_nullcoded"));
+    daemon
+        .env("NULLCODE_STATE_DIR", path.state())
+        .env("NULLCODE_SOCKET", &path.0)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .stdin(Stdio::from(theirs.try_clone().unwrap()))
+        .stdout(Stdio::from(theirs.try_clone().unwrap()))
+        .stderr(Stdio::from(theirs));
+    // SAFETY: the closure runs in the forked child and only makes system calls.
+    unsafe {
+        daemon.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut daemon = daemon.spawn().unwrap();
+    // The daemon's log is read as it is written, so that a full terminal never holds the daemon up.
+    std::thread::spawn(move || std::io::copy(&mut std::fs::File::from(ours), &mut std::io::sink()));
+
+    let answer = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        while tokio::net::UnixStream::connect(&path.0).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut client = Client::join(&path.0).await;
+        let (folder, worktree) = (text(&project).to_owned(), Some(NewWorktree { branch: None }));
+        client.send(ClientMessage::Start { agent: Some("test".to_owned()), folder, worktree }).await;
+        loop {
+            match client.message().await.expect("the daemon answers") {
+                DaemonMessage::Event { .. } => {}
+                answer => break answer,
+            }
+        }
+    });
+
+    // SAFETY: kill takes integers, and the daemon is this test's child, unreaped.
+    unsafe { libc::kill(daemon.id() as libc::pid_t, libc::SIGTERM) };
+    daemon.wait().unwrap();
+    assert!(matches!(answer, DaemonMessage::Opened { .. }), "the daemon did not start the thread: {answer:?}");
+    assert_eq!(std::fs::read_to_string(&asked).unwrap(), "none\n", "the hook could open the daemon's terminal");
+}

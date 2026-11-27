@@ -57,6 +57,7 @@ pub fn isolated_git() -> Git {
 pub struct Run {
     runtime: tokio::runtime::Runtime,
     store: Store,
+    git: Git,
     serving: tokio::task::JoinHandle<std::io::Result<std::convert::Infallible>>,
 }
 
@@ -65,17 +66,18 @@ impl Run {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let store = Store::open(&path.state()).expect("open the state");
         let socket = runtime.block_on(async { LocalSocket::bind(&path.0) }).expect("bind the socket");
-        let serving = runtime.spawn(serve(socket, store.clone(), agents, isolated_git()));
-        Self { runtime, store, serving }
+        let git = isolated_git();
+        let serving = runtime.spawn(serve(socket, store.clone(), agents, git.clone()));
+        Self { runtime, store, git, serving }
     }
 
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
         self.runtime.block_on(future)
     }
 
-    /// Stops the daemon as a signal does: it stops serving, letting go of every thread no client holds, and closes
-    /// its store, so what it held back is written, and the disk has it all. Returns whether the store said the disk
-    /// has every change it recorded.
+    /// Stops the daemon as a signal does: it stops serving, letting go of every thread no client holds, closes its
+    /// store, so what it held back is written, and the disk has it all, and then ends every `git` it runs. Returns
+    /// whether the store said the disk has every change it recorded.
     pub fn stop(self) -> bool {
         self.stopping(|| {}, async {}).0
     }
@@ -99,7 +101,8 @@ impl Run {
         let _ = self.runtime.block_on(self.serving);
         between();
         let saved = self.store.close();
-        (saved, self.runtime.block_on(stopping))
+        let (stopped, ()) = self.runtime.block_on(async { tokio::join!(stopping, self.git.stop()) });
+        (saved, stopped)
     }
 
     /// Ends the daemon as `kill -9` does: what it held back is lost, and only what it had written stays.
