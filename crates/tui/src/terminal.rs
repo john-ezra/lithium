@@ -14,7 +14,7 @@
 //! give it focus.
 
 use crate::fit::{columns, cut_end, cut_start, one_line};
-use nullcode_protocol::{Bytes, ClientMessage, TerminalEvent, TerminalSize, ThreadId, ThreadState};
+use nullcode_protocol::{Bytes, ClientMessage, TerminalEvent, TerminalId, TerminalSize, ThreadId, ThreadState};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::widget::{EmbeddedTerminalOptions, TerminalData};
@@ -38,6 +38,9 @@ const RESET: &[u8] = b"\x1bc";
 /// Why a terminal still opening as the link dropped did not open.
 const OPENING_DROPPED: &str = "the link to the daemon dropped before it opened";
 
+/// What the bar adds once the terminal has ended, where the daemon gave up on some process in its session.
+const OUTLIVED: &str = ", some of it may still run";
+
 /// The page that shows a thread's terminal in the thread's place, hidden until it does.
 pub struct TerminalPage {
     pub view: View,
@@ -50,11 +53,17 @@ pub struct TerminalPage {
     theme: Theme,
     proxy: AppProxy,
     shown: Option<Shown>,
+    /// The number the next following of a terminal is given, which nothing this interface has asked for yet has.
+    next: u64,
 }
 
 /// The terminal of `thread`, as far as the daemon has sent it.
 struct Shown {
     thread: ThreadId,
+    /// The number this interface gave its following of the terminal, which the daemon's every message of it carries.
+    following: u64,
+    /// The terminal, once the daemon has named it.
+    terminal: Option<TerminalId>,
     /// What draws the terminal, once the daemon has sent it.
     emulator: Option<TerminalView>,
     stage: Stage,
@@ -68,9 +77,11 @@ enum Stage {
     Running,
     /// Followed again on a new connection, which has yet to send it; it shows as it was last drawn until then.
     Following,
-    /// No longer running, its shell having exited while it showed, or, if `unseen`, while the link was down.
+    /// No longer running, its shell having exited while it showed, or, if `unseen`, while the link was down; with
+    /// some process in its session given up on by the daemon, if `outlived`.
     Ended {
         unseen: bool,
+        outlived: bool,
     },
     /// No terminal could be opened, for this reason, in words for the user.
     Failed(String),
@@ -92,7 +103,7 @@ impl TerminalPage {
         let said = Text::new(app, "").padding_x(1).wrap(WrapMode::Word);
         let area = View::new(app).column().grow(1.0).overflow(Overflow::Hidden).child(&said);
         let view = View::new(app).column().grow(1.0).child(&bar).child(&area).visible(false);
-        Self { view, bar, title, status, area, said, theme, proxy: app.proxy(), shown: None }
+        Self { view, bar, title, status, area, said, theme, proxy: app.proxy(), shown: None, next: 1 }
     }
 
     /// The thread whose terminal the page shows, if it shows one.
@@ -103,11 +114,18 @@ impl TerminalPage {
     /// Takes up the terminal of `thread`, as the user asked, and returns what asks the daemon for it, which starts one
     /// if none runs.
     pub fn open(&mut self, app: &App, thread: ThreadId) -> ClientMessage {
-        let room = room(app);
-        self.shown = Some(Shown { thread, emulator: None, stage: Stage::Opening(Vec::new()), room });
+        let (room, following) = (room(app), self.following());
+        let stage = Stage::Opening(Vec::new());
+        self.shown = Some(Shown { thread, following, terminal: None, emulator: None, stage, room });
         self.area.clear();
         self.area.add(&self.said);
-        ClientMessage::OpenTerminal { thread, size: room, start: true }
+        ClientMessage::OpenTerminal { thread, size: room, following }
+    }
+
+    /// A number for a following of a terminal that no other this interface has asked for has had.
+    fn following(&mut self) -> u64 {
+        self.next += 1;
+        self.next - 1
     }
 
     /// Lets the terminal go, and returns what tells the daemon the interface no longer follows it, which goes on.
@@ -118,16 +136,14 @@ impl TerminalPage {
     }
 
     /// What follows the terminal shown again on a new connection, which follows nothing, once the daemon has said
-    /// that `thread` is the thread it shows: if the terminal ran as the link dropped. It starts none, and the terminal
-    /// shows as last drawn until the daemon sends it.
+    /// that `thread` is the thread it shows: if the terminal ran as the link dropped. It follows that terminal and no
+    /// other, starting none, and the terminal shows as last drawn until the daemon sends it.
     pub fn follow_again(&mut self, app: &App, thread: ThreadId) -> Option<ClientMessage> {
+        let following = self.following();
         let shown = self.shown.as_mut().filter(|shown| shown.thread == thread)?;
-        if !matches!(shown.stage, Stage::Running | Stage::Following) {
-            return None;
-        }
-        shown.stage = Stage::Following;
-        shown.room = room(app);
-        Some(ClientMessage::OpenTerminal { thread, size: shown.room, start: false })
+        let terminal = shown.terminal.filter(|_| matches!(shown.stage, Stage::Running | Stage::Following))?;
+        (shown.stage, shown.following, shown.room) = (Stage::Following, following, room(app));
+        Some(ClientMessage::FollowTerminal { thread, terminal, size: shown.room, following })
     }
 
     /// Takes it that the link to the daemon is down: a terminal still opening will not open, and its keys are dropped.
@@ -163,11 +179,13 @@ impl TerminalPage {
         Some(ClientMessage::ResizeTerminal { thread: shown.thread, size: room })
     }
 
-    /// Takes in what the daemon sent of the terminal shown.
-    pub fn take(&mut self, app: &App, event: &TerminalEvent) {
-        let Some(shown) = &mut self.shown else { return };
+    /// Takes in what the daemon sent of the terminal shown, if it is of this interface's following of it numbered
+    /// `following`; what an earlier following sent, still on its way, is passed over.
+    pub fn take(&mut self, app: &App, following: u64, event: &TerminalEvent) {
+        let Some(shown) = self.shown.as_mut().filter(|shown| shown.following == following) else { return };
         match event {
-            TerminalEvent::Screen { size, screen } => {
+            TerminalEvent::Screen { terminal, size, screen } => {
+                shown.terminal = Some(*terminal);
                 let emulator = match &shown.emulator {
                     Some(emulator) => {
                         fit(emulator, *size);
@@ -203,9 +221,9 @@ impl TerminalPage {
                     fit(emulator, *size);
                 }
             }
-            TerminalEvent::Ended => {
+            TerminalEvent::Ended { outlived } => {
                 let unseen = matches!(shown.stage, Stage::Following);
-                shown.stage = Stage::Ended { unseen };
+                shown.stage = Stage::Ended { unseen, outlived: *outlived };
                 // Keys then go to the app, ctrl+c among them, and none to a shell that is gone: neither a key, a
                 // click, nor the app can give the emulator focus again.
                 if let Some(emulator) = &shown.emulator {
@@ -227,11 +245,13 @@ impl TerminalPage {
         let Some(shown) = &self.shown else { return };
         let asking = state == ThreadState::Asking && down.is_none();
         let word = match (&shown.stage, down) {
-            (_, Some(down)) => down,
-            (_, None) if asking => "asking",
-            (Stage::Ended { unseen: false }, None) => "shell exited",
-            (Stage::Ended { unseen: true }, None) => "ended while disconnected",
-            (_, None) => crate::list::state_word(state, &self.theme).0,
+            (_, Some(down)) => down.to_owned(),
+            (_, None) if asking => "asking".to_owned(),
+            (Stage::Ended { unseen, outlived }, None) => {
+                let ended = if *unseen { "ended while disconnected" } else { "shell exited" };
+                format!("{ended}{}", if *outlived { OUTLIVED } else { "" })
+            }
+            (_, None) => crate::list::state_word(state, &self.theme).0.to_owned(),
         };
         let status = format!("{word} · ctrl+] {}", if asking { "answer" } else { "thread" });
         let (background, foreground) = match asking {
@@ -300,19 +320,33 @@ impl From<&Typed> for ClientMessage {
 #[cfg(test)]
 mod tests {
     use crate::testing::*;
-    use nullcode_protocol::{Bytes, ClientMessage, DaemonMessage, ItemId, TerminalEvent, TerminalSize, ThreadEvent};
+    use nullcode_protocol::{
+        Bytes, ClientMessage, DaemonMessage, ItemId, TerminalEvent, TerminalId, TerminalSize, ThreadEvent,
+    };
     use opentui::testing::TestApp;
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    /// What the daemon sends of the terminal of the thread shown.
-    fn terminal(app: &TestApp, event: TerminalEvent) {
-        app.proxy().send(DaemonMessage::Terminal { thread: THREAD, event }).unwrap();
+    /// What the daemon sends of the terminal of the thread shown, to the interface's following of it numbered
+    /// `following`: 1 for the first it asks for, 2 for the next, and so on.
+    fn terminal(app: &TestApp, following: u64, event: TerminalEvent) {
+        app.proxy().send(DaemonMessage::Terminal { thread: THREAD, following, event }).unwrap();
     }
 
+    /// What the shell writes, as the first following of its terminal is sent it.
     fn output(app: &TestApp, bytes: &[u8]) {
-        terminal(app, TerminalEvent::Output { bytes: Bytes::from(bytes) });
+        terminal(app, 1, TerminalEvent::Output { bytes: Bytes::from(bytes) });
     }
+
+    /// The terminal the daemon names as it sends it.
+    const ID: TerminalId = TerminalId(5);
+
+    /// The terminal `ID` as it stands, at `size`, showing `screen`.
+    fn screen(size: TerminalSize, screen: &[u8]) -> TerminalEvent {
+        TerminalEvent::Screen { terminal: ID, size, screen: Bytes::from(screen) }
+    }
+
+    const ENDED: TerminalEvent = TerminalEvent::Ended { outlived: false };
 
     /// The shell's screen as a fresh terminal draws it: a command run, and its prompt.
     const LISTED: &[u8] = b"$ ls\r\nnotes.txt  src\r\n$ ";
@@ -323,7 +357,7 @@ mod tests {
         let (app, sent) = showing(width, height, earlier());
         app.press("ctrl+]");
         let size = TerminalSize { cols: width, rows: height - 1 };
-        terminal(&app, TerminalEvent::Screen { size, screen: Bytes::from(LISTED) });
+        terminal(&app, 1, screen(size, LISTED));
         settled(&app);
         sent.borrow_mut().clear();
         (app, sent)
@@ -349,15 +383,12 @@ mod tests {
 
         app.press("ctrl+]");
         let opening = settled(&app);
-        terminal(
-            &app,
-            TerminalEvent::Screen { size: TerminalSize { cols: 100, rows: 29 }, screen: Bytes::from(LISTED) },
-        );
+        terminal(&app, 1, screen(TerminalSize { cols: 100, rows: 29 }, LISTED));
         let shown = settled(&app);
 
         assert_eq!(
             *sent.borrow(),
-            [ClientMessage::OpenTerminal { thread: THREAD, size: TerminalSize { cols: 100, rows: 29 }, start: true }]
+            [ClientMessage::OpenTerminal { thread: THREAD, size: TerminalSize { cols: 100, rows: 29 }, following: 1 }]
         );
         assert_eq!(rows(&opening), ["terminal · ~/project idle · ctrl+] thread", "Opening the terminal…"]);
         assert_eq!(rows(&shown), ["terminal · ~/project idle · ctrl+] thread", "$ ls", "notes.txt src", "$"]);
@@ -404,7 +435,7 @@ mod tests {
         app.press("ctrl+]");
         assert_eq!(
             sent.borrow()[1],
-            ClientMessage::OpenTerminal { thread: THREAD, size: TerminalSize { cols: 100, rows: 29 }, start: true }
+            ClientMessage::OpenTerminal { thread: THREAD, size: TerminalSize { cols: 100, rows: 29 }, following: 2 }
         );
     }
 
@@ -444,7 +475,7 @@ mod tests {
         let (app, sent) = opened(100, 30);
 
         output(&app, b"exit\r\n");
-        terminal(&app, TerminalEvent::Ended);
+        terminal(&app, 1, ENDED);
         let ended = settled(&app);
         // Nothing gives the emulator focus again, to take ctrl+c from the app.
         app.press("tab");
@@ -458,6 +489,24 @@ mod tests {
         assert!(app.is_quitting(), "ctrl+c once the shell exited did not quit");
     }
 
+    /// A terminal that ended with the daemon unable to tell that everything its shell started had ended says so in
+    /// its bar, whether it ended while it showed or while the link was down.
+    #[test]
+    fn a_terminal_that_ended_with_some_of_it_maybe_still_running_says_so() {
+        let outlived = TerminalEvent::Ended { outlived: true };
+        let (app, _) = opened(100, 30);
+        terminal(&app, 1, outlived.clone());
+        let seen = settled(&app);
+        let (app, _) = opened(100, 30);
+        back_with(&app, DaemonMessage::Opened { thread: earlier() });
+        terminal(&app, 2, outlived);
+        let unseen = settled(&app);
+
+        assert_eq!(rows(&seen)[0], "terminal · ~/project shell exited, some of it may still run · ctrl+] thread");
+        let said = "terminal · ~/project ended while disconnected, some of it may still run · ctrl+] thread";
+        assert_eq!(rows(&unseen)[0], said);
+    }
+
     /// The interface asks the daemon for its room whenever it changes, and draws the terminal at the size the daemon
     /// gives it, which is the room of whoever typed into it last.
     #[test]
@@ -466,7 +515,7 @@ mod tests {
 
         app.resize(60, 20);
         settled(&app);
-        terminal(&app, TerminalEvent::Resized { size: TerminalSize { cols: 60, rows: 19 } });
+        terminal(&app, 1, TerminalEvent::Resized { size: TerminalSize { cols: 60, rows: 19 } });
         output(&app, b"\r\n0123456789012345678901234567890123456789012345678901234567890123456789");
         let resized = settled(&app);
 
@@ -489,17 +538,15 @@ mod tests {
         app.press("ctrl+]");
         app.resize(60, 20);
         settled(&app);
-        terminal(
-            &app,
-            TerminalEvent::Screen { size: TerminalSize { cols: 100, rows: 29 }, screen: Bytes::from(LISTED) },
-        );
+        terminal(&app, 1, screen(TerminalSize { cols: 100, rows: 29 }, LISTED));
         settled(&app);
 
+        let (opened, room) = (TerminalSize { cols: 100, rows: 29 }, TerminalSize { cols: 60, rows: 19 });
         assert_eq!(
             *sent.borrow(),
             [
-                ClientMessage::OpenTerminal { thread: THREAD, size: TerminalSize { cols: 100, rows: 29 }, start: true },
-                ClientMessage::ResizeTerminal { thread: THREAD, size: TerminalSize { cols: 60, rows: 19 } },
+                ClientMessage::OpenTerminal { thread: THREAD, size: opened, following: 1 },
+                ClientMessage::ResizeTerminal { thread: THREAD, size: room },
             ]
         );
     }
@@ -512,14 +559,18 @@ mod tests {
         app.proxy().send(answer).unwrap();
     }
 
+    /// What the interface asked the daemon for, to open a terminal or to follow one again.
     fn opens(sent: &RefCell<Vec<ClientMessage>>) -> Vec<ClientMessage> {
         let sent = sent.borrow();
-        sent.iter().filter(|message| matches!(message, ClientMessage::OpenTerminal { .. })).cloned().collect()
+        let opens = sent.iter().filter(|message| {
+            matches!(message, ClientMessage::OpenTerminal { .. } | ClientMessage::FollowTerminal { .. })
+        });
+        opens.cloned().collect()
     }
 
     /// While the link to the daemon is down the bar says so, and the terminal shows as it was last drawn. Once the
-    /// link is back the terminal is followed again, starting none, but only once the daemon has said that the thread
-    /// shown is the one it holds.
+    /// link is back that terminal is followed again, by the name the daemon gave it, and no other, but only once the
+    /// daemon has said that the thread shown is the one it holds.
     #[test]
     fn a_terminal_shown_as_the_link_comes_back_is_followed_again_once_its_thread_is_known_to_be_the_same() {
         let (app, sent) = opened(100, 30);
@@ -535,7 +586,7 @@ mod tests {
         assert_eq!(rows(&down), ["terminal · ~/project reconnecting · ctrl+] thread", "$ ls", "notes.txt src", "$"]);
         assert_eq!(before, []);
         let size = TerminalSize { cols: 100, rows: 29 };
-        assert_eq!(opens(&sent), [ClientMessage::OpenTerminal { thread: THREAD, size, start: false }]);
+        assert_eq!(opens(&sent), [ClientMessage::FollowTerminal { thread: THREAD, terminal: ID, size, following: 2 }]);
     }
 
     /// A terminal that ended while the link was down, as one does when its daemon restarts, keeps what it last drew
@@ -546,7 +597,7 @@ mod tests {
         let (app, sent) = opened(100, 30);
 
         back_with(&app, DaemonMessage::Opened { thread: earlier() });
-        terminal(&app, TerminalEvent::Ended);
+        terminal(&app, 2, ENDED);
         let ended = settled(&app);
         app.type_text("ls");
         for key in ["enter", "tab", "shift+tab"] {
@@ -568,8 +619,8 @@ mod tests {
         assert_eq!(
             opens(&sent),
             [
-                ClientMessage::OpenTerminal { thread: THREAD, size, start: false },
-                ClientMessage::OpenTerminal { thread: THREAD, size, start: true },
+                ClientMessage::FollowTerminal { thread: THREAD, terminal: ID, size, following: 2 },
+                ClientMessage::OpenTerminal { thread: THREAD, size, following: 3 },
             ]
         );
     }
@@ -578,7 +629,7 @@ mod tests {
     #[test]
     fn a_terminal_whose_shell_had_exited_is_not_followed_again_as_the_link_comes_back() {
         let (app, sent) = opened(100, 30);
-        terminal(&app, TerminalEvent::Ended);
+        terminal(&app, 1, ENDED);
 
         back_with(&app, DaemonMessage::Opened { thread: earlier() });
         let back = settled(&app);
@@ -618,7 +669,7 @@ mod tests {
     #[test]
     fn the_terminal_goes_when_its_thread_is_deleted() {
         let gone = || DaemonMessage::Gone { thread: THREAD };
-        let ended = || DaemonMessage::Terminal { thread: THREAD, event: TerminalEvent::Ended };
+        let ended = || DaemonMessage::Terminal { thread: THREAD, following: 1, event: ENDED };
         for told in [[gone(), ended()], [ended(), gone()]] {
             let (app, sent) = opened(100, 30);
 
@@ -649,7 +700,7 @@ mod tests {
         let before = typed(&sent);
         let size = TerminalSize { cols: 100, rows: 29 };
         // The shell's line editor asked for the cursor keys of an application.
-        terminal(&app, TerminalEvent::Screen { size, screen: Bytes::from(&b"\x1b[?1h$ "[..]) });
+        terminal(&app, 1, screen(size, b"\x1b[?1h$ "));
         settled(&app);
         settled(&app);
 
@@ -661,13 +712,34 @@ mod tests {
         assert_eq!(typed(&sent), keys);
     }
 
+    /// What the daemon sent of an earlier following of the terminal, still on its way as the terminal is opened
+    /// again, is not taken for the answer to the opening, even that the shell ended: the view goes on opening, keeps
+    /// the keys pressed meanwhile, and hands them to the terminal the daemon then opens.
+    #[test]
+    fn what_an_earlier_following_sent_does_not_answer_the_terminal_opened_again() {
+        let (app, sent) = opened(100, 30);
+
+        app.press("ctrl+]");
+        app.press("ctrl+]");
+        app.type_text("ls");
+        terminal(&app, 1, ENDED);
+        let opening = settled(&app);
+        let size = TerminalSize { cols: 100, rows: 29 };
+        terminal(&app, 2, screen(size, b"$ "));
+        settled(&app);
+        settled(&app);
+
+        assert_eq!(rows(&opening)[1], "Opening the terminal…", "{opening}");
+        assert_eq!(typed(&sent), [(b"l".to_vec(), false), (b"s".to_vec(), false)]);
+    }
+
     /// Keys pressed while a terminal that does not open opens are dropped, and the view says it could not be opened,
     /// whether the daemon could not start one or the link dropped first.
     #[test]
     fn keys_pressed_while_a_terminal_that_does_not_open_opens_are_dropped_and_the_view_says_why() {
         fn failed(app: &TestApp) {
             let reason = "cannot start a shell in /home/someone/project: gone".to_owned();
-            terminal(app, TerminalEvent::Failed { reason });
+            terminal(app, 1, TerminalEvent::Failed { reason });
         }
         fn link_drops(app: &TestApp) {
             back_with(app, DaemonMessage::Opened { thread: earlier() });
@@ -697,15 +769,15 @@ mod tests {
         let (app, sent) = showing(100, 30, earlier());
         let size = TerminalSize { cols: 100, rows: 29 };
         // A program that asked to hear of focus, as Vim, Neovim, and tmux do.
-        let screen = || TerminalEvent::Screen { size, screen: Bytes::from(&b"\x1b[?1004h$ "[..]) };
+        let focusing = || screen(size, b"\x1b[?1004h$ ");
 
         app.press("ctrl+]");
-        terminal(&app, screen());
+        terminal(&app, 1, focusing());
         settled(&app);
         settled(&app);
         let opening = typed(&sent);
         sent.borrow_mut().clear();
-        terminal(&app, screen());
+        terminal(&app, 1, focusing());
         settled(&app);
         settled(&app);
 

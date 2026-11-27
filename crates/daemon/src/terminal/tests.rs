@@ -69,14 +69,14 @@ impl Watching {
     async fn step(&mut self) -> bool {
         let Some(event) = self.feed.next().await else { return false };
         match event {
-            TerminalEvent::Screen { size, screen } => {
+            TerminalEvent::Screen { size, screen, .. } => {
                 self.screen = Screen::new(size);
                 let _ = self.screen.feed(&screen.0);
                 self.screens += 1;
             }
             TerminalEvent::Output { bytes } => drop(self.screen.feed(&bytes.0)),
             TerminalEvent::Resized { size } => self.screen.resize(size),
-            TerminalEvent::Ended => self.ended = true,
+            TerminalEvent::Ended { .. } => self.ended = true,
             TerminalEvent::Failed { reason } => panic!("the terminal failed: {reason}"),
         }
         true
@@ -170,10 +170,11 @@ async fn a_shell_that_exits_ends_its_terminal() {
     watching.ended().await;
     assert!(watching.screen.contents().lines().any(|line| line == "bye."), "{}", watching.screen.contents());
     assert_eq!((told.recv_timeout(HUNG), told.recv_timeout(HUNG)), (Ok(true), Ok(false)));
-    assert!(terminal.ended());
+    assert_eq!(terminal.ended(), Some(false));
     // Who follows it only after it ended is told only that it did.
     let (_, mut after) = terminal.open(SIZE);
-    assert_eq!((after.next().await, after.next().await), (Some(TerminalEvent::Ended), None));
+    let ended = Some(TerminalEvent::Ended { outlived: false });
+    assert_eq!((after.next().await, after.next().await), (ended, None));
 }
 
 /// A follower that has fallen behind as the shell exits is handed the terminal as it stood at the end, once, and
@@ -189,7 +190,7 @@ async fn a_follower_behind_as_the_shell_exits_is_handed_its_last_screen_once_the
 
     following.type_in(b"yes | head -c 4000000; echo last.; exit\r", false);
     let waited = Instant::now();
-    while !terminal.ended() {
+    while terminal.ended().is_none() {
         assert!(waited.elapsed() < HUNG, "the shell never exited");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -199,7 +200,7 @@ async fn a_follower_behind_as_the_shell_exits_is_handed_its_last_screen_once_the
     while let Some(event) = behind.next().await {
         handed.push(event);
     }
-    let [TerminalEvent::Screen { screen, .. }, TerminalEvent::Ended] = &handed[..] else {
+    let [TerminalEvent::Screen { screen, .. }, TerminalEvent::Ended { outlived: false }] = &handed[..] else {
         panic!("the follower behind was handed {} events, not its last screen and that it ended", handed.len())
     };
     let mut last = Screen::new(SIZE);
@@ -363,6 +364,28 @@ async fn stopping_ends_every_terminal_and_starts_none_after() {
     tokio::time::timeout(HUNG, terminals.stop()).await.expect("the terminals never stopped");
 
     assert_eq!((told.recv_timeout(HUNG), told.recv_timeout(HUNG)), (Ok(true), Ok(false)));
-    assert!(terminal.ended());
+    assert_eq!(terminal.ended(), Some(false));
     assert!(terminals.start(THREAD, &scratch.folder, SIZE, |_| {}).is_err());
+}
+
+/// A terminal whose session the daemon could not tell had been left empty as it ended, as when a process in it
+/// outlives being killed, tells its followers that some of it may still be running, and keeps saying so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_whose_session_may_not_have_emptied_says_so_as_it_ends() {
+    let scratch = Scratch::new();
+    let terminal = scratch.terminals(&[]).start(THREAD, &scratch.folder, SIZE, |_| {}).unwrap();
+    let (following, feed) = terminal.open(SIZE);
+    let mut watching = Watching::new(feed).await;
+    following.type_in(b"echo \"shell $$.\"\r", false);
+    let [shell] = ids(&mut watching, "shell").await[..] else { panic!("the shell gave no id") };
+    let _untold = crate::child::group::tests::untold(shell);
+
+    following.type_in(b"exit\r", false);
+    let mut handed = Vec::new();
+    while let Some(event) = tokio::time::timeout(HUNG, watching.feed.next()).await.expect("the terminal never ended") {
+        handed.push(event);
+    }
+
+    assert_eq!(handed.last(), Some(&TerminalEvent::Ended { outlived: true }), "{} events", handed.len());
+    assert_eq!(terminal.ended(), Some(true));
 }

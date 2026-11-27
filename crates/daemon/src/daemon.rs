@@ -5,7 +5,7 @@ use crate::head::Heads;
 use crate::store::Store;
 use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
-use nullcode_protocol::{NewWorktree, TerminalSize, ThreadId, ThreadSummary};
+use nullcode_protocol::{NewWorktree, TerminalId, TerminalSize, ThreadId, ThreadSummary};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
@@ -80,8 +80,8 @@ impl Accounts {
 pub(crate) enum Opened {
     /// The terminal that runs, or was started, to follow.
     Terminal(Following, Feed),
-    /// None runs, and none was to be started.
-    NoneRuns,
+    /// The terminal asked for no longer runs, and the daemon gave up on some process in its session if `outlived`.
+    Ended { outlived: bool },
     /// None could be started, for this reason, in words for the user.
     Failed(String),
 }
@@ -204,19 +204,15 @@ impl Daemon {
         Some(served.thread.clone())
     }
 
-    /// Follows the terminal of the thread `id`, if there is such a thread, from a client whose room for it is `size`:
-    /// the one that runs, or, if `start`, one started in the thread's folder if none runs. Only a client that
-    /// `start`s it opens it, and drives it; one that only follows it drives it only while no other client follows it.
-    pub(crate) fn open_terminal(&self, id: ThreadId, size: TerminalSize, start: bool) -> Option<Opened> {
+    /// Opens the terminal of the thread `id` for a client whose room for it is `size`: the one that runs, or else one
+    /// started in the thread's folder; or `None` if the daemon has no such thread.
+    pub(crate) fn open_terminal(&self, id: ThreadId, size: TerminalSize) -> Option<Opened> {
         let mut threads = self.lock();
         let served = threads.get_mut(&id)?;
-        served.terminal.take_if(|terminal| terminal.ended());
+        served.terminal.take_if(|terminal| terminal.ended().is_some());
         if let Some(terminal) = &served.terminal {
-            let (following, feed) = if start { terminal.open(size) } else { terminal.follow(size) };
+            let (following, feed) = terminal.open(size);
             return Some(Opened::Terminal(following, feed));
-        }
-        if !start {
-            return Some(Opened::NoneRuns);
         }
         let folder = served.thread.folder();
         // The terminal tells a thread that has gone nothing, and does not keep it.
@@ -228,6 +224,22 @@ impl Daemon {
                 Opened::Terminal(following, feed)
             }
             Err(error) => Opened::Failed(format!("cannot start a shell in {folder}: {error}")),
+        })
+    }
+
+    /// Follows the terminal `terminal` of the thread `id`, if it runs, for a client whose room for it is `size`,
+    /// starting none; or `None` if the daemon has no such thread.
+    pub(crate) fn follow_terminal(&self, id: ThreadId, terminal: TerminalId, size: TerminalSize) -> Option<Opened> {
+        let threads = self.lock();
+        let kept = threads.get(&id)?.terminal.as_ref().filter(|kept| kept.id() == terminal);
+        Some(match kept.map(|kept| (kept, kept.ended())) {
+            Some((kept, None)) => {
+                let (following, feed) = kept.follow(size);
+                Opened::Terminal(following, feed)
+            }
+            Some((_, Some(outlived))) => Opened::Ended { outlived },
+            // Ended long enough ago that another has been opened since, or by a daemon run before this one.
+            None => Opened::Ended { outlived: false },
         })
     }
 

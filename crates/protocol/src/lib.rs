@@ -36,23 +36,24 @@
 //! not promised.
 //!
 //! A thread may have a terminal, which runs the user's shell on the daemon's machine, in the thread's folder, and goes
-//! on running whoever follows it. A [`ClientMessage::OpenTerminal`] follows it, or starts one if the user asks, and the
-//! daemon answers with the terminal's screen as it stands, then what its programs write, each as a
-//! [`DaemonMessage::Terminal`]; what a client types reaches it as [`ClientMessage::TerminalInput`]. Whether a terminal
-//! runs is part of the thread, [`Thread::terminal`], so every client of the thread knows, following it or not.
+//! on running whoever follows it. A [`ClientMessage::OpenTerminal`] follows it, or starts one if none runs, as the user
+//! asks, and a [`ClientMessage::FollowTerminal`] follows again one the client showed, and no other; the daemon answers
+//! with the terminal's screen as it stands, then what its programs write, each as a [`DaemonMessage::Terminal`]; what a
+//! client types reaches it as [`ClientMessage::TerminalInput`]. Whether a terminal runs is part of the thread,
+//! [`Thread::terminal`], so every client of the thread knows, following it or not.
 //!
 //! A [`ClientMessage::Delete`] deletes a thread: its agent is stopped, its terminal ended, and its record removed from
 //! disk, with the stored content no other thread refers to. The provider's own transcript of it, if the provider keeps
 //! one, is left alone. Once the thread is gone the daemon answers with [`DaemonMessage::Deleted`], saying whether
-//! everything its agent started, and everything in its terminal, is known to have ended, ends the thread for each connection that follows it with [`DaemonMessage::Gone`],
-//! after its last event, and takes it out of the list for each that follows the list with [`DaemonMessage::Unlisted`],
-//! after its last summary. On the connection that asked, the answer comes after both, where that connection follows the
-//! thread or the list, so nothing of the thread follows it. A daemon never gives a deleted thread's id to another
-//! thread of the same state, so a client that still holds it is never shown another conversation under it by that
-//! daemon, or by one that comes back on that state. A daemon on other state numbers its threads by its own count, so an
-//! id names a thread only within one daemon's state. A connection that follows the thread's terminal is told it ended
-//! as for any terminal, by the terminal's own [`TerminalEvent::Ended`], which may come before the thread's end or after
-//! it.
+//! everything its agent started, and everything in its terminal, is known to have ended, ends the thread for each
+//! connection that follows it with [`DaemonMessage::Gone`], after its last event, and takes it out of the list for each
+//! that follows the list with [`DaemonMessage::Unlisted`], after its last summary. On the connection that asked, the
+//! answer comes after both, where that connection follows the thread or the list, so nothing of the thread follows it.
+//! A daemon never gives a deleted thread's id to another thread of the same state, so a client that still holds it is
+//! never shown another conversation under it by that daemon, or by one that comes back on that state. A daemon on other
+//! state numbers its threads by its own count, so an id names a thread only within one daemon's state. A connection
+//! that follows the thread's terminal is told it ended as for any terminal, by the terminal's own
+//! [`TerminalEvent::Ended`], which may come before the thread's end or after it.
 //!
 //! Nothing here opens a socket, so any transport that carries lines can carry the protocol.
 //!
@@ -69,7 +70,7 @@ pub use attachment::{Attachment, ContentHash};
 pub use frame::{DecodeError, decode, encode};
 pub use local::{LocalUser, local_socket_path};
 pub use log::log_panics_by_place_only;
-pub use terminal::{Bytes, TerminalEvent, TerminalSize};
+pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalSize};
 
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -151,15 +152,20 @@ pub enum ClientMessage {
     /// shows a thread it follows again. The daemon answers only with a [`ThreadEvent::HeadChanged`], once Git has
     /// said, if Git says otherwise than before.
     Look { thread: ThreadId },
-    /// Follows the terminal of `thread` that runs, or, with `start`, one started at `size` if none runs, from a
-    /// connection whose room for it is `size`. A client starts one only as the user asks for it, and follows one
-    /// again, as on a new connection, without `start`. The daemon answers with a [`TerminalEvent::Screen`], then each
-    /// change to the terminal until the connection leaves it or its shell exits; or with [`TerminalEvent::Ended`] if
-    /// none runs and none was to start, or [`TerminalEvent::Failed`] if none could be started or the daemon has no
-    /// such thread. With `start`, the connection opens the terminal, which takes its room, as typing into it does;
-    /// without, the terminal takes its room only while no other connection follows it. Opening a terminal the
-    /// connection follows already sends its screen again.
-    OpenTerminal { thread: ThreadId, size: TerminalSize, start: bool },
+    /// Opens the terminal of `thread` that runs, or one started at `size` if none runs, as the user asks for it,
+    /// from a connection whose room for it is `size`, which the terminal takes, as typing into it does. The daemon
+    /// answers with a [`TerminalEvent::Screen`], then each change to the terminal until the connection leaves it or
+    /// its shell exits; or with [`TerminalEvent::Failed`] if none could be started or the daemon has no such thread.
+    /// Each of them comes as a [`DaemonMessage::Terminal`] that carries `following`, the client's number for this
+    /// following of the terminal, which tells it apart from what an earlier following sent that is still on its way;
+    /// the daemon reads nothing else into it. Opening or following a terminal of a thread whose terminal the
+    /// connection follows already ends that following first.
+    OpenTerminal { thread: ThreadId, size: TerminalSize, following: u64 },
+    /// Follows the terminal `terminal` of `thread`, as a client follows one it showed again on a new connection, from
+    /// a connection whose room for it is `size`, which the terminal takes only while no other connection follows it.
+    /// It starts none. The daemon answers as for [`ClientMessage::OpenTerminal`], or with [`TerminalEvent::Ended`] if
+    /// that terminal no longer runs, whatever runs for the thread in its place.
+    FollowTerminal { thread: ThreadId, terminal: TerminalId, size: TerminalSize, following: u64 },
     /// Stops following the terminal of `thread`, which goes on running.
     LeaveTerminal { thread: ThreadId },
     /// Hands `bytes` to the programs in the terminal of `thread` that this connection follows, as if typed: the keys
@@ -230,9 +236,11 @@ pub enum DaemonMessage {
     Listed {
         thread: ThreadSummary,
     },
-    /// A change to the terminal of `thread`, which the connection follows.
+    /// A change to the terminal of `thread` that the connection follows, by the following the client numbered
+    /// `following` as it asked for it.
     Terminal {
         thread: ThreadId,
+        following: u64,
         event: TerminalEvent,
     },
     /// A thread deleted, which leaves the client's list. Nothing more of it comes in the list. A client that falls too

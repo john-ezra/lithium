@@ -118,8 +118,11 @@ enum Stage {
     Running,
     /// Its processes have been asked to end, and are being given time to, or are being killed.
     Ending,
-    /// Nothing is left in it but its leader, waiting to be reaped, or else what outlived being killed.
-    Ended,
+    /// Nothing is left in it but its leader, waiting to be reaped, if it was `emptied`; or else what outlived being
+    /// killed, or what could not be told to have ended.
+    Ended {
+        emptied: bool,
+    },
 }
 
 impl Groups {
@@ -145,7 +148,7 @@ impl Groups {
                 let left: Vec<_> = state
                     .groups
                     .iter()
-                    .filter(|(_, group)| group.thread == Some(thread) && group.stage != Stage::Ended)
+                    .filter(|(_, group)| group.thread == Some(thread) && !matches!(group.stage, Stage::Ended { .. }))
                     .map(|(&leader, _)| leader)
                     .collect();
                 if left.is_empty() {
@@ -264,7 +267,7 @@ impl Groups {
                         Some(group.named)
                     }
                     Stage::Ending => None,
-                    Stage::Ended => return,
+                    Stage::Ended { .. } => return,
                 }
             };
             // Spawned with the lock released: a runtime shutting down can drop the task as it is spawned, and the
@@ -280,7 +283,7 @@ impl Groups {
     async fn ended_by_anyone(&self, leader: Pid) {
         loop {
             let ended = self.0.ended.notified();
-            if self.lock().groups.get(&leader).is_none_or(|group| group.stage == Stage::Ended) {
+            if self.lock().groups.get(&leader).is_none_or(|group| matches!(group.stage, Stage::Ended { .. })) {
                 return;
             }
             ended.await;
@@ -309,7 +312,7 @@ impl Groups {
             let mut state = self.lock();
             let State { groups, outlived, .. } = &mut *state;
             if let Some(group) = groups.get_mut(&leader) {
-                group.stage = Stage::Ended;
+                group.stage = Stage::Ended { emptied };
                 if let (false, Some(thread)) = (emptied, group.thread) {
                     outlived.insert(thread);
                 }
@@ -321,7 +324,7 @@ impl Groups {
     /// Ends the group of `leader` at once, if it has not ended, killing what is left in it until nothing is,
     /// without waiting on the runtime, for when no task can be run.
     fn end_now(&self, leader: Pid) {
-        if self.lock().groups.get(&leader).is_none_or(|group| group.stage == Stage::Ended) {
+        if self.lock().groups.get(&leader).is_none_or(|group| matches!(group.stage, Stage::Ended { .. })) {
             return;
         }
         let (killing, ends) = (std::time::Instant::now() + KILLED_WITHIN, self.ends(leader));
@@ -342,7 +345,19 @@ impl Groups {
     /// group, as the provider's stopping does, then ends its group and reaps it, returning how it exited. Dropped
     /// first, as when the runtime shuts down, it ends the group at once.
     pub(crate) async fn end_when(self, child: Child, asked: impl Future) -> io::Result<ExitStatus> {
-        let leader = Pid::of(&child).expect("an adapter is reaped only here");
+        self.held(child, asked).await.0
+    }
+
+    /// Holds `child`, a terminal's shell this started, as [`end_when`](Self::end_when) does, and returns whether every
+    /// process in its session is known to have ended.
+    pub(crate) async fn session_ended_when(self, child: Child, asked: impl Future) -> bool {
+        self.held(child, asked).await.1
+    }
+
+    /// Holds `child` as [`end_when`](Self::end_when) says, and returns how it exited and whether its group, or its
+    /// session, is known to have been left empty.
+    async fn held(self, child: Child, asked: impl Future) -> (io::Result<ExitStatus>, bool) {
+        let leader = Pid::of(&child).expect("a program this started is reaped only here");
         let mut reaping = Reaping { groups: self, leader, child: Some(child) };
         let exits = async {
             // Without the signal, only asking ends the group.
@@ -360,13 +375,14 @@ impl Groups {
             () = reaping.groups.ended_by_anyone(leader) => {}
         }
         reaping.groups.end(leader).await;
-        let mut child = reaping.child.take().expect("an adapter is reaped once");
-        reaping.groups.lock().groups.remove(&leader);
+        let mut child = reaping.child.take().expect("a program this started is reaped once");
+        let removed = reaping.groups.lock().groups.remove(&leader);
+        let emptied = matches!(removed, Some(Group { stage: Stage::Ended { emptied: true }, .. }));
         if exited(leader.0) {
-            child.wait().await
+            (child.wait().await, emptied)
         } else {
             // Waiting for it would never end. Unreaped, it is reaped by the runtime, if it ever exits.
-            Err(io::Error::other("it outlived being killed"))
+            (Err(io::Error::other("it outlived being killed")), emptied)
         }
     }
 
@@ -940,7 +956,7 @@ fn members(_leader: Pid, _ends: Ends) -> Option<Scan> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::process::Stdio;
 
@@ -1014,6 +1030,20 @@ mod tests {
     /// The leaders of the groups of which the system is taken, in these tests, to be unable to tell whether anything
     /// else is in them.
     pub(super) static UNTOLD: Mutex<Vec<Pid>> = Mutex::new(Vec::new());
+
+    /// Has the system taken to be unable to tell whether anything but `leader`, a process a test started, is in its
+    /// group or session, until what this returns is dropped.
+    pub(crate) fn untold(leader: libc::pid_t) -> impl Drop {
+        struct Untold(Pid);
+        impl Drop for Untold {
+            fn drop(&mut self) {
+                UNTOLD.lock().unwrap().retain(|&untold| untold != self.0);
+            }
+        }
+        let leader = Pid::read(leader).expect("a test's process is never the first");
+        UNTOLD.lock().unwrap().push(leader);
+        Untold(leader)
+    }
 
     /// Ending every group a thread has had says whether each is known to have ended: not so for one the system cannot
     /// tell is empty, which is said once, for the thread whose group it was.

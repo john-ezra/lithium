@@ -14,6 +14,14 @@ use serde::{Deserialize, Serialize, Serializer};
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Bytes(pub Vec<u8>);
 
+/// A terminal, as its daemon names it. A daemon names the terminals it starts by a count that each of its runs begins
+/// at a point of its own, chosen at random, so that two terminals of one daemon's state are named alike, whichever run
+/// started them, only by a chance too small to matter, and a client that follows one again after the daemon has
+/// restarted is not given another in its place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TerminalId(pub u64);
+
 /// The columns and rows of a terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalSize {
@@ -25,10 +33,10 @@ pub struct TerminalSize {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TerminalEvent {
-    /// The terminal as it stands, `size` columns and rows: written to a fresh terminal of that size, `screen` draws
-    /// what it shows, where its cursor is, and the modes its programs set, as the keys they take. It replaces whatever
-    /// the connection showed of the terminal, and the output after it goes on from it.
-    Screen { size: TerminalSize, screen: Bytes },
+    /// The terminal `terminal` as it stands, `size` columns and rows: written to a fresh terminal of that size,
+    /// `screen` draws what it shows, where its cursor is, and the modes its programs set, as the keys they take. It
+    /// replaces whatever the connection showed of the terminal, and the output after it goes on from it.
+    Screen { terminal: TerminalId, size: TerminalSize, screen: Bytes },
     /// What the terminal's programs wrote, in the order they wrote it.
     Output { bytes: Bytes },
     /// The terminal is now `size` columns and rows, as the connection whose room it takes asked. The output after it
@@ -36,8 +44,9 @@ pub enum TerminalEvent {
     Resized { size: TerminalSize },
     /// The terminal's shell exited, and what was left running in its session was ended; or, as the answer to a
     /// connection that asked to follow it, it had already. Nothing more comes of it. A connection that followed it as
-    /// it ended was sent it as it stood then, just before.
-    Ended,
+    /// it ended was sent it as it stood then, just before. `outlived` says whether the daemon gave up on some process
+    /// in its session, as on one that outlived being killed, which may still be running.
+    Ended { outlived: bool },
     /// No terminal could be opened for the thread, for `reason`, in words for the user.
     Failed { reason: String },
 }

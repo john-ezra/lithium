@@ -1,8 +1,8 @@
 use nullcode_protocol::{
     Answer, Attachment, Bytes, Choice, ClientMessage, ContentHash, DaemonMessage, Head, Heard, Hello, Item, ItemId,
     ItemKind, ItemState, Limit, Limits, Models, NewWorktree, Question, Questions, Reply, Request, Setting, Settings,
-    TerminalEvent, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Used, WaitingMessage,
-    Window, decode, encode,
+    TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Used,
+    WaitingMessage, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -119,20 +119,22 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     // Every byte there is, as a terminal's programs may write any.
     let bytes = Bytes((0..=255).collect());
     let size = TerminalSize { cols: 100, rows: 29 };
-    round_trip(&ClientMessage::OpenTerminal { thread, size, start: true });
+    round_trip(&ClientMessage::OpenTerminal { thread, size, following: 3 });
+    round_trip(&ClientMessage::FollowTerminal { thread, terminal: TerminalId(u64::MAX), size, following: 4 });
     round_trip(&ClientMessage::LeaveTerminal { thread });
     round_trip(&ClientMessage::TerminalInput { thread, bytes: bytes.clone(), reply: false });
     round_trip(&ClientMessage::TerminalInput { thread, bytes: Bytes(b"\x1b[?62c".to_vec()), reply: true });
     round_trip(&ClientMessage::ResizeTerminal { thread, size });
     for event in [
-        TerminalEvent::Screen { size, screen: bytes.clone() },
+        TerminalEvent::Screen { terminal: TerminalId(9), size, screen: bytes.clone() },
         TerminalEvent::Output { bytes },
         TerminalEvent::Output { bytes: Bytes::default() },
         TerminalEvent::Resized { size },
-        TerminalEvent::Ended,
+        TerminalEvent::Ended { outlived: false },
+        TerminalEvent::Ended { outlived: true },
         TerminalEvent::Failed { reason: text.clone() },
     ] {
-        round_trip(&DaemonMessage::Terminal { thread, event });
+        round_trip(&DaemonMessage::Terminal { thread, following: 3, event });
     }
     round_trip(&DaemonMessage::Opened { thread: snapshot.clone() });
     round_trip(&DaemonMessage::Refused { reason: text.clone() });

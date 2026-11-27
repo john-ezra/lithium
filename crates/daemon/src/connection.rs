@@ -146,22 +146,24 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                         }
                         continue;
                     }
-                    ClientMessage::OpenTerminal { thread: id, size, start } => {
+                    ClientMessage::OpenTerminal { thread: id, size, following } => {
                         if let Some((_, task)) = terminals.remove(&id) {
                             task.abort();
                         }
-                        let event = match daemon.open_terminal(id, size, start) {
-                            Some(Opened::Terminal(terminal, feed)) => {
-                                let task = followed.spawn(follow_terminal(id, feed, outbox.clone()));
-                                terminals.insert(id, (terminal, task));
-                                continue;
-                            }
-                            Some(Opened::NoneRuns) => TerminalEvent::Ended,
-                            Some(Opened::Failed(reason)) => TerminalEvent::Failed { reason },
-                            // A client may name a thread another has just deleted.
-                            None => TerminalEvent::Failed { reason: format!("this daemon has no thread {}", id.0) },
-                        };
-                        writer.write_all(&encode(&DaemonMessage::Terminal { thread: id, event })).await?;
+                        let opened = daemon.open_terminal(id, size);
+                        if let Some(answer) = take_terminal(id, following, opened, &mut terminals, &mut followed, &outbox) {
+                            writer.write_all(&encode(&answer)).await?;
+                        }
+                        continue;
+                    }
+                    ClientMessage::FollowTerminal { thread: id, terminal, size, following } => {
+                        if let Some((_, task)) = terminals.remove(&id) {
+                            task.abort();
+                        }
+                        let opened = daemon.follow_terminal(id, terminal, size);
+                        if let Some(answer) = take_terminal(id, following, opened, &mut terminals, &mut followed, &outbox) {
+                            writer.write_all(&encode(&answer)).await?;
+                        }
                         continue;
                     }
                     ClientMessage::LeaveTerminal { thread: id } => {
@@ -328,11 +330,41 @@ async fn follow(
     }
 }
 
-/// Hands what `feed` hands on of the terminal of `thread` to the connection's `outbox`, until it has said the
-/// terminal ended, which a terminal does as its thread is deleted too.
-async fn follow_terminal(thread: ThreadId, mut feed: Feed, outbox: mpsc::Sender<DaemonMessage>) -> Option<ThreadId> {
+/// Follows the terminal of `thread` as the client's following numbered `following`, as `opened` says: hands its
+/// changes to `outbox` from a task of `followed`, kept among the connection's `terminals`; or returns the answer that
+/// says why not, to be written at once.
+fn take_terminal(
+    thread: ThreadId,
+    following: u64,
+    opened: Option<Opened>,
+    terminals: &mut HashMap<ThreadId, (Following, AbortHandle)>,
+    followed: &mut JoinSet<Option<ThreadId>>,
+    outbox: &mpsc::Sender<DaemonMessage>,
+) -> Option<DaemonMessage> {
+    let event = match opened {
+        Some(Opened::Terminal(terminal, feed)) => {
+            let task = followed.spawn(follow_terminal(thread, following, feed, outbox.clone()));
+            terminals.insert(thread, (terminal, task));
+            return None;
+        }
+        Some(Opened::Ended { outlived }) => TerminalEvent::Ended { outlived },
+        Some(Opened::Failed(reason)) => TerminalEvent::Failed { reason },
+        // A client may name a thread another has just deleted.
+        None => TerminalEvent::Failed { reason: format!("this daemon has no thread {}", thread.0) },
+    };
+    Some(DaemonMessage::Terminal { thread, following, event })
+}
+
+/// Hands what `feed` hands on of the terminal of `thread` to the connection's `outbox`, as of the client's following
+/// numbered `following`, until it has said the terminal ended, which a terminal does as its thread is deleted too.
+async fn follow_terminal(
+    thread: ThreadId,
+    following: u64,
+    mut feed: Feed,
+    outbox: mpsc::Sender<DaemonMessage>,
+) -> Option<ThreadId> {
     while let Some(event) = feed.next().await {
-        if outbox.send(DaemonMessage::Terminal { thread, event }).await.is_err() {
+        if outbox.send(DaemonMessage::Terminal { thread, following, event }).await.is_err() {
             break;
         }
     }

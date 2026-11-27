@@ -209,8 +209,8 @@ pub fn build(
                     screen.list_changed(app);
                 }
                 DaemonMessage::Gone { thread } => screen.gone(app, *thread),
-                DaemonMessage::Terminal { thread, event } if screen.terminal.thread() == Some(*thread) => {
-                    screen.terminal.take(app, event);
+                DaemonMessage::Terminal { thread, following, event } if screen.terminal.thread() == Some(*thread) => {
+                    screen.terminal.take(app, *following, event);
                     screen.draw_over(app);
                 }
                 DaemonMessage::Terminal { .. } => {}

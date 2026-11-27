@@ -25,7 +25,7 @@ mod shell;
 pub(crate) use shell::Shell;
 
 use crate::child::group::Groups;
-use nullcode_protocol::{Bytes, TerminalEvent, TerminalSize, ThreadId};
+use nullcode_protocol::{Bytes, TerminalEvent, TerminalId, TerminalSize, ThreadId};
 use pty::{Ready, Wake};
 use screen::Screen;
 use std::ffi::OsString;
@@ -33,6 +33,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use tokio::sync::{broadcast, oneshot};
 
@@ -53,19 +54,25 @@ const OUTPUT_BACKLOG: usize = 64;
 pub struct Terminals {
     groups: Groups,
     shell: Shell,
+    /// The name the next terminal started is given.
+    next: Arc<AtomicU64>,
 }
 
 impl Terminals {
     /// Terminals that run the user's shell as a login shell, as a terminal emulator runs it.
     pub fn login() -> Self {
-        Self { groups: Groups::default(), shell: Shell::Login }
+        Self::running(Shell::Login)
     }
 
     /// Terminals that run `argv`, the program and its arguments, as it is.
     pub fn with_shell(argv: impl IntoIterator<Item = impl Into<OsString>>) -> Self {
         let argv: Vec<OsString> = argv.into_iter().map(Into::into).collect();
         assert!(!argv.is_empty(), "a shell is a program");
-        Self { groups: Groups::default(), shell: Shell::Given(argv) }
+        Self::running(Shell::Given(argv))
+    }
+
+    fn running(shell: Shell) -> Self {
+        Self { groups: Groups::default(), shell, next: Arc::new(AtomicU64::new(first_name())) }
     }
 
     /// Starts no more terminals, and ends every one running, and every process in its session. It returns once each
@@ -108,6 +115,7 @@ impl Terminals {
         wait: impl FnMut(Option<&File>, bool, &Wake) -> io::Result<Ready> + Send + 'static,
     ) -> io::Result<Terminal> {
         let size = screen::fitted(size);
+        let id = TerminalId(self.next.fetch_add(1, Ordering::Relaxed));
         let pty = pty::open(size)?;
         let wake = Arc::new(Wake::new()?);
         let mut command = self.shell.command(folder);
@@ -126,14 +134,17 @@ impl Terminals {
             asked: None,
             wake: wake.clone(),
         };
-        let state = State { stage: Stage::Running(live), followers: Vec::new(), next_follower: 0, ends: Some(ends) };
-        let shared = Arc::new(Shared { state: Mutex::new(state), closed: Condvar::new() });
+        let state = State {
+            stage: Stage::Running(live),
+            followers: Vec::new(),
+            next_follower: 0,
+            ends: Some(ends),
+            outlived: false,
+        };
+        let shared = Arc::new(Shared { id, state: Mutex::new(state), closed: Condvar::new() });
         let (groups, ending) = (self.groups.clone(), shared.clone());
-        tokio::spawn(async move {
-            // How the shell exited is the user's to see, in the terminal, and no one else's.
-            let _ = groups.end_when(child, asked).await;
-            ending.close();
-        });
+        // How the shell exited is the user's to see, in the terminal, and no one else's.
+        tokio::spawn(async move { ending.close(!groups.session_ended_when(child, asked).await) });
         let relaying = shared.clone();
         let relayed = std::thread::Builder::new()
             .name("nullcoded-terminal".to_owned())
@@ -152,9 +163,16 @@ pub(crate) struct Terminal {
 }
 
 impl Terminal {
-    /// Whether the terminal has ended, its shell having exited and every process in its session been ended.
-    pub(crate) fn ended(&self) -> bool {
-        matches!(self.shared.lock().stage, Stage::Ended)
+    /// The terminal's name, which no other terminal's is.
+    pub(crate) fn id(&self) -> TerminalId {
+        self.shared.id
+    }
+
+    /// Whether the terminal has ended, its shell having exited and every process in its session been ended, and if
+    /// so, whether the daemon gave up on some of them, which may still be running.
+    pub(crate) fn ended(&self) -> Option<bool> {
+        let state = self.shared.lock();
+        matches!(state.stage, Stage::Ended).then_some(state.outlived)
     }
 
     /// Opens the terminal from a client whose room for it is `size`, which drives it from now on. The follower types
@@ -261,7 +279,7 @@ impl Feed {
                 Now::Following(events) => Some(events.recv().await),
                 Now::Ending => {
                     self.now = Now::Done;
-                    return Some(TerminalEvent::Ended);
+                    return Some(TerminalEvent::Ended { outlived: self.shared.lock().outlived });
                 }
                 Now::Done => return None,
             };
@@ -274,7 +292,8 @@ impl Feed {
                     let last = state.followers.iter_mut().find(|follower| follower.id == self.id);
                     match last.and_then(|follower| follower.last.take()) {
                         Some(last) => {
-                            return Some(TerminalEvent::Screen { size: last.size, screen: last.screen.clone() });
+                            let (terminal, size, screen) = (self.shared.id, last.size, last.screen.clone());
+                            return Some(TerminalEvent::Screen { terminal, size, screen });
                         }
                         None => continue,
                     }
@@ -285,7 +304,7 @@ impl Feed {
                 // Nothing more is sent only once the terminal has ended, which the stage says above.
                 Some(Err(broadcast::error::RecvError::Closed)) => self.now = Now::Ending,
                 None | Some(Err(broadcast::error::RecvError::Lagged(_))) => {
-                    let now = live.now();
+                    let now = live.now(self.shared.id);
                     self.now = Now::Following(live.events.subscribe());
                     return Some(now);
                 }
@@ -296,6 +315,7 @@ impl Feed {
 
 /// What the terminal's relay and its followers share.
 struct Shared {
+    id: TerminalId,
     state: Mutex<State>,
     /// Told when every process in the shell's session has ended.
     closed: Condvar,
@@ -308,6 +328,8 @@ struct State {
     next_follower: u64,
     /// Dropped to ask that every process in the shell's session end.
     ends: Option<oneshot::Sender<()>>,
+    /// Whether the daemon gave up on some process in the shell's session as it ended, which may still be running.
+    outlived: bool,
 }
 
 struct Follower {
@@ -343,9 +365,9 @@ struct Live {
 }
 
 impl Live {
-    /// The terminal as it stands, as a screen.
-    fn now(&self) -> TerminalEvent {
-        TerminalEvent::Screen { size: self.screen.size(), screen: Bytes(self.screen.snapshot()) }
+    /// The terminal `terminal` as it stands, as a screen.
+    fn now(&self, terminal: TerminalId) -> TerminalEvent {
+        TerminalEvent::Screen { terminal, size: self.screen.size(), screen: Bytes(self.screen.snapshot()) }
     }
 }
 
@@ -379,9 +401,11 @@ impl Shared {
         self.state.lock().expect("the terminal is consistent")
     }
 
-    /// Takes every process in the shell's session to have ended, and has the relay end.
-    fn close(&self) {
+    /// Takes every process in the shell's session to have ended, or to have been given up on if `outlived`, and has
+    /// the relay end.
+    fn close(&self, outlived: bool) {
         let mut state = self.lock();
+        state.outlived = outlived;
         state.stage = match std::mem::replace(&mut state.stage, Stage::Ended) {
             Stage::Running(live) => {
                 live.wake.wake();
@@ -454,6 +478,14 @@ fn relay(
         follower.last = Some(last.clone());
     }
     state.ends = None;
+}
+
+/// Where a daemon's count of the terminals it starts begins, chosen at random for each run of the daemon, so that the
+/// names one run gives are, but by a chance too small to matter, none another run on the same state gives. Chosen as
+/// the standard library seeds each hash table's keys, from the system's randomness.
+fn first_name() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new().build_hasher().finish()
 }
 
 /// What reading the master found.
