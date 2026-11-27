@@ -15,7 +15,7 @@ mod journal;
 pub(crate) use journal::Journal;
 
 use content::Content;
-use nullcode_protocol::{Attachment, Thread, ThreadEvent, ThreadId, decode, encode};
+use nullcode_protocol::{Attachment, ItemId, Thread, ThreadEvent, ThreadId, decode, encode};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
@@ -96,6 +96,9 @@ pub(crate) struct LoadedThread {
     pub next_item: u64,
     /// What the thread's agent last kept, if it has kept anything.
     pub kept: Option<String>,
+    /// The waiting message last handed to the thread's agent, if it still waits: the daemon stopped after handing it
+    /// over and before the agent took it up.
+    pub handed: Option<ItemId>,
     path: PathBuf,
     file: Box<dyn journal::Target>,
     /// The file's length up to the end of its last whole line.
@@ -111,6 +114,9 @@ pub(crate) struct StoredThread {
     pub next_item: u64,
     /// What the thread's agent last kept, if it has kept anything.
     pub kept: Option<String>,
+    /// The waiting message last handed to the thread's agent, if it still waits: the daemon stopped after handing it
+    /// over and before the agent took it up.
+    pub handed: Option<ItemId>,
     pub journal: Journal,
 }
 
@@ -153,6 +159,7 @@ pub(crate) enum Change {
     /// A change clients see too.
     Thread(ThreadEvent),
     Kept(Kept),
+    HandedOver(HandedOver),
 }
 
 /// What the thread's agent asked to keep, such as a provider's session, which replaces what it kept before. Only
@@ -161,6 +168,15 @@ pub(crate) enum Change {
 #[serde(tag = "type", rename = "agent_kept")]
 pub(crate) struct Kept {
     pub kept: String,
+}
+
+/// That the daemon is handing the waiting message `message` to the thread's agent, recorded before the agent is given
+/// it, so that a daemon that stops before the agent takes it up never gives it again. The message's turn opens in the
+/// conversation, with a change clients see, once the agent takes it up. Only the daemon reads it.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename = "handed_over")]
+pub(crate) struct HandedOver {
+    pub message: ItemId,
 }
 
 impl Store {
@@ -249,6 +265,7 @@ impl Store {
                 thread: Thread::new(id, agent, folder),
                 next_item: 0,
                 kept: None,
+                handed: None,
                 journal: self.journal(&open, path, Box::new(file), whole, false),
             });
         }
@@ -288,7 +305,7 @@ impl Store {
         }
 
         let mut thread = Thread::new(id, header.agent, header.folder);
-        let mut kept = None;
+        let (mut kept, mut handed) = (None, None);
         for (number, line) in (2..).zip(lines) {
             let change: Change = decode(line).map_err(|error| refuse(format!("line {number} is {error}")))?;
             match change {
@@ -305,24 +322,26 @@ impl Store {
                 }
                 Change::Thread(event) => thread.apply(&event),
                 Change::Kept(Kept { kept: value }) => kept = Some(value),
+                Change::HandedOver(HandedOver { message }) => handed = Some(message),
             }
         }
+        let handed = handed.filter(|handed| thread.waiting.iter().any(|message| message.id == *handed));
         let ids = thread.items.iter().map(|item| item.id).chain(thread.waiting.iter().map(|message| message.id));
         let next_item = ids.map(|id| id.0 + 1).max().unwrap_or(0);
         let (whole, torn) = (whole as u64, whole < contents.len());
-        Ok(LoadedThread { thread, next_item, kept, path, file: Box::new(file), whole, torn })
+        Ok(LoadedThread { thread, next_item, kept, handed, path, file: Box::new(file), whole, torn })
     }
 
     /// Goes on recording the thread `loaded` in the file it was read from. Only a thread that will be served is
     /// resumed, so that the store holds no file open that nothing can write to. Once the store has closed, the
     /// thread records nothing, as any thread then does.
     pub(crate) fn resume(&self, loaded: LoadedThread) -> StoredThread {
-        let LoadedThread { thread, next_item, kept, path, file, whole, torn } = loaded;
+        let LoadedThread { thread, next_item, kept, handed, path, file, whole, torn } = loaded;
         let open = self.0.open.read().expect("the store's state is consistent");
         if torn && *open {
             eprintln!("nullcoded: {} ends in a line cut short, which is dropped", path.display());
         }
-        StoredThread { thread, next_item, kept, journal: self.journal(&open, path, file, whole, torn) }
+        StoredThread { thread, next_item, kept, handed, journal: self.journal(&open, path, file, whole, torn) }
     }
 
     /// Keeps `bytes`, whose media type is `media_type`, for an item to refer to. Text of up to

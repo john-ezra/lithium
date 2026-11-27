@@ -1052,7 +1052,9 @@ async fn a_line_that_is_not_utf8_is_passed_over_and_the_turn_goes_on() {
 }
 
 /// A line `agy` had begun to write as the next turn started it wrote before it read that turn's prompt, so it is
-/// dealt with as written between turns, however much of it comes after the turn has started.
+/// dealt with as written between turns, however much of it comes after the turn has started. The turn starts as the
+/// message waits, and opens in the conversation only once `agy` answers, so it is given time to start before the
+/// rest of the line comes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_line_begun_between_turns_and_finished_as_the_next_turn_starts_is_not_that_turns() {
     let go_on = Arc::new(Notify::new());
@@ -1078,7 +1080,8 @@ async fn a_line_begun_between_turns_and_finished_as_the_next_turn_starts_is_not_
 
     client.exchange(&mut thread, "First").await;
     client.send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned() }).await;
-    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Second")).await;
+    client.follow_until(&mut thread, |thread| thread.waiting.iter().any(|message| message.text == "Second")).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     go_on.notify_one();
     client.settle(&mut thread).await;
 
@@ -1328,7 +1331,8 @@ fn what_agy_writes_to_its_stderr_never_reaches_the_daemons_log_which_says_agy_wr
     assert_eq!(stderr.matches(noted).count(), 1, "the log does not say so once:\n{stderr}");
 }
 
-/// However fast `agy` writes between turns, through a real pipe, the next message's turn starts.
+/// However fast `agy` writes between turns, through a real pipe, the next message's turn starts, and the message is
+/// handed to `agy`, as the thread's file records before the prompt is written.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_is_answered_while_agy_writes_without_pause_between_turns() {
     let path = SocketPath::new();
@@ -1341,6 +1345,11 @@ async fn a_message_is_answered_while_agy_writes_without_pause_between_turns() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     client.send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned() }).await;
-    let started = |thread: &Thread| thread.items.iter().any(|item| item.kind == UserMessage && item.text == "Second");
-    client.follow_until(&mut thread, started).await;
+    let file = path.state().join("threads").join(format!("{}.jsonl", thread.id.0));
+    let handed = async {
+        while !std::fs::read_to_string(&file).unwrap().contains(r#""type":"handed_over""#) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), handed).await.expect("the message was never handed to agy");
 }

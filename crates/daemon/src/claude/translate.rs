@@ -172,7 +172,7 @@ const NOTHING_OF_THE_SYSTEM: &[&str] = &[
 /// What `line`, which the adapter wrote between turns, means. Claude Code begins each turn with the system's
 /// `init`, so that alone begins one; any other line of a turn's can only be of one that has ended.
 pub fn between(line: &str) -> Between {
-    let Ok(Kind { kind, subtype, summary, skip_transcript, parent_tool_use_id, id }) = serde_json::from_str(line)
+    let Ok(Kind { kind, subtype, summary, skip_transcript, parent_tool_use_id, id, .. }) = serde_json::from_str(line)
     else {
         return Between::Skipped("a line that is not a message");
     };
@@ -198,7 +198,67 @@ pub fn between(line: &str) -> Between {
     }
 }
 
-/// The parts of a line that say what it means between turns.
+/// What a line Claude's adapter writes means for the user's message sent with the identifier `message`, once the
+/// message has been handed to Claude and before Claude has taken it up, given whether a turn has `begun` since
+/// then that names no message or another. Claude Code names the message it takes up: in the lines of its way through
+/// Claude Code's queue past the one that queues it, in the line that begins its turn, and in the turn's first reply,
+/// as the Agent SDK declares. Claude may begin a turn of its own while the message waits in its queue, which says
+/// whose it is in its first reply.
+pub fn taking(line: &str, message: &str, begun: bool) -> Taking {
+    if takes_up(line, message) {
+        return Taking::Up;
+    }
+    let Ok(Kind { kind, subtype, parent_tool_use_id, claude_code_version, event, .. }) = serde_json::from_str(line)
+    else {
+        return Taking::Unsaid;
+    };
+    let reply = match kind.as_str() {
+        "stream_event" => event.is_some_and(|event| event.kind != "ping"),
+        "assistant" | "result" => true,
+        _ => false,
+    };
+    match (kind.as_str(), subtype.as_deref()) {
+        ("system", Some("init")) if !begun => match claude_code_version.as_deref().is_some_and(names_its_first_reply) {
+            true => Taking::Begun,
+            // Claude Code that says which message a turn answers only in the turn's result cannot be told from its
+            // lines before then, and the turn is most likely the message's.
+            false => Taking::Up,
+        },
+        _ if begun && reply && parent_tool_use_id.is_none() => Taking::Another,
+        _ => Taking::Unsaid,
+    }
+}
+
+/// What a line means for a message handed to Claude and not yet taken up, as [`taking`] says.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Taking {
+    /// Claude has taken the message up.
+    Up,
+    /// The line begins a turn whose first reply will say whose it is.
+    Begun,
+    /// The line is the first reply of the turn begun, and names no message or another, so that turn is one Claude
+    /// began by itself before taking the message up.
+    Another,
+    /// The line says nothing of the message.
+    Unsaid,
+}
+
+/// Whether `line` says that Claude has taken up the message sent with the identifier `message`, by naming it in a
+/// line of its turn's, or of its way through Claude Code's queue once it is past being queued.
+pub fn takes_up(line: &str, message: &str) -> bool {
+    let named = decode::<Names>(line).map(Names::all).unwrap_or_default();
+    let queued = || serde_json::from_str::<Kind>(line).is_ok_and(|line| line.state.as_deref() == Some("queued"));
+    named.iter().any(|named| named == message) && !queued()
+}
+
+/// A stream event's kind.
+#[derive(Deserialize)]
+struct EventKind {
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+/// The parts of a line that say what it means between turns, and for a message Claude has yet to take up.
 #[derive(Deserialize)]
 struct Kind {
     #[serde(rename = "type")]
@@ -214,6 +274,14 @@ struct Kind {
     /// A permission request's id.
     #[serde(default, deserialize_with = "lenient")]
     id: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    claude_code_version: Option<String>,
+    /// A stream event's event.
+    #[serde(default, deserialize_with = "lenient")]
+    event: Option<EventKind>,
+    /// Where a message is on its way through Claude Code's queue.
+    #[serde(default, deserialize_with = "lenient")]
+    state: Option<String>,
 }
 
 /// The translation of one turn: feed it each line the adapter writes, in order.
@@ -624,6 +692,17 @@ fn outcome(subtype: &str, is_error: bool, result: Option<String>, errors: Vec<St
 /// Code 2.1.N, first carry `user_message_uuid` on a successful result in 0.3.216, and on a failed one, which must
 /// end its turn too, in 0.3.246. Results have been seen named by 2.1.282 and 2.1.332.
 const NAMES_ITS_TURNS: &str = "2.1.246";
+
+/// The first Claude Code seen to name, in the first reply of each turn, the message the turn answers, as the Agent
+/// SDK declares it does: 2.1.282 was recorded doing so, as was 2.1.332. One whose version is older is not known to say
+/// before the turn's result which message a turn answers.
+const NAMES_ITS_FIRST_REPLY: &str = "2.1.282";
+
+/// Whether the Claude Code of version `version` names, in the first reply of each turn, the message the turn answers.
+fn names_its_first_reply(version: &str) -> bool {
+    let needed = dotted(NAMES_ITS_FIRST_REPLY).expect("the version needed is dotted numbers");
+    dotted(version).is_some_and(|numbers| numbers >= needed)
+}
 
 /// What a turn's failure says of a Claude Code that gives no version that reads as one.
 const NO_VERSION: &str = "this Claude Code gives no version that Null Code can read";
@@ -1330,6 +1409,44 @@ mod tests {
         let mut result = json!({"type": "result", "subtype": "success", "is_error": false, "result": "Done"});
         result.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
         result.to_string()
+    }
+
+    /// Claude takes up a message by naming it in any line but the one that queues it. A turn begun while the message
+    /// waits, by a Claude Code that names the message in a turn's first reply, is the message's only if that reply
+    /// names it; one of an older Claude Code cannot be told apart, and is taken as the message's.
+    #[test]
+    fn claude_takes_a_message_up_by_naming_it_past_its_queue_or_in_the_first_reply_of_the_turn_begun() {
+        let init = |version: &str| json!({"type": "system", "subtype": "init", "claude_code_version": version});
+        let start = json!({"type": "stream_event", "parent_tool_use_id": null,
+            "event": {"type": "message_start", "message": {"id": "m"}}});
+        let mut stamped = start.clone();
+        stamped["user_message_uuid"] = json!("u");
+        let mut subagents = start.clone();
+        subagents["parent_tool_use_id"] = json!("toolu_1");
+        let ping = json!({"type": "stream_event", "parent_tool_use_id": null, "event": {"type": "ping"}});
+        let mut named_init = init("2.1.332");
+        named_init["user_message_uuids"] = json!(["u"]);
+        let cases = [
+            (json!({"type": "command_lifecycle", "command_uuid": "u", "state": "queued"}), false, Taking::Unsaid),
+            (json!({"type": "command_lifecycle", "command_uuid": "u", "state": "started"}), false, Taking::Up),
+            (json!({"type": "command_lifecycle", "command_uuid": "v", "state": "started"}), false, Taking::Unsaid),
+            (named_init, false, Taking::Up),
+            (init("2.1.332"), false, Taking::Begun),
+            (init("2.1.282"), false, Taking::Begun),
+            (init("2.1.281"), false, Taking::Up),
+            (init("2.1.332"), true, Taking::Unsaid),
+            (json!({"type": "system", "subtype": "status", "status": "requesting"}), true, Taking::Unsaid),
+            (ping, true, Taking::Unsaid),
+            (subagents, true, Taking::Unsaid),
+            (start.clone(), false, Taking::Unsaid),
+            (start, true, Taking::Another),
+            (stamped, true, Taking::Up),
+            (serde_json::from_str(&result(json!({}))).unwrap(), true, Taking::Another),
+            (serde_json::from_str(&result(json!({"user_message_uuid": "u"}))).unwrap(), true, Taking::Up),
+        ];
+        for (line, begun, meant) in cases {
+            assert_eq!(taking(&line.to_string(), "u", begun), meant, "{line}, begun: {begun}");
+        }
     }
 
     /// A turn ends only at a result Claude names as its own. A message's turn ends at the result that names its

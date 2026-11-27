@@ -336,12 +336,17 @@ impl AntigravityAgent {
         if let Some(mut connection) = self.connection.take()
             && connection.finish_between(turn).await?
         {
+            if let Err(failed) = turn.handing_over() {
+                self.connection = Some(connection);
+                return Err(failed);
+            }
             let prompt = connection.prompt(text);
             if write_out(&mut connection.adapter).await.is_ok() {
                 return Ok((connection, prompt, true));
             }
         }
         let mut connection = self.connect(turn).await?;
+        turn.handing_over()?;
         let prompt = connection.prompt(text);
         match write_out(&mut connection.adapter).await {
             Ok(()) => Ok((connection, prompt, false)),
@@ -537,6 +542,7 @@ impl AntigravityAgent {
                         }
                     };
                     taken = true;
+                    turn.taken_up();
                     let call = request.call.and_then(|call| items.get(&call));
                     let item = turn.ask(&request.text, call, request.deliberate, Some(&request.detail)).await;
                     if interrupted {
@@ -562,10 +568,14 @@ impl AntigravityAgent {
     }
 }
 
-/// Makes the changes to the turn that `steps` call for, noting in `taken` whether any answers the message.
+/// Makes the changes to the turn that `steps` call for, noting in `taken` whether any answers the message, which takes
+/// it up.
 async fn apply(steps: Vec<Step>, turn: &mut Turn, items: &mut HashMap<Key, OpenItem>, taken: &mut bool) {
     for step in steps {
-        *taken |= step.answers();
+        if step.answers() {
+            *taken = true;
+            turn.taken_up();
+        }
         match step {
             Step::Start { key, kind, text } => {
                 items.insert(key, turn.start_item(kind, &text));

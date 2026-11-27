@@ -410,7 +410,7 @@ async fn a_recorded_turn_the_user_interrupts_ends_as_interrupted() {
 
     client.send(ClientMessage::Send { thread: thread.id, text: prompt.clone() }).await;
     let sent = || given.lock().unwrap().iter().flatten().any(|line: &Value| line["method"] == "turn/start");
-    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+    client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
     until("Codex was sent the message", sent).await;
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
@@ -1663,7 +1663,7 @@ async fn an_interrupt_while_codex_is_being_started_ends_the_turn_at_once_and_not
         let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
         client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
-        client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+        client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
         until("Codex was asked who is signed in to it", || sent_to(&launches, 1).len() == 3).await;
         let interrupted = std::time::Instant::now();
         client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
@@ -1765,7 +1765,7 @@ async fn an_interrupt_before_codex_names_the_turn_reaches_codex_once_it_does() {
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
     client.send(ClientMessage::Send { thread: thread.id, text: "First".to_owned() }).await;
-    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+    client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
     until("Codex was sent the message", || sent_to(&launches, 1).len() == 5).await;
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;

@@ -1,4 +1,4 @@
-use super::{Change, Kept};
+use super::{Change, HandedOver, Kept};
 use nullcode_protocol::{ItemId, ThreadEvent, encode};
 use std::fs::File;
 use std::io::{self, Write};
@@ -158,6 +158,25 @@ impl Journal {
         open.pending.extend(encode(&Change::Kept(Kept { kept: kept.to_owned() })));
         catch_up(&Arc::downgrade(&self.0), &mut open);
         true
+    }
+
+    /// Records that the daemon is handing the waiting message `message` to the thread's agent, in its place among the
+    /// changes, and returns whether the file has it: false, recording nothing, once the store has closed, and false
+    /// too if writing the file fails. Must be called inside a Tokio runtime.
+    pub(crate) fn hand_over(&self, message: ItemId) -> bool {
+        let mut open = lock(&self.0);
+        if open.closed {
+            return false;
+        }
+        open.end_run();
+        open.pending.extend(encode(&Change::HandedOver(HandedOver { message })));
+        catch_up(&Arc::downgrade(&self.0), &mut open);
+        open.pending.is_empty()
+    }
+
+    /// Whether the store has closed, after which nothing is recorded.
+    pub(crate) fn closed(&self) -> bool {
+        lock(&self.0).closed
     }
 
     /// Why changes clients have seen are missing from the file, if they are: how writing it last failed.
@@ -349,7 +368,7 @@ mod tests {
         let synced = Arc::new(AtomicBool::new(false));
         let file = Box::new(Failing { file, faults: faults.into(), synced: synced.clone() });
         let (thread, kept) = (Thread::new(ThreadId(id), "test", "/"), None);
-        let loaded = LoadedThread { thread, next_item: 0, kept, path, file, whole, torn: false };
+        let loaded = LoadedThread { thread, next_item: 0, kept, handed: None, path, file, whole, torn: false };
         (store.resume(loaded).journal, synced)
     }
 
