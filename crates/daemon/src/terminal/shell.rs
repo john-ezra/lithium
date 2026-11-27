@@ -9,8 +9,8 @@ use tokio::process::Command;
 #[derive(Clone, Debug)]
 pub(crate) enum Shell {
     /// The user's shell, as a terminal emulator chooses it: the one `SHELL` names by an absolute path, else the one
-    /// the user's account names, else `/bin/sh`; started as a login shell, as a terminal emulator starts it, so that it reads the
-    /// user's own start-up files and sets up what they set up.
+    /// the user's account names, else `/bin/sh`; started as a login shell, as a terminal emulator starts it, so that
+    /// it reads the user's own start-up files and sets up what they set up.
     Login,
     /// This program, with these arguments, started as it is.
     Given(Vec<OsString>),
@@ -22,27 +22,38 @@ const TERMINAL: [(&str, &str); 2] = [("TERM", "xterm-256color"), ("COLORTERM", "
 
 /// What a shell would otherwise take from the terminal the daemon was started in, if it was started in one, and would
 /// then be wrong, by the program that sets it. A terminal or multiplexer sets these for the programs it runs to find
-/// it by: its size, which programs take over the terminal's own, and which terminal or multiplexer it is, and how to
-/// reach it, which programs take to mean they run in it, and then talk to it, through its socket or in its own
-/// sequences. Each program's are named, or, where it sets them under a prefix of its own, given by that prefix and a
-/// `*`, so that what it sets next is left out too; with them goes any of the user's own of that prefix, such as one
-/// that says where the program's settings are, which the user's shell sets again as it starts if its start-up files
-/// do. What belongs here is only what a terminal or multiplexer sets so: nothing the user sets, nor what says which
-/// daemon to reach, which the shell is given, so that `nullcode` run in it reaches the daemon that runs it.
-const NOT_THIS_TERMINAL: [(&str, &[&str]); 13] = [
+/// it by: its size, which programs take over the terminal's own, its colours, its description, and which terminal or
+/// multiplexer it is, and how to reach it, which programs take to mean they run in it, and then talk to it, through
+/// its socket or in its own sequences. Each program's are named, or, where it sets them under a prefix of its own,
+/// given by that prefix and a `*`, so that what it sets next is left out too; with them goes any of the user's own of
+/// that prefix, such as one that says where the program's settings are, which the user's shell sets again as it
+/// starts if its start-up files do. What belongs here is only what a terminal or multiplexer sets so, as each says
+/// in its documentation or its source, and as GNOME Terminal leaves out for its own shells: nothing the user sets,
+/// such as `TERMINFO` or `TERMINAL`, nor what says which daemon to reach, which the shell is given, so that
+/// `nullcode` run in it reaches the daemon that runs it.
+const NOT_THIS_TERMINAL: [(&str, &[&str]); 22] = [
     ("shells, of the terminal's size", &["COLUMNS", "LINES"]),
-    ("terminals that name themselves", &["TERM_PROGRAM", "TERM_PROGRAM_VERSION"]),
+    ("terminals that name themselves, as Apple's, iTerm2, WezTerm, Ghostty, and VS Code do", &["TERM_*"]),
+    ("JetBrains' terminal", &["TERMINAL_*"]),
     ("X's terminals", &["WINDOWID"]),
-    ("terminals built on VTE, GNOME's among them", &["VTE_VERSION"]),
-    ("Terminal, on macOS", &["TERM_SESSION_ID"]),
-    ("iTerm2", &["ITERM_*", "LC_TERMINAL", "LC_TERMINAL_VERSION"]),
+    ("terminals that say their colours, rxvt, Konsole, and iTerm2", &["COLORFGBG"]),
+    ("xterm", &["XTERM_*"]),
+    ("rxvt, urxvt, and mlterm", &["RXVT_*", "URXVT_*", "MLTERM"]),
+    ("terminals built on VTE", &["VTE_VERSION"]),
+    ("GNOME Terminal", &["GNOME_TERMINAL_*"]),
+    ("Konsole", &["KONSOLE_*", "SHELL_SESSION_ID", "FLATPAK_TTY_PROGRESS"]),
+    ("iTerm2", &["ITERM_*", "ITERM2_*", "LC_TERMINAL", "LC_TERMINAL_VERSION"]),
     ("Windows Terminal", &["WT_SESSION", "WT_PROFILE_ID"]),
     ("kitty", &["KITTY_*"]),
     ("WezTerm", &["WEZTERM_*"]),
     ("Ghostty", &["GHOSTTY_*"]),
     ("Alacritty", &["ALACRITTY_*"]),
-    ("Konsole", &["KONSOLE_*"]),
-    ("the multiplexers tmux, GNU Screen, and Zellij", &["TMUX", "TMUX_PANE", "STY", "WINDOW", "ZELLIJ", "ZELLIJ_*"]),
+    ("foot, Contour, mintty, PuTTY, and Zutty", &["FOOT_*", "CONTOUR_*", "MINTTY_*", "PUTTY_*", "ZUTTY_*"]),
+    ("VS Code's terminal", &["VSCODE_*"]),
+    ("Warp", &["WARP_*"]),
+    ("Midnight Commander's shell, and mosh", &["MC_*", "MOSH_*"]),
+    ("the multiplexers tmux, GNU Screen, and Byobu", &["TMUX", "TMUX_PANE", "STY", "WINDOW", "TERMCAP", "BYOBU_*"]),
+    ("the multiplexer Zellij", &["ZELLIJ", "ZELLIJ_*"]),
 ];
 
 /// Whether the variable `name` is one of [`NOT_THIS_TERMINAL`]'s.
@@ -152,7 +163,19 @@ mod tests {
             ("ZELLIJ", "0"),
             ("ZELLIJ_SESSION_NAME", "work"),
             ("WT_SESSION", "0f3c"),
+            ("GNOME_TERMINAL_SCREEN", "/org/gnome/Terminal/screen/1"),
+            ("GNOME_TERMINAL_SERVICE", ":1.80"),
+            ("TERM_SESSION_ID", "w0t0p0"),
+            ("TERMINAL_EMULATOR", "JetBrains-JediTerm"),
+            ("COLORFGBG", "15;0"),
+            ("SHELL_SESSION_ID", "4f2a"),
+            ("KONSOLE_DBUS_SESSION", "/Sessions/1"),
+            ("XTERM_VERSION", "XTerm(390)"),
+            ("VSCODE_IPC_HOOK_CLI", "/run/user/1000/vscode-ipc.sock"),
+            ("TERMCAP", "SC|screen|VT 100/ANSI X3.64 virtual terminal"),
             ("LANG", "en_GB.UTF-8"),
+            ("TERMINAL", "foot"),
+            ("TERMINFO", "/home/someone/.local/share/terminfo"),
             ("NULLCODE_STATE_DIR", "/home/someone/.local/state/nullcode"),
             ("NULLCODE_SOCKET", "/run/user/1000/nullcode/nullcoded.sock"),
             ("KITTYCAT", "a name of the user's own"),
@@ -170,6 +193,8 @@ mod tests {
                 ("PATH", "/usr/bin:/bin"),
                 ("HOME", "/home/someone"),
                 ("LANG", "en_GB.UTF-8"),
+                ("TERMINAL", "foot"),
+                ("TERMINFO", "/home/someone/.local/share/terminfo"),
                 ("NULLCODE_STATE_DIR", "/home/someone/.local/state/nullcode"),
                 ("NULLCODE_SOCKET", "/run/user/1000/nullcode/nullcoded.sock"),
                 ("KITTYCAT", "a name of the user's own"),
