@@ -15,3 +15,5 @@ nullcoded = { path = "../daemon" }
 nullcode-protocol = { path = "../protocol" }
 # For the lines of JSON the stand-in for `claude` reads and writes, and the SDK's version the check reads.
 serde_json.workspace = true
+# For the screen the interface shows, which the check reads where the interface redraws only what changed.
+vt100.workspace = true

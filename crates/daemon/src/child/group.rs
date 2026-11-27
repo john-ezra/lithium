@@ -9,6 +9,11 @@
 //! Every adapter is started here, so that a thread has one at a time, the next started only once the group of the
 //! last has ended, and none is started once its provider is stopping.
 //!
+//! A terminal's shell is started here too, as the leader of a session whose controlling terminal is the terminal,
+//! and is ended as a session: the shell starts each job in a process group of its own, in its session, so every
+//! group in the session is asked, with the hangup a terminal gives as it closes, and then killed until the session is
+//! empty. A process that has left the session, to a session of its own, has left the terminal, and is not reached.
+//!
 //! A program run to its end, as each `git` is, has what it writes read until its group's ending returns, and then
 //! only what is in its pipes at that moment, which is all its group wrote. Its pipes are never waited on to close: a
 //! process that left the group, or one that outlived being killed, may hold them open for ever. Of what it writes no
@@ -34,6 +39,9 @@ pub(crate) const ASKED_TO_END: Duration = Duration::from_secs(2);
 /// How long the processes of a group are killed for, again and again, before the daemon gives up on one that
 /// outlives being killed, which only a process the system cannot stop does.
 const KILLED_WITHIN: Duration = Duration::from_secs(2);
+
+/// The longest the daemon takes to end a group, asking it and then killing it, before it gives up on what is left.
+pub(crate) const ENDED_WITHIN: Duration = ASKED_TO_END.saturating_add(KILLED_WITHIN);
 
 /// The most a pipe holds unread, of any a program can make without the system's leave: all a group wrote that is
 /// still to be read once it has ended fits in it, and whatever more there is, something still running wrote.
@@ -61,17 +69,24 @@ pub(crate) struct Written {
 #[derive(Clone, Default)]
 pub(crate) struct Groups(Arc<Shared>);
 
-#[derive(Default)]
 struct Shared {
     state: Mutex<State>,
     /// Woken as a group ends.
     ended: Notify,
+    /// How long a group's processes have to end once asked: [`ASKED_TO_END`], or a test's own.
+    asked_to_end: Duration,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self { state: Mutex::default(), ended: Notify::new(), asked_to_end: ASKED_TO_END }
+    }
 }
 
 #[derive(Default)]
 struct State {
     /// The groups whose leaders are unreaped, which alone may be signalled, by their leaders' ids.
-    groups: HashMap<libc::pid_t, Group>,
+    groups: HashMap<Pid, Group>,
     /// Whether the provider is stopping, after which no adapter starts.
     stopping: bool,
     /// The threads a group of whose was taken as ended without being known to be empty, as when a process in it
@@ -80,11 +95,32 @@ struct State {
 }
 
 struct Group {
-    /// The thread the adapter answers, or none for a program of no thread's.
+    /// The thread the adapter answers, or whose terminal the shell runs in, or none for a program of no thread's.
     thread: Option<ThreadId>,
     /// The program as the log names it, such as "Claude's adapter".
     named: &'static str,
     stage: Stage,
+    ends: Ends,
+}
+
+/// What ending a leader's processes reaches, and how they are asked to end.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Ends {
+    /// The leader's process group, asked with SIGTERM.
+    Group,
+    /// Every process group in the leader's session, asked with SIGHUP, as a terminal that closes asks its session,
+    /// which a shell used from a terminal heeds where it ignores SIGTERM, and passes on to its jobs; each is then
+    /// continued, so that a job stopped from the terminal can heed it too.
+    Session,
+}
+
+impl Ends {
+    fn asking(self) -> &'static [libc::c_int] {
+        match self {
+            Ends::Group => &[libc::SIGTERM],
+            Ends::Session => &[libc::SIGHUP, libc::SIGCONT],
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -92,11 +128,21 @@ enum Stage {
     Running,
     /// Its processes have been asked to end, and are being given time to, or are being killed.
     Ending,
-    /// Nothing is left in it but its leader, waiting to be reaped, or else what outlived being killed.
-    Ended,
+    /// Nothing is left in it but its leader, waiting to be reaped, if it was `emptied`; or else what outlived being
+    /// killed, or what could not be told to have ended.
+    Ended {
+        emptied: bool,
+    },
 }
 
 impl Groups {
+    /// Groups whose processes have `asked_to_end` to end once asked, for a test that waits on what they do then
+    /// rather than on how long they take.
+    #[cfg(test)]
+    pub(crate) fn asked_to_end_within(asked_to_end: Duration) -> Self {
+        Self(Arc::new(Shared { asked_to_end, ..Shared::default() }))
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.0.state.lock().expect("the groups are only ever counted")
     }
@@ -119,13 +165,14 @@ impl Groups {
                 let left: Vec<_> = state
                     .groups
                     .iter()
-                    .filter(|(_, group)| group.thread == Some(thread) && group.stage != Stage::Ended)
+                    .filter(|(_, group)| group.thread == Some(thread) && !matches!(group.stage, Stage::Ended { .. }))
                     .map(|(&leader, _)| leader)
                     .collect();
                 if left.is_empty() {
                     let child = command.process_group(0).kill_on_drop(true).spawn()?;
-                    let leader = child.id().expect("a process just started is unreaped") as libc::pid_t;
-                    state.groups.insert(leader, Group { thread: Some(thread), named, stage: Stage::Running });
+                    let leader = Pid::of(&child).expect("a process just started is unreaped");
+                    let group = Group { thread: Some(thread), named, stage: Stage::Running, ends: Ends::Group };
+                    state.groups.insert(leader, group);
                     return Ok(child);
                 }
                 left
@@ -149,30 +196,81 @@ impl Groups {
             command.pre_exec(|| if libc::setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) });
         }
         let child = command.kill_on_drop(true).spawn()?;
-        let leader = child.id().expect("a process just started is unreaped") as libc::pid_t;
-        state.groups.insert(leader, Group { thread: None, named, stage: Stage::Running });
+        let leader = Pid::of(&child).expect("a process just started is unreaped");
+        state.groups.insert(leader, Group { thread: None, named, stage: Stage::Running, ends: Ends::Group });
         Ok(child)
     }
 
-    /// Sends `signal` to every process in the group of `leader`, if the leader is unreaped.
-    fn signal(&self, leader: libc::pid_t, signal: libc::c_int) {
-        let state = self.lock();
-        if state.groups.contains_key(&leader) {
-            // SAFETY: kill takes integers and touches no memory, and the group is the adapter's, since the lock is
-            // held and the adapter is unreaped.
-            unsafe { libc::kill(-leader, signal) };
+    /// Starts `command`, named in the log as `named`, as the leader of a session of its own whose controlling
+    /// terminal is its standard input, which must be a terminal's, in the terminal of `thread`, beside any number of
+    /// others, of any thread. It is ended as a session, every process in it. It fails once this is stopping.
+    pub(crate) fn start_terminal(
+        &self,
+        thread: ThreadId,
+        named: &'static str,
+        command: &mut Command,
+    ) -> io::Result<Child> {
+        let mut state = self.lock();
+        if state.stopping {
+            return Err(io::Error::other("the daemon is stopping"));
+        }
+        let last = last_signal();
+        // SAFETY: the closure runs in the forked child, and setsid, ioctl, and what default_signals calls are safe to
+        // call there. The request's type differs between systems: an unsigned long on Linux, and on macOS an
+        // unsigned int that ioctl takes as an unsigned long.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                default_signals(last);
+                Ok(())
+            });
+        }
+        let child = command.kill_on_drop(true).spawn()?;
+        let leader = Pid::of(&child).expect("a process just started is unreaped");
+        state.groups.insert(leader, Group { thread: Some(thread), named, stage: Stage::Running, ends: Ends::Session });
+        Ok(child)
+    }
+
+    /// Sends `signal` to every process that ending the processes of `leader` reaches, as its group's `ends` says, if
+    /// the leader is unreaped: its group, and of a session, each other group found in it. The session is scanned with
+    /// the table let go, so that a slow scan holds up no other start or end.
+    fn signal(&self, leader: Pid, signal: libc::c_int) {
+        let ends = {
+            let state = self.lock();
+            let Some(group) = state.groups.get(&leader) else { return };
+            // While the lock is held the leader is unreaped, so no other group can have been given its id.
+            leader.signal_group(signal);
+            group.ends
+        };
+        if ends == Ends::Session
+            && let Some(scan) = members(leader, ends)
+        {
+            let state = self.lock();
+            if state.groups.contains_key(&leader) {
+                // Each group was read from a process in the session just now. A group's id is not given to another
+                // while a process is in it, and once it empties is given again only when the system's process ids
+                // come round to it, which they take long to.
+                scan.groups_besides(leader).into_iter().for_each(|group| group.signal_group(signal));
+            }
         }
     }
 
-    /// Whether the group of `leader` has ended: the leader has exited and nothing else is left in its group.
-    fn emptied(leader: libc::pid_t) -> bool {
-        exited(leader) && others_in(leader) == Some(false)
+    /// Whether the processes of `leader` have ended, as `ends` reaches them: the leader has exited and nothing else
+    /// is left in its group or its session.
+    fn emptied(leader: Pid, ends: Ends) -> bool {
+        exited(leader.0) && others_in(leader, ends) == Some(false)
+    }
+
+    fn ends(&self, leader: Pid) -> Ends {
+        self.lock().groups.get(&leader).map_or(Ends::Group, |group| group.ends)
     }
 
     /// Ends the group of `leader`, and returns once it has ended. A group is asked once: the first to end it starts
     /// its ending, and everyone, the first too, waits for that, which goes on in a task of its own however many stop
     /// waiting. It does not reap the leader.
-    pub(crate) async fn end(&self, leader: libc::pid_t) {
+    pub(crate) async fn end(&self, leader: Pid) {
         loop {
             let ended = self.0.ended.notified();
             let first = {
@@ -186,7 +284,7 @@ impl Groups {
                         Some(group.named)
                     }
                     Stage::Ending => None,
-                    Stage::Ended => return,
+                    Stage::Ended { .. } => return,
                 }
             };
             // Spawned with the lock released: a runtime shutting down can drop the task as it is spawned, and the
@@ -199,18 +297,18 @@ impl Groups {
     }
 
     /// Returns once the group of `leader` has ended, or been given up on, by whoever ended it.
-    async fn ended_by_anyone(&self, leader: libc::pid_t) {
+    async fn ended_by_anyone(&self, leader: Pid) {
         loop {
             let ended = self.0.ended.notified();
-            if self.lock().groups.get(&leader).is_none_or(|group| group.stage == Stage::Ended) {
+            if self.lock().groups.get(&leader).is_none_or(|group| matches!(group.stage, Stage::Ended { .. })) {
                 return;
             }
             ended.await;
         }
     }
 
-    /// Ends the group of every adapter `thread` has had, and returns once each has ended, with whether every group
-    /// the thread has had is known to have been left empty.
+    /// Ends the group of every program `thread` has had here, each adapter or terminal's shell, and returns once each
+    /// has ended, with whether every group the thread has had is known to have been left empty.
     pub(crate) async fn end_all_of(&self, thread: ThreadId) -> bool {
         let leaders: Vec<_> = self
             .lock()
@@ -226,12 +324,12 @@ impl Groups {
     }
 
     /// Takes the group of `leader` as ended, `emptied` or not, and wakes whoever waits for it.
-    fn ended(&self, leader: libc::pid_t, emptied: bool) {
+    fn ended(&self, leader: Pid, emptied: bool) {
         {
             let mut state = self.lock();
             let State { groups, outlived, .. } = &mut *state;
             if let Some(group) = groups.get_mut(&leader) {
-                group.stage = Stage::Ended;
+                group.stage = Stage::Ended { emptied };
                 if let (false, Some(thread)) = (emptied, group.thread) {
                     outlived.insert(thread);
                 }
@@ -242,14 +340,14 @@ impl Groups {
 
     /// Ends the group of `leader` at once, if it has not ended, killing what is left in it until nothing is,
     /// without waiting on the runtime, for when no task can be run.
-    fn end_now(&self, leader: libc::pid_t) {
-        if self.lock().groups.get(&leader).is_none_or(|group| group.stage == Stage::Ended) {
+    fn end_now(&self, leader: Pid) {
+        if self.lock().groups.get(&leader).is_none_or(|group| matches!(group.stage, Stage::Ended { .. })) {
             return;
         }
-        let killing = std::time::Instant::now() + KILLED_WITHIN;
+        let (killing, ends) = (std::time::Instant::now() + KILLED_WITHIN, self.ends(leader));
         let emptied = loop {
             self.signal(leader, libc::SIGKILL);
-            if Self::emptied(leader) {
+            if Self::emptied(leader, ends) {
                 break true;
             }
             if std::time::Instant::now() >= killing {
@@ -264,12 +362,24 @@ impl Groups {
     /// group, as the provider's stopping does, then ends its group and reaps it, returning how it exited. Dropped
     /// first, as when the runtime shuts down, it ends the group at once.
     pub(crate) async fn end_when(self, child: Child, asked: impl Future) -> io::Result<ExitStatus> {
-        let leader = child.id().expect("an adapter is reaped only here") as libc::pid_t;
+        self.held(child, asked).await.0
+    }
+
+    /// Holds `child`, a terminal's shell this started, as [`end_when`](Self::end_when) does, and returns whether every
+    /// process in its session is known to have ended.
+    pub(crate) async fn session_ended_when(self, child: Child, asked: impl Future) -> bool {
+        self.held(child, asked).await.1
+    }
+
+    /// Holds `child` as [`end_when`](Self::end_when) says, and returns how it exited and whether its group, or its
+    /// session, is known to have been left empty.
+    async fn held(self, child: Child, asked: impl Future) -> (io::Result<ExitStatus>, bool) {
+        let leader = Pid::of(&child).expect("a program this started is reaped only here");
         let mut reaping = Reaping { groups: self, leader, child: Some(child) };
         let exits = async {
             // Without the signal, only asking ends the group.
             let Ok(mut exits) = signal(SignalKind::child()) else { return std::future::pending().await };
-            while !exited(leader) {
+            while !exited(leader.0) {
                 if exits.recv().await.is_none() {
                     return std::future::pending().await;
                 }
@@ -282,13 +392,14 @@ impl Groups {
             () = reaping.groups.ended_by_anyone(leader) => {}
         }
         reaping.groups.end(leader).await;
-        let mut child = reaping.child.take().expect("an adapter is reaped once");
-        reaping.groups.lock().groups.remove(&leader);
-        if exited(leader) {
-            child.wait().await
+        let mut child = reaping.child.take().expect("a program this started is reaped once");
+        let removed = reaping.groups.lock().groups.remove(&leader);
+        let emptied = matches!(removed, Some(Group { stage: Stage::Ended { emptied: true }, .. }));
+        if exited(leader.0) {
+            (child.wait().await, emptied)
         } else {
             // Waiting for it would never end. Unreaped, it is reaped by the runtime, if it ever exits.
-            Err(io::Error::other("it outlived being killed"))
+            (Err(io::Error::other("it outlived being killed")), emptied)
         }
     }
 
@@ -317,11 +428,9 @@ impl Groups {
     /// Kills every process in the group of every adapter not yet reaped, at once, for a daemon that cannot wait any
     /// longer.
     pub(crate) fn kill_all(&self) {
-        let state = self.lock();
-        for leader in state.groups.keys() {
-            // SAFETY: kill takes integers and touches no memory, and each group is an adapter's, since the lock is
-            // held and the adapter is unreaped.
-            unsafe { libc::kill(-leader, libc::SIGKILL) };
+        let leaders: Vec<Pid> = self.lock().groups.keys().copied().collect();
+        for leader in leaders {
+            self.signal(leader, libc::SIGKILL);
         }
     }
 
@@ -346,33 +455,36 @@ impl Groups {
 /// one waiting for it waits for ever.
 struct Ending {
     groups: Groups,
-    leader: libc::pid_t,
+    leader: Pid,
     named: &'static str,
 }
 
 impl Ending {
-    /// Asks every process in the group to end, waits up to [`ASKED_TO_END`] for them to, and then kills what is left
-    /// until nothing is.
+    /// Asks every process in the group to end, waits up to the groups' time to end once asked for them to, and then
+    /// kills what is left until nothing is.
     async fn run(self) {
         let (groups, leader) = (&self.groups, self.leader);
-        groups.signal(leader, libc::SIGTERM);
-        let asked = Instant::now() + ASKED_TO_END;
-        while !Groups::emptied(leader) && Instant::now() < asked {
+        let ends = groups.ends(leader);
+        for &signal in ends.asking() {
+            groups.signal(leader, signal);
+        }
+        let asked = Instant::now() + groups.0.asked_to_end;
+        while !Groups::emptied(leader, ends) && Instant::now() < asked {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let killing = Instant::now() + KILLED_WITHIN;
         let emptied = loop {
             groups.signal(leader, libc::SIGKILL);
             // A process forking as the signal comes can leave a child the signal missed.
-            let others = others_in(leader);
-            if exited(leader) && others == Some(false) {
+            let others = others_in(leader, ends);
+            if exited(leader.0) && others == Some(false) {
                 break true;
             }
             if Instant::now() >= killing {
-                let named = self.named;
+                let (named, of) = (self.named, if ends == Ends::Session { "session" } else { "group" });
                 match others {
-                    None => eprintln!("nullcoded: could not tell whether the group of {named} had ended"),
-                    Some(_) => eprintln!("nullcoded: a process in the group of {named} outlived being killed"),
+                    None => eprintln!("nullcoded: could not tell whether the {of} of {named} had ended"),
+                    Some(_) => eprintln!("nullcoded: a process in the {of} of {named} outlived being killed"),
                 }
                 break false;
             }
@@ -392,7 +504,7 @@ impl Drop for Ending {
 /// runtime to reap.
 struct Reaping {
     groups: Groups,
-    leader: libc::pid_t,
+    leader: Pid,
     child: Option<Child>,
 }
 
@@ -541,6 +653,40 @@ fn take_waiting(pipe: &impl AsRawFd, into: &mut Stream) -> io::Result<()> {
     Ok(())
 }
 
+/// The highest signal number the system has, its real-time signals among them.
+#[cfg(target_os = "linux")]
+fn last_signal() -> libc::c_int {
+    libc::SIGRTMAX()
+}
+
+/// The highest signal number the system has: macOS numbers its signals from 1 to 31, of which this is the last.
+#[cfg(not(target_os = "linux"))]
+fn last_signal() -> libc::c_int {
+    libc::SIGUSR2
+}
+
+/// Puts every signal up to `last` back to its default and blocks none, in a child about to run a program that takes
+/// its signals as a process started afresh has them, as a login shell does. A daemon started by `nohup`, by a shell
+/// in the background, or by a service manager may have been given signals ignored or blocked, which a program
+/// inherits through `exec` and a shell keeps ignored for good, so that a terminal's hangup would never reach its jobs.
+/// The system lets no program change `SIGKILL` or `SIGSTOP`, nor, on Linux, the signals its C library keeps for its
+/// threads, and those are left as they are. It calls only what is safe in a forked child.
+fn default_signals(last: libc::c_int) {
+    // SAFETY: sigaction is given an action wholly set and no place for the old one, and sigprocmask an empty set
+    // and no place for the old one; both are safe to call in a forked child.
+    unsafe {
+        let mut default: libc::sigaction = std::mem::zeroed();
+        default.sa_sigaction = libc::SIG_DFL;
+        libc::sigemptyset(&mut default.sa_mask);
+        for signal in 1..=last {
+            libc::sigaction(signal, &default, std::ptr::null_mut());
+        }
+        let mut none: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut none);
+        libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+    }
+}
+
 /// Whether the process `pid`, a child of the daemon's, has exited, which this leaves it to be reaped.
 pub(crate) fn exited(pid: libc::pid_t) -> bool {
     loop {
@@ -564,97 +710,270 @@ fn reports_an_exit(info: &libc::siginfo_t) -> bool {
     matches!(info.si_code, libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED)
 }
 
+/// A process that may be signalled, or the process group it leads, by the id the system gave it. It is made only from
+/// an id the system gave a process, and only of one greater than 1, so that no signal sent through it can reach the
+/// system's first process, the daemon's own group, or every process there is, as `kill` takes 1, 0, and -1 and
+/// their negations to mean.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct Pid(libc::pid_t);
+
+impl Pid {
+    /// `id`, as the system gave it a process, if a signal may be sent by it.
+    fn read(id: libc::pid_t) -> Option<Self> {
+        (id > 1).then_some(Self(id))
+    }
+
+    /// The process `child`, which the daemon started, while it is unreaped.
+    fn of(child: &Child) -> Option<Self> {
+        Self::read(libc::pid_t::try_from(child.id()?).ok()?)
+    }
+
+    /// Sends `signal` to every process in the group this leads, or led.
+    fn signal_group(self, signal: libc::c_int) {
+        // SAFETY: kill takes integers and touches no memory. The id is greater than 1, so its negation names one
+        // group, never the caller's own or every process.
+        unsafe { libc::kill(-self.0, signal) };
+    }
+}
+
 /// Whether a process other than `leader`, and other than one that has exited and waits to be reaped, is in the
-/// process group of `leader`, or `None` if the system cannot tell.
-fn others_in(leader: libc::pid_t) -> Option<bool> {
+/// process group of `leader`, or its session, as `ends` says, or `None` if the system cannot tell.
+fn others_in(leader: Pid, ends: Ends) -> Option<bool> {
     #[cfg(test)]
     if tests::UNTOLD.lock().unwrap().contains(&leader) {
         return None;
     }
-    others_in_group(leader)
+    members(leader, ends)?.others()
 }
 
-#[cfg(target_os = "linux")]
-fn others_in_group(leader: libc::pid_t) -> Option<bool> {
-    // The fields of /proc/<pid>/stat after the program's name, in parentheses that it may hold itself, are its
-    // state, its parent's id, and its group's id. Nothing else of a process is read. The name is whatever bytes
-    // the program chose, so the line is read as bytes.
-    let in_group = |pid: libc::pid_t| -> Option<bool> {
-        let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
-            Ok(stat) => stat,
-            // It has gone since the folder was listed.
-            Err(error) if error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH) => {
-                return Some(false);
+/// A process in the group or the session of a leader.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Member {
+    /// The process group it is in.
+    group: Pid,
+}
+
+/// What reading one process found of it, as the group or the session of a leader is scanned.
+#[derive(Debug)]
+enum Seen {
+    /// It is in the group or the session.
+    In(Member),
+    /// It is not, or it has gone, or it has exited and waits to be reaped.
+    Out,
+    /// It could not be read, for a reason other than having gone, as [`members`] says when that can be.
+    Unread,
+}
+
+/// What a scan of the group or the session of a leader found: every process in it that it read, and whether any it
+/// listed could not be read.
+#[derive(Debug, Default)]
+struct Scan {
+    found: Vec<Member>,
+    unread: bool,
+}
+
+impl FromIterator<Seen> for Scan {
+    fn from_iter<I: IntoIterator<Item = Seen>>(seen: I) -> Self {
+        let mut scan = Scan::default();
+        for seen in seen {
+            match seen {
+                Seen::In(member) => scan.found.push(member),
+                Seen::Out => {}
+                Seen::Unread => scan.unread = true,
             }
-            Err(_) => return None,
-        };
-        let after = &stat[stat.iter().rposition(|&byte| byte == b')')? + 1..];
-        let mut fields = std::str::from_utf8(after).ok()?.split_whitespace();
-        let (state, _parent, group) = (fields.next()?, fields.next()?, fields.next()?);
-        Some(group.parse::<libc::pid_t>().ok()? == leader && !matches!(state, "Z" | "X"))
-    };
-    let mut unknown = false;
-    for entry in std::fs::read_dir("/proc").ok()? {
-        let Ok(entry) = entry else {
-            unknown = true;
-            continue;
-        };
-        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<libc::pid_t>().ok()) else {
-            continue;
-        };
-        match (pid != leader).then(|| in_group(pid)).flatten() {
-            Some(true) => return Some(true),
-            Some(false) => {}
-            None => unknown |= pid != leader,
+        }
+        scan
+    }
+}
+
+impl Scan {
+    /// Whether a process is left in the group or the session: yes once one is found, whatever could not be read, and
+    /// `None` if none is found and something could not be read.
+    fn others(&self) -> Option<bool> {
+        match (self.found.is_empty(), self.unread) {
+            (false, _) => Some(true),
+            (true, true) => None,
+            (true, false) => Some(false),
         }
     }
-    (!unknown).then_some(false)
+
+    /// The groups found, each once, but for `leader`'s own.
+    fn groups_besides(&self, leader: Pid) -> Vec<Pid> {
+        let mut groups: Vec<Pid> = Vec::new();
+        for Member { group } in &self.found {
+            if *group != leader && !groups.contains(group) {
+                groups.push(*group);
+            }
+        }
+        groups
+    }
 }
 
+/// What the system says of every process other than `leader` in the process group of `leader`, or its session, as
+/// `ends` says, or `None` if it cannot list its processes.
+///
+/// Linux lists every process in `/proc` and says of each, in `/proc/<pid>/stat`, its state, its group, and its
+/// session. A process that has gone since the listing reads as not found, and is out. Any user may read any
+/// process's line unless `/proc` is mounted to hide other users' processes, which leaves them out of the listing or
+/// refuses to read them, so a process that cannot be read is another user's, or the listing failed partway; neither
+/// is one the daemon could signal.
+#[cfg(target_os = "linux")]
+fn members(leader: Pid, ends: Ends) -> Option<Scan> {
+    let listed = std::fs::read_dir("/proc").ok()?.filter_map(|entry| match entry {
+        Ok(entry) => entry.file_name().to_str()?.parse::<libc::pid_t>().ok().map(Ok),
+        Err(_) => Some(Err(())),
+    });
+    Some(
+        listed
+            .filter(|pid| *pid != Ok(leader.0))
+            .map(|pid| pid.map_or(Seen::Unread, |pid| seen(pid, leader, ends)))
+            .collect(),
+    )
+}
+
+/// What `/proc/<pid>/stat` says of the process `pid` as one of `leader`'s, as `ends` reaches them.
+#[cfg(target_os = "linux")]
+fn seen(pid: libc::pid_t, leader: Pid, ends: Ends) -> Seen {
+    let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH) => {
+            return Seen::Out;
+        }
+        Err(_) => return Seen::Unread,
+    };
+    stat_seen(&stat, leader, ends).unwrap_or(Seen::Unread)
+}
+
+/// What the line `stat` of a process says of it as one of `leader`'s, as `ends` reaches them, or `None` if it cannot
+/// be read. The fields after the program's name, in parentheses that it may hold itself, are its state, its parent's
+/// id, its group's id, and its session's id, and nothing else of the process is read. The name is whatever bytes the
+/// program chose, so the line is read as bytes.
+#[cfg(target_os = "linux")]
+fn stat_seen(stat: &[u8], leader: Pid, ends: Ends) -> Option<Seen> {
+    let after = &stat[stat.iter().rposition(|&byte| byte == b')')? + 1..];
+    let mut fields = std::str::from_utf8(after).ok()?.split_whitespace();
+    let (state, _parent, group, session) = (fields.next()?, fields.next()?, fields.next()?, fields.next()?);
+    let (group, session) = (group.parse::<libc::pid_t>().ok()?, session.parse::<libc::pid_t>().ok()?);
+    let of = if ends == Ends::Session { session } else { group };
+    Some(match Pid::read(group) {
+        Some(group) if of == leader.0 && !matches!(state, "Z" | "X") => Seen::In(Member { group }),
+        _ => Seen::Out,
+    })
+}
+
+/// What the system says of every process other than `leader` in the process group of `leader`, or its session, as
+/// `ends` says, or `None` if it cannot list its processes.
+///
+/// macOS lists the processes of a group, or every process, which it lists by no session, and says of each, by
+/// `getsid` and `getpgid`, its session and its group, and by `kill` with no signal whether it is still there, as
+/// [`judged`] takes their answers.
 #[cfg(target_os = "macos")]
-fn others_in_group(leader: libc::pid_t) -> Option<bool> {
+fn members(leader: Pid, ends: Ends) -> Option<Scan> {
     unsafe extern "C" {
-        // From libproc, part of the system's own library: the ids of the processes of a kind, here of one group.
+        // From libproc, part of the system's own library: the ids of the processes of a kind, here of one group or
+        // of every process, which macOS lists by no session.
         fn proc_listpids(kind: u32, typeinfo: u32, buffer: *mut libc::c_void, size: libc::c_int) -> libc::c_int;
     }
+    const PROC_ALL_PIDS: u32 = 1;
     const PROC_PGRP_ONLY: u32 = 2;
-    let mut pids = vec![0 as libc::pid_t; 4096];
+    let (kind, typeinfo) = match ends {
+        Ends::Group => (PROC_PGRP_ONLY, leader.0 as u32),
+        Ends::Session => (PROC_ALL_PIDS, 0),
+    };
+    // Every process there is may be listed, so the list is given room for as many again as there are now.
+    // SAFETY: with no buffer, proc_listpids writes nothing and says how many bytes the list takes.
+    let needed = unsafe { proc_listpids(kind, typeinfo, std::ptr::null_mut(), 0) }.max(0) as usize;
+    let mut pids = vec![0 as libc::pid_t; (needed / size_of::<libc::pid_t>()).max(4096) * 2];
     let size = (pids.len() * size_of::<libc::pid_t>()) as libc::c_int;
     // proc_listpids returns 0 both for a group with no process and for an error, which only errno tells apart.
     // SAFETY: __error returns this thread's errno, which may be written.
     unsafe { *libc::__error() = 0 };
     // SAFETY: the buffer holds `size` bytes, and proc_listpids writes no more than that.
-    let written = unsafe { proc_listpids(PROC_PGRP_ONLY, leader as u32, pids.as_mut_ptr().cast(), size) };
+    let written = unsafe { proc_listpids(kind, typeinfo, pids.as_mut_ptr().cast(), size) };
     let failed = io::Error::last_os_error().raw_os_error().is_some_and(|error| error != 0);
     if written < 0 || written == 0 && failed || written >= size {
         // Failed, or else maybe cut short.
         return None;
     }
     let written = written as usize / size_of::<libc::pid_t>();
-    let mut unknown = false;
-    for &pid in pids[..written].iter().filter(|&&pid| pid != 0 && pid != leader) {
-        // SAFETY: a signal of 0 is never sent; kill only checks that the process is there to take one. One that has
-        // exited may stay in the group until it is reaped, which is soon, its parent having gone.
-        if unsafe { libc::kill(pid, 0) } == 0 {
-            return Some(true);
+    let listed = pids[..written].iter().copied().filter(|&pid| pid != 0 && pid != leader.0);
+    Some(listed.map(|pid| seen(pid, leader, ends)).collect())
+}
+
+/// What the system says of the process `pid` as one of `leader`'s, as `ends` reaches them, asked as [`judged`] asks.
+#[cfg(target_os = "macos")]
+fn seen(pid: libc::pid_t, leader: Pid, ends: Ends) -> Seen {
+    judged(leader, ends, |question| {
+        // SAFETY: getsid, getpgid, and kill take integers and touch no memory, and a signal of 0 is never sent: kill
+        // only checks that the process is there to take one.
+        let answer = unsafe {
+            match question {
+                Question::Session => libc::getsid(pid),
+                Question::Group => libc::getpgid(pid),
+                Question::Signal => libc::kill(pid, 0),
+            }
+        };
+        match answer {
+            -1 => Err(io::Error::last_os_error().raw_os_error().unwrap_or(0)),
+            answer => Ok(answer),
         }
-        match io::Error::last_os_error().raw_os_error() {
-            Some(libc::ESRCH) => {}
-            // It is there, but not this user's to signal.
-            Some(libc::EPERM) => return Some(true),
-            _ => unknown = true,
+    })
+}
+
+/// What macOS is asked of one process as the group or the session of a leader is scanned.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Question {
+    /// Its session, as `getsid` gives it.
+    Session,
+    /// Its process group, as `getpgid` gives it.
+    Group,
+    /// Whether it is there to take a signal, as `kill` with no signal says.
+    Signal,
+}
+
+/// What the answers `ask` gives, each a number or the error its call failed with, say of one process as one of
+/// `leader`'s, as `ends` reaches them.
+///
+/// macOS gives a process's session and its group by two calls, and none gives both at once, so a process asked of as
+/// one of a session is asked its session again after its group, and is in only if that has not changed. A process
+/// that leaves a session can never join it again, and only by starting a session of its own, as the leader of a new
+/// group, so one that is in the session both times was in it, in the group it gave, when it gave it: no group of
+/// another session is ever taken for one of this. `getsid` and `getpgid` answer of any user's process, and fail only
+/// for one that has gone, as macOS's own source has them, so a process either fails for is out. `kill` with no signal
+/// fails for one that is there but not the daemon's to signal, which in a session the daemon started is one that
+/// changed user, as one `sudo` runs does: it is in, as it is.
+#[cfg(any(target_os = "macos", test))]
+fn judged(leader: Pid, ends: Ends, mut ask: impl FnMut(Question) -> Result<libc::pid_t, libc::c_int>) -> Seen {
+    let group = match ends {
+        Ends::Group => leader,
+        Ends::Session => {
+            let in_session = |answer: Result<libc::pid_t, libc::c_int>| answer == Ok(leader.0);
+            if !in_session(ask(Question::Session)) {
+                return Seen::Out;
+            }
+            let Some(group) = ask(Question::Group).ok().and_then(Pid::read) else { return Seen::Out };
+            if !in_session(ask(Question::Session)) {
+                return Seen::Out;
+            }
+            group
         }
+    };
+    // One that has exited may stay in the group until it is reaped, which is soon, its parent having gone.
+    match ask(Question::Signal) {
+        Ok(_) | Err(libc::EPERM) => Seen::In(Member { group }),
+        Err(libc::ESRCH) => Seen::Out,
+        Err(_) => Seen::Unread,
     }
-    (!unknown).then_some(false)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn others_in_group(_leader: libc::pid_t) -> Option<bool> {
+fn members(_leader: Pid, _ends: Ends) -> Option<Scan> {
     None
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::store::tests::TestDirectory;
     use std::process::Stdio;
@@ -681,7 +1000,7 @@ mod tests {
         let directory = TestDirectory::new();
         let (groups, done) = (Groups::default(), directory.beside("given-time"));
         let child = ending_slowly(&groups, &done, false).await;
-        let leader = child.id().unwrap() as libc::pid_t;
+        let leader = Pid::of(&child).unwrap();
         let held = tokio::spawn(groups.clone().end_when(child, std::future::pending::<()>()));
 
         let _ = tokio::time::timeout(Duration::from_millis(200), groups.end(leader)).await;
@@ -698,7 +1017,7 @@ mod tests {
         let (groups, running, directory) =
             (Groups::default(), tokio::runtime::Runtime::new().unwrap(), TestDirectory::new());
         let mut child = running.block_on(ending_slowly(&groups, &directory.beside("shut-down"), true));
-        let leader = child.id().unwrap() as libc::pid_t;
+        let leader = Pid::of(&child).unwrap();
         let shut = tokio::runtime::Runtime::new().unwrap();
         let shutting = shut.handle().clone();
         // Dropped, it returns only once its workers have stopped, and so have closed its list of tasks. Shut down in
@@ -715,15 +1034,29 @@ mod tests {
         });
         let ended = ended.recv_timeout(Duration::from_secs(5));
 
-        // SAFETY: kill takes integers, and the group is this test's, its leader unreaped.
-        unsafe { libc::kill(-leader, libc::SIGKILL) };
+        // The group is this test's, its leader unreaped.
+        leader.signal_group(libc::SIGKILL);
         running.block_on(child.wait()).unwrap();
         assert_eq!(ended, Ok(true), "whoever ended the group was left waiting");
     }
 
     /// The leaders of the groups of which the system is taken, in these tests, to be unable to tell whether anything
     /// else is in them.
-    pub(super) static UNTOLD: Mutex<Vec<libc::pid_t>> = Mutex::new(Vec::new());
+    pub(super) static UNTOLD: Mutex<Vec<Pid>> = Mutex::new(Vec::new());
+
+    /// Has the system taken to be unable to tell whether anything but `leader`, a process a test started, is in its
+    /// group or session, until what this returns is dropped.
+    pub(crate) fn untold(leader: libc::pid_t) -> impl Drop {
+        struct Untold(Pid);
+        impl Drop for Untold {
+            fn drop(&mut self) {
+                UNTOLD.lock().unwrap().retain(|&untold| untold != self.0);
+            }
+        }
+        let leader = Pid::read(leader).expect("a test's process is never the first");
+        UNTOLD.lock().unwrap().push(leader);
+        Untold(leader)
+    }
 
     /// Ending every group a thread has had says whether each is known to have ended: not so for one the system cannot
     /// tell is empty, which is said once, for the thread whose group it was.
@@ -733,7 +1066,7 @@ mod tests {
         let mut known = Vec::new();
         for untold in [false, true] {
             let child = ending_slowly(&groups, &directory.beside(&format!("told-{untold}")), false).await;
-            let leader = child.id().unwrap() as libc::pid_t;
+            let leader = Pid::of(&child).unwrap();
             if untold {
                 UNTOLD.lock().unwrap().push(leader);
             }
@@ -751,19 +1084,19 @@ mod tests {
     async fn killing_every_group_at_once_leaves_none() {
         let (groups, directory) = (Groups::default(), TestDirectory::new());
         let child = ending_slowly(&groups, &directory.beside("killed"), true).await;
-        let leader = child.id().unwrap() as libc::pid_t;
+        let leader = Pid::of(&child).unwrap();
         let held = tokio::spawn(groups.clone().end_when(child, std::future::pending::<()>()));
 
         groups.kill_all();
         let killed = tokio::time::timeout(Duration::from_secs(1), async {
-            while !Groups::emptied(leader) {
+            while !Groups::emptied(leader, Ends::Group) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         });
 
         let killed = killed.await.is_ok();
-        // SAFETY: kill takes integers, and the group is this test's, its leader unreaped.
-        unsafe { libc::kill(-leader, libc::SIGKILL) };
+        // The group is this test's, its leader unreaped.
+        leader.signal_group(libc::SIGKILL);
         held.abort();
         assert!(killed, "a group was left");
     }
@@ -848,7 +1181,7 @@ mod tests {
         let groups = Groups::default();
         let mut command = Command::new("sleep");
         let child = groups.start_session("a test's command", command.arg("60")).unwrap();
-        let leader = child.id().unwrap() as libc::pid_t;
+        let leader = Pid::of(&child).unwrap();
         let mut held = tokio::spawn(groups.clone().end_when(child, std::future::pending::<()>()));
 
         groups.ended(leader, false);
@@ -858,6 +1191,62 @@ mod tests {
         held.abort();
         let status = let_go.expect("the program was held after its group was ended").unwrap();
         assert_eq!(status.unwrap_err().to_string(), "it outlived being killed");
+    }
+
+    /// Answers to [`judged`]'s questions, in order, for a process asked of as one of the session of `LEADER`, which
+    /// returns what it judged and the questions it asked.
+    fn judged_from(answers: &[Result<libc::pid_t, libc::c_int>]) -> (Seen, Vec<Question>) {
+        let mut asked = Vec::new();
+        let mut answers = answers.iter().copied();
+        let seen = judged(LEADER, Ends::Session, |question| {
+            asked.push(question);
+            answers.next().expect("asked more than was answered")
+        });
+        (seen, asked)
+    }
+
+    const LEADER: Pid = Pid(4000);
+
+    /// A process that leaves the session between being asked its session and its group, as one that makes a session
+    /// of its own does, gives its new group, which is outside the session: it is out, so its group is never
+    /// signalled, as the session is asked again after its group, and has changed.
+    #[test]
+    fn a_process_that_leaves_the_session_as_it_is_read_is_out() {
+        let (seen, asked) = judged_from(&[Ok(4000), Ok(4100), Ok(4100), Ok(0)]);
+
+        assert!(matches!(seen, Seen::Out), "{seen:?}, having asked {asked:?}");
+    }
+
+    /// A process in the session, by its session asked before and after its group, is in it with that group, though
+    /// it is another user's, as one that `sudo` runs in a terminal is, and the daemon may not signal it.
+    #[test]
+    fn a_process_in_the_session_is_in_it_with_its_group_whoever_it_runs_as() {
+        let (mine, asked) = judged_from(&[Ok(4000), Ok(4050), Ok(4000), Ok(0)]);
+        let (another_users, _) = judged_from(&[Ok(4000), Ok(4050), Ok(4000), Err(libc::EPERM)]);
+
+        let group = Some(Pid(4050));
+        let in_group = |seen: &Seen| match seen {
+            Seen::In(member) => Some(member.group),
+            _ => None,
+        };
+        assert_eq!((in_group(&mine), in_group(&another_users)), (group, group), "{mine:?}, {another_users:?}");
+        assert_eq!(asked, [Question::Session, Question::Group, Question::Session, Question::Signal]);
+    }
+
+    /// macOS's `getsid` and `getpgid` answer of any user's process, and fail only for one that has gone, so a
+    /// process either call fails for is out, whatever the error says, and a scan is never left unsure by one.
+    #[test]
+    fn a_process_the_system_answers_nothing_of_has_gone() {
+        for answers in [
+            &[Err(libc::ESRCH)][..],
+            &[Err(libc::EPERM)],
+            &[Ok(4000), Err(libc::EPERM)],
+            &[Ok(4000), Ok(4050), Err(libc::ESRCH)],
+            &[Ok(4000), Ok(4050), Ok(4000), Err(libc::ESRCH)],
+        ] {
+            let (seen, _) = judged_from(answers);
+            assert!(matches!(seen, Seen::Out), "{answers:?} were judged {seen:?}");
+        }
     }
 
     /// The report of a child that was stopped, as macOS gives it to a `waitid` that asked for exits only.
@@ -876,6 +1265,52 @@ mod tests {
         assert!(!reports_an_exit(&info), "a report of nothing was taken for an exit");
     }
 
+    /// An id names a process that may be signalled only if the system could have given it to one the daemon started:
+    /// never 1, the system's first process, nor 0 or -1, which `kill` takes, negated or not, to mean the caller's own
+    /// group or every process.
+    #[test]
+    fn no_id_names_the_first_process_the_daemons_group_or_every_process() {
+        for id in [1, 0, -1, -2, libc::pid_t::MIN] {
+            assert_eq!(Pid::read(id), None, "{id} was taken");
+        }
+        assert_eq!(Pid::read(2), Some(Pid(2)));
+    }
+
+    /// A process that cannot be read takes nothing from what the rest of a scan found: a process found is left
+    /// whatever else could not be read, and every group found is signalled. Only when none is found does what could
+    /// not be read leave it unknown.
+    #[test]
+    fn what_a_scan_found_stands_whatever_it_could_not_read() {
+        let (leader, job) = (Pid(100), Pid(200));
+        let member = |group| Seen::In(Member { group });
+
+        let scan: Scan = [Seen::Unread, member(leader), member(job), Seen::Out, member(job)].into_iter().collect();
+
+        assert_eq!(scan.others(), Some(true));
+        assert_eq!(scan.groups_besides(leader), [job]);
+        let unread: Scan = [Seen::Out, Seen::Unread].into_iter().collect();
+        assert_eq!(unread.others(), None);
+        let none: Scan = [Seen::Out].into_iter().collect();
+        assert_eq!(none.others(), Some(false));
+    }
+
+    /// A process whose line names its group as 0 or 1 is never taken to be in a group that may be signalled.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_read_in_group_0_or_1_is_never_a_member() {
+        let leader = Pid(300);
+        let line = |group: &str| format!("301 (a (named) one) S 300 {group} 300 0 -1 4194560 0 0");
+
+        for group in ["0", "1", "-1"] {
+            let seen = stat_seen(line(group).as_bytes(), leader, Ends::Session);
+            assert!(matches!(seen, Some(Seen::Out)), "group {group} was {seen:?}");
+        }
+        let seen = stat_seen(line("301").as_bytes(), leader, Ends::Session);
+        assert!(matches!(seen, Some(Seen::In(Member { group: Pid(301) }))), "{seen:?}");
+        assert!(matches!(stat_seen(b"301 (zombie) Z 300 301 300", leader, Ends::Session), Some(Seen::Out)));
+        assert!(stat_seen(b"301 (cut short) S 300", leader, Ends::Session).is_none());
+    }
+
     /// A program may name itself with any bytes, and one whose name is not UTF-8 is still in its group.
     #[cfg(target_os = "linux")]
     #[test]
@@ -891,12 +1326,12 @@ mod tests {
         while !ready.exists() {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let pid = leader.id() as libc::pid_t;
+        let pid = Pid::read(leader.id() as libc::pid_t).unwrap();
 
-        let found = others_in(pid);
+        let found = others_in(pid, Ends::Group);
 
-        // SAFETY: kill takes integers, and the group is this test's.
-        unsafe { libc::kill(-pid, libc::SIGKILL) };
+        // The group is this test's, its leader unreaped.
+        pid.signal_group(libc::SIGKILL);
         leader.wait().unwrap();
         assert_eq!(found, Some(true), "a process in the group was missed");
     }

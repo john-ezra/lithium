@@ -1,8 +1,9 @@
 use nullcode_protocol::{
-    Answer, Attachment, Change, Choice, ClientMessage, ContentHash, Contents, Cut, DaemonMessage, Diff, FileDiff, Head,
-    Heard, Hello, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, Models, NewWorktree, Question, Questions,
-    Reply, Request, Setting, Settings, Since, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Used,
-    WaitingMessage, Window, decode, encode,
+    Answer, Attachment, Bytes, Change, Choice, ClientMessage, ContentHash, Contents, Cut, DaemonMessage, Diff,
+    FileDiff, Head, Heard, Hello, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, Models, NewWorktree,
+    Question, Questions, Reply, Request, Setting, Settings, Since, TerminalEvent, TerminalId, TerminalSession,
+    TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Used, WaitingMessage, Window, decode,
+    encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -93,6 +94,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         running_turn: Some(ItemId(0)),
         head: Some(Head::Branch("feat/two-words".to_owned())),
         worktree: true,
+        terminal: true,
         settings: settings.clone(),
         limits: limits.clone(),
     };
@@ -162,6 +164,27 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let diff = Diff { since: Since::Started("a1b2c3d".to_owned()), files, cut: Vec::new() };
     round_trip(&DaemonMessage::Diff { thread, request: 1, diff });
     round_trip(&DaemonMessage::NoDiff { thread, request: u64::MAX, reason: text.clone() });
+    // Every byte there is, as a terminal's programs may write any.
+    let bytes = Bytes((0..=255).collect());
+    let size = TerminalSize { cols: 100, rows: 29 };
+    round_trip(&ClientMessage::OpenTerminal { thread, size, following: 3 });
+    round_trip(&ClientMessage::FollowTerminal { thread, terminal: TerminalId(u64::MAX), size, following: 4 });
+    round_trip(&ClientMessage::LeaveTerminal { thread });
+    round_trip(&ClientMessage::TerminalInput { thread, bytes: bytes.clone(), reply: false });
+    round_trip(&ClientMessage::TerminalInput { thread, bytes: Bytes(b"\x1b[?62c".to_vec()), reply: true });
+    round_trip(&ClientMessage::ResizeTerminal { thread, size });
+    for event in [
+        TerminalEvent::Screen { terminal: TerminalId(9), size, screen: bytes.clone() },
+        TerminalEvent::Output { bytes },
+        TerminalEvent::Output { bytes: Bytes::default() },
+        TerminalEvent::Resized { size },
+        TerminalEvent::Ended { session: TerminalSession::Emptied },
+        TerminalEvent::Ended { session: TerminalSession::GivenUp },
+        TerminalEvent::Ended { session: TerminalSession::Unknown },
+        TerminalEvent::Failed { reason: text.clone() },
+    ] {
+        round_trip(&DaemonMessage::Terminal { thread, following: 3, event });
+    }
     round_trip(&DaemonMessage::Opened { thread: snapshot.clone() });
     round_trip(&DaemonMessage::Refused { reason: text.clone() });
     round_trip(&ClientMessage::List);
@@ -202,6 +225,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::HeadChanged { head: Some(Head::Branch(text.clone())) },
         ThreadEvent::HeadChanged { head: Some(Head::Detached("a1b2c3d".to_owned())) },
         ThreadEvent::HeadChanged { head: None },
+        ThreadEvent::Terminal { running: true },
+        ThreadEvent::Terminal { running: false },
         ThreadEvent::SettingsChanged { settings },
         ThreadEvent::SettingsChanged { settings: Settings::default() },
         ThreadEvent::LimitsChanged { limits },

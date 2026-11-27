@@ -540,11 +540,10 @@ fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6
             let reached = match pid {
                 1.. => is_own_child(thread, pid),
                 // The lowest id has no negation an id can hold, and so names no group.
-                ..-1 => pid
-                    .checked_neg()
-                    .is_some_and(|leader| is_own_child(thread, leader) && group_of(leader) == Some(leader)),
+                ..-1 => pid.checked_neg().is_some_and(|group| reaches_group(thread, group)),
                 _ => false,
             };
+            let held = signals.iter().find(|(listed, _)| *listed == signal).map(|&(_, held)| held);
             if !reached {
                 let whom = match pid {
                     0 => "its own group".to_owned(),
@@ -552,12 +551,14 @@ fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6
                     ..0 => format!("group {}", -i64::from(pid)),
                     _ => format!("process {pid}"),
                 };
-                let what = format!("{call} of {whom}, not a child of its own or the group one leads");
+                let what = format!(
+                    "{call} of {whom}, not a child of its own, the group one leads, or a group in a session one leads"
+                );
                 vec![refused(what, calls::OTHER_PROCESSES)]
-            } else if !signals.contains(&signal) {
-                vec![refused(format!("{call} with signal {signal}"), "sends a signal no rule lists")]
+            } else if let Some(held) = held {
+                vec![Reach::Held { call, held }]
             } else {
-                Vec::new()
+                vec![refused(format!("{call} with signal {signal}"), "sends a signal no rule lists")]
             }
         }
         Treatment::SignalsCallingThread { process, thread: target, signal, signals } => {
@@ -575,19 +576,28 @@ fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6
             // The kernel takes the request as an int.
             let request = args[1] as u32;
             let held = |of: &[(u32, Held)]| of.iter().find(|(listed, _)| *listed == request).map(|&(_, held)| held);
-            let (of_a_terminal, of_a_pipe) = (calls::REQUESTS.contains(&request), held(calls::OF_A_PIPE));
+            let of_a_terminal = calls::REQUESTS.contains(&request);
+            let (held_of_a_terminal, of_a_controller, of_a_pipe) =
+                (held(calls::OF_A_TERMINAL), held(calls::OF_A_CONTROLLER), held(calls::OF_A_PIPE));
             if let Some(held) = held(calls::OF_ANY) {
                 vec![Reach::Held { call, held }]
-            } else if !of_a_terminal && of_a_pipe.is_none() {
+            } else if !of_a_terminal && [held_of_a_terminal, of_a_controller, of_a_pipe].iter().all(Option::is_none) {
                 vec![refused(format!("{call} request {request:#x}"), "asks for what no rule lists")]
             } else {
                 let descriptor = args[0] as c_int;
                 match descriptor_kind(thread, descriptor) {
                     Ok(Kind::Terminal) if of_a_terminal => Vec::new(),
+                    Ok(Kind::Terminal) if let Some(held) = held_of_a_terminal => vec![Reach::Held { call, held }],
+                    Ok(Kind::Controller) if let Some(held) = of_a_controller => vec![Reach::Held { call, held }],
                     Ok(Kind::Pipe) if let Some(held) = of_a_pipe => vec![Reach::Held { call, held }],
-                    Ok(_) => {
-                        let what = format!("{call} request {request:#x} of descriptor {descriptor}, not a terminal");
-                        vec![refused(what, "is a terminal's request, which may mean another thing to another device")]
+                    Ok(kind) => {
+                        let is = match kind {
+                            Kind::Terminal => "a terminal, which does not take it",
+                            Kind::Controller => "a pseudo-terminal's controller side, not a terminal",
+                            Kind::Pipe | Kind::Other => "not a terminal",
+                        };
+                        let what = format!("{call} request {request:#x} of descriptor {descriptor}, {is}");
+                        vec![refused(what, "is another kind of device's request, which may mean another thing to this")]
                     }
                     Err(error) => vec![unread(format!("the descriptor {call} names"), error)],
                 }
@@ -667,6 +677,8 @@ enum Kind {
     /// A terminal, by the device it really refers to: the kernel's own numbers for its consoles and serial lines, for
     /// its one `/dev/tty`, and for the program's side of a pseudo-terminal.
     Terminal,
+    /// The controller side of a pseudo-terminal, as the kernel's multiplexer of them gives it, by its device.
+    Controller,
     /// A pipe, which takes none of a terminal's requests, and fails them.
     Pipe,
     Other,
@@ -682,8 +694,11 @@ fn descriptor_kind(thread: pid_t, fd: c_int) -> io::Result<Kind> {
         return Ok(Kind::Other);
     }
     let (major, minor) = (libc::major(device.rdev()), libc::minor(device.rdev()));
-    let terminal = major == 4 || (major, minor) == (5, 0) || (136..=143).contains(&major);
-    Ok(if terminal { Kind::Terminal } else { Kind::Other })
+    Ok(match (major, minor) {
+        (4, _) | (5, 0) | (136..=143, _) => Kind::Terminal,
+        (5, 2) => Kind::Controller,
+        _ => Kind::Other,
+    })
 }
 
 /// Whether `first` and `second` lead to the same file.
@@ -832,6 +847,35 @@ fn process_of(thread: pid_t) -> Option<pid_t> {
 fn is_own_child(thread: pid_t, pid: pid_t) -> bool {
     let Some(own) = process_of(thread) else { return false };
     pid > 0 && status_field(pid, "Tgid:") == Some(pid) && status_field(pid, "PPid:") == Some(own)
+}
+
+/// Whether the process `thread` belongs to may signal the process group `group`: one a child of its own leads, or
+/// one a live process is in whose session a child of its own leads, as a terminal's shell leads its session and each
+/// job in it leads a group of its own. A group the process's own session holds, or any other session, is not one.
+fn reaches_group(thread: pid_t, group: pid_t) -> bool {
+    if is_own_child(thread, group) && group_of(group) == Some(group) {
+        return true;
+    }
+    let Ok(listed) = std::fs::read_dir("/proc") else { return false };
+    let mut pids = listed.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<pid_t>().ok());
+    pids.any(|pid| {
+        stat_ids(pid).is_some_and(|(state, in_group, session)| {
+            in_group == group
+                && !matches!(state, b'Z' | b'X')
+                && is_own_child(thread, session)
+                && stat_ids(session).is_some_and(|(_, _, its_own)| its_own == session)
+        })
+    })
+}
+
+/// The state, the process group, and the session of the process `pid`, as its `stat` line gives them after its name,
+/// which is in parentheses it may hold itself.
+fn stat_ids(pid: pid_t) -> Option<(u8, pid_t, pid_t)> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let after = &stat[stat.iter().rposition(|&byte| byte == b')')? + 1..];
+    let mut fields = std::str::from_utf8(after).ok()?.split_whitespace();
+    let (state, _parent, group, session) = (fields.next()?, fields.next()?, fields.next()?, fields.next()?);
+    Some((*state.as_bytes().first()?, group.parse().ok()?, session.parse().ok()?))
 }
 
 /// The process group of the process `pid`.
@@ -1036,6 +1080,76 @@ fn wait_any() -> io::Result<(pid_t, c_int)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shell this test starts, as a child of its own, which starts a job in a group of its own with `job`, as an
+    /// interactive shell starts each, and says the job's id, and then the id of whatever `job` says, and waits; it
+    /// leads a session of its own if `session`, and else a group of its own in the test's session.
+    struct Started {
+        shell: std::process::Child,
+        ids: Vec<pid_t>,
+        home: PathBuf,
+    }
+
+    impl Started {
+        fn new(job: &str, session: bool) -> Self {
+            use std::io::BufRead;
+            use std::os::unix::process::CommandExt;
+            let home = std::env::temp_dir().join(format!("nullcode-reach-groups-{}-{session}", std::process::id()));
+            std::fs::create_dir_all(&home).unwrap();
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", &format!("set -m; {job} & echo $!; wait")]).env("HOME", &home).env("ENV", "");
+            command.stdout(std::process::Stdio::piped()).stdin(std::process::Stdio::null());
+            if session {
+                // SAFETY: the closure runs in the forked child, and setsid is safe to call there.
+                unsafe {
+                    command.pre_exec(|| if libc::setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) });
+                }
+            } else {
+                command.process_group(0);
+            }
+            let mut shell = command.spawn().unwrap();
+            let mut lines = io::BufReader::new(shell.stdout.take().unwrap()).lines();
+            let mut ids = vec![lines.next().unwrap().unwrap().trim().parse().unwrap()];
+            if job.contains("echo") {
+                ids.push(lines.next().unwrap().unwrap().trim().parse().unwrap());
+            }
+            Self { shell, ids, home }
+        }
+    }
+
+    impl Drop for Started {
+        fn drop(&mut self) {
+            // Every group signalled here is one this test made.
+            for &group in self.ids.iter().rev().chain([&(self.shell.id() as pid_t)]) {
+                // SAFETY: kill takes integers and touches no memory.
+                unsafe { libc::kill(-group, libc::SIGKILL) };
+            }
+            let _ = self.shell.wait();
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
+
+    /// A process may signal the group a child of its own leads, and a job's group in a session a child of its own
+    /// leads, as the daemon ends a terminal's shell and its jobs; never a job's group in its own session, a group in
+    /// a session another process leads, the system's first process's, its own, or every process.
+    #[test]
+    fn a_group_is_reached_only_if_a_child_leads_it_or_the_session_it_is_in() {
+        let me = std::process::id() as pid_t;
+        let terminal = Started::new("sleep 600", true);
+        let beside = Started::new("sleep 600", false);
+        let elsewhere = Started::new("setsid sh -c 'echo $$; exec sleep 600'", false);
+
+        assert!(reaches_group(me, terminal.shell.id() as pid_t), "the session's own group");
+        assert!(reaches_group(me, terminal.ids[0]), "a job in the session a child leads");
+        assert!(reaches_group(me, beside.shell.id() as pid_t), "the group a child leads");
+        assert!(!reaches_group(me, beside.ids[0]), "a job in the test's own session");
+        assert!(!reaches_group(me, elsewhere.ids[1]), "a group in a session a grandchild leads");
+        // SAFETY: getpgid takes an integer and touches no memory.
+        let own = unsafe { libc::getpgid(0) };
+        for group in [1, own] {
+            assert!(!reaches_group(me, group), "group {group}");
+        }
+    }
 
     fn sockaddr(family: c_int, rest: &[u8]) -> Vec<u8> {
         [&(family as u16).to_ne_bytes()[..], rest].concat()
