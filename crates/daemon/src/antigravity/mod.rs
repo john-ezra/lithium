@@ -7,7 +7,7 @@
 mod rpc;
 mod translate;
 
-use crate::agent::{Agent, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
+use crate::agent::{Agent, EndedFuture, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
 use crate::child::Adapter;
 use crate::child::group::Groups;
 use agent_client_protocol_schema::ProtocolVersion;
@@ -594,6 +594,11 @@ async fn apply(steps: Vec<Step>, turn: &mut Turn, items: &mut HashMap<Key, OpenI
 }
 
 impl Agent for AntigravityAgent {
+    fn ended(&self, thread: ThreadId) -> EndedFuture {
+        let groups = self.antigravity.groups.clone();
+        Box::pin(async move { groups.end_all_of(thread).await })
+    }
+
     fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             // Antigravity starts no turn by itself, so the thread never hands it one.

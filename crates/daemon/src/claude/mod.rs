@@ -6,7 +6,7 @@ mod translate;
 
 pub use translate::takes_up;
 
-use crate::agent::{Agent, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
+use crate::agent::{Agent, EndedFuture, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
 use crate::child::Adapter;
 use crate::child::group::Groups;
 use nullcode_protocol::{Answer, ItemId, ThreadId};
@@ -611,6 +611,11 @@ impl Agent for ClaudeAgent {
     /// Claude Code tells of the limits on a claude.ai plan in the turns it runs.
     fn hears_limits(&self) -> bool {
         true
+    }
+
+    fn ended(&self, thread: ThreadId) -> EndedFuture {
+        let groups = self.claude.groups.clone();
+        Box::pin(async move { groups.end_all_of(thread).await })
     }
 
     fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {

@@ -36,8 +36,8 @@ pub enum Start {
 /// Fills `app` with the screen, showing `start`, and folders in `home`, the home directory, from a `~`, telling how old
 /// what it shows is by `now`, which says the time in seconds since the Unix epoch. The screen then follows the
 /// [`DaemonMessage`]s, the [`Disconnected`], and the [`Reconnected`] the app receives, and hands to `send` each message
-/// the user submits, each interrupt, each answer to a request, each thread the user opens, and each thread the user
-/// starts. It follows the threads that come to it by [`DaemonMessage::Opened`], and the list that comes by
+/// the user submits, each interrupt, each answer to a request, and each thread the user opens, starts, or deletes. It
+/// follows the threads that come to it by [`DaemonMessage::Opened`], and the list that comes by
 /// [`DaemonMessage::List`], and asks for neither but on a new connection, which it asks for both again. While the link
 /// is down it sends nothing and keeps nothing to send later: what is typed stays in the box.
 pub fn build(
@@ -183,13 +183,26 @@ pub fn build(
                 }
                 DaemonMessage::List { agents, threads } => {
                     screen.first_agent = agents.first().cloned();
-                    screen.list.replace(threads.clone());
+                    screen.list.replace(app, threads.clone());
                     screen.list_changed(app);
                 }
                 DaemonMessage::Listed { thread } => {
                     screen.list.update(thread.clone());
                     screen.list_changed(app);
                 }
+                DaemonMessage::Unlisted { thread } => {
+                    screen.list.remove(*thread);
+                    screen.list_changed(app);
+                }
+                DaemonMessage::Deleted { thread, ended } => {
+                    match screen.opening.pop_front() {
+                        Some(Opening::Delete(asked)) if asked == *thread => screen.list.deleted(app, asked, *ended),
+                        Some(Opening::Delete(asked)) => screen.list.not_deleted(asked),
+                        _ => {}
+                    }
+                    screen.list_changed(app);
+                }
+                DaemonMessage::Gone { thread } => screen.gone(app, *thread),
             }
         }
     });
@@ -305,6 +318,8 @@ enum Opening {
     Start,
     /// A thread followed before the link dropped, opened again on the new connection to catch up with it.
     Again(ThreadId),
+    /// A thread the user deleted, which the daemon answers by [`DaemonMessage::Deleted`].
+    Delete(ThreadId),
 }
 
 /// Why the daemon will not answer what it was asked on a connection that ended.
@@ -325,6 +340,22 @@ const NEVER_KNOWN: &str = "The link to the daemon dropped before the daemon show
                            and nullcode will not reconnect to see whether it did. It may have arrived, so look before \
                            sending it again.";
 
+/// Why the daemon no longer has a thread it deleted, as the page and what is kept of the thread say.
+const DELETED: &str = "this conversation was deleted";
+
+/// What the list says of a deletion the link never wrote to the daemon.
+const DELETE_NOT_SENT: &str = "Not deleted, as the link to the daemon dropped before it was sent.";
+
+/// What the list says of a deletion written to a connection that dropped before the daemon answered it, which the
+/// daemon may have carried out. The list the next connection brings shows whether it did.
+const DELETE_DROPPED: &str = "The link to the daemon dropped before it answered the deletion, which it may have carried \
+                              out: once the link is back, the list shows whether the thread is still there.";
+
+/// What the list says of a deletion the daemon never answered, once the link will not come back to show whether it
+/// was carried out.
+const DELETE_NEVER_KNOWN: &str = "The link to the daemon dropped before it answered the deletion, and nullcode will not \
+                                  reconnect to see whether it was carried out.";
+
 /// What the page of a new thread says when the link dropped before the daemon answered its start, which it may have
 /// carried out: the daemon makes a thread as it starts it, before its first message is sent.
 const START_DROPPED: &str = "Cannot start the thread: the link to the daemon dropped before it answered. The daemon \
@@ -337,8 +368,8 @@ struct Screen {
     /// Every other thread the screen follows, as the daemon last told it.
     followed: HashMap<ThreadId, Thread>,
     /// The threads the connection follows, the shown thread or those in `followed`, which the daemon has opened on it.
-    /// The daemon takes a message about a thread it does not have as the mark of a broken client, so nothing about a
-    /// thread is sent until the connection follows it.
+    /// Nothing about a thread is sent until the connection follows it, as a daemon that came back on other state may
+    /// have another conversation under the same number.
     following: HashSet<ThreadId>,
     /// The messages handed to the link for each thread that the daemon has yet to show it took, in order. The daemon
     /// says nothing of whose a message is, so one it shows waiting with the same text is taken as the first of them.
@@ -509,7 +540,7 @@ impl Screen {
         if key.kind == KeyEventKind::Release {
             return false;
         }
-        if self.list.view.is_visible() {
+        if self.list.is_shown() {
             return self.list_key(app, key);
         }
         if key.matches("ctrl+t") {
@@ -823,17 +854,15 @@ impl Screen {
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_showing(app, false);
         }
-        self.list.choose_for(self.shown_id());
         self.page.visible(false);
-        self.list.view.visible(true);
         app.blur();
-        self.list.draw(app, self.disconnected.as_ref().map(down_word));
+        self.list.show(app, self.shown_id(), self.disconnected.as_ref().map(down_word));
     }
 
     /// Shows the page, in the list's place if the list shows, with the conversation on it on screen.
     fn reveal(&mut self, app: &App) {
         self.wanted = None;
-        self.list.view.visible(false);
+        self.list.hide();
         self.page.visible(true);
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_showing(app, true);
@@ -858,6 +887,14 @@ impl Screen {
                 self.show_page(app, Shown::New(New { agent, folder, stage: Stage::Typing }));
             }
             Some(Chosen::Back) => self.reveal(app),
+            Some(Chosen::Delete(id)) => {
+                if (self.send)(ClientMessage::Delete { thread: id }) {
+                    self.opening.push_back(Opening::Delete(id));
+                    self.list.deleting(id);
+                } else {
+                    self.list.tell("Not deleted, as the daemon could not be reached.".to_owned());
+                }
+            }
             None => {}
         }
         self.list_changed(app);
@@ -978,7 +1015,19 @@ impl Screen {
             }
             Opening::Thread(_) => {}
             Opening::Again(id) => self.let_go(app, id, shown_reason(app, reason)),
+            Opening::Delete(id) => {
+                self.list.not_deleted(id);
+                self.list.tell(format!("Cannot delete it: {}", shown_reason(app, reason)));
+            }
         }
+        self.list_changed(app);
+    }
+
+    /// Lets go of the thread `id`, which has been deleted, as of any thread the daemon no longer has, once the
+    /// connection no longer follows it.
+    fn gone(&mut self, app: &App, id: ThreadId) {
+        self.following.remove(&id);
+        self.let_go(app, id, DELETED.to_owned());
         self.list_changed(app);
     }
 
@@ -1097,7 +1146,8 @@ impl Screen {
         let unsent = std::mem::take(&mut disconnected.unsent);
         self.disconnected = Some(disconnected);
         self.following.clear();
-        let mut start_unsent = false;
+        self.list.unlist();
+        let (mut start_unsent, mut deletes_unsent) = (false, Vec::new());
         let mut unsent_to: Vec<(ThreadId, Vec<String>)> = Vec::new();
         for message in unsent {
             match message {
@@ -1111,6 +1161,7 @@ impl Screen {
                     }
                 }
                 ClientMessage::Start { .. } => start_unsent = true,
+                ClientMessage::Delete { thread } => deletes_unsent.push(thread),
                 _ => {}
             }
         }
@@ -1125,6 +1176,7 @@ impl Screen {
                 self.hand_back(app, Some(thread), texts, NEVER_KNOWN.to_owned());
             }
         }
+        let mut deletes_dropped = false;
         for asked in std::mem::take(&mut self.opening) {
             match asked {
                 Opening::Start => {
@@ -1132,7 +1184,20 @@ impl Screen {
                 }
                 Opening::Thread(_) => self.refused(app, asked, DROPPED),
                 Opening::Again(_) => {}
+                Opening::Delete(id) if deletes_unsent.contains(&id) => {
+                    self.list.not_deleted(id);
+                    self.list.tell(DELETE_NOT_SENT.to_owned());
+                }
+                // It awaits its answer until the link is back, when the list shows it, or says it will not be.
+                Opening::Delete(_) => deletes_dropped = true,
             }
+        }
+        let retrying = self.disconnected.as_ref().is_some_and(|disconnected| disconnected.retrying);
+        if retrying && deletes_dropped {
+            self.list.tell(DELETE_DROPPED.to_owned());
+        } else if !retrying && self.list.awaits_answers() {
+            self.list.unanswered();
+            self.list.tell(DELETE_NEVER_KNOWN.to_owned());
         }
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_reachable(app, false);
@@ -1144,6 +1209,7 @@ impl Screen {
     /// every thread the screen follows, the one shown first, each to take the place of what the screen holds of it.
     fn reconnect(&mut self, app: &App) {
         self.disconnected = None;
+        // A deletion the connection that ended never answered waits for the list this one brings to show how it ended.
         (self.send)(ClientMessage::List);
         let mut others: Vec<ThreadId> = self.followed.keys().copied().collect();
         others.sort_by_key(|id| id.0);
@@ -1156,7 +1222,7 @@ impl Screen {
 
     /// Redraws what shows the list: the list, if it is shown, and the thread's word of the others that ask.
     fn list_changed(&mut self, app: &App) {
-        if self.list.view.is_visible() {
+        if self.list.is_shown() {
             self.list.draw(app, self.disconnected.as_ref().map(down_word));
         }
         self.refresh(app);
@@ -3147,5 +3213,219 @@ mod tests {
         assert_eq!(rows(&kept)[1], "claude-fable-5-2 · accept edits 5h 12% · 7d 77%", "{kept}");
         assert!(!short.contains("7d 77%") && short.contains("┃ Fix"), "{short}");
         assert!(list.starts_with(" Threads") && !list.contains("7d 77%"), "{list}");
+    }
+
+    /// The thread shown, deleted from this client or another, is let go as any thread the daemon no longer has: its
+    /// page becomes a new thread where it worked and says why, and what was typed for it, and sent to it and not
+    /// shown taken, is kept, which ctrl+r puts in the box.
+    #[test]
+    fn a_thread_deleted_while_it_shows_is_let_go_and_what_was_typed_for_it_is_kept() {
+        let (app, sent) = listing(80, 24, threads());
+        app.type_text("Sent and not shown");
+        app.press("enter");
+        app.type_text("Typed for it");
+        app.proxy().send(DaemonMessage::Gone { thread: THREAD }).unwrap();
+        app.proxy().send(DaemonMessage::Unlisted { thread: THREAD }).unwrap();
+        let gone = settled(&app);
+        app.press("ctrl+r");
+        let taken = settled(&app);
+        app.press("enter");
+
+        assert_eq!(rows(&gone)[0], "new thread · ~/project · test idle", "{gone}");
+        let said = "The daemon no longer has this thread: this conversation was deleted. Enter starts a new thread \
+                    here. Kept: what you had typed for the thread “Earlier question”, in ~/project, which the daemon no \
+                    longer has (this conversation was deleted). ctrl+r puts it in the box.";
+        assert_eq!(under_bar(&gone), said, "{gone}");
+        assert!(!gone.contains("Earlier answer"), "the deleted conversation still shows:\n{gone}");
+        assert!(!gone.contains("│ Typed for it"), "{gone}");
+        assert!(in_order(&taken, &["│ Sent and not shown", "│ Typed for it"]), "{taken}");
+        let send = ClientMessage::Send { thread: THREAD, text: "Sent and not shown".to_owned() };
+        assert_eq!(*sent.borrow(), [send, start(Some("test"), PROJECT)]);
+    }
+
+    /// A thread followed and not shown that is deleted is let go too: what was typed for it is kept, and going back
+    /// to it asks the daemon for it, which no longer has it, rather than show the conversation the screen held.
+    #[test]
+    fn a_thread_followed_and_not_shown_that_is_deleted_is_let_go_and_its_draft_kept() {
+        let (app, sent) = listing(80, 24, threads());
+        app.type_text("Draft for the earlier thread");
+        app.press("ctrl+t");
+        app.press("enter");
+        app.proxy().send(DaemonMessage::Opened { thread: notes(4) }).unwrap();
+        settled(&app);
+        app.proxy().send(DaemonMessage::Gone { thread: THREAD }).unwrap();
+        let gone = settled(&app);
+        app.press("ctrl+t");
+        for _ in 0..2 {
+            app.press("down");
+        }
+        app.press("enter");
+
+        let said = "Kept: what you had typed for the thread “Earlier question”, in ~/project, which the daemon no \
+                    longer has (this conversation was deleted). ctrl+r puts it in the box.";
+        assert!(under_bar(&gone).contains(said), "{gone}");
+        assert!(gone.contains("Write the notes"), "the thread shown changed:\n{gone}");
+        let open = |id| ClientMessage::Open { thread: ThreadId(id) };
+        assert_eq!(*sent.borrow(), [open(4), open(1)]);
+    }
+
+    /// A deletion confirmed in the list is sent to the daemon, whose answer comes in the order asked, so an open asked
+    /// after it is answered as the open it is.
+    #[test]
+    fn a_deletion_confirmed_is_sent_and_answered_in_the_order_asked() {
+        let (app, sent) = listing(80, 24, threads());
+        app.press("ctrl+t");
+        app.press("d");
+        app.advance(ARM_AFTER);
+        app.press("ctrl+y");
+        app.press("down");
+        app.press("enter");
+        app.proxy().send(DaemonMessage::Unlisted { thread: ThreadId(4) }).unwrap();
+        app.proxy().send(DaemonMessage::Deleted { thread: ThreadId(4), ended: true }).unwrap();
+        app.proxy().send(DaemonMessage::Refused { reason: "this daemon has no thread 2".to_owned() }).unwrap();
+        let refused = settled(&app);
+
+        let (delete, open) =
+            (ClientMessage::Delete { thread: ThreadId(4) }, ClientMessage::Open { thread: ThreadId(2) });
+        assert_eq!(*sent.borrow(), [delete, open]);
+        assert!(refused.contains("Cannot open it: this daemon has no thread 2"), "{refused}");
+        assert!(!refused.contains("Write the notes"), "{refused}");
+    }
+
+    /// A deletion ends in words the user can act on however the link fails it: one the link would not take, or
+    /// never wrote, was not carried out and is to be done again; one written that the daemon never answered may have
+    /// been, which the list shows once the link is back, or, if it will not come back, is not known.
+    #[test]
+    fn a_deletion_the_link_fails_says_whether_it_may_have_been_carried_out() {
+        let confirmed = || {
+            let (app, sent) = listing(80, 24, threads());
+            app.press("ctrl+t");
+            app.press("d");
+            app.advance(ARM_AFTER);
+            (app, sent)
+        };
+        let delete = || ClientMessage::Delete { thread: ThreadId(4) };
+        let mut said = Vec::new();
+        let (app, _) = confirmed();
+        link_takes(false);
+        app.press("ctrl+y");
+        link_takes(true);
+        said.push(settled(&app));
+        // As the link says it: first that it is bringing the link back, and only after, if it cannot, that it will
+        // not.
+        for disconnected in [
+            vec![Disconnected { unsent: vec![delete()], ..dropped() }],
+            vec![dropped()],
+            vec![dropped(), dropped(), Disconnected { retrying: false, ..dropped() }],
+        ] {
+            let (app, _) = confirmed();
+            app.press("ctrl+y");
+            for disconnected in disconnected {
+                app.proxy().send(disconnected).unwrap();
+            }
+            said.push(settled(&app));
+        }
+
+        let expected =
+            ["Not deleted, as the daemon could not be reached.", DELETE_NOT_SENT, DELETE_DROPPED, DELETE_NEVER_KNOWN];
+        for (frame, expected) in said.iter().zip(expected) {
+            assert!(rows(frame).join(" ").contains(expected), "expected {expected:?}:\n{frame}");
+        }
+        assert!(!rows(&said[3]).join(" ").contains("once the link is back"), "{}", said[3]);
+    }
+
+    /// What the list says of a deletion the daemon never answered is true at each moment, whatever order the link's
+    /// news comes in. The row waits as deleting, and the notice says the deletion may have been carried out, through
+    /// every connection that closes before the daemon lists its threads, until a list answers it, by showing whether
+    /// the thread is still there, or the link's final word says nothing will. No notice promises the link's return
+    /// once it will not come.
+    #[test]
+    fn a_deletion_never_answered_waits_until_a_list_shows_it_or_the_link_gives_up() {
+        let asked = || {
+            let (app, _) = listing(80, 24, threads());
+            app.press("ctrl+t");
+            app.press("d");
+            app.advance(ARM_AFTER);
+            app.press("ctrl+y");
+            app
+        };
+        let row = |frame: &str| rows(frame).into_iter().find(|row| row.contains("Write the notes")).unwrap_or_default();
+        let said = |frame: &str| rows(frame).join(" ");
+        let list = |without: Option<u64>| DaemonMessage::List {
+            agents: vec!["test".to_owned()],
+            threads: threads().into_iter().filter(|thread| Some(thread.id.0) != without).collect(),
+        };
+        let given_up = || Disconnected { retrying: false, ..dropped() };
+
+        // Connection 1 closes before it answers, connection 2 before it lists, and connection 3 is refused for good.
+        let app = asked();
+        let mut frames = Vec::new();
+        app.proxy().send(dropped()).unwrap();
+        frames.push(settled(&app));
+        app.proxy().send(Reconnected).unwrap();
+        frames.push(settled(&app));
+        app.proxy().send(dropped()).unwrap();
+        frames.push(settled(&app));
+        app.proxy().send(given_up()).unwrap();
+        let ended = settled(&app);
+        let mut answered = Vec::new();
+        for without in [Some(4), None] {
+            let app = asked();
+            app.proxy().send(dropped()).unwrap();
+            app.proxy().send(Reconnected).unwrap();
+            app.proxy().send(list(without)).unwrap();
+            answered.push(settled(&app));
+        }
+        let app = asked();
+        let unsent = Disconnected { unsent: vec![ClientMessage::Delete { thread: ThreadId(4) }], ..dropped() };
+        app.proxy().send(unsent).unwrap();
+        app.proxy().send(given_up()).unwrap();
+        let unsent_ended = settled(&app);
+
+        for (at, frame) in frames.iter().enumerate() {
+            assert!(row(frame).contains("deleting"), "at {at}, the deletion stopped waiting:\n{frame}");
+            assert!(said(frame).contains(DELETE_DROPPED), "at {at}:\n{frame}");
+        }
+        assert!(said(&ended).contains(DELETE_NEVER_KNOWN), "{ended}");
+        assert!(!row(&ended).contains("deleting"), "{ended}");
+        let gone = "dropped before it answered the deletion of “Write the notes”, which the daemon no longer lists.";
+        assert!(said(&answered[0]).contains(gone) && row(&answered[0]).is_empty(), "{}", answered[0]);
+        let there = "dropped before it answered the deletion of “Write the notes”, which the daemon still lists.";
+        assert!(said(&answered[1]).contains(there), "{}", answered[1]);
+        assert!(!row(&answered[1]).contains("deleting"), "{}", answered[1]);
+        assert!(said(&unsent_ended).contains(DELETE_NOT_SENT), "{unsent_ended}");
+        for frame in [&ended, &unsent_ended] {
+            assert!(!said(frame).contains("once the link is back"), "a promise outlived the link:\n{frame}");
+        }
+    }
+
+    /// After the link comes back, the list holds numbers from the connection that ended until the daemon lists its
+    /// threads again, and a daemon back on other state may hold another conversation under one, so nothing is
+    /// deleted by them: a deletion asked for then says why it waits, and once the daemon has listed its threads it
+    /// deletes the thread it listed.
+    #[test]
+    fn nothing_is_deleted_by_a_number_from_before_the_link_came_back_until_the_daemon_lists_its_threads() {
+        let (app, sent) = listing(80, 24, threads());
+        app.press("ctrl+t");
+        app.proxy().send(dropped()).unwrap();
+        app.proxy().send(Reconnected).unwrap();
+        settled(&app);
+        app.press("d");
+        let waiting = settled(&app);
+        app.advance(ARM_AFTER);
+        app.press("ctrl+y");
+        let sent_before = sent.borrow().clone();
+        let elsewhere = vec![summary(4, "/srv/other", "Another store's thread", ThreadState::Idle)];
+        app.proxy().send(DaemonMessage::List { agents: vec!["test".to_owned()], threads: elsewhere }).unwrap();
+        settled(&app);
+        app.press("d");
+        let asked = settled(&app);
+        app.advance(ARM_AFTER);
+        app.press("ctrl+y");
+
+        assert!(waiting.contains("Not deleted, as the daemon had yet to list its threads again."), "{waiting}");
+        assert!(!sent_before.contains(&ClientMessage::Delete { thread: ThreadId(4) }), "{sent_before:?}");
+        assert!(asked.contains("Delete “Another store's thread”?"), "{asked}");
+        assert_eq!(sent.borrow().last(), Some(&ClientMessage::Delete { thread: ThreadId(4) }));
     }
 }

@@ -10,7 +10,7 @@ mod ask;
 mod protocol;
 mod translate;
 
-use crate::agent::{Agent, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
+use crate::agent::{Agent, EndedFuture, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
 use crate::child::Adapter;
 use crate::child::group::Groups;
 use ask::{Asked, Question};
@@ -764,6 +764,11 @@ impl Agent for CodexAgent {
     /// Codex tells of its account's limits in the turns it runs, after each call to the model.
     fn hears_limits(&self) -> bool {
         true
+    }
+
+    fn ended(&self, thread: ThreadId) -> EndedFuture {
+        let groups = self.codex.groups.clone();
+        Box::pin(async move { groups.end_all_of(thread).await })
     }
 
     fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
