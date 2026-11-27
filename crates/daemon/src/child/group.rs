@@ -69,11 +69,18 @@ pub(crate) struct Written {
 #[derive(Clone, Default)]
 pub(crate) struct Groups(Arc<Shared>);
 
-#[derive(Default)]
 struct Shared {
     state: Mutex<State>,
     /// Woken as a group ends.
     ended: Notify,
+    /// How long a group's processes have to end once asked: [`ASKED_TO_END`], or a test's own.
+    asked_to_end: Duration,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self { state: Mutex::default(), ended: Notify::new(), asked_to_end: ASKED_TO_END }
+    }
 }
 
 #[derive(Default)]
@@ -129,6 +136,13 @@ enum Stage {
 }
 
 impl Groups {
+    /// Groups whose processes have `asked_to_end` to end once asked, for a test that waits on what they do then
+    /// rather than on how long they take.
+    #[cfg(test)]
+    pub(crate) fn asked_to_end_within(asked_to_end: Duration) -> Self {
+        Self(Arc::new(Shared { asked_to_end, ..Shared::default() }))
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.0.state.lock().expect("the groups are only ever counted")
     }
@@ -446,15 +460,15 @@ struct Ending {
 }
 
 impl Ending {
-    /// Asks every process in the group to end, waits up to [`ASKED_TO_END`] for them to, and then kills what is left
-    /// until nothing is.
+    /// Asks every process in the group to end, waits up to the groups' time to end once asked for them to, and then
+    /// kills what is left until nothing is.
     async fn run(self) {
         let (groups, leader) = (&self.groups, self.leader);
         let ends = groups.ends(leader);
         for &signal in ends.asking() {
             groups.signal(leader, signal);
         }
-        let asked = Instant::now() + ASKED_TO_END;
+        let asked = Instant::now() + groups.0.asked_to_end;
         while !Groups::emptied(leader, ends) && Instant::now() < asked {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

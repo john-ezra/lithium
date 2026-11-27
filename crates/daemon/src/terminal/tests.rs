@@ -109,6 +109,11 @@ async fn ids(watching: &mut Watching, label: &str) -> Vec<libc::pid_t> {
     line[marked.len()..line.len() - 1].split(' ').map(|id| id.parse().unwrap()).collect()
 }
 
+/// Whether what the terminal's own screen shows holds to `holds`, while it runs.
+fn shows(terminal: &Terminal, holds: impl Fn(&str) -> bool) -> bool {
+    matches!(&terminal.shared.lock().stage, Stage::Running(live) if holds(&live.screen.contents()))
+}
+
 /// Whether the process `pid` is gone, reaped.
 fn gone(pid: libc::pid_t) -> bool {
     // SAFETY: a signal of 0 is never sent; kill touches no memory.
@@ -146,7 +151,12 @@ async fn a_client_that_follows_a_terminal_again_is_shown_it_as_it_stands() {
     watching.until(|shown| shown.lines().any(|line| line == "first.")).await;
 
     drop(following);
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // Once the terminal itself shows what was drawn while no one followed it.
+    let waited = Instant::now();
+    while !shows(&terminal, |shown| shown.starts_with("drawn on the alternate screen.")) {
+        assert!(waited.elapsed() < HUNG, "the terminal never drew what it was to draw while no one followed it");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let (following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
 
@@ -241,35 +251,50 @@ async fn a_terminal_that_cannot_be_waited_on_ends_its_session_before_it_is_said_
     assert_eq!((told.recv_timeout(HUNG), told.recv_timeout(HUNG)), (Ok(true), Ok(false)));
 }
 
-/// A terminal that is dropped ends every process in its shell's session: each is asked, with the hangup a closing
-/// terminal gives, and a job stopped from the terminal is continued to take it, and a shell that ignores the
-/// hangup is killed once its time to end is up. Only then has the terminal ended.
+/// A terminal that is dropped ends every process in its shell's session, each asked with the hangup a closing terminal
+/// gives, and a job stopped from the terminal is continued to take it: the job, which says so as it takes it, ends
+/// then, by itself, and is never killed. Each has half as long as a test waits to end once asked, so that only what the
+/// job says tells how it ended, however slowly it runs.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_dropped_terminal_ends_its_session_a_stopped_job_and_a_shell_that_ignores_the_hangup_too() {
+async fn a_dropped_terminal_continues_a_stopped_job_to_take_the_hangup() {
     let scratch = Scratch::new();
-    // With job control, as an interactive shell has it, the job runs in a process group of its own.
-    let script = "set -m; sleep 600 & job=$!; kill -STOP $job; trap '' HUP; echo \"ids $$ $job.\"; \
-                  while :; do sleep 1; done";
+    // With job control, as an interactive shell has it, the job runs in a process group of its own. It is stopped
+    // only once it heeds the hangup. The shell outlives the hangup until the job has taken it, so that the job's
+    // group is never left without it, which would have the system continue the job instead.
+    let script = "set -m; sh -c 'trap \"echo took > hangup; exit 0\" HUP; : > heeds; while :; do sleep 1; done' & \
+                  job=$!; while [ ! -e heeds ]; do sleep 0.01; done; kill -STOP $job; trap '' HUP; \
+                  echo \"ids $$ $job.\"; while [ ! -e hangup ]; do sleep 0.01; done";
+    let terminals = scratch.terminals(&["-c", script]).asked_to_end_within(HUNG / 2);
+    let terminal = terminals.start(THREAD, &scratch.folder, SIZE, |_| {}).unwrap();
+    let (_following, feed) = terminal.open(SIZE);
+    let mut watching = Watching::new(feed).await;
+    let ids = ids(&mut watching, "ids").await;
+
+    drop(terminal);
+    watching.ended().await;
+
+    let said = std::fs::read_to_string(scratch.folder.join("hangup"));
+    assert_eq!(said.ok().as_deref(), Some("took\n"), "the stopped job ended without taking the hangup");
+    assert!(ids.iter().all(|&id| gone(id)), "the shell or its job is left");
+}
+
+/// A shell that ignores the hangup is killed once its time to end is up, and only then has its terminal ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_that_ignores_the_hangup_is_killed_once_its_time_to_end_is_up() {
+    let scratch = Scratch::new();
+    let script = "trap '' HUP; echo \"ids $$.\"; while :; do sleep 1; done";
     let (tell, told) = told();
     let terminal = scratch.terminals(&["-c", script]).start(THREAD, &scratch.folder, SIZE, tell).unwrap();
     let (_following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
-    let ids = ids(&mut watching, "ids").await;
-    let (shell, job) = (ids[0], ids[1]);
+    let shell = ids(&mut watching, "ids").await[0];
 
     let dropped = Instant::now();
     drop(terminal);
-
-    let job_ended = loop {
-        if gone(job) {
-            break dropped.elapsed();
-        }
-        assert!(dropped.elapsed() < HUNG, "the stopped job was never ended");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
     watching.ended().await;
+
+    // However slowly it all runs, it ends no sooner than this.
     let ended = dropped.elapsed();
-    assert!(job_ended < ASKED_TO_END / 2, "the stopped job took {job_ended:?} to end, as if it were killed");
     assert!(ended >= ASKED_TO_END, "the shell that ignores the hangup ended after {ended:?}, before its time was up");
     assert!(gone(shell), "the shell is left");
     assert_eq!((told.recv_timeout(HUNG), told.recv_timeout(HUNG)), (Ok(true), Ok(false)));

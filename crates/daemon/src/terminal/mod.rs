@@ -76,6 +76,12 @@ impl Terminals {
         Self::running(Shell::Given(argv))
     }
 
+    /// These terminals, whose sessions' processes have `asked_to_end` to end once asked, for a test.
+    #[cfg(test)]
+    fn asked_to_end_within(self, asked_to_end: std::time::Duration) -> Self {
+        Self { groups: Groups::asked_to_end_within(asked_to_end), ..self }
+    }
+
     fn running(shell: Shell) -> Self {
         let next = Arc::new(AtomicU64::new(first_name()));
         Self { groups: Groups::default(), shell, next, relays: Arc::default() }

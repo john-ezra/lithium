@@ -140,23 +140,25 @@ fn a_terminal_runs_in_its_threads_folder_and_outlives_the_client_that_opened_it(
         client.send(ClientMessage::OpenTerminal { thread: thread.id, size: SIZE, following: 1 }).await;
         let mut shown = Shown::new(thread.id);
         shown.until(&mut client, |shown| shown.screens == 1 && shown.running == Some(true)).await;
-        type_in(&mut client, thread.id, "echo \"in $(pwd).\"; sleep 1; echo later.\r").await;
+        // The shell writes on once the test says the client has left, and says when it has.
+        let typed = "echo \"in $(pwd).\"; while [ ! -e go ]; do sleep 0.01; done; echo later.; : > wrote\r";
+        type_in(&mut client, thread.id, typed).await;
         shown.until(&mut client, shows_line(&format!("in {folder}."))).await;
         thread.id
     });
+    std::fs::write(std::path::Path::new(&folder).join("go"), "").unwrap();
+    let waited = std::time::Instant::now();
+    while !std::path::Path::new(&folder).join("wrote").exists() {
+        assert!(waited.elapsed() < HUNG, "the shell wrote nothing once its client had left");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     run.block_on(async {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
         let mut client = Client::join(&path.0).await;
         let opened = client.open(thread).await;
         assert!(opened.terminal, "a thread whose terminal runs says none does");
         client.send(ClientMessage::OpenTerminal { thread, size: SIZE, following: 1 }).await;
         let mut shown = Shown::new(thread);
-        shown.until(&mut client, |shown| shown.screens == 1).await;
-        assert!(
-            shows_line("later.")(&shown),
-            "what the shell wrote while no one followed is gone:\n{}",
-            shown.contents()
-        );
+        shown.until(&mut client, shows_line("later.")).await;
 
         type_in(&mut client, thread, "exit\r").await;
         shown.until(&mut client, |shown| shown.ended && shown.running == Some(false)).await;
@@ -191,8 +193,10 @@ fn a_client_behind_under_focus_reporting_takes_nothing_of_the_terminal_another_d
         behind.until(&mut other, |shown| shows_line("flooded.")(shown)).await;
         assert!(behind.screens > 1, "the client behind was sent every byte, never the terminal as it stands");
         // What reads every byte typed shows any focus report that reaches it.
-        type_in(&mut driver, thread.id, "od -c\r").await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // What is typed once it says so reaches `od` a line at a time, as the shell has given the terminal back its
+        // lines by then.
+        type_in(&mut driver, thread.id, "printf 'reading.\\n'; od -c\r").await;
+        shown.until(&mut driver, shows_line("reading.")).await;
         let report = Bytes::from(&b"\x1b[O\x1b[I"[..]);
         other.send(ClientMessage::TerminalInput { thread: thread.id, bytes: report, reply: true }).await;
         other
@@ -456,7 +460,7 @@ impl Spawned {
         loop {
             match UnixStream::connect(&path.0) {
                 Ok(stream) => break (spawned, Connection::new(stream)),
-                Err(_) if started.elapsed() < Duration::from_secs(10) => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) if started.elapsed() < HUNG => std::thread::sleep(Duration::from_millis(5)),
                 Err(error) => panic!("the daemon did not listen: {error}"),
             }
         }
@@ -663,12 +667,10 @@ fn nothing_typed_into_a_terminal_or_written_by_it_reaches_the_daemons_log() {
 
 /// A daemon started with signals ignored and blocked, as `nohup` ignores the hangup and a service manager may ignore or
 /// block others, gives none of that to a terminal's shell, which starts with every signal at its default and none
-/// blocked, as a terminal emulator starts it. So the hangup reaches what the shell runs as the terminal ends, and a
-/// job that ends at the hangup ends at once, with no wait for the daemon to kill it.
+/// blocked, as a terminal emulator starts it. So what the shell runs takes each of those signals, as it says once sent
+/// it, and the hangup reaches it as the terminal ends; and on Linux the system says none is ignored or blocked.
 #[test]
 fn a_shell_starts_with_every_signal_at_its_default_however_the_daemon_was_started() {
-    /// How long the daemon gives what is in a terminal to end at the hangup before it kills it.
-    const ASKED_TO_END: Duration = Duration::from_secs(2);
     let path = SocketPath::new();
     let folder = folder(&path);
     let (_daemon, mut client) = Spawned::start_as(&path, |command| {
@@ -704,7 +706,7 @@ fn a_shell_starts_with_every_signal_at_its_default_however_the_daemon_was_starte
         let runs = || std::fs::read_to_string(format!("/proc/{job}/comm")).is_ok_and(|name| name == "sleep\n");
         let started = std::time::Instant::now();
         while !runs() {
-            assert!(started.elapsed() < Duration::from_secs(30), "the job never ran sleep");
+            assert!(started.elapsed() < HUNG, "the job never ran sleep");
             std::thread::sleep(Duration::from_millis(5));
         }
         let status = std::fs::read_to_string(format!("/proc/{job}/status")).unwrap();
@@ -713,7 +715,16 @@ fn a_shell_starts_with_every_signal_at_its_default_however_the_daemon_was_starte
         (mask("SigIgn:"), mask("SigBlk:"))
     };
 
-    let asked = std::time::Instant::now();
+    // A shell of its own cannot take a signal it was started ignoring, nor one blocked until it unblocks it.
+    let sending = r#"sh -c 'for s in HUP INT QUIT USR1; do trap "echo took $s." $s; kill -$s $$; done; echo sent.'"#;
+    let typed = Bytes::from(format!("{sending}\r").as_bytes());
+    client.send(&ClientMessage::TerminalInput { thread, bytes: typed, reply: false });
+    client.until(&mut shown, shows_line("sent."));
+    let untaken: Vec<&str> = ["HUP", "INT", "QUIT", "USR1"]
+        .into_iter()
+        .filter(|signal| !shows_line(&format!("took {signal}."))(&shown[0]))
+        .collect();
+
     client.send(&ClientMessage::Delete { thread });
     let ended = loop {
         match client.next() {
@@ -722,10 +733,9 @@ fn a_shell_starts_with_every_signal_at_its_default_however_the_daemon_was_starte
             None => panic!("the daemon closed the connection"),
         }
     };
-    let took = asked.elapsed();
 
     #[cfg(target_os = "linux")]
     assert_eq!(masks, (Some("0000000000000000".to_owned()), Some("0000000000000000".to_owned())), "ignored, blocked");
+    assert_eq!(untaken, Vec::<&str>::new(), "signals the shell's programs could not take:\n{}", shown[0].contents());
     assert!(ended, "the deletion says something in the terminal may still run");
-    assert!(took < ASKED_TO_END, "the terminal's job ended only as it was killed, {took:?} after it was asked to");
 }
