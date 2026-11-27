@@ -835,7 +835,7 @@ fn a_message_back_in_the_box_whose_first_sending_arrives_after_all_is_never_sent
             frame.contains("│ Held, then refused") && frame.contains("could not keep it") && says(frame, "idle")
         });
         if changed {
-            // The box shows its start, where what comes back is.
+            interface.app.press("home");
             interface.app.type_text("Also: ");
         }
         relay.runtime.block_on(held.release());

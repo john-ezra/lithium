@@ -170,7 +170,7 @@ pub fn build(
                     if let ThreadEvent::Replied { reply: Reply::Wrote(words), .. } = event
                         && screen.message.text() == *words
                     {
-                        screen.message.set_text("");
+                        screen.empty_box();
                     }
                     screen.refresh(app);
                 }
@@ -233,10 +233,9 @@ pub fn build(
     });
     message.on_change({
         let screen = screen.clone();
-        move |cx, _| screen.borrow().refresh(cx.app())
+        move |cx, _| screen.borrow_mut().typed(cx.app())
     });
     message.on_submit({
-        let message = message.clone();
         move |cx, text| {
             let mut screen = screen.borrow_mut();
             let screen = &mut *screen;
@@ -261,7 +260,7 @@ pub fn build(
             };
             match sent {
                 Ok(()) => {
-                    message.set_text("");
+                    screen.empty_box();
                     screen.notes.clear();
                 }
                 Err(error) => screen.note(format!("Not sent, as the system gave nothing to name it by: {error}.")),
@@ -325,6 +324,7 @@ impl Starting {
 /// sending of it may still reach the daemon, so it keeps its name until then, wherever its text is.
 struct Submitted {
     send_id: SendId,
+    /// Read from a box, which gives back exactly what it gave, so that put back in one it is still this text.
     text: String,
     way: Way,
     /// Whether a connection that ended may have written it whole, so that the daemon may have taken it.
@@ -932,7 +932,7 @@ impl Screen {
         let explained = !notes.is_empty() || back.into_iter().any(|submitted| matches!(submitted.way, Way::Back(_)));
         self.message.set_text(text);
         if explained {
-            self.message.perform(EditorAction::BufferHome);
+            self.type_after_back();
         }
         self.notes = notes;
         self.reveal(app);
@@ -1216,11 +1216,11 @@ impl Screen {
     }
 
     /// Sends what the box of the thread `id` holds: each message back in it as it came back, by its own name, as the
-    /// message it is, in the order first sent, and what else it holds as a new message, after them. Or why the system
-    /// gave nothing to name a new message by, when nothing is sent.
+    /// message it is, in the order first sent, and what else it holds as a new message, after them, without the line
+    /// breaks the box lays around it. Or why the system gave nothing to name a new message by, when nothing is sent.
     fn submit(&mut self, id: ThreadId) -> io::Result<()> {
         let rest = self.split_box(Some(id));
-        let rest = rest.trim_start_matches('\n');
+        let rest = rest.trim_matches('\n');
         let new = match rest.trim().is_empty() {
             true => None,
             false => Some((SendId::new()?, rest.to_owned())),
@@ -1256,18 +1256,45 @@ impl Screen {
     }
 
     /// Fills the box of the thread `id`, or of the page shown if none, with the messages back in it, in the order first
-    /// sent, then `texts`, then `rest`, each on lines of its own, and shows its start.
+    /// sent, each on lines of its own and the last with a line after it, then `texts`, then `rest`, each on lines of
+    /// its own, and puts its cursor after the messages back in it.
     fn fill_box(&mut self, id: Option<ThreadId>, texts: Vec<String>, rest: &str) {
         let back = id.and_then(|id| self.submitted.get(&id)).into_iter().flatten();
-        let back = back.filter(|submitted| matches!(submitted.way, Way::Back(_))).map(|back| back.text.clone());
-        let text = above(back.chain(texts).collect(), rest);
+        let back = back.filter(|submitted| matches!(submitted.way, Way::Back(_)));
+        let mut text: String = back.map(|back| format!("{}\n", back.text)).collect();
+        text.push_str(&above(texts, rest));
         match id {
             Some(id) if self.shown_id() != Some(id) => self.drafts.entry(id).or_default().text = text,
             _ => {
                 self.message.set_text(text);
-                self.message.perform(EditorAction::BufferHome);
+                self.type_after_back();
             }
         }
+    }
+
+    /// Puts the cursor of the box shown at the start of what it holds below the messages back in it, where what is
+    /// typed is new text.
+    fn type_after_back(&mut self) {
+        let text = self.message.text();
+        let rest = self.split_box(self.shown_id());
+        let row = text[..text.len() - rest.len()].matches('\n').count();
+        // The box moves its cursor only by display cells, which tabs and wide characters make a count of their own;
+        // its buffer moves it by line. Failing, the cursor stays at the end of the box, below them too.
+        self.message.buffer().set_cursor(u32::try_from(row).unwrap_or(u32::MAX), 0).ok();
+    }
+
+    /// Empties the box shown, whose text has gone as something else: each message that was back in it is from then on
+    /// what the user typed.
+    fn empty_box(&mut self) {
+        self.message.set_text("");
+        self.split_box(self.shown_id());
+    }
+
+    /// Takes what the box shown holds as the user has made it: each message back in it that it no longer holds as it
+    /// came back is from then on what the user typed.
+    fn typed(&mut self, app: &App) {
+        self.split_box(self.shown_id());
+        self.refresh(app);
     }
 
     /// What the box of the thread `id`, or of the page shown if none, holds.
@@ -1344,7 +1371,7 @@ impl Screen {
                 self.body.clear();
                 let (agent, folder) = (Some(thread.agent.clone()), thread.folder.clone());
                 self.shown = Shown::New(New { agent, folder, stage: Stage::Typing });
-                self.message.set_text("");
+                self.empty_box();
                 self.notes =
                     vec![format!("The daemon no longer has this thread: {why}. Enter starts a new thread here.")];
                 thread
@@ -2306,6 +2333,115 @@ mod tests {
         for frame in [&caught_up, &ended] {
             assert_eq!(frame.matches("Not kept").count(), 1, "{frame}");
             assert!(!frame.contains("may have arrived") && !frame.contains("It may"), "{frame}");
+        }
+    }
+
+    /// A message back in the box that leaves it, deleted by hand or sent as the words of a reply, is no longer said to
+    /// be there: should its first sending arrive after all, the page says what the box holds is the user's.
+    #[test]
+    fn a_message_back_in_the_box_that_leaves_it_is_no_longer_said_to_be_there() {
+        let said = "Not taken, as the daemon could not keep it: File too large (os error 27). It is in the box.";
+        for replied in [false, true] {
+            let (app, sent) = questioned(80, 30, vec![library()]);
+            app.type_text("Not kept");
+            app.press("enter");
+            let ClientMessage::Send { send_id, .. } = sent.borrow()[0] else { panic!("{:?}", sent.borrow()) };
+            let reason = "File too large (os error 27)".to_owned();
+            app.proxy().send(DaemonMessage::NotKept { thread: THREAD, send_id, reason }).unwrap();
+            let back = settled(&app);
+            if replied {
+                for key in ["shift+tab", "ctrl+y"] {
+                    app.press(key);
+                }
+                let Some(ClientMessage::Reply { reply, .. }) = sent.borrow().last().cloned() else {
+                    panic!("{:?}", sent.borrow())
+                };
+                app.proxy().send(event(ThreadEvent::Replied { item: ItemId(3), reply })).unwrap();
+            } else {
+                for key in ["super+a", "backspace"] {
+                    app.press(key);
+                }
+            }
+            let gone = settled(&app);
+            let waiting =
+                ThreadEvent::MessageWaiting { item: ItemId(4), text: "Not kept".to_owned(), send_id: Some(send_id) };
+            app.proxy().send(event(waiting)).unwrap();
+            let arrived = settled(&app);
+
+            let at = format!("replied: {replied}");
+            assert!(rows(&back).join(" ").contains(said), "{at}\n{back}");
+            assert!(!gone.contains("│ Not kept"), "{at}\n{gone}");
+            assert!(!rows(&gone).join(" ").contains("It is in the box"), "{at}\n{gone}");
+            assert!(rows(&arrived).join(" ").contains(DELIVERED_AS_FIRST_SENT), "{at}\n{arrived}");
+        }
+    }
+
+    /// Once a message is back in the box, what is typed is new text, after it, and Enter sends the message again by its
+    /// own name and what was typed as a message of its own, whatever the message ends in: spaces, typed as a message,
+    /// or a line break, typed as a new thread's first message.
+    #[test]
+    fn what_is_typed_once_a_message_is_back_in_the_box_is_new_text_after_it() {
+        for first in [false, true] {
+            let (app, sent, thread) = match first {
+                false => {
+                    let (app, sent) = screen();
+                    app.type_text("Ends in spaces  ");
+                    app.press("enter");
+                    (app, sent, THREAD)
+                }
+                true => {
+                    let (app, sent) = new_thread(Some("test"), PROJECT);
+                    app.type_text("Ends in a line break");
+                    app.press("shift+enter");
+                    app.press("enter");
+                    let ClientMessage::Start { send_id, .. } = sent.borrow()[0] else { panic!("{:?}", sent.borrow()) };
+                    let thread = Thread { started_by: Some(send_id), ..Thread::new(ThreadId(7), "test", PROJECT) };
+                    app.proxy().send(DaemonMessage::Opened { thread }).unwrap();
+                    settled(&app);
+                    (app, sent, ThreadId(7))
+                }
+            };
+            let typed = sent.borrow().last().cloned().unwrap();
+            let ClientMessage::Send { send_id, ref text, .. } = typed else { panic!("{:?}", sent.borrow()) };
+            let ends = if first { "Ends in a line break\n" } else { "Ends in spaces  " };
+            assert_eq!(text, ends);
+            let reason = "File too large (os error 27)".to_owned();
+            app.proxy().send(DaemonMessage::NotKept { thread, send_id, reason }).unwrap();
+            settled(&app);
+            let before = sent.borrow().len();
+            app.type_text("New");
+            let typed_after = settled(&app);
+            app.press("enter");
+
+            let at = format!("first: {first}");
+            assert!(rows(&typed_after).join(" ").contains("It is in the box"), "{at}\n{typed_after}");
+            assert!(in_order(&typed_after, &["│ Ends in", "│ New"]), "{at}\n{typed_after}");
+            let again = sent.borrow()[before..].to_vec();
+            assert!(
+                again.first() == Some(&typed),
+                "the message back in the box was not sent again as itself: {again:?}"
+            );
+            assert_eq!(unnamed(&again[1..]), [message(thread, "New")], "{at}");
+        }
+    }
+
+    /// The box gives back exactly the text it gave, of every kind it holds, so that a message put back in it, whose
+    /// text was read from a box, is known there as itself and goes on being the message it was. A carriage return set
+    /// into it comes back as a line break, and is never in what a box gives.
+    #[test]
+    fn the_box_gives_back_exactly_the_text_it_gave() {
+        let app = TestApp::new(40, 10);
+        let message = Textarea::new(app.app());
+        let exact = ["a\tb", "界 e\u{0301} 🙂", "trailing  ", "line\n", "\n\n", "", "a\x07b"];
+        for text in exact {
+            message.set_text(text);
+            assert_eq!(message.text(), text);
+        }
+        for (set, held) in [("a\rb", "a\nb"), ("a\r\nb", "a\nb")] {
+            message.set_text(set);
+            assert_eq!(message.text(), held);
+            message.set_text(held);
+            assert_eq!(message.text(), held);
         }
     }
 
