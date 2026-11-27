@@ -279,6 +279,53 @@ async fn the_change_of_a_file_too_long_to_show_is_listed_and_not_shown() {
     assert_eq!(diff.cut, []);
 }
 
+/// The change of a file that would be longer than the daemon sends of one, 256 KiB, as sent, is not shown, though the
+/// file is shorter than that: each line added gains a `+`, and each byte that is not UTF-8 is sent as three.
+#[tokio::test]
+async fn the_change_of_a_file_too_long_to_send_is_not_shown_though_the_file_is_short() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    let mut client = Client::join(&path.0).await;
+    let thread = start(&mut client, &project, None).await;
+    let unreadable = [[0xff; 50].as_slice(), b"\n"].concat().repeat(2000);
+    std::fs::write(project.join("README.md"), &unreadable).unwrap();
+    std::fs::write(project.join("lines.txt"), "x\n".repeat(100_000)).unwrap();
+    assert!(unreadable.len() < 256 * 1024 && 2 * 100_000 < 256 * 1024);
+
+    let diff = diff(&mut client, thread.id).await.unwrap();
+
+    let expected = [
+        file("README.md", Change::Modified, Some((2000, 1)), Contents::TooLarge),
+        file("lines.txt", Change::Untracked, Some((100_000, 0)), Contents::TooLarge),
+    ];
+    assert_eq!(diff.files, expected);
+    assert_eq!(diff.cut, []);
+}
+
+/// Each file Git does not track that is binary is read only as far as tells it is, and that is counted in what the
+/// daemon reads of a diff, 4 MiB, past which no more is read.
+#[tokio::test]
+async fn binary_files_are_read_only_as_far_as_tells_they_are_and_that_counts() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    let mut client = Client::join(&path.0).await;
+    let thread = start(&mut client, &project, None).await;
+    std::fs::create_dir(project.join("pictures")).unwrap();
+    for number in 0..600 {
+        std::fs::write(project.join(format!("pictures/{number:03}.bin")), [0; 8192]).unwrap();
+    }
+
+    let diff = diff(&mut client, thread.id).await.unwrap();
+
+    assert_eq!(diff.cut, [Cut::Long { bytes: 4 * 1024 * 1024, every_file: true }]);
+    let binary = diff.files.iter().take_while(|file| file.contents == Contents::Binary).count();
+    assert_eq!(binary, 4 * 1024 * 1024 / 8000, "as many files were read as 4 MiB holds of 8,000 bytes");
+    assert!(diff.files[binary..].iter().all(|file| file.contents == Contents::Unread));
+    assert_eq!(diff.files.len(), 600);
+}
+
 /// A diff longer than the daemon reads, 4 MiB, still lists every file Git tracks that changed, with Git's count of its
 /// lines, but shows the contents of only those it reached, and says so; and no file Git does not track is read past
 /// it.
@@ -300,16 +347,20 @@ async fn a_diff_longer_than_the_daemon_reads_lists_every_file_and_says_it_was_cu
         std::fs::write(project.join(format!("file-{number:02}.txt")), &after).unwrap();
     }
     std::fs::write(project.join("untracked.txt"), "new\n").unwrap();
+    std::fs::write(project.join("untracked.bin"), [0, 1, 2]).unwrap();
+    std::fs::write(project.join("untracked-empty.txt"), "").unwrap();
 
     let diff = diff(&mut client, thread.id).await.unwrap();
 
     assert_eq!(diff.cut, [Cut::Long { bytes: 4 * 1024 * 1024, every_file: true }]);
-    assert_eq!(diff.files.len(), 31);
+    assert_eq!(diff.files.len(), 33);
     assert!(diff.files.iter().take(30).all(|file| file.lines == Some(Lines { added: 4000, removed: 4000 })));
     let shown = diff.files.iter().take_while(|file| matches!(file.contents, Contents::Hunks(_))).count();
     assert!((10..30).contains(&shown), "{shown} files were shown");
     assert!(diff.files[shown..].iter().all(|file| file.contents == Contents::Unread));
-    assert_eq!(diff.files[30], file("untracked.txt", Change::Untracked, None, Contents::Unread));
+    let untracked: Vec<_> = diff.files[30..].iter().map(|file| (file.path.as_str(), &file.contents)).collect();
+    let unread = &Contents::Unread;
+    assert_eq!(untracked, [("untracked-empty.txt", unread), ("untracked.bin", unread), ("untracked.txt", unread)]);
 }
 
 /// No more than 1,000 files Git does not track are listed, and the diff says so.

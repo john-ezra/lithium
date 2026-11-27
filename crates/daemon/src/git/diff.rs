@@ -21,14 +21,18 @@
 //! - Of the files Git does not track, Git only lists those it does not ignore. The daemon reads each itself, reached
 //!   from the top it holds through folders alone, never a link, and only if it is a file: a link is shown by where it
 //!   points, as Git shows one, and a repository within, which Git names as a folder, is not read.
+//! - It is bounded, in time, in what is read, and in what is sent. Git is ended once it has printed [`LONGEST`] or
+//!   [`DIFF_LIMIT`] has passed. Of the files Git does not track, the daemon lists no more than [`MOST_UNTRACKED`] and
+//!   reads no more than is left of [`LONGEST`], each read counted before it is made, as [`read_file`] makes them: no
+//!   more of one than [`LONGEST_FILE`], and of a binary one no more than tells it is. Of what it sends, no change of
+//!   one file is longer than [`LONGEST_FILE`], and all of them together no longer than [`LONGEST`], as [`sent`] holds
+//!   them.
 //!
-//! What the holding leaves possible: the path Git names as the top may name another folder by the moment the daemon
-//! opens it, as one moved into its place; the diff is then of that folder, all of it read in it, or refused if it is
-//! not the top of a repository. And a file Git listed may change, or another be moved to its path, before the daemon
-//! reads it, as any file may while it is read; what is read is then what is at that path below the top, never anything
-//! outside it, and it may be a file Git ignores.
-//! - It is bounded: Git is ended once it has printed [`LONGEST`] or [`DIFF_LIMIT`] has passed, and the daemon reads no
-//!   more of what Git does not track than is left of [`LONGEST`], nor more than [`MOST_UNTRACKED`] of those files.
+//! What the holding of the top leaves possible: the path Git names as the top may name another folder by the moment
+//! the daemon opens it, as one moved into its place; the diff is then of that folder, all of it read in it, or refused
+//! if it is not the top of a repository. And a file Git listed may change, or another be moved to its path, before the
+//! daemon reads it, as any file may while it is read; what is read is then what is at that path below the top, never
+//! anything outside it, and it may be a file Git ignores.
 
 use super::{Bounds, Deadline, Git, Printed, Purpose, refused};
 use nullcode_protocol::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
@@ -43,13 +47,14 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
 
-/// The most of a diff the daemon reads, of what Git prints of the files it tracks and of the files it does not track
-/// together, and so the most a diff holds: far more than anyone reads through, and little enough to send and to show
-/// at once.
+/// Of one diff, the most the daemon reads of what changed, what Git prints of the files it tracks and what it reads
+/// itself of the files Git does not track together, and the most of the changes of its files it sends: far more than
+/// anyone reads through, and little enough to send and to show at once.
 const LONGEST: usize = 4 * 1024 * 1024;
 
-/// The longest change of one file the daemon shows, about five thousand lines of code: past that a change is not
-/// read in a terminal, and it would leave little of [`LONGEST`] to the rest.
+/// Of one file, the most the daemon reads of it, of one Git does not track, and the most of its change it sends: about
+/// five thousand lines of code, past which a change is not read in a terminal, and it would leave little of
+/// [`LONGEST`] to the rest.
 const LONGEST_FILE: usize = 256 * 1024;
 
 /// The most files Git does not track that a diff lists, as many as anyone looks through, where a folder of what a
@@ -97,8 +102,9 @@ impl Git {
         let left = if tracked.cut { 0 } else { LONGEST - tracked.stdout.len() };
         let (untracked, reached) = self.untracked_files(top, paths, left, deadline).await;
         files.extend(untracked);
+        let (files, long) = sent(files);
         let mut cut = Vec::new();
-        if tracked.cut || reached == Reached::Long {
+        if tracked.cut || reached == Reached::Long || long {
             cut.push(Cut::Long { bytes: LONGEST as u64, every_file });
         }
         if more {
@@ -143,6 +149,26 @@ impl Git {
             Err(_) => (each(&named, Contents::Unread), Reached::Late),
         }
     }
+}
+
+/// `files` as the daemon sends them: each change no longer than [`LONGEST_FILE`], or else too large to show, and all of
+/// them together no longer than [`LONGEST`], each past that unread; and whether that cut them.
+fn sent(mut files: Vec<FileDiff>) -> (Vec<FileDiff>, bool) {
+    let mut left = LONGEST;
+    let mut cut = false;
+    for file in &mut files {
+        let Contents::Hunks(hunks) = &file.contents else { continue };
+        let length = hunks.len();
+        if length > LONGEST_FILE {
+            file.contents = Contents::TooLarge;
+        } else if cut || length > left {
+            cut = true;
+            file.contents = Contents::Unread;
+        } else {
+            left -= length;
+        }
+    }
+    (files, cut)
 }
 
 /// How far a reading of the files Git does not track reached.
@@ -416,7 +442,8 @@ struct Tracked<'a> {
 
 /// The files Git tracks that `printed` says differ, as [`diff_args`] has it print them, and whether every one is
 /// listed, which it is once Git has printed the NUL that comes before the patches. If `cut`, Git was ended before it
-/// printed all, so a file whose patch it had not finished is shown as [`Contents::Unread`], as is each after it.
+/// printed all, so a file is shown only if Git went on to the patch of a later one: the last whose patch it began, and
+/// each after it, are [`Contents::Unread`].
 fn tracked_files(printed: &[u8], cut: bool) -> (Vec<FileDiff>, bool) {
     let mut fields = Fields { printed, at: 0 };
     let mut files: Vec<Tracked> = Vec::new();
@@ -458,30 +485,19 @@ fn tracked_files(printed: &[u8], cut: bool) -> (Vec<FileDiff>, bool) {
         _ => (&[][..], !cut),
     };
 
-    let sections = sections(patch);
-    let last = sections.len().checked_sub(1);
-    let mut unfinished = None;
     let mut at = 0;
-    for (number, section) in sections.into_iter().enumerate() {
+    for section in sections(patch) {
         let header = section.split(|byte| *byte == b'\n').next().unwrap_or_default();
         let Some(found) = files[at..].iter().position(|file| file.header == header) else { continue };
         at += found;
         files[at].sections.push(section);
-        if cut && Some(number) == last {
-            unfinished = Some(at);
-        }
     }
-    let reached = match (cut, unfinished) {
-        (false, _) => files.len(),
-        (true, Some(unfinished)) => unfinished,
-        // Ended before any patch, or within the first's header.
-        (true, None) => files.iter().rposition(|file| !file.sections.is_empty()).map_or(0, |last| last + 1),
+    let reached = match cut {
+        false => files.len(),
+        true => files.iter().rposition(|file| !file.sections.is_empty()).unwrap_or(0),
     };
     let files = files.into_iter().enumerate().map(|(number, file)| {
-        let length: usize = file.sections.iter().map(|section| section.len()).sum();
-        let contents = if length > LONGEST_FILE {
-            Contents::TooLarge
-        } else if number >= reached {
+        let contents = if number >= reached {
             Contents::Unread
         } else if file.lines.is_none() {
             Contents::Binary
@@ -576,7 +592,8 @@ fn quoted(prefix: &[u8], path: &[u8]) -> Vec<u8> {
 /// Each file Git does not track at `paths`, from the top of the repository, held as `top`, as a file added, reading
 /// no more of them than `left`, and whether that cut what was read. A file that is gone, or is no longer a file or a
 /// link, is left out.
-fn read_untracked(top: &OwnedFd, paths: Vec<Vec<u8>>, mut left: usize) -> (Vec<FileDiff>, bool) {
+fn read_untracked(top: &OwnedFd, paths: Vec<Vec<u8>>, left: usize) -> (Vec<FileDiff>, bool) {
+    let mut allowance = Allowance(left);
     let mut long = false;
     let mut files = Vec::new();
     for path in paths {
@@ -590,23 +607,17 @@ fn read_untracked(top: &OwnedFd, paths: Vec<Vec<u8>>, mut left: usize) -> (Vec<F
             continue;
         }
         let read = match find(top, &path) {
-            Ok(Found::File(file)) => read_file(file, left),
-            Ok(Found::Link(to)) => Ok(Held::Text(to)),
+            Ok(Found::File(file)) => read_file(file, &mut allowance),
+            Ok(Found::Link(to)) => Ok(if allowance.spend(to.len()) { Held::Text(to) } else { Held::Over }),
             Ok(Found::Other) => continue,
             Err(error) if gone(&error) => continue,
             Err(error) => Err(error),
         };
         let file = match read {
-            Ok(Held::Text(text)) => match added_hunks(&text) {
-                (hunks, _) if hunks.len() > left => {
-                    long = true;
-                    untracked(None, Contents::Unread)
-                }
-                (hunks, added) => {
-                    left -= hunks.len();
-                    untracked(Some(Lines { added, removed: 0 }), Contents::Hunks(hunks))
-                }
-            },
+            Ok(Held::Text(text)) => {
+                let (hunks, added) = added_hunks(&text);
+                untracked(Some(Lines { added, removed: 0 }), Contents::Hunks(hunks))
+            }
             Ok(Held::Binary) => untracked(None, Contents::Binary),
             Ok(Held::TooLarge) => untracked(None, Contents::TooLarge),
             Ok(Held::Over) => {
@@ -625,29 +636,49 @@ enum Held {
     /// Its text; or a link's, where it points.
     Text(Vec<u8>),
     Binary,
-    /// Longer than [`LONGEST_FILE`].
+    /// Longer than [`LONGEST_FILE`] as it was opened.
     TooLarge,
-    /// Longer than is `left` of a diff.
+    /// Longer than is left of what the daemon reads of a diff.
     Over,
 }
 
-/// What `file` holds, reading no more of it than [`LONGEST_FILE`] nor than is `left`.
-fn read_file(file: File, left: usize) -> io::Result<Held> {
-    if file.metadata()?.len() > LONGEST_FILE as u64 {
+/// What is left of [`LONGEST`] for the daemon to read of the files Git does not track.
+struct Allowance(usize);
+
+impl Allowance {
+    /// Whether `bytes` more may be read, which are then counted as read.
+    fn spend(&mut self, bytes: usize) -> bool {
+        let spent = bytes <= self.0;
+        if spent {
+            self.0 -= bytes;
+        }
+        spent
+    }
+}
+
+/// What `file` holds, as long as it was when it was opened, if that is no longer than [`LONGEST_FILE`]: read only as
+/// far as [`SNIFFED`] first, which tells if it is binary, and then, if not, the rest, each read only if `allowance`
+/// holds it.
+fn read_file(file: File, allowance: &mut Allowance) -> io::Result<Held> {
+    let length = file.metadata()?.len();
+    if length > LONGEST_FILE as u64 {
         return Ok(Held::TooLarge);
     }
-    let most = LONGEST_FILE.min(left);
-    let mut text = Vec::new();
-    file.take(most as u64 + 1).read_to_end(&mut text)?;
-    Ok(if text[..text.len().min(SNIFFED)].contains(&0) {
-        Held::Binary
-    } else if text.len() > LONGEST_FILE {
-        Held::TooLarge
-    } else if text.len() > most {
-        Held::Over
-    } else {
-        Held::Text(text)
-    })
+    let length = length as usize;
+    let sniffed = length.min(SNIFFED);
+    let mut text = Vec::with_capacity(length);
+    if !allowance.spend(sniffed) {
+        return Ok(Held::Over);
+    }
+    (&file).take(sniffed as u64).read_to_end(&mut text)?;
+    if text.contains(&0) {
+        return Ok(Held::Binary);
+    }
+    if !allowance.spend(length - sniffed) {
+        return Ok(Held::Over);
+    }
+    (&file).take((length - sniffed) as u64).read_to_end(&mut text)?;
+    Ok(Held::Text(text))
 }
 
 /// The hunk of a file added that holds `text`, as Git writes it, and how many lines it adds.
@@ -927,6 +958,19 @@ mod tests {
         assert!(!every_file);
         let listed: Vec<_> = files.iter().map(|file| (file.path.as_str(), &file.contents, file.lines)).collect();
         assert_eq!(listed, [("m.txt", &Contents::Unread, None)]);
+    }
+
+    /// Git ended within the line that heads the second half of the patch of a file that became another kind has the
+    /// file unread, not shown by its first half as though whole.
+    #[test]
+    fn a_file_whose_second_half_git_was_ended_in_the_head_of_is_unread() {
+        let second = PRINTED.windows(10).rposition(|window| window == b"diff --git").unwrap();
+
+        for within in [second + 4, second + 15] {
+            let (files, _) = tracked_files(&PRINTED[..within], true);
+            assert!(matches!(files[0].contents, Contents::Hunks(_)));
+            assert_eq!(files[1].contents, Contents::Unread, "ended at {within}");
+        }
     }
 
     /// A name is written as Git writes it at the head of a patch with `core.quotePath` off, so that it is found there.
