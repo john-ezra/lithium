@@ -105,8 +105,8 @@ const DELETES: &str = "Null Code removes its record from disk, for good. The pro
                        keeps one, is left alone.";
 
 /// What the list says where the question of a deletion cannot show whole at the terminal's size, short so that it
-/// fits a narrow one as well as it can.
-const TOO_SMALL: &str = "Terminal too small to ask about deleting.";
+/// fits a narrow one as well as it can, and of the past, so that it stays true once the terminal grows.
+const TOO_SMALL: &str = "Not deleted, as the terminal was too small to ask.";
 
 /// The keys while a deletion asks to be confirmed, once the confirming key acts.
 const CONFIRM_KEYS: &[&str] = &["ctrl+y delete", "any other key keeps it"];
