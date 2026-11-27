@@ -389,3 +389,43 @@ async fn a_terminal_whose_session_may_not_have_emptied_says_so_as_it_ends() {
     assert_eq!(handed.last(), Some(&TerminalEvent::Ended { outlived: true }), "{} events", handed.len());
     assert_eq!(terminal.ended(), Some(true));
 }
+
+/// Ending a thread's terminals, as deleting the thread does, returns once each terminal's relay has returned and
+/// closed the terminal, not as soon as every process in its session has ended; and says that they are not known to
+/// have ended if a relay has not returned by the time ending a group may take.
+#[tokio::test(flavor = "multi_thread")]
+async fn ending_a_threads_terminals_waits_for_each_relay_to_close_the_terminal_as_long_as_ending_a_group_may() {
+    for released in [true, false] {
+        let scratch = Scratch::new();
+        let terminals = scratch.terminals(&["-c", "exit 0"]);
+        let (holding, held) = mpsc::channel();
+        let (release, releases) = mpsc::channel::<()>();
+        // The relay is told the terminal has ended once its session has, and closes the terminal after.
+        let told = move |running: bool| {
+            if !running {
+                holding.send(()).unwrap();
+                let _ = releases.recv();
+            }
+        };
+        drop(terminals.start(THREAD, &scratch.folder, SIZE, told).unwrap());
+        let started = Instant::now();
+        let ending = tokio::spawn({
+            let terminals = terminals.clone();
+            async move { terminals.end_all_of(THREAD).await }
+        });
+
+        held.recv_timeout(HUNG).expect("the terminal's session never ended");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!ending.is_finished(), "the ending returned with the relay held");
+        if released {
+            drop(release);
+            let ended = tokio::time::timeout(HUNG, ending).await.expect("the ending never returned").unwrap();
+            assert!(ended, "a relay that returned was not known to have");
+        } else {
+            let ended = tokio::time::timeout(HUNG, ending).await.expect("the ending never returned").unwrap();
+            assert!(!ended, "a relay held past the bound was taken to have returned");
+            assert!(started.elapsed() < crate::child::group::ENDED_WITHIN + Duration::from_secs(1));
+            drop(release);
+        }
+    }
+}

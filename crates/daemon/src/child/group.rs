@@ -40,6 +40,9 @@ pub(crate) const ASKED_TO_END: Duration = Duration::from_secs(2);
 /// outlives being killed, which only a process the system cannot stop does.
 const KILLED_WITHIN: Duration = Duration::from_secs(2);
 
+/// The longest the daemon takes to end a group, asking it and then killing it, before it gives up on what is left.
+pub(crate) const ENDED_WITHIN: Duration = ASKED_TO_END.saturating_add(KILLED_WITHIN);
+
 /// The most a pipe holds unread, of any a program can make without the system's leave: all a group wrote that is
 /// still to be read once it has ended fits in it, and whatever more there is, something still running wrote.
 const PIPE_HOLDS: usize = 1 << 20;

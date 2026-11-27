@@ -24,10 +24,11 @@ mod shell;
 
 pub(crate) use shell::Shell;
 
-use crate::child::group::Groups;
+use crate::child::group::{ENDED_WITHIN, Groups};
 use nullcode_protocol::{Bytes, TerminalEvent, TerminalId, TerminalSize, ThreadId};
 use pty::{Ready, Wake};
 use screen::Screen;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -35,6 +36,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{broadcast, oneshot};
 
 /// The most a terminal's programs' output is read in one go before it is handed on: enough that a burst of output
@@ -56,6 +58,9 @@ pub struct Terminals {
     shell: Shell,
     /// The name the next terminal started is given.
     next: Arc<AtomicU64>,
+    /// Each thread's terminals whose relays may not have returned, each closed once its relay has, and with it the
+    /// terminal's last descriptors.
+    relays: Arc<Mutex<HashMap<ThreadId, Vec<oneshot::Receiver<()>>>>>,
 }
 
 impl Terminals {
@@ -72,7 +77,8 @@ impl Terminals {
     }
 
     fn running(shell: Shell) -> Self {
-        Self { groups: Groups::default(), shell, next: Arc::new(AtomicU64::new(first_name())) }
+        let next = Arc::new(AtomicU64::new(first_name()));
+        Self { groups: Groups::default(), shell, next, relays: Arc::default() }
     }
 
     /// Starts no more terminals, and ends every one running, and every process in its session. It returns once each
@@ -86,10 +92,21 @@ impl Terminals {
         self.groups.kill_all();
     }
 
-    /// Ends every terminal `thread` has had that has yet to end, and returns once each has, with whether every
-    /// process in their sessions is known to have ended, as [`Groups::end_all_of`] says.
+    /// Ends every terminal `thread` has had that has yet to end, and returns once each has, and its relay has
+    /// returned, closing the terminal; with whether every process in their sessions is known to have ended, as
+    /// [`Groups::end_all_of`] says, and every relay to have returned, which each is given only as long as ending a
+    /// group may take.
     pub(crate) async fn end_all_of(&self, thread: ThreadId) -> bool {
-        self.groups.end_all_of(thread).await
+        let within = tokio::time::Instant::now() + ENDED_WITHIN;
+        let emptied = self.groups.end_all_of(thread).await;
+        let relays = self.relays.lock().expect("the relays are consistent").remove(&thread).unwrap_or_default();
+        let returned = async {
+            for relay in relays {
+                let _ = relay.await;
+            }
+        };
+        let returned = tokio::time::timeout_at(within, returned).await.is_ok();
+        emptied && returned
     }
 
     /// Starts a terminal of `thread` of `size` whose shell runs in `folder`. It tells `told` that it runs, with
@@ -146,9 +163,19 @@ impl Terminals {
         // How the shell exited is the user's to see, in the terminal, and no one else's.
         tokio::spawn(async move { ending.close(!groups.session_ended_when(child, asked).await) });
         let relaying = shared.clone();
-        let relayed = std::thread::Builder::new()
-            .name("nullcoded-terminal".to_owned())
-            .spawn(move || relay(&relaying, pty.master, &wake, told, wait));
+        let (returned, returns) = oneshot::channel::<()>();
+        {
+            let mut relays = self.relays.lock().expect("the relays are consistent");
+            let of_thread = relays.entry(thread).or_default();
+            of_thread.retain_mut(|relay| relay.try_recv() == Err(TryRecvError::Empty));
+            of_thread.push(returns);
+        }
+        let relayed = std::thread::Builder::new().name("nullcoded-terminal".to_owned()).spawn(move || {
+            relay(&relaying, pty.master, &wake, told, wait);
+            // Closed only once the master and the wake's pipe, the terminal's last descriptors, have.
+            drop(wake);
+            drop(returned);
+        });
         if let Err(error) = relayed {
             shared.lock().ends = None;
             return Err(error);
