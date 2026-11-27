@@ -23,6 +23,7 @@ use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The most of a diff the daemon reads, of what Git prints of the files it tracks and of the files it does not track
@@ -68,14 +69,19 @@ impl Git {
         let (paths, more) = reader.untracked(&top).await?;
         let listed = paths.len() as u64;
         let left = if tracked.cut { 0 } else { LONGEST - tracked.stdout.len() };
-        let reading = tokio::task::spawn_blocking(move || read_untracked(&top, paths, left));
+        let late = || {
+            let limit = DIFF_LIMIT.as_secs();
+            format!("the daemon could not read the files Git does not track within {limit} seconds")
+        };
+        let place = Arc::clone(&self.reading_files).acquire_owned();
+        let Ok(place) = tokio::time::timeout_at(reader.deadline.at, place).await else { return Err(late()) };
+        let place = place.expect("the places are never closed");
+        let reading = detached(place, move || read_untracked(&top, paths, left))
+            .map_err(|error| format!("the daemon cannot read the files Git does not track: {error}"))?;
         let (untracked, long) = match tokio::time::timeout_at(reader.deadline.at, reading).await {
             Ok(Ok(read)) => read,
             Ok(Err(_)) => return Err("the daemon failed in reading the files Git does not track".to_owned()),
-            Err(_) => {
-                let limit = DIFF_LIMIT.as_secs();
-                return Err(format!("the daemon could not read the files Git does not track within {limit} seconds"));
-            }
+            Err(_) => return Err(late()),
         };
         files.extend(untracked);
         let mut cut = Vec::new();
@@ -87,6 +93,23 @@ impl Git {
         }
         Ok(Diff { since, files, cut })
     }
+}
+
+/// Runs `work` on a thread of its own, holding `place` until it ends, and gives what it returns. The thread is not
+/// the runtime's, so work that does not end, as a read of a filesystem that does not answer, neither keeps a stopping
+/// daemon from exiting, as the runtime waits for its own threads, nor takes one of them; `place` bounds how many such
+/// threads there are.
+fn detached<T: Send + 'static>(
+    place: tokio::sync::OwnedSemaphorePermit,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<tokio::sync::oneshot::Receiver<T>> {
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    // Unnamed, as naming a thread writes to its file in `/proc`.
+    std::thread::Builder::new().spawn(move || {
+        let _place = place;
+        let _ = answer.send(work());
+    })?;
+    Ok(answered)
 }
 
 /// What reads one diff, of the repository `folder` is in, with every `git` it runs ended at `deadline`.
@@ -587,6 +610,36 @@ mod tests {
         @@ -1 +0,0 @@\n-x\n\
         diff --git a/t.txt b/t.txt\nnew file mode 120000\nindex 0000000..1de5659\n--- /dev/null\n+++ b/t.txt\n\
         @@ -0,0 +1 @@\n+target\n\\ No newline at end of file\n";
+
+    /// A reading that does not end, as one of a filesystem that does not answer, holds its place until it ends, and
+    /// holds neither a runtime that is shutting down, as the daemon's does as it stops, nor any of its threads.
+    #[test]
+    fn a_reading_that_does_not_end_holds_its_place_and_not_a_runtime_that_stops() {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let places = Arc::new(tokio::sync::Semaphore::new(1));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let held = runtime.block_on(async {
+            let place = Arc::clone(&places).acquire_owned().await.unwrap();
+            let _answer = detached(place, move || released.recv()).unwrap();
+            let another = Arc::clone(&places).acquire_owned();
+            tokio::time::timeout(Duration::from_millis(100), another).await.is_err()
+        });
+        let (stopped, stopping) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(runtime);
+            stopped.send(()).unwrap();
+        });
+        let stopped_at_once = stopping.recv_timeout(Duration::from_secs(2)).is_ok();
+        release.send(()).unwrap();
+        let given_back = (0..200).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            places.available_permits() == 1
+        });
+
+        assert!(held, "another took the place of a reading that had not ended");
+        assert!(stopped_at_once, "the runtime waited, as it stopped, for a reading that had not ended");
+        assert!(given_back, "the place was not given back once the reading ended");
+    }
 
     #[test]
     fn a_file_that_became_another_kind_shows_both_halves_of_its_patch() {

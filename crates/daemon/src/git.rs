@@ -141,6 +141,9 @@ pub struct Git {
     starts: Arc<watch::Sender<usize>>,
     /// Held by each read of where a folder stands while it runs.
     reading: Arc<tokio::sync::Semaphore>,
+    /// Held by each reading of the files Git does not track for a diff until it ends, which may be long after the diff
+    /// gave up on it, for a filesystem that does not answer.
+    reading_files: Arc<tokio::sync::Semaphore>,
 }
 
 impl Default for Git {
@@ -152,6 +155,7 @@ impl Default for Git {
             undoing: Groups::default(),
             starts: Arc::default(),
             reading: Arc::new(tokio::sync::Semaphore::new(READS_AT_ONCE)),
+            reading_files: Arc::new(tokio::sync::Semaphore::new(READS_AT_ONCE)),
         }
     }
 }
