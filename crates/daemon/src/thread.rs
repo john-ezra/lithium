@@ -1891,10 +1891,12 @@ mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let (list, mut listed) = broadcast::channel(16);
-        let record = Record::open(store.create("test", "/", None).unwrap(), list);
+        let record = Record::open(store.create("test", "/", None, SendId::new().unwrap()).unwrap(), list);
         while listed.try_recv().is_ok() {}
 
-        let told = listed_as_the_thread_is_heard(&record, listed, || record.wait("Hello".to_owned()));
+        let told = listed_as_the_thread_is_heard(&record, listed, || {
+            assert!(record.wait("Hello".to_owned(), SendId::new().unwrap()));
+        });
 
         let Ok(ListChange::Listed(summary)) = told else { panic!("the list had not been told: {told:?}") };
         assert_eq!((summary.title.as_str(), summary.state), ("Hello", ThreadState::Working));
@@ -1906,7 +1908,7 @@ mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let (list, mut listed) = broadcast::channel(16);
-        let record = Record::open(store.create("test", "/", None).unwrap(), list);
+        let record = Record::open(store.create("test", "/", None, SendId::new().unwrap()).unwrap(), list);
         while listed.try_recv().is_ok() {}
 
         let told = listed_as_the_thread_is_heard(&record, listed, || record.delete(&store).unwrap());
