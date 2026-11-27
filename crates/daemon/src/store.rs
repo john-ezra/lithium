@@ -780,18 +780,32 @@ pub(crate) mod tests {
     use std::sync::atomic::AtomicU32;
     use std::time::Duration;
 
+    /// The most a path inside a [`TestDirectory`] may add to its own, so that a socket may be bound at it: the state
+    /// directory's `threads/` and a thread's file among it.
+    const LONGEST_INSIDE: usize = 32;
+
+    /// The longest a test directory's own path may be, so that a socket at any path inside it fits: macOS allows a
+    /// socket's path 104 bytes with the zero that ends it, and Linux 108.
+    const LONGEST_DIRECTORY: usize = 104 - 1 - LONGEST_INSIDE;
+
     /// A test's state directory, `0`, which is left for the store to make, inside a directory of the test's own that
     /// goes, with all it holds, once the test is done, so that whatever the test keeps [beside](Self::beside) the
     /// state goes with it. Both are named with every link resolved, as the system and Git name them, so that a test's
-    /// paths compare with theirs where the temporary directory is reached through a link, as macOS's is.
+    /// paths compare with theirs where the temporary directory is reached through a link, as macOS's is. The test's
+    /// own is in the temporary directory or, where a socket's path in it could be too long for the system, in `/tmp`,
+    /// so that a socket may be bound at any path of up to [`LONGEST_INSIDE`] bytes in it, whatever `TMPDIR` is.
     pub(crate) struct TestDirectory(pub PathBuf, PathBuf);
 
     impl TestDirectory {
         pub(crate) fn new() -> Self {
             static NEXT: AtomicU32 = AtomicU32::new(0);
             let name = format!("nullcoded-store-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-            let temporary = std::fs::canonicalize(std::env::temp_dir()).expect("the temporary directory is there");
-            let own = temporary.join(name);
+            let resolved =
+                |directory: &Path| std::fs::canonicalize(directory).expect("the temporary directory is there");
+            let mut own = resolved(&std::env::temp_dir()).join(&name);
+            if own.as_os_str().len() > LONGEST_DIRECTORY {
+                own = resolved(Path::new("/tmp")).join(name);
+            }
             std::fs::create_dir(&own).unwrap();
             Self(own.join("state"), own)
         }

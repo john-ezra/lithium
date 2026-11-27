@@ -19,18 +19,23 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 /// daemon may send nothing, and a refused start's every `git` among it.
 pub const HUNG: Duration = Duration::from_secs(120);
 
+/// The longest a socket's path may be: macOS allows 104 bytes with the zero that ends it, and Linux 108.
+const LONGEST_SOCKET: usize = 104 - 1;
+
 /// A socket path in a directory of its own, removed with the directory when dropped.
 pub struct SocketPath(pub PathBuf);
 
 impl SocketPath {
+    /// One in the temporary directory or, where the path there would be too long for the system, in `/tmp`.
     pub fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let directory = std::env::temp_dir().join(format!(
-            "nullcoded-test-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        Self(directory.join("nullcoded.sock"))
+        let own = format!("nullcoded-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let path = std::env::temp_dir().join(&own).join("nullcoded.sock");
+        if path.as_os_str().len() <= LONGEST_SOCKET {
+            Self(path)
+        } else {
+            Self(Path::new("/tmp").join(own).join("nullcoded.sock"))
+        }
     }
 
     /// The daemon's state directory, beside the socket.
