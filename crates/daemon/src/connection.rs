@@ -460,6 +460,9 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use nullcode_protocol::TerminalSize;
 
+    /// Longer than anything a test waits on takes, however loaded the machine, and short of hanging the run.
+    const HUNG: Duration = Duration::from_secs(30);
+
     /// What a connection fails with goes to the daemon's log, which holds no conversation content, so it says what
     /// kind of line could not be read and where, never what the line held.
     #[tokio::test]
@@ -529,39 +532,43 @@ mod tests {
         }
     }
 
-    /// A client that stops taking what is written to it, while the daemon holds for it what its terminal's shell
-    /// wrote as it exited, is let go once it has taken nothing for the time given, with a reason that says only that;
-    /// and then nothing holds anything of the terminal for it: no following, no feed, and so no screen or output, and
-    /// the outbox and the messages in it went with the connection.
+    /// A client that stops taking what is written to it, while its terminal's programs write on, is let go once it has
+    /// taken nothing for the time given, with a reason that says only that; and once the terminal has ended, nothing
+    /// holds anything of it for the client: no following, no feed, and so no last screen, and the outbox and the
+    /// messages in it went with the connection.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_client_that_takes_nothing_written_to_it_is_let_go_with_everything_held_for_it() {
         let directory = TestDirectory::new();
-        let (daemon, thread) = terminal_running(&directory, "read line; printf '%s\\n' MARK-7Q; exit 0").await;
-        // Less room than any message of the terminal takes, so that the daemon holds the mark once the client stops.
-        let (client, served) = tokio::io::duplex(64);
+        let stop = directory.0.join("stop");
+        let script = format!("read line; while [ ! -e '{}' ]; do echo written; done; exit 0", stop.display());
+        let (daemon, thread) = terminal_running(&directory, &script).await;
+        // The socket takes all that is written before the client stops, and the shell writes nothing until then, so
+        // the time given can run out only once the client has stopped, however slow it was before.
+        let (client, served) = tokio::net::UnixStream::pair().unwrap();
         let serving = tokio::spawn({
             let daemon = daemon.clone();
             async move { exchange(served, &daemon, Duration::from_millis(300)).await }
         });
-        let (reader, mut writer) = tokio::io::split(client);
+        let (reader, mut writer) = client.into_split();
         let mut lines = BufReader::new(reader).lines();
 
         lines.next_line().await.unwrap().unwrap();
         writer.write_all(&opening(thread, TerminalSize { cols: 80, rows: 24 })).await.unwrap();
         while !matches!(of_terminal(&lines.next_line().await.unwrap().unwrap()), Some(TerminalEvent::Screen { .. })) {}
         writer.write_all(&enter(thread)).await.unwrap();
-        let ended = tokio::time::timeout(Duration::from_secs(10), serving).await;
+        let ended = tokio::time::timeout(HUNG, serving).await;
 
         let error = ended.expect("the client was never let go").unwrap().expect_err("the connection ended well");
         assert_eq!((error.kind(), error.to_string()), (io::ErrorKind::TimedOut, STALLED.to_owned()));
+        std::fs::write(&stop, "").unwrap();
         let mut held = None;
-        for _ in 0..1000 {
-            held = daemon.terminal_held(thread);
-            if held == Some((true, 0)) {
-                break;
+        let _ = tokio::time::timeout(HUNG, async {
+            while held != Some((true, 0)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                held = daemon.terminal_held(thread);
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        })
+        .await;
         assert_eq!(held, Some((true, 0)), "whether the terminal ended, and what holds it");
         drop(lines);
     }
@@ -584,8 +591,11 @@ mod tests {
     }
 
     /// A client that takes whatever waits for it each time it reads, with a pause between that is shorter than the
-    /// time given, is never let go, though a line takes it far longer than that to take; it is sent all of it.
-    #[tokio::test(flavor = "multi_thread")]
+    /// time given, is never let go, though a line takes it far longer than that to take; it is sent all of it. The
+    /// clock moves only when nothing is left to do but wait, and then only to the next pause's end, so each pause is
+    /// exactly as long as it says however loaded the machine, and the writer, woken by the room each read makes,
+    /// writes again within a pause of it.
+    #[tokio::test(start_paused = true)]
     async fn a_client_that_takes_all_that_waits_whenever_it_reads_is_never_let_go() {
         let (mut writer, client, line, held) = socket(Duration::from_secs(1));
         let length = line.len();
