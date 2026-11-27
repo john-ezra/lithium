@@ -57,7 +57,8 @@ pub enum Change {
     TypeChanged,
     /// Its merge is unfinished, with conflicts to resolve.
     Unmerged,
-    /// Git does not track it, and does not ignore it.
+    /// Git does not track it, and does not ignore it. Should Git have tracked it at the commit, its change takes away
+    /// what it held then and adds what it holds now.
     Untracked,
 }
 

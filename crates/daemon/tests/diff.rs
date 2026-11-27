@@ -162,6 +162,28 @@ async fn a_diff_holds_what_is_committed_changed_and_new_since_the_thread_started
     assert_eq!(diff, expected);
 }
 
+/// A file Git tracked at the commit and no longer does, kept on the disk, is one file Git does not track, whose change
+/// takes away what it held at the commit and adds what it holds now, though Git tells it as deleted and lists it as
+/// one it does not track.
+#[tokio::test]
+async fn a_file_taken_out_of_the_index_and_kept_is_one_file_whose_change_is_told_against_the_commit() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    std::fs::write(project.join("notes.txt"), "first\nsecond\n").unwrap();
+    git(&project, &["add", "."]);
+    git(&project, &["commit", "--quiet", "--message", "Notes"]);
+    let mut client = Client::join(&path.0).await;
+    let thread = start(&mut client, &project, None).await;
+    git(&project, &["rm", "--quiet", "--cached", "notes.txt"]);
+    std::fs::write(project.join("notes.txt"), "first\nchanged\n").unwrap();
+
+    let diff = diff(&mut client, thread.id).await.unwrap();
+
+    let both = "@@ -1,2 +0,0 @@\n-first\n-second\n@@ -0,0 +1,2 @@\n+first\n+changed\n";
+    assert_eq!(diff.files, [file("notes.txt", Change::Untracked, Some((2, 2)), hunks(both))]);
+}
+
 /// A thread's starting commit is kept with it, so that a daemon started again tells what changed from the same
 /// commit, though the folder has moved on since; and for a thread in a worktree the daemon made, it is the commit the
 /// worktree was made at.

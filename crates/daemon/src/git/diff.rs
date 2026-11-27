@@ -36,7 +36,7 @@
 
 use super::{Bounds, Deadline, Git, Printed, Purpose, refused};
 use nullcode_protocol::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read};
@@ -96,13 +96,12 @@ impl Git {
             let tracked = reader.tracked(&commit).await?;
             (since, tracked, reader.untracked().await?)
         };
-        let (mut files, every_file) = tracked_files(&tracked.stdout, tracked.cut);
+        let (files, every_file) = tracked_files(&tracked.stdout, tracked.cut);
         let Listed { top, paths, more } = listed;
         let listed = paths.len() as u64;
         let left = if tracked.cut { 0 } else { LONGEST - tracked.stdout.len() };
         let (untracked, reached) = self.untracked_files(top, paths, left, deadline).await;
-        files.extend(untracked);
-        let (files, long) = sent(files);
+        let (files, long) = sent(one_per_path(files, untracked));
         let mut cut = Vec::new();
         if tracked.cut || reached == Reached::Long || long {
             cut.push(Cut::Long { bytes: LONGEST as u64, every_file });
@@ -126,7 +125,7 @@ impl Git {
         paths: Vec<Vec<u8>>,
         left: usize,
         deadline: Deadline,
-    ) -> (Vec<FileDiff>, Reached) {
+    ) -> (Vec<Named>, Reached) {
         if paths.is_empty() {
             return (Vec::new(), Reached::All);
         }
@@ -171,6 +170,48 @@ fn sent(mut files: Vec<FileDiff>) -> (Vec<FileDiff>, bool) {
     (files, cut)
 }
 
+/// The files of a diff, one for each path, the files Git tracks first: a file Git tracked at the commit and does not
+/// now, kept on the disk, which Git tells as deleted and lists as one it does not track, is one file it does not
+/// track, whose change takes away what the file held at the commit and adds what it holds now.
+fn one_per_path(tracked: Vec<Named>, untracked: Vec<Named>) -> Vec<FileDiff> {
+    let listed: HashSet<&[u8]> = untracked.iter().map(|named| &named.path[..]).collect();
+    let mut deleted = HashMap::new();
+    let mut files = Vec::new();
+    for Named { path, file } in tracked {
+        if file.change == Change::Deleted && listed.contains(&path[..]) {
+            deleted.insert(path, file);
+        } else {
+            files.push(file);
+        }
+    }
+    for Named { path, file } in untracked {
+        files.push(match deleted.remove(&path) {
+            Some(was) => untracked_since(was, file),
+            None => file,
+        });
+    }
+    files
+}
+
+/// `now`, a file Git does not track, as the change from the file Git tracked at the commit and tells as deleted,
+/// `was`: what it held then taken away and what it holds now added, as Git shows a file that became another kind; or
+/// as much of that as shows, binary, unread, or what else keeps either from showing.
+fn untracked_since(was: FileDiff, now: FileDiff) -> FileDiff {
+    let lines = was.lines.zip(now.lines).map(|(was, now)| Lines { added: now.added, removed: was.removed });
+    let contents = match (was.contents, now.contents) {
+        (Contents::Hunks(was), Contents::Hunks(now)) => Contents::Hunks(was + &now),
+        (Contents::Hunks(_), now) => now,
+        (was, _) => was,
+    };
+    FileDiff { lines, contents, ..now }
+}
+
+/// A file of a diff, and its path as Git has it, by which it is told from another whatever bytes the path holds.
+struct Named {
+    path: Vec<u8>,
+    file: FileDiff,
+}
+
 /// How far a reading of the files Git does not track reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Reached {
@@ -184,20 +225,16 @@ enum Reached {
 
 /// Each file Git does not track at `paths` as a file added, with `contents`, but a repository within, which shows as
 /// one.
-fn each(paths: &[Vec<u8>], contents: Contents) -> Vec<FileDiff> {
+fn each(paths: &[Vec<u8>], contents: Contents) -> Vec<Named> {
     let contents = |path: &[u8]| if path.ends_with(b"/") { Contents::Repository } else { contents.clone() };
     paths.iter().map(|path| untracked_file(path, None, contents(path))).collect()
 }
 
 /// The file Git does not track at `path`, as a file added with `lines` and `contents`.
-fn untracked_file(path: &[u8], lines: Option<Lines>, contents: Contents) -> FileDiff {
-    FileDiff {
-        path: String::from_utf8_lossy(path).into_owned(),
-        from: None,
-        change: Change::Untracked,
-        lines,
-        contents,
-    }
+fn untracked_file(path: &[u8], lines: Option<Lines>, contents: Contents) -> Named {
+    let shown = String::from_utf8_lossy(path).into_owned();
+    let file = FileDiff { path: shown, from: None, change: Change::Untracked, lines, contents };
+    Named { path: path.to_vec(), file }
 }
 
 /// Runs `work` on a thread of its own, holding `place` until it ends, and gives what it returns. The thread is not
@@ -444,7 +481,7 @@ struct Tracked<'a> {
 /// listed, which it is once Git has printed the NUL that comes before the patches. If `cut`, Git was ended before it
 /// printed all, so a file is shown only if Git went on to the patch of a later one: the last whose patch it began, and
 /// each after it, are [`Contents::Unread`].
-fn tracked_files(printed: &[u8], cut: bool) -> (Vec<FileDiff>, bool) {
+fn tracked_files(printed: &[u8], cut: bool) -> (Vec<Named>, bool) {
     let mut fields = Fields { printed, at: 0 };
     let mut files: Vec<Tracked> = Vec::new();
     while printed.get(fields.at) == Some(&b':') {
@@ -505,7 +542,14 @@ fn tracked_files(printed: &[u8], cut: bool) -> (Vec<FileDiff>, bool) {
             Contents::Hunks(file.sections.iter().map(|section| hunks(section)).collect())
         };
         let text = |path: &[u8]| String::from_utf8_lossy(path).into_owned();
-        FileDiff { path: text(file.path), from: file.from.map(text), change: file.change, lines: file.lines, contents }
+        let shown = FileDiff {
+            path: text(file.path),
+            from: file.from.map(text),
+            change: file.change,
+            lines: file.lines,
+            contents,
+        };
+        Named { path: file.path.to_vec(), file: shown }
     });
     (files.collect(), every_file)
 }
@@ -592,7 +636,7 @@ fn quoted(prefix: &[u8], path: &[u8]) -> Vec<u8> {
 /// Each file Git does not track at `paths`, from the top of the repository, held as `top`, as a file added, reading
 /// no more of them than `left`, and whether that cut what was read. A file that is gone, or is no longer a file or a
 /// link, is left out.
-fn read_untracked(top: &OwnedFd, paths: Vec<Vec<u8>>, left: usize) -> (Vec<FileDiff>, bool) {
+fn read_untracked(top: &OwnedFd, paths: Vec<Vec<u8>>, left: usize) -> (Vec<Named>, bool) {
     let mut allowance = Allowance(left);
     let mut long = false;
     let mut files = Vec::new();
@@ -772,6 +816,11 @@ mod tests {
     use crate::git::READS_AT_ONCE;
     use crate::store::tests::TestDirectory;
 
+    /// `named`, the files of a diff as they are read, as they are shown, with whether they were cut.
+    fn shown((named, cut): (Vec<Named>, bool)) -> (Vec<FileDiff>, bool) {
+        (named.into_iter().map(|named| named.file).collect(), cut)
+    }
+
     /// Runs `git` in `folder` with `args`, reading no one's settings, as a test sets up a repository. It must succeed.
     fn run_git(folder: &Path, args: &[&str]) {
         let mut command = std::process::Command::new("git");
@@ -813,7 +862,7 @@ mod tests {
         std::fs::write(top.join("another.txt"), "put in its place\n").unwrap();
         run_git(&top, &["init", "--quiet"]);
         let listed = reader.untracked().await.unwrap();
-        let (files, _) = read_untracked(&listed.top, listed.paths, LONGEST);
+        let (files, _) = shown(read_untracked(&listed.top, listed.paths, LONGEST));
 
         let read: Vec<_> = files.iter().map(|file| (file.path.as_str(), &file.contents)).collect();
         assert_eq!(read, [("new.txt", &Contents::Hunks("@@ -0,0 +1 @@\n+listed\n".to_owned()))]);
@@ -934,7 +983,7 @@ mod tests {
 
     #[test]
     fn a_file_that_became_another_kind_shows_both_halves_of_its_patch() {
-        let (files, every_file) = tracked_files(PRINTED, false);
+        let (files, every_file) = shown(tracked_files(PRINTED, false));
 
         assert!(every_file);
         assert_eq!(files[0].contents, Contents::Hunks("@@ -1 +1 @@\n-base\n+mine\n".to_owned()));
@@ -947,14 +996,14 @@ mod tests {
     #[test]
     fn a_diff_git_was_ended_in_shows_only_what_git_finished() {
         let within_patch = PRINTED.len() - 10;
-        let (files, every_file) = tracked_files(&PRINTED[..within_patch], true);
+        let (files, every_file) = shown(tracked_files(&PRINTED[..within_patch], true));
         assert!(every_file);
         let contents: Vec<_> = files.iter().map(|file| matches!(file.contents, Contents::Hunks(_))).collect();
         assert_eq!(contents, [true, false]);
         assert_eq!(files[1].contents, Contents::Unread);
 
         let within_list = PRINTED.iter().position(|byte| *byte == b'T').unwrap();
-        let (files, every_file) = tracked_files(&PRINTED[..within_list], true);
+        let (files, every_file) = shown(tracked_files(&PRINTED[..within_list], true));
         assert!(!every_file);
         let listed: Vec<_> = files.iter().map(|file| (file.path.as_str(), &file.contents, file.lines)).collect();
         assert_eq!(listed, [("m.txt", &Contents::Unread, None)]);
@@ -967,7 +1016,7 @@ mod tests {
         let second = PRINTED.windows(10).rposition(|window| window == b"diff --git").unwrap();
 
         for within in [second + 4, second + 15] {
-            let (files, _) = tracked_files(&PRINTED[..within], true);
+            let (files, _) = shown(tracked_files(&PRINTED[..within], true));
             assert!(matches!(files[0].contents, Contents::Hunks(_)));
             assert_eq!(files[1].contents, Contents::Unread, "ended at {within}");
         }
