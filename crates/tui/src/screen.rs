@@ -20,7 +20,7 @@ use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::Duration;
@@ -124,6 +124,7 @@ pub fn build(
         settings,
         limits,
         session_said: RefCell::default(),
+        session_room: Cell::new(false),
         now: Box::new(now),
         message_box,
         message: message.clone(),
@@ -405,6 +406,8 @@ struct Screen {
     limits: Text,
     /// What the session row was last given to say.
     session_said: RefCell<SessionSaid>,
+    /// Whether the page, as last laid out, has room for the session row, whether it says anything or not.
+    session_room: Cell<bool>,
     /// The time, in seconds since the Unix epoch.
     now: Box<dyn Fn() -> u64>,
     /// Whose lower border names the keys that work now, but for those that answer a request.
@@ -681,11 +684,11 @@ impl Screen {
         Some((left, right.map(|form| form.0.clone()).unwrap_or_default()))
     }
 
-    /// Has the session row say again what it says of the limits, as time has aged it, if the row shows and what it
-    /// would say has changed: the rest of the page is left as it is, unless the row comes to say something where it
-    /// said nothing, or the other way round, which changes the rows the page shares out.
+    /// Has the session row say again what it says of the limits, as time has aged it, if the page has room for the
+    /// row and what it would say has changed: the rest of the page is left as it is, unless the row comes to say
+    /// something where it said nothing, or the other way round, which changes the rows the page shares out.
     fn age(&self, app: &App) {
-        if self.list.view.is_visible() {
+        if self.list.view.is_visible() || !self.session_room.get() {
             return;
         }
         let width = usize::from(app.size().0);
@@ -694,10 +697,10 @@ impl Screen {
         if said == before {
             return;
         }
-        if says_anything(&said) != says_anything(&before) {
-            self.refresh(app);
-        } else if self.session.is_visible() {
+        if says_anything(&said) == says_anything(&before) {
             self.say_session(app, width);
+        } else {
+            self.refresh(app);
         }
     }
 
@@ -756,6 +759,7 @@ impl Screen {
                 .clamp(1, MESSAGE_LINES),
         };
         let given = page::share(height, wants);
+        self.session_room.set(page::has_room_for_session(given));
         self.bar.height(given.bar).visible(given.bar > 0);
         self.session.height(given.session).visible(given.session > 0);
         let refusal = refusal.map(|(refusal, _)| wrapped_within(app, refusal, room, usize::from(given.refusal)));
@@ -3196,6 +3200,27 @@ mod tests {
             "claude-fable-5-2 · accept edits 5h 12%, resets in 75m · 7d 77%, resets in 5d (61m ago)"
         );
         set_now(EPOCH);
+    }
+
+    /// A row the page has no room for wakes nothing as its words age, though they come to say something where they
+    /// said nothing; where it has room, the row then takes it.
+    #[test]
+    fn the_clock_wakes_nothing_for_a_session_row_the_page_has_no_room_for() {
+        let resetting = || Limits::Heard { windows: vec![heard_of(WEEK, None, None, Some(5 * 86_400))] };
+        let reset = |height: u16| {
+            let (app, _) = showing(14, height, in_session(Settings::default(), resetting()));
+            let before = settled(&app);
+            set_now(EPOCH + 6 * 86_400);
+            let refreshes = app.idle(AGES_EVERY * 2).frames;
+            let after = settled(&app);
+            set_now(EPOCH);
+            (before, refreshes, after)
+        };
+        let (short, tall) = (reset(7), reset(10));
+
+        assert!(!short.0.contains("7d") && !short.2.contains("7d"), "{}\n{}", short.0, short.2);
+        assert_eq!(short.1, 0, "the clock woke a page with no room for the session row:\n{}", short.2);
+        assert!(!tall.0.contains("7d") && rows(&tall.2)[1] == "7d has reset", "{}\n{}", tall.0, tall.2);
     }
 
     /// The session row is the thread's, so the list covers it with the rest of the page; and on a terminal too short

@@ -90,11 +90,16 @@ pub fn share(height: u16, wants: Wants) -> Rows {
         rows.gap = 1;
         rows.conversation -= 1;
     }
-    if wants.session && rows.conversation > CONVERSATION_BESIDE_SESSION {
+    if wants.session && has_room_for_session(rows) {
         rows.session = 1;
         rows.conversation -= 1;
     }
     rows
+}
+
+/// Whether a page given `given` has room for the session row, whether it was wanted or not.
+pub fn has_room_for_session(given: Rows) -> bool {
+    given.session > 0 || given.conversation > CONVERSATION_BESIDE_SESSION
 }
 
 /// The rows not yet given.
