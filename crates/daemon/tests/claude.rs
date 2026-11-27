@@ -8,7 +8,7 @@ use ItemKind::{
 };
 use client::{Client, Run, SocketPath, temp_folder};
 use nullcode_protocol::{
-    Answer, Attachment, ClientMessage, Item, ItemId, ItemKind, ItemState, Request, Thread, ThreadEvent,
+    Answer, Attachment, ClientMessage, Item, ItemId, ItemKind, ItemState, Reply, Request, Thread, ThreadEvent,
 };
 use nullcoded::{Adapter, Agents, Claude};
 use serde::Deserialize;
@@ -1939,6 +1939,46 @@ async fn questions_null_code_cannot_read_are_refused_and_their_call_shows_why() 
     let refused = json!({"type": "permission_result", "id": 1, "result": {"behavior": "deny", "message": why}});
     let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
     assert_eq!(launches, [vec![options(None), user("First"), refused]]);
+}
+
+/// A real session with Claude, recorded as the daemon has it with its adapter, in a throwaway conversation in a
+/// scratch folder: Claude asks two questions in one call of its question tool, one of two colours and one of three
+/// fruits of which several may be chosen, and is replied to with the first colour and the first two fruits. The
+/// questions are asked as the turn's questions, with no call shown for them, the replies reach Claude as the tool's
+/// input with its answers added, and Claude says what was chosen. The recording keeps nothing of the account, the
+/// machine, or the user's configuration: paths, the session's and every message's and call's identifiers, and all but
+/// what Null Code reads of `init`, the rate limit, and the result, were replaced or left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_session_in_which_claude_asks_questions_replays_with_the_replies_as_the_tools_answers() {
+    let recording = Recording::read_recorded("nullcode/asked_questions.jsonl");
+    let (prompt, expected) = (recording.prompts().remove(0), recording.sent.clone());
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(recording.processes, given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    client.send(ClientMessage::Send { thread: thread.id, text: prompt.clone() }).await;
+    let asking = |thread: &Thread| thread.items.iter().find(|item| item.kind == Question).map(|item| item.id);
+    client.follow_until(&mut thread, |thread| asking(thread).is_some()).await;
+    let replies = vec![Reply::Chose(vec![0]), Reply::Chose(vec![0, 1])];
+    let item = asking(&thread).unwrap();
+    client.send(ClientMessage::Reply { thread: thread.id, item, replies: replies.clone() }).await;
+    client.settle(&mut thread).await;
+
+    let launches = given.lock().unwrap().clone();
+    assert_eq!(without_ids(&launches[0][1..]), expected, "the daemon's lines differ from the recording's");
+    let chose = "You chose red as your colour, and apple and pear as your fruits.";
+    assert_eq!(
+        conversation(&thread),
+        [(UserMessage, prompt.as_str(), false), (Question, "", false), (AssistantText, chose, false)]
+    );
+    let questions = thread.items[1].questions.as_ref().unwrap();
+    let asked: Vec<_> =
+        questions.asked.iter().map(|asked| (asked.text.as_str(), asked.choices.len(), asked.several)).collect();
+    let colours = "1. Which of these two colours do you prefer, red or blue?";
+    let fruits = "2. Which of these three fruits do you like: apple, pear, or plum? You may choose several.";
+    assert_eq!(asked, [(colours, 2, false), (fruits, 3, true)]);
+    assert_eq!(questions.replies, Some(replies));
 }
 
 /// A request Claude withdraws is no longer open, so the turn's end denies nothing for it.
