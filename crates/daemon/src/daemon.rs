@@ -72,34 +72,38 @@ impl Served {
 }
 
 impl Daemon {
-    /// A daemon serving every thread in `store` whose agent is one of `agents`, running `git` for their folders. A
-    /// thread file that cannot be read, or whose agent is not among them, is reported on stderr and left as it is.
-    /// Stored content no thread file refers to is removed. Must be called inside a Tokio runtime; the error is the
-    /// failure to list the store's threads or its content.
+    /// A daemon serving every thread in `store` whose agent is one of `agents`, running `git` for their folders, read
+    /// as [`Store::load_threads`] says. A thread file that cannot be read, or whose agent is not among them, is
+    /// reported on stderr and left as it is. Must be called inside a Tokio runtime; the error is the failure to list
+    /// the store's threads.
     pub(crate) fn open(store: Store, agents: Agents, git: Git) -> io::Result<Self> {
         let mut threads = HashMap::new();
         let (list, _) = broadcast::channel(LIST_BACKLOG);
-        for id in store.thread_ids()? {
-            let loaded = match store.load(id) {
+        let unknown = store.load_threads(|loaded| {
+            let loaded = match loaded {
                 Ok(loaded) => loaded,
                 Err(error) => {
                     eprintln!("nullcoded: {error}");
-                    continue;
+                    return;
                 }
             };
+            let id = loaded.thread.id;
             let Some(constructor) = agents.constructors.get(&loaded.thread.agent) else {
                 eprintln!(
                     "nullcoded: not loading thread {}, which is left as it is: this daemon has no agent named \"{}\"",
                     id.0, loaded.thread.agent
                 );
-                continue;
+                return;
             };
             let mut stored = store.resume(loaded);
             let agent = constructor(Path::new(&stored.thread.folder), stored.kept.take());
             threads.insert(id, Served::new(Thread::start(stored, store.clone(), agent, list.clone()), &git));
-        }
-        if let Err(error) = store.sweep() {
-            eprintln!("nullcoded: cannot remove the stored content no thread refers to: {error}");
+        })?;
+        if let Some(why) = unknown {
+            eprintln!(
+                "nullcoded: cannot read every thread file to see what stored content it refers to, so no stored \
+                 content is removed until the daemon starts again: {why}"
+            );
         }
         Ok(Self { agents, store, git, threads: Mutex::new(threads), list })
     }
@@ -241,7 +245,7 @@ mod tests {
     use crate::agent::{Start, Turn, TurnFuture};
     use crate::store::tests::TestDirectory;
     use crate::test_agent::TestAgent;
-    use nullcode_protocol::ThreadState;
+    use nullcode_protocol::{Attachment, ThreadState};
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -435,5 +439,39 @@ mod tests {
                 assert!(seen.is_sorted(), "round {round}: a list was told of the thread going back: {seen:?}");
             }
         }
+    }
+
+    /// What a thread's file refers to is taken from the very bytes the thread is loaded from, so that content the
+    /// thread it loads refers to is never swept, whatever was put at the file's name after the store opened.
+    #[test]
+    fn content_a_thread_file_put_in_place_after_the_store_opened_refers_to_is_kept_as_the_thread_loads() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let (header, image) = {
+            let store = Store::open(&directory.0).unwrap();
+            let first = store.create("test", "/", None).unwrap();
+            let second = store.create("test", "/", None).unwrap();
+            let Attachment::Stored { sha256, .. } = store.keep(second.thread.id, "image/png", vec![7; 1000]).unwrap()
+            else {
+                panic!("the image was not stored")
+            };
+            store.close();
+            drop((first, second));
+            let header = std::fs::read_to_string(directory.thread_file(1)).unwrap();
+            std::fs::remove_file(directory.thread_file(2)).unwrap();
+            (header, directory.0.join("content").join(sha256.to_string()))
+        };
+        let store = Store::open(&directory.0).unwrap();
+        let replacement = directory.0.join("replacement");
+        let referring = format!("{{\"type\":\"agent_kept\",\"kept\":\"{}\"}}\n", image.file_name().unwrap().display());
+        std::fs::write(&replacement, header + &referring).unwrap();
+        std::fs::rename(&replacement, directory.thread_file(1)).unwrap();
+
+        let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
+        let daemon = Daemon::open(store, agents, isolated()).unwrap();
+
+        assert!(daemon.thread(ThreadId(1)).is_some(), "the thread put in place was not loaded");
+        assert!(image.exists(), "content the loaded thread refers to was swept");
     }
 }

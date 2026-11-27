@@ -33,18 +33,29 @@ struct State {
     references: References,
 }
 
-/// What the thread files refer to, as read when the store opened, and since kept for each thread.
+/// What the thread files refer to, as read when the daemon started, and since kept for each thread.
 #[derive(Default)]
-pub(super) struct References {
+struct References {
     /// The content each thread file named for a thread may refer to, by the thread. A thread that is not here, such as
     /// one deleted, keeps nothing.
-    pub threads: HashMap<ThreadId, HashSet<ContentHash>>,
+    threads: HashMap<ThreadId, HashSet<ContentHash>>,
     /// The content anything else may refer to: a file among the threads that is named for none, or a thread deleted
-    /// whose removal the disk may not have kept, which a power cut could bring back. It stays while the daemon runs.
-    pub held: HashSet<ContentHash>,
-    /// Why some entry among the threads could not be read to see what it refers to, if one could not, so that no
-    /// content can be known to be referred to by none, and none is removed while the daemon runs.
-    pub unknown: Option<String>,
+    /// whose removal is not known to be the end of its file, which could still be, or come back. It stays while the
+    /// daemon runs.
+    held: HashSet<ContentHash>,
+    /// Whether every entry among the thread files has been read to see what it refers to, and why not all could be,
+    /// if not: until all have been, no content can be known to be referred to by none, and none is removed.
+    counted: Counted,
+}
+
+#[derive(Default)]
+enum Counted {
+    /// The entries have yet to be read.
+    #[default]
+    NotYet,
+    Whole,
+    /// Some entry could not be read.
+    Unknown,
 }
 
 impl References {
@@ -54,28 +65,32 @@ impl References {
 }
 
 impl Content {
-    /// Opens the content in `directory`, the store's own, which the thread files make `references` to, removing what
-    /// a daemon that died left half written. Only the store's holder may call it, so no other daemon is writing there.
-    pub(super) fn open(directory: PathBuf, references: References) -> io::Result<Self> {
+    /// Opens the content in `directory`, the store's own, removing what a daemon that died left half written. Only the
+    /// store's holder may call it, so no other daemon is writing there. No content is removed until every entry among
+    /// the thread files has been noted, as [`Self::counted`] says.
+    pub(super) fn open(directory: PathBuf) -> io::Result<Self> {
         for entry in std::fs::read_dir(&directory)? {
             let entry = entry?;
             if entry.file_name().to_str().is_some_and(|name| name.starts_with(INCOMING)) {
                 std::fs::remove_file(entry.path())?;
             }
         }
-        if let Some(why) = &references.unknown {
-            eprintln!(
-                "nullcoded: cannot read every thread file to see what stored content it refers to, so no stored \
-                 content is removed until the daemon starts again: {why}"
-            );
-        }
-        Ok(Self { directory, state: Mutex::new(State { next: 0, references }) })
+        Ok(Self { directory, state: Mutex::new(State { next: 0, references: References::default() }) })
     }
 
-    /// Why which content the thread files refer to is unknown, if it is.
-    #[cfg(test)]
-    pub(super) fn unknown(&self) -> Option<String> {
-        self.lock().references.unknown.clone()
+    /// Notes that an entry among the thread files, named for `thread` if it is, refers to `referred`.
+    pub(super) fn note(&self, thread: Option<ThreadId>, referred: HashSet<ContentHash>) {
+        let mut state = self.lock();
+        match thread {
+            Some(thread) => state.references.threads.entry(thread).or_default().extend(referred),
+            None => state.references.held.extend(referred),
+        }
+    }
+
+    /// Takes it that every entry among the thread files has been noted, whole if every one could be read, and else
+    /// not, in which case no content is removed while the daemon runs.
+    pub(super) fn counted(&self, whole: bool) {
+        self.lock().references.counted = if whole { Counted::Whole } else { Counted::Unknown };
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -151,9 +166,9 @@ impl Content {
     }
 
     /// Removes the files of `contents`, none of which a thread refers to, unless which content is referred to is
-    /// unknown, and has the disk keep their removal.
+    /// not known whole, and has the disk keep their removal.
     fn remove(&self, state: &State, contents: Vec<ContentHash>) {
-        if state.references.unknown.is_some() || contents.is_empty() {
+        if !matches!(state.references.counted, Counted::Whole) || contents.is_empty() {
             return;
         }
         for hash in contents {

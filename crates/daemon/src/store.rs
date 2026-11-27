@@ -23,7 +23,7 @@ mod open_files;
 
 pub(crate) use journal::Journal;
 
-use content::{Content, References, sync_directory};
+use content::{Content, sync_directory};
 use journal::{FileId, ThreadFile};
 use nullcode_protocol::{Attachment, Thread, ThreadEvent, ThreadId, decode, encode};
 use open_files::OpenFiles;
@@ -237,7 +237,7 @@ impl Store {
         let written = read_last_thread(&last_thread)?;
         let highest = thread_ids(&threads)?.into_iter().rev().find(|id| id.0 <= MAX_ID).map_or(0, |id| id.0);
         let next_thread = highest.max(written) + 1;
-        let content = Content::open(content, census(&threads))?;
+        let content = Content::open(content)?;
         Ok(Self(Arc::new(Inner {
             threads,
             worktrees,
@@ -278,9 +278,51 @@ impl Store {
         if *open { Ok(open) } else { Err(io::Error::other("the state has closed")) }
     }
 
-    /// The ids of the threads with a file, readable or not, in increasing order.
-    pub(crate) fn thread_ids(&self) -> io::Result<Vec<ThreadId>> {
-        thread_ids(&self.0.threads)
+    /// Reads every entry among the thread files, each once, and hands `each` the thread that each file named for one
+    /// holds, read back as [`Self::load`] says, or why it cannot be, in increasing order of id. What each entry
+    /// refers to is taken from the very bytes the thread is loaded from, so that no content a thread is loaded
+    /// referring to goes unseen; an entry that cannot be read leaves what is referred to unknown, so that no content
+    /// is removed while the daemon runs. Once every entry has been read, the stored content none refers to is
+    /// removed, as a daemon that stopped part way through deleting a thread leaves. Returns why which content is
+    /// referred to is unknown, if it is, naming no entry whose name is not the daemon's own; the error is the failure
+    /// to list the thread files. Blocks on the disk.
+    pub(crate) fn load_threads(
+        &self,
+        mut each: impl FnMut(Result<LoadedThread, LoadError>),
+    ) -> io::Result<Option<String>> {
+        let mut names = std::fs::read_dir(&self.0.threads)?
+            .map(|entry| Ok(entry?.file_name()))
+            .collect::<io::Result<Vec<OsString>>>()?;
+        names.sort_by_key(|name| thread_id(name).map_or((1, 0), |id| (0, id.0)));
+        let mut unread = Unread::default();
+        for name in names {
+            let path = self.0.threads.join(&name);
+            let Some(id) = thread_id(&name) else {
+                match read_regular(&path) {
+                    Ok(bytes) => self.0.content.note(None, content::mentions(&bytes)),
+                    Err(error) => unread.add(None, &error),
+                }
+                continue;
+            };
+            let read = self.read(&path);
+            let referred = read.as_ref().map(|(_, _, bytes)| content::mentions(bytes)).unwrap_or_default();
+            self.0.content.note(Some(id), referred);
+            each(match read {
+                Ok((file, metadata, bytes)) => Self::replay(id, path, file, &metadata, bytes),
+                Err(error) => {
+                    unread.add(Some(&path), &error);
+                    Err(LoadError { path, reason: error.to_string() })
+                }
+            });
+        }
+        // An entry that came after the listing is no more seen than one that comes after the sweep, which no start
+        // can see either, so listing again would close nothing.
+        let unknown = unread.reason();
+        self.0.content.counted(unknown.is_none());
+        if let Err(error) = self.sweep() {
+            eprintln!("nullcoded: cannot remove the stored content no thread refers to: {error}");
+        }
+        Ok(unknown)
     }
 
     /// Where the daemon makes the worktrees it makes for threads.
@@ -334,21 +376,44 @@ impl Store {
         }
     }
 
-    /// Reads the thread `id` back from its file by replaying its changes. A last line cut short, by a crash in the
-    /// middle of writing it, is passed over, and cut away once the thread is resumed and records a change.
+    /// Reads the thread `id` back from its file, as [`Self::load_threads`] does each, noting nothing of what it refers
+    /// to.
+    #[cfg(test)]
     pub(crate) fn load(&self, id: ThreadId) -> Result<LoadedThread, LoadError> {
         let path = self.thread_path(id);
+        match self.read(&path) {
+            Ok((file, metadata, bytes)) => Self::replay(id, path, file, &metadata, bytes),
+            Err(error) => Err(LoadError { path, reason: error.to_string() }),
+        }
+    }
+
+    /// The file at `path` among the thread files, open to read back and append to, with what the system says of it
+    /// and all it holds, if it is a regular file of its own. Opening waits on nothing, so that a pipe put there holds
+    /// up no start.
+    fn read(&self, path: &Path) -> io::Result<(File, std::fs::Metadata, Vec<u8>)> {
+        let _open = self.writing()?;
+        let (mut file, metadata) = regular(OpenOptions::new().read(true).append(true), path)?;
+        journal::set_blocking(&file)?;
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents)?;
+        Ok((file, metadata, contents))
+    }
+
+    /// The thread `id` as `contents`, all that its `file` at `path` held, say, by replaying its changes. A last line
+    /// cut short, by a crash in the middle of writing it, is passed over, and cut away once the thread is resumed and
+    /// records a change.
+    fn replay(
+        id: ThreadId,
+        path: PathBuf,
+        file: File,
+        metadata: &std::fs::Metadata,
+        contents: Vec<u8>,
+    ) -> Result<LoadedThread, LoadError> {
         let refuse = |reason: String| LoadError { path: path.clone(), reason };
-        let _open = self.writing().map_err(|error| refuse(error.to_string()))?;
         if id.0 > MAX_ID {
             return Err(refuse(format!("its id is above the largest a thread may have, {MAX_ID}")));
         }
-        let (mut file, metadata) =
-            regular(OpenOptions::new().read(true).append(true), &path).map_err(|error| refuse(error.to_string()))?;
-        journal::set_blocking(&file).map_err(|error| refuse(error.to_string()))?;
-        let mut contents = Vec::new();
-        file.read_to_end(&mut contents).map_err(|error| refuse(error.to_string()))?;
-        let file_id = FileId::of(&metadata);
+        let file_id = FileId::of(metadata);
         let whole = contents.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
         let text = std::str::from_utf8(&contents[..whole]).map_err(|_| refuse("it is not UTF-8 text".to_owned()))?;
         let mut lines = text.lines();
@@ -421,10 +486,9 @@ impl Store {
         self.0.content.keep(thread, media_type, bytes)
     }
 
-    /// Removes every stored content file no thread file refers to, as a daemon that stopped part way through
-    /// deleting a thread leaves, unless some entry among the threads could not be read when the store opened, in
-    /// which case what it refers to is unknown and nothing is removed. Blocks on the disk.
-    pub(crate) fn sweep(&self) -> io::Result<()> {
+    /// Removes every stored content file no thread file refers to, unless not every entry among the threads has been
+    /// read to see what it refers to. Blocks on the disk.
+    fn sweep(&self) -> io::Result<()> {
         let _open = self.writing()?;
         self.0.content.sweep()
     }
@@ -597,47 +661,6 @@ fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// What every entry in `threads`, the directory of thread files, refers to: each file named for a thread for that
-/// thread, and any other entry held. An entry that cannot be read whole as a regular file, or a listing that cannot
-/// be taken, or that changes as it is read, leaves what is referred to unknown.
-fn census(threads: &Path) -> References {
-    let mut references = References::default();
-    let listing = || -> io::Result<Vec<OsString>> {
-        let mut names =
-            std::fs::read_dir(threads)?.map(|entry| Ok(entry?.file_name())).collect::<io::Result<Vec<_>>>()?;
-        names.sort();
-        Ok(names)
-    };
-    let names = match listing() {
-        Ok(names) => names,
-        Err(error) => {
-            references.unknown = Some(error.to_string());
-            return references;
-        }
-    };
-    let mut unread = Unread::default();
-    for name in &names {
-        let path = threads.join(name);
-        let id = thread_id(name);
-        let referred = match read_regular(&path) {
-            Ok(bytes) => content::mentions(&bytes),
-            Err(error) => {
-                unread.add(id.map(|_| &path), &error);
-                Default::default()
-            }
-        };
-        match id {
-            Some(id) => references.threads.entry(id).or_default().extend(referred),
-            None => references.held.extend(referred),
-        }
-    }
-    references.unknown = unread.reason();
-    if listing().ok().as_ref() != Some(&names) {
-        references.unknown.get_or_insert_with(|| format!("{} changed as it was read", threads.display()));
-    }
-    references
-}
-
 /// The entries among the thread files that could not be read, as the log may name them: the first whose name is
 /// the daemon's own, a thread's, by its path, and the rest, whose names are the user's, only by how many.
 #[derive(Default)]
@@ -735,6 +758,13 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// The store in `directory`, opened and started as a daemon starts it, every thread file read and none kept.
+    pub(crate) fn started(directory: &TestDirectory) -> Store {
+        let store = Store::open(&directory.0).unwrap();
+        store.load_threads(drop).unwrap();
+        store
     }
 
     /// A thread file's header line for thread `id`, on the `test` agent in `/`, in format `version`.
@@ -1053,7 +1083,10 @@ pub(crate) mod tests {
             std::fs::write(directory.0.join("threads").join(name), header(1, VERSION)).unwrap();
         }
 
-        assert_eq!(store.thread_ids().unwrap(), [ThreadId(1)]);
+        let mut loaded = Vec::new();
+        store.load_threads(|thread| loaded.push(thread.map(|thread| thread.thread.id).ok())).unwrap();
+
+        assert_eq!(loaded, [Some(ThreadId(1))]);
     }
 
     /// Two daemons appending to one thread's file would interleave their changes and ruin it.
@@ -1213,7 +1246,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn deleting_a_thread_removes_its_file_and_its_content_and_syncs_their_directories() {
         let directory = TestDirectory::new();
-        let store = Store::open(&directory.0).unwrap();
+        let store = started(&directory);
         let (id, journal, image) = showing(&directory, &store, &[7; 1000]);
         content::tests::SYNCED.with_borrow_mut(Vec::clear);
 
@@ -1236,7 +1269,7 @@ pub(crate) mod tests {
     async fn an_image_two_threads_show_stays_until_both_are_deleted_whether_or_not_the_store_was_opened_since() {
         for reopened in [false, true] {
             let directory = TestDirectory::new();
-            let mut store = Store::open(&directory.0).unwrap();
+            let mut store = started(&directory);
             let (first, mut first_journal, image) = showing(&directory, &store, &[7; 1000]);
             let (second, mut second_journal, same) = showing(&directory, &store, &[7; 1000]);
             assert_eq!(image, same, "the same image is two files");
@@ -1244,8 +1277,11 @@ pub(crate) mod tests {
                 store.close();
                 drop((store, first_journal, second_journal));
                 store = Store::open(&directory.0).unwrap();
+                let mut loaded = Vec::new();
+                store.load_threads(|thread| loaded.push(thread.unwrap())).unwrap();
+                let [first_loaded, second_loaded] = <[LoadedThread; 2]>::try_from(loaded).ok().unwrap();
                 [first_journal, second_journal] =
-                    [first, second].map(|id| store.resume(store.load(id).unwrap()).journal);
+                    [first_loaded, second_loaded].map(|loaded| store.resume(loaded).journal);
             }
 
             store.delete(first, &first_journal).unwrap();
@@ -1301,17 +1337,13 @@ pub(crate) mod tests {
 
         let swept_with_one_unreadable = {
             let store = Store::open(&directory.0).unwrap();
-            let loaded = store.thread_ids().unwrap().into_iter().map(|id| store.load(id).is_ok()).collect::<Vec<_>>();
+            let mut loaded = Vec::new();
+            store.load_threads(|thread| loaded.push(thread.is_ok())).unwrap();
             assert_eq!(loaded, [false, false], "a thread file was loaded");
-            store.sweep().unwrap();
             orphan.exists()
         };
         std::fs::remove_file(&unreadable).unwrap();
-        let store = Store::open(&directory.0).unwrap();
-        for id in store.thread_ids().unwrap() {
-            let _ = store.load(id);
-        }
-        store.sweep().unwrap();
+        started(&directory);
 
         assert!(swept_with_one_unreadable, "content was removed while a thread file could not be read");
         assert!(!orphan.exists(), "content no thread refers to was kept");
@@ -1368,7 +1400,7 @@ pub(crate) mod tests {
         assert!(image.exists(), "the content went before the thread's removal was on disk");
         store.close();
         drop((store, journal));
-        Store::open(&directory.0).unwrap().sweep().unwrap();
+        started(&directory);
         assert!(!image.exists(), "the next start kept content no thread refers to");
     }
 
@@ -1390,7 +1422,7 @@ pub(crate) mod tests {
         assert!(image.exists(), "the content was removed after all");
         store.close();
         drop((store, journal));
-        Store::open(&directory.0).unwrap().sweep().unwrap();
+        started(&directory);
         assert!(!image.exists(), "the next start kept content no thread refers to");
     }
 
@@ -1595,7 +1627,7 @@ pub(crate) mod tests {
                 std::fs::write(&path, header(1, VERSION)).unwrap();
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
             }
-            Store::open(&directory.0).unwrap().0.content.unknown().unwrap_or_default()
+            Store::open(&directory.0).unwrap().load_threads(drop).unwrap().unwrap_or_default()
         };
 
         let foreign = unknown(&["MARKER-private", "MARKER-other"]);
@@ -1631,7 +1663,7 @@ pub(crate) mod tests {
     async fn an_image_two_threads_share_goes_once_both_are_deleted_at_once() {
         for round in 0..50 {
             let directory = TestDirectory::new();
-            let store = Store::open(&directory.0).unwrap();
+            let store = started(&directory);
             let (first, first_journal, image) = showing(&directory, &store, &[7; 1000]);
             let (second, second_journal, _) = showing(&directory, &store, &[7; 1000]);
 
