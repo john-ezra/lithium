@@ -372,6 +372,7 @@ impl AntigravityAgent {
                 return Err(TurnFailed(UNFOLLOWABLE.to_owned()));
             };
             turn.keep(&session);
+            turn.settings(translate::settings(&opened));
             self.session = Some(session.clone());
             connection.session = session;
             return Ok(connection);
@@ -386,7 +387,8 @@ impl AntigravityAgent {
             return Err(self.lost(turn));
         };
         match resumed {
-            Ok(_) => {
+            Ok(resumed) => {
+                turn.settings(translate::settings(&resumed));
                 connection.session = session;
                 Ok(connection)
             }
