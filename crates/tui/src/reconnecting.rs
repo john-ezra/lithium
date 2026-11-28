@@ -175,7 +175,7 @@ impl Daemon {
         // Git with no settings of the user's, as the daemon's tests run it.
         let git = Git::with_settings("/dev/null");
         let terminals = places.terminals();
-        let serving = runtime.spawn(serve(socket, store.clone(), agents, git.clone(), terminals.clone()));
+        let serving = runtime.spawn(serve(socket, store.clone(), agents, git.clone(), terminals.clone(), Vec::new()));
         Self { runtime, store, git, terminals, serving }
     }
 
@@ -1038,7 +1038,7 @@ fn a_thread_deleted_while_a_message_for_it_waits_to_be_sent_again_keeps_the_mess
     interface.stands("reconnecting", 1);
     daemon.runtime.block_on(async {
         let mut client = Client::join(&places).await;
-        client.send(ClientMessage::Delete { thread: FIRST }).await;
+        client.send(ClientMessage::Delete { thread: FIRST, remove_worktree: false }).await;
         while !matches!(client.message().await, DaemonMessage::Deleted { .. }) {}
     });
     relay.mend();
@@ -1201,7 +1201,7 @@ fn a_terminal_shown_goes_with_its_thread_when_another_interface_deletes_it() {
 
     let deleted = daemon.runtime.block_on(async {
         let mut client = Client::join(&places).await;
-        client.send(ClientMessage::Delete { thread: ThreadId(1) }).await;
+        client.send(ClientMessage::Delete { thread: ThreadId(1), remove_worktree: false }).await;
         client.message().await
     });
     let gone = interface.once("the thread let go", |frame| frame.contains("this conversation was deleted"));
@@ -1213,7 +1213,7 @@ fn a_terminal_shown_goes_with_its_thread_when_another_interface_deletes_it() {
     drop(interface);
     daemon.stop();
 
-    assert_eq!(deleted, DaemonMessage::Deleted { thread: ThreadId(1), ended: true });
+    assert_eq!(deleted, DaemonMessage::Deleted { thread: ThreadId(1), not_removed: None });
     assert!(!rows(&gone)[0].starts_with("terminal"), "the terminal stayed:\n{gone}");
     assert!(!rows(&gone)[0].contains("reconnecting"), "the interface lost its link:\n{gone}");
     assert!(matches!(listed, DaemonMessage::List { threads, .. } if threads.is_empty()), "the thread is still listed");

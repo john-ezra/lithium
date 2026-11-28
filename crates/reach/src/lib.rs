@@ -31,6 +31,12 @@ pub mod stand_in {
     pub const WAIT: &str = "Wait to be interrupted.";
     pub const WAITING: &str = "Waiting to be interrupted.";
     pub const STOPPED: &str = "Stopped, as the SDK asked.";
+    /// A message the stand-in answers by calling the daemon's `orchestrator_capabilities` through the tool server
+    /// the SDK told it to start, which it starts as it starts, as Claude Code does, and lists the tools of; asking no
+    /// permission, as the daemon has every tool of that server allowed; and then by replying [`CAN_DELEGATE_TO`]
+    /// followed by the agents the tool named, joined by commas.
+    pub const ASK_WHAT_TO_DELEGATE_TO: &str = "Say what you can delegate to.";
+    pub const CAN_DELEGATE_TO: &str = "This thread can delegate to: ";
     /// What the stand-in replies to any other message, in a session of its own.
     pub const REPLY: &str = "Hello from the stand-in for claude, through the Agent SDK.";
     /// What it replies to any other message in the session it resumed.

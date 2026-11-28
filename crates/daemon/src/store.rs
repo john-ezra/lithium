@@ -8,6 +8,7 @@
 //! worktrees/<repository>/<branch>
 //!                        each Git worktree the daemon made for a thread, by its repository's name and its branch's,
 //!                        each made a folder's own name
+//! machines/              this machine's key and its pairings with others, which the daemon's pairing keeps
 //! ```
 //!
 //! A thread's file is its only copy. Loading a thread replays its changes, and every later change is appended,
@@ -81,6 +82,7 @@ pub struct Store(Arc<Inner>);
 struct Inner {
     threads: PathBuf,
     worktrees: PathBuf,
+    machines: PathBuf,
     content: Content,
     next_thread: AtomicU64,
     /// Where the highest id given is written, and the highest written there, held while it is written.
@@ -117,8 +119,8 @@ pub(crate) struct LoadedThread {
     pub next_item: u64,
     /// What the thread's agent last kept, if it has kept anything.
     pub kept: Option<String>,
-    /// As [`Origin::started_at`] gives it.
-    pub started_at: Option<String>,
+    /// How the thread began, as its file records it.
+    pub origin: Origin,
     /// The waiting message last handed to the thread's agent, if it still waits: the daemon stopped after handing it
     /// over and before the agent took it up.
     pub handed: Option<ItemId>,
@@ -132,8 +134,8 @@ pub(crate) struct StoredThread {
     pub next_item: u64,
     /// What the thread's agent last kept, if it has kept anything.
     pub kept: Option<String>,
-    /// As [`Origin::started_at`] gives it.
-    pub started_at: Option<String>,
+    /// How the thread began, as its file records it.
+    pub origin: Origin,
     /// The waiting message last handed to the thread's agent, if it still waits: the daemon stopped after handing it
     /// over and before the agent took it up.
     pub handed: Option<ItemId>,
@@ -267,6 +269,7 @@ impl Store {
         let threads = own(directory, "threads", Kind::Directory)?;
         let content = own(directory, "content", Kind::Directory)?;
         let worktrees = own(directory, "worktrees", Kind::Directory)?;
+        let machines = own(directory, "machines", Kind::Directory)?;
         let last_thread = own(directory, "last-thread", Kind::File)?;
         // What a daemon that died as it wrote `last-thread` left.
         let _ = std::fs::remove_file(incoming(&last_thread));
@@ -277,6 +280,7 @@ impl Store {
         Ok(Self(Arc::new(Inner {
             threads,
             worktrees,
+            machines,
             content,
             next_thread: AtomicU64::new(next_thread),
             last_thread: (last_thread, Mutex::new(written)),
@@ -361,6 +365,11 @@ impl Store {
         Ok(unknown)
     }
 
+    /// Where the daemon keeps this machine's key and its pairings.
+    pub(crate) fn machines(&self) -> &Path {
+        &self.0.machines
+    }
+
     /// Where the daemon makes the worktrees it makes for threads.
     pub(crate) fn worktrees(&self) -> &Path {
         &self.0.worktrees
@@ -430,7 +439,7 @@ impl Store {
                 },
                 next_item: 0,
                 kept: None,
-                started_at: origin.started_at.clone(),
+                origin: origin.clone(),
                 handed: None,
                 journal: self.journal(&open, file),
             });
@@ -475,24 +484,24 @@ impl Store {
             return Err(refuse(format!("its id is above the largest a thread may have, {MAX_ID}")));
         }
         let file_id = FileId::of(metadata);
-        let Replayed { thread, kept, started_at, handed, whole } = replay(id, &contents).map_err(refuse)?;
+        let Replayed { thread, kept, origin, handed, whole } = replay(id, &contents).map_err(refuse)?;
         let ids = thread.items.iter().map(|item| item.id).chain(thread.waiting.iter().map(|message| message.id));
         let next_item = ids.map(|id| id.0 + 1).max().unwrap_or(0);
         let (length, whole) = (contents.len() as u64, whole as u64);
         let file = ThreadFile { path, file: Arc::new(file), file_id, length, whole };
-        Ok(LoadedThread { thread, next_item, kept, started_at, handed, file })
+        Ok(LoadedThread { thread, next_item, kept, origin, handed, file })
     }
 
     /// Goes on recording the thread `loaded` in the file it was read from. Only a thread that will be served is
     /// resumed, so that the store holds no file open that nothing can write to. Once the store has closed, the
     /// thread records nothing, as any thread then does.
     pub(crate) fn resume(&self, loaded: LoadedThread) -> StoredThread {
-        let LoadedThread { thread, next_item, kept, started_at, handed, file } = loaded;
+        let LoadedThread { thread, next_item, kept, origin, handed, file } = loaded;
         let open = self.0.open.read().expect("the store's state is consistent");
         if file.length > file.whole && *open {
             eprintln!("nullcoded: {} ends in a line cut short, which is dropped", file.path.display());
         }
-        StoredThread { thread, next_item, kept, started_at, handed, journal: self.journal(&open, file) }
+        StoredThread { thread, next_item, kept, origin, handed, journal: self.journal(&open, file) }
     }
 
     /// Keeps `bytes`, whose media type is `media_type`, for an item to refer to. Text of up to
@@ -561,24 +570,7 @@ impl Store {
         if last <= *written {
             return Ok(());
         }
-        let incoming = incoming(path);
-        let write = || {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&incoming)?;
-            file.write_all(format!("{last}\n").as_bytes())?;
-            file.sync_all()?;
-            std::fs::rename(&incoming, path)?;
-            sync_directory(path.parent().expect("the file is in the state directory"))
-        };
-        if let Err(error) = write() {
-            let _ = std::fs::remove_file(&incoming);
-            return Err(error);
-        }
+        replace(path, format!("{last}\n").as_bytes())?;
         *written = last;
         Ok(())
     }
@@ -606,9 +598,34 @@ impl Store {
     }
 }
 
-/// Where `last-thread`, at `path`, is written before it is renamed into place.
+/// Where a file at `path` is written before it is renamed into place.
 fn incoming(path: &Path) -> PathBuf {
     path.with_extension("incoming")
+}
+
+/// Puts `bytes` at `path` in place of whatever is there, so that `path` never names less than all of them, even across
+/// a power cut: they are written to a file beside it, made private to the user, synced, and renamed over `path`, and
+/// then the directory is synced. What a failure leaves of that file is removed.
+pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let incoming = incoming(path);
+    let write = || {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&incoming)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&incoming, path)?;
+        sync_directory(path.parent().expect("a file replaced is in a directory"))
+    };
+    let written = write();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&incoming);
+    }
+    written
 }
 
 /// The id `last-thread`, at `path`, says was the highest given, or 0 if it is not there. Any other it cannot read an
@@ -745,7 +762,7 @@ pub fn read_thread(id: ThreadId, contents: &[u8]) -> Result<Thread, String> {
 struct Replayed {
     thread: Thread,
     kept: Option<String>,
-    started_at: Option<String>,
+    origin: Origin,
     handed: Option<ItemId>,
     /// The length of the file's whole lines, all that was read.
     whole: usize,
@@ -774,7 +791,8 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
         return Err(format!("its header names thread {}", header.id.0));
     }
 
-    let (worktree, started_at) = (header.worktree.is_some(), header.started_at);
+    let origin = Origin { worktree: header.worktree, started_at: header.started_at };
+    let worktree = origin.worktree.is_some();
     let mut thread = Thread { started_by: header.send_id, worktree, ..Thread::new(id, header.agent, header.folder) };
     let (mut kept, mut handed) = (None, None);
     for (number, line) in (2..).zip(lines) {
@@ -798,7 +816,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
         }
     }
     let handed = handed.filter(|handed| thread.waiting.iter().any(|message| message.id == *handed));
-    Ok(Replayed { thread, kept, started_at, handed, whole })
+    Ok(Replayed { thread, kept, origin, handed, whole })
 }
 
 /// The ids of the thread files in `threads`, in increasing order, each named as [`thread_id`] says.
@@ -1113,14 +1131,14 @@ pub(crate) mod tests {
         store.close();
         drop(store);
 
-        assert_eq!((created.started_at.as_deref(), without.started_at), (Some(commit.as_str()), None));
+        assert_eq!((created.origin.started_at.as_deref(), without.origin.started_at), (Some(commit.as_str()), None));
         let first = std::fs::read_to_string(directory.thread_file(1)).unwrap();
         assert!(first.lines().next().unwrap().contains(&format!("\"started_at\":\"{commit}\"")), "{first}");
         let named = header(2, VERSION).replace("}\n", &format!(",\"send_id\":\"{send_id}\"}}\n"));
         assert_eq!(std::fs::read_to_string(directory.thread_file(2)).unwrap(), named);
         let store = Store::open(&directory.0).unwrap();
-        assert_eq!(store.load(ThreadId(1)).unwrap().started_at, Some(commit));
-        assert_eq!(store.load(ThreadId(2)).unwrap().started_at, None);
+        assert_eq!(store.load(ThreadId(1)).unwrap().origin.started_at, Some(commit));
+        assert_eq!(store.load(ThreadId(2)).unwrap().origin.started_at, None);
     }
 
     /// A thread's file as daemons before worktrees wrote it, whose header has no worktree, still loads: as the thread

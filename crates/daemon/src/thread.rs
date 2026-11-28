@@ -116,6 +116,18 @@ impl Thread {
         self.record.lock().thread.folder.clone()
     }
 
+    /// The name of the agent the thread runs on, and what that agent runs on, as its provider last said.
+    pub(crate) fn runs_on(&self) -> (String, Settings) {
+        let state = self.record.lock();
+        (state.thread.agent.clone(), state.thread.settings.clone())
+    }
+
+    /// Whether a turn runs: one the agent began by itself, or one that answers a message, from when the message is
+    /// to be handed to the agent, before the agent has taken it up, until the turn ends.
+    pub(crate) fn turn_running(&self) -> bool {
+        self.record.lock().turn.is_some()
+    }
+
     /// Tells the thread's clients, and its summary, that Git says the thread's folder stands at `head`, if Git said
     /// otherwise before. Where the folder stands is what Git says now, which is not the thread's to keep, so it is
     /// not recorded in the thread's file.
@@ -1849,7 +1861,7 @@ mod tests {
             let read = crate::store::read_thread(id, &std::fs::read(directory.thread_file(id.0)).unwrap()).unwrap();
             assert_eq!((read.worktree, &read), (worktree.is_some(), &loaded.thread), "in a worktree: {worktree:?}");
             assert!(loaded.handed.is_some(), "the hand-over was not read back, in a worktree: {worktree:?}");
-            assert_eq!(loaded.started_at, origin.started_at, "in a worktree: {worktree:?}");
+            assert_eq!(loaded.origin, origin, "in a worktree: {worktree:?}");
             let stored = store.resume(loaded);
             let (gate, opened) = (Arc::<tokio::sync::Notify>::default(), Opened::default());
             let agent = Ringing { gate: Arc::clone(&gate), bell: Arc::default(), opened: Arc::clone(&opened) };

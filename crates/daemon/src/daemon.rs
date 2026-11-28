@@ -2,10 +2,12 @@ use crate::account::Account;
 use crate::agent::{Agent, Constructor};
 use crate::git::Git;
 use crate::head::Heads;
-use crate::store::{Origin, Store, StoredThread};
+use crate::machines::Machines;
+use crate::store::{Origin, Store, StoredThread, Worktree};
 use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
-use nullcode_protocol::{Diff, NewWorktree, SendId, TerminalId, TerminalSize, ThreadId, ThreadSummary};
+use crate::tools::Tools;
+use nullcode_protocol::{Diff, NewWorktree, Removable, SendId, TerminalId, TerminalSize, ThreadId, ThreadSummary};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
@@ -15,17 +17,25 @@ use tokio::sync::{broadcast, watch};
 /// The most changes to the list a client may fall behind by before it is sent the whole list again instead.
 const LIST_BACKLOG: usize = 1024;
 
-/// The agents a daemon can start threads on, each under the name a client asks for it by.
+/// The agents a daemon can start threads on, each under the name a client asks for it by, and the tools the daemon
+/// serves their programs.
 #[derive(Default)]
 pub struct Agents {
     constructors: BTreeMap<String, Constructor>,
     /// The first registered, which starts a thread whose start names no agent.
     first: Option<String>,
+    tools: Tools,
 }
 
 impl Agents {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The tools the daemon serving these agents serves, for an agent to issue its programs tokens for, through a
+    /// [`Bridge`](crate::Bridge) to them.
+    pub fn tools(&self) -> Tools {
+        self.tools.clone()
     }
 
     /// Makes `name` start threads on the agent `constructor` makes for each thread's folder and what the thread's
@@ -55,6 +65,7 @@ pub(crate) struct Daemon {
     store: Store,
     git: Git,
     terminals: Terminals,
+    pub(crate) machines: Arc<Machines>,
     /// Held while a thread joins it and while the list is taken, so that a client that asks for the list is told
     /// of every thread, as it stands or as it joins.
     threads: Mutex<HashMap<ThreadId, Served>>,
@@ -128,13 +139,13 @@ fn forget(starting: &mut HashMap<SendId, Arc<Starting>>, send_id: SendId, under_
     }
 }
 
-/// A thread the daemon serves, what reads where its folder stands in Git, the commit the folder was at when the
-/// thread started, if Git could say, which what has changed in it is told from, and its terminal, if it has had one,
-/// which ends as it is dropped.
+/// A thread the daemon serves, what reads where its folder stands in Git, how it began, as its file records it: the
+/// worktree the daemon made for it, if it made one, and the commit the folder was at, if Git could say, which what has
+/// changed in it is told from; and its terminal, if it has had one, which ends as it is dropped.
 struct Served {
     thread: Arc<Thread>,
     head: Heads,
-    started_at: Option<String>,
+    origin: Origin,
     terminal: Option<Terminal>,
 }
 
@@ -149,9 +160,9 @@ impl Served {
         accounts: &Accounts,
         git: &Git,
     ) -> Self {
-        let (account, started_at) = (accounts.of(&stored.thread.agent, agent.as_ref()), stored.started_at.take());
+        let (account, origin) = (accounts.of(&stored.thread.agent, agent.as_ref()), std::mem::take(&mut stored.origin));
         let thread = Arc::new(Thread::start(stored, store.clone(), agent, list.clone(), account));
-        Self { head: Heads::follow(&thread, git.clone()), thread, started_at, terminal: None }
+        Self { head: Heads::follow(&thread, git.clone()), thread, origin, terminal: None }
     }
 }
 
@@ -192,6 +203,7 @@ impl Daemon {
         }
         Ok(Self {
             agents,
+            machines: Arc::new(Machines::new(store.machines().to_owned())),
             store,
             git,
             terminals,
@@ -330,7 +342,7 @@ impl Daemon {
     pub(crate) fn diff(&self, id: ThreadId) -> Option<impl Future<Output = Result<Diff, String>> + Send + 'static> {
         let threads = self.lock();
         let served = threads.get(&id)?;
-        let (git, folder, started_at) = (self.git.clone(), served.thread.folder(), served.started_at.clone());
+        let (git, folder, started_at) = (self.git.clone(), served.thread.folder(), served.origin.started_at.clone());
         Some(async move { git.diff(Path::new(&folder), started_at.as_deref()).await })
     }
 
@@ -394,23 +406,59 @@ impl Daemon {
         self.lock().values().for_each(|served| served.head.read());
     }
 
-    /// Deletes the thread `id`, as [`Thread::delete`] says, and once it is gone from disk takes it out of the table,
-    /// and returns once nothing its agent started still runs, nor anything in its terminal, with whether that is
-    /// known, as [`Thread::stop`] and [`Terminals::end_all_of`] say. The error says, for the user, why it was not
-    /// deleted.
-    pub(crate) async fn delete(&self, id: ThreadId) -> Result<bool, String> {
+    /// What deleting the thread `id` could remove: the worktree the daemon made for it, if no other thread works in
+    /// it, with what removing it would lose; or `None`, as for a thread the daemon does not have.
+    pub(crate) fn removable(&self, id: ThreadId) -> impl Future<Output = Option<Removable>> + Send + 'static {
+        let (worktree, git) = (self.unshared_worktree(id), self.git.clone());
+        async move {
+            let folder = worktree?.path;
+            let uncommitted = git.uncommitted(Path::new(&folder)).await;
+            Some(Removable { folder, uncommitted })
+        }
+    }
+
+    /// The worktree the daemon made for the thread `id`, if it has the thread and no other thread works in it.
+    fn unshared_worktree(&self, id: ThreadId) -> Option<Worktree> {
+        let threads = self.lock();
+        let worktree = threads.get(&id)?.origin.worktree.clone()?;
+        // Every folder is named with its links resolved, as the daemon made the worktree's.
+        let works_in = |served: &Served| Path::new(&served.thread.folder()).starts_with(&worktree.path);
+        let shared = threads.iter().any(|(other, served)| *other != id && works_in(served));
+        (!shared).then_some(worktree)
+    }
+
+    /// Deletes the thread `id`, as [`Thread::delete`] says, takes it out of the table once it is gone from disk, and
+    /// ends its agent and its terminal, as [`Thread::stop`] and [`Terminals::end_all_of`] say. It returns once the
+    /// thread is gone from disk; or, if `remove_worktree`, once the worktree the daemon made for it is removed, if it
+    /// made one, which Git does only once nothing of the thread runs, with why not if it was not. The error says, for
+    /// the user, why the thread was not deleted.
+    pub(crate) async fn delete(&self, id: ThreadId, remove_worktree: bool) -> Result<Option<String>, String> {
         let thread = self.thread(id).ok_or_else(|| no_such_thread(id))?;
         thread.delete(self.store.clone()).await.map_err(|error| error.to_string())?;
         let served = self.lock().remove(&id);
+        let worktree = served.as_ref().and_then(|served| served.origin.worktree.clone()).filter(|_| remove_worktree);
         // Its terminal, if one runs, begins to end as it is dropped, as every follower of it is told.
         drop(served);
-        let (agent, terminal) = tokio::join!(thread.stop(), self.terminals.end_all_of(id));
-        Ok(agent && terminal)
+        let terminals = self.terminals.clone();
+        let ending = async move {
+            tokio::join!(thread.stop(), terminals.end_all_of(id));
+        };
+        let Some(worktree) = worktree else {
+            tokio::spawn(ending);
+            return Ok(None);
+        };
+        ending.await;
+        Ok(self.git.remove_worktree(&worktree).await.err())
     }
 
     /// The names of the agents threads start on, the first being the one a start that names none is on.
     pub(crate) fn agents(&self) -> Vec<String> {
         self.agents.names()
+    }
+
+    /// The tools the daemon serves its agents' programs.
+    pub(crate) fn tools(&self) -> &Tools {
+        &self.agents.tools
     }
 
     /// Every thread's summary, in increasing order of id, and every change to the list from then on: the summary of

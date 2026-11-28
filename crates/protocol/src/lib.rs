@@ -61,17 +61,24 @@
 //!
 //! A [`ClientMessage::Delete`] deletes a thread: its agent is stopped, its terminal ended, and its record removed from
 //! disk, with the stored content no other thread refers to. The provider's own transcript of it, if the provider keeps
-//! one, is left alone. Once the thread is gone the daemon answers with [`DaemonMessage::Deleted`], saying whether
-//! everything its agent started, and everything in its terminal, is known to have ended, ends the thread for each
-//! connection that follows it with [`DaemonMessage::Gone`], after its last event, and takes it out of the list for each
-//! that follows the list with [`DaemonMessage::Unlisted`], after its last summary. On the connection that asked, the
-//! answer comes after both, where that connection follows the thread or the list, so nothing of the thread follows it
-//! but the answer to a diff of its folder asked before, which Git tells of the folder rather than the thread. A daemon
+//! one, is left alone. Once the thread is gone from disk the daemon answers with [`DaemonMessage::Deleted`], ends the
+//! thread for each connection that follows it with [`DaemonMessage::Gone`], after its last event, and takes it out of
+//! the list for each that follows the list with [`DaemonMessage::Unlisted`], after its last summary. A daemon
 //! never gives a deleted thread's id to another thread of the same state, so a client that still holds it is never
 //! shown another conversation under it by that daemon, or by one that comes back on that state. A daemon on other state
 //! numbers its threads by its own count, so an id names a thread only within one daemon's state. A connection that
 //! follows the thread's terminal is told it ended as for any terminal, by the terminal's own [`TerminalEvent::Ended`],
 //! which may come before the thread's end or after it.
+//!
+//! A client that pairs this machine with another speaks the [`machines`] protocol in place of this one, which its
+//! first line says.
+//!
+//! A delete may also remove the worktree the daemon made for the thread, which a client offers where a
+//! [`ClientMessage::Worktree`] finds it [`Removable`]: Git removes it once nothing of the thread runs, before the
+//! daemon answers, and the answer says why not if it was not removed. Its branch stays.
+//!
+//! A connection whose client opens with a [`tools::ToolsHello`] in place of its `Hello` speaks the [`tools`] protocol
+//! instead, for good: what the daemon's bridge says for a provider's program, whose tools the daemon serves.
 //!
 //! Nothing here opens a socket, so any transport that carries lines can carry the protocol.
 //!
@@ -84,8 +91,10 @@ mod frame;
 mod hex;
 mod local;
 mod log;
+pub mod machines;
 mod send_id;
 mod terminal;
+pub mod tools;
 
 pub use attachment::{Attachment, ContentHash};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
@@ -170,10 +179,15 @@ pub enum ClientMessage {
     Answer { thread: ThreadId, item: ItemId, answer: Answer },
     /// Deletes the thread: its turn, if one runs, ends where it is, its agent is stopped, and its record is removed
     /// from disk, with every stored content no other thread refers to, or, for any the daemon cannot remove then, at
-    /// its next start. A worktree the daemon made for the thread is left as it is, with its branch, and so is the
-    /// provider's own transcript of it. A send, interrupt, answer, reply, or look naming a thread the daemon no
+    /// its next start. The provider's own transcript of it is left alone. A worktree the daemon made for the thread is
+    /// left as it is, unless `remove_worktree`, when, once nothing of the thread runs, Git removes it, whatever it
+    /// holds; its branch stays either way. A send, interrupt, answer, reply, or look naming a thread the daemon no
     /// longer has changes nothing.
-    Delete { thread: ThreadId },
+    Delete { thread: ThreadId, remove_worktree: bool },
+    /// Asks whether deleting `thread` could remove its worktree: whether it works in a worktree the daemon made for it
+    /// that no other thread works in, and what removing it would lose. The daemon answers with a
+    /// [`DaemonMessage::Worktree`], which may come after the answers to what was sent after it.
+    Worktree { thread: ThreadId },
     /// Replies to the question `question` of the agent's [`ItemKind::Question`] `item`, counting from 0, if the item
     /// is still open when the daemon receives it, the question is the first without a reply, and the reply
     /// [fits](Reply::fits) it: the reply reaches every client, as [`ThreadEvent::Replied`], and once each question
@@ -302,13 +316,21 @@ pub enum DaemonMessage {
     Unlisted {
         thread: ThreadId,
     },
-    /// The thread a [`ClientMessage::Delete`] asked to delete, which is gone from disk. Its agent has been stopped, and
-    /// its terminal ended, and `ended` says whether everything the agent started, and everything in the terminal, is
-    /// known to have ended: false when the daemon gave up on some of it, as on a process that outlived being killed,
-    /// which may still be running.
+    /// The thread a [`ClientMessage::Delete`] asked to delete, which is gone from disk. Its agent and its terminal are
+    /// being ended.
     Deleted {
         thread: ThreadId,
-        ended: bool,
+        /// Why the worktree the delete asked to remove was not removed, in words for the user; `None` where it was, or
+        /// none was asked. The thread is deleted either way.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        not_removed: Option<String>,
+    },
+    /// What a [`ClientMessage::Worktree`] asked of `thread`: the worktree deleting it could remove, or `None` where
+    /// there is none, as for a thread the daemon made no worktree for, one whose worktree another thread works in, or
+    /// one the daemon does not have.
+    Worktree {
+        thread: ThreadId,
+        removable: Option<Removable>,
     },
     /// A thread the connection follows that was deleted, after its last event: the daemon has it no more, and nothing
     /// more of it comes, but for its terminal's own end, if the connection follows that, and the answer to a diff of
@@ -324,6 +346,25 @@ pub enum DaemonMessage {
         send_id: SendId,
         reason: String,
     },
+}
+
+/// A worktree the daemon made for a thread, which no other thread works in, and which deleting the thread may remove.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Removable {
+    /// The absolute path of the worktree's top folder.
+    pub folder: String,
+    /// What removing it would lose, as `git status` reports it as the daemon is asked, or `None` where Git could not
+    /// say.
+    pub uncommitted: Option<Uncommitted>,
+}
+
+/// What a worktree holds that no commit does, counted as `git status` lists it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Uncommitted {
+    /// The paths whose changes no commit holds, staged or not.
+    pub changed: u64,
+    /// The paths Git does not track and does not ignore, a folder of them as one.
+    pub untracked: u64,
 }
 
 /// A thread as a list shows it, kept by the daemon as the thread changes.
