@@ -6,7 +6,7 @@
 //! version Null Code was built with would fail to read whole. So they are read here with types of this module's own,
 //! which read only what Null Code uses and pass over the rest, a part at a time.
 
-use nullcode_protocol::{ItemKind, Setting, Settings};
+use nullcode_protocol::{ItemKind, Model, RuntimeMode, Selection, Setting, Settings};
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
@@ -63,6 +63,10 @@ pub(crate) struct Asked {
     pub deliberate: bool,
     /// The tool call the request is about, if the turn holds it.
     pub call: Option<Key>,
+    /// What kind of call it is, as Antigravity says, such as `read` or `execute`, if it says.
+    pub kind: Option<String>,
+    /// Whether it is to call a tool of the daemon's own tool server.
+    pub ours: bool,
     /// The options that allow the call once and reject it once, by their ids, if Antigravity offers them.
     pub allow_once: Option<String>,
     pub reject_once: Option<String>,
@@ -238,8 +242,8 @@ impl Translator {
     /// The request the parameters of a `session/request_permission` request make, or else where it failed to read.
     pub(crate) fn permission(&mut self, params: Option<&RawValue>) -> Result<Asked, String> {
         let unreadable = || "a permission request that is not of the expected shape".to_owned();
-        let params: PermissionParams =
-            serde_json::from_str(params.ok_or_else(unreadable)?.get()).map_err(|_| unreadable())?;
+        let params_text = params.ok_or_else(unreadable)?.get();
+        let params: PermissionParams = serde_json::from_str(params_text).map_err(|_| unreadable())?;
         if params.session_id != self.session {
             return Err("a permission request for another session".to_owned());
         }
@@ -258,7 +262,9 @@ impl Translator {
         let (allow_once, reject_once) = (option("allow_once"), option("reject_once"));
         let deliberate = input.is_none();
         let detail = input.map_or_else(|| UNSAID.to_owned(), |input| input.0);
-        Ok(Asked { text, detail, deliberate, call: call.map(|call| call.key), allow_once, reject_once })
+        let naming = serde_json::from_str::<Naming>(params_text);
+        let (kind, ours) = (params.tool_call.kind, naming.is_ok_and(|naming| naming.tool_call.ours()));
+        Ok(Asked { text, detail, deliberate, call: call.map(|call| call.key), kind, ours, allow_once, reject_once })
     }
 
     /// Ends what the turn left open as it ends well: the text or thinking streaming, and each call, with what it had
@@ -336,7 +342,7 @@ pub(crate) fn opened(result: &RawValue) -> Option<String> {
 pub(crate) fn settings(result: &RawValue) -> Settings {
     let Ok(answer) = serde_json::from_str::<SessionAnswer>(result.get()) else { return Settings::default() };
     let model = answer.config_options.into_iter().flat_map(|options| options.0).find_map(|option| match option {
-        Maybe::Expected(ConfigOption { category: Some(category), current_value: Some(value) })
+        Maybe::Expected(ConfigOption { category: Some(category), current_value: Some(value), .. })
             if category == "model" =>
         {
             Some(value)
@@ -351,6 +357,120 @@ pub(crate) fn settings(result: &RawValue) -> Settings {
         current.flatten().and_then(|name| Setting::new(name.to_lowercase())).or_else(|| Setting::new(current_mode_id))
     });
     Settings { model: model.and_then(Setting::new), mode }
+}
+
+/// What a session can be set to run on, and what it runs on, as Antigravity last said.
+#[derive(Debug, Default)]
+pub(crate) struct Configurable {
+    /// The id of the option that sets the session's mode, if Antigravity offers one; otherwise a mode is set by the
+    /// protocol's own call for it.
+    pub mode_option: Option<String>,
+    /// The ids of the modes the session can run in.
+    pub modes: Vec<String>,
+    pub mode: Option<String>,
+    /// The id of the option that sets the model, if Antigravity offers one.
+    pub model_option: Option<String>,
+    pub models: Vec<Model>,
+    pub model: Option<String>,
+}
+
+impl Configurable {
+    /// Takes what `result` says, the result of opening a session or of setting one of its options.
+    pub(crate) fn hear_answer(&mut self, result: &RawValue) {
+        let Ok(answer) = serde_json::from_str::<SessionAnswer>(result.get()) else { return };
+        if let Some(ModeState { current_mode_id, available_modes }) = answer.modes {
+            let modes = available_modes.into_iter().flat_map(|modes| modes.0);
+            let modes: Vec<_> = modes.filter_map(|mode| expected(mode).map(|mode| mode.id)).collect();
+            if !modes.is_empty() {
+                self.modes = modes;
+            }
+            self.mode = Some(current_mode_id);
+        }
+        if let Some(options) = answer.config_options {
+            self.hear_options(options);
+        }
+    }
+
+    /// Takes what the parameters of a `session/update` notification of the session `session` say of the session's
+    /// mode or options, if they say anything.
+    pub(crate) fn hear_update(&mut self, session: &str, params: Option<&RawValue>) {
+        let Some(Ok(params)) = params.map(|params| serde_json::from_str::<UpdateParams>(params.get())) else { return };
+        if params.session_id != session {
+            return;
+        }
+        match serde_json::from_str::<Configured>(params.update.get()) {
+            Ok(Configured::CurrentModeUpdate { current_mode_id }) => self.mode = Some(current_mode_id),
+            Ok(Configured::ConfigOptionUpdate { config_options }) => self.hear_options(config_options),
+            Ok(Configured::Other) | Err(_) => {}
+        }
+    }
+
+    fn hear_options(&mut self, options: Each<ConfigOption>) {
+        for option in options.0.into_iter().filter_map(expected) {
+            let ConfigOption { id: Some(id), category: Some(category), current_value, options } = option else {
+                continue;
+            };
+            let choices: Vec<Choice> = options
+                .into_iter()
+                .flat_map(|options| options.0)
+                .filter_map(expected)
+                .flat_map(|listed| match listed {
+                    Listed::One(choice) => vec![choice],
+                    Listed::Group { options } => options.0.into_iter().filter_map(expected).collect(),
+                })
+                .collect();
+            match category.as_str() {
+                "mode" => {
+                    self.mode_option = Some(id);
+                    self.mode = current_value.or(self.mode.take());
+                    if !choices.is_empty() {
+                        self.modes = choices.into_iter().map(|choice| choice.value).collect();
+                    }
+                }
+                "model" => {
+                    self.model_option = Some(id);
+                    self.model = current_value.or(self.model.take());
+                    if !choices.is_empty() {
+                        self.models = choices
+                            .into_iter()
+                            .map(|Choice { value, name, description }| Model {
+                                name: name.unwrap_or_else(|| value.clone()),
+                                id: value,
+                                description: description.unwrap_or_default(),
+                            })
+                            .collect();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The mode a session runs in for what the user chose, of the modes `modes`, as T3 Code puts it: Plan while the user
+/// plans first, Antigravity's own Auto in Auto, each where the session has it, and otherwise its default, in which
+/// Antigravity asks before what its own settings say and Null Code answers as the user's mode does.
+pub(crate) fn mode_for(selection: &Selection, modes: &[String]) -> String {
+    // A mode may be named by an address that ends in its name.
+    let named = |name: &str| modes.iter().find(|mode| mode.rsplit('#').next() == Some(name));
+    let planning = if selection.plan { named("plan").or_else(|| named("architect")) } else { None };
+    let auto = if selection.mode == RuntimeMode::Auto { named("auto") } else { None };
+    planning.or(auto).cloned().unwrap_or_else(|| "default".to_owned())
+}
+
+/// Whether a permission request for a call of the kind `kind`, of the daemon's own tool server if `ours`, is allowed
+/// without asking the user in `mode`, as T3 Code decides it: a read never asks but in Auto, where Antigravity's own
+/// Auto has judged already what it asks, an edit does not in Auto-accept edits, the daemon's own tools do not in
+/// either, as the daemon checks what they may do itself, and nothing does in Full access.
+pub(crate) fn allowed_unasked(mode: RuntimeMode, kind: Option<&str>, ours: bool) -> bool {
+    let reads = matches!(kind, Some("read" | "search" | "think"));
+    let edits = matches!(kind, Some("edit" | "delete" | "move"));
+    match mode {
+        RuntimeMode::ApprovalRequired => reads,
+        RuntimeMode::AutoAcceptEdits => reads || edits || ours,
+        RuntimeMode::Auto => ours,
+        RuntimeMode::FullAccess => true,
+    }
 }
 
 /// Why a turn ended, when Antigravity gives a reason Null Code does not know, or none.
@@ -432,9 +552,42 @@ struct ModeInfo {
 #[serde(rename_all = "camelCase")]
 struct ConfigOption {
     #[serde(default, deserialize_with = "lenient")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
     category: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     current_value: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    options: Option<Each<Listed>>,
+}
+
+/// A choice of an option, or a group of them.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Listed {
+    One(Choice),
+    Group { options: Each<Choice> },
+}
+
+#[derive(Deserialize)]
+struct Choice {
+    value: String,
+    #[serde(default, deserialize_with = "lenient")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    description: Option<String>,
+}
+
+/// The updates that say what a session runs on.
+#[derive(Deserialize)]
+#[serde(tag = "sessionUpdate", rename_all = "snake_case")]
+enum Configured {
+    #[serde(rename_all = "camelCase")]
+    CurrentModeUpdate { current_mode_id: String },
+    #[serde(rename_all = "camelCase")]
+    ConfigOptionUpdate { config_options: Each<ConfigOption> },
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Deserialize)]
@@ -540,6 +693,60 @@ struct RequestedCall {
     title: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     raw_input: Option<Input>,
+    #[serde(default, deserialize_with = "lenient")]
+    kind: Option<String>,
+}
+
+/// A permission request's call, as far as telling whether it is of the daemon's own tool server.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Naming {
+    tool_call: NamedCall,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NamedCall {
+    #[serde(default, deserialize_with = "lenient")]
+    title: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    raw_input: Option<Named>,
+}
+
+/// What a call's input names: the server and tool of a call through Antigravity's `call_mcp_tool`, or the command a
+/// call runs.
+#[derive(Deserialize)]
+struct Named {
+    #[serde(default, rename = "ServerName", deserialize_with = "lenient")]
+    server: Option<String>,
+    #[serde(default, rename = "ToolName", deserialize_with = "lenient")]
+    tool: Option<String>,
+    #[serde(default, rename = "CommandLine", deserialize_with = "lenient")]
+    command: Option<String>,
+}
+
+impl NamedCall {
+    /// Whether the call is of a tool of the daemon's own tool server, as T3 Code tells one of its own: by the server
+    /// and tool the input of `call_mcp_tool`, titled `MCP Tool <tool>`, names, or else by a title of `Run
+    /// mcp_<server>_<tool>` on a call that runs no command.
+    fn ours(&self) -> bool {
+        let title = self.title.as_deref().unwrap_or("").trim();
+        let tool = |prefix: &str| {
+            let tool = title.strip_prefix(prefix)?;
+            let tool = tool.strip_suffix('?').unwrap_or(tool);
+            let named = !tool.is_empty() && tool.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            (named && crate::tools::serves(tool)).then_some(tool)
+        };
+        let named = self.raw_input.as_ref();
+        if title.starts_with("MCP Tool ") {
+            return tool("MCP Tool ").is_some_and(|tool| {
+                named.is_some_and(|named| {
+                    named.server.as_deref() == Some(super::TOOL_SERVER) && named.tool.as_deref() == Some(tool)
+                })
+            });
+        }
+        named.is_none_or(|named| named.command.is_none()) && tool(&format!("Run mcp_{}_", super::TOOL_SERVER)).is_some()
+    }
 }
 
 #[derive(Deserialize)]
@@ -559,6 +766,14 @@ struct Each<T>(Vec<Maybe<T>>);
 enum Maybe<T> {
     Expected(T),
     Unexpected(#[allow(dead_code, reason = "read only to tell it from what is expected")] IgnoredAny),
+}
+
+/// What `maybe` holds, if it is of the shape expected.
+fn expected<T>(maybe: Maybe<T>) -> Option<T> {
+    match maybe {
+        Maybe::Expected(value) => Some(value),
+        Maybe::Unexpected(_) => None,
+    }
 }
 
 /// A value of the shape `T`, or else `None`, as for a value that is missing.
@@ -843,6 +1058,8 @@ mod tests {
                 detail: "CommandLine: touch a\nWaitMsBeforeAsync: 5000".to_owned(),
                 deliberate: false,
                 call: Some(Key(1)),
+                kind: None,
+                ours: false,
                 allow_once: Some("allow".to_owned()),
                 reject_once: Some("deny".to_owned()),
             }
@@ -885,6 +1102,26 @@ mod tests {
         let asked = translator.permission(Some(&request)).unwrap();
 
         assert_eq!((asked.text.as_str(), asked.detail.as_str(), asked.deliberate), ("Run command", UNSAID, true));
+    }
+
+    /// A call is of the daemon's own tool server, which Auto and Auto-accept edits allow unasked, only as T3 Code
+    /// tells one: by its title naming the server and one of the daemon's tools, or by the server and tool
+    /// `call_mcp_tool` names; never a command, another server's tool, or a tool the daemon does not serve.
+    #[test]
+    fn only_a_call_of_one_of_the_daemons_own_tools_is_taken_for_one() {
+        let ours = |title: &str, input: Value| {
+            let request = json!({"sessionId": "s", "toolCall": {"toolCallId": "c", "title": title, "rawInput": input},
+                "options": []});
+            Translator::new("s").permission(Some(&raw(&request))).unwrap().ours
+        };
+        let through = |server: &str| json!({"ServerName": server, "ToolName": "task_status"});
+
+        assert!(ours("Run mcp_nullcode_task_status?", json!({"task": "t"})));
+        assert!(ours("MCP Tool task_status", through("nullcode")));
+        assert!(!ours("MCP Tool task_status", through("docs")));
+        assert!(!ours("Run mcp_nullcode_task_status", json!({"CommandLine": "rm -rf x"})));
+        assert!(!ours("Run mcp_docs_task_status", json!({})));
+        assert!(!ours("Run mcp_nullcode_rm", json!({})));
     }
 
     /// What is known of a call is kept until the turn ends, so a request about a call that has already ended still

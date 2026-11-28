@@ -4,8 +4,8 @@
 
 use nullcode_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest};
 use nullcode_protocol::{
-    ClientMessage, DaemonMessage, Hello, Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadSummary, decode,
-    encode,
+    ClientMessage, DaemonMessage, Hello, RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadSummary,
+    decode, encode,
 };
 use nullcode_testing::TestFolder;
 use nullcoded::{Agents, Git, LocalSocket, Store, Terminals, serve};
@@ -20,6 +20,11 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 /// fast the daemon is, and so far beyond anything a loaded machine takes, an interrupted agent's stopping, in which the
 /// daemon may send nothing, and a refused start's every `git` among it.
 pub const HUNG: Duration = Duration::from_secs(120);
+
+/// What a message runs on for its agent to ask before it acts, as a new thread's Full access does not.
+pub fn supervised() -> Option<Selection> {
+    Some(Selection { mode: RuntimeMode::ApprovalRequired, ..Selection::default() })
+}
 
 /// The name of the socket in a [`SocketPath`]'s folder.
 const SOCKET: &str = "nullcoded.sock";

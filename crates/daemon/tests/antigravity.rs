@@ -6,9 +6,10 @@ mod client;
 
 use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Thinking, ToolCall, UserMessage};
 use agent_client_protocol_schema::v1::InitializeRequest;
-use client::{Client, Run, SocketPath, temp_folder};
+use client::{Client, Run, SocketPath, supervised, temp_folder};
 use nullcode_protocol::{
-    Answer, Attachment, ClientMessage, ItemId, ItemKind, ItemState, Limits, Request, SendId, Setting, Settings, Thread,
+    Answer, Attachment, ClientMessage, ItemId, ItemKind, ItemState, Limits, Model, Request, RuntimeMode, Selection,
+    SendId, Setting, Settings, Thread,
 };
 use nullcoded::{Adapter, Agents, Antigravity};
 use serde_json::{Value, json};
@@ -152,8 +153,12 @@ fn prompts(steps: &[Step]) -> Vec<String> {
 }
 
 fn agents(antigravity: &Antigravity) -> Agents {
-    let antigravity = antigravity.clone();
-    Agents::new().register("antigravity", move |folder, kept| Box::new(antigravity.agent(folder, kept)))
+    let (lister, antigravity) = (antigravity.lister(), antigravity.clone());
+    Agents::new().register_choosing(
+        "antigravity",
+        move |folder, kept| Box::new(antigravity.agent(folder, kept)),
+        lister,
+    )
 }
 
 /// Starts a thread on Antigravity and sends it `prompts` one turn apart, returning the thread after them.
@@ -323,7 +328,7 @@ async fn replay_answering(answers: [Answer; 2]) -> Thread {
                 thread: thread.id,
                 text: prompt,
                 send_id: SendId::new().unwrap(),
-                selection: None,
+                selection: supervised(),
             })
             .await;
         let requests = |thread: &Thread| thread.items.iter().filter(|item| item.kind == PermissionRequest).count();
@@ -700,7 +705,7 @@ async fn what_agy_writes_that_null_code_does_not_know_is_passed_over_and_an_unkn
     client::start_daemon(&path, agents(&antigravity));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
-    client.exchange(&mut thread, "First").await;
+    client.exchange_on(&mut thread, "First", supervised()).await;
     client.exchange(&mut thread, "Second").await;
 
     assert_eq!(
@@ -749,7 +754,7 @@ async fn a_request_open_as_the_user_interrupts_is_answered_as_cancelled() {
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
-            selection: None,
+            selection: supervised(),
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
@@ -768,6 +773,74 @@ async fn a_request_open_as_the_user_interrupts_is_answered_as_cancelled() {
     let sent = given.lock().unwrap()[0].sent.clone();
     assert_eq!(sent[3], json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": SESSION}}));
     assert_eq!(sent[4], json!({"jsonrpc": "2.0", "id": 4, "result": {"outcome": {"outcome": "cancelled"}}}));
+}
+
+/// The model and mode a message is sent on are set on the session before the prompt, by the session's own options
+/// for them, as T3 Code sets them.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_model_and_mode_a_message_is_sent_on_are_set_on_the_session_before_its_prompt() {
+    let choices =
+        |values: &[&str]| values.iter().map(|value| json!({"value": value, "name": value})).collect::<Vec<_>>();
+    let options = json!([
+        {"id": "model", "category": "model", "type": "select", "currentValue": "gemini-a",
+            "options": choices(&["gemini-a", "gemini-b"])},
+        {"id": "mode", "category": "mode", "type": "select", "currentValue": "default",
+            "options": choices(&["default", "accept-edits", "auto", "plan"])},
+    ]);
+    let process = [
+        vec![Step::Take, Step::Write(initialized(1)), Step::Take],
+        vec![Step::Write(answer(1, json!({"sessionId": SESSION, "configOptions": options})))],
+        vec![Step::Take, Step::Write(answer(2, json!({}))), Step::Take, Step::Write(answer(3, json!({})))],
+        turn(4, "Planned"),
+    ]
+    .concat();
+    let (antigravity, given) = scripted(vec![process]);
+    let path = SocketPath::new();
+    client::start_daemon(&path, agents(&antigravity));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
+
+    let model = Model { id: "gemini-b".to_owned(), name: "gemini-b".to_owned(), description: String::new() };
+    let selection = Selection { model: Some(model), mode: RuntimeMode::ApprovalRequired, plan: true };
+    client.exchange_on(&mut thread, "Plan it", Some(selection)).await;
+
+    let sent = sent(&given, 0);
+    let set = |line: &Value| (line["method"].clone(), line["params"].clone());
+    assert_eq!(
+        [set(&sent[2]), set(&sent[3])],
+        [
+            (json!("session/set_config_option"), json!({"sessionId": SESSION, "configId": "mode", "value": "plan"})),
+            (
+                json!("session/set_config_option"),
+                json!({"sessionId": SESSION, "configId": "model", "value": "gemini-b"})
+            ),
+        ]
+    );
+    assert_eq!(sent[4]["method"], "session/prompt");
+}
+
+/// In Full access, where a new thread starts, a call `agy` asks permission for is allowed once without asking the
+/// user, as T3 Code allows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn in_full_access_a_call_is_allowed_once_without_asking() {
+    let process = [
+        ready(false),
+        vec![
+            Step::Take,
+            Step::Write(permission(json!(4), json!({"toolCallId": "c", "title": "ls"}))),
+            Step::Take,
+            Step::Write(ended(2, "end_turn")),
+        ],
+    ]
+    .concat();
+    let (antigravity, given) = scripted(vec![process]);
+
+    let thread = conversed(&antigravity, &["First"]).await;
+
+    assert!(thread.items.iter().all(|item| item.kind != PermissionRequest), "{thread:#?}");
+    assert_eq!(
+        sent(&given, 0)[3],
+        json!({"jsonrpc": "2.0", "id": 4, "result": {"outcome": {"outcome": "selected", "optionId": "allow"}}})
+    );
 }
 
 /// Null Code offers only allowing a call once or denying it. A request that offers no option for the user's answer
@@ -792,7 +865,7 @@ async fn a_request_with_no_option_for_the_users_answer_is_answered_as_cancelled(
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
-            selection: None,
+            selection: supervised(),
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
@@ -843,7 +916,10 @@ async fn a_request_open_as_the_turn_ends_is_answered_as_cancelled_without_waitin
     .concat();
     let (antigravity, given) = scripted(vec![process]);
 
-    let thread = conversed(&antigravity, &["First"]).await;
+    let path = SocketPath::new();
+    client::start_daemon(&path, agents(&antigravity));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
+    client.exchange_on(&mut thread, "First", supervised()).await;
 
     assert_eq!(conversation(&thread)[1..], [(PermissionRequest, "ls", true)]);
     assert_eq!(received(&given, 0, 4).await[3..], [cancelled(json!("p"))]);
@@ -933,7 +1009,7 @@ async fn a_request_shows_the_input_its_calls_updates_gave_or_else_says_none_was_
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
-            selection: None,
+            selection: supervised(),
         })
         .await;
     for (count, answer) in [(1, Answer::Allow), (2, Answer::Deny)] {

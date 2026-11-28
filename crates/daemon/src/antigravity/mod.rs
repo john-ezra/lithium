@@ -8,7 +8,7 @@
 mod rpc;
 mod translate;
 
-use crate::agent::{Agent, EndedFuture, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
+use crate::agent::{Agent, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
 use crate::child::group::Groups;
 use crate::child::{ANSWER_WITHIN, Adapter, Awaited};
 use crate::tools::{Bridge, Issued, Server};
@@ -16,9 +16,9 @@ use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
     CancelNotification, ContentBlock, EnvVariable, ErrorCode, InitializeRequest, LoadSessionRequest, McpServer,
     McpServerStdio, NewSessionRequest, PromptRequest, RequestId, RequestPermissionOutcome, RequestPermissionResponse,
-    ResumeSessionRequest, SelectedPermissionOutcome, TextContent,
+    ResumeSessionRequest, SelectedPermissionOutcome, SetSessionConfigOptionRequest, SetSessionModeRequest, TextContent,
 };
-use nullcode_protocol::{Answer, ItemId, ThreadId};
+use nullcode_protocol::{Answer, ItemId, Model, ModelList, Selection, ThreadId};
 use rpc::{Calls, Incoming, Refusal, Unreadable};
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -26,9 +26,9 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::process::Command;
-use translate::{Key, Step, Translator};
+use translate::{Configurable, Key, Step, Translator};
 
 /// Starts an `agy acp`, or a stand-in for one, for a thread whose folder is given, holding what it is handed for as
 /// long as it runs.
@@ -36,14 +36,21 @@ type Launch = dyn Fn(ThreadId, PathBuf, Option<Issued>) -> Pin<Box<dyn Future<Ou
     + Send
     + Sync;
 
-/// How the daemon reaches Antigravity: how it starts `agy acp` for a thread, and the bridge to the daemon's tools, if
-/// Antigravity is offered them.
+/// How the daemon reaches Antigravity: how it starts `agy acp` for a thread, the bridge to the daemon's tools, if
+/// Antigravity is offered them, and the models its sessions offer.
 #[derive(Clone)]
 pub struct Antigravity {
     launch: Arc<Launch>,
     groups: Groups,
     bridge: Option<Bridge>,
+    /// The models the last session opened offered, which are the user's choice of models: none is listed before a
+    /// session has opened, since `agy` is started only for a thread.
+    models: Arc<Mutex<Vec<Model>>>,
 }
+
+/// Why no models are listed for Antigravity before any session of it has opened.
+const NOT_YET_LISTED: &str = "Antigravity says which models it offers once a thread of it has opened a session. Send \
+                              a message on an Antigravity thread, then look again.";
 
 /// `error`, from starting `command` in `folder`, in the user's words when it is that the program is not on the
 /// daemon's `PATH`. Starting says only that something was not found, which may also be the folder.
@@ -65,7 +72,7 @@ impl Antigravity {
             let adapter = launch(&folder);
             Box::pin(async { adapter })
         };
-        Self { launch: Arc::new(launch), groups: Groups::default(), bridge: None }
+        Self { launch: Arc::new(launch), groups: Groups::default(), bridge: None, models: Arc::default() }
     }
 
     /// Reaches Antigravity through processes started from the command `command` makes, each in the thread's folder
@@ -84,7 +91,7 @@ impl Antigravity {
                 })
             }
         };
-        Self { launch: Arc::new(launch), groups, bridge: None }
+        Self { launch: Arc::new(launch), groups, bridge: None, models: Arc::default() }
     }
 
     /// Offers Antigravity the daemon's tools, through `bridge`, which each session an `agy` opens, resumes, or loads
@@ -93,6 +100,19 @@ impl Antigravity {
     /// of its own.
     pub fn offering(self, bridge: Bridge) -> Self {
         Self { bridge: Some(bridge), ..self }
+    }
+
+    /// How Antigravity lists the models it offers: as the last session opened offered them.
+    pub fn lister(&self) -> Lister {
+        let models = Arc::clone(&self.models);
+        Arc::new(move || {
+            let models = models.lock().expect("the models are consistent").clone();
+            let listed = match models.is_empty() {
+                true => ModelList::Unavailable { reason: NOT_YET_LISTED.to_owned() },
+                false => ModelList::Listed { models },
+            };
+            Box::pin(std::future::ready(listed))
+        })
     }
 
     /// The `agy` on `PATH`, whose sign-in it uses.
@@ -143,6 +163,8 @@ struct Connection {
     adapter: Adapter,
     calls: Calls,
     session: String,
+    /// What the session can be set to run on, and runs on.
+    config: Configurable,
 }
 
 /// How a turn fails when Antigravity is not signed in, which it says by refusing a call as the protocol says.
@@ -165,6 +187,9 @@ const UNFOLLOWABLE: &str = "Antigravity did not answer as the Agent Client Proto
 /// How a turn fails when the session the thread had is gone, which the next message replaces.
 const LOST: &str = "Antigravity no longer has this thread's session, so it did not take this message. Send it again \
                     to carry on in a new session, which will not know what was said before.";
+
+/// What a turn whose session would not be set to run on what the user chose says Antigravity did.
+const UNCHOSEN: &str = "would not run on the model or mode chosen";
 
 /// How a turn fails when the user interrupts it before the message is sent.
 const INTERRUPTED: &str = "Interrupted before this message was sent.";
@@ -232,12 +257,46 @@ impl Connection {
                 eprintln!("nullcoded: refused a request of Antigravity's for a method Null Code does not serve");
                 self.adapter.send(&rpc::refuse(id));
             }
+            Ok(Incoming::Notification { method, params }) if method == "session/update" => {
+                self.config.hear_update(&self.session, params.as_deref());
+            }
             Ok(Incoming::Notification { .. }) => {}
             Ok(Incoming::Answer { .. } | Incoming::Stray) => {
                 eprintln!("nullcoded: skipped an answer from Antigravity to no call Null Code awaits");
             }
             Err(Unreadable) => eprintln!("nullcoded: skipped a line from Antigravity that is not a JSON-RPC message"),
         }
+    }
+
+    /// Sets the session to run on `selection`, as T3 Code sets it: its mode, as [`translate::mode_for`] says, and the
+    /// model, if one is chosen. Each is set only where the session runs on something else.
+    async fn choose(&mut self, selection: &Selection, turn: &mut Turn) -> Result<(), Unanswered> {
+        let mode = translate::mode_for(selection, &self.config.modes);
+        let settable = self.config.mode_option.is_some() || !self.config.modes.is_empty();
+        if settable && self.config.mode.as_ref() != Some(&mode) {
+            let answered = match self.config.mode_option.clone() {
+                Some(option) => {
+                    let set = SetSessionConfigOptionRequest::new(self.session.clone(), option, mode.as_str());
+                    self.call("session/set_config_option", set, turn).await?
+                }
+                None => {
+                    let set = SetSessionModeRequest::new(self.session.clone(), mode.clone());
+                    self.call("session/set_mode", set, turn).await?
+                }
+            };
+            self.config.mode = Some(mode);
+            self.config.hear_answer(&answered);
+        }
+        if let Some(Model { id, .. }) = &selection.model
+            && self.config.model.as_ref() != Some(id)
+        {
+            let option = self.config.model_option.clone().unwrap_or_else(|| "model".to_owned());
+            let set = SetSessionConfigOptionRequest::new(self.session.clone(), option, id.as_str());
+            let answered = self.call("session/set_config_option", set, turn).await?;
+            self.config.model = Some(id.clone());
+            self.config.hear_answer(&answered);
+        }
+        Ok(())
     }
 
     /// Sends `text` as a prompt in the session, writes it whole, and returns the call's id; or `None` if `agy` ends
@@ -265,8 +324,11 @@ impl Connection {
 fn mcp_server(tools: &Server) -> McpServer {
     let env = tools.env.iter().map(|(name, value)| EnvVariable::new(*name, value)).collect();
     let args = tools.args.iter().map(|arg| (*arg).to_owned()).collect();
-    McpServer::Stdio(McpServerStdio::new("nullcode", &tools.command).args(args).env(env))
+    McpServer::Stdio(McpServerStdio::new(TOOL_SERVER, &tools.command).args(args).env(env))
 }
+
+/// The name Antigravity knows the daemon's tool server by.
+const TOOL_SERVER: &str = "nullcode";
 
 /// The answer to a permission request that allows nothing, as the protocol answers one whose turn is cancelled.
 fn cancelled() -> RequestPermissionResponse {
@@ -294,20 +356,38 @@ struct Open {
 }
 
 impl AntigravityAgent {
-    /// A connection that has been written the prompt `text` whole, and the prompt's id: the one kept from the last
-    /// turn, unless it is found to have ended, or else a new one, which resumes the session if there is one. The
-    /// prompt is written whole once, whichever it is.
+    /// A connection that has been written the prompt `text` whole, and the prompt's id, its session set to run on what
+    /// the user chose: the one kept from the last turn, unless it is found to have ended, or else a new one, which
+    /// resumes the session if there is one. The prompt is written whole once, whichever it is.
     async fn deliver(&mut self, text: &str, turn: &mut Turn) -> Result<(Connection, i64), TurnFailed> {
+        let selection = turn.selection();
         if let Some(mut connection) = self.connection.take() {
-            if let Err(failed) = turn.handing_over() {
-                self.connection = Some(connection);
-                return Err(failed);
-            }
-            if let Some(prompt) = connection.prompt(text, turn).await? {
-                return Ok((connection, prompt));
+            match connection.choose(&selection, turn).await {
+                Ok(()) => {
+                    if let Err(failed) = turn.handing_over() {
+                        self.connection = Some(connection);
+                        return Err(failed);
+                    }
+                    if let Some(prompt) = connection.prompt(text, turn).await? {
+                        return Ok((connection, prompt));
+                    }
+                }
+                Err(Unanswered::Stopped) => {}
+                Err(unanswered) => {
+                    // One that did not answer in time is let go.
+                    let late = matches!(unanswered, Unanswered::Late);
+                    let failed = Self::unanswered(&mut connection, unanswered, UNCHOSEN).await;
+                    if !late {
+                        self.connection = Some(connection);
+                    }
+                    return Err(failed);
+                }
             }
         }
         let mut connection = self.connect(turn).await?;
+        if let Err(unanswered) = connection.choose(&selection, turn).await {
+            return Err(Self::unanswered(&mut connection, unanswered, UNCHOSEN).await);
+        }
         turn.handing_over()?;
         match connection.prompt(text, turn).await? {
             Some(prompt) => Ok((connection, prompt)),
@@ -324,7 +404,8 @@ impl AntigravityAgent {
         let servers: Vec<McpServer> = tools.iter().map(mcp_server).collect();
         let adapter =
             (self.antigravity.launch)(turn.thread(), self.folder.clone(), issued).await.map_err(would_not_start)?;
-        let mut connection = Connection { adapter, calls: Calls::default(), session: String::new() };
+        let mut connection =
+            Connection { adapter, calls: Calls::default(), session: String::new(), config: Configurable::default() };
         let initialized = match connection.call("initialize", InitializeRequest::new(ProtocolVersion::V1), turn).await {
             Ok(result) => result,
             Err(unanswered) => return Err(Self::unanswered(&mut connection, unanswered, "would not start").await),
@@ -353,6 +434,7 @@ impl AntigravityAgent {
             };
             turn.keep(&session);
             turn.settings(translate::settings(&opened));
+            self.hear_opened(&mut connection, &opened);
             self.session = Some(session.clone());
             connection.session = session;
             return Ok(connection);
@@ -374,6 +456,7 @@ impl AntigravityAgent {
         match resumed {
             Ok(resumed) => {
                 turn.settings(translate::settings(&resumed));
+                self.hear_opened(&mut connection, &resumed);
                 connection.session = session;
                 Ok(connection)
             }
@@ -381,6 +464,15 @@ impl AntigravityAgent {
             Err(unanswered) => {
                 Err(Self::unanswered(&mut connection, unanswered, "could not resume this thread's session").await)
             }
+        }
+    }
+
+    /// Takes what `opened`, the result of opening the session in `connection`, says it can be set to run on, and the
+    /// models it offers, which are the user's choice from then on.
+    fn hear_opened(&self, connection: &mut Connection, opened: &RawValue) {
+        connection.config.hear_answer(opened);
+        if !connection.config.models.is_empty() {
+            *self.antigravity.models.lock().expect("the models are consistent") = connection.config.models.clone();
         }
     }
 
@@ -491,6 +583,7 @@ impl AntigravityAgent {
                     return ended;
                 }
                 Ok(Incoming::Notification { method, params }) if method == "session/update" => {
+                    connection.config.hear_update(&connection.session, params.as_deref());
                     apply(translator.update(params.as_deref()), turn, &mut items, &mut taken).await;
                 }
                 Ok(Incoming::Notification { .. }) => {
@@ -507,6 +600,12 @@ impl AntigravityAgent {
                     };
                     taken = true;
                     turn.taken_up();
+                    if !interrupted
+                        && translate::allowed_unasked(turn.selection().mode, request.kind.as_deref(), request.ours)
+                    {
+                        connection.adapter.send(&rpc::reply(id, chosen(request.allow_once)));
+                        continue;
+                    }
                     let call = request.call.and_then(|call| items.get(&call));
                     let item = turn.ask(&request.text, call, request.deliberate, Some(&request.detail)).await;
                     if interrupted {

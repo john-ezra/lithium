@@ -22,6 +22,7 @@ mod mcp;
 mod send;
 
 pub use bridge::bridge;
+pub(crate) use mcp::serves;
 
 use crate::connection::{Lines, Writer};
 use crate::daemon::Daemon;

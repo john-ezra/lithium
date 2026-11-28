@@ -5,10 +5,10 @@
 mod client;
 
 use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Thinking, ToolCall, UserMessage};
-use client::{Client, Run, SocketPath, temp_folder};
+use client::{Client, Run, SocketPath, supervised, temp_folder};
 use nullcode_protocol::{
-    Answer, Attachment, ClientMessage, Heard, ItemId, ItemKind, ItemState, Limit, Limits, Request, SendId, Setting,
-    Settings, Thread, Used, Window,
+    Answer, Attachment, ClientMessage, Heard, ItemId, ItemKind, ItemState, Limit, Limits, Model, Request, RuntimeMode,
+    Selection, SendId, Setting, Settings, Thread, Used, Window,
 };
 use nullcoded::{Adapter, Agents, Codex};
 use serde::Deserialize;
@@ -24,7 +24,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines};
 use tokio::process::Command;
 
 fn agents(codex: Codex) -> Agents {
-    Agents::new().register("codex", move |folder, kept| Box::new(codex.agent(folder, kept)))
+    let lister = codex.lister();
+    Agents::new().register_choosing("codex", move |folder, kept| Box::new(codex.agent(folder, kept)), lister)
 }
 
 /// Serves a daemon whose `codex` agent is `codex`, until the test's runtime ends.
@@ -36,7 +37,7 @@ fn start_daemon(path: &SocketPath, codex: Codex) {
 async fn converse(path: &Path, prompts: &[&str]) -> Thread {
     let (mut client, mut thread) = Client::with_thread(path, "codex", &temp_folder()).await;
     for prompt in prompts {
-        client.exchange(&mut thread, prompt).await;
+        client.exchange_on(&mut thread, prompt, supervised()).await;
     }
     thread
 }
@@ -56,16 +57,19 @@ fn handshake(conversation: Option<&str>) -> [Value; 4] {
     let loads = match conversation {
         Some(id) => json!({
             "id": 2, "method": "thread/resume",
-            "params": {"threadId": id, "approvalPolicy": "untrusted", "excludeTurns": true}
+            "params": {"threadId": id, "excludeTurns": true}
         }),
         None => json!({
-            "id": 2, "method": "thread/start", "params": {"cwd": temp_folder(), "approvalPolicy": "untrusted"}
+            "id": 2, "method": "thread/start", "params": {"cwd": temp_folder()}
         }),
     };
     [
         json!({
             "id": 0, "method": "initialize",
-            "params": {"clientInfo": {"name": "nullcode", "version": env!("CARGO_PKG_VERSION")}}
+            "params": {
+                "clientInfo": {"name": "nullcode", "version": env!("CARGO_PKG_VERSION")},
+                "capabilities": {"experimentalApi": true}
+            }
         }),
         json!({"method": "initialized"}),
         json!({"id": 1, "method": "account/read", "params": {"refreshToken": false}}),
@@ -73,11 +77,24 @@ fn handshake(conversation: Option<&str>) -> [Value; 4] {
     ]
 }
 
+/// The request that starts a turn of `conversation` with the message `text` in Supervised, as every message of these
+/// tests is sent, for Codex to ask before it acts.
 fn turn_start(id: i64, conversation: &str, text: &str) -> Value {
     json!({
         "id": id, "method": "turn/start",
-        "params": {"threadId": conversation, "input": [{"type": "text", "text": text}]}
+        "params": {
+            "threadId": conversation, "input": [{"type": "text", "text": text}],
+            "approvalPolicy": "untrusted", "approvalsReviewer": "user", "sandboxPolicy": {"type": "readOnly"}
+        }
     })
+}
+
+/// As [`turn_start`], in a recorded conversation, which Codex said runs on `model`, the model the turn works in as it
+/// does not plan.
+fn recorded_turn_start(id: i64, conversation: &str, text: &str, model: &str) -> Value {
+    let mut line = turn_start(id, conversation, text);
+    line["params"]["collaborationMode"] = json!({"mode": "default", "settings": {"model": model}});
+    line
 }
 
 fn turn_interrupt(id: i64, conversation: &str, turn: &str) -> Value {
@@ -306,7 +323,7 @@ async fn a_recorded_turn_replays_as_the_users_message_and_codexs_reply() {
     let prompt = "Respond with the following text: fixture simple ok";
     assert_eq!(conversation(&thread), [(UserMessage, prompt, false), (AssistantText, "fixture simple ok", false)]);
     let conversation = "01a0d5eb-f0c0-7481-a417-5e8871805cbc";
-    assert_eq!(given, [launch(None, [turn_start(3, conversation, prompt)])]);
+    assert_eq!(given, [launch(None, [recorded_turn_start(3, conversation, prompt, "gpt-6-luna")])]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -325,7 +342,16 @@ async fn recorded_turns_replay_in_one_conversation_of_one_app_server() {
         ]
     );
     let conversation = "01a0d5ed-187d-70c2-b4b6-b6881a68de09";
-    assert_eq!(given, [launch(None, [turn_start(3, conversation, first), turn_start(4, conversation, second)])]);
+    assert_eq!(
+        given,
+        [launch(
+            None,
+            [
+                recorded_turn_start(3, conversation, first, "gpt-6-luna"),
+                recorded_turn_start(4, conversation, second, "gpt-6-luna")
+            ]
+        )]
+    );
 }
 
 /// Codex's command shows as a tool call that holds what the command wrote, between the replies that stream around it.
@@ -373,8 +399,8 @@ async fn a_turn_after_the_app_server_exited_starts_another_that_resumes_the_conv
     assert_eq!(
         given,
         [
-            launch(None, [turn_start(3, conversation, &prompts[0])]),
-            launch(Some(conversation), [turn_start(3, conversation, &prompts[1])])
+            launch(None, [recorded_turn_start(3, conversation, &prompts[0], "gpt-6-luna")]),
+            launch(Some(conversation), [recorded_turn_start(3, conversation, &prompts[1], "gpt-6-luna")])
         ]
     );
 }
@@ -391,7 +417,7 @@ fn a_thread_reopened_after_the_daemon_stops_resumes_its_codex_conversation() {
     let running = Run::start(&path, agents(scripted(vec![first], given.clone())));
     let before = running.block_on(async {
         let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
-        client.exchange(&mut thread, &prompts[0]).await;
+        client.exchange_on(&mut thread, &prompts[0], supervised()).await;
         thread
     });
     running.stop();
@@ -399,7 +425,7 @@ fn a_thread_reopened_after_the_daemon_stops_resumes_its_codex_conversation() {
     let after = running.block_on(async {
         let mut client = Client::join(&path.0).await;
         let mut thread = client.open(before.id).await;
-        client.exchange(&mut thread, &prompts[1]).await;
+        client.exchange_on(&mut thread, &prompts[1], supervised()).await;
         thread
     });
     running.stop();
@@ -407,7 +433,10 @@ fn a_thread_reopened_after_the_daemon_stops_resumes_its_codex_conversation() {
     assert_eq!(conversation(&after)[..2], conversation(&before)[..]);
     assert_eq!(conversation(&after)[3].0, AssistantText);
     let conversation = "01a0d5ef-62bd-7c20-861b-0528ff7d86bd";
-    assert_eq!(given.lock().unwrap()[1], launch(Some(conversation), [turn_start(3, conversation, &prompts[1])]));
+    assert_eq!(
+        given.lock().unwrap()[1],
+        launch(Some(conversation), [recorded_turn_start(3, conversation, &prompts[1], "gpt-6-luna")])
+    );
 }
 
 /// Interrupted as its turn begins, once it has named the turn, Codex ends the turn as interrupted, which the
@@ -426,7 +455,7 @@ async fn a_recorded_turn_the_user_interrupts_ends_as_interrupted() {
             thread: thread.id,
             text: prompt.clone(),
             send_id: SendId::new().unwrap(),
-            selection: None,
+            selection: supervised(),
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == UserMessage)).await;
@@ -439,7 +468,13 @@ async fn a_recorded_turn_the_user_interrupts_ends_as_interrupted() {
     );
     let (conversation, turn) = ("01a0d5ed-3804-72d0-9a3f-929885a11f32", "01a0d5ed-38b3-7a11-9203-bd9650a02764");
     let given = given.lock().unwrap().clone();
-    assert_eq!(given, [launch(None, [turn_start(3, conversation, &prompt), turn_interrupt(4, conversation, turn)])]);
+    assert_eq!(
+        given,
+        [launch(
+            None,
+            [recorded_turn_start(3, conversation, &prompt, "gpt-6-luna"), turn_interrupt(4, conversation, turn)]
+        )]
+    );
 }
 
 /// Interrupted while a command it started runs, Codex ends the turn as interrupted without ending the command's item,
@@ -458,7 +493,7 @@ async fn a_recorded_turn_interrupted_while_its_command_runs_ends_the_command_wit
             thread: thread.id,
             text: prompt.clone(),
             send_id: SendId::new().unwrap(),
-            selection: None,
+            selection: supervised(),
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == ToolCall)).await;
@@ -477,7 +512,13 @@ async fn a_recorded_turn_interrupted_while_its_command_runs_ends_the_command_wit
     );
     let (conversation, turn) = ("01a0d60e-f7cc-7a50-bdff-90174e2c3b56", "01a0d60e-f90f-7f23-b6ba-9ca7ee20b5cd");
     let given = given.lock().unwrap().clone();
-    assert_eq!(given, [launch(None, [turn_start(3, conversation, &prompt), turn_interrupt(4, conversation, turn)])]);
+    assert_eq!(
+        given,
+        [launch(
+            None,
+            [recorded_turn_start(3, conversation, &prompt, "gpt-6-luna"), turn_interrupt(4, conversation, turn)]
+        )]
+    );
 }
 
 /// The lines of a new app-server's handshake, which load the conversation `conversation`, by the stand-in's id for
@@ -550,7 +591,7 @@ async fn answering(exchanges: Vec<Exchange>, prompts: &[&str], answer: Option<An
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
     for prompt in prompts {
         let Some(answer) = answer else {
-            client.exchange(&mut thread, prompt).await;
+            client.exchange_on(&mut thread, prompt, supervised()).await;
             continue;
         };
         client
@@ -558,7 +599,7 @@ async fn answering(exchanges: Vec<Exchange>, prompts: &[&str], answer: Option<An
                 thread: thread.id,
                 text: (*prompt).to_owned(),
                 send_id: SendId::new().unwrap(),
-                selection: None,
+                selection: supervised(),
             })
             .await;
         let asked = |thread: &Thread| thread.items.iter().any(|item| item.kind == PermissionRequest);
@@ -686,7 +727,7 @@ async fn a_request_open_when_the_user_interrupts_is_declined_after_the_interrupt
             thread: thread.id,
             text: "Tidy up".to_owned(),
             send_id: SendId::new().unwrap(),
-            selection: None,
+            selection: supervised(),
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
@@ -725,6 +766,94 @@ async fn a_request_null_code_does_not_answer_is_refused_and_the_turn_goes_on() {
 
     assert_eq!(conversation(&thread)[1..], [(AssistantText, "I will assume yes.", false)]);
     assert_eq!(given, [turn_start(3, "conversation", "Go"), refused]);
+}
+
+/// A tool server's request, made as Codex makes one before it calls a tool of the daemon's, with the form `form`.
+fn tool_server_asks(id: i64, form: Value) -> Value {
+    json!({
+        "id": id, "method": "mcpServer/elicitation/request",
+        "params": {
+            "threadId": "conversation", "turnId": "turn", "serverName": "nullcode", "mode": "form",
+            "message": "Allow the nullcode MCP server to run tool \"task_status\"?", "requestedSchema": form
+        }
+    })
+}
+
+/// The model and mode a message is sent on reach Codex with its turn, as T3 Code tells Codex of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_model_and_mode_a_message_is_sent_on_reach_codex_with_its_turn() {
+    let exchanges = vec![exchange(json!({"id": 3, "method": "turn/start"}), {
+        let [replied, completed] = reply("turn", "Planned.");
+        [turn_started(3, "turn"), replied, completed]
+    })];
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![greeted(false).into_iter().chain(exchanges).collect()], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
+
+    let model = Model { id: "gpt-6.2-sol".to_owned(), name: "GPT-6.2 Sol".to_owned(), description: String::new() };
+    let selection = Selection { model: Some(model), mode: RuntimeMode::Auto, plan: true };
+    client.exchange_on(&mut thread, "Plan it", Some(selection)).await;
+
+    let params = &played(&given).await[0][4]["params"];
+    assert_eq!(
+        (&params["model"], &params["approvalPolicy"], &params["approvalsReviewer"], &params["sandboxPolicy"]),
+        (&json!("gpt-6.2-sol"), &json!("on-request"), &json!("auto_review"), &json!({"type": "workspaceWrite"}))
+    );
+    assert_eq!(params["collaborationMode"], json!({"mode": "plan", "settings": {"model": "gpt-6.2-sol"}}));
+}
+
+/// In Full access, where a new thread starts, a command Codex asks to run and a tool server's request are allowed
+/// without asking the user, as T3 Code allows them.
+#[tokio::test(flavor = "multi_thread")]
+async fn in_full_access_a_command_and_a_tool_servers_request_are_allowed_without_asking() {
+    let accepted = json!({"id": 1, "result": {"action": "accept", "content": {}}});
+    let exchanges = vec![
+        exchange(
+            json!({"id": 3, "method": "turn/start"}),
+            [
+                turn_started(3, "turn"),
+                told("item/started", "turn", command("inProgress")),
+                asks_to_run(0, "turn"),
+                tool_server_asks(1, json!({"type": "object", "properties": {}})),
+            ],
+        ),
+        exchange(decided(0, "accept"), []),
+        exchange(accepted.clone(), {
+            let [replied, completed] = reply("turn", "Done.");
+            [told("item/completed", "turn", command("completed")), replied, completed]
+        }),
+    ];
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![greeted(false).into_iter().chain(exchanges).collect()], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
+
+    client.exchange_on(&mut thread, "Tidy up", None).await;
+
+    assert!(thread.items.iter().all(|item| item.kind != PermissionRequest), "{thread:#?}");
+    assert_eq!(played(&given).await[0][5..], [decided(0, "accept"), accepted]);
+}
+
+/// In Supervised a tool server's request is put to the user, and allowed, its form is filled in as allowing once,
+/// as T3 Code fills it in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_servers_request_the_user_allows_is_answered_with_its_form_filled_in_to_allow_once() {
+    let form = json!({
+        "type": "object", "required": ["approval"],
+        "properties": {"approval": {"type": "string", "enum": ["allow_always", "allow", "decline"]}}
+    });
+    let accepted = json!({"id": 0, "result": {"action": "accept", "content": {"approval": "allow"}}});
+    let exchanges = vec![
+        exchange(json!({"id": 3, "method": "turn/start"}), [turn_started(3, "turn"), tool_server_asks(0, form)]),
+        exchange(accepted.clone(), reply("turn", "Checked.")),
+    ];
+
+    let (thread, given) = answering(exchanges, &["Check the task"], Some(Answer::Allow)).await;
+
+    let detail = "server: nullcode\nmessage: Allow the nullcode MCP server to run tool \"task_status\"?";
+    assert_eq!(request_shown(&thread), ("Allow the nullcode MCP server to run tool \"task_status\"?", false, detail));
+    assert_eq!(given[1..], [accepted]);
 }
 
 fn rate_limits(snapshot: Value) -> Value {
@@ -1041,7 +1170,10 @@ async fn a_recorded_command_the_user_allows_runs() {
     );
     assert_eq!(thread.items[1].text, "**Waiting for write access**\n\n**Attempting the file edit**");
     let conversation = "01a0d604-1f8d-7522-8fe1-371c6626896e";
-    assert_eq!(given, [launch(None, [turn_start(3, conversation, &prompt), decided(0, "accept")])]);
+    assert_eq!(
+        given,
+        [launch(None, [recorded_turn_start(3, conversation, &prompt, "gpt-6-sol"), decided(0, "accept")])]
+    );
 }
 
 /// A recorded request to edit a file shows the change it would make, and allowed, the edit is made.
@@ -1083,14 +1215,14 @@ fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_th
                 thread: thread.id,
                 text: prompts[0].clone(),
                 send_id: SendId::new().unwrap(),
-                selection: None,
+                selection: supervised(),
             })
             .await;
         client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
         let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().id;
         client.send(ClientMessage::Answer { thread: thread.id, item: asked, answer: Answer::Allow }).await;
         client.settle(&mut thread).await;
-        client.exchange(&mut thread, &prompts[1]).await;
+        client.exchange_on(&mut thread, &prompts[1], supervised()).await;
         thread
     });
     running.stop();
@@ -1099,7 +1231,7 @@ fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_th
         let mut client = Client::join(&path.0).await;
         let mut thread = client.open(before.id).await;
         assert_eq!((&thread.settings, &thread.limits), (&before.settings, &Limits::NotYetKnown), "after the restart");
-        client.exchange(&mut thread, &prompts[2]).await;
+        client.exchange_on(&mut thread, &prompts[2], supervised()).await;
         thread
     });
     running.stop();
@@ -1141,12 +1273,12 @@ fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_th
             launch(
                 None,
                 [
-                    turn_start(3, conversation, &prompts[0]),
+                    recorded_turn_start(3, conversation, &prompts[0], "gpt-6.2-sol"),
                     decided(0, "accept"),
-                    turn_start(4, conversation, &prompts[1])
+                    recorded_turn_start(4, conversation, &prompts[1], "gpt-6.2-sol")
                 ]
             ),
-            launch(Some(conversation), [turn_start(3, conversation, &prompts[2])]),
+            launch(Some(conversation), [recorded_turn_start(3, conversation, &prompts[2], "gpt-6.2-sol")]),
         ]
     );
 }
@@ -1289,7 +1421,12 @@ async fn answering_recorded(recording: Recording, answer: Answer) -> (Thread, Ve
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
     client
-        .send(ClientMessage::Send { thread: thread.id, text: prompt, send_id: SendId::new().unwrap(), selection: None })
+        .send(ClientMessage::Send {
+            thread: thread.id,
+            text: prompt,
+            send_id: SendId::new().unwrap(),
+            selection: supervised(),
+        })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
     let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().id;
@@ -1480,7 +1617,7 @@ async fn an_interrupt_while_codex_is_being_started_ends_the_turn_at_once_and_not
                 thread: thread.id,
                 text: "First".to_owned(),
                 send_id: SendId::new().unwrap(),
-                selection: None,
+                selection: supervised(),
             })
             .await;
         client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
@@ -1560,13 +1697,13 @@ async fn a_turn_codex_ends_once_interrupted_keeps_its_app_server_for_the_next_me
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
-            selection: None,
+            selection: supervised(),
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
-    client.exchange(&mut thread, "Second").await;
+    client.exchange_on(&mut thread, "Second", supervised()).await;
 
     assert_eq!(
         conversation(&thread),
@@ -1598,7 +1735,7 @@ async fn an_interrupt_before_codex_names_the_turn_ends_it_at_once_and_stops_the_
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
-            selection: None,
+            selection: supervised(),
         })
         .await;
     client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
@@ -1607,7 +1744,7 @@ async fn an_interrupt_before_codex_names_the_turn_ends_it_at_once_and_stops_the_
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
     let ended = interrupted.elapsed();
-    client.exchange(&mut thread, "Second").await;
+    client.exchange_on(&mut thread, "Second", supervised()).await;
 
     assert_eq!(
         conversation(&thread)[1..],
@@ -1675,7 +1812,7 @@ async fn an_app_server_that_does_not_stop_when_interrupted_is_ended_with_what_it
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
-            selection: None,
+            selection: supervised(),
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
@@ -1684,7 +1821,7 @@ async fn an_app_server_that_does_not_stop_when_interrupted_is_ended_with_what_it
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
     let ended = emptied(started.group).await;
-    client.exchange(&mut thread, "Second").await;
+    client.exchange_on(&mut thread, "Second", supervised()).await;
 
     assert_eq!(
         conversation(&thread)[2..],
@@ -1712,7 +1849,7 @@ fn a_daemon_that_stops_ends_its_app_servers_and_the_processes_they_started() {
                 thread: thread.id,
                 text: "First".to_owned(),
                 send_id: SendId::new().unwrap(),
-                selection: None,
+                selection: supervised(),
             })
             .await;
         client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;

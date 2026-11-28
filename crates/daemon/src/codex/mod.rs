@@ -10,18 +10,19 @@ mod ask;
 mod protocol;
 mod translate;
 
-use crate::agent::{Agent, EndedFuture, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
+use crate::agent::{Agent, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
 use crate::child::group::Groups;
 use crate::child::{ANSWER_WITHIN, Adapter, Awaited, Owed, Ungiven};
 use crate::tools::{self, Bridge, Issued};
 use ask::{Asked, Question};
 use nullcode_protocol::DecodeError;
-use nullcode_protocol::{Answer, Settings, ThreadId};
+use nullcode_protocol::{Answer, Model, ModelList, RuntimeMode, Selection, Settings, ThreadId};
 use protocol::{
-    About, AccountReadParams, AccountResponse, AskForApproval, Asking, ClientInfo, ClientRequest, INVALID_PARAMS,
-    Incoming, InitializeParams, InitializeResponse, METHOD_NOT_FOUND, Notification, PROTOCOL_ERRORS, Place, RequestId,
-    RpcError, SCHEMA_OF, Telling, ThreadResponse, ThreadResumeParams, ThreadStartParams, TurnInterruptParams,
-    TurnStartParams, TurnStartResponse, Unread, UserInput,
+    About, AccountReadParams, AccountResponse, ApprovalsReviewer, AskForApproval, Asking, ClientInfo, ClientRequest,
+    CollaborationMode, CollaborationSettings, Granular, INVALID_PARAMS, Incoming, InitializeCapabilities,
+    InitializeParams, InitializeResponse, METHOD_NOT_FOUND, ModeKind, ModelListParams, ModelListResponse, Notification,
+    PROTOCOL_ERRORS, Place, RequestId, RpcError, SCHEMA_OF, SandboxPolicy, Telling, ThreadResponse, ThreadResumeParams,
+    ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnStartResponse, Unread, UserInput,
 };
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -35,8 +36,38 @@ use std::sync::Arc;
 use tokio::process::Command;
 use translate::{Step, Translator};
 
-/// Codex asks before running anything it does not know to be safe, and before every edit, and the user answers.
-const POLICY: AskForApproval = AskForApproval::Untrusted;
+/// What Codex may do without asking in `mode`, as T3 Code tells it: its approval policy, who reviews what it asks, and
+/// its sandbox.
+fn policy(mode: RuntimeMode) -> (AskForApproval, ApprovalsReviewer, SandboxPolicy) {
+    match mode {
+        RuntimeMode::ApprovalRequired => (AskForApproval::Untrusted, ApprovalsReviewer::User, SandboxPolicy::ReadOnly),
+        RuntimeMode::AutoAcceptEdits => {
+            (AskForApproval::OnRequest, ApprovalsReviewer::User, SandboxPolicy::WorkspaceWrite)
+        }
+        RuntimeMode::Auto => (AskForApproval::OnRequest, ApprovalsReviewer::AutoReview, SandboxPolicy::WorkspaceWrite),
+        // `never` would also turn away what Codex asks of the user's apps and tools before the user could see it.
+        RuntimeMode::FullAccess => {
+            let granular = Granular {
+                mcp_elicitations: true,
+                request_permissions: false,
+                rules: false,
+                sandbox_approval: false,
+                skill_approval: false,
+            };
+            (AskForApproval::Granular(granular), ApprovalsReviewer::User, SandboxPolicy::DangerFullAccess)
+        }
+    }
+}
+
+/// How Null Code begins a session with an app-server: it takes Codex's experimental fields, as T3 Code does, for the
+/// collaboration mode that puts a turn in Plan.
+fn initialize() -> ClientRequest {
+    let client_info = ClientInfo { name: "nullcode".to_owned(), version: env!("CARGO_PKG_VERSION").to_owned() };
+    ClientRequest::Initialize(InitializeParams {
+        client_info,
+        capabilities: InitializeCapabilities { experimental_api: true },
+    })
+}
 
 /// What Codex is told of a request that Null Code does not put to the user.
 const UNANSWERABLE: &str = "Null Code does not answer this request.";
@@ -48,8 +79,9 @@ const UNREADABLE: &str = "Null Code cannot read this request.";
 /// as a nested call and poll it.
 const DIRECT_ONLY: &[&str] = &["delegate_task"];
 
-/// Starts an app-server for a thread, in the thread's folder, holding what it is handed for as long as it runs.
-type Launch = dyn Fn(ThreadId, PathBuf, Option<Issued>) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
+/// Starts an app-server for a thread, or for none, in the given folder, holding what it is handed for as long as it
+/// runs.
+type Launch = dyn Fn(Option<ThreadId>, PathBuf, Option<Issued>) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
     + Send
     + Sync;
 
@@ -87,9 +119,9 @@ impl Codex {
             move |thread, folder: PathBuf, issued| -> Pin<Box<dyn Future<Output = _> + Send>> {
                 let (mut command, groups) = (command(), groups.clone());
                 command.env_clear().envs(environment.iter().cloned()).current_dir(folder);
-                Box::pin(async move {
-                    Adapter::spawn(&mut command, "Codex's app-server", Some(thread), &groups, issued).await
-                })
+                Box::pin(
+                    async move { Adapter::spawn(&mut command, "Codex's app-server", thread, &groups, issued).await },
+                )
             }
         };
         Self { launch: Arc::new(launch), groups, bridge: None }
@@ -125,6 +157,48 @@ impl Codex {
         self.groups.kill_all();
     }
 
+    /// How Codex lists the models it offers: as an app-server started only to ask says, in the daemon's own folder,
+    /// for no thread, every page of them.
+    pub fn lister(&self) -> Lister {
+        let codex = self.clone();
+        Arc::new(move || {
+            let codex = codex.clone();
+            Box::pin(async move { codex.models().await })
+        })
+    }
+
+    async fn models(&self) -> ModelList {
+        let unlisted = |reason: &str| ModelList::Unavailable { reason: reason.to_owned() };
+        let Ok(here) = std::env::current_dir() else {
+            return unlisted("Codex's app-server would not start to say which models Codex offers.");
+        };
+        let Ok(mut adapter) = (self.launch)(None, here, None).await else {
+            return unlisted("Codex's app-server would not start to say which models Codex offers.");
+        };
+        if call::<InitializeResponse>(&mut adapter, 0, initialize()).await.is_err() {
+            return unlisted("Codex would not begin a session to say which models it offers.");
+        }
+        adapter.send(&protocol::initialized());
+        let (mut models, mut cursor) = (Vec::new(), None);
+        for id in 1.. {
+            let page = ClientRequest::ModelList(ModelListParams { cursor });
+            let Ok(page) = call::<ModelListResponse>(&mut adapter, id, page).await else {
+                return unlisted("Codex did not say which models it offers.");
+            };
+            let listed = page.data.into_iter();
+            models.extend(listed.map(|model| Model {
+                id: model.model,
+                name: model.display_name,
+                description: model.description,
+            }));
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        ModelList::Listed { models }
+    }
+
     /// An agent for a thread whose folder is `folder`, an absolute path that is valid UTF-8, resuming `conversation`,
     /// Codex's id for the thread's conversation, if it has one.
     pub fn agent(&self, folder: &Path, conversation: Option<String>) -> CodexAgent {
@@ -149,6 +223,8 @@ struct Server {
     conversation: String,
     /// What Codex's user agent says of its version, if it says.
     version: Option<String>,
+    /// The model Codex said the conversation runs on as it loaded it, if it said.
+    model: Option<String>,
     /// The id the next request is sent as.
     next: i64,
 }
@@ -160,12 +236,27 @@ impl Server {
         self.next - 1
     }
 
-    /// Hands `text`, the message `turn` answers, to Codex to start a turn with, returning the request's id and the
-    /// answer Codex owes it.
+    /// Hands `text`, the message `turn` answers, to Codex to start a turn with, on what the user chose, returning the
+    /// request's id and the answer Codex owes it.
     async fn start(&mut self, turn: &mut Turn, text: &str) -> Result<(RequestId, Owed), TurnFailed> {
         turn.handing_over()?;
-        let input = vec![UserInput::Text { text: text.to_owned() }];
-        let params = TurnStartParams { thread_id: self.conversation.clone(), input };
+        let Selection { model, mode, plan } = turn.selection();
+        let model = model.map(|model| model.id);
+        let (approval_policy, approvals_reviewer, sandbox_policy) = policy(mode);
+        // Sent with every turn, so that a turn after Plan leaves it.
+        let collaboration_mode = model.clone().or_else(|| self.model.clone()).map(|model| CollaborationMode {
+            mode: if plan { ModeKind::Plan } else { ModeKind::Default },
+            settings: CollaborationSettings { model },
+        });
+        let params = TurnStartParams {
+            thread_id: self.conversation.clone(),
+            input: vec![UserInput::Text { text: text.to_owned() }],
+            model,
+            approval_policy,
+            approvals_reviewer,
+            sandbox_policy,
+            collaboration_mode,
+        };
         let id = self.next_id();
         let owed = self.adapter.ask(&protocol::request(id, ClientRequest::TurnStart(params)));
         Ok((RequestId::Number(id), owed))
@@ -278,18 +369,17 @@ impl Codex {
         let issued = self.bridge.as_ref().map(|bridge| bridge.issue(thread)).transpose();
         let (bridged, held) = issued.map_err(|error| unsent(format!("Codex would not start: {error}")))?.unzip();
         let config = bridged.as_ref().map(config);
-        let mut adapter = (self.launch)(thread, folder.to_owned(), held).await.map_err(|error| match error.kind() {
-            // Starting in a folder that is not there fails as a program that is not there does.
-            io::ErrorKind::NotFound if !folder.is_dir() => unsent(format!(
-                "Codex would not start in this thread's folder, {}, which is not there.",
-                folder.display()
-            )),
-            io::ErrorKind::NotFound => unsent("Codex would not start: there is no `codex` program on PATH."),
-            _ => unsent(format!("Codex would not start: {error}")),
-        })?;
-        let client_info = ClientInfo { name: "nullcode".to_owned(), version: env!("CARGO_PKG_VERSION").to_owned() };
-        let initialize = ClientRequest::Initialize(InitializeParams { client_info });
-        let initialized: InitializeResponse = call(&mut adapter, 0, initialize).await.map_err(|unanswered| {
+        let mut adapter =
+            (self.launch)(Some(thread), folder.to_owned(), held).await.map_err(|error| match error.kind() {
+                // Starting in a folder that is not there fails as a program that is not there does.
+                io::ErrorKind::NotFound if !folder.is_dir() => unsent(format!(
+                    "Codex would not start in this thread's folder, {}, which is not there.",
+                    folder.display()
+                )),
+                io::ErrorKind::NotFound => unsent("Codex would not start: there is no `codex` program on PATH."),
+                _ => unsent(format!("Codex would not start: {error}")),
+            })?;
+        let initialized: InitializeResponse = call(&mut adapter, 0, initialize()).await.map_err(|unanswered| {
             unsent(match unanswered {
                 Unanswered::Refused(error) => {
                     format!("Codex would not begin a session with Null Code: {} {}", error.message, versions(None))
@@ -323,18 +413,12 @@ impl Codex {
         }
         let (request, doing) = match conversation {
             Some(id) => {
-                let params = ThreadResumeParams {
-                    thread_id: id.to_owned(),
-                    approval_policy: POLICY,
-                    exclude_turns: true,
-                    config,
-                };
+                let params = ThreadResumeParams { thread_id: id.to_owned(), exclude_turns: true, config };
                 (ClientRequest::ThreadResume(params), "resume this thread's conversation")
             }
             None => {
                 let cwd = folder.to_str().expect("a thread's folder is valid UTF-8").to_owned();
-                let params = ThreadStartParams { cwd, approval_policy: POLICY, config };
-                (ClientRequest::ThreadStart(params), "start a conversation")
+                (ClientRequest::ThreadStart(ThreadStartParams { cwd, config }), "start a conversation")
             }
         };
         let loaded: ThreadResponse = call(&mut adapter, 2, request).await.map_err(|unanswered| {
@@ -350,7 +434,8 @@ impl Codex {
             })
         })?;
         let settings = translate::settings(&loaded);
-        Ok((Server { adapter, conversation: loaded.thread.id, version, next: 3 }, settings))
+        let model = loaded.model.clone();
+        Ok((Server { adapter, conversation: loaded.thread.id, version, model, next: 3 }, settings))
     }
 }
 
@@ -545,7 +630,7 @@ impl Following<'_> {
                 turn_away(&mut self.server.adapter, &id, None);
                 None
             }
-            Incoming::Request { id, kind, message } => match self.whose(&message.about, Place::TurnId) {
+            Incoming::Request { id, kind, message } => match self.whose(&message.about, kind.place()) {
                 Whose::Ours => {
                     self.ask(id, kind, &message).await;
                     None
@@ -752,9 +837,12 @@ impl Following<'_> {
         let Some(translator) = self.translator.as_ref().filter(|_| !self.interrupted) else {
             return turn_away(&mut self.server.adapter, &id, Some(kind));
         };
+        if let Some(answer) = ask::unasked(&request, self.turn.selection().mode) {
+            return self.server.adapter.send(&protocol::answer(&id, &answer));
+        }
         let Question { call, text, detail, deliberate, asked } = ask::question(translator, &request);
         let detail = detail.join("\n");
-        let call = self.items.get(&call);
+        let call = call.and_then(|call| self.items.get(&call));
         let item = self.turn.ask(&text, call, deliberate, (!detail.is_empty()).then_some(detail.as_str())).await;
         self.asked.insert(id, (item, asked));
     }
@@ -998,7 +1086,7 @@ mod tests {
         ];
         let codex = Codex::spawning(|| Command::new("env"), environment.clone());
 
-        let mut server = (codex.launch)(ThreadId(1), std::env::temp_dir(), None).await.unwrap();
+        let mut server = (codex.launch)(Some(ThreadId(1)), std::env::temp_dir(), None).await.unwrap();
         let mut given = Vec::new();
         while let Some(line) = server.line().await.unwrap() {
             given.push(line);
@@ -1019,7 +1107,7 @@ mod tests {
         let folder = std::env::temp_dir().canonicalize().unwrap();
         let codex = Codex::spawning(|| Command::new("pwd"), [("PATH".into(), std::env::var_os("PATH").unwrap())]);
 
-        let mut server = (codex.launch)(ThreadId(1), folder.clone(), None).await.unwrap();
+        let mut server = (codex.launch)(Some(ThreadId(1)), folder.clone(), None).await.unwrap();
 
         assert_eq!(server.line().await.unwrap().as_deref(), folder.to_str());
     }

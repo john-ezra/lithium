@@ -1,7 +1,8 @@
 #!/bin/sh
 # Makes crates/daemon/src/codex/schema/schema.json again from the codex on PATH: the part of the schema that
-# `codex app-server generate-json-schema` prints which Null Code speaks, against which a test holds the daemon's
-# types for Codex's protocol. Then run the daemon's tests, and set SCHEMA_OF in crates/daemon/src/codex/protocol.rs
+# `codex app-server generate-json-schema --experimental` prints which Null Code speaks, against which a test holds the
+# daemon's types for Codex's protocol. Null Code opts into Codex's experimental API, as T3 Code does, for the
+# collaboration mode that puts a turn in Plan, so the schema is printed with the experimental fields. Then run the daemon's tests, and set SCHEMA_OF in crates/daemon/src/codex/protocol.rs
 # to the version this names.
 #
 # With --check it writes nothing, and its last line says how the daemon's types compare with what this codex prints:
@@ -40,7 +41,7 @@ codex_alone() {
 
 command -v codex > /dev/null || cannot "there is no codex on PATH"
 version=$(codex_alone --version 2> /dev/null) || cannot "codex --version failed"
-if ! codex_alone app-server generate-json-schema --out "$work/printed" > /dev/null 2> "$work/printing"; then
+if ! codex_alone app-server generate-json-schema --experimental --out "$work/printed" > /dev/null 2> "$work/printing"; then
     codex_alone app-server generate-json-schema --help > /dev/null 2>&1 ||
         cannot "$version has no app-server schema generator, so it is older than any codex Null Code follows"
     cannot "$version failed to print its app-server schema"

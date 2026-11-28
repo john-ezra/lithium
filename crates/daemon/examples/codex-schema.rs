@@ -13,7 +13,10 @@ use std::collections::BTreeSet;
 
 /// The unions of messages, each with the methods of it that Null Code speaks.
 const UNIONS: &[(&str, &[&str])] = &[
-    ("ClientRequest", &["initialize", "account/read", "thread/start", "thread/resume", "turn/start", "turn/interrupt"]),
+    (
+        "ClientRequest",
+        &["initialize", "account/read", "model/list", "thread/start", "thread/resume", "turn/start", "turn/interrupt"],
+    ),
     ("ClientNotification", &["initialized"]),
     (
         "ServerRequest",
@@ -21,6 +24,7 @@ const UNIONS: &[(&str, &[&str])] = &[
             "item/commandExecution/requestApproval",
             "item/fileChange/requestApproval",
             "item/permissions/requestApproval",
+            "mcpServer/elicitation/request",
         ],
     ),
     (
@@ -44,12 +48,14 @@ const UNIONS: &[(&str, &[&str])] = &[
 const ANSWERS: &[&str] = &[
     "InitializeResponse",
     "v2/GetAccountResponse",
+    "v2/ModelListResponse",
     "v2/ThreadStartResponse",
     "v2/ThreadResumeResponse",
     "v2/TurnStartResponse",
     "CommandExecutionRequestApprovalResponse",
     "FileChangeRequestApprovalResponse",
     "PermissionsRequestApprovalResponse",
+    "McpServerElicitationRequestResponse",
     "JSONRPCError",
 ];
 

@@ -157,7 +157,7 @@ impl Incoming {
                 Self::Response { id, outcome }
             }
             Message::Request { id, method, params } => match Asking::of(&method) {
-                Some(kind) => Self::Request { id, kind, message: Unread::new(params, Place::TurnId) },
+                Some(kind) => Self::Request { id, kind, message: Unread::new(params, kind.place()) },
                 None => Self::Unanswered { id },
             },
             Message::Notification { method, params } => match Telling::of(&method) {
@@ -180,6 +180,8 @@ pub enum ClientRequest {
     Initialize(InitializeParams),
     #[serde(rename = "account/read")]
     AccountRead(AccountReadParams),
+    #[serde(rename = "model/list")]
+    ModelList(ModelListParams),
     #[serde(rename = "thread/start")]
     ThreadStart(ThreadStartParams),
     #[serde(rename = "thread/resume")]
@@ -217,6 +219,15 @@ pub fn refusal(id: &RequestId, code: i64, why: &str) -> serde_json::Value {
 #[serde(rename_all = "camelCase")]
 pub struct InitializeParams {
     pub client_info: ClientInfo,
+    pub capabilities: InitializeCapabilities,
+}
+
+/// Definition `InitializeCapabilities`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InitializeCapabilities {
+    /// Whether Codex takes the fields its protocol marks experimental, as the collaboration mode is.
+    pub experimental_api: bool,
 }
 
 /// Definition `ClientInfo`.
@@ -234,12 +245,77 @@ pub struct AccountReadParams {
     pub refresh_token: bool,
 }
 
-/// Definition `v2/AskForApproval`, of which Null Code uses one policy.
+/// Definition `v2/ModelListParams`.
+#[derive(Debug, Serialize)]
+pub struct ModelListParams {
+    /// Where the page before this one ended, for every page but the first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// Definition `v2/AskForApproval`, as Null Code sets it.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub enum AskForApproval {
     /// Codex runs without asking only what it knows to be safe to, and asks before anything else.
     #[serde(rename = "untrusted")]
     Untrusted,
+    /// Codex asks when it needs more than its sandbox allows.
+    #[serde(rename = "on-request")]
+    OnRequest,
+    /// Codex asks, of each kind of request, only those this says.
+    #[serde(rename = "granular")]
+    Granular(Granular),
+}
+
+/// The granular policy of definition `v2/AskForApproval`: whether Codex asks each kind of request.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Granular {
+    pub mcp_elicitations: bool,
+    pub request_permissions: bool,
+    pub rules: bool,
+    pub sandbox_approval: bool,
+    pub skill_approval: bool,
+}
+
+/// Definition `v2/ApprovalsReviewer`.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalsReviewer {
+    /// The user answers what Codex asks.
+    User,
+    /// A reviewer of Codex's own answers what it judges routine, and the user the rest.
+    AutoReview,
+}
+
+/// Definition `v2/SandboxPolicy`, of each kind as Codex takes it unless told more.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum SandboxPolicy {
+    ReadOnly,
+    WorkspaceWrite,
+    DangerFullAccess,
+}
+
+/// Definition `v2/CollaborationMode`.
+#[derive(Debug, Serialize)]
+pub struct CollaborationMode {
+    pub mode: ModeKind,
+    pub settings: CollaborationSettings,
+}
+
+/// Definition `v2/ModeKind`.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModeKind {
+    Plan,
+    Default,
+}
+
+/// Definition `v2/Settings`, of which Null Code sets the model alone, so that Codex gives the mode its own
+/// instructions.
+#[derive(Debug, Serialize)]
+pub struct CollaborationSettings {
+    pub model: String,
 }
 
 /// Definition `v2/ThreadStartParams`.
@@ -247,7 +323,6 @@ pub enum AskForApproval {
 #[serde(rename_all = "camelCase")]
 pub struct ThreadStartParams {
     pub cwd: String,
-    pub approval_policy: AskForApproval,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<Config>,
 }
@@ -257,7 +332,6 @@ pub struct ThreadStartParams {
 #[serde(rename_all = "camelCase")]
 pub struct ThreadResumeParams {
     pub thread_id: String,
-    pub approval_policy: AskForApproval,
     /// Leaves the thread's turns out of the answer, which would otherwise hold the whole conversation.
     pub exclude_turns: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -268,12 +342,21 @@ pub struct ThreadResumeParams {
 /// user's for this thread alone, leaving the rest of the user's as they are.
 pub type Config = serde_json::Map<String, Value>;
 
-/// Definition `v2/TurnStartParams`.
+/// Definition `v2/TurnStartParams`. What it says the turn runs on holds for the turns after it too.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnStartParams {
     pub thread_id: String,
     pub input: Vec<UserInput>,
+    /// The model, or none for the one the conversation runs on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub approval_policy: AskForApproval,
+    pub approvals_reviewer: ApprovalsReviewer,
+    pub sandbox_policy: SandboxPolicy,
+    /// Plan or not, which names a model, and so is left out where none is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collaboration_mode: Option<CollaborationMode>,
 }
 
 /// Definition `v2/UserInput`, of which Null Code sends text alone.
@@ -307,6 +390,28 @@ impl InitializeResponse {
         let (_, after) = self.user_agent.split_once('/')?;
         after.split_whitespace().next().filter(|version| version.starts_with(|first: char| first.is_ascii_digit()))
     }
+}
+
+/// Definition `v2/ModelListResponse`: a page of the models Codex offers.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct ModelListResponse {
+    pub data: Vec<ModelEntry>,
+    /// Where the next page begins, if there is one.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
+/// Definition `v2/Model`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct ModelEntry {
+    /// By which a turn is set to run on it.
+    pub model: String,
+    pub display_name: String,
+    pub description: String,
 }
 
 /// Definition `v2/GetAccountResponse`.
@@ -449,6 +554,7 @@ pub enum Asking {
     Command,
     FileChange,
     Permissions,
+    Elicitation,
 }
 
 impl Asking {
@@ -458,8 +564,18 @@ impl Asking {
             "item/commandExecution/requestApproval" => Self::Command,
             "item/fileChange/requestApproval" => Self::FileChange,
             "item/permissions/requestApproval" => Self::Permissions,
+            "mcpServer/elicitation/request" => Self::Elicitation,
             _ => return None,
         })
+    }
+
+    /// Where a request of this kind names its turn: a tool server's request is of the conversation, as Codex names
+    /// its turn only where it can tell which turn the tool server asked in.
+    pub fn place(self) -> Place {
+        match self {
+            Self::Elicitation => Place::Conversation,
+            _ => Place::TurnId,
+        }
     }
 
     /// The whole of `message`, a request of this kind.
@@ -468,6 +584,7 @@ impl Asking {
             Self::Command => ServerRequest::Command(message.read()?),
             Self::FileChange => ServerRequest::FileChange(message.read()?),
             Self::Permissions => ServerRequest::Permissions(message.read()?),
+            Self::Elicitation => ServerRequest::Elicitation(message.read()?),
         })
     }
 }
@@ -483,6 +600,24 @@ pub enum ServerRequest {
     FileChange(FileChangeApprovalParams),
     #[cfg_attr(test, serde(rename = "item/permissions/requestApproval"))]
     Permissions(PermissionsApprovalParams),
+    #[cfg_attr(test, serde(rename = "mcpServer/elicitation/request"))]
+    Elicitation(ElicitationParams),
+}
+
+/// Definition `McpServerElicitationRequestParams`, as far as answering it: a tool server's request for the user's
+/// word, which Codex makes before it calls one of the server's tools.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct ElicitationParams {
+    pub server_name: String,
+    /// What the user is to fill in: a form, or a page to visit, or another of Codex's.
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// For a form, what it asks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_schema: Option<Value>,
 }
 
 /// Definition `CommandExecutionRequestApprovalParams`.
@@ -499,6 +634,9 @@ pub struct CommandApprovalParams {
     /// The host the command asks to reach, when it is that which is asked.
     #[serde(default)]
     pub network_approval_context: Option<NetworkContext>,
+    /// The hosts Codex offers to let the command reach, or not, from then on, each as Codex writes it.
+    #[serde(default)]
+    pub proposed_network_policy_amendments: Option<Vec<Value>>,
     /// Codex's own words for why it asks.
     #[serde(default)]
     pub reason: Option<String>,
@@ -642,6 +780,26 @@ pub enum Decision {
 pub struct PermissionsResponse<'a> {
     pub permissions: &'a Value,
     pub scope: Scope,
+}
+
+/// Definition `McpServerElicitationRequestResponse`.
+#[derive(Debug, Serialize)]
+pub struct ElicitationResponse {
+    pub action: ElicitationAction,
+    /// What an accepted form is filled in with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<Value>,
+}
+
+/// Definition `McpServerElicitationAction`.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ElicitationAction {
+    Accept,
+    /// The user's refusal, which a tool server may keep.
+    Decline,
+    /// No answer, which nothing keeps.
+    Cancel,
 }
 
 /// Definition `PermissionGrantScope`, of which Null Code grants for the turn alone.
@@ -791,6 +949,11 @@ pub struct ItemNotification {
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ThreadItem {
     AgentMessage {
+        id: String,
+        text: String,
+    },
+    /// The plan Codex proposes while it plans, whole once it completes.
+    Plan {
         id: String,
         text: String,
     },
@@ -1180,40 +1343,69 @@ mod tests {
     /// Every message Null Code writes, as it writes it.
     fn written() -> Vec<(&'static str, Value)> {
         let thread = || "thread".to_owned();
-        let policy = AskForApproval::Untrusted;
-        let requests = [
+        let mut requests = vec![
             ClientRequest::Initialize(InitializeParams {
                 client_info: ClientInfo { name: "nullcode".to_owned(), version: "0.1.0".to_owned() },
+                capabilities: InitializeCapabilities { experimental_api: true },
             }),
             ClientRequest::AccountRead(AccountReadParams { refresh_token: false }),
-            ClientRequest::ThreadStart(ThreadStartParams {
-                cwd: "/work".to_owned(),
-                approval_policy: policy,
-                config: Some(config()),
-            }),
-            ClientRequest::ThreadStart(ThreadStartParams {
-                cwd: "/work".to_owned(),
-                approval_policy: policy,
-                config: None,
-            }),
+            ClientRequest::ModelList(ModelListParams { cursor: None }),
+            ClientRequest::ModelList(ModelListParams { cursor: Some("page".to_owned()) }),
+            ClientRequest::ThreadStart(ThreadStartParams { cwd: "/work".to_owned(), config: Some(config()) }),
+            ClientRequest::ThreadStart(ThreadStartParams { cwd: "/work".to_owned(), config: None }),
             ClientRequest::ThreadResume(ThreadResumeParams {
                 thread_id: thread(),
-                approval_policy: policy,
                 exclude_turns: true,
                 config: Some(config()),
             }),
-            ClientRequest::TurnStart(TurnStartParams {
-                thread_id: thread(),
-                input: vec![UserInput::Text { text: "Hello".to_owned() }],
-            }),
             ClientRequest::TurnInterrupt(TurnInterruptParams { thread_id: thread(), turn_id: "turn".to_owned() }),
         ];
+        let granular = Granular {
+            mcp_elicitations: true,
+            request_permissions: false,
+            rules: false,
+            sandbox_approval: false,
+            skill_approval: false,
+        };
+        let policies = [
+            (AskForApproval::Untrusted, ApprovalsReviewer::User, SandboxPolicy::ReadOnly, ModeKind::Plan),
+            (
+                AskForApproval::OnRequest,
+                ApprovalsReviewer::AutoReview,
+                SandboxPolicy::WorkspaceWrite,
+                ModeKind::Default,
+            ),
+            (
+                AskForApproval::Granular(granular),
+                ApprovalsReviewer::User,
+                SandboxPolicy::DangerFullAccess,
+                ModeKind::Plan,
+            ),
+        ];
+        for (approval_policy, approvals_reviewer, sandbox_policy, mode) in policies {
+            let settings = CollaborationSettings { model: "gpt-6.2-sol".to_owned() };
+            requests.push(ClientRequest::TurnStart(TurnStartParams {
+                thread_id: thread(),
+                input: vec![UserInput::Text { text: "Hello".to_owned() }],
+                model: Some("gpt-6.2-sol".to_owned()),
+                approval_policy,
+                approvals_reviewer,
+                sandbox_policy,
+                collaboration_mode: Some(CollaborationMode { mode, settings }),
+            }));
+        }
         let mut written: Vec<_> = requests.into_iter().map(|one| ("ClientRequest", request(7, one))).collect();
         written.push(("ClientNotification", initialized()));
         for decision in [Decision::Accept, Decision::Decline] {
             let response = value(DecisionResponse { decision });
             written.push(("CommandExecutionRequestApprovalResponse", response.clone()));
             written.push(("FileChangeRequestApprovalResponse", response));
+        }
+        // What a form is filled in with is the tool server's, which Codex's schema leaves open.
+        let filled = [Some(json!({})), None];
+        let actions = [ElicitationAction::Accept, ElicitationAction::Decline, ElicitationAction::Cancel];
+        for (action, content) in actions.into_iter().zip(filled.into_iter().cycle()) {
+            written.push(("McpServerElicitationRequestResponse", value(ElicitationResponse { action, content })));
         }
         for asked in [json!({"fileSystem": {"write": ["/work/out"]}, "network": {"enabled": true}}), json!({})] {
             let response = value(PermissionsResponse { permissions: &asked, scope: Scope::Turn });
@@ -1239,7 +1431,7 @@ mod tests {
             Ok(Incoming::Request { id, kind, message }) => {
                 let mut read = value(kind.read(&message).map_err(|error| error.to_string())?);
                 read["id"] = value(id);
-                (read, message.about, Place::TurnId)
+                (read, message.about, kind.place())
             }
             Ok(Incoming::Notification { kind, message }) => {
                 (value(kind.read(&message).map_err(|error| error.to_string())?), message.about, kind.place())
@@ -1346,6 +1538,15 @@ mod tests {
                 typed::<TurnStartResponse>,
             ),
         ];
+        let models = ModelListResponse {
+            data: vec![ModelEntry {
+                model: "gpt-6.2-sol".to_owned(),
+                display_name: "GPT-6.2 Sol".to_owned(),
+                description: "Codex's own.".to_owned(),
+            }],
+            next_cursor: Some("page".to_owned()),
+        };
+        read.push(("v2/ModelListResponse", value(models), typed::<ModelListResponse>));
         let chatgpt = Account::Chatgpt { _email: Some("user@example.com".to_owned()), _plan_type: "plus".to_owned() };
         for account in [Account::ApiKey, chatgpt, Account::AmazonBedrock, Account::Gcp] {
             let answer = AccountResponse { account: Some(account), requires_openai_auth: true };
@@ -1384,6 +1585,7 @@ mod tests {
                     command: some("ls"),
                     cwd: some("/work"),
                     network_approval_context: Some(context),
+                    proposed_network_policy_amendments: Some(vec![json!({"action": "allow", "host": "crates.io"})]),
                     reason: reason(),
                 })
             })
@@ -1424,13 +1626,34 @@ mod tests {
             network: Some(NetworkPermissions { enabled: Some(true) }),
         };
         read.push(("v2/RequestPermissionProfile", value(profile), typed::<PermissionProfile>));
+        let form = json!({"type": "object", "properties": {"approve": {"type": "string", "enum": ["accept", "always"]}},
+            "required": ["approve"]});
+        requests.extend([
+            ServerRequest::Elicitation(ElicitationParams {
+                server_name: "nullcode".to_owned(),
+                mode: "form".to_owned(),
+                message: some("Allow the nullcode MCP server to run tool \"delegate_task\"?"),
+                requested_schema: Some(form),
+            }),
+            ServerRequest::Elicitation(ElicitationParams {
+                server_name: "docs".to_owned(),
+                mode: "openai/form".to_owned(),
+                message: some("Sign in"),
+                requested_schema: Some(json!({})),
+            }),
+        ]);
         for request in requests {
-            let mut line = with_ids(value(request), "thread", Some("turn"), Place::TurnId);
+            let place = match request {
+                ServerRequest::Elicitation(_) => Place::Conversation,
+                _ => Place::TurnId,
+            };
+            let mut line = with_ids(value(request), "thread", Some("turn"), place);
             line["id"] = json!(0);
             read.push(("ServerRequest", line, incoming));
         }
         let mut items = vec![
             ThreadItem::AgentMessage { id: "item".to_owned(), text: "Hi".to_owned() },
+            ThreadItem::Plan { id: "item".to_owned(), text: "1. Read".to_owned() },
             ThreadItem::Reasoning { id: "item".to_owned(), summary: vec!["Thinking".to_owned()] },
             ThreadItem::WebSearch { id: "item".to_owned(), query: "rust".to_owned() },
             ThreadItem::ImageView { id: "item".to_owned(), path: "/work/a.png".to_owned() },

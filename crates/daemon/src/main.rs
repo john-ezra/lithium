@@ -165,11 +165,16 @@ async fn end_agents(
 /// `agents` with every agent a client can start threads on, by name, the first also for a client that names none.
 /// Each provider is registered here and nowhere else.
 fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Antigravity) -> Agents {
-    let (lister, claude, codex, antigravity) = (claude.lister(), claude.clone(), codex.clone(), antigravity.clone());
+    let listers = (claude.lister(), codex.lister(), antigravity.lister());
+    let (claude, codex, antigravity) = (claude.clone(), codex.clone(), antigravity.clone());
     agents
-        .register_choosing("claude", move |folder, session| Box::new(claude.agent(folder, session)), lister)
-        .register("codex", move |folder, conversation| Box::new(codex.agent(folder, conversation)))
-        .register("antigravity", move |folder, session| Box::new(antigravity.agent(folder, session)))
+        .register_choosing("claude", move |folder, session| Box::new(claude.agent(folder, session)), listers.0)
+        .register_choosing("codex", move |folder, conversation| Box::new(codex.agent(folder, conversation)), listers.1)
+        .register_choosing(
+            "antigravity",
+            move |folder, session| Box::new(antigravity.agent(folder, session)),
+            listers.2,
+        )
         .register_choosing("test", |_, _| Box::new(TestAgent::default()), TestAgent::lister())
 }
 
