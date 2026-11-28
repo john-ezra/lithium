@@ -429,7 +429,15 @@ pub(crate) struct Opened {
 pub(crate) fn link_to(url: &str, source: LinkSource) -> Option<PullRequestLink> {
     let target = github::Target::parse(url)?;
     let repository = target.repository();
-    Some(PullRequestLink { host: target.host, repository, number: target.number, url: target.url, source })
+    Some(PullRequestLink {
+        host: target.host,
+        repository,
+        number: target.number,
+        url: target.url,
+        source,
+        snapshot: None,
+        watch: None,
+    })
 }
 
 /// What an action came to, as T3 Code tells the user.

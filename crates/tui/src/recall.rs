@@ -41,7 +41,7 @@ pub fn entries(thread: &Thread) -> Vec<Entry> {
     let task = thread.delegated_from.as_ref().and_then(|_| thread.items.first()).map(|first| first.id);
     let mut entries: Vec<Entry> = Vec::new();
     let typed = thread.items.iter().filter(|item| item.kind == ItemKind::UserMessage);
-    for item in typed.filter(|item| Some(item.id) != task && thread.woken_by(item.id).next().is_none()) {
+    for item in typed.filter(|item| Some(item.id) != task && !thread.is_wake(item.id)) {
         let prompt = item.text.trim();
         if prompt.is_empty() {
             continue;

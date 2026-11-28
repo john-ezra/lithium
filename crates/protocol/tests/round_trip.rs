@@ -1,11 +1,12 @@
 use nullcode_protocol::{
     Answer, Attachment, Bytes, Change, ChangedFile, Choice, ClientMessage, Command, CommandList, ContentHash, Contents,
-    Cut, DaemonMessage, DelegatedFrom, Delivery, Diff, FileDiff, FileEntry, GitAct, GitAction, GitDone, GitStatus,
-    Head, Heard, Hello, Input, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, LinkSource, Model, ModelList,
-    ModelOption, Models, NewWorktree, OptionValue, Options, Organize, Place, Project, ProjectId, PullRequestLink,
+    Cut, DaemonMessage, DelegatedFrom, Delivery, Diff, FileDiff, FileEntry, FoundMessage, FoundThread, GitAct,
+    GitAction, GitDone, GitStatus, Head, Heard, Hello, Hint, HintField, Input, Item, ItemId, ItemKind, ItemState,
+    Limit, Limits, Lines, LinkSource, Marked, Model, ModelList, ModelOption, Models, NewWorktree, OptionValue, Options,
+    Organize, Place, Project, ProjectId, PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestWatch,
     Question, Questions, Remembered, Removable, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings,
     Since, Skill, Takes, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent,
-    ThreadId, ThreadState, ThreadSummary, Uncommitted, Used, WaitingMessage, Window, decode, encode,
+    ThreadId, ThreadState, ThreadSummary, Uncommitted, Used, WaitingMessage, WatchWake, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -94,9 +95,35 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         number: 7,
         url: "https://github.com/Owner/Name/pull/7".to_owned(),
         source: LinkSource::Created,
+        snapshot: None,
+        watch: None,
+    };
+    let read = PullRequestSnapshot {
+        state: PullRequestState::Merged,
+        title: text.clone(),
+        head_branch: "feat/x".to_owned(),
+        base_branch: "main".to_owned(),
+        is_draft: true,
+    };
+    let watch = PullRequestWatch {
+        started: 1_795_858_200_000,
+        until_merged: true,
+        since: Some(ItemId(2)),
+        head: Some("abc123".to_owned()),
+        failed_checks: vec![text.clone()],
+        checks_pending: Some(false),
+        checks_awaited_since: Some(1),
+        ..PullRequestWatch::default()
+    };
+    let watched = PullRequestLink {
+        source: LinkSource::Agent,
+        snapshot: Some(read.clone()),
+        watch: Some(Box::new(watch.clone())),
+        ..link.clone()
     };
     let snapshot = Thread {
-        pull_requests: vec![link.clone(), PullRequestLink { source: LinkSource::Agent, ..link.clone() }],
+        pull_requests: vec![link.clone(), watched],
+        watch_wakes: vec![WatchWake { item: ItemId(7), summary: text.clone() }],
         id: thread,
         started_by: Some(SendId::new().unwrap()),
         agent: "Test agent".to_owned(),
@@ -231,6 +258,19 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::Files { folder: text.clone(), query: text.clone(), request: u64::MAX });
     let entries = vec![FileEntry { path: text.clone(), folder: true }];
     round_trip(&DaemonMessage::Files { request: u64::MAX, entries, truncated: true });
+    round_trip(&ClientMessage::Search { query: text.clone(), request: u64::MAX });
+    let marks = vec![Marked { start: 0, end: u32::MAX }];
+    let threads = [HintField::Branch, HintField::Project]
+        .map(|field| FoundThread { thread, hint: Some(Hint { field, text: text.clone(), marks: marks.clone() }) });
+    let messages = vec![FoundMessage {
+        thread,
+        item,
+        user: true,
+        snippet: text.clone(),
+        marks: marks.clone(),
+        find: text.clone(),
+    }];
+    round_trip(&DaemonMessage::Found { request: u64::MAX, threads: threads.to_vec(), messages });
     let changes = every(Change::Added, |change| match change {
         Change::Added => Some(Change::Deleted),
         Change::Deleted => Some(Change::Modified),
@@ -383,6 +423,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&DaemonMessage::Unlisted { thread });
     round_trip(&DaemonMessage::Gone { thread });
     round_trip(&DaemonMessage::NotKept { thread, send_id, reason: text.clone() });
+    round_trip(&DaemonMessage::NotChanged { thread, item, text: Some(text.clone()), reason: text.clone() });
     round_trip(&DaemonMessage::Snapshot { thread: Thread { started_by: None, ..snapshot.clone() } });
     round_trip(&DaemonMessage::Snapshot { thread: Thread { selection: None, ..snapshot.clone() } });
     round_trip(&DaemonMessage::Snapshot { thread: snapshot });
@@ -451,7 +492,20 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::TaskStarted { task: Box::new(task.clone()) },
         ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Failed, result: attachments[0].clone() },
         ThreadEvent::TaskDelivered { task: 1 },
-        ThreadEvent::WakeWaiting { item, text: text.clone(), tasks: vec![1, 2] },
+        ThreadEvent::WakeWaiting { item, text: text.clone(), tasks: vec![1, 2], news: None },
+        ThreadEvent::WakeWaiting { item, text: text.clone(), tasks: Vec::new(), news: Some(text.clone()) },
+        ThreadEvent::PullRequestSynced {
+            host: link.host.clone(),
+            repository: link.repository.clone(),
+            number: 7,
+            snapshot: read,
+        },
+        ThreadEvent::PullRequestWatched {
+            host: link.host.clone(),
+            repository: link.repository.clone(),
+            number: 7,
+            watch: Box::new(watch),
+        },
         ThreadEvent::PullRequestLinked { link: link.clone() },
         ThreadEvent::PullRequestUnlinked { host: link.host.clone(), repository: link.repository.clone(), number: 7 },
     ] {

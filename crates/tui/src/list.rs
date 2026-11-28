@@ -21,7 +21,9 @@ use crate::fit::{
 };
 use crate::limits::duration;
 use crate::machine::{At, Machine, Machines, ProjectAt, ThreadAt};
-use nullcode_protocol::{Head, Organize, Project, Removable, ThreadState, ThreadSummary, Uncommitted};
+use nullcode_protocol::{
+    Head, Organize, Project, ProjectId, Removable, ThreadId, ThreadState, ThreadSummary, Uncommitted,
+};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -289,6 +291,31 @@ const RENAME_KEYS: &[&str] = &["enter rename", "esc cancel"];
 /// What the list of archived threads says while it has none, as T3 Code's archive does.
 const NO_ARCHIVED: [&str; 2] = ["No archived threads", "Archived threads will appear here."];
 
+/// What a [`List`] holds of one machine's, by its daemon's numbers.
+pub struct OnMachine<'a> {
+    list: &'a List,
+    machine: Machine,
+}
+
+impl OnMachine<'_> {
+    /// The summary of the thread `id`, row or not, as the daemon last told it.
+    pub fn summary(&self, id: ThreadId) -> Option<&ThreadSummary> {
+        self.list.summary(At::new(self.machine, id))
+    }
+
+    /// The project `id`, as the daemon last told it.
+    pub fn project(&self, id: ProjectId) -> Option<&Project> {
+        self.list.projects.get(&At::new(self.machine, id))
+    }
+
+    /// The summary of each thread that shows in a row of its own and is not archived, as the daemon last told it, in
+    /// no order.
+    pub fn listed(&self) -> impl Iterator<Item = &ThreadSummary> {
+        let machine = self.machine;
+        self.list.row_threads().filter(move |(at, ..)| at.machine == machine).map(|(_, thread, _)| thread)
+    }
+}
+
 /// Where the page the list shows over is: its folder, its agent, if it has one yet, and its project, once known, for a
 /// new thread and a relative path to start from.
 pub struct Here<'a> {
@@ -505,6 +532,11 @@ impl List {
     /// The summary of the thread `id`, row or not, as its daemon last told it.
     pub fn summary(&self, id: ThreadAt) -> Option<&ThreadSummary> {
         self.threads.get(&id)
+    }
+
+    /// What the list holds of `machine`'s, for what knows a thread or a project by its daemon's number alone.
+    pub fn on(&self, machine: Machine) -> OnMachine<'_> {
+        OnMachine { list: self, machine }
     }
 
     /// The project of `machine` whose folder is `folder`, if one is.
@@ -1520,7 +1552,7 @@ mod tests {
     use super::*;
     use crate::testing::rows;
     use crate::testing::*;
-    use nullcode_protocol::{ClientMessage, DaemonMessage, Place, Removable, ThreadId, Uncommitted};
+    use nullcode_protocol::{ClientMessage, DaemonMessage, Place, Removable, Uncommitted};
     use opentui::testing::TestApp;
     use std::cell::RefCell;
     use std::time::Duration;

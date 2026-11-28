@@ -7,6 +7,7 @@ use crate::head::Heads;
 use crate::machines::Machines;
 use crate::projects::{Projects, home_of, no_such_project};
 use crate::remembered::Remembering;
+use crate::search::{Found, Searching};
 use crate::store::{Origin, Store, StoredThread, Worktree};
 use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
@@ -243,7 +244,7 @@ impl Daemon {
             }
             stored.push(store.resume(loaded));
         })?;
-        place_in_projects(&projects, &mut stored)
+        place_in_projects(&projects, &mut stored, &git)
             .map_err(|error| io::Error::new(error.kind(), format!("the projects cannot be kept: {error}")))?;
         for mut stored in stored {
             let constructor = &agents.constructors[&stored.thread.agent];
@@ -514,6 +515,11 @@ impl Daemon {
         removed.unwrap_or_else(|_| Err("the daemon failed in removing the project".to_owned()))
     }
 
+    /// Every thread the daemon serves.
+    pub(crate) fn threads(&self) -> Vec<Arc<Thread>> {
+        self.lock().values().map(|served| served.thread.clone()).collect()
+    }
+
     pub(crate) fn thread(&self, id: ThreadId) -> Option<Arc<Thread>> {
         self.lock().get(&id).map(|served| served.thread.clone())
     }
@@ -623,6 +629,26 @@ impl Daemon {
                 return (Vec::new(), false);
             }
             files::find(&git, &folder, &query).await
+        }
+    }
+
+    /// The threads that match `query`, as [`crate::search`] finds them.
+    pub(crate) fn search(&self, query: String) -> impl Future<Output = Found> + Send + 'static {
+        let mut threads: Vec<(ThreadId, Arc<Thread>)> =
+            self.lock().iter().map(|(id, served)| (*id, served.thread.clone())).collect();
+        threads.sort_unstable_by_key(|(id, _)| std::cmp::Reverse(id.0));
+        let (projects, ()) = self.projects.listed(|| ());
+        let titles: HashMap<ProjectId, String> =
+            projects.into_iter().map(|project| (project.id, project.title)).collect();
+        async move {
+            let searched = tokio::task::spawn_blocking(move || {
+                let mut searching = Searching::new(&query);
+                for (_, thread) in &threads {
+                    thread.read(|snapshot| searching.read(snapshot, titles.get(&snapshot.project).map(String::as_str)));
+                }
+                searching.found()
+            });
+            searched.await.unwrap_or_default()
         }
     }
 
@@ -803,7 +829,7 @@ impl Daemon {
 /// file records, while there is one, and else, for a thread kept before projects were, its parent's, for a thread an
 /// agent delegated a task to, or the project of its folder, as [`home_of`] says, which is made if none has it. The
 /// error says why a project made for one could not be kept.
-fn place_in_projects(projects: &Projects, stored: &mut [StoredThread]) -> io::Result<()> {
+fn place_in_projects(projects: &Projects, stored: &mut [StoredThread], git: &Git) -> io::Result<()> {
     let mut placed = HashMap::new();
     for thread in stored {
         let recorded = thread.origin.project.filter(|project| projects.get(*project).is_some());
@@ -812,7 +838,7 @@ fn place_in_projects(projects: &Projects, stored: &mut [StoredThread]) -> io::Re
         let project = match recorded.or_else(parent) {
             Some(project) => project,
             None => {
-                let home = home_of(&thread.thread.folder, thread.origin.worktree.as_ref());
+                let home = home_of(&thread.thread.folder, thread.origin.worktree.as_ref(), git);
                 projects.of_folders([home.as_str()])?[0].id
             }
         };
@@ -863,6 +889,7 @@ fn resolve_folder(folder: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::agent::{Start, Turn, TurnFuture};
+    use crate::git::tests::git;
     use crate::store::tests::TestDirectory;
     use crate::test_agent::TestAgent;
     use crate::thread::Sent;
@@ -1122,9 +1149,9 @@ mod tests {
     }
 
     /// A daemon that starts on state kept before projects were loses no thread: each belongs to the project of its
-    /// folder, one in a worktree the daemon made to the project of the folder it was made from, and one an agent
-    /// delegated a task to, working in its parent's worktree, to its parent's; the projects made for them are kept, so
-    /// that the daemon started again finds each thread in the same one.
+    /// folder, one in a worktree the daemon made to the project of the folder it was made from, a submodule's as much
+    /// as any, and one an agent delegated a task to, working in its parent's worktree, to its parent's; the projects
+    /// made for them are kept, so that the daemon started again finds each thread in the same one.
     #[test]
     fn threads_kept_before_projects_each_belong_to_the_project_of_their_folder_or_their_parents() {
         let directory = TestDirectory::new();
@@ -1135,6 +1162,13 @@ mod tests {
         };
         let (plain, repository, worktree) =
             (folder("plain"), folder("repository/sub"), folder("worktrees/repository/b"));
+        let (library, outer, library_worktree) = (folder("library"), folder("outer"), folder("worktrees/library/c"));
+        git(Path::new(&library), &["init", "--quiet"]);
+        let identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"];
+        git(Path::new(&library), &[&identity[..], &["commit", "--quiet", "--allow-empty", "-m", "First"]].concat());
+        git(Path::new(&outer), &["init", "--quiet"]);
+        let adding = ["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", &library, "libs/library"];
+        git(Path::new(&outer), &adding);
         let repository = repository.strip_suffix("/sub").unwrap().to_owned();
         let made =
             Worktree { path: worktree.clone(), branch: "b".to_owned(), repository: format!("{repository}/.git") };
@@ -1155,6 +1189,13 @@ mod tests {
         store
             .create_child(child, "test", &format!("{worktree}/sub"), &Origin::default(), send_id(), from, &first)
             .unwrap();
+        let made = Worktree {
+            path: library_worktree.clone(),
+            branch: "c".to_owned(),
+            repository: format!("{outer}/.git/modules/libs/library"),
+        };
+        let in_submodule = Origin { worktree: Some(made), ..Origin::default() };
+        store.create("test", &library_worktree, &in_submodule, send_id()).unwrap();
         store.close();
         drop(store);
 
@@ -1173,7 +1214,8 @@ mod tests {
         let again = placed();
 
         let home = Some(format!("{repository}/sub"));
-        assert_eq!(first, [(1, Some(plain)), (2, home.clone()), (3, home)]);
+        let submodule = Some(format!("{outer}/libs/library"));
+        assert_eq!(first, [(1, Some(plain)), (2, home.clone()), (3, home), (4, submodule)]);
         assert_eq!(again, first, "the daemon started again placed the threads otherwise");
     }
 
