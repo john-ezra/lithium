@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use tokio::process::Command;
+use tokio::sync::broadcast;
 use translate::{Configurable, Key, Levels, Step, Translator};
 
 /// Starts an `agy acp`, or a stand-in for one, for a thread, or for none, as to write, in the folder given, holding
@@ -56,11 +57,20 @@ pub struct Antigravity {
 }
 
 /// The commands Antigravity's sessions offer, as each last said: by the folder of the session's thread, and those
-/// the last to say offered, for a folder no session has said of yet, as T3 Code keeps them.
-#[derive(Default)]
+/// the last to say offered, for a folder no session has said of yet, as T3 Code keeps them; and where to say each
+/// folder whose commands a session has changed.
 struct Offered {
     by_folder: HashMap<PathBuf, Vec<nullcode_protocol::Command>>,
     last: Vec<nullcode_protocol::Command>,
+    changed: broadcast::Sender<PathBuf>,
+}
+
+impl Default for Offered {
+    fn default() -> Self {
+        // Only a folder's latest change counts, so a few unread are as good as many.
+        let (changed, _) = broadcast::channel(16);
+        Self { by_folder: HashMap::new(), last: Vec::new(), changed }
+    }
 }
 
 /// Why no models are listed for Antigravity before any session of it has opened.
@@ -153,6 +163,11 @@ impl Antigravity {
             let commands = offered.by_folder.get(folder).unwrap_or(&offered.last).clone();
             Box::pin(std::future::ready(CommandList::Listed { commands, skills: Vec::new() }))
         })
+    }
+
+    /// The folders in which a session has changed the commands Antigravity offers, each as it says so.
+    pub fn changed_commands(&self) -> broadcast::Receiver<PathBuf> {
+        self.offered.lock().expect("the commands offered are consistent").changed.subscribe()
     }
 
     /// The `agy` on `PATH`, whose sign-in it uses.
@@ -316,13 +331,17 @@ impl Connection {
     }
 
     /// Takes what the parameters of a `session/update` notification say of the session, keeping the commands it
-    /// offers, if they say.
+    /// offers, if they say, and saying so if they changed.
     fn hear_update(&mut self, params: Option<&RawValue>) {
         self.config.hear_update(&self.session, params);
         if let Some(commands) = self.config.commands.take() {
             let mut offered = self.offered.lock().expect("the commands offered are consistent");
+            let changed = offered.by_folder.get(&self.folder) != Some(&commands);
             offered.by_folder.insert(self.folder.clone(), commands.clone());
             offered.last = commands;
+            if changed {
+                let _ = offered.changed.send(self.folder.clone());
+            }
         }
     }
 

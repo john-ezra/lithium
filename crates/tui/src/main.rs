@@ -20,6 +20,7 @@ mod page;
 mod recall;
 #[cfg(test)]
 mod reconnecting;
+mod rewind;
 mod screen;
 mod search;
 mod terminal;

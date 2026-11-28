@@ -116,16 +116,16 @@
 //! client types reaches it as [`ClientMessage::TerminalInput`]. Whether a terminal runs is part of the thread,
 //! [`Thread::terminal`], so every client of the thread knows, following it or not.
 //!
-//! A [`ClientMessage::Delete`] deletes a thread: its agent is stopped, its terminal ended, and its record removed from
-//! disk, with the stored content no other thread refers to. The provider's own transcript of it, if the provider keeps
-//! one, is left alone. Once the thread is gone from disk the daemon answers with [`DaemonMessage::Deleted`], ends the
-//! thread for each connection that follows it with [`DaemonMessage::Gone`], after its last event, and takes it out of
-//! the list for each that follows the list with [`DaemonMessage::Unlisted`], after its last summary. A daemon
-//! never gives a deleted thread's id to another thread of the same state, so a client that still holds it is never
-//! shown another conversation under it by that daemon, or by one that comes back on that state. A daemon on other state
-//! numbers its threads by its own count, so an id names a thread only within one daemon's state. A connection that
-//! follows the thread's terminal is told it ended as for any terminal, by the terminal's own [`TerminalEvent::Ended`],
-//! which may come before the thread's end or after it.
+//! A [`ClientMessage::Delete`] deletes a thread: its agent is stopped, its terminal ended, its checkpoints let go of,
+//! and its record removed from disk, with the stored content no other thread refers to. The provider's own transcript
+//! of it, if the provider keeps one, is left alone. Once the thread is gone from disk the daemon answers with
+//! [`DaemonMessage::Deleted`], ends the thread for each connection that follows it with [`DaemonMessage::Gone`], after
+//! its last event, and takes it out of the list for each that follows the list with [`DaemonMessage::Unlisted`], after
+//! its last summary. A daemon never gives a deleted thread's id to another thread of the same state, so a client that
+//! still holds it is never shown another conversation under it by that daemon, or by one that comes back on that state.
+//! A daemon on other state numbers its threads by its own count, so an id names a thread only within one daemon's
+//! state. A connection that follows the thread's terminal is told it ended as for any terminal, by the terminal's own
+//! [`TerminalEvent::Ended`], which may come before the thread's end or after it.
 //!
 //! A client that pairs this machine with another speaks the [`machines`] protocol in place of this one, which its
 //! first line says.
@@ -182,7 +182,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 42;
+pub const PROTOCOL_VERSION: u32 = 44;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,13 +285,19 @@ pub enum ClientMessage {
     /// [`ThreadEvent::Answered`]. An answer to a request that has ended, or whose turn the user has interrupted, or
     /// that does not fit, changes nothing.
     Answer { thread: ThreadId, item: ItemId, answer: Answer },
-    /// Deletes the thread: its turn, if one runs, ends where it is, its agent is stopped, and its record is removed
-    /// from disk, with every stored content no other thread refers to, or, for any the daemon cannot remove then, at
-    /// its next start. The provider's own transcript of it is left alone. A worktree the daemon made for the thread is
-    /// left as it is, unless `remove_worktree`, when, once nothing of the thread runs, Git removes it, whatever it
-    /// holds; its branch stays either way. A send, interrupt, answer, reply, or look naming a thread the daemon no
-    /// longer has changes nothing.
+    /// Deletes the thread: its turn, if one runs, ends where it is, its agent is stopped, its checkpoints are let go of
+    /// in its folder's repository, and its record is removed from disk, with every stored content no other thread
+    /// refers to, or, for any the daemon cannot remove then, at its next start. The provider's own transcript of it is
+    /// left alone. A worktree the daemon made for the thread is left as it is, unless `remove_worktree`, when, once
+    /// nothing of the thread runs, Git removes it, whatever it holds; its branch stays either way. A send, interrupt,
+    /// answer, reply, or look naming a thread the daemon no longer has changes nothing.
     Delete { thread: ThreadId, remove_worktree: bool },
+    /// Rewinds the conversation of `thread` to before the user's message `message`, as T3 Code's "Edit from here"
+    /// does, if no turn runs and the agent's provider can: the provider's conversation goes back with it, and the
+    /// thread's clients are told with a [`ThreadEvent::Rewound`]. With `files`, the thread's folder is first put back
+    /// as its checkpoint before that turn holds it, which only a thread in a worktree no other thread works in may
+    /// ask. The daemon says why it did not with a [`DaemonMessage::NotRewound`].
+    Rewind { thread: ThreadId, message: ItemId, files: bool },
     /// Asks whether deleting `thread` could remove its worktree: whether it works in a worktree the daemon made for it
     /// that no other thread works in, and what removing it would lose. The daemon answers with a
     /// [`DaemonMessage::Worktree`], which may come after the answers to what was sent after it.
@@ -329,7 +335,14 @@ pub enum ClientMessage {
     /// which may come after the answers to what was sent after it. `request` is the client's number for the request,
     /// which the answer names. It ends any `Diff` the connection sent before that has not been answered, which then
     /// is not; a thread the daemon does not have is answered with a `NoDiff`.
-    Diff { thread: ThreadId, request: u64 },
+    /// With `turn`, it asks instead what the turn that item opened changed, from the thread's checkpoint before it
+    /// to its checkpoint after it.
+    Diff {
+        thread: ThreadId,
+        request: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<ItemId>,
+    },
     /// Asks where the folder of `thread` stands in Git for its Git actions, which the daemon reads now, without asking
     /// any remote, and answers with a [`DaemonMessage::GitStatus`] or a [`DaemonMessage::NoGitStatus`] naming
     /// `request`, which may come after the answers to what was sent after it.
@@ -594,7 +607,8 @@ pub enum DaemonMessage {
         agent: String,
         models: ModelList,
     },
-    /// The commands and skills the agent named `agent` offers in `folder`, as a [`ClientMessage::Commands`] asked.
+    /// The commands and skills the agent named `agent` offers in `folder`, as a [`ClientMessage::Commands`] asked, or,
+    /// to a client that follows the list, unasked, once the agent's provider has said they changed.
     Commands {
         agent: String,
         folder: String,
@@ -620,6 +634,13 @@ pub enum DaemonMessage {
         thread: ThreadId,
         request: u64,
         diff: Diff,
+    },
+    /// Why the [`ClientMessage::Rewind`] of `thread` to before `message` was not done, in words for the user, when
+    /// nothing of the thread, its provider's conversation, or its folder was changed.
+    NotRewound {
+        thread: ThreadId,
+        message: ItemId,
+        reason: String,
     },
     /// Why there is no diff of `thread` for the [`ClientMessage::Diff`] numbered `request`, in words for the user:
     /// its folder is in no repository, say, or Git refused, or the daemon has no such thread.
@@ -1037,6 +1058,11 @@ pub enum ThreadEvent {
     WaitingRemoved {
         item: ItemId,
     },
+    /// The conversation went back to before the turn the user's message `message` opened, as the user asked: that
+    /// message, and every item and turn after it, are no longer in the thread.
+    Rewound {
+        message: ItemId,
+    },
     /// The issue `link` names was linked to the thread, by the user or its agent.
     IssueLinked {
         link: IssueLink,
@@ -1244,6 +1270,10 @@ pub struct Thread {
     /// The task this thread was started for, if it is a child thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_from: Option<DelegatedFrom>,
+    /// The item that opened each of the thread's turns, the oldest first: a user's message it answered, or the agent's
+    /// reason for it. The thread's checkpoint numbered `n` is of its folder once its first `n` turns had ended.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turns: Vec<ItemId>,
     /// The issues linked to the thread, in the order they were linked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub issues: Vec<IssueLink>,
@@ -1859,6 +1889,9 @@ pub enum ItemKind {
     /// What the daemon tells the user of the turn, in its own words, such as that the agent runs in another mode than
     /// the one chosen. It joins the conversation complete.
     Notice,
+    /// That the agent compacted the conversation's context, as `/compact` asks, and how that ended, in words for the
+    /// user. It joins the conversation complete as the compaction ends, and fails where the compaction failed.
+    Compaction,
 }
 
 impl ItemKind {
@@ -1888,6 +1921,7 @@ impl Thread {
             selection: None,
             tasks: Vec::new(),
             delegated_from: None,
+            turns: Vec::new(),
             issues: Vec::new(),
             ended: None,
             seen: None,
@@ -1910,6 +1944,7 @@ impl Thread {
             }
             ThreadEvent::TurnStarted { message } => {
                 self.running_turn = Some(*message);
+                self.turns.push(*message);
                 self.join(*message);
             }
             ThreadEvent::Steered { message } => self.join(*message),
@@ -1955,6 +1990,7 @@ impl Thread {
             }
             ThreadEvent::Woke { item, text } => {
                 self.running_turn = Some(*item);
+                self.turns.push(*item);
                 self.items.push(Item {
                     id: *item,
                     kind: ItemKind::Wake,
@@ -1969,6 +2005,21 @@ impl Thread {
             }
             ThreadEvent::TurnCompleted => self.ended = self.running_turn.take().or(self.ended),
             ThreadEvent::Seen { turn } => self.seen = *turn,
+            ThreadEvent::Rewound { message } => {
+                if let Some(turn) = self.turns.iter().position(|turn| turn == message) {
+                    self.turns.truncate(turn);
+                }
+                if let Some(at) = self.items.iter().position(|item| item.id == *message) {
+                    self.items.truncate(at);
+                }
+                // The turns gone take their ends with them, and the user, who rewound, has seen where it now ends.
+                if self.ended.is_some_and(|ended| !self.turns.contains(&ended)) {
+                    self.ended = self.turns.last().copied();
+                }
+                if self.seen.is_some_and(|seen| !self.turns.contains(&seen)) {
+                    self.seen = self.ended;
+                }
+            }
             ThreadEvent::HeadChanged { head } => self.head = head.clone(),
             ThreadEvent::Terminal { running } => self.terminal = *running,
             ThreadEvent::SettingsChanged { settings } => self.settings = settings.clone(),

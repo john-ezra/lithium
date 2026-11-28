@@ -1,14 +1,15 @@
 use crate::account::{Account, Following};
-use crate::agent::{self, Agent, EndedFuture, Ending, FromUser, Opening, Start, Turn, TurnFailed};
+use crate::agent::{self, Agent, CANNOT_REWIND, EndedFuture, Ending, FromUser, Opening, Start, Turn, TurnFailed};
+use crate::checkpoint::Checkpoints;
 use crate::delegation;
 use crate::naming::{Said, TitledFrom, Titling};
 use crate::store::{Journal, Store, StoredThread, Unrecorded};
 use crate::watch::{self, WatchRead};
 use nullcode_protocol::{
-    Answer, Attachment, Context, DelegatedFrom, Head, Input, IssueLink, Item, ItemId, ItemKind, ItemState, Limits,
-    Organize, Project, ProjectId, PullRequestLink, PullRequestSnapshot, PullRequestWatch, Question, Remembered, Reply,
-    Retitled, RuntimeMode, Selection, SendId, Settings, Takes, Task, TaskStatus, Thread as Snapshot, ThreadEvent,
-    ThreadId, ThreadState, ThreadSummary, WaitingMessage, Writer,
+    Answer, Attachment, CommandList, Context, DelegatedFrom, Head, Input, IssueLink, Item, ItemId, ItemKind, ItemState,
+    Limits, Organize, Project, ProjectId, PullRequestLink, PullRequestSnapshot, PullRequestWatch, Question, Remembered,
+    Reply, Retitled, RuntimeMode, Selection, SendId, Settings, Takes, Task, TaskStatus, Thread as Snapshot,
+    ThreadEvent, ThreadId, ThreadState, ThreadSummary, WaitingMessage, Writer,
 };
 use std::io;
 use std::path::Path;
@@ -38,6 +39,8 @@ pub(crate) enum ListChange {
     ProjectGone(ProjectId),
     /// What is now remembered of the user's choices on the agent of this name, the agent last sent on.
     Remembered(String, Remembered),
+    /// The commands and skills the agent of this name now offers in this folder, as its provider has just said.
+    Commands(String, String, CommandList),
     /// What new threads start on where their project says nothing.
     NewThreads(RuntimeMode, Option<String>),
     /// Who now writes the text Null Code has written for the user.
@@ -51,6 +54,17 @@ pub(crate) const STOP_WITHIN: Duration = Duration::from_secs(5);
 const HANDED_BEFORE_STOPPING: &str = "The daemon stopped after handing this message to the agent, so it does not know whether the agent took it, and \
      has not sent it again.";
 
+/// Why the conversation is not rewound while a turn runs, as T3 Code says it.
+const INTERRUPT_FIRST: &str = "Interrupt the current turn before reverting checkpoints.";
+
+/// A rewind the user asked for, which the task that answers the thread's messages carries out between turns, and what
+/// it came to, which goes back to the asking.
+struct Rewinding {
+    message: ItemId,
+    files: bool,
+    said: oneshot::Sender<Result<(), String>>,
+}
+
 /// A thread the daemon serves, answered by one agent that runs one turn at a time, and may start one by itself.
 pub struct Thread {
     id: ThreadId,
@@ -59,6 +73,8 @@ pub struct Thread {
     record: Arc<Record>,
     /// Tells the task that answers the thread's messages that a message waits.
     waiting: mpsc::UnboundedSender<()>,
+    /// Hands that task each rewind the user asks for.
+    rewinds: mpsc::UnboundedSender<Rewinding>,
     /// The task that answers the thread's messages, which holds the agent and any turn it is in, and what returns
     /// once nothing the agent started still runs, until the thread is deleted and they are ended.
     ending: Mutex<Option<(tokio::task::JoinHandle<()>, EndedFuture)>>,
@@ -94,12 +110,25 @@ impl Thread {
     /// answering the messages that wait. The thread's summary goes to `list` now and again whenever it changes, and it
     /// shows the limits of `account`, the account its agent runs under, which its agent's turns tell of. Must be called
     /// inside a Tokio runtime; the agent runs until the thread is dropped.
+    #[cfg(test)]
     pub(crate) fn start(
         stored: StoredThread,
         store: Store,
         agent: Box<dyn Agent>,
         list: Listing,
         account: Account,
+    ) -> Self {
+        Self::start_with(stored, store, agent, list, account, None)
+    }
+
+    /// Starts the thread as [`Self::start`] does, keeping `checkpoints` of its folder at each turn, if given.
+    pub(crate) fn start_with(
+        stored: StoredThread,
+        store: Store,
+        agent: Box<dyn Agent>,
+        list: Listing,
+        account: Account,
+        checkpoints: Option<Checkpoints>,
     ) -> Self {
         let (id, handed, started_by) = (stored.thread.id, stored.handed, stored.thread.started_by);
         let record = Arc::new(Record::open(stored, list));
@@ -117,14 +146,16 @@ impl Thread {
         }
         // Tasks that ended as the daemon stopped, before the agent was told of them; the answering below finds it.
         record.wake();
-        let (waiting, waits) = mpsc::unbounded_channel();
+        let ((waiting, waits), (rewinds, rewound)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
         let ended = agent.ended(id);
-        let answering = tokio::spawn(answer(record.clone(), store, account, agent, waits));
+        let answering = Answering { record: record.clone(), store, account, checkpoints };
+        let answering = tokio::spawn(answer(answering, agent, waits, rewound));
         Self {
             id,
             started_by,
             record,
             waiting,
+            rewinds,
             ending: Mutex::new(Some((answering, ended))),
             limits: Mutex::new(Some(limits)),
         }
@@ -241,6 +272,20 @@ impl Thread {
     /// Whether the task `task` was disposed of before it ended, as [`Self::dispose`] says.
     pub(crate) fn disposed(&self, task: u32) -> bool {
         self.record.lock().thread.task(task).is_some_and(|task| task.ended.is_none() && task.delivered.is_some())
+    }
+
+    /// The number of the turn that the item `turn` opened, from 1, if the thread had that turn and it has ended.
+    pub(crate) fn ended_turn(&self, turn: ItemId) -> Option<usize> {
+        let state = self.record.lock();
+        let thread = &state.thread;
+        let ended = thread.running_turn != Some(turn);
+        thread.turns.iter().position(|opened| *opened == turn).filter(|_| ended).map(|at| at + 1)
+    }
+
+    /// Whether the thread has ended all it was given: no turn runs, and no message waits.
+    pub(crate) fn settled(&self) -> bool {
+        let state = self.record.lock();
+        state.turn.is_none() && state.thread.waiting.is_empty()
     }
 
     /// The pull requests linked to the thread, in the order they were linked.
@@ -638,25 +683,58 @@ impl Thread {
     pub fn mark_unread(&self) {
         self.record.see(None);
     }
+
+    /// Rewinds the conversation to before the turn the user's message `message` opened, as T3 Code's "Edit from here"
+    /// does, once the turn that runs, if one does, has ended: the agent's provider takes its conversation back, and the
+    /// message and all after it leave the thread, whose waiting messages still wait. With `files`, the folder is first
+    /// put back as its checkpoint before that turn holds it, and as it was again should the provider fail. The error
+    /// says, for the user, why it was not done, when nothing was changed.
+    pub async fn rewind(&self, message: ItemId, files: bool) -> Result<(), String> {
+        if self.turn_running() {
+            return Err(INTERRUPT_FIRST.to_owned());
+        }
+        let (said, saying) = oneshot::channel();
+        // The task that answers ends only with the thread or its store, when nothing more of it changes.
+        let gone = || "the daemon is no longer answering this thread".to_owned();
+        self.rewinds.send(Rewinding { message, files, said }).map_err(|_| gone())?;
+        saying.await.map_err(|_| gone())?
+    }
+}
+
+/// What the task that answers a thread's messages works with besides its agent.
+struct Answering {
+    record: Arc<Record>,
+    store: Store,
+    account: Account,
+    checkpoints: Option<Checkpoints>,
 }
 
 /// Answers each message that waits in `record`, oldest first, one turn at a time, and between them runs each turn
 /// the agent starts by itself.
 async fn answer(
-    record: Arc<Record>,
-    store: Store,
-    account: Account,
+    answering: Answering,
     mut agent: Box<dyn Agent>,
     mut waits: mpsc::UnboundedReceiver<()>,
+    mut rewinds: mpsc::UnboundedReceiver<Rewinding>,
 ) {
+    let Answering { record, store, account, checkpoints } = answering;
     let folder = record.lock().thread.folder.clone();
     // An agent that panicked as it waited to wake is not asked again until it has taken a turn.
     let mut listening = true;
+    // How many turns the thread had as the last turn here ended, when its checkpoint was made, or found not to be
+    // makeable, as it would be again before the next turn.
+    let mut checkpointed = None;
     loop {
         let opening = tokio::select! {
-            // What the agent has started already comes before a message it has yet to be given, which would reach it
-            // only in the middle of that turn.
+            // A rewind comes before any turn, which would otherwise be rewound with the rest; and what the agent has
+            // started already before a message it has yet to be given, which would reach it only in the middle of
+            // that turn.
             biased;
+            Some(Rewinding { message, files, said }) = rewinds.recv() => {
+                let rewound = rewind(&record, agent.as_mut(), checkpoints.as_ref(), Path::new(&folder), message, files);
+                let _ = said.send(rewound.await);
+                continue;
+            }
             woke = agent::wake(agent.as_mut()), if listening => match woke {
                 Some(why) => Opening::Woke(why),
                 None => {
@@ -669,6 +747,11 @@ async fn answer(
                 None => return,
             },
         };
+        if let Some(checkpoints) = &checkpoints
+            && checkpointed != Some(record.turns())
+        {
+            checkpoints.before_turn(Path::new(&folder), record.turns()).await;
+        }
         let Some((mut turn, interrupted)) = Turn::begin(record.clone(), store.clone(), account.clone(), &opening)
         else {
             return;
@@ -680,11 +763,65 @@ async fn answer(
             (start, _) => run(agent::run_turn(agent.as_mut(), start, &mut turn), interrupted).await,
         };
         listening = true;
-        if !turn.is_set_aside() {
-            turn.finish(ending);
+        if turn.is_set_aside() {
+            continue;
+        }
+        turn.finish(ending);
+        if let Some(checkpoints) = &checkpoints {
+            let turns = record.turns();
+            checkpoints.after_turn(Path::new(&folder), turns).await;
+            checkpointed = Some(turns);
         }
     }
 }
+
+/// Rewinds the conversation `record` holds to before the turn the user's message `message` opened, as
+/// [`Thread::rewind`] says, with `agent` and, for `files`, the thread's `checkpoints` of `folder`.
+async fn rewind(
+    record: &Record,
+    agent: &mut dyn Agent,
+    checkpoints: Option<&Checkpoints>,
+    folder: &Path,
+    message: ItemId,
+    files: bool,
+) -> Result<(), String> {
+    let (kept, turns) = record.rewindable(message)?;
+    if !agent.rewinds() {
+        return Err(CANNOT_REWIND.to_owned());
+    }
+    let restoring = match checkpoints {
+        Some(checkpoints) if files && checkpoints.has(folder, kept).await => Some(checkpoints),
+        _ if files => return Err(NO_CHECKPOINT.to_owned()),
+        _ => None,
+    };
+    if let Some(checkpoints) = restoring {
+        checkpoints.restore(folder, kept).await.map_err(|why| format!("The files could not be reverted: {why}."))?;
+    }
+    if let Err(why) = agent::rewind(agent, message, kept).await {
+        if let Some(checkpoints) = restoring {
+            checkpoints.undo_restore(folder).await;
+        }
+        let why = why.trim_end_matches('.');
+        return Err(format!(
+            "The provider could not roll back this conversation: {why}. Try again; if it keeps failing, check the \
+             provider."
+        ));
+    }
+    if !record.rewound(message) {
+        if let Some(checkpoints) = restoring {
+            checkpoints.undo_restore(folder).await;
+        }
+        return Err("This conversation cannot be saved now, so it was not rewound.".to_owned());
+    }
+    if let Some(checkpoints) = checkpoints {
+        checkpoints.rewound(folder, kept, turns).await;
+    }
+    Ok(())
+}
+
+/// Why the files are not reverted with the conversation, where the folder has no checkpoint from before the turn.
+const NO_CHECKPOINT: &str =
+    "The daemon has no checkpoint of the folder from before this message, so its files cannot be reverted.";
 
 /// The message that has waited longest, once one waits and is not held from the agent, or `None` once the thread is
 /// gone.
@@ -953,6 +1090,33 @@ impl Record {
             state.turn = None;
         }
         untouched
+    }
+
+    /// How many turns the thread has had, which is the number of the checkpoint of its folder once they had all ended.
+    pub(crate) fn turns(&self) -> usize {
+        self.lock().thread.turns.len()
+    }
+
+    /// How many turns stay in the conversation rewound to before the turn the user's message `message` opened, and
+    /// how many there are now; or why it cannot be rewound so, in words for the user.
+    fn rewindable(&self, message: ItemId) -> Result<(usize, usize), String> {
+        let state = self.lock();
+        if state.turn.is_some() {
+            return Err(INTERRUPT_FIRST.to_owned());
+        }
+        let thread = &state.thread;
+        let users = thread.items.iter().any(|item| {
+            item.id == message && item.kind == ItemKind::UserMessage && thread.woken_by(message).next().is_none()
+        });
+        let kept = thread.turns.iter().position(|turn| *turn == message).filter(|_| users);
+        let kept = kept.ok_or_else(|| "That message did not open a turn of this conversation.".to_owned())?;
+        Ok((kept, thread.turns.len()))
+    }
+
+    /// Takes the conversation back to before the turn the user's message `message` opened, once the file has it, and
+    /// says whether it does.
+    fn rewound(&self, message: ItemId) -> bool {
+        Self::publish_locked(&mut self.lock(), ThreadEvent::Rewound { message })
     }
 
     /// Ends the running turn, after which nothing the user does reaches its agent, and queues a wake for the tasks that
