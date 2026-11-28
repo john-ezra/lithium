@@ -288,10 +288,6 @@ fn a_limit_is_read_only_when_it_says_a_use_or_a_reset_and_only_by_a_window_of_nu
     assert_eq!(said, [Some(Some(Used::try_from(40).unwrap())), Some(None), None, None, None, None, None]);
 }
 
-/// A use is said in whole percent, which is 100 only once all of the window is used, and a number that is no use of
-/// a window is not said, from whichever provider it comes.
-/// A setting that is only white space says nothing, so it is read as one not said, as a thread's file written before
-/// that was held may hold it.
 /// A choice is confirmed only where the line says so: a line that leaves it out, as a client that never confirms
 /// writes, is read as unconfirmed, and an unconfirmed choice is written without it.
 #[test]
@@ -305,6 +301,8 @@ fn a_choice_is_confirmed_only_where_its_line_says_so() {
     assert_eq!(encode(&unconfirmed), format!("{line}\n").into_bytes());
 }
 
+/// A setting that is only white space says nothing, so it is read as one not said, as a thread's file written before
+/// that was held may hold it.
 #[test]
 fn a_blank_setting_is_read_as_one_not_said() {
     let read = |line: &str| decode::<Settings>(line).unwrap();
@@ -313,6 +311,8 @@ fn a_blank_setting_is_read_as_one_not_said() {
     assert_eq!(read(r#"{"model":"model one","mode":""}"#), Settings { model: Setting::new("model one"), mode: None });
 }
 
+/// A use is said in whole percent, which is 100 only once all of the window is used, and a number that is no use of
+/// a window is not said, from whichever provider it comes.
 #[test]
 fn a_use_is_a_whole_percentage_that_is_all_of_the_window_only_once_it_is() {
     let said: Vec<Option<u8>> = [0.0, 0.4, 76.5, 99.4, 99.6, 100.0, 140.0, -1.0, f64::NAN, f64::INFINITY]
