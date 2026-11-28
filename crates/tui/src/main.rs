@@ -6,6 +6,7 @@ mod changes;
 mod chooser;
 mod conversation;
 mod drafts;
+mod find;
 mod fit;
 mod input;
 mod limits;
@@ -13,11 +14,13 @@ mod link;
 mod list;
 mod machines;
 mod menu;
+mod notify;
 mod page;
 mod recall;
 #[cfg(test)]
 mod reconnecting;
 mod screen;
+mod search;
 mod terminal;
 #[cfg(test)]
 mod testing;
@@ -25,6 +28,7 @@ mod worktree;
 
 use drafts::Drafts;
 use link::Link;
+use notify::Notifications;
 use nullcode_protocol::{
     ClientMessage, ProjectId, ThreadId, ThreadSummary, local_socket_path, log_panics_by_place_only, state_directory,
 };
@@ -234,8 +238,14 @@ fn show(app: &App, link: Link, path: PathBuf, start: Start, home: Option<String>
     if !listed {
         outbox.send(ClientMessage::List);
     }
-    let drafts = state_directory().map_or_else(|_| Drafts::none(), |state| Drafts::in_state(&state));
-    screen::build(app, start, home, on, drafts, unix_now, move |message| outbox.send(message));
+    let state = state_directory().ok();
+    let drafts = state.as_deref().map_or_else(Drafts::none, Drafts::in_state);
+    let terminal = Box::new(notify::Terminal);
+    let notifications = match &state {
+        Some(state) => Notifications::in_state(state, terminal),
+        None => Notifications::kept_nowhere(terminal),
+    };
+    screen::build(app, start, home, on, drafts, notifications, unix_now, move |message| outbox.send(message));
 }
 
 /// The time, in seconds since the Unix epoch, by the machine's clock.

@@ -29,6 +29,10 @@
 //! unanswered. A [`ClientMessage::Content`] asks for the whole of a text the daemon keeps, as an attachment refers to
 //! it, which the daemon answers with a [`DaemonMessage::Content`] or a [`DaemonMessage::NoContent`].
 //!
+//! A [`ClientMessage::Search`] asks which threads match what the user typed, by their titles, branches, and projects
+//! and by the text of their messages, which the daemon finds among what it holds and answers with a
+//! [`DaemonMessage::Found`].
+//!
 //! A [`ClientMessage::GitStatus`] asks where a thread's folder stands for its Git actions, as a [`GitStatus`] read from
 //! what the repository holds, which no remote is asked for, answered with a [`DaemonMessage::GitStatus`] or a
 //! [`DaemonMessage::NoGitStatus`]. A [`ClientMessage::GitAct`] runs one of those actions, a commit, a push, a pull
@@ -133,6 +137,7 @@ mod input;
 mod local;
 mod log;
 pub mod machines;
+mod search;
 mod send_id;
 mod terminal;
 pub mod tools;
@@ -145,6 +150,7 @@ pub use git::{ChangedFile, GitAct, GitAction, GitDone, GitStatus};
 pub use input::Input;
 pub use local::{LONGEST_SOCKET_PATH, LocalUser, local_socket_path, state_directory, temporary_path_for_sockets};
 pub use log::log_panics_by_place_only;
+pub use search::{FoundMessage, FoundThread, Hint, HintField, Marked, folded};
 pub use send_id::SendId;
 pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalSize};
 
@@ -155,7 +161,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 33;
+pub const PROTOCOL_VERSION: u32 = 36;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,6 +297,11 @@ pub enum ClientMessage {
     /// client's number for the request, which the answer, a [`DaemonMessage::Files`], names, and which may come after
     /// the answers to what was sent after it.
     Files { folder: String, query: String, request: u64 },
+    /// Asks which of the daemon's threads match `query`, as T3 Code's command palette searches them: by title,
+    /// branch, and project, and by the text of their messages, leaving out the threads agents delegated tasks to.
+    /// `request` is the client's number for the request, which the answer, a [`DaemonMessage::Found`], names, and
+    /// which may come after the answers to what was sent after it.
+    Search { query: String, request: u64 },
     /// Asks what differs in the repository of the folder of `thread` from the commit the folder was at when the
     /// thread started, or, for a thread with no record of that, from the commit it is at now. The daemon reads it
     /// from Git now, and answers once Git has said, with a [`DaemonMessage::Diff`] or a [`DaemonMessage::NoDiff`],
@@ -351,6 +362,13 @@ pub enum ClientMessage {
     /// The daemon answers with [`DaemonMessage::ProjectRemoved`] once it is gone, or with [`DaemonMessage::Refused`],
     /// when the threads deleted until then stay deleted.
     RemoveProject { project: ProjectId },
+    /// Says the user has seen how the turn that the item `turn` opened in `thread` ended, as a client says once it
+    /// shows the thread to the user, if that is the thread's last [ended](Thread::ended) turn: the thread is
+    /// [unseen](Thread::unseen) no longer, as [`ThreadEvent::Seen`]. A visit to any other turn changes nothing.
+    Seen { thread: ThreadId, turn: ItemId },
+    /// Marks `thread` unread, if one of its turns has ended: it is [unseen](Thread::unseen) again until the user next
+    /// sees it, as [`ThreadEvent::Seen`] with no turn.
+    MarkUnread { thread: ThreadId },
     /// Renames, pins, settles, or archives `thread`, or undoes one of those, as `change` says, as T3 Code's menu of a
     /// thread does. The daemon answers with [`DaemonMessage::Organized`] once the thread's file holds the change, or
     /// with [`DaemonMessage::Refused`], saying why not, when nothing changes.
@@ -513,6 +531,13 @@ pub enum DaemonMessage {
         request: u64,
         entries: Vec<FileEntry>,
         truncated: bool,
+    },
+    /// The threads the [`ClientMessage::Search`] numbered `request` found: those whose title, branch, or project
+    /// matched, best first, at most 20, and then, best first, at most 10 others whose messages matched.
+    Found {
+        request: u64,
+        threads: Vec<FoundThread>,
+        messages: Vec<FoundMessage>,
     },
     /// What differs in the repository of the folder of `thread`, as the [`ClientMessage::Diff`] numbered `request`
     /// asked.
@@ -698,6 +723,9 @@ pub struct ThreadSummary {
     /// The thread that delegated a task to this one, as [`Thread::delegated_from`] gives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<ThreadId>,
+    /// As [`Thread::unseen`] gives it.
+    #[serde(default)]
+    pub unseen: bool,
     /// As [`Thread::place`] gives it.
     #[serde(default, skip_serializing_if = "Place::is_active")]
     pub place: Place,
@@ -886,6 +914,11 @@ pub enum ThreadEvent {
     WaitingRemoved {
         item: ItemId,
     },
+    /// The user has seen how the turn `turn` opened ended, or, with none, marked the thread unread.
+    Seen {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<ItemId>,
+    },
     /// The user titled the thread `title`, which [`Thread::title`] gives from then on.
     Renamed {
         title: String,
@@ -1042,6 +1075,13 @@ pub struct Thread {
     /// The task this thread was started for, if it is a child thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_from: Option<DelegatedFrom>,
+    /// The item that opened the last turn to end, if one has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<ItemId>,
+    /// The item that opened the last turn whose end the user has seen, if the user has seen one since it last marked
+    /// the thread unread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<ItemId>,
     /// The title the user gave the thread, which [`Thread::title`] gives in place of the one its messages would.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renamed: Option<String>,
@@ -1553,6 +1593,8 @@ impl Thread {
             selection: None,
             tasks: Vec::new(),
             delegated_from: None,
+            ended: None,
+            seen: None,
             renamed: None,
             place: Place::default(),
             pull_requests: Vec::new(),
@@ -1607,7 +1649,8 @@ impl Thread {
                     send_id: None,
                 });
             }
-            ThreadEvent::TurnCompleted => self.running_turn = None,
+            ThreadEvent::TurnCompleted => self.ended = self.running_turn.take().or(self.ended),
+            ThreadEvent::Seen { turn } => self.seen = *turn,
             ThreadEvent::HeadChanged { head } => self.head = head.clone(),
             ThreadEvent::Terminal { running } => self.terminal = *running,
             ThreadEvent::SettingsChanged { settings } => self.settings = settings.clone(),
@@ -1809,6 +1852,14 @@ impl Thread {
         }
     }
 
+    /// Whether the thread has finished since the user last saw it: no turn runs or waits, and its last turn, which
+    /// completed or failed rather than being interrupted, ended after the last the user has seen.
+    pub fn unseen(&self) -> bool {
+        let interrupted = self.items.last().is_some_and(|last| last.kind == ItemKind::Interruption);
+        let settled = matches!(self.state(), ThreadState::Idle | ThreadState::Failed);
+        self.ended.is_some() && self.ended != self.seen && settled && !interrupted
+    }
+
     pub fn summary(&self) -> ThreadSummary {
         ThreadSummary {
             id: self.id,
@@ -1821,6 +1872,7 @@ impl Thread {
             head: self.head.clone(),
             worktree: self.worktree,
             parent: self.delegated_from.as_ref().map(|from| from.thread),
+            unseen: self.unseen(),
             place: self.place,
         }
     }
@@ -1916,6 +1968,23 @@ mod tests {
         assert_eq!(thread(&failure).state(), Failed);
         assert_eq!(thread(&[&failure[..], &[waits(2, "Again")]].concat()).state(), Working);
         assert_eq!(thread(&interrupted).state(), Idle);
+    }
+
+    /// A turn that completes or fails is unseen until the user sees it, and again once marked unread; one the user
+    /// interrupted is not, as T3 Code counts only a run that completed or failed.
+    #[test]
+    fn a_thread_is_unseen_once_a_turn_completes_or_fails_until_seen_but_not_once_interrupted() {
+        let ended = |kind| [waits(0, "Hi"), turn(0), started(1, kind), ThreadEvent::TurnCompleted];
+        let done_then = |more: &[ThreadEvent]| thread(&[&ended(ItemKind::AssistantText)[..], more].concat());
+        let (seen, unread) = (ThreadEvent::Seen { turn: Some(ItemId(0)) }, ThreadEvent::Seen { turn: None });
+
+        assert!(!thread(&[]).unseen());
+        assert!(!thread(&[waits(0, "Hi"), turn(0)]).unseen());
+        assert!(thread(&ended(ItemKind::AssistantText)).unseen());
+        assert!(thread(&ended(ItemKind::Failure)).unseen());
+        assert!(!thread(&ended(ItemKind::Interruption)).unseen());
+        assert!(!done_then(std::slice::from_ref(&seen)).unseen());
+        assert!(done_then(&[seen, unread]).unseen());
     }
 
     fn question(choices: usize, several: bool) -> Question {

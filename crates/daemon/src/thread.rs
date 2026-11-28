@@ -138,6 +138,14 @@ impl Thread {
         self.record.subscribe()
     }
 
+    /// What `read` makes of the thread as it stands, which it reads under the thread's lock, so that it should be
+    /// quick; or `None` once the thread is deleted.
+    pub(crate) fn read<R>(&self, read: impl FnOnce(&Snapshot) -> R) -> Option<R> {
+        let state = self.record.lock();
+        state.events.as_ref()?;
+        Some(read(&state.thread))
+    }
+
     /// Every event that changes the thread from now on, or none once the thread is deleted.
     pub fn events(&self) -> Option<broadcast::Receiver<ThreadEvent>> {
         Some(self.record.lock().events.as_ref()?.subscribe())
@@ -385,6 +393,17 @@ impl Thread {
     /// interrupted, and the question is the first without a reply, which `reply` fits.
     pub fn reply(&self, item: ItemId, question: u32, reply: Reply) {
         self.record.reply(item, question, reply);
+    }
+
+    /// Records that the user has seen how the turn that `turn` opened ended, if it is the last turn to end and was not
+    /// seen already.
+    pub fn seen(&self, turn: ItemId) {
+        self.record.see(Some(turn));
+    }
+
+    /// Marks the thread unread, if a turn of it has ended, so that it is unseen until the user next sees it.
+    pub fn mark_unread(&self) {
+        self.record.see(None);
     }
 }
 
@@ -848,6 +867,16 @@ impl Record {
         }
     }
 
+    /// Records that the user has seen the end of the turn `turn` opened, or with `None` none, if a turn has ended,
+    /// `turn` is the last to, and the thread does not say so already.
+    fn see(&self, turn: Option<ItemId>) {
+        let mut state = self.lock();
+        let ended = state.thread.ended;
+        if ended.is_some() && turn.is_none_or(|turn| ended == Some(turn)) && turn != state.thread.seen {
+            Self::publish_locked(&mut state, ThreadEvent::Seen { turn });
+        }
+    }
+
     /// Hands `action` to the agent of the running turn, if one is listening.
     fn tell_agent(state: &State, action: FromUser) {
         if let Some(running) = &state.turn {
@@ -1136,6 +1165,7 @@ impl Record {
         if state.thread.state() != summary.state
             || state.thread.title() != summary.title
             || state.thread.head != summary.head
+            || state.thread.unseen() != summary.unseen
             || state.thread.place != summary.place
         {
             state.summary = state.thread.summary();
