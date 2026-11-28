@@ -395,17 +395,17 @@ impl Actions {
         self.title.set_text(cut_end(app, &format!("{heading} · {}", one_line(app, title)), room));
         self.status.set_text(state);
         self.rows.clear();
-        let lines = match &self.stage {
+        let room = usize::from(height).saturating_sub(2 + if self.message_box.is_visible() { 5 } else { 0 });
+        let mut lines = self.place_lines(app, folder, inside);
+        let left = room.saturating_sub(lines.len());
+        lines.extend(match &self.stage {
             Stage::Menu => self.menu_lines(app, inside),
-            Stage::Commit(form) => self.form_lines(app, form, inside, usize::from(height).saturating_sub(9)),
+            Stage::Commit(form) => self.form_lines(app, form, inside, left),
             Stage::Confirm(pending) => self.confirm_lines(app, pending, inside),
-        };
-        let mut lines = lines;
-        lines.splice(0..0, self.place_lines(app, folder, inside));
+        });
         if let Some(said) = self.said_line(app, inside) {
             lines.extend([Line::blank(), said]);
         }
-        let room = usize::from(height).saturating_sub(2 + if self.message_box.is_visible() { 5 } else { 0 });
         for line in lines.into_iter().take(room) {
             self.rows.add(&line.view(app));
         }
@@ -470,12 +470,13 @@ impl Actions {
         lines
     }
 
+    /// The commit form's lines, in at most `room` rows, which the files take what is left of.
     fn form_lines(&self, app: &App, form: &Form, inside: usize, room: usize) -> Vec<Line> {
         let theme = &self.theme;
         let said = "Review and confirm your commit. Leave the message blank to auto-generate one.";
         let mut lines = vec![Line::text(cut_end(app, &format!(" {said}"), inside), theme.muted), Line::blank()];
         if let Some(status) = self.status() {
-            lines.extend(files_lines(app, status, Some(form), inside, room, theme));
+            lines.extend(files_lines(app, status, Some(form), inside, room.saturating_sub(lines.len()), theme));
         }
         lines
     }
@@ -848,6 +849,37 @@ mod tests {
         app.proxy().send(DaemonMessage::GitStatus { thread, request, status }).unwrap();
         settled(&app);
         (app, sent)
+    }
+
+    /// In a commit's review with more files than its rows hold, the file Space leaves out is the one marked on screen,
+    /// and the commit holds every file but that one.
+    #[test]
+    fn the_file_left_out_of_a_commit_is_the_one_marked_on_screen() {
+        let (app, sent) = showing(100, 24, earlier());
+        app.press("ctrl+g");
+        let ClientMessage::GitStatus { thread, request } = last(&sent) else { panic!("not asked: {:?}", last(&sent)) };
+        let path = |at: usize| format!("src/file_{at:02}.rs");
+        let files = (0..16).map(|at| ChangedFile { path: path(at), insertions: 1, deletions: 0 }).collect();
+        let status = GitStatus { files, ..status() };
+        app.proxy().send(DaemonMessage::GitStatus { thread, request, status }).unwrap();
+        settled(&app);
+        app.press("c");
+        app.press("tab");
+        for _ in 0..13 {
+            app.press("down");
+        }
+        app.press("space");
+        let frame = settled(&app);
+        app.press("tab");
+        app.press("enter");
+        settled(&app);
+
+        let marked = frame.lines().find(|line| line.contains('›')).unwrap_or_else(|| panic!("no mark:\n{frame}"));
+        assert!(marked.contains(&path(13)), "{frame}");
+        let ClientMessage::GitAct { act: GitAct::Run { files: Some(files), .. }, .. } = last(&sent) else {
+            panic!("not committed: {:?}", last(&sent))
+        };
+        assert_eq!(files, (0..16).filter(|at| *at != 13).map(path).collect::<Vec<_>>());
     }
 
     /// Enter on the default branch pushes nothing until the user has said to go on there, or on a new branch, which
