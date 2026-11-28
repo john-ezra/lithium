@@ -5,6 +5,7 @@ use crate::git::{Git, Made};
 use crate::git_actions::Acting;
 use crate::head::Heads;
 use crate::machines::Machines;
+use crate::projects::{Projects, home_of, no_such_project};
 use crate::remembered::Remembering;
 use crate::store::{Origin, Store, StoredThread, Worktree};
 use crate::terminal::{Feed, Following, Terminal, Terminals};
@@ -12,8 +13,8 @@ use crate::thread::{HeldSummary, ListChange, Listing, Thread};
 use crate::tools::Tools;
 use nullcode_protocol::{
     CommandList, ContentHash, DelegatedFrom, Diff, FileEntry, GitStatus, ItemId, Model, ModelList, ModelOption,
-    NewWorktree, Remembered, Removable, Selection, SendId, Task, TerminalId, TerminalSize, ThreadEvent, ThreadId,
-    ThreadSummary,
+    NewWorktree, Project, ProjectId, Remembered, Removable, Selection, SendId, Task, TerminalId, TerminalSize,
+    ThreadEvent, ThreadId, ThreadSummary,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -103,6 +104,9 @@ pub(crate) struct Daemon {
     /// start sent again while it is under way is answered with that outcome. Taken before `threads`, never after.
     starting: Mutex<HashMap<SendId, Arc<Starting>>>,
     list: Listing,
+    /// The folders the user added, under which the threads are kept. Never taken while `threads` is held, but by
+    /// [`Self::list`].
+    projects: Arc<Projects>,
     /// The account each agent's threads run under, by the agent's name, once a thread of it has started.
     accounts: Accounts,
     /// The models each agent offers, by the agent's name, once its provider has listed them, with the options offered
@@ -219,6 +223,8 @@ impl Daemon {
         let mut threads = HashMap::new();
         let (list, _) = broadcast::channel(LIST_BACKLOG);
         let accounts = Accounts::default();
+        let projects = Arc::new(Projects::open(store.projects().to_owned(), list.clone())?);
+        let mut stored = Vec::new();
         store.load_threads(|loaded| {
             let loaded = match loaded {
                 Ok(loaded) => loaded,
@@ -228,18 +234,24 @@ impl Daemon {
                 }
             };
             let id = loaded.thread.id;
-            let Some(constructor) = agents.constructors.get(&loaded.thread.agent) else {
+            if !agents.constructors.contains_key(&loaded.thread.agent) {
                 eprintln!(
                     "nullcoded: not loading thread {}, which is left as it is: this daemon has no agent named \"{}\"",
                     id.0, loaded.thread.agent
                 );
                 return;
-            };
-            let mut stored = store.resume(loaded);
+            }
+            stored.push(store.resume(loaded));
+        })?;
+        place_in_projects(&projects, &mut stored)
+            .map_err(|error| io::Error::new(error.kind(), format!("the projects cannot be kept: {error}")))?;
+        for mut stored in stored {
+            let constructor = &agents.constructors[&stored.thread.agent];
             let agent = constructor(Path::new(&stored.thread.folder), stored.kept.take());
             let chooses = agents.listers.contains_key(&stored.thread.agent);
+            let id = stored.thread.id;
             threads.insert(id, Served::taken_up(stored, agent, chooses, &store, &list, &accounts, &git));
-        })?;
+        }
         let loaded: Vec<Arc<Thread>> = threads.values().map(|served: &Served| served.thread.clone()).collect();
         crate::delegation::resume(&store, &loaded);
         Ok(Self {
@@ -252,6 +264,7 @@ impl Daemon {
             threads: Mutex::new(threads),
             starting: Mutex::default(),
             list,
+            projects,
             accounts,
             models: Arc::default(),
         })
@@ -328,7 +341,10 @@ impl Daemon {
             return Err(format!("this daemon has no agent named \"{agent}\"; it has {}", known.join(", ")));
         };
         let chooses = self.agents.listers.contains_key(agent);
-        let (path, origin, made) = self.place(resolve_folder(folder)?, worktree).await?;
+        let folder = resolve_folder(folder)?;
+        let project = self.project_of(folder.clone()).await?;
+        let (path, mut origin, made) = self.place(folder, worktree).await?;
+        origin.project = Some(project);
         let (store, name) = (self.store.clone(), agent.to_owned());
         // Made before the thread's file is, so that a making that fails in the agent's own code leaves no thread.
         let agent = constructor(Path::new(&path), None);
@@ -347,6 +363,8 @@ impl Daemon {
         let thread = served.thread.clone();
         threads.insert(id, served);
         forget(&mut starting, send_id, under_way);
+        drop((threads, starting));
+        self.touch(project);
         Ok(thread)
     }
 
@@ -368,7 +386,8 @@ impl Daemon {
         let chooses = self.agents.listers.contains_key(&task.agent);
         let ids = SendId::new().and_then(|start| Ok((start, SendId::new()?)));
         let (start, message) = ids.map_err(|error| format!("the daemon cannot name the child's start: {error}"))?;
-        let (folder, origin, made) = self.place(parent.folder(), worktree).await?;
+        let (folder, mut origin, made) = self.place(parent.folder(), worktree).await?;
+        origin.project = Some(parent.project());
         if parent.disposed(task.id) {
             self.unplaced(made, String::new()).await;
             return Ok(None);
@@ -411,10 +430,11 @@ impl Daemon {
     ) -> Result<(String, Origin, Option<Made>), String> {
         let Some(NewWorktree { branch }) = worktree else {
             let started_at = self.git.commit(Path::new(&folder)).await;
-            return Ok((folder, Origin { worktree: None, started_at }, None));
+            return Ok((folder, Origin { started_at, ..Origin::default() }, None));
         };
         let made = self.git.make_worktree(Path::new(&folder), branch.as_deref(), self.store.worktrees()).await?;
-        let origin = Origin { worktree: Some(made.worktree.clone()), started_at: Some(made.commit().to_owned()) };
+        let (worktree, started_at) = (Some(made.worktree.clone()), Some(made.commit().to_owned()));
+        let origin = Origin { worktree, started_at, project: None };
         Ok((made.folder.clone(), origin, Some(made)))
     }
 
@@ -424,6 +444,74 @@ impl Daemon {
             Some(made) => self.git.undone(&made, why).await,
             None => why,
         }
+    }
+
+    /// The project of `folder`, absolute and with its links resolved, which is made if no project has it, as `t3
+    /// <path>` makes one. The error says, for the user, why there is none.
+    async fn project_of(&self, folder: String) -> Result<ProjectId, String> {
+        let projects = self.projects.clone();
+        let found = tokio::task::spawn_blocking(move || projects.of_folders([folder.as_str()])).await;
+        match found.map_err(io::Error::other).flatten() {
+            Ok(found) => Ok(found[0].id),
+            Err(error) => Err(format!("the daemon cannot keep a new project: {error}")),
+        }
+    }
+
+    /// Takes it that the project `id` is at work now, as T3 Code counts a project's activity, which its record then
+    /// keeps. Written in place, as what is remembered is, so that nothing writes the state after its caller is done.
+    pub(crate) fn touch(&self, id: ProjectId) {
+        self.projects.touch(id);
+    }
+
+    /// Adds the folder at `folder`, as the user typed it, as a project, as [`ClientMessage::AddProject`] says, or
+    /// finds the project that has it. The error says, for the user, why there is neither.
+    ///
+    /// [`ClientMessage::AddProject`]: nullcode_protocol::ClientMessage::AddProject
+    pub(crate) async fn add_project(&self, folder: String) -> Result<Project, String> {
+        let projects = self.projects.clone();
+        let added = tokio::task::spawn_blocking(move || {
+            let folder = made_folder(&folder)?;
+            let found = projects.of_folders([folder.as_str()]);
+            found
+                .map(|mut found| found.remove(0))
+                .map_err(|error| format!("the daemon cannot keep the project: {error}"))
+        });
+        added.await.unwrap_or_else(|_| Err("the daemon failed in adding the project".to_owned()))
+    }
+
+    /// Renames the project `id` to `title`. The error says, for the user, why not.
+    pub(crate) async fn rename_project(&self, id: ProjectId, title: String) -> Result<Project, String> {
+        let projects = self.projects.clone();
+        let renamed = tokio::task::spawn_blocking(move || projects.rename(id, &title)).await;
+        renamed.unwrap_or_else(|_| Err("the daemon failed in renaming the project".to_owned()))
+    }
+
+    /// Removes the project `id`: deletes each of its threads, the newest first, as [`Self::delete`] does, leaving its
+    /// worktree, and then the project, as T3 Code removes one. The error says, for the user, why it was not removed,
+    /// which leaves the threads deleted until then deleted.
+    pub(crate) async fn remove_project(&self, id: ProjectId) -> Result<(), String> {
+        if self.projects.get(id).is_none() {
+            return Err(no_such_project(id));
+        }
+        let mut threads: Vec<ThreadId> = self
+            .lock()
+            .iter()
+            .filter(|(_, served)| served.thread.hold_summary().is_some() && served.thread.project() == id)
+            .map(|(thread, _)| *thread)
+            .collect();
+        // A child before the thread it was delegated from, as T3 Code deletes them.
+        threads.sort_unstable_by_key(|thread| std::cmp::Reverse(thread.0));
+        for thread in threads {
+            match self.delete(thread, false).await {
+                // One another client deleted meanwhile is gone already.
+                Err(_) if self.thread(thread).is_none() => {}
+                Err(reason) => return Err(format!("thread {} was not deleted, nor the project: {reason}", thread.0)),
+                Ok(_) => {}
+            }
+        }
+        let projects = self.projects.clone();
+        let removed = tokio::task::spawn_blocking(move || projects.remove(id)).await;
+        removed.unwrap_or_else(|_| Err("the daemon failed in removing the project".to_owned()))
     }
 
     pub(crate) fn thread(&self, id: ThreadId) -> Option<Arc<Thread>> {
@@ -682,17 +770,17 @@ impl Daemon {
     /// each thread that starts, and of each whose summary changes, and each thread deleted, after its last summary.
     /// A summary may come again unchanged, but never after a later one of its thread's, so a list that takes each as
     /// it comes ends as every thread stands.
-    pub(crate) fn list(&self) -> (Vec<ThreadSummary>, broadcast::Receiver<ListChange>) {
+    pub(crate) fn list(&self) -> (Vec<ThreadSummary>, broadcast::Receiver<ListChange>, Vec<Project>) {
         let threads = self.lock();
-        // Each summary is held as the list is followed, so that each change is either in the summary read or among
-        // those that follow it, never both. A thread deleted stays in the table a moment after the list is told it
-        // left, and is left out.
+        // Each summary is held as the list is followed, and the projects too, so that each change is either in the
+        // summary read or among those that follow it, never both. A thread deleted stays in the table a moment after
+        // the list is told it left, and is left out.
         let held: Vec<HeldSummary> = threads.values().filter_map(|served| served.thread.hold_summary()).collect();
-        let changes = self.list.subscribe();
+        let (projects, changes) = self.projects.listed(|| self.list.subscribe());
         let mut summaries: Vec<ThreadSummary> = held.iter().map(|held| held.summary().clone()).collect();
         drop(held);
         summaries.sort_unstable_by_key(|summary| summary.id.0);
-        (summaries, changes)
+        (summaries, changes, projects)
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<ThreadId, Served>> {
@@ -704,6 +792,52 @@ impl Daemon {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.starting.lock().expect("the starts under way are consistent")
     }
+}
+
+/// Gives each of `stored`, the threads loaded as the daemon starts, in increasing order of id, its project: the one its
+/// file records, while there is one, and else, for a thread kept before projects were, its parent's, for a thread an
+/// agent delegated a task to, or the project of its folder, as [`home_of`] says, which is made if none has it. The
+/// error says why a project made for one could not be kept.
+fn place_in_projects(projects: &Projects, stored: &mut [StoredThread]) -> io::Result<()> {
+    let mut placed = HashMap::new();
+    for thread in stored {
+        let recorded = thread.origin.project.filter(|project| projects.get(*project).is_some());
+        // A parent has a lower id than its child, so it is placed first.
+        let parent = || thread.thread.delegated_from.as_ref().and_then(|from| placed.get(&from.thread)).copied();
+        let project = match recorded.or_else(parent) {
+            Some(project) => project,
+            None => {
+                let home = home_of(&thread.thread.folder, thread.origin.worktree.as_ref());
+                projects.of_folders([home.as_str()])?[0].id
+            }
+        };
+        placed.insert(thread.thread.id, project);
+        thread.origin.project = Some(project);
+        thread.thread.project = project;
+    }
+    Ok(())
+}
+
+/// The folder at `typed`, as the user typed it for a new project, made, with those above it, if it is not there, as
+/// T3 Code makes a project's, and named absolute, with every link resolved: `~` names the home directory. The error
+/// says, for the user, why there is no such folder.
+fn made_folder(typed: &str) -> Result<String, String> {
+    let typed = typed.trim();
+    let home = || std::env::var("HOME").ok().filter(|home| !home.is_empty());
+    let path = match typed.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            let home = home().ok_or("the daemon does not know its home directory, which ~ names")?;
+            format!("{home}{rest}")
+        }
+        _ => typed.to_owned(),
+    };
+    if !Path::new(&path).is_absolute() {
+        return Err(format!("the folder \"{typed}\" is not an absolute path"));
+    }
+    if std::fs::symlink_metadata(&path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+        std::fs::create_dir_all(&path).map_err(|error| format!("cannot make the folder {path}: {error}"))?;
+    }
+    resolve_folder(&path)
 }
 
 /// The folder at the absolute path `folder`, with every link resolved, so that a thread names its folder the same
@@ -769,7 +903,7 @@ mod tests {
                     let mut taken = Vec::new();
                     while taking.load(Ordering::Relaxed) {
                         // Each round starts one thread more, so a list holds this round's when it is one longer.
-                        let (threads, changes) = daemon.list();
+                        let (threads, changes, _) = daemon.list();
                         taken.push((threads.len() > round, changes));
                     }
                     taken
@@ -838,7 +972,7 @@ mod tests {
             });
 
             let now = thread.hold_summary().unwrap().summary().clone();
-            for (threads, mut changes) in taken {
+            for (threads, mut changes, _) in taken {
                 let mut last = threads.into_iter().next_back();
                 while let Ok(ListChange::Listed(change)) = changes.try_recv() {
                     last = Some(change);
@@ -895,7 +1029,7 @@ mod tests {
                 (false, ThreadState::Working) => 1,
                 (false, _) => 2,
             };
-            for (threads, mut changes) in taken {
+            for (threads, mut changes, _) in taken {
                 let mut seen: Vec<_> = threads.iter().filter(|listed| listed.id == thread.id()).map(stage).collect();
                 while let Ok(ListChange::Listed(change)) = changes.try_recv() {
                     if change.id == thread.id() {
@@ -980,6 +1114,84 @@ mod tests {
 
         assert_ne!(again.id(), first.id(), "the start sent again was given the thread being deleted");
         assert!(again.subscribe().is_some(), "the thread started again cannot be followed");
+    }
+
+    /// A daemon that starts on state kept before projects were loses no thread: each belongs to the project of its
+    /// folder, one in a worktree the daemon made to the project of the folder it was made from, and one an agent
+    /// delegated a task to, working in its parent's worktree, to its parent's; the projects made for them are kept, so
+    /// that the daemon started again finds each thread in the same one.
+    #[test]
+    fn threads_kept_before_projects_each_belong_to_the_project_of_their_folder_or_their_parents() {
+        let directory = TestDirectory::new();
+        let folder = |name: &str| {
+            let folder = directory.beside(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::canonicalize(folder).unwrap().into_os_string().into_string().unwrap()
+        };
+        let (plain, repository, worktree) =
+            (folder("plain"), folder("repository/sub"), folder("worktrees/repository/b"));
+        let repository = repository.strip_suffix("/sub").unwrap().to_owned();
+        let made =
+            Worktree { path: worktree.clone(), branch: "b".to_owned(), repository: format!("{repository}/.git") };
+        let in_worktree = Origin { worktree: Some(made), ..Origin::default() };
+        let store = Store::open(&directory.0).unwrap();
+        let send_id = || SendId::new().unwrap();
+        store.create("test", &plain, &Origin::default(), send_id()).unwrap();
+        let parent = store.create("test", &format!("{worktree}/sub"), &in_worktree, send_id()).unwrap().thread.id;
+        let child = store.reserve().unwrap();
+        let from = DelegatedFrom { thread: parent, task: 0, title: "Check it".to_owned() };
+        let first = ThreadEvent::MessageWaiting {
+            attachments: Vec::new(),
+            item: ItemId(0),
+            text: "Check".to_owned(),
+            send_id: None,
+            selection: None,
+        };
+        store
+            .create_child(child, "test", &format!("{worktree}/sub"), &Origin::default(), send_id(), from, &first)
+            .unwrap();
+        store.close();
+        drop(store);
+
+        // Each daemon on a runtime of its own, whose end lets go of the state for the next.
+        let placed = || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let _entered = runtime.enter();
+            let (daemon, _store, _) = testing(&directory, || Box::new(TestAgent::default()));
+            let (threads, _, projects) = daemon.list();
+            let folder_of = |thread: &ThreadSummary| {
+                projects.iter().find(|project| project.id == thread.project).map(|project| project.folder.clone())
+            };
+            threads.iter().map(|thread| (thread.id.0, folder_of(thread))).collect::<Vec<_>>()
+        };
+        let first = placed();
+        let again = placed();
+
+        let home = Some(format!("{repository}/sub"));
+        assert_eq!(first, [(1, Some(plain)), (2, home.clone()), (3, home)]);
+        assert_eq!(again, first, "the daemon started again placed the threads otherwise");
+    }
+
+    /// Removing a project deletes every thread of it, and no other's, and leaves its folder as it was.
+    #[test]
+    fn removing_a_project_deletes_its_threads_and_no_others_and_leaves_its_folder() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let (daemon, _store, here) = testing(&directory, || Box::new(TestAgent::default()));
+        let elsewhere = directory.beside("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let start = |folder: &str| runtime.block_on(daemon.start(SendId::new().unwrap(), None, folder, None)).unwrap();
+        let (removed, also) = (start(&here), start(&here));
+        let kept = start(elsewhere.to_str().unwrap());
+
+        runtime.block_on(daemon.remove_project(removed.project())).unwrap();
+
+        let (threads, _, projects) = daemon.list();
+        let threads: Vec<ThreadId> = threads.iter().map(|thread| thread.id).collect();
+        assert_eq!(threads, [kept.id()], "{} and {} were to go", removed.id().0, also.id().0);
+        assert_eq!(projects.iter().map(|project| project.id).collect::<Vec<_>>(), [kept.project()]);
+        assert!(Path::new(&here).is_dir(), "the project's folder went with it");
     }
 
     /// Thread files carrying one start's identifier, as a power cut may leave by bringing back a thread whose deletion

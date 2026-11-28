@@ -25,15 +25,15 @@ use crate::fit::{
 };
 use crate::limits::{self, Form, Said};
 use crate::link::{Disconnected, Reconnected};
-use crate::list::{Chosen, List, branch_shown, state_word};
+use crate::list::{Chosen, Here, List, branch_shown, state_word};
 use crate::menu::{self, Keyed, Menu};
 use crate::page;
 use crate::recall::{self, Direction};
 use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
 use nullcode_protocol::{
-    Answer, ClientMessage, ContentHash, DaemonMessage, ItemId, NewWorktree, Remembered, Reply, RuntimeMode, Selection,
-    SendId, Thread, ThreadEvent, ThreadId, ThreadState, Upload,
+    Answer, ClientMessage, ContentHash, DaemonMessage, ItemId, NewWorktree, Project, ProjectId, Remembered, Reply,
+    RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadState, Upload,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
@@ -52,6 +52,9 @@ pub enum Start {
     Thread(Box<Thread>),
     /// A thread to start on `agent`, or on the daemon's first agent, in `folder` once its first message is sent.
     New { agent: Option<String>, folder: String },
+    /// The list, with no page behind it to go back to, for the user to add a project or choose one, a new thread in
+    /// which starts on `agent`, or on the daemon's first agent.
+    Projects { agent: Option<String> },
 }
 
 /// Fills `app` with the screen, showing `start`, and folders in `home`, the home directory, from a `~`, naming in its
@@ -126,12 +129,14 @@ pub fn build(
     app.root().add(&page).add(&list.view).add(&changes.view).add(&terminal.view).add(&chooser.view).add(&agents.view);
     app.root().add(&actions.view);
     let mut following = HashSet::new();
+    let nowhere = matches!(start, Start::Projects { .. });
     let shown = match start {
         Start::Thread(thread) => {
             following.insert(thread.id);
             Shown::Thread(Conversation::new(app, *thread, true))
         }
         Start::New { agent, folder } => Shown::New(New::typing(agent, folder)),
+        Start::Projects { agent } => Shown::New(New::typing(agent, String::new())),
     };
     if let Shown::Thread(conversation) = &shown {
         let conversation = conversation.borrow();
@@ -142,6 +147,7 @@ pub fn build(
     }
     let screen = Rc::new(RefCell::new(Screen {
         shown,
+        nowhere,
         over: None,
         followed: HashMap::new(),
         following,
@@ -189,7 +195,11 @@ pub fn build(
         refusal,
         send: Box::new(send),
     }));
-    screen.borrow_mut().reveal(app);
+    if nowhere {
+        screen.borrow_mut().show_list(app);
+    } else {
+        screen.borrow_mut().reveal(app);
+    }
     // What the session row says of the limits ages as time passes.
     app.set_interval(AGES_EVERY, {
         let screen = Rc::downgrade(&screen);
@@ -238,11 +248,29 @@ pub fn build(
                         screen.refused(app, asked, reason);
                     }
                 }
-                DaemonMessage::List { agents, choosing, remembered, threads } => {
+                DaemonMessage::List { agents, choosing, remembered, projects, threads } => {
                     screen.first_agent = agents.first().cloned();
                     screen.choosing.clone_from(choosing);
                     screen.remembered.clone_from(remembered);
-                    screen.list.replace(threads.clone());
+                    let shown = screen.shown_id();
+                    screen.list.replace(projects.clone(), threads.clone(), shown);
+                    screen.list_changed(app);
+                }
+                DaemonMessage::ProjectListed { project } => {
+                    screen.list.update_project(project.clone());
+                    screen.list_changed(app);
+                }
+                DaemonMessage::ProjectUnlisted { project } => {
+                    screen.list.remove_project(*project);
+                    screen.list_changed(app);
+                }
+                DaemonMessage::Project { project } => screen.project_answered(app, project.clone()),
+                DaemonMessage::ProjectRemoved { project } => {
+                    match screen.opening.pop_front() {
+                        Some(Opening::RemoveProject(asked)) if asked == *project => screen.list.removed(app, asked),
+                        Some(Opening::RemoveProject(asked)) => screen.list.not_removed(asked),
+                        _ => {}
+                    }
                     screen.list_changed(app);
                 }
                 DaemonMessage::Remembered { agent, remembered } => {
@@ -557,6 +585,12 @@ enum Opening {
     Again(ThreadId),
     /// A thread the user deleted, which the daemon answers by [`DaemonMessage::Deleted`].
     Delete(ThreadId),
+    /// The folder the user added as a project, as sent, which the daemon answers by [`DaemonMessage::Project`].
+    AddProject(String),
+    /// A project the user renamed, which the daemon answers by [`DaemonMessage::Project`].
+    RenameProject,
+    /// A project the user removed, which the daemon answers by [`DaemonMessage::ProjectRemoved`].
+    RemoveProject(ProjectId),
 }
 
 /// Why the daemon will not answer what it was asked on a connection that ended.
@@ -573,6 +607,9 @@ const GAVE_UP: &str = "The link to the daemon dropped for good before the daemon
 /// The thread shown, the others followed, the list, and the widgets that show them.
 struct Screen {
     shown: Shown,
+    /// Whether the list shows with no page behind it, as at a start with no project to start a thread in, until the
+    /// user opens or starts a thread from it.
+    nowhere: bool,
     /// What shows in the page's place, if anything does.
     over: Option<Over>,
     /// Every other thread the screen follows, as the daemon last told it.
@@ -1375,6 +1412,7 @@ impl Screen {
     /// Shows `shown` in place of the thread shown, which stays followed with what was typed for it and what its page
     /// says of that, or which is forgotten if it had yet to start.
     fn show_page(&mut self, app: &App, shown: Shown) {
+        self.nowhere = false;
         // An edit of a waiting message ends with its page, which keeps what its box held before the edit.
         let edited = match &self.shown {
             Shown::Thread(conversation) => conversation.borrow_mut().end_edit(app),
@@ -1447,7 +1485,10 @@ impl Screen {
         self.page.visible(false);
         app.blur();
         match over {
-            Over::List => self.list.show(app, self.shown_id(), self.disconnected.as_ref().map(down_word)),
+            Over::List => {
+                let down = self.disconnected.as_ref().map(down_word);
+                self.list.show(app, !self.nowhere, self.shown_id(), down);
+            }
             Over::Changes => {
                 self.changes.view.visible(true);
                 self.draw_over(app);
@@ -1764,16 +1805,27 @@ impl Screen {
         self.refresh(app);
     }
 
-    /// Acts on `key` while the list is shown, and says whether it did, as it does every key.
-    fn list_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        let (folder, agent) = match &self.shown {
+    /// Where the page shown is: its folder, its agent, and its project, if it is a thread the daemon has.
+    fn here(&self) -> (String, Option<String>, Option<ProjectId>) {
+        match &self.shown {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
-                (conversation.thread().folder.clone(), Some(conversation.thread().agent.clone()))
+                let thread = conversation.thread();
+                (thread.folder.clone(), Some(thread.agent.clone()), Some(thread.project))
             }
-            Shown::New(new) => (new.folder.clone(), new.agent.clone()),
-        };
-        match self.list.key(app, key, (&folder, agent.as_deref())) {
+            Shown::New(new) => (new.folder.clone(), new.agent.clone(), None),
+        }
+    }
+
+    /// Acts on `key` while the list is shown, and says whether it did, as it does every key but those it passes on
+    /// to what it asks the user to type.
+    fn list_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        if self.list.passes(key) {
+            return false;
+        }
+        let (folder, agent, project) = self.here();
+        let here = Here { folder: &folder, agent: agent.as_deref(), project };
+        match self.list.key(app, key, here) {
             Some(Chosen::Open(id)) => self.open(app, id),
             Some(Chosen::New { agent, folder }) => {
                 // As T3 Code carries the model, its options, and Plan of the thread shown into a new thread on the same
@@ -1786,6 +1838,28 @@ impl Screen {
                 self.show_page(app, Shown::New(new));
             }
             Some(Chosen::Back) => self.reveal(app),
+            Some(Chosen::Add(folder)) => {
+                if (self.send)(ClientMessage::AddProject { folder: folder.clone() }) {
+                    self.opening.push_back(Opening::AddProject(folder));
+                } else {
+                    self.list.tell("Not added, as the daemon could not be reached.".to_owned());
+                }
+            }
+            Some(Chosen::Rename { project, title }) => {
+                if (self.send)(ClientMessage::RenameProject { project, title }) {
+                    self.opening.push_back(Opening::RenameProject);
+                } else {
+                    self.list.tell("Not renamed, as the daemon could not be reached.".to_owned());
+                }
+            }
+            Some(Chosen::Remove(project)) => {
+                if (self.send)(ClientMessage::RemoveProject { project }) {
+                    self.opening.push_back(Opening::RemoveProject(project));
+                    self.list.removing(project);
+                } else {
+                    self.list.tell("Not removed, as the daemon could not be reached.".to_owned());
+                }
+            }
             Some(Chosen::Ask(id)) => {
                 if !(self.send)(ClientMessage::Worktree { thread: id }) {
                     self.list.unasked();
@@ -1969,6 +2043,25 @@ impl Screen {
         }
     }
 
+    /// Takes `project`, as the daemon answers the addition or the renaming asked first. A project added while the
+    /// user waits in the list shows, as T3 Code shows it: its newest thread, if it has one, and else a new thread in
+    /// it, on the agent of the page shown.
+    fn project_answered(&mut self, app: &App, project: Project) {
+        let added = matches!(self.opening.pop_front(), Some(Opening::AddProject(_)));
+        let (id, folder) = (project.id, project.folder.clone());
+        self.list.update_project(project);
+        if added && self.over == Some(Over::List) {
+            match self.list.newest_in(id) {
+                Some(thread) => self.open(app, thread),
+                None => {
+                    let (_, agent, _) = self.here();
+                    self.show_page(app, Shown::New(New::typing(agent, folder)));
+                }
+            }
+        }
+        self.list_changed(app);
+    }
+
     /// Says why the daemon would not open or start what the screen `asked` for, where the user waits for it: on the
     /// new thread shown, with its first message back in the box above whatever has been typed since, or in the list.
     /// A thread followed before the link dropped that the daemon will not open again is one it no longer has.
@@ -1986,6 +2079,19 @@ impl Screen {
             Opening::Delete(id) => {
                 self.list.not_deleted(id);
                 self.list.tell(format!("Cannot delete it: {}", shown_reason(app, reason)));
+            }
+            Opening::AddProject(folder) => {
+                self.list.tell(format!("Cannot add it: {}", shown_reason(app, reason)));
+                if self.over == Some(Over::List) {
+                    self.list.add_again(&folder);
+                }
+            }
+            Opening::RenameProject => {
+                self.list.tell(format!("Cannot rename it: {}", shown_reason(app, reason)));
+            }
+            Opening::RemoveProject(id) => {
+                self.list.not_removed(id);
+                self.list.tell(format!("Cannot remove it: {}", shown_reason(app, reason)));
             }
         }
         self.list_changed(app);
@@ -2351,7 +2457,7 @@ impl Screen {
             }
         }
         for asked in std::mem::take(&mut self.opening) {
-            if let Opening::Thread(_) = asked {
+            if let Opening::Thread(_) | Opening::AddProject(_) | Opening::RenameProject = asked {
                 self.refused(app, asked, DROPPED);
             }
         }
@@ -2699,6 +2805,7 @@ mod tests {
         let answered = [ThreadEvent::Answered { item: ItemId(2), answer: Answer::Allow }, ThreadEvent::TurnCompleted];
         for message in [
             DaemonMessage::List {
+                projects: projects_of(&threads()),
                 remembered: Default::default(),
                 agents: vec!["test".to_owned()],
                 threads: threads(),
@@ -2882,18 +2989,17 @@ mod tests {
         rows.join(" ").replace("/ ", "/")
     }
 
-    /// The screen once the link has dropped and come back, and the new connection has listed `threads`.
+    /// The screen once the link has dropped and come back, and the new connection has listed `threads`, and their
+    /// projects, with the project of [`PROJECT`] among them, which stays once its threads are gone.
     fn back(app: &TestApp, threads: Vec<nullcode_protocol::ThreadSummary>) {
         app.proxy().send(dropped()).unwrap();
         app.proxy().send(Reconnected).unwrap();
-        app.proxy()
-            .send(DaemonMessage::List {
-                remembered: Default::default(),
-                agents: vec!["test".to_owned()],
-                threads,
-                choosing: Vec::new(),
-            })
-            .unwrap();
+        let mut projects = projects_of(&threads);
+        if !projects.iter().any(|project| project.folder == PROJECT) {
+            projects.push(project(PROJECT));
+        }
+        let (agents, remembered) = (vec!["test".to_owned()], Default::default());
+        app.proxy().send(DaemonMessage::List { agents, remembered, projects, threads, choosing: Vec::new() }).unwrap();
     }
 
     /// A daemon back on the same socket with another store numbers its own threads as the last did. What it opens
@@ -2959,6 +3065,7 @@ mod tests {
         app.proxy().send(DaemonMessage::Refused { reason: "this daemon has no thread 1".to_owned() }).unwrap();
         let forgotten = settled(&app);
         app.proxy().send(listed(summary(1, PROJECT, "Made anew", ThreadState::Idle))).unwrap();
+        settled(&app);
         app.press("ctrl+t");
         app.press("enter");
         let chosen = settled(&app);
@@ -3272,6 +3379,7 @@ mod tests {
         let (app, _) = new_thread(Some("test"), PROJECT);
         app.proxy()
             .send(DaemonMessage::List {
+                projects: projects_of(&threads()),
                 remembered: Default::default(),
                 agents: vec!["test".to_owned()],
                 threads: threads(),
@@ -3337,6 +3445,7 @@ mod tests {
         app.proxy().send(Reconnected).unwrap();
         app.proxy()
             .send(DaemonMessage::List {
+                projects: Vec::new(),
                 remembered: Default::default(),
                 agents: vec!["test".to_owned()],
                 threads: Vec::new(),
@@ -3418,6 +3527,7 @@ mod tests {
         threads.push(summary(5, PROJECT, "Write the notes", ThreadState::Asking));
         app.proxy()
             .send(DaemonMessage::List {
+                projects: projects_of(&threads),
                 remembered: Default::default(),
                 agents: vec!["test".to_owned()],
                 threads,
@@ -3481,6 +3591,7 @@ mod tests {
     fn coming_back_to_a_request_from_the_list_starts_its_moment_over_whichever_way_it_comes_back() {
         for back in ["escape", "ctrl+t", "enter"] {
             let (app, sent) = asked();
+            app.proxy().send(DaemonMessage::ProjectListed { project: project(PROJECT) }).unwrap();
             app.proxy().send(listed(summary(1, PROJECT, "Earlier question", ThreadState::Asking))).unwrap();
             settled(&app);
             // Choosing the thread asks the daemon to look where it stands, which answers nothing.
@@ -3646,6 +3757,7 @@ mod tests {
         let agents = vec!["claude".to_owned(), "test".to_owned()];
         app.proxy()
             .send(DaemonMessage::List {
+                projects: projects_of(&threads()),
                 remembered: Default::default(),
                 agents,
                 threads: threads(),
@@ -3819,10 +3931,10 @@ mod tests {
         app.proxy().send(DaemonMessage::Opened { thread: fixing }).unwrap();
         let second = settled(&app);
         app.press("ctrl+t");
-        app.press("down");
-        app.press("down");
-        app.press("down");
-        app.press("enter");
+        // Past the project of the site, above its thread.
+        for key in ["down", "down", "down", "down", "enter"] {
+            app.press(key);
+        }
         app.press("escape");
         app.press("ctrl+t");
         let mut deploying = Thread::new(ThreadId(3), "test", "/srv/site");
@@ -3855,7 +3967,8 @@ mod tests {
         app.press("escape");
         let back = settled(&app);
         app.press("ctrl+t");
-        for key in ["down", "down", "down", "n"] {
+        // Past the project of the site, above its thread.
+        for key in ["down", "down", "down", "down", "n"] {
             app.press(key);
         }
         let new = settled(&app);
@@ -4184,6 +4297,7 @@ mod tests {
         let elsewhere = vec![summary(4, "/srv/other", "Another store's thread", ThreadState::Idle)];
         app.proxy()
             .send(DaemonMessage::List {
+                projects: projects_of(&elsewhere),
                 remembered: Default::default(),
                 agents: vec!["test".to_owned()],
                 threads: elsewhere,
@@ -4230,6 +4344,7 @@ mod tests {
             parent,
             child,
             DaemonMessage::List {
+                projects: projects_of(&threads),
                 remembered: Default::default(),
                 agents: vec!["test".to_owned()],
                 threads,
