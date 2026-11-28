@@ -48,8 +48,8 @@ const REQUEST_LIMIT: usize = 256;
 pub(super) const LIST: Tool = Tool {
     name: "thread_list",
     title: "List threads",
-    description: "Lists threads newest first, in one project, this thread's unless `projectId` names another, or with \
-                  `allProjects`. Page with `cursor`.",
+    description: "Lists threads not archived, newest first, in one project, this thread's unless `projectId` names \
+                  another, or with `allProjects`. Page with `cursor`.",
     input: || {
         json!({
             "type": "object",
@@ -60,6 +60,7 @@ pub(super) const LIST: Tool = Tool {
                 "titleContains": {"type": "string", "minLength": 1, "maxLength": 256},
                 "includeSubagents": {"type": "boolean", "description": "Threads tasks were delegated to. Default \
                     true."},
+                "settled": {"type": "boolean", "description": "Only settled threads, or only those not settled."},
                 "cursor": {"type": "integer", "minimum": 0},
                 "limit": {"type": "integer", "minimum": 1, "description": "Max 100."},
             },
@@ -172,6 +173,10 @@ fn list(caller: Caller, arguments: Map<String, Value>) -> Calling {
         };
         let title = text(&arguments, "titleContains", 256)?.map(|title| title.trim().to_lowercase());
         let subagents = !matches!(arguments.get("includeSubagents"), Some(Value::Bool(false)));
+        let settled = match arguments.get("settled") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(flag(&arguments, "settled")?),
+        };
         let cursor = number(&arguments, "cursor", 0)?.unwrap_or(0) as usize;
         let limit = count(&arguments, "limit", LIST_LIMIT.0, LIST_LIMIT.1)?;
         let listed: Vec<Value> = caller
@@ -179,9 +184,10 @@ fn list(caller: Caller, arguments: Map<String, Value>) -> Calling {
             .threads()
             .iter()
             .rev()
-            .filter_map(|thread| thread.read(Snapshot::listed))
+            .filter_map(|thread| thread.read(|thread| thread.place.archived.is_none().then(|| thread.listed()))?)
             .filter(|listed| project.is_none_or(|project| listed["projectId"] == project.0))
             .filter(|listed| subagents || listed["parentThreadId"].is_null())
+            .filter(|listed| settled.is_none_or(|settled| listed["settled"] == settled))
             .filter(|listed| statuses.is_empty() || statuses.iter().any(|status| listed["status"] == *status))
             .filter(|listed| {
                 title.as_ref().is_none_or(|title| {

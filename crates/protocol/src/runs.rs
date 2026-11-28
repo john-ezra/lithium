@@ -128,6 +128,8 @@ impl Thread {
             "model": model.or(self.settings.model.as_deref()),
             "runtimeMode": selection.map(|selection| selection.mode),
             "interactionMode": selection.map(|selection| if selection.plan { "plan" } else { "default" }),
+            "settled": self.place.settled.is_some(),
+            "pinned": self.place.pinned.is_some(),
             "parentThreadId": self.delegated_from.as_ref().map(|from| from.thread.0),
             "relationshipToParent": self.delegated_from.as_ref().map(|_| "subagent"),
             "itemCount": self.items.len(),

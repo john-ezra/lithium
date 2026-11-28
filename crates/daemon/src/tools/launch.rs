@@ -108,37 +108,35 @@ fn launch(caller: Caller, arguments: Map<String, Value>) -> Calling {
             |why: String| Failure { code: "orchestration_error", message: format!("No thread was started: {why}") };
         let thread =
             caller.daemon.start(named.start, Some(&agent), &folder, worktree.as_ref()).await.map_err(unstarted)?;
-        if let Some(selection) = &selection {
-            thread.select(selection.clone());
-        }
-        if let Some(text) = message {
-            let sent = Sent {
-                text,
-                send_id: named.message,
-                selection: selection.clone(),
-                steer: None,
-                attachments: Vec::new(),
-            };
-            let not_kept = |why: String| Failure {
-                code: "internal_error",
-                message: format!("Null Code started thread {} but could not keep its message: {why}", thread.id().0),
-            };
-            delegation::send(&caller.daemon, &thread, sent, Some(caller.thread)).map_err(not_kept)?;
+        // A message carries what its turn runs on; a thread with none holds it until one comes.
+        match message {
+            Some(text) => {
+                let selection = selection.clone();
+                let sent = Sent { text, send_id: named.message, selection, steer: None, attachments: Vec::new() };
+                let not_kept = |why: String| Failure {
+                    code: "internal_error",
+                    message: format!(
+                        "Null Code started thread {} but could not keep its message: {why}",
+                        thread.id().0
+                    ),
+                };
+                delegation::send(&caller.daemon, &thread, sent, Some(caller.thread)).map_err(not_kept)?;
+            }
+            None => {
+                if let Some(selection) = &selection {
+                    thread.select(selection.clone());
+                }
+            }
         }
         let gone = || Failure { code: "thread_not_found", message: format!("Thread {} is gone.", thread.id().0) };
-        let run = thread
-            .read(|snapshot| {
-                let opened = |send_id| {
-                    let waiting = snapshot.waiting.iter().find(|waiting| waiting.send_id == Some(send_id));
-                    let item = || snapshot.items.iter().find(|item| item.send_id == Some(send_id));
-                    waiting.map(|waiting| waiting.id).or_else(|| item().map(|item| item.id))
-                };
-                let run = opened(named.message).and_then(|id| snapshot.runs().into_iter().find(|run| run.id == id));
-                (run, snapshot.selection.clone())
-            })
-            .ok_or_else(gone)?;
-        let (run, held) = run;
-        let model = held.and_then(|held| held.model).map(|model| model.id);
+        let opened = |snapshot: &nullcode_protocol::Thread| {
+            let waiting = snapshot.waiting.iter().find(|waiting| waiting.send_id == Some(named.message));
+            let item = || snapshot.items.iter().find(|item| item.send_id == Some(named.message));
+            let id = waiting.map(|waiting| waiting.id).or_else(|| item().map(|item| item.id))?;
+            snapshot.runs().into_iter().find(|run| run.id == id)
+        };
+        let run = thread.read(opened).ok_or_else(gone)?;
+        let model = selection.and_then(|selection| selection.model).map(|model| model.id);
         Ok(json!({
             "threadId": thread.id().0,
             "projectId": thread.project().0,
