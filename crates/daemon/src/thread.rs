@@ -317,15 +317,15 @@ impl Thread {
     }
 
     /// Puts `text` in place of the text of the user's waiting message `message`, if the agent has yet to be given it;
-    /// or, should the thread's file not take the change, changes nothing.
-    pub fn edit_waiting(&self, message: ItemId, text: String) {
-        self.record.change_waiting(message, ThreadEvent::WaitingEdited { item: message, text });
+    /// or says why not, for the user, changing nothing, as T3 Code refuses the edit of a run no longer queued.
+    pub fn edit_waiting(&self, message: ItemId, text: String) -> Result<(), String> {
+        self.record.change_waiting(message, ThreadEvent::WaitingEdited { item: message, text })
     }
 
     /// Takes the user's waiting message `message` out of those that wait, if the agent has yet to be given it, so that
-    /// it is never sent; or, should the thread's file not take the change, changes nothing.
-    pub fn remove_waiting(&self, message: ItemId) {
-        self.record.change_waiting(message, ThreadEvent::WaitingRemoved { item: message });
+    /// it is never sent; or says why not, for the user, changing nothing.
+    pub fn remove_waiting(&self, message: ItemId) -> Result<(), String> {
+        self.record.change_waiting(message, ThreadEvent::WaitingRemoved { item: message })
     }
 
     /// Renames, pins, settles, or archives the thread, or undoes one of those, as `change` says and T3 Code's menu of a
@@ -1076,11 +1076,18 @@ impl Record {
     /// Makes `change`, an edit or a removal of the user's waiting message `message`, if the message is the user's
     /// still and the file has the change whole, so that a daemon that comes back never gives the agent what the user
     /// changed.
-    fn change_waiting(&self, message: ItemId, change: ThreadEvent) {
+    fn change_waiting(&self, message: ItemId, change: ThreadEvent) -> Result<(), String> {
         let mut state = self.lock();
-        if Self::users_waiting(&state, message).is_some() && state.journal.record_whole(&change).is_ok() {
-            Self::tell_locked(&mut state, change);
+        if Self::users_waiting(&state, message).is_none() {
+            return Err("the message is not queued".to_owned());
         }
+        match state.journal.record_whole(&change) {
+            Ok(()) => {}
+            Err(Unrecorded::Closed) => return Err("the daemon is stopping".to_owned()),
+            Err(Unrecorded::Failed(why)) => return Err(why),
+        }
+        Self::tell_locked(&mut state, change);
+        Ok(())
     }
 
     /// The message that has waited longest, if any waits.
@@ -1803,10 +1810,10 @@ mod tests {
         thread.send(Sent::typed("Second".to_owned())).unwrap();
         thread.send(Sent::typed("Third".to_owned())).unwrap();
         let waiting: Vec<ItemId> = thread.subscribe().unwrap().0.waiting.iter().map(|message| message.id).collect();
-        thread.edit_waiting(waiting[0], "Second, edited".to_owned());
-        thread.remove_waiting(waiting[1]);
-        thread.edit_waiting(turn, "First, edited".to_owned());
-        thread.remove_waiting(turn);
+        thread.edit_waiting(waiting[0], "Second, edited".to_owned()).unwrap();
+        thread.remove_waiting(waiting[1]).unwrap();
+        assert!(thread.edit_waiting(turn, "First, edited".to_owned()).is_err());
+        assert!(thread.remove_waiting(turn).is_err());
         let ended = thread.stop().await;
         let closed = store.close();
         drop((thread, store, events));
