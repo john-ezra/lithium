@@ -4,6 +4,7 @@
 //! that put a daemon of another protocol where the interface reconnects.
 
 use crate::link::Link;
+use crate::machine::{Machine, Machines};
 use crate::screen::Start;
 use crate::testing::{TestDirectory, rows, settled};
 use nullcode_protocol::{
@@ -226,7 +227,7 @@ impl Interface {
         let mut link = runtime.block_on(Link::connect(&socket)).unwrap();
         let start = start(&runtime, &mut link);
         let app = TestApp::new(100, 60);
-        crate::show(&app, link, socket, start, None, None);
+        crate::show(&app, vec![(Machine::HERE, link)], Machines::here_only(), Machine::HERE, socket, start, None);
         drop(entered);
         Self { app, _runtime: runtime }
     }

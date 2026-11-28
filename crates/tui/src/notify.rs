@@ -13,7 +13,8 @@
 //! directory, as one word, and starts off, as T3 Code's does.
 
 use crate::fit::one_line;
-use nullcode_protocol::{ThreadId, ThreadState};
+use crate::machine::ThreadAt;
+use nullcode_protocol::ThreadState;
 use opentui::native::CapabilityFlags;
 use opentui::prelude::*;
 use std::collections::HashMap;
@@ -156,7 +157,7 @@ pub struct Notifications {
     /// Where the choice is kept, if anywhere.
     file: Option<PathBuf>,
     /// Each row's thread as the list last showed it.
-    watched: HashMap<ThreadId, Watched>,
+    watched: HashMap<ThreadAt, Watched>,
     tell: Box<dyn Tell>,
 }
 
@@ -198,10 +199,10 @@ impl Notifications {
         }
     }
 
-    /// Notes each row's thread as `rows` now give it, by its id, its title, and how it stands, and tells the user of
+    /// Notes each row's thread as `rows` now give it, by its machine and id, its title, and how it stands, and tells the user of
     /// those that have come to want them, if the user chose to be told, with desktop notifications only while the
     /// terminal is not `focused`.
-    pub fn watch<'a>(&mut self, app: &App, focused: bool, rows: impl Iterator<Item = (ThreadId, &'a str, Watched)>) {
+    pub fn watch<'a>(&mut self, app: &App, focused: bool, rows: impl Iterator<Item = (ThreadAt, &'a str, Watched)>) {
         let mut told = Vec::new();
         let mut watched = HashMap::new();
         for (id, title, now) in rows {
