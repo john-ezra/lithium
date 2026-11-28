@@ -326,6 +326,16 @@ async fn a_recorded_turn_replays_as_the_users_message_and_codexs_reply() {
     assert_eq!(given, [launch(None, [recorded_turn_start(3, conversation, prompt, "gpt-6-luna")])]);
 }
 
+/// The thread runs on what Codex confirms a turn runs on, not on what it said as it started the conversation, which
+/// the turn's model and mode then changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_runs_on_what_codex_confirms_for_its_turn() {
+    let (thread, _) = Recording::read("t3code/simple/codex_transcript.ndjson").replay().await;
+
+    let confirmed = Settings { model: Setting::new("gpt-6-luna"), mode: Setting::new("never, full access") };
+    assert_eq!(thread.settings, confirmed);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn recorded_turns_replay_in_one_conversation_of_one_app_server() {
     let (thread, given) = Recording::read("t3code/multi_turn/codex_transcript.ndjson").replay().await;

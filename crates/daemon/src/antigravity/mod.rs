@@ -269,7 +269,8 @@ impl Connection {
     }
 
     /// Sets the session to run on `selection`, as T3 Code sets it: its mode, as [`translate::mode_for`] says, and the
-    /// model, if one is chosen. Each is set only where the session runs on something else.
+    /// model, if one is chosen. Each is set only where the session runs on something else. The thread then runs on
+    /// what Antigravity last said the session runs on, which may have changed between turns.
     async fn choose(&mut self, selection: &Selection, turn: &mut Turn) -> Result<(), Unanswered> {
         let mode = translate::mode_for(selection, &self.config.modes);
         let settable = self.config.mode_option.is_some() || !self.config.modes.is_empty();
@@ -296,6 +297,7 @@ impl Connection {
             self.config.model = Some(id.clone());
             self.config.hear_answer(&answered);
         }
+        turn.settings(self.config.settings());
         Ok(())
     }
 
@@ -433,8 +435,7 @@ impl AntigravityAgent {
                 return Err(TurnFailed(UNFOLLOWABLE.to_owned()));
             };
             turn.keep(&session);
-            turn.settings(translate::settings(&opened));
-            self.hear_opened(&mut connection, &opened);
+            self.hear_opened(&mut connection, &opened, turn);
             self.session = Some(session.clone());
             connection.session = session;
             return Ok(connection);
@@ -455,8 +456,7 @@ impl AntigravityAgent {
         };
         match resumed {
             Ok(resumed) => {
-                turn.settings(translate::settings(&resumed));
-                self.hear_opened(&mut connection, &resumed);
+                self.hear_opened(&mut connection, &resumed, turn);
                 connection.session = session;
                 Ok(connection)
             }
@@ -467,10 +467,11 @@ impl AntigravityAgent {
         }
     }
 
-    /// Takes what `opened`, the result of opening the session in `connection`, says it can be set to run on, and the
-    /// models it offers, which are the user's choice from then on.
-    fn hear_opened(&self, connection: &mut Connection, opened: &RawValue) {
+    /// Takes what `opened`, the result of opening the session in `connection`, says it can be set to run on, which
+    /// the thread runs on, and the models it offers, which are the user's choice from then on.
+    fn hear_opened(&self, connection: &mut Connection, opened: &RawValue, turn: &mut Turn) {
         connection.config.hear_answer(opened);
+        turn.settings(connection.config.settings());
         if !connection.config.models.is_empty() {
             *self.antigravity.models.lock().expect("the models are consistent") = connection.config.models.clone();
         }
@@ -584,6 +585,7 @@ impl AntigravityAgent {
                 }
                 Ok(Incoming::Notification { method, params }) if method == "session/update" => {
                     connection.config.hear_update(&connection.session, params.as_deref());
+                    turn.settings(connection.config.settings());
                     apply(translator.update(params.as_deref()), turn, &mut items, &mut taken).await;
                 }
                 Ok(Incoming::Notification { .. }) => {

@@ -818,6 +818,40 @@ async fn the_model_and_mode_a_message_is_sent_on_are_set_on_the_session_before_i
     assert_eq!(sent[4]["method"], "session/prompt");
 }
 
+/// The thread runs on what Antigravity confirms the session was set to for a message, not on what the session opened
+/// on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_runs_on_what_antigravity_confirms_for_its_message() {
+    let options = |model: &str, mode: &str| {
+        let choices =
+            |values: &[&str]| values.iter().map(|value| json!({"value": value, "name": value})).collect::<Vec<_>>();
+        json!([
+            {"id": "model", "category": "model", "type": "select", "currentValue": model,
+                "options": choices(&["gemini-a", "gemini-b"])},
+            {"id": "mode", "category": "mode", "type": "select", "currentValue": mode,
+                "options": choices(&["default", "plan"])},
+        ])
+    };
+    let process = [
+        vec![Step::Take, Step::Write(initialized(1)), Step::Take],
+        vec![Step::Write(answer(1, json!({"sessionId": SESSION, "configOptions": options("gemini-a", "default")})))],
+        vec![Step::Take, Step::Write(answer(2, json!({"configOptions": options("gemini-a", "plan")})))],
+        vec![Step::Take, Step::Write(answer(3, json!({"configOptions": options("gemini-b", "plan")})))],
+        turn(4, "Planned"),
+    ]
+    .concat();
+    let (antigravity, _) = scripted(vec![process]);
+    let path = SocketPath::new();
+    client::start_daemon(&path, agents(&antigravity));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
+
+    let model = Model { id: "gemini-b".to_owned(), name: "gemini-b".to_owned(), description: String::new() };
+    let selection = Selection { model: Some(model), mode: RuntimeMode::ApprovalRequired, plan: true };
+    client.exchange_on(&mut thread, "Plan it", Some(selection)).await;
+
+    assert_eq!(thread.settings, Settings { model: Setting::new("gemini-b"), mode: Setting::new("plan") });
+}
+
 /// In Full access, where a new thread starts, a call `agy` asks permission for is allowed once without asking the
 /// user, as T3 Code allows it.
 #[tokio::test(flavor = "multi_thread")]

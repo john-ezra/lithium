@@ -3,8 +3,8 @@
 
 use super::protocol::{
     Approval, ApprovalName, CommandAction, FileChange, ItemNotification, LimitId, McpResult, Notification,
-    RateLimitSnapshot, RateLimitWindow, RequestId, SandboxKind, ThreadItem, ThreadResponse, ToolStatus, Turn,
-    TurnStatus,
+    RateLimitSnapshot, RateLimitWindow, RequestId, Sandbox, SandboxKind, SettingsNotification, ThreadItem,
+    ThreadResponse, ToolStatus, Turn, TurnStatus,
 };
 use nullcode_protocol::{ItemKind, Limit, Setting, Settings, Used, Window};
 use std::collections::HashMap;
@@ -37,19 +37,26 @@ pub enum Step {
     Resolved(RequestId),
     /// Codex ended the turn: completed, or not, for the reason given in words for the user.
     Ended(Result<(), String>),
+    /// Codex confirmed what the conversation runs on now, as a turn started on another model or mode changes it.
+    Settled(Settings),
 }
 
-/// What Codex, as it loaded the conversation, said it runs on, in the thread's words: the model, and as its mode the
-/// approval policy and the sandbox, each as far as Codex said it in a way Null Code knows.
+/// What Codex, as it loaded the conversation, said it runs on, in the thread's words.
 pub fn settings(loaded: &ThreadResponse) -> Settings {
-    let policy = loaded.approval_policy.as_ref().and_then(|policy| match policy {
+    running(loaded.model.as_deref(), loaded.approval_policy.as_ref(), loaded.sandbox.as_ref())
+}
+
+/// What a conversation runs on, in the thread's words: the model, and as its mode the approval policy and the
+/// sandbox, each as far as Codex said it in a way Null Code knows.
+fn running(model: Option<&str>, policy: Option<&Approval>, sandbox: Option<&Sandbox>) -> Settings {
+    let policy = policy.and_then(|policy| match policy {
         Approval::Named(ApprovalName::Untrusted) => Some("untrusted"),
         Approval::Named(ApprovalName::OnRequest) => Some("on request"),
         Approval::Named(ApprovalName::Never) => Some("never"),
         Approval::Named(ApprovalName::Other) => None,
         Approval::Granular { .. } => Some("granular"),
     });
-    let sandbox = loaded.sandbox.as_ref().and_then(|sandbox| match sandbox.kind {
+    let sandbox = sandbox.and_then(|sandbox| match sandbox.kind {
         SandboxKind::ReadOnly => Some("read-only"),
         SandboxKind::WorkspaceWrite => Some("workspace write"),
         SandboxKind::DangerFullAccess => Some("full access"),
@@ -57,7 +64,7 @@ pub fn settings(loaded: &ThreadResponse) -> Settings {
         SandboxKind::Other => None,
     });
     let mode: Vec<&str> = policy.into_iter().chain(sandbox).collect();
-    Settings { model: loaded.model.clone().and_then(Setting::new), mode: Setting::new(mode.join(", ")) }
+    Settings { model: model.and_then(Setting::new), mode: Setting::new(mode.join(", ")) }
 }
 
 /// The windows `snapshot` tells of, each by its length, if they are of Codex's own limit. Those of the other limits a
@@ -169,6 +176,11 @@ impl Translator {
             Notification::Error(error) if !error.will_retry => self.error = Some(error.error.message),
             Notification::ServerRequestResolved(resolved) => steps.push(Step::Resolved(resolved.request_id)),
             Notification::TurnCompleted(completed) => steps.push(Step::Ended(self.ended(completed.turn))),
+            Notification::ThreadSettingsUpdated(SettingsNotification { thread_settings: said }) => {
+                let settings =
+                    running(said.model.as_deref(), said.approval_policy.as_ref(), said.sandbox_policy.as_ref());
+                steps.push(Step::Settled(settings));
+            }
             _ => {}
         }
         steps

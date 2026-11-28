@@ -335,30 +335,6 @@ pub(crate) fn opened(result: &RawValue) -> Option<String> {
     Some(serde_json::from_str::<NewSessionAnswer>(result.get()).ok()?.session_id).filter(|id| !id.is_empty())
 }
 
-/// What the result of `session/new`, `session/resume`, or `session/load` says the session runs on, in the thread's
-/// words: the model, as the value of the option of the model's category, and the mode, by the name Antigravity gives
-/// it, or else, if it gives none or a blank one, its id. Each is there only if Antigravity says it in a way Null Code
-/// can read.
-pub(crate) fn settings(result: &RawValue) -> Settings {
-    let Ok(answer) = serde_json::from_str::<SessionAnswer>(result.get()) else { return Settings::default() };
-    let model = answer.config_options.into_iter().flat_map(|options| options.0).find_map(|option| match option {
-        Maybe::Expected(ConfigOption { category: Some(category), current_value: Some(value), .. })
-            if category == "model" =>
-        {
-            Some(value)
-        }
-        _ => None,
-    });
-    let mode = answer.modes.and_then(|ModeState { current_mode_id, available_modes }| {
-        let current = available_modes.into_iter().flat_map(|modes| modes.0).find_map(|mode| match mode {
-            Maybe::Expected(ModeInfo { id, name }) if id == current_mode_id => Some(name),
-            _ => None,
-        });
-        current.flatten().and_then(|name| Setting::new(name.to_lowercase())).or_else(|| Setting::new(current_mode_id))
-    });
-    Settings { model: model.and_then(Setting::new), mode }
-}
-
 /// What a session can be set to run on, and what it runs on, as Antigravity last said.
 #[derive(Debug, Default)]
 pub(crate) struct Configurable {
@@ -367,6 +343,8 @@ pub(crate) struct Configurable {
     pub mode_option: Option<String>,
     /// The ids of the modes the session can run in.
     pub modes: Vec<String>,
+    /// The names Antigravity gives the modes, by their ids.
+    names: HashMap<String, String>,
     pub mode: Option<String>,
     /// The id of the option that sets the model, if Antigravity offers one.
     pub model_option: Option<String>,
@@ -375,14 +353,28 @@ pub(crate) struct Configurable {
 }
 
 impl Configurable {
+    /// What the session runs on, in the thread's words: the model, as the value of the option of the model's
+    /// category, and the mode, by the name Antigravity gives it, or else, if it gives none or a blank one, its id.
+    pub(crate) fn settings(&self) -> Settings {
+        let mode = self.mode.as_ref().and_then(|mode| {
+            let named = self.names.get(mode).and_then(|name| Setting::new(name.to_lowercase()));
+            named.or_else(|| Setting::new(mode.clone()))
+        });
+        Settings { model: self.model.clone().and_then(Setting::new), mode }
+    }
+
     /// Takes what `result` says, the result of opening a session or of setting one of its options.
     pub(crate) fn hear_answer(&mut self, result: &RawValue) {
         let Ok(answer) = serde_json::from_str::<SessionAnswer>(result.get()) else { return };
         if let Some(ModeState { current_mode_id, available_modes }) = answer.modes {
-            let modes = available_modes.into_iter().flat_map(|modes| modes.0);
-            let modes: Vec<_> = modes.filter_map(|mode| expected(mode).map(|mode| mode.id)).collect();
+            let modes: Vec<_> = available_modes.into_iter().flat_map(|modes| modes.0).filter_map(expected).collect();
             if !modes.is_empty() {
-                self.modes = modes;
+                self.modes = modes.iter().map(|mode| mode.id.clone()).collect();
+            }
+            for ModeInfo { id, name } in modes {
+                if let Some(name) = name {
+                    self.names.insert(id, name);
+                }
             }
             self.mode = Some(current_mode_id);
         }
@@ -424,7 +416,12 @@ impl Configurable {
                     self.mode_option = Some(id);
                     self.mode = current_value.or(self.mode.take());
                     if !choices.is_empty() {
-                        self.modes = choices.into_iter().map(|choice| choice.value).collect();
+                        self.modes = choices.iter().map(|choice| choice.value.clone()).collect();
+                    }
+                    for Choice { value, name, .. } in choices {
+                        if let Some(name) = name {
+                            self.names.insert(value, name);
+                        }
                     }
                 }
                 "model" => {
@@ -883,7 +880,12 @@ mod tests {
             json!("no answer"),
         ];
 
-        let settings: Vec<_> = answers.iter().map(|answer| settings(&raw(answer))).collect();
+        let heard = |answer| {
+            let mut config = Configurable::default();
+            config.hear_answer(&raw(answer));
+            config.settings()
+        };
+        let settings: Vec<_> = answers.iter().map(heard).collect();
 
         let said = |model: Option<&str>, mode: Option<&str>| Settings {
             model: model.and_then(Setting::new),

@@ -822,6 +822,7 @@ pub enum Telling {
     Error,
     ServerRequestResolved,
     RateLimitsUpdated,
+    ThreadSettingsUpdated,
 }
 
 impl Telling {
@@ -838,6 +839,7 @@ impl Telling {
             "error" => Self::Error,
             "serverRequest/resolved" => Self::ServerRequestResolved,
             "account/rateLimits/updated" => Self::RateLimitsUpdated,
+            "thread/settings/updated" => Self::ThreadSettingsUpdated,
             _ => return None,
         })
     }
@@ -846,7 +848,7 @@ impl Telling {
     pub fn place(self) -> Place {
         match self {
             Self::TurnStarted | Self::TurnCompleted => Place::Turn,
-            Self::ServerRequestResolved => Place::Conversation,
+            Self::ServerRequestResolved | Self::ThreadSettingsUpdated => Place::Conversation,
             Self::RateLimitsUpdated => Place::Account,
             _ => Place::TurnId,
         }
@@ -865,6 +867,7 @@ impl Telling {
             Self::Error => Notification::Error(message.read()?),
             Self::ServerRequestResolved => Notification::ServerRequestResolved(message.read()?),
             Self::RateLimitsUpdated => Notification::RateLimitsUpdated(message.read()?),
+            Self::ThreadSettingsUpdated => Notification::ThreadSettingsUpdated(message.read()?),
         })
     }
 }
@@ -897,6 +900,9 @@ pub enum Notification {
     /// What Codex says, unasked, of the limits on the account it runs under, which is no conversation's.
     #[cfg_attr(test, serde(rename = "account/rateLimits/updated"))]
     RateLimitsUpdated(RateLimitsNotification),
+    /// What the conversation runs on changed, as a turn started on another model or mode changes it.
+    #[cfg_attr(test, serde(rename = "thread/settings/updated"))]
+    ThreadSettingsUpdated(SettingsNotification),
 }
 
 /// Definition `v2/TurnCompletedNotification`.
@@ -1070,6 +1076,28 @@ pub struct ErrorNotification {
     pub error: TurnError,
     /// Whether Codex is trying again, so that the turn goes on.
     pub will_retry: bool,
+}
+
+/// Definition `v2/ThreadSettingsUpdatedNotification`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsNotification {
+    pub thread_settings: ThreadSettings,
+}
+
+/// Definition `v2/ThreadSettings`, as far as what it says the conversation runs on, which is read as leniently as
+/// [`ThreadResponse`] reads it.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSettings {
+    #[serde(default, deserialize_with = "lenient")]
+    pub model: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub approval_policy: Option<Approval>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub sandbox_policy: Option<Sandbox>,
 }
 
 /// Definition `v2/AccountRateLimitsUpdatedNotification`.
@@ -1565,16 +1593,25 @@ mod tests {
             SandboxKind::DangerFullAccess,
             SandboxKind::ExternalSandbox,
         ];
+        let mut settings_updated = Vec::new();
         for (policy, kind) in policies.into_iter().zip(sandboxes) {
+            let policy = || Some(serde_json::from_value(value(&policy)).unwrap());
+            let sandbox = || Some(Sandbox { kind: serde_json::from_value(value(&kind)).unwrap() });
             for name in ["v2/ThreadStartResponse", "v2/ThreadResumeResponse"] {
                 let response = ThreadResponse {
                     thread: ThreadRef { id: "thread".to_owned() },
                     model: Some("gpt-6.2-sol".to_owned()),
-                    approval_policy: Some(serde_json::from_value(value(&policy)).unwrap()),
-                    sandbox: Some(Sandbox { kind: serde_json::from_value(value(&kind)).unwrap() }),
+                    approval_policy: policy(),
+                    sandbox: sandbox(),
                 };
                 read.push((name, value(response), typed::<ThreadResponse>));
             }
+            let thread_settings = ThreadSettings {
+                model: Some("gpt-6.2-sol".to_owned()),
+                approval_policy: policy(),
+                sandbox_policy: sandbox(),
+            };
+            settings_updated.push(value(Notification::ThreadSettingsUpdated(SettingsNotification { thread_settings })));
         }
         let (reason, some) = (|| Some("Codex's reason".to_owned()), |text: &str| Some(text.to_owned()));
         let mut requests: Vec<_> = ["http", "https", "socks5Tcp", "socks5Udp"]
@@ -1723,6 +1760,7 @@ mod tests {
                 secondary: Some(window(10080)),
             },
         })));
+        notifications.extend(settings_updated);
         read.extend(
             notifications
                 .into_iter()

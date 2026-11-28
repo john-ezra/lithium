@@ -40,6 +40,7 @@ const UNIONS: &[(&str, &[&str])] = &[
             "error",
             "serverRequest/resolved",
             "account/rateLimits/updated",
+            "thread/settings/updated",
         ],
     ),
 ];
