@@ -1,0 +1,141 @@
+//! The three files of `machines` in the state directory, each one line of JSON:
+//!
+//! ```text
+//! key            {"format":"nullcode-key","version":1,"private":"<64 hex digits>"}
+//! reaches.json   {"format":"nullcode-reaches","version":1,"machines":[{"name":"Mac mini","addresses":["192.0.2.7:7300"],"key":"<64 hex digits>"}]}
+//! allowed.json   {"format":"nullcode-allowed","version":1,"machines":[{"name":"Framework","key":"<64 hex digits>","access":"full_control"}]}
+//! ```
+//!
+//! A key is X25519's, in lowercase hexadecimal: `key` holds this machine's private key, made once, and each list the
+//! other machines' public keys. Only full control is granted yet; the level is kept so that the format need not
+//! change once others are. A file of another format or version is not read, and is left as it is.
+
+use super::noise::{PrivateKey, PublicKey};
+use nullcode_protocol::{decode, encode};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::io;
+use std::net::SocketAddr;
+use std::path::Path;
+
+pub(super) const KEY: &str = "key";
+pub(super) const REACHES: &str = "reaches.json";
+pub(super) const ALLOWED: &str = "allowed.json";
+
+const VERSION: u32 = 1;
+
+/// A machine this one reaches.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Reach {
+    pub name: String,
+    pub addresses: Vec<SocketAddr>,
+    pub key: PublicKey,
+}
+
+/// A machine allowed to reach this one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Allowed {
+    pub name: String,
+    pub key: PublicKey,
+    pub access: Access,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Access {
+    FullControl,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Identity {
+    format: String,
+    version: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct KeyFile {
+    format: String,
+    version: u32,
+    private: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ListFile<T> {
+    format: String,
+    version: u32,
+    machines: Vec<T>,
+}
+
+/// What the file `name`, whose format is `format`, holds, read from `directory`; `None` if it is not there.
+fn read<T: DeserializeOwned>(directory: &Path, name: &str, format: &str) -> io::Result<Option<T>> {
+    let bytes = match std::fs::read(directory.join(name)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        bytes => bytes?,
+    };
+    let unreadable = |why: String| io::Error::new(io::ErrorKind::InvalidData, format!("machines/{name} {why}"));
+    let text = std::str::from_utf8(&bytes).map_err(|_| unreadable("is not UTF-8 text".to_owned()))?;
+    let identity: Identity = decode(text).map_err(|error| unreadable(format!("is {error}")))?;
+    if identity.format != format || identity.version != VERSION {
+        return Err(unreadable(format!(
+            "is not in version {VERSION} of the {format} format, which this nullcoded reads"
+        )));
+    }
+    decode(text).map(Some).map_err(|error| unreadable(format!("is {error}")))
+}
+
+pub(super) fn read_key(directory: &Path) -> io::Result<Option<PrivateKey>> {
+    let Some(file) = read::<KeyFile>(directory, KEY, "nullcode-key")? else { return Ok(None) };
+    let unreadable = || io::Error::new(io::ErrorKind::InvalidData, "machines/key holds no key of the right form");
+    parse_hex(&file.private).map(|bytes| Some(PrivateKey(bytes))).ok_or_else(unreadable)
+}
+
+pub(super) fn write_key(directory: &Path, key: &PrivateKey) -> io::Result<()> {
+    let file = KeyFile { format: "nullcode-key".to_owned(), version: VERSION, private: hex(&key.0) };
+    crate::store::replace(&directory.join(KEY), &encode(&file))
+}
+
+pub(super) fn read_reaches(directory: &Path) -> io::Result<Vec<Reach>> {
+    Ok(read::<ListFile<Reach>>(directory, REACHES, "nullcode-reaches")?.map_or_else(Vec::new, |file| file.machines))
+}
+
+pub(super) fn write_reaches(directory: &Path, machines: Vec<Reach>) -> io::Result<()> {
+    let file = ListFile { format: "nullcode-reaches".to_owned(), version: VERSION, machines };
+    crate::store::replace(&directory.join(REACHES), &encode(&file))
+}
+
+pub(super) fn read_allowed(directory: &Path) -> io::Result<Vec<Allowed>> {
+    Ok(read::<ListFile<Allowed>>(directory, ALLOWED, "nullcode-allowed")?.map_or_else(Vec::new, |file| file.machines))
+}
+
+pub(super) fn write_allowed(directory: &Path, machines: Vec<Allowed>) -> io::Result<()> {
+    let file = ListFile { format: "nullcode-allowed".to_owned(), version: VERSION, machines };
+    crate::store::replace(&directory.join(ALLOWED), &encode(&file))
+}
+
+fn hex(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn parse_hex(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.bytes().all(|digit| matches!(digit, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut bytes = [0; 32];
+    for (byte, at) in bytes.iter_mut().zip((0..64).step_by(2)) {
+        *byte = u8::from_str_radix(&text[at..at + 2], 16).ok()?;
+    }
+    Some(bytes)
+}
+
+impl Serialize for PublicKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&hex(&self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for PublicKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        parse_hex(&text).map(Self).ok_or_else(|| serde::de::Error::custom("not a key"))
+    }
+}

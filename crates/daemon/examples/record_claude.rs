@@ -92,7 +92,8 @@ async fn converse(
     let socket = directory.join("nullcoded.sock");
     let store = Store::open(&directory.join("state")).map_err(|error| error.to_string())?;
     let listening = LocalSocket::bind(&socket).map_err(|error| error.to_string())?;
-    let served = tokio::spawn(serve(listening, store.clone(), agents, Git::installed(), Terminals::login()));
+    let served =
+        tokio::spawn(serve(listening, store.clone(), agents, Git::installed(), Terminals::login(), Vec::new()));
     let outcome = talk(&socket, folder, prompt, interrupt).await;
     served.abort();
     store.close();
