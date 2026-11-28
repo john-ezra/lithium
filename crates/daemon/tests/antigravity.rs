@@ -366,14 +366,8 @@ async fn recorded_requests_allowed_once_and_denied_once_reach_antigravity_as_its
         ]
     );
     let (allowed, denied) = (&thread.items[2], &thread.items[6]);
-    assert_eq!(
-        allowed.request,
-        Some(Request { call: Some(thread.items[1].id), deliberate: false, answer: Some(Answer::Allow) })
-    );
-    assert_eq!(
-        denied.request,
-        Some(Request { call: Some(thread.items[5].id), deliberate: false, answer: Some(Answer::Deny) })
-    );
+    assert_eq!(allowed.request, Some(Request { call: Some(thread.items[1].id), answer: Some(Answer::Allow) }));
+    assert_eq!(denied.request, Some(Request { call: Some(thread.items[5].id), answer: Some(Answer::Deny) }));
     let [Attachment::Inline { text, .. }] = &allowed.attachments[..] else { panic!("{allowed:#?}") };
     assert_eq!(text, "CommandLine: touch allowed.txt\nWaitMsBeforeAsync: 5000\ntoolSummary: Touch allowed.txt");
     let returned = |item: usize| match &thread.items[item].attachments[..] {
@@ -818,6 +812,40 @@ async fn the_model_and_mode_a_message_is_sent_on_are_set_on_the_session_before_i
     assert_eq!(sent[4]["method"], "session/prompt");
 }
 
+/// The thread runs on what Antigravity confirms the session was set to for a message, not on what the session opened
+/// on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_runs_on_what_antigravity_confirms_for_its_message() {
+    let options = |model: &str, mode: &str| {
+        let choices =
+            |values: &[&str]| values.iter().map(|value| json!({"value": value, "name": value})).collect::<Vec<_>>();
+        json!([
+            {"id": "model", "category": "model", "type": "select", "currentValue": model,
+                "options": choices(&["gemini-a", "gemini-b"])},
+            {"id": "mode", "category": "mode", "type": "select", "currentValue": mode,
+                "options": choices(&["default", "plan"])},
+        ])
+    };
+    let process = [
+        vec![Step::Take, Step::Write(initialized(1)), Step::Take],
+        vec![Step::Write(answer(1, json!({"sessionId": SESSION, "configOptions": options("gemini-a", "default")})))],
+        vec![Step::Take, Step::Write(answer(2, json!({"configOptions": options("gemini-a", "plan")})))],
+        vec![Step::Take, Step::Write(answer(3, json!({"configOptions": options("gemini-b", "plan")})))],
+        turn(4, "Planned"),
+    ]
+    .concat();
+    let (antigravity, _) = scripted(vec![process]);
+    let path = SocketPath::new();
+    client::start_daemon(&path, agents(&antigravity));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
+
+    let model = Model { id: "gemini-b".to_owned(), name: "gemini-b".to_owned(), description: String::new() };
+    let selection = Selection { model: Some(model), mode: RuntimeMode::ApprovalRequired, plan: true };
+    client.exchange_on(&mut thread, "Plan it", Some(selection)).await;
+
+    assert_eq!(thread.settings, Settings { model: Setting::new("gemini-b"), mode: Setting::new("plan") });
+}
+
 /// In Full access, where a new thread starts, a call `agy` asks permission for is allowed once without asking the
 /// user, as T3 Code allows it.
 #[tokio::test(flavor = "multi_thread")]
@@ -977,10 +1005,9 @@ async fn a_session_resumed_with_a_null_result_is_resumed() {
 }
 
 /// A permission prompt shows what it would allow: what the call's updates said of its input when the request itself
-/// names only the call, or else that Antigravity has not said, and then allowing it takes a deliberate step.
+/// names only the call, or else that Antigravity has not said.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_request_shows_the_input_its_calls_updates_gave_or_else_says_none_was_given_and_must_be_allowed_deliberately()
-{
+async fn a_request_shows_the_input_its_calls_updates_gave_or_else_says_none_was_given() {
     let call = update(
         SESSION,
         json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "Run command", "status": "pending",
@@ -1024,11 +1051,11 @@ async fn a_request_shows_the_input_its_calls_updates_gave_or_else_says_none_was_
     let shown: Vec<_> = requests
         .iter()
         .map(|item| match &item.attachments[..] {
-            [Attachment::Inline { text, .. }] => (text.as_str(), item.request.as_ref().unwrap().deliberate),
+            [Attachment::Inline { text, .. }] => text.as_str(),
             other => panic!("{other:#?}"),
         })
         .collect();
-    assert_eq!(shown, [("CommandLine: rm -rf build", false), ("Antigravity has not said what this would run.", true)]);
+    assert_eq!(shown, ["CommandLine: rm -rf build", "Antigravity has not said what this would run."]);
     let sent = given.lock().unwrap()[0].sent.clone();
     assert_eq!(sent[3]["result"]["outcome"], json!({"outcome": "selected", "optionId": "allow"}));
 }

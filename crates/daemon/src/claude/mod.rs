@@ -731,9 +731,9 @@ impl ClaudeAgent {
                 Step::Ask { request, input, .. } if kept.on.mode == AUTO => {
                     kept.adapter.send(&allowing(request, input));
                 }
-                Step::Ask { key, request, text, detail, input, call, deliberate, .. } => {
+                Step::Ask { key, request, text, detail, input, call, .. } => {
                     let call = call.and_then(|call| items.get(&call));
-                    let item = turn.ask(&text, call, deliberate, detail.as_deref()).await;
+                    let item = turn.ask(&text, call, detail.as_deref()).await;
                     asked.insert(item.id(), Asked { request, input, questions: false });
                     // Failed if Claude withdraws it, which changes nothing once it is answered.
                     items.insert(key, item);

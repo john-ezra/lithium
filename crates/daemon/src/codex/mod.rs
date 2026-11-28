@@ -813,6 +813,7 @@ impl Following<'_> {
                     self.turn.fail(item);
                 }
             }
+            Step::Settled(settings) => self.turn.settings(settings),
             Step::Ended(outcome) => {
                 // Codex has resolved every request of the turn by now; any still open is answered all the same, so
                 // that nothing of Codex's could wait on it.
@@ -840,10 +841,10 @@ impl Following<'_> {
         if let Some(answer) = ask::unasked(&request, self.turn.selection().mode) {
             return self.server.adapter.send(&protocol::answer(&id, &answer));
         }
-        let Question { call, text, detail, deliberate, asked } = ask::question(translator, &request);
+        let Question { call, text, detail, asked } = ask::question(translator, &request);
         let detail = detail.join("\n");
         let call = call.and_then(|call| self.items.get(&call));
-        let item = self.turn.ask(&text, call, deliberate, (!detail.is_empty()).then_some(detail.as_str())).await;
+        let item = self.turn.ask(&text, call, (!detail.is_empty()).then_some(detail.as_str())).await;
         self.asked.insert(id, (item, asked));
     }
 }

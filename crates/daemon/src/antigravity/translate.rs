@@ -59,8 +59,6 @@ pub(crate) struct Asked {
     pub text: String,
     /// The input the tool would run with, field by field, or else [`UNSAID`].
     pub detail: String,
-    /// Whether allowing it must take a deliberate step, as when Antigravity has not said what the call would run.
-    pub deliberate: bool,
     /// The tool call the request is about, if the turn holds it.
     pub call: Option<Key>,
     /// What kind of call it is, as Antigravity says, such as `read` or `execute`, if it says.
@@ -260,11 +258,10 @@ impl Translator {
             options.into_iter().find(|option| option.kind == kind).map(|option| option.option_id.clone())
         };
         let (allow_once, reject_once) = (option("allow_once"), option("reject_once"));
-        let deliberate = input.is_none();
         let detail = input.map_or_else(|| UNSAID.to_owned(), |input| input.0);
         let naming = serde_json::from_str::<Naming>(params_text);
         let (kind, ours) = (params.tool_call.kind, naming.is_ok_and(|naming| naming.tool_call.ours()));
-        Ok(Asked { text, detail, deliberate, call: call.map(|call| call.key), kind, ours, allow_once, reject_once })
+        Ok(Asked { text, detail, call: call.map(|call| call.key), kind, ours, allow_once, reject_once })
     }
 
     /// Ends what the turn left open as it ends well: the text or thinking streaming, and each call, with what it had
@@ -335,30 +332,6 @@ pub(crate) fn opened(result: &RawValue) -> Option<String> {
     Some(serde_json::from_str::<NewSessionAnswer>(result.get()).ok()?.session_id).filter(|id| !id.is_empty())
 }
 
-/// What the result of `session/new`, `session/resume`, or `session/load` says the session runs on, in the thread's
-/// words: the model, as the value of the option of the model's category, and the mode, by the name Antigravity gives
-/// it, or else, if it gives none or a blank one, its id. Each is there only if Antigravity says it in a way Null Code
-/// can read.
-pub(crate) fn settings(result: &RawValue) -> Settings {
-    let Ok(answer) = serde_json::from_str::<SessionAnswer>(result.get()) else { return Settings::default() };
-    let model = answer.config_options.into_iter().flat_map(|options| options.0).find_map(|option| match option {
-        Maybe::Expected(ConfigOption { category: Some(category), current_value: Some(value), .. })
-            if category == "model" =>
-        {
-            Some(value)
-        }
-        _ => None,
-    });
-    let mode = answer.modes.and_then(|ModeState { current_mode_id, available_modes }| {
-        let current = available_modes.into_iter().flat_map(|modes| modes.0).find_map(|mode| match mode {
-            Maybe::Expected(ModeInfo { id, name }) if id == current_mode_id => Some(name),
-            _ => None,
-        });
-        current.flatten().and_then(|name| Setting::new(name.to_lowercase())).or_else(|| Setting::new(current_mode_id))
-    });
-    Settings { model: model.and_then(Setting::new), mode }
-}
-
 /// What a session can be set to run on, and what it runs on, as Antigravity last said.
 #[derive(Debug, Default)]
 pub(crate) struct Configurable {
@@ -367,6 +340,8 @@ pub(crate) struct Configurable {
     pub mode_option: Option<String>,
     /// The ids of the modes the session can run in.
     pub modes: Vec<String>,
+    /// The names Antigravity gives the modes, by their ids.
+    names: HashMap<String, String>,
     pub mode: Option<String>,
     /// The id of the option that sets the model, if Antigravity offers one.
     pub model_option: Option<String>,
@@ -375,14 +350,28 @@ pub(crate) struct Configurable {
 }
 
 impl Configurable {
+    /// What the session runs on, in the thread's words: the model, as the value of the option of the model's
+    /// category, and the mode, by the name Antigravity gives it, or else, if it gives none or a blank one, its id.
+    pub(crate) fn settings(&self) -> Settings {
+        let mode = self.mode.as_ref().and_then(|mode| {
+            let named = self.names.get(mode).and_then(|name| Setting::new(name.to_lowercase()));
+            named.or_else(|| Setting::new(mode.clone()))
+        });
+        Settings { model: self.model.clone().and_then(Setting::new), mode }
+    }
+
     /// Takes what `result` says, the result of opening a session or of setting one of its options.
     pub(crate) fn hear_answer(&mut self, result: &RawValue) {
         let Ok(answer) = serde_json::from_str::<SessionAnswer>(result.get()) else { return };
         if let Some(ModeState { current_mode_id, available_modes }) = answer.modes {
-            let modes = available_modes.into_iter().flat_map(|modes| modes.0);
-            let modes: Vec<_> = modes.filter_map(|mode| expected(mode).map(|mode| mode.id)).collect();
+            let modes: Vec<_> = available_modes.into_iter().flat_map(|modes| modes.0).filter_map(expected).collect();
             if !modes.is_empty() {
-                self.modes = modes;
+                self.modes = modes.iter().map(|mode| mode.id.clone()).collect();
+            }
+            for ModeInfo { id, name } in modes {
+                if let Some(name) = name {
+                    self.names.insert(id, name);
+                }
             }
             self.mode = Some(current_mode_id);
         }
@@ -424,7 +413,12 @@ impl Configurable {
                     self.mode_option = Some(id);
                     self.mode = current_value.or(self.mode.take());
                     if !choices.is_empty() {
-                        self.modes = choices.into_iter().map(|choice| choice.value).collect();
+                        self.modes = choices.iter().map(|choice| choice.value.clone()).collect();
+                    }
+                    for Choice { value, name, .. } in choices {
+                        if let Some(name) = name {
+                            self.names.insert(value, name);
+                        }
                     }
                 }
                 "model" => {
@@ -883,7 +877,12 @@ mod tests {
             json!("no answer"),
         ];
 
-        let settings: Vec<_> = answers.iter().map(|answer| settings(&raw(answer))).collect();
+        let heard = |answer| {
+            let mut config = Configurable::default();
+            config.hear_answer(&raw(answer));
+            config.settings()
+        };
+        let settings: Vec<_> = answers.iter().map(heard).collect();
 
         let said = |model: Option<&str>, mode: Option<&str>| Settings {
             model: model.and_then(Setting::new),
@@ -1056,7 +1055,6 @@ mod tests {
             Asked {
                 text: "touch a".to_owned(),
                 detail: "CommandLine: touch a\nWaitMsBeforeAsync: 5000".to_owned(),
-                deliberate: false,
                 call: Some(Key(1)),
                 kind: None,
                 ours: false,
@@ -1083,25 +1081,8 @@ mod tests {
         let asked = translator.permission(Some(&only_the_call)).unwrap();
         let own = translator.permission(Some(&its_own)).unwrap();
 
-        assert_eq!(
-            (asked.text.as_str(), asked.detail.as_str(), asked.deliberate),
-            ("Run command", "CommandLine: rm -rf x", false)
-        );
-        assert_eq!((own.detail.as_str(), own.deliberate), ("CommandLine: ls", false));
-    }
-
-    /// Where neither the request nor any update of its call says what the call would run, the request says so in
-    /// Null Code's own words, and allowing it takes a deliberate step.
-    #[test]
-    fn a_request_that_says_nothing_of_what_would_run_says_so_and_must_be_allowed_deliberately() {
-        let mut translator = Translator::new("s");
-        translator
-            .update(Some(&update(json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "Run command"}))));
-        let request = raw(&json!({"sessionId": "s", "toolCall": {"toolCallId": "c"}, "options": []}));
-
-        let asked = translator.permission(Some(&request)).unwrap();
-
-        assert_eq!((asked.text.as_str(), asked.detail.as_str(), asked.deliberate), ("Run command", UNSAID, true));
+        assert_eq!((asked.text.as_str(), asked.detail.as_str()), ("Run command", "CommandLine: rm -rf x"));
+        assert_eq!(own.detail, "CommandLine: ls");
     }
 
     /// A call is of the daemon's own tool server, which Auto and Auto-accept edits allow unasked, only as T3 Code
@@ -1138,10 +1119,7 @@ mod tests {
 
         let asked = translator.permission(Some(&request)).unwrap();
 
-        assert_eq!(
-            (asked.text.as_str(), asked.detail.as_str(), asked.deliberate),
-            ("Run command", "CommandLine: rm -rf x", false)
-        );
+        assert_eq!((asked.text.as_str(), asked.detail.as_str()), ("Run command", "CommandLine: rm -rf x"));
         assert_eq!(translator.end(), [], "a call that ended is ended again");
     }
 
