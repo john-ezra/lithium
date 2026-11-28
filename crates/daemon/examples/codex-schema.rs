@@ -21,6 +21,7 @@ const UNIONS: &[(&str, &[&str])] = &[
             "model/list",
             "thread/start",
             "thread/resume",
+            "thread/revert",
             "turn/start",
             "turn/steer",
             "turn/interrupt",

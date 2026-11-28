@@ -881,6 +881,43 @@ async fn an_adapter_that_does_not_stop_when_interrupted_is_ended_and_the_next_me
     assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
 }
 
+/// Rewound to before its second message, a thread's next message goes to a new adapter that resumes the session at
+/// Claude's last message of the first turn, as T3 Code rewinds Claude.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_rewound_to_before_a_message_resumes_the_session_at_the_turn_before_it() {
+    let at = |text: &str, uuid: &str| {
+        let mut lines = reply(text);
+        let mut whole: Value = serde_json::from_str(&lines[1]).unwrap();
+        whole["uuid"] = json!(uuid);
+        lines[1] = whole.to_string();
+        lines
+    };
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![at("One", "a1"), at("Two", "a2")], vec![reply("Three")]], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    client.exchange(&mut thread, "First").await;
+    client.exchange(&mut thread, "Second").await;
+
+    let second = thread.turns[1];
+    client.rewind(&mut thread, second, false).await;
+    client.exchange(&mut thread, "Third").await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "One", false),
+            (UserMessage, "Third", false),
+            (AssistantText, "Three", false)
+        ]
+    );
+    let mut resumed = options(Some("s"));
+    resumed["resumeSessionAt"] = json!("a1");
+    let started: Vec<Value> = given.lock().unwrap().iter().map(|launch| launch[0].clone()).collect();
+    assert_eq!(started, [options(None), resumed]);
+}
+
 /// The group of a [`STAND_IN`] process that records its options in `launches`, and the process it started to
 /// outlive it, which go with the test however it ends.
 fn started_by(launches: &Path) -> Started {

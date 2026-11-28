@@ -56,9 +56,14 @@
 //!   and a pull, which are the user's own Git reaching the remote his settings name, as his own `git push` and
 //!   `git pull` would. Those two are the only `git` of an action that reaches anything, and [`Purpose::Reach`] is
 //!   theirs alone.
+//! - A thread's checkpoints, which the daemon makes by itself as each turn begins and ends, and restores when the user
+//!   rewinds a thread with its files, and lets go of as it is deleted, are [`checkpoint`]'s: commits of the folder's
+//!   files, under refs of the daemon's own, made through an index of their own so that the user's is left as it was,
+//!   which run no hook and reach no remote, and each `git` of which is ended at its deadline.
 //! - Git speaks untranslated, whatever the user's language, as the daemon reads some of what it says.
 
 pub(crate) mod actions;
+mod checkpoint;
 mod diff;
 
 use crate::child::group::{Groups, Kept, Written};
@@ -212,6 +217,9 @@ enum Purpose {
     /// the hooks the user or the repository set up, as the user's own `git commit` does, reaches no remote, and is
     /// ended after [`ACTION_LIMIT`].
     Act,
+    /// To make, read, restore, or let go of a thread's checkpoint, which runs nothing the user or the repository set
+    /// up, but for the filters a staging or a restore runs, reaches no remote, and is ended at its deadline.
+    Checkpoint(diff::Deadline),
     /// To push or to pull, as the user asked: the user's own Git, which reaches the remote his settings name, runs the
     /// hooks they set up, and is given as long as it takes, as T3 Code gives it, since ending a pull part way through
     /// its checkout would leave the folder half updated.
@@ -627,6 +635,19 @@ impl Git {
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
         given: &[(&str, &OsStr)],
     ) -> Result<Written, String> {
+        self.output_fed(folder, purpose, printed, args, given, None).await
+    }
+
+    /// Runs `git` as [`output_given`](Self::output_given) does, reading `input`, if given, in place of nothing.
+    async fn output_fed(
+        &self,
+        folder: &Path,
+        purpose: Purpose,
+        printed: usize,
+        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+        given: &[(&str, &OsStr)],
+        input: Option<std::fs::File>,
+    ) -> Result<Written, String> {
         let groups = if matches!(purpose, Purpose::Undo) { &self.undoing } else { &self.groups };
         let cannot = |error: io::Error| match error.kind() {
             io::ErrorKind::NotFound if !folder.is_dir() => format!("{} is not there", folder.display()),
@@ -637,7 +658,7 @@ impl Git {
             Purpose::Read => {
                 format!("Git did not answer within {} seconds, so the daemon ended it", self.read_limit.as_secs())
             }
-            Purpose::Compare(deadline) => {
+            Purpose::Compare(deadline) | Purpose::Checkpoint(deadline) => {
                 format!("Git did not answer within {} seconds, so the daemon ended it", deadline.limit.as_secs())
             }
             Purpose::Undo => format!("Git had not taken away what the start made after {}", minutes(MAKING_LIMIT)),
@@ -656,7 +677,7 @@ impl Git {
             Purpose::Read => Some(Instant::now() + self.read_limit),
             Purpose::Find | Purpose::Make | Purpose::Undo => Some(Instant::now() + MAKING_LIMIT),
             Purpose::Remove => Some(Instant::now() + REMOVAL_LIMIT),
-            Purpose::Compare(deadline) => Some(deadline.at),
+            Purpose::Compare(deadline) | Purpose::Checkpoint(deadline) => Some(deadline.at),
             Purpose::Draft | Purpose::Act => Some(Instant::now() + ACTION_LIMIT),
             Purpose::Reach => None,
         };
@@ -665,6 +686,9 @@ impl Git {
         }
         let mut command = self.command(folder, purpose, args);
         command.envs(given.iter().copied());
+        if let Some(input) = input {
+            command.stdin(input);
+        }
         let git = groups.start_session(NAMED, &mut command).map_err(cannot)?;
         let ended = AtomicBool::new(false);
         let limit = async {

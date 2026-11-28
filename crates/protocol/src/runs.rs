@@ -3,8 +3,9 @@
 //! wait, each a run queued. What the daemon's tools and `nullcode thread` say of a thread is read from here, so that
 //! both say the same.
 //!
-//! A message the user sends into a running turn joins that turn as a message of its own, and a thread keeps no mark of
-//! which turn a message opened, so such a message is told as opening a run of its own, which ends where the turn does.
+//! A message the user sends into a running turn joins that turn as a message of its own, and runs are told from the
+//! thread's items, not its [`Thread::turns`], so such a message is told as opening a run of its own, which ends where
+//! the turn does.
 
 use crate::{Head, Item, ItemId, ItemKind, ItemState, Task, Thread};
 use serde_json::{Value, json};

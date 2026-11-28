@@ -91,6 +91,9 @@ pub enum Step {
     },
     /// The session's identifier, by which a later adapter resumes it.
     Session(String),
+    /// The identifier of a message of Claude's own in the session's transcript, at which a later adapter may resume it
+    /// to take the conversation back to there; the last of a turn's is where the turn left the conversation.
+    Cursor(String),
     /// What Claude Code says the turn runs on, as far as it says it, and the permission mode as Claude Code names it,
     /// if it says it.
     Settings {
@@ -669,6 +672,7 @@ impl Translator {
             Message::Assistant {
                 message: AssistantMessage { model: Some(model), usage: Some(usage), .. },
                 parent_tool_use_id: None,
+                ..
             } if model != "<synthetic>" => {
                 let used = usage.read();
                 if used.input > 0 {
@@ -758,7 +762,10 @@ impl Translator {
                 steps.push(Step::Background(works(tasks)));
             }
             Message::StreamEvent { event, parent_tool_use_id: None } => self.stream(event, &mut steps),
-            Message::Assistant { message, parent_tool_use_id: None } => self.whole(message, &mut steps),
+            Message::Assistant { message, parent_tool_use_id: None, uuid } => {
+                self.whole(message, &mut steps);
+                steps.extend(uuid.map(Step::Cursor));
+            }
             Message::User {
                 message: UserMessage { content: UserContent::Blocks(blocks) },
                 parent_tool_use_id: None,
@@ -1025,6 +1032,8 @@ enum Message {
     Assistant {
         message: AssistantMessage,
         parent_tool_use_id: Option<String>,
+        #[serde(default)]
+        uuid: Option<String>,
     },
     User {
         message: UserMessage,

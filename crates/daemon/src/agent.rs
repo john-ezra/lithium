@@ -61,13 +61,33 @@ pub trait Agent: Send + 'static {
     fn ended(&self, _thread: ThreadId) -> EndedFuture {
         Box::pin(std::future::ready(true))
     }
+
+    /// Whether the agent's provider can take its conversation back to before one of its turns, as [`Self::rewind`]
+    /// does. By default it cannot.
+    fn rewinds(&self) -> bool {
+        false
+    }
+
+    /// Takes the provider's conversation back to before the turn that the item `to` opened, between turns, so that the
+    /// next turn follows on from the turn before that one, or starts the conversation afresh if there was none: the
+    /// thread keeps its first `kept` turns. The error says, for the user, why it could not, when the conversation is as
+    /// it was. Only an agent that [rewinds](Self::rewinds) is asked.
+    fn rewind(&mut self, _to: ItemId, _kept: usize) -> RewindFuture<'_> {
+        Box::pin(std::future::ready(Err(CANNOT_REWIND.to_owned())))
+    }
 }
+
+/// Why the conversation of an agent whose provider cannot take it back was not rewound, as T3 Code says it.
+pub(crate) const CANNOT_REWIND: &str =
+    "This provider does not support reverting conversation history. Start a new thread instead.";
 
 pub type TurnFuture<'a> = Pin<Box<dyn Future<Output = Result<(), TurnFailed>> + Send + 'a>>;
 
 pub type WakeFuture<'a> = Pin<Box<dyn Future<Output = String> + Send + 'a>>;
 
 pub type EndedFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
+
+pub type RewindFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 
 /// Lists the models an agent offers, asking its provider, for no thread.
 pub type Lister = Arc<dyn Fn() -> ListFuture + Send + Sync>;
@@ -124,6 +144,12 @@ pub(crate) async fn run_turn(agent: &mut dyn Agent, start: Start<'_>, turn: &mut
 /// Waits for `agent` to start a turn by itself, and returns why, or `None` if the agent panicked.
 pub(crate) async fn wake(agent: &mut dyn Agent) -> Option<String> {
     caught(move || agent.wake()).await.ok()
+}
+
+/// Has `agent` take its provider's conversation back to before the turn the item `to` opened, as [`Agent::rewind`]
+/// says, and says why not, as when the agent panics.
+pub(crate) async fn rewind(agent: &mut dyn Agent, to: ItemId, kept: usize) -> Result<(), String> {
+    caught(move || agent.rewind(to, kept)).await.unwrap_or_else(|panic| Err(panicked(panic).0))
 }
 
 /// What the future `start` makes comes to, or the panic of the call that makes it or of the future.

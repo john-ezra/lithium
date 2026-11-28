@@ -9,6 +9,7 @@ mod drafts;
 mod find;
 mod fit;
 mod input;
+mod issues;
 mod limits;
 mod link;
 mod list;
@@ -19,6 +20,7 @@ mod page;
 mod recall;
 #[cfg(test)]
 mod reconnecting;
+mod rewind;
 mod screen;
 mod search;
 mod terminal;

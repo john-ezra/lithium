@@ -13,7 +13,8 @@ mod protocol;
 mod translate;
 
 use crate::agent::{
-    Agent, Commander, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
+    Agent, Commander, EndedFuture, FromUser, Lister, OpenItem, RewindFuture, Start, Turn, TurnFailed, TurnFuture,
+    WakeFuture,
 };
 use crate::attachments::{self, Attached};
 use crate::child::group::Groups;
@@ -22,18 +23,18 @@ use crate::tools::{self, Bridge, Issued};
 use ask::{Allowed, Asked, Question};
 use commands::GoalCommand;
 use nullcode_protocol::DecodeError;
-use nullcode_protocol::{Answer, ItemKind, Model, ModelList, RuntimeMode, Selection, Settings, ThreadId};
+use nullcode_protocol::{Answer, ItemId, ItemKind, Model, ModelList, RuntimeMode, Selection, Settings, ThreadId};
 use options::{EFFORT, SERVICE_TIER, model_options};
 use protocol::{
     About, AccountReadParams, AccountResponse, ApprovalsReviewer, AskForApproval, Asking, ClientInfo, ClientRequest,
     CollaborationMode, CollaborationSettings, Granular, INVALID_PARAMS, Incoming, InitializeCapabilities,
     InitializeParams, InitializeResponse, METHOD_NOT_FOUND, ModeKind, ModelListParams, ModelListResponse, Notification,
     PROTOCOL_ERRORS, Place, RequestId, RpcError, SCHEMA_OF, SandboxPolicy, SkillsListParams, SkillsListResponse,
-    Telling, ThreadResponse, ThreadResumeParams, ThreadStartParams, TurnInterruptParams, TurnStartParams,
-    TurnStartResponse, TurnSteerParams, Unread, UserInput,
+    Telling, ThreadResponse, ThreadResumeParams, ThreadRevertParams, ThreadStartParams, TurnInterruptParams,
+    TurnStartParams, TurnStartResponse, TurnSteerParams, Unread, UserInput,
 };
 use protocol::{GoalClearResponse, GoalResponse, GoalStatus, ThreadGoalSetParams, ThreadParams};
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::json;
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -187,7 +188,7 @@ impl Codex {
     async fn asking(&self) -> Result<Adapter, Unbegun> {
         let here = std::env::current_dir().map_err(|_| Unbegun::Unstarted)?;
         let mut adapter = (self.launch)(None, here, None).await.map_err(|_| Unbegun::Unstarted)?;
-        if call::<InitializeResponse>(&mut adapter, 0, initialize()).await.is_err() {
+        if call::<InitializeResponse>(&mut adapter, 0, initialize(), STARTING).await.is_err() {
             return Err(Unbegun::Refused);
         }
         adapter.send(&protocol::initialized());
@@ -206,7 +207,7 @@ impl Codex {
         let (mut models, mut options, mut cursor, mut default) = (Vec::new(), BTreeMap::new(), None, None);
         for id in 1.. {
             let page = ClientRequest::ModelList(ModelListParams { cursor });
-            let Ok(page) = call::<ModelListResponse>(&mut adapter, id, page).await else {
+            let Ok(page) = call::<ModelListResponse>(&mut adapter, id, page, STARTING).await else {
                 return unlisted("Codex did not say which models it offers.");
             };
             for entry in page.data {
@@ -237,7 +238,7 @@ impl Codex {
                 let skills =
                     ClientRequest::SkillsList(SkillsListParams { cwds: vec![folder.clone()], force_reload: true });
                 let listed = match codex.asking().await {
-                    Ok(mut adapter) => call::<SkillsListResponse>(&mut adapter, 1, skills).await.ok(),
+                    Ok(mut adapter) => call::<SkillsListResponse>(&mut adapter, 1, skills, STARTING).await.ok(),
                     Err(_) => None,
                 };
                 commands::listed(listed, &folder)
@@ -254,6 +255,8 @@ impl Codex {
             conversation,
             server: None,
             allowed: Allowed::default(),
+            thread: None,
+            turns: Vec::new(),
         }
     }
 }
@@ -267,6 +270,11 @@ pub struct CodexAgent {
     /// The app-server of the last turn, kept only while it is known to be well.
     server: Option<Server>,
     allowed: Allowed,
+    /// The thread, once a turn of it has run here.
+    thread: Option<ThreadId>,
+    /// The turns this agent has run, by the item that opened each, oldest first, with Codex's id for the first turn
+    /// of its own each started, if Codex took the message up.
+    turns: Vec<(ItemId, Option<String>)>,
 }
 
 /// An app-server that has a conversation loaded.
@@ -358,7 +366,7 @@ impl Server {
     /// Sends `request`, and reads Codex's answer, which it owes at once, as [`call`] does.
     async fn call<T: DeserializeOwned>(&mut self, request: ClientRequest) -> Result<T, Unanswered> {
         let id = self.next_id();
-        call(&mut self.adapter, id, request).await
+        call(&mut self.adapter, id, request, STARTING).await
     }
 
     /// Sets the conversation's goal to `status`, and to `objective` if one is given, and returns the request's id,
@@ -427,8 +435,14 @@ enum Unanswered {
 }
 
 /// Sends `request` to `adapter` as the request `id`, and reads Codex's answer, which Codex owes at once, passing over
-/// what Codex tells meanwhile and turning away what it asks.
-async fn call<T: DeserializeOwned>(adapter: &mut Adapter, id: i64, request: ClientRequest) -> Result<T, Unanswered> {
+/// what Codex tells meanwhile and turning away what it asks. `doing` says, for the user, when Codex was asked, should it
+/// stop or not answer.
+async fn call<T: DeserializeOwned>(
+    adapter: &mut Adapter,
+    id: i64,
+    request: ClientRequest,
+    doing: &str,
+) -> Result<T, Unanswered> {
     let owed = adapter.ask(&protocol::request(id, request));
     loop {
         let line = match adapter.awaiting(Some(&owed)).await {
@@ -436,11 +450,11 @@ async fn call<T: DeserializeOwned>(adapter: &mut Adapter, id: i64, request: Clie
             Awaited::Late => {
                 let secs = ANSWER_WITHIN.as_secs();
                 return Err(Unanswered::Stopped(format!(
-                    "Codex did not answer for {secs} seconds as it started, so Null Code stopped it."
+                    "Codex did not answer for {secs} seconds {doing}, so Null Code stopped it."
                 )));
             }
             Awaited::Ended => {
-                let why = adapter.stopped(Some("Codex stopped as it started.".to_owned())).await;
+                let why = adapter.stopped(Some(format!("Codex stopped {doing}."))).await;
                 return Err(Unanswered::Stopped(why));
             }
         };
@@ -458,6 +472,9 @@ async fn call<T: DeserializeOwned>(adapter: &mut Adapter, id: i64, request: Clie
         }
     }
 }
+
+/// When Codex is asked what it is asked as an app-server starts, as [`call`] says it.
+const STARTING: &str = "as it started";
 
 /// Why a message is not sent to a Codex nobody is signed in to, and what to do.
 const NOBODY_SIGNED_IN: &str =
@@ -485,22 +502,21 @@ impl Codex {
         thread: ThreadId,
         folder: &Path,
         conversation: Option<&str>,
-    ) -> Result<(Server, Settings), TurnFailed> {
+    ) -> Result<(Server, Settings), String> {
         let issued = self.bridge.as_ref().map(|bridge| bridge.issue(thread)).transpose();
-        let (bridged, held) = issued.map_err(|error| unsent(format!("Codex would not start: {error}")))?.unzip();
+        let (bridged, held) = issued.map_err(|error| format!("Codex would not start: {error}"))?.unzip();
         let config = bridged.as_ref().map(config);
         let mut adapter =
             (self.launch)(Some(thread), folder.to_owned(), held).await.map_err(|error| match error.kind() {
                 // Starting in a folder that is not there fails as a program that is not there does.
-                io::ErrorKind::NotFound if !folder.is_dir() => unsent(format!(
-                    "Codex would not start in this thread's folder, {}, which is not there.",
-                    folder.display()
-                )),
-                io::ErrorKind::NotFound => unsent("Codex would not start: there is no `codex` program on PATH."),
-                _ => unsent(format!("Codex would not start: {error}")),
+                io::ErrorKind::NotFound if !folder.is_dir() => {
+                    format!("Codex would not start in this thread's folder, {}, which is not there.", folder.display())
+                }
+                io::ErrorKind::NotFound => "Codex would not start: there is no `codex` program on PATH.".to_owned(),
+                _ => format!("Codex would not start: {error}"),
             })?;
-        let initialized: InitializeResponse = call(&mut adapter, 0, initialize()).await.map_err(|unanswered| {
-            unsent(match unanswered {
+        let initialized: InitializeResponse =
+            call(&mut adapter, 0, initialize(), STARTING).await.map_err(|unanswered| match unanswered {
                 Unanswered::Refused(error) => {
                     format!("Codex would not begin a session with Null Code: {} {}", error.message, versions(None))
                 }
@@ -508,14 +524,13 @@ impl Codex {
                     format!("Codex began a session in a way Null Code cannot follow. {}", versions(None))
                 }
                 Unanswered::Stopped(why) => why,
-            })
-        })?;
+            })?;
         let version = initialized.version().map(str::to_owned);
         adapter.send(&protocol::initialized());
         // Asked first, since Codex sends a message on to OpenAI whether or not anyone is signed in.
         let who = ClientRequest::AccountRead(AccountReadParams { refresh_token: false });
-        let account: AccountResponse = call(&mut adapter, 1, who).await.map_err(|unanswered| {
-            unsent(match unanswered {
+        let account: AccountResponse =
+            call(&mut adapter, 1, who, STARTING).await.map_err(|unanswered| match unanswered {
                 Unanswered::Refused(error) => format!(
                     "Codex did not say whether anyone is signed in to it: {} {}",
                     error.message,
@@ -526,10 +541,9 @@ impl Codex {
                     versions(version.as_deref())
                 ),
                 Unanswered::Stopped(why) => why,
-            })
-        })?;
+            })?;
         if !account.signed_in() {
-            return Err(unsent(NOBODY_SIGNED_IN));
+            return Err(NOBODY_SIGNED_IN.to_owned());
         }
         let (request, doing) = match conversation {
             Some(id) => {
@@ -541,8 +555,8 @@ impl Codex {
                 (ClientRequest::ThreadStart(ThreadStartParams { cwd, config }), "start a conversation")
             }
         };
-        let loaded: ThreadResponse = call(&mut adapter, 2, request).await.map_err(|unanswered| {
-            unsent(match unanswered {
+        let loaded: ThreadResponse =
+            call(&mut adapter, 2, request, STARTING).await.map_err(|unanswered| match unanswered {
                 Unanswered::Refused(error) if PROTOCOL_ERRORS.contains(&error.code) => {
                     format!("Codex could not {doing}: {} {}", error.message, versions(version.as_deref()))
                 }
@@ -551,8 +565,7 @@ impl Codex {
                     format!("Codex answered in a way Null Code cannot follow. {}", versions(version.as_deref()))
                 }
                 Unanswered::Stopped(why) => why,
-            })
-        })?;
+            })?;
         let settings = translate::settings(&loaded);
         let model = loaded.model.clone();
         Ok((Server { adapter, conversation: loaded.thread.id, version, model, next: 3, goal: None }, settings))
@@ -632,7 +645,7 @@ impl CodexAgent {
         let Some(connected) = until_interrupted(turn, connecting).await else {
             return Ok(None);
         };
-        let (server, settings) = connected?;
+        let (server, settings) = connected.map_err(unsent)?;
         turn.settings(settings);
         Ok(Some(server))
     }
@@ -706,6 +719,7 @@ impl CodexAgent {
             continuing: None,
             held: VecDeque::new(),
             translator: None,
+            named: None,
             items: HashMap::new(),
             asked: HashMap::new(),
             allowed: &mut self.allowed,
@@ -714,11 +728,66 @@ impl CodexAgent {
             steering: Vec::new(),
             ended: None,
         };
-        let Followed { server, outcome } = following.run(&mut self.conversation).await;
+        let Followed { server, named, outcome } = following.run(&mut self.conversation).await;
         self.server = server;
+        if let Some((_, turn)) = self.turns.last_mut() {
+            *turn = named;
+        }
         outcome
     }
+
+    /// Has Codex drop its conversation's history from the turn `to` opened on, as T3 Code does: from the first turn
+    /// of Codex's own that turn and those after it started, in the kept app-server or a new one that resumes the
+    /// conversation. When none started one, Codex's conversation is already as it was before that turn.
+    async fn revert(&mut self, to: ItemId) -> Result<(), String> {
+        let (Some(at), Some(thread)) = (self.turns.iter().position(|(opening, _)| *opening == to), self.thread) else {
+            return Err(NOT_RUN_HERE.to_owned());
+        };
+        let Some(before) = self.turns[at..].iter().find_map(|(_, named)| named.clone()) else {
+            self.turns.truncate(at);
+            return Ok(());
+        };
+        let mut kept = self.server.take();
+        if let Some(server) = &mut kept
+            && server.adapter.written().await.is_none()
+        {
+            kept = None;
+        }
+        let mut server = match kept {
+            Some(server) => server,
+            None => self.codex.connect(thread, &self.folder, self.conversation.as_deref()).await?.0,
+        };
+        let (id, params) =
+            (server.next_id(), ThreadRevertParams { thread_id: server.conversation.clone(), before_turn_id: before });
+        let reverted =
+            call::<IgnoredAny>(&mut server.adapter, id, ClientRequest::ThreadRevert(params), REVERTING).await;
+        let version = server.version.clone();
+        if !matches!(reverted, Err(Unanswered::Stopped(_))) {
+            self.server = Some(server);
+        }
+        match reverted {
+            Ok(_) => {
+                self.turns.truncate(at);
+                Ok(())
+            }
+            Err(Unanswered::Refused(error)) => {
+                Err(format!("Codex could not take the conversation back: {}", error.message))
+            }
+            Err(Unanswered::Unreadable) => {
+                Err(format!("Codex answered in a way Null Code cannot follow. {}", versions(version.as_deref())))
+            }
+            Err(Unanswered::Stopped(why)) => Err(why),
+        }
+    }
 }
+
+/// When Codex is asked to drop its conversation's later history, as [`call`] says it.
+const REVERTING: &str = "as it was asked to take the conversation back";
+
+/// Why Codex's conversation cannot be taken back to before a turn: the daemon does not know Codex's turns from that one
+/// on, as for a turn that ran before the daemon started.
+const NOT_RUN_HERE: &str = "the daemon does not know Codex's turns from that message on, as it does not for a turn \
+                            before the daemon started";
 
 /// What a `/goal` message came to: done, perhaps with a reply for the user, or a turn to start, with the text it
 /// starts with, if any.
@@ -809,6 +878,8 @@ struct Following<'t> {
     held: VecDeque<Incoming>,
     /// The translation of the turn, once Codex has named it.
     translator: Option<Translator>,
+    /// Codex's id for the first turn of its own the turn started, once Codex has named it.
+    named: Option<String>,
     items: HashMap<String, OpenItem>,
     /// The requests put to the user that Codex waits on, by Codex's id for each: the request's item, and what it
     /// asks.
@@ -829,6 +900,8 @@ struct Following<'t> {
 struct Followed {
     /// The app-server, if it is well, to be kept for the next turn.
     server: Option<Server>,
+    /// Codex's id for the first turn of its own the turn started, if Codex took the message up.
+    named: Option<String>,
     outcome: Result<(), TurnFailed>,
 }
 
@@ -862,7 +935,7 @@ impl Following<'_> {
     }
 
     fn end(self, ending: Ending) -> Followed {
-        Followed { server: ending.well.then_some(self.server), outcome: ending.outcome }
+        Followed { server: ending.well.then_some(self.server), named: self.named, outcome: ending.outcome }
     }
 
     /// The next message Codex writes, having passed on meanwhile what the user did; `None` if what came was the
@@ -1079,6 +1152,7 @@ impl Following<'_> {
             *conversation = Some(self.server.conversation.clone());
         }
         self.owed = None;
+        self.named.get_or_insert_with(|| turn.clone());
         self.translator = Some(Translator::new(turn));
         if std::mem::take(&mut self.activate) {
             self.activating = Some(self.server.set_goal(None, GoalStatus::Active));
@@ -1296,6 +1370,8 @@ impl Agent for CodexAgent {
             let Start::Message(text) = start else {
                 return Ok(());
             };
+            self.thread = Some(turn.thread());
+            self.turns.push((turn.opening(), None));
             // A message that attaches files is an ordinary prompt, as T3 Code reads one.
             let bare = turn.attachments().is_empty();
             if let Some(command) = commands::goal(text).filter(|_| bare) {
@@ -1347,6 +1423,15 @@ impl Agent for CodexAgent {
                 }
             }
         })
+    }
+
+    /// Codex drops a conversation's history from any turn on, as T3 Code rewinds it.
+    fn rewinds(&self) -> bool {
+        true
+    }
+
+    fn rewind(&mut self, to: ItemId, _kept: usize) -> RewindFuture<'_> {
+        Box::pin(self.revert(to))
     }
 }
 
@@ -1616,12 +1701,10 @@ mod tests {
         let gone = std::env::temp_dir().join("nullcode-no-such-folder-for-codex");
         let codex = Codex::spawning(|| Command::new("pwd"), [("PATH".into(), std::env::var_os("PATH").unwrap())]);
 
-        let Err(TurnFailed(why)) = codex.connect(ThreadId(1), &gone, None).await else { panic!("Codex started") };
+        let Err(why) = codex.connect(ThreadId(1), &gone, None).await else { panic!("Codex started") };
 
-        let expected = format!(
-            "This message did not reach Codex. Codex would not start in this thread's folder, {}, which is not there.",
-            gone.display()
-        );
+        let expected =
+            format!("Codex would not start in this thread's folder, {}, which is not there.", gone.display());
         assert_eq!(why, expected);
     }
 }
