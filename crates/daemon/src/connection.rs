@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
@@ -515,21 +515,9 @@ impl<R: AsyncRead + Unpin> Lines<R> {
     /// part way through was cut short, as by the client going away as it wrote it, and is never read, so that a
     /// client can know that a line it did not write whole asked nothing. Dropped before it returns, it has lost
     /// nothing.
-    async fn next_line(&mut self) -> io::Result<Option<String>> {
-        self.next_line_within(usize::MAX).await
-    }
-
-    /// The next line, as [`Self::next_line`] reads it, or an error once more than `most` bytes of it have come
-    /// without its newline, of which no more is read.
-    pub(crate) async fn next_line_within(&mut self, most: usize) -> io::Result<Option<String>> {
-        let room = u64::try_from(most).unwrap_or(u64::MAX).saturating_add(1);
-        let left = room.saturating_sub(self.partial.len() as u64);
-        (&mut self.reader).take(left).read_until(b'\n', &mut self.partial).await?;
+    pub(crate) async fn next_line(&mut self) -> io::Result<Option<String>> {
+        self.reader.read_until(b'\n', &mut self.partial).await?;
         if self.partial.last() != Some(&b'\n') {
-            if self.partial.len() > most {
-                let long = format!("the client's line {} is longer than the daemon reads", self.number + 1);
-                return Err(io::Error::new(io::ErrorKind::InvalidData, long));
-            }
             if self.partial.is_empty() {
                 return Ok(None);
             }

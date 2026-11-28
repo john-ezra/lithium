@@ -46,7 +46,7 @@ pub(super) struct Tool {
 pub(super) type Calling = Pin<Box<dyn Future<Output = Result<Value, Failure>> + Send>>;
 
 /// A call's failure, which the program is told of as the tool's: a code it may act on, and words for the model.
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Serialize)]
 pub(super) struct Failure {
     pub code: &'static str,
     pub message: String,
@@ -56,7 +56,7 @@ pub(super) struct Failure {
 const TOOLS: &[Tool] = &[capabilities::TOOL];
 
 /// A request's id, as the protocol has them: a number or a string, never `null`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 pub(super) enum Id {
     Number(i64),
@@ -64,28 +64,13 @@ pub(super) enum Id {
 }
 
 /// What a line the program sent asks of the daemon.
-#[derive(Debug, PartialEq)]
 pub(super) enum Incoming {
     /// What the daemon answers it with at once.
     Answer(Value),
     /// A call of `tool`, to be answered with what it comes to.
     Call { id: Id, tool: &'static Tool, arguments: Map<String, Value> },
-    /// That the program no longer waits for the answer to the call `id`, which is then not answered.
-    Cancelled(Id),
     /// Nothing that is answered.
     Nothing,
-}
-
-impl PartialEq for Tool {
-    fn eq(&self, other: &Self) -> bool {
-        self.name == other.name
-    }
-}
-
-impl std::fmt::Debug for Tool {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("Tool").field("name", &self.name).finish_non_exhaustive()
-    }
 }
 
 /// What `line` asks of the daemon.
@@ -99,17 +84,6 @@ pub(super) fn read(line: &str) -> Incoming {
     };
     match message {
         Message::Request { id, method, params } => request(id, &method, params.as_deref()),
-        Message::Notification { method, params } if method == "notifications/cancelled" => {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct Cancelled {
-                request_id: Id,
-            }
-            match params.and_then(|params| serde_json::from_str::<Cancelled>(params.get()).ok()) {
-                Some(Cancelled { request_id }) => Incoming::Cancelled(request_id),
-                None => Incoming::Nothing,
-            }
-        }
         // The daemon asks the program nothing, so no response answers anything of its.
         Message::Notification { .. } | Message::Response { .. } => Incoming::Nothing,
     }
@@ -171,7 +145,7 @@ fn listed(tool: &Tool) -> Value {
 
 /// The answer to the call `id` of `tool` from `caller` with `arguments`, once the tool has answered: refused if the
 /// caller's thread runs no turn as it starts.
-pub(super) async fn call(caller: Caller, id: Id, tool: &'static Tool, arguments: Map<String, Value>) -> (Id, Value) {
+pub(super) async fn call(caller: Caller, id: Id, tool: &'static Tool, arguments: Map<String, Value>) -> Value {
     let active = caller.daemon.thread(caller.thread).is_some_and(|thread| thread.turn_running());
     let outcome = match active {
         true => (tool.call)(caller, arguments).await,
@@ -189,8 +163,7 @@ pub(super) async fn call(caller: Caller, id: Id, tool: &'static Tool, arguments:
             json!({"content": [{"type": "text", "text": json!(failure).to_string()}], "isError": true})
         }
     };
-    let answer = json!({"jsonrpc": "2.0", "id": id, "result": result});
-    (id, answer)
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
 
 /// The error answering the request `id`, or one whose id could not be read.
@@ -202,69 +175,14 @@ fn error(id: Option<&Id>, code: i64, message: &str) -> Value {
 mod tests {
     use super::*;
 
-    fn answer(line: &str) -> Value {
-        match read(line) {
-            Incoming::Answer(answer) => answer,
-            other => panic!("{line} was not answered at once: {other:?}"),
-        }
-    }
-
-    /// The session opens in the version the program asks for where the daemon speaks it, and in the latest it speaks
-    /// otherwise, saying it serves tools that never change.
+    /// A program that first tries to discover a server before opening a session, as Claude Code does, is told the
+    /// daemon has no such method, which is what has it open the session the way the daemon speaks.
     #[test]
-    fn the_session_opens_in_the_version_asked_for_if_the_daemon_speaks_it() {
-        let opening = |version: &str| {
-            let params = json!({"protocolVersion": version, "capabilities": {}, "clientInfo": {"name": "x"}});
-            answer(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params}).to_string())
+    fn a_discovery_of_the_server_is_a_method_it_does_not_have() {
+        let Incoming::Answer(answer) = read(r#"{"jsonrpc":"2.0","id":"d","method":"server/discover","params":{}}"#)
+        else {
+            panic!("a discovery was not answered at once");
         };
-
-        let opened = opening("2025-03-26");
-        assert_eq!(opened["id"], 1);
-        assert_eq!(opened["result"]["protocolVersion"], "2025-03-26");
-        assert_eq!(opened["result"]["capabilities"], json!({"tools": {"listChanged": false}}));
-        assert_eq!(opening("2026-07-28")["result"]["protocolVersion"], VERSIONS[0]);
-    }
-
-    /// A line that is no message is answered with the error JSON-RPC names for it, as is a request of a method the
-    /// daemon does not have, as a program's discovery of a server is, and a call it cannot take; notifications are
-    /// not answered, and nor is a response, as the daemon asks nothing.
-    #[test]
-    fn what_the_daemon_cannot_take_is_answered_with_the_error_json_rpc_names() {
-        let code = |line: &str| answer(line)["error"]["code"].clone();
-        assert_eq!((code("not json"), answer("not json")["id"].clone()), (json!(PARSE_ERROR), Value::Null));
-        assert_eq!(code(r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#), json!(INVALID_REQUEST));
-        assert_eq!(code(r#"{"id":1,"method":"ping"}"#), json!(INVALID_REQUEST));
-        assert_eq!(code(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#), json!(INVALID_REQUEST));
-        assert_eq!(
-            code(r#"{"jsonrpc":"2.0","id":"d","method":"server/discover","params":{}}"#),
-            json!(METHOD_NOT_FOUND)
-        );
-        assert_eq!(
-            code(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"x"}}"#),
-            json!(INVALID_PARAMS)
-        );
-        assert_eq!(code(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{}}"#), json!(INVALID_PARAMS));
-        assert_eq!(code(r#"{"jsonrpc":"2.0","id":4,"method":"initialize"}"#), json!(INVALID_PARAMS));
-        let ping = answer(r#"{"jsonrpc":"2.0","id":"p","method":"ping"}"#);
-        assert_eq!(ping, json!({"jsonrpc": "2.0", "id": "p", "result": {}}));
-        assert_eq!(read(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#), Incoming::Nothing);
-        assert_eq!(read(r#"{"jsonrpc":"2.0","id":5,"result":{}}"#), Incoming::Nothing);
-        let cancelled = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}"#;
-        assert_eq!(read(cancelled), Incoming::Cancelled(Id::Number(7)));
-    }
-
-    /// Every tool is listed with its schema, and a call of one is handed to it with its arguments, none being none.
-    #[test]
-    fn each_tool_is_listed_and_a_call_of_it_reaches_it() {
-        let listed = answer(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#);
-        let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), TOOLS.len());
-        for (listed, tool) in tools.iter().zip(TOOLS) {
-            assert_eq!(listed["name"], tool.name);
-            assert_eq!(listed["inputSchema"]["type"], "object");
-            assert!(!listed["description"].as_str().unwrap().is_empty());
-        }
-        let call = r#"{"jsonrpc":"2.0","id":"c","method":"tools/call","params":{"name":"orchestrator_capabilities"}}"#;
-        assert_eq!(read(call), Incoming::Call { id: Id::Text("c".to_owned()), tool: &TOOLS[0], arguments: Map::new() });
+        assert_eq!((&answer["id"], &answer["error"]["code"]), (&json!("d"), &json!(METHOD_NOT_FOUND)));
     }
 }

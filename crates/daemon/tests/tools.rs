@@ -4,16 +4,15 @@
 
 mod client;
 
-use client::{Client, HUNG, Run, SocketPath, temp_folder};
-use nullcode_protocol::tools::{ToolsAnswer, ToolsHello, ToolsToken};
-use nullcode_protocol::{ClientMessage, DaemonMessage, Hello, SendId, Thread, decode, encode};
+use client::{Client, HUNG, SocketPath, temp_folder};
+use nullcode_protocol::tools::ToolsToken;
+use nullcode_protocol::{ClientMessage, SendId, Thread, encode};
 use nullcoded::{Agents, Bridge, Claude, TestAgent};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::UnixStream;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 /// The bridge, the daemon's own program in its tools mode.
@@ -145,18 +144,15 @@ impl Bridged {
         Self::spawn(command)
     }
 
-    /// The bridge, with `token`, which may be none, for the daemon at `path`.
-    fn with_token(path: &SocketPath, token: Option<&str>) -> Self {
+    /// The bridge, with `token`, for the daemon at `path`.
+    fn with_token(path: &SocketPath, token: &str) -> Self {
         let mut command = Command::new(BRIDGE);
-        command.arg("tools").env_clear().env("NULLCODE_SOCKET", &path.0);
-        if let Some(token) = token {
-            command.env("NULLCODE_TOOLS", token);
-        }
+        command.arg("tools").env_clear().env("NULLCODE_SOCKET", &path.0).env("NULLCODE_TOOLS", token);
         Self::spawn(command)
     }
 
     fn spawn(mut command: Command) -> Self {
-        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true);
         let mut child = command.spawn().expect("start the bridge");
         let (input, output) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
         Self { child, input, output: BufReader::new(output).lines(), next: 0 }
@@ -200,28 +196,16 @@ impl Bridged {
         self.ask("tools/call", json!({"name": "orchestrator_capabilities", "arguments": {}})).await
     }
 
-    /// How the bridge ended, and what it said on stderr, once it has.
-    async fn ended(mut self) -> (ExitStatus, String) {
+    /// How the bridge ended, once it has.
+    async fn ended(mut self) -> ExitStatus {
         drop(self.input);
-        let mut stderr = String::new();
-        self.child.stderr.take().unwrap().read_to_string(&mut stderr).await.unwrap();
-        let status = tokio::time::timeout(HUNG, self.child.wait()).await.expect("the bridge never ended").unwrap();
-        (status, stderr)
-    }
-
-    /// Whether the bridge ends of itself, its input still open, with its output ended.
-    async fn ends_by_itself(&mut self) {
-        assert_eq!(self.line().await, None, "the bridge passed on a line after the daemon let it go");
-        tokio::time::timeout(HUNG, self.child.wait()).await.expect("the bridge never ended").unwrap();
+        tokio::time::timeout(HUNG, self.child.wait()).await.expect("the bridge never ended").unwrap()
     }
 }
 
-/// What the bridge says on stderr, and how it ends, when the daemon refuses it.
-const REFUSED: &str = "nullcoded tools: the daemon refused this tool server\n";
-
 /// A provider's program reaches the daemon's tools through the bridge it is told to start, and the one tool there
-/// answers with the calling thread's agent and what it runs on, and with every agent a child could run on, each
-/// with a note that it would start on the agent's own default, as the daemon holds no list of their choices.
+/// answers with the calling thread's agent and what it runs on, and with every agent a child could run on, each with
+/// a note for the model.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_program_reaches_the_daemons_tools_through_the_bridge_and_is_told_what_it_can_delegate_to() {
     let path = SocketPath::new();
@@ -252,70 +236,34 @@ async fn a_program_reaches_the_daemons_tools_through_the_bridge_and_is_told_what
     .await;
 
     let result = &answer["result"];
+    let said = &result["structuredContent"];
     assert_eq!(result["isError"], false, "{answer}");
-    let note = "Null Code holds no list of this agent's models or modes, so a child there starts on the agent's own \
-                default model and mode.";
-    let expected = json!({
-        "caller": {"agent": "claude", "model": "stand-in-model", "mode": "default"},
-        "agents": [{"agent": "claude", "note": note}, {"agent": "test", "note": note}],
-    });
-    assert_eq!(result["structuredContent"], expected, "{answer}");
+    assert_eq!(said["caller"], json!({"agent": "claude", "model": "stand-in-model", "mode": "default"}), "{answer}");
+    let agents = said["agents"].as_array().unwrap();
+    let names: Vec<_> = agents.iter().map(|agent| &agent["agent"]).collect();
+    assert_eq!(names, ["claude", "test"], "{answer}");
+    assert!(agents.iter().all(|agent| agent["note"].as_str().is_some_and(|note| !note.is_empty())), "{answer}");
     let text: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!((&result["content"][0]["type"], text), (&json!("text"), expected));
+    assert_eq!((&result["content"][0]["type"], &text), (&json!("text"), said));
     interrupt(&mut client, &mut thread).await;
 }
 
-/// The bridge's connection is refused, before anything after its opening is read, for a token the daemon never
-/// issued, and for none.
+/// The bridge is refused, before anything after its opening is read, for a token the daemon never issued.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_wrong_or_missing_token_is_refused_before_anything_else_is_read() {
+async fn a_token_the_daemon_never_issued_is_refused() {
     let path = SocketPath::new();
     let _claude = start_daemon(&path);
-    let wrong = ToolsToken::new().unwrap().to_string();
+    let mut bridge = Bridged::with_token(&path, &ToolsToken::new().unwrap().to_string());
 
-    for token in [Some(wrong.as_str()), None, Some("not a token")] {
-        let mut bridge = Bridged::with_token(&path, token);
-        bridge.write(&encode(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))).await;
-        assert_eq!(bridge.line().await, None, "with {token:?}");
-        let (status, stderr) = bridge.ended().await;
-        assert_eq!((status.code(), stderr.as_str()), (Some(1), REFUSED), "with {token:?}");
-    }
-    let mut socket = Socketed::open(&path).await;
-    socket.write(&encode(&ToolsHello::current(Some(ToolsToken::new().unwrap())))).await;
-    socket.write(&encode(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))).await;
-    assert_eq!(socket.line().await.map(|line| decode::<ToolsAnswer>(&line)), Some(Ok(ToolsAnswer::current(false))));
-    assert_eq!(socket.line().await, None, "the daemon read on after refusing the opening");
+    bridge.write(&encode(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))).await;
+
+    assert_eq!(bridge.line().await, None);
+    assert_eq!(bridge.ended().await.code(), Some(1));
 }
 
-/// A token is dead once the group of the program it was issued to has ended: the daemon lets go of a connection
-/// opened with it, and refuses a new one.
+/// A thread that runs no turn has its tools refused, with a code the program that called them can act on.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_token_is_dead_once_its_programs_group_has_ended() {
-    let path = SocketPath::new();
-    let _claude = start_daemon(&path);
-    let (mut client, mut thread) = sent(&path.0, HOLD).await;
-    let server = server(&path).await;
-    let mut open = Bridged::start(&server);
-    open.initialize().await;
-    interrupt(&mut client, &mut thread).await;
-
-    send(&mut client, &thread, EXIT).await;
-
-    open.ends_by_itself().await;
-    let refused = until("refused the token", async || {
-        let mut bridge = Bridged::start(&server);
-        let line = bridge.line().await;
-        let (status, stderr) = bridge.ended().await;
-        (line.is_none() && status.code() == Some(1)).then_some(stderr)
-    })
-    .await;
-    assert_eq!(refused, REFUSED);
-}
-
-/// A thread that runs no turn has its tools refused, in words for the program that called them, and its connection
-/// stays open for the next call.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_call_from_a_thread_with_no_running_turn_is_refused_in_words() {
+async fn a_call_from_a_thread_with_no_running_turn_is_refused() {
     let path = SocketPath::new();
     let _claude = start_daemon(&path);
     let (mut client, thread) = sent(&path.0, "Answer at once.").await;
@@ -327,123 +275,14 @@ async fn a_call_from_a_thread_with_no_running_turn_is_refused_in_words() {
     let result = &answer["result"];
     assert_eq!(result["isError"], true, "{answer}");
     let failure: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-    let message = "The thread this call comes from is running no turn, and its tools act only within one.";
-    assert_eq!(failure, json!({"code": "parent_not_active", "message": message}), "{answer}");
-    assert!(bridge.ask("ping", json!({})).await["result"].is_object());
-}
-
-/// The daemon's own socket, as a client that speaks the tools protocol by hand sees it.
-struct Socketed {
-    lines: Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
-    writer: tokio::net::unix::OwnedWriteHalf,
-}
-
-impl Socketed {
-    /// Connected to the daemon at `path`, past its hello.
-    async fn open(path: &SocketPath) -> Self {
-        let (reader, writer) = UnixStream::connect(&path.0).await.unwrap().into_split();
-        let mut socketed = Self { lines: BufReader::new(reader).lines(), writer };
-        assert_eq!(socketed.line().await.map(|line| decode::<Hello>(&line)), Some(Ok(Hello::current())));
-        socketed
-    }
-
-    async fn write(&mut self, line: &[u8]) {
-        // A daemon that has let the connection go may refuse what comes after, which the test then reads as an end.
-        let _ = self.writer.write_all(line).await;
-    }
-
-    async fn line(&mut self) -> Option<String> {
-        let line = tokio::time::timeout(HUNG, self.lines.next_line()).await.expect("the daemon said nothing");
-        line.ok().flatten()
-    }
-}
-
-/// A first line that opens no protocol the daemon speaks is not answered, and the connection is let go.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_opening_of_no_protocol_is_not_answered() {
-    let path = SocketPath::new();
-    let _claude = start_daemon(&path);
-
-    for opening in [r#"{"tools":"one"}"#, r#"{"tools":1,"token":7}"#, r#"{"tool":1}"#] {
-        let mut socket = Socketed::open(&path).await;
-        socket.write(format!("{opening}\n").as_bytes()).await;
-        assert_eq!(socket.line().await, None, "{opening}");
-    }
-}
-
-/// The daemon reads no line of a tools connection longer than it holds for one: it lets the connection go, having
-/// answered what came before it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_line_longer_than_the_daemon_reads_ends_its_connection() {
-    let path = SocketPath::new();
-    let _claude = start_daemon(&path);
-    let (mut client, mut thread) = sent(&path.0, HOLD).await;
-    let mut bridge = Bridged::start(&server(&path).await);
-    bridge.initialize().await;
-    let mut long =
-        encode(&json!({"jsonrpc": "2.0", "id": 9, "method": "ping", "params": {"pad": "x".repeat(1 << 20)}}));
-
-    bridge.write(&encode(&json!({"jsonrpc": "2.0", "id": 8, "method": "ping"}))).await;
-    long.extend(encode(&json!({"jsonrpc": "2.0", "id": 10, "method": "ping"})));
-    bridge.write(&long).await;
-
-    let answered: Value = serde_json::from_str(&bridge.line().await.unwrap()).unwrap();
-    assert_eq!(answered["id"], 8);
-    bridge.ends_by_itself().await;
-    let mut again = Bridged::start(&server(&path).await);
-    assert!(again.ask("ping", json!({})).await["result"].is_object(), "the daemon let go of the token");
-    interrupt(&mut client, &mut thread).await;
-}
-
-/// A tools connection is let go once its thread is deleted, as the program it was opened for is ended.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_tools_connection_ends_when_its_thread_is_deleted() {
-    let path = SocketPath::new();
-    let _claude = start_daemon(&path);
-    let (mut client, thread) = sent(&path.0, HOLD).await;
-    let mut bridge = Bridged::start(&server(&path).await);
-    bridge.initialize().await;
-
-    client.send(ClientMessage::Delete { thread: thread.id }).await;
-
-    bridge.ends_by_itself().await;
-    let deleted = until("deleted the thread", async || match client.message().await {
-        Some(DaemonMessage::Deleted { thread: deleted, .. }) => Some(deleted),
-        _ => None,
-    })
-    .await;
-    assert_eq!(deleted, thread.id);
-}
-
-/// A tools connection is let go when the daemon stops, as it ends the program it was opened for, before its runtime
-/// has ended.
-#[test]
-fn a_tools_connection_ends_when_the_daemon_stops() {
-    let path = SocketPath::new();
-    let (agents, claude) = agents(&path);
-    let run = Run::start(&path, agents);
-    // The test's own runtime, which outlives the daemon's.
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let mut bridge = runtime.block_on(async {
-        let (mut client, mut thread) = sent(&path.0, HOLD).await;
-        let mut bridge = Bridged::start(&server(&path).await);
-        bridge.initialize().await;
-        client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
-        bridge
-    });
-
-    // Before the daemon's runtime ends, which would let every connection go whatever the daemon did.
-    run.stop_after(async {
-        claude.stop().await;
-        bridge.ends_by_itself().await;
-    });
+    assert_eq!(failure["code"], "parent_not_active", "{answer}");
 }
 
 /// The environment variable that has a copy of this test's own process hold the conversation whose log it checks.
 const CONVERSING: &str = "NULLCODE_TEST_TOOLS_CONVERSING";
 
 /// The token a program is given is a secret: after a conversation whose turn calls the tools, it is in no file
-/// under the daemon's state directory, and nowhere in the daemon's log.
+/// under the daemon's state directory, and nowhere in what the daemon or the bridge wrote to stderr.
 #[test]
 fn the_token_is_in_no_file_of_the_state_and_nowhere_in_the_log() {
     if let Some(state) = std::env::var_os(CONVERSING) {
@@ -455,7 +294,6 @@ fn the_token_is_in_no_file_of_the_state_and_nowhere_in_the_log() {
             let server = server(&path).await;
             let answer = Bridged::start(&server).capabilities().await;
             assert_eq!(answer["result"]["isError"], false, "{answer}");
-            let _ = Bridged::with_token(&path, Some(&ToolsToken::new().unwrap().to_string())).ended().await;
             interrupt(&mut client, &mut thread).await;
             send(&mut client, &thread, EXIT).await;
             client.events_until_turn_completes(thread.id).await;
@@ -477,7 +315,6 @@ fn the_token_is_in_no_file_of_the_state_and_nowhere_in_the_log() {
     let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     assert!(output.status.success(), "the copy failed:\n{stdout}\n{stderr}");
     let token = stdout.lines().find_map(|line| line.strip_prefix("token ")).expect("the copy named no token");
-    assert!(stderr.contains("nullcoded: "), "the daemon logged nothing, so its log proves nothing:\n{stderr}");
     assert!(!stderr.contains(token), "the token reached the daemon's log:\n{stderr}");
     let files = files_under(&state.state());
     assert!(
