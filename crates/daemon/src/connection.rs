@@ -4,8 +4,8 @@ use crate::terminal::{Feed, Following};
 use crate::thread::{ListChange, Sent, Thread};
 use nullcode_protocol::machines::{MachinesAnswer, MachinesHello, Opening};
 use nullcode_protocol::{
-    ClientMessage, DaemonMessage, DecodeError, Hello, NewWorktree, SendId, TerminalEvent, ThreadEvent, ThreadId,
-    decode, encode,
+    ClientMessage, DaemonMessage, DecodeError, Hello, NewWorktree, Retitled, SendId, TerminalEvent, ThreadEvent,
+    ThreadId, decode, encode,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -126,25 +126,46 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         daemon.open_thread(id).ok_or_else(|| no_such_thread(id))
                     }
                     ClientMessage::List => {
-                        let answer = if listing {
-                            DaemonMessage::Refused { reason: "this connection already follows the list".to_owned() }
-                        } else {
-                            listing = true;
-                            let (threads, changes, projects) = daemon.list();
-                            followed.spawn(follow_list(daemon.clone(), changes, outbox.clone()));
-                            daemon.read_heads();
-                            let list = DaemonMessage::List {
-                                agents: daemon.agents(),
-                                choosing: daemon.choosing(),
-                                accounts: daemon.accounts(),
-                                remembered: daemon.remembered(),
-                                projects,
-                                threads,
-                            };
-                            writer.send(&list).await?;
-                            daemon.new_threads()
+                        if listing {
+                            let reason = "this connection already follows the list".to_owned();
+                            writer.send(&DaemonMessage::Refused { reason }).await?;
+                            continue;
+                        }
+                        listing = true;
+                        let (threads, changes, projects) = daemon.list();
+                        followed.spawn(follow_list(daemon.clone(), changes, outbox.clone()));
+                        daemon.read_heads();
+                        let list = DaemonMessage::List {
+                            agents: daemon.agents(),
+                            choosing: daemon.choosing(),
+                            accounts: daemon.accounts(),
+                            remembered: daemon.remembered(),
+                            projects,
+                            threads,
                         };
-                        writer.send(&answer).await?;
+                        writer.send(&list).await?;
+                        writer.send(&daemon.new_threads()).await?;
+                        writer.send(&DaemonMessage::Writer { writer: daemon.writing(), writers: daemon.writers() }).await?;
+                        continue;
+                    }
+                    ClientMessage::SetWriter { writer: chosen } => {
+                        daemon.set_writer(chosen);
+                        continue;
+                    }
+                    ClientMessage::RegenerateTitle { thread: id } => {
+                        // Answered as the writing ends, not in turn, so a refusal would answer another question.
+                        let Some(thread) = daemon.thread(id) else {
+                            let retitled = Retitled::Failed { reason: no_such_thread(id) };
+                            writer.send(&DaemonMessage::Retitled { thread: id, retitled }).await?;
+                            continue;
+                        };
+                        // Written to its end whether or not the client stays to hear of it, as T3 Code writes it.
+                        let (retitling, outbox) = (crate::naming::title_again(daemon.clone(), thread), outbox.clone());
+                        tokio::spawn(async move {
+                            if let Some(retitled) = retitling.await {
+                                let _ = outbox.send(DaemonMessage::Retitled { thread: id, retitled }).await;
+                            }
+                        });
                         continue;
                     }
                     // A client may name a thread another has just deleted, which it has yet to be told of.
@@ -162,6 +183,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                                 // What the user writes is what T3 Code counts as a project's activity.
                                 if sent.is_ok() {
                                     daemon.touch(thread.project());
+                                    crate::naming::title_first(daemon, &thread, send_id);
                                 }
                                 sent
                             }
@@ -835,16 +857,17 @@ async fn follow_list(
             },
             Ok(ListChange::Commands(agent, folder, commands)) => DaemonMessage::Commands { agent, folder, commands },
             Ok(ListChange::NewThreads(mode, agent)) => DaemonMessage::NewThreads { mode, agent },
+            Ok(ListChange::Writer(writer)) => DaemonMessage::Writer { writer, writers: daemon.writers() },
             Err(RecvError::Lagged(_)) => {
                 let (threads, projects);
                 (threads, changes, projects) = daemon.list();
                 let (agents, choosing, remembered) = (daemon.agents(), daemon.choosing(), daemon.remembered());
                 let accounts = daemon.accounts();
                 let list = DaemonMessage::List { agents, choosing, accounts, remembered, projects, threads };
-                if outbox.send(list).await.is_err() {
+                if outbox.send(list).await.is_err() || outbox.send(daemon.new_threads()).await.is_err() {
                     return None;
                 }
-                daemon.new_threads()
+                DaemonMessage::Writer { writer: daemon.writing(), writers: daemon.writers() }
             }
             Err(RecvError::Closed) => return None,
         };

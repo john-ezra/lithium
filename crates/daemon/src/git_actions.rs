@@ -3,30 +3,28 @@
 //! branch, opened through the user's own `gh`; each of those after the ones before it, as one action; and a pull.
 //! Each says how far it has got as it goes, and what it came to at its end.
 
-mod writer;
+mod prompts;
 
 use crate::git::Git;
 use crate::git::actions::{DEFAULT_BRANCHES, Pushed, Scratch};
 use crate::github::{self, pulls};
 use crate::head::Heads;
 use crate::thread::Thread;
+use crate::writer::{Asked, Writer};
 use nullcode_protocol::{
-    GitAct, GitAction, GitDone, GitStatus, ItemKind, LinkSource, ModelList, PullRequestLink, PullRequestState,
-    Thread as Snapshot,
+    GitAct, GitAction, GitDone, GitStatus, ItemKind, LinkSource, PullRequestLink, PullRequestState, Thread as Snapshot,
 };
-use std::future::Future;
+use prompts::{CommitAsked, PrAsked, Style};
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::Arc;
-use writer::{Asked, CommitAsked, PrAsked, Style};
 
 /// What a thread's Git action is carried out with.
 pub(crate) struct Acting {
     pub(crate) git: Git,
     pub(crate) thread: Arc<Thread>,
     pub(crate) heads: Heads,
-    /// The models Codex offers, which say whether it runs the one the writing is asked of.
-    pub(crate) models: Pin<Box<dyn Future<Output = ModelList> + Send>>,
+    /// Who writes what the action needs written.
+    pub(crate) writer: Writer,
 }
 
 /// Why a Git action came to nothing more, for the user.
@@ -44,10 +42,9 @@ const THREAD_GIVEN: usize = 16_000;
 /// Carries out `act` in the folder of the thread `acting` holds, telling `progress` of each step as it begins, and has
 /// the thread told where its folder stands once it has ended, however it ends.
 pub(crate) async fn act(acting: Acting, act: GitAct, progress: impl Fn(&str)) -> Result<GitDone, Failed> {
-    let Acting { git, thread, heads, models } = acting;
+    let Acting { git, thread, heads, writer } = acting;
     let folder = PathBuf::from(thread.folder());
-    let models = std::sync::Mutex::new(Some(models));
-    let mut action = Action { git: &git, folder: &folder, thread: &thread, models, model: None, style: None };
+    let mut action = Action { git: &git, folder: &folder, thread: &thread, writer: &writer, style: None };
     let done = match act {
         GitAct::Pull => action.pull().await.map_err(|reason| Failed { title: "Pull failed", reason }),
         GitAct::Run { action: run, message, feature_branch, files } => {
@@ -114,10 +111,9 @@ pub(crate) struct Given<'a> {
 /// for the branch, which `given` makes a draft where it asks; and has the thread told where its folder stands once it
 /// has ended, however it ends. The error says, for the agent, why there is none.
 pub(crate) async fn open_given(acting: Acting, given: Given<'_>) -> Result<Opened, String> {
-    let Acting { git, thread, heads, models: _ } = acting;
+    let Acting { git, thread, heads, writer } = acting;
     let folder = PathBuf::from(thread.folder());
-    let models = std::sync::Mutex::new(None);
-    let mut action = Action { git: &git, folder: &folder, thread: &thread, models, model: None, style: None };
+    let mut action = Action { git: &git, folder: &folder, thread: &thread, writer: &writer, style: None };
     let opened = action.push_and_open(given).await;
     heads.read();
     opened
@@ -130,14 +126,12 @@ struct Suggestion {
     branch: Option<String>,
 }
 
-/// A Git action under way, with what it has read once of the repository and of Codex.
+/// A Git action under way, with what it has read once of the repository.
 struct Action<'a> {
     git: &'a Git,
     folder: &'a Path,
     thread: &'a Thread,
-    /// Held so that the action is shared between threads as it waits, which the listing alone is not.
-    models: std::sync::Mutex<Option<Pin<Box<dyn Future<Output = ModelList> + Send>>>>,
-    model: Option<Option<&'static str>>,
+    writer: &'a Writer,
     style: Option<Style>,
 }
 
@@ -234,7 +228,7 @@ impl Action<'_> {
     }
 
     /// The message of a commit of `files`, or of everything, and a branch for it where `with_branch` asks for one:
-    /// `message`, where the user wrote one, and else what Codex writes; or `None` where there is nothing to commit.
+    /// `message`, where the user wrote one, and else what the user's provider writes; or `None` where there is nothing to commit.
     async fn suggest(
         &mut self,
         branch: Option<&str>,
@@ -248,11 +242,10 @@ impl Action<'_> {
             let branch = with_branch.then(|| feature_branch_name(&subject));
             return Ok(Some(Suggestion { subject, body, branch }));
         }
-        let model = self.model().await;
         self.read_style().await;
         let style = self.style.as_ref().expect("the style was just read");
         let asked = CommitAsked { branch, summary: &staged.summary, patch: &staged.patch, with_branch, style };
-        let written = writer::write(self.git, self.folder, &writer::commit_message(&asked), model).await?;
+        let written = self.writer.write(self.folder, &prompts::commit_message(&asked)).await?;
         let said = |key: &str| written.get(key).and_then(|value| value.as_str()).unwrap_or_default().to_owned();
         let subject = said("subject");
         let subject = subject.trim().lines().next().unwrap_or_default().trim().trim_end_matches('.').trim();
@@ -287,7 +280,8 @@ impl Action<'_> {
         self.open_pull_request(&|_| {}, Some(given)).await
     }
 
-    /// Opens a pull request of the folder's branch, `given` where the agent wrote it and else written by Codex, and
+    /// Opens a pull request of the folder's branch, `given` where the agent wrote it and else written by the user's
+    /// provider, and
     /// links it to the thread; or finds the one open for the branch, which is linked too.
     async fn open_pull_request(
         &mut self,
@@ -345,7 +339,6 @@ impl Action<'_> {
         }
         progress("Generating PR content...");
         let range = self.git.range(self.folder, &self.range_base(&base).await).await?;
-        let model = self.model().await;
         let thread =
             self.thread.subscribe().map(|(snapshot, _)| conversation(&snapshot)).filter(|text| !text.is_empty());
         let (agent, settings) = self.thread.runs_on();
@@ -362,8 +355,8 @@ impl Action<'_> {
             made_by: made_by.as_ref().map(|(model, harness)| (model.as_str(), *harness)),
             style,
         };
-        let asked: Asked = writer::pull_request(&asked);
-        let written = writer::write(self.git, self.folder, &asked, model).await?;
+        let asked: Asked = prompts::pull_request(&asked);
+        let written = self.writer.write(self.folder, &asked).await?;
         let said = |key: &str| written.get(key).and_then(|value| value.as_str()).unwrap_or_default().trim().to_owned();
         let (title, body) = (said("title"), said("body"));
         let title = if title.is_empty() { branch.clone() } else { title };
@@ -433,27 +426,12 @@ impl Action<'_> {
         base.to_owned()
     }
 
-    /// The model Codex is asked to write with: T3 Code's, where Codex offers it, and else Codex's default.
-    async fn model(&mut self) -> Option<&'static str> {
-        if let Some(model) = self.model {
-            return model;
-        }
-        let models = self.models.get_mut().expect("the listing is never held across a panic").take();
-        let offered = match models {
-            Some(models) => {
-                matches!(models.await, ModelList::Listed { models, .. } if models.iter().any(|model| model.id == writer::MODEL))
-            }
-            None => false,
-        };
-        *self.model.insert(offered.then_some(writer::MODEL))
-    }
-
     /// Reads how the repository's commits are written, once for the action.
     async fn read_style(&mut self) {
         if self.style.is_none() {
             let subjects = self.git.recent_subjects(self.folder).await;
             let top = self.git.top(self.folder).await;
-            let agents = top.as_deref().and_then(|top| writer::instructions(top, "AGENTS.md"));
+            let agents = top.as_deref().and_then(|top| prompts::instructions(top, "AGENTS.md"));
             self.style =
                 Some(Style { subjects, instructions: agents.map(|text| ("AGENTS.md", text)).into_iter().collect() });
         }
@@ -527,7 +505,7 @@ fn own_message(message: &str) -> Option<(String, String)> {
 
 /// `raw` as a part of a branch's name, as T3 Code makes one: lowercase letters, digits, `/`, `_`, and `-`, any run of
 /// anything else one `-`, at most 64 characters, and `update` for nothing.
-fn branch_fragment(raw: &str) -> String {
+pub(crate) fn branch_fragment(raw: &str) -> String {
     let edge = |c: char| matches!(c, '.' | '/' | '_' | '-') || c.is_whitespace();
     let lowered: String = raw.trim().to_lowercase().chars().filter(|c| !matches!(c, '\'' | '"' | '`')).collect();
     let lowered = lowered.trim_matches(edge);
@@ -703,8 +681,16 @@ mod tests {
         let agent = Box::new(TestAgent::new(Duration::ZERO));
         let thread = Arc::new(Thread::start(stored, store.clone(), agent, list, Account::new(false)));
         let heads = Heads::follow(&thread, git_runs.clone());
-        let models = Box::pin(async { ModelList::Unavailable { reason: String::new() } });
-        let acting = Acting { git: git_runs, thread, heads, models };
+        let unlisted = Arc::new(|| -> crate::agent::ListFuture {
+            Box::pin(async { nullcode_protocol::ModelList::Unavailable { reason: String::new() } })
+        });
+        let writer = Writer::new(
+            nullcode_protocol::Writer::default(),
+            "Codex".to_owned(),
+            Some(crate::writer::codex(&git_runs, crate::accounts::Launching::default())),
+            unlisted,
+        );
+        let acting = Acting { git: git_runs, thread, heads, writer };
 
         let run = GitAct::Run {
             action: GitAction::CommitPushPr,

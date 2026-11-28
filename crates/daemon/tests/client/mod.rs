@@ -230,8 +230,8 @@ impl Client {
         self.opened().await
     }
 
-    /// Follows the daemon's list on this connection, returning it as it stands, and what new threads start on, which
-    /// comes with it.
+    /// Follows the daemon's list on this connection, returning it as it stands, once the daemon has said what new
+    /// threads start on and who writes, which come with it.
     pub async fn list(&mut self) -> Vec<ThreadSummary> {
         self.send(ClientMessage::List).await;
         let threads = match self.message().await {
@@ -239,8 +239,12 @@ impl Client {
             other => panic!("the daemon did not list its threads: {other:?}"),
         };
         match self.message().await {
-            Some(DaemonMessage::NewThreads { .. }) => threads,
+            Some(DaemonMessage::NewThreads { .. }) => {}
             other => panic!("the daemon did not say what new threads start on: {other:?}"),
+        }
+        match self.message().await {
+            Some(DaemonMessage::Writer { .. }) => threads,
+            other => panic!("the daemon did not say who writes: {other:?}"),
         }
     }
 

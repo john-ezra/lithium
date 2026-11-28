@@ -8,6 +8,7 @@
 mod attach;
 mod rpc;
 mod translate;
+mod write;
 
 use crate::accounts::{Launching, Setup};
 use crate::agent::{
@@ -35,9 +36,10 @@ use std::sync::{Arc, Mutex};
 use tokio::process::Command;
 use tokio::sync::broadcast;
 use translate::{Configurable, Key, Levels, Step, Translator};
+use write::Halted;
 
-/// Starts an `agy acp`, or a stand-in for one, for a thread, if it is for one, in the folder given, holding what it is
-/// handed for as long as it runs, started as the account's setup says.
+/// Starts an `agy acp`, or a stand-in for one, for a thread, or for none, as to write or to ask which models it offers,
+/// in the folder given, holding what it is handed for as long as it runs, started as the account's setup says.
 type Launch = dyn Fn(Option<ThreadId>, PathBuf, Option<Issued>, Setup) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
     + Send
     + Sync;
@@ -243,45 +245,18 @@ impl Antigravity {
     /// are none.
     async fn ask_models(&self) -> Result<Vec<Model>, String> {
         let here = std::env::current_dir().map_err(|_| UNSAID.to_owned())?;
-        let setup = self.launching.now();
-        let keyed = setup.key.is_some();
-        let adapter = (self.launch)(None, here.clone(), None, setup)
-            .await
-            .map_err(|error| format!("Antigravity would not start to say which models it offers: {error}"))?;
-        let mut connection = self.connection(adapter, &here);
-        let unsaid = |unanswered| match unanswered {
-            Unanswered::Refused(Refusal { code: ErrorCode::AuthRequired, .. }) => NOT_SIGNED_IN.to_owned(),
-            _ => UNSAID.to_owned(),
-        };
-        let initialized = connection.exchange("initialize", InitializeRequest::new(ProtocolVersion::V1), None).await;
-        if translate::initialized(&initialized.map_err(unsaid)?).is_none_or(|agreed| agreed.version != 1) {
+        let (_helper, opened) = write::Helper::open(self, &here).await.map_err(|halted| match halted {
+            Halted::Unstarted(error) => format!("Antigravity would not start to say which models it offers: {error}"),
+            Halted::SignIn => NOT_SIGNED_IN.to_owned(),
+            Halted::Failed | Halted::Asked(_) => UNSAID.to_owned(),
+        })?;
+        let mut config = Configurable::observing(Arc::clone(&self.levels));
+        config.hear_answer(&opened);
+        if config.models.is_empty() {
             return Err(UNSAID.to_owned());
         }
-        if keyed {
-            connection.exchange("authenticate", AuthenticateRequest::new(API_KEY), None).await.map_err(unsaid)?;
-        }
-        let opened = connection.exchange("session/new", NewSessionRequest::new(here), None).await.map_err(unsaid)?;
-        connection.config.hear_answer(&opened);
-        let models = std::mem::take(&mut connection.config.models);
-        if models.is_empty() {
-            return Err(UNSAID.to_owned());
-        }
-        self.models.lock().expect("the models are consistent").clone_from(&models);
-        Ok(models)
-    }
-
-    /// A connection to `adapter`, an `agy` just started in `folder`, of which nothing is yet known.
-    fn connection(&self, adapter: Adapter, folder: &Path) -> Connection {
-        Connection {
-            adapter,
-            calls: Calls::default(),
-            session: String::new(),
-            config: Configurable::observing(Arc::clone(&self.levels)),
-            prompts: attach::Prompts::default(),
-            steers: false,
-            folder: folder.to_owned(),
-            offered: Arc::clone(&self.offered),
-        }
+        self.models.lock().expect("the models are consistent").clone_from(&config.models);
+        Ok(config.models)
     }
 
     /// How Antigravity lists the commands it offers a message in a folder: as the last session of a thread in that
@@ -405,38 +380,21 @@ enum Unanswered {
 }
 
 impl Connection {
-    /// Sends a call of `method` for `turn`, as [`Self::exchange`] does.
+    /// Sends a call of `method`, and reads what `agy` writes until it answers, which it owes at once, answering
+    /// whatever it asks meanwhile, since no turn is yet asking the user anything, and dropping what it tells, as the
+    /// history a loaded session replays, which the thread already shows.
     async fn call(
         &mut self,
         method: &'static str,
         params: impl Serialize,
         turn: &mut Turn,
     ) -> Result<Box<RawValue>, Unanswered> {
-        self.exchange(method, params, Some(turn)).await
-    }
-
-    /// Sends a call of `method`, and reads what `agy` writes until it answers, which it owes at once, answering
-    /// whatever it asks meanwhile, since no turn is yet asking the user anything, and dropping what it tells, as the
-    /// history a loaded session replays, which the thread already shows; the user can interrupt `turn`, if the call
-    /// is for one.
-    async fn exchange(
-        &mut self,
-        method: &'static str,
-        params: impl Serialize,
-        mut turn: Option<&mut Turn>,
-    ) -> Result<Box<RawValue>, Unanswered> {
         let (id, line) = self.calls.call(method, params);
         let owed = self.adapter.ask(&line);
         loop {
-            let from_user = async {
-                match turn.as_deref_mut() {
-                    Some(turn) => turn.from_user().await,
-                    None => std::future::pending().await,
-                }
-            };
             let awaited = tokio::select! {
                 awaited = self.adapter.awaiting(Some(&owed)) => awaited,
-                action = from_user => match action {
+                action = turn.from_user() => match action {
                     FromUser::Interrupt => return Err(Unanswered::Interrupted),
                     FromUser::Answer { .. } | FromUser::Reply { .. } | FromUser::Steer(_) => continue,
                 },
@@ -657,7 +615,16 @@ impl AntigravityAgent {
         let adapter = (self.antigravity.launch)(Some(turn.thread()), self.folder.clone(), issued, setup)
             .await
             .map_err(would_not_start)?;
-        let mut connection = self.antigravity.connection(adapter, &self.folder);
+        let mut connection = Connection {
+            adapter,
+            calls: Calls::default(),
+            session: String::new(),
+            config: Configurable::observing(Arc::clone(&self.antigravity.levels)),
+            prompts: attach::Prompts::default(),
+            steers: false,
+            folder: self.folder.clone(),
+            offered: Arc::clone(&self.antigravity.offered),
+        };
         let initialized = match connection.call("initialize", InitializeRequest::new(ProtocolVersion::V1), turn).await {
             Ok(result) => result,
             Err(unanswered) => return Err(Self::unanswered(&mut connection, unanswered, "would not start").await),

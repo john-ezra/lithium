@@ -40,6 +40,7 @@ use crate::schedules::{self, Schedules};
 use crate::search::{self, Search};
 use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
+use crate::writer::{WriterPage, Wrote};
 use nullcode_protocol::{
     Account, Answer, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, ItemId, NewWorktree, Organize,
     Project, ProjectId, Remembered, Reply, RuntimeMode, ScheduleAct, ScheduledTask, Selection, SendId, Thread,
@@ -158,9 +159,10 @@ pub fn build(
     let search = Search::new(app);
     let issues = Issues::new(app);
     let schedules = Schedules::new(app);
+    let writer = WriterPage::new(app);
     app.root().add(&page).add(&list.view).add(&changes.view).add(&terminal.view).add(&chooser.view).add(&agents.view);
     app.root().add(&actions.view).add(&rewind.view).add(&search.view).add(&issues.view).add(&accounts.view);
-    app.root().add(&schedules.view);
+    app.root().add(&schedules.view).add(&writer.view);
     let mut following = HashSet::new();
     let nowhere = matches!(start, Start::Projects { .. });
     let shown = match start {
@@ -213,6 +215,8 @@ pub fn build(
         accounts_on: Machine::HERE,
         issues_on: Machine::HERE,
         schedules_of: HashMap::new(),
+        writer,
+        writer_on: Machine::HERE,
         home,
         machines,
         on,
@@ -439,13 +443,15 @@ enum Over {
     Accounts,
     /// The daemon's scheduled tasks.
     Schedules,
+    /// Who writes the text Null Code has written for the user.
+    Writer,
 }
 
 impl Over {
     /// Whether it is about the thread shown, and so goes when the thread does.
     fn is_about_the_thread(self) -> bool {
         match self {
-            Self::List | Self::Search | Self::Issues | Self::Accounts | Self::Schedules => false,
+            Self::List | Self::Search | Self::Issues | Self::Accounts | Self::Schedules | Self::Writer => false,
             Self::Changes | Self::Terminal | Self::Chooser | Self::Agents | Self::Actions | Self::Rewind => true,
         }
     }
@@ -614,6 +620,8 @@ struct Offered {
     default_mode: RuntimeMode,
     /// The user's accounts with the providers, each the agent of its id.
     accounts: Vec<Account>,
+    /// Who writes the text Null Code has written for the user, and the agents that can, once the daemon has said.
+    writer: Option<(nullcode_protocol::Writer, Vec<String>)>,
 }
 
 impl Offered {
@@ -744,6 +752,9 @@ struct Screen {
     /// The machines whose scheduled tasks the screen follows, which it does once the view has first shown there, each
     /// with the tasks and the time zone its daemon last told, once it has.
     schedules_of: HashMap<Machine, Option<(Vec<ScheduledTask>, String)>>,
+    writer: WriterPage,
+    /// The machine whose writer the writer view shows.
+    writer_on: Machine,
     /// The home directory, which folders show from as `~`.
     home: Option<String>,
     machines: Machines,
@@ -1034,6 +1045,19 @@ impl Screen {
                 self.accounts_listed(app, machine, accounts);
                 self.refresh(app);
             }
+            DaemonMessage::Retitled { retitled, .. } => {
+                self.list.retitled(app, retitled);
+                self.list_changed(app);
+            }
+            DaemonMessage::Writer { writer, writers } => {
+                self.offered.entry(machine).or_default().writer = Some((writer.clone(), writers.clone()));
+                if machine == self.writer_on {
+                    self.writer.told(writer.clone(), writers.clone());
+                    if self.over == Some(Over::Writer) {
+                        self.writer.draw(app);
+                    }
+                }
+            }
             DaemonMessage::AccountChanged { .. } => {
                 if matches!(self.opening(machine).front(), Some(Opening::ChangeAccount)) {
                     self.opening(machine).pop_front();
@@ -1119,6 +1143,10 @@ impl Screen {
                 if machine == self.chooser_on() && self.over == Some(Over::Chooser) {
                     self.chooser.listed(app, agent, models.clone());
                 }
+                if machine == self.writer_on && self.over == Some(Over::Writer) {
+                    self.writer.listed(agent, models.clone());
+                    self.writer.draw(app);
+                }
             }
             DaemonMessage::Commands { agent, folder, commands } if machine == self.on => {
                 self.menu.listed(agent, folder, commands.clone());
@@ -1189,6 +1217,7 @@ impl Screen {
                 Over::Search => self.search_key(app, key) && !key.matches("ctrl+c"),
                 Over::Accounts => self.accounts_key(app, key) && !key.matches("ctrl+c"),
                 Over::Schedules => self.schedules_key(app, key) && !key.matches("ctrl+c"),
+                Over::Writer => self.writer_key(app, key) && !key.matches("ctrl+c"),
             };
         }
         let menu = (!self.find.is_open()).then(|| self.menu.key(key, &self.message.text(), self.menu_rows.get() > 0));
@@ -1954,7 +1983,38 @@ impl Screen {
                 self.schedules.show();
                 self.draw_over(app);
             }
+            Over::Writer => {
+                self.writer_on = self.on;
+                let offered = self.offered(self.on);
+                let told = offered.and_then(|offered| offered.writer.clone());
+                let accounts = offered.map(|offered| offered.accounts.clone()).unwrap_or_default();
+                if let Some((writer, _)) = &told
+                    && self.up(self.on)
+                {
+                    (self.send)(self.on, ClientMessage::Models { agent: writer.agent.clone() });
+                }
+                let machine = self.machines.several().then(|| one_line(app, self.machines.name(self.on)));
+                self.writer.show(app, told, accounts, machine);
+            }
         }
+    }
+
+    /// Acts on `key` while the writer is shown, and says whether it did, as it does every key: a choice goes to the
+    /// daemon at once, asking which models a provider newly chosen offers, and escape goes back to the list.
+    fn writer_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        let (agent, on) = (self.writer.agent(), self.writer_on);
+        match self.writer.key(app, key) {
+            Some(Wrote::Chose(writer)) if self.up(on) => {
+                if agent.as_ref() != Some(&writer.agent) {
+                    (self.send)(on, ClientMessage::Models { agent: writer.agent.clone() });
+                }
+                (self.send)(on, ClientMessage::SetWriter { writer });
+            }
+            Some(Wrote::Chose(_)) => {}
+            Some(Wrote::Back) => self.show_list(app),
+            None => {}
+        }
+        true
     }
 
     /// Shows the chooser in the page's place, if the agent of the thread shown takes the user's choice of what it runs
@@ -2136,6 +2196,12 @@ impl Screen {
         self.offered.entry(machine).or_default().accounts = accounts.to_vec();
         if machine == self.accounts_on {
             self.accounts.listed(app, accounts.to_vec());
+        }
+        if machine == self.writer_on {
+            self.writer.accounts(accounts.to_vec());
+            if self.over == Some(Over::Writer) {
+                self.writer.draw(app);
+            }
         }
     }
 
@@ -2522,6 +2588,7 @@ impl Screen {
                 }
             }
             Over::Accounts => self.accounts.hide(),
+            Over::Writer => self.writer.hide(),
         }
     }
 
@@ -2543,6 +2610,7 @@ impl Screen {
             Some(Over::Chooser) => self.chooser.draw(app),
             Some(Over::Rewind) => self.rewind.draw(app),
             Some(Over::Accounts) => self.accounts.draw(app),
+            Some(Over::Writer) => self.writer.draw(app),
             Some(Over::Agents) => {
                 let (title, agents) = self.agents_of().unwrap_or_default();
                 self.agents.draw(app, &title, agents);
@@ -2687,6 +2755,12 @@ impl Screen {
                 } else {
                     let (_, done) = organizing(&change);
                     self.list.tell(format!("Not {done}, as the daemon could not be reached."));
+                }
+            }
+            Some(Chosen::Writer) => self.cover(app, Over::Writer),
+            Some(Chosen::Retitle(thread)) => {
+                if !(self.send)(thread.machine, ClientMessage::RegenerateTitle { thread: thread.id }) {
+                    self.list.tell("Not regenerated, as the daemon could not be reached.".to_owned());
                 }
             }
             Some(Chosen::Ask(id)) => {
@@ -3465,6 +3539,7 @@ impl Screen {
             Over::Schedules => &self.schedules.view,
             Over::Search => &self.search.view,
             Over::Accounts => &self.accounts.view,
+            Over::Writer => &self.writer.view,
         }
     }
 

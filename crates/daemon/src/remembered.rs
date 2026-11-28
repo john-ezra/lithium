@@ -4,7 +4,7 @@
 //! project's own defaults go on the project's record; and the permission mode new threads start in, as T3 Code's
 //! setting for new threads, which its server keeps.
 
-use nullcode_protocol::{Remembered, RuntimeMode, Selection};
+use nullcode_protocol::{Remembered, RuntimeMode, Selection, Writer};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -130,5 +130,45 @@ fn read<T: DeserializeOwned>(path: &Path, what: &str) -> Option<T> {
             eprintln!("nullcoded: cannot read {what}, which the daemon takes as unset: {error}");
             None
         }
+    }
+}
+
+/// Who writes the text Null Code has written for the user, as the user chose, kept in one file of the state directory,
+/// as T3 Code keeps its text generation model among its server's settings; T3 Code's own choice until the user makes
+/// one.
+pub(crate) struct Writing {
+    path: PathBuf,
+    writer: Mutex<Writer>,
+}
+
+impl Writing {
+    /// Who the file at `path` says writes, or T3 Code's choice if it is not there or cannot be read, which stderr then
+    /// says, and which the next choice replaces.
+    pub(crate) fn open(path: PathBuf) -> Self {
+        let writer = read(&path, "who writes text for the user").unwrap_or_default();
+        Self { path, writer: Mutex::new(writer) }
+    }
+
+    pub(crate) fn get(&self) -> Writer {
+        self.lock().clone()
+    }
+
+    /// Takes `writer` as who writes from now on, and says whether that changes who does, once it is on disk, or else
+    /// said on stderr not to be.
+    pub(crate) fn set(&self, writer: Writer) -> bool {
+        let mut held = self.lock();
+        if *held == writer {
+            return false;
+        }
+        let bytes = serde_json::to_vec(&writer).expect("who writes is JSON");
+        if let Err(error) = crate::store::replace(&self.path, &bytes) {
+            eprintln!("nullcoded: who writes text for the user cannot be kept: {error}");
+        }
+        *held = writer;
+        true
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Writer> {
+        self.writer.lock().expect("who writes is consistent")
     }
 }

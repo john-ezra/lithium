@@ -10,9 +10,9 @@ mod repository;
 use client::{Client, HUNG, Run, SocketPath, limited_git, start_daemon, start_daemon_with};
 use nullcode_protocol::{
     ClientMessage, DaemonMessage, Head, ItemKind, NewWorktree, Removable, SendId, Thread, ThreadId, ThreadSummary,
-    Uncommitted,
+    Uncommitted, Writer,
 };
-use nullcoded::{Agent, Agents, Start, Turn, TurnFuture};
+use nullcoded::{Agent, Agents, Start, Turn, TurnFuture, Write, Writing};
 use repository::{empty_repository, folder_beside, git, git_in, known, repository, text};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -144,6 +144,51 @@ async fn a_thread_started_in_a_worktree_works_there_on_a_new_branch_from_the_rep
     assert_eq!(git(&project, &["symbolic-ref", "--short", "HEAD"]), "main", "the repository's own folder moved");
     let listed = git(&project, &["worktree", "list", "--porcelain"]);
     assert!(listed.contains(&format!("worktree {}\n", first.folder)), "Git does not know the worktree:\n{listed}");
+}
+
+/// The branch the daemon names for a new worktree is named again by the user's provider from the thread's first
+/// message before the agent is given it, under `nullcode/`, as T3 Code names it under `t3/`; where the provider names
+/// none, the branch keeps the daemon's name, which the turn says first, and the agent is given the message all the
+/// same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_worktrees_branch_is_named_from_the_first_message_and_keeps_its_name_where_none_is_written() {
+    let path = SocketPath::new();
+    let written = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let writing = written.clone();
+    let write: Write = std::sync::Arc::new(move |asked: Writing| {
+        // Each thread is titled too, which is answered at once, so that only the names written count.
+        let naming = asked.prompt.starts_with("You generate concise git branch names.");
+        let first = naming && writing.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+        Box::pin(async move {
+            match (naming, first) {
+                (false, _) => Ok(serde_json::json!({ "title": "Titled" })),
+                (true, true) => Err("The model did not answer.".to_owned()),
+                (true, false) => Ok(serde_json::json!({ "branch": "Fix the Flaky Test!" })),
+            }
+        })
+    });
+    start_daemon(&path, agents().writing("where", write));
+    let project = repository(&path, "project");
+    let mut client = Client::join(&path.0).await;
+    let writer = Writer { agent: "where".to_owned(), model: None, options: Default::default() };
+    client.send(ClientMessage::SetWriter { writer }).await;
+
+    let mut kept = start_in_worktree(&mut client, &project, None).await;
+    client.exchange(&mut kept, "Hi").await;
+    // Its title is written beside its turn, and told of before the next thread's events are read.
+    client.follow_until(&mut kept, |thread| thread.titled.is_some() && !thread.titling).await;
+    let mut named = start_in_worktree(&mut client, &project, None).await;
+    client.exchange(&mut named, "Fix the flaky test").await;
+    until_on(&mut client, &mut named, branch("nullcode/fix-the-flaky-test")).await;
+
+    let said: Vec<_> = kept.items.iter().map(|item| (item.kind, item.text.as_str())).collect();
+    let stays = "Could not rename the worktree branch, so it stays nullcode-1. The model did not answer.";
+    let reply = format!("Working in {}", kept.folder);
+    assert_eq!(said, [(ItemKind::UserMessage, "Hi"), (ItemKind::Notice, stays), (ItemKind::AssistantText, &reply)]);
+    assert_eq!(git(Path::new(&kept.folder), &["symbolic-ref", "--short", "HEAD"]), "nullcode-1");
+    assert_eq!(named.items.last().unwrap().text, format!("Working in {}", named.folder));
+    let branches = git(&project, &["branch", "--format=%(refname:short)"]);
+    assert_eq!(branches, "main\nnullcode-1\nnullcode/fix-the-flaky-test");
 }
 
 /// A worktree is the user's work, not the thread's record, so deleting the thread leaves it exactly as it was: its

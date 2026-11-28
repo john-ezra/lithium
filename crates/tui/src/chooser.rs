@@ -404,51 +404,82 @@ impl Chooser {
         };
         self.title.set_text(cut_end(app, &title, inside));
         self.keys.set_text(fitted(app, KEYS, usize::from(width)));
-        let room = usize::from(height).saturating_sub(2);
-        let lines = self.lines(app, inside);
-        if let Some(at) = lines.iter().position(|line| matches!(line, Line::Choice(choice) if *choice == self.cursor)) {
-            // What is said directly above the choice, its section's headings among it, comes into view with it.
-            let said = lines[..at].iter().rev().take_while(|line| !matches!(line, Line::Choice(_))).count();
-            let from = at - said;
-            self.top = self.top.min(from).max((at + 1).saturating_sub(room));
-        }
-        self.top = self.top.min(lines.len().saturating_sub(room));
-        // The names line up, as wide as the widest, so that their descriptions do too.
-        let widest = lines.iter().filter_map(|line| match line {
-            Line::Choice(choice) => Some(columns(app, &self.named(app, choice).0)),
-            _ => None,
-        });
-        let widest = widest.max().unwrap_or(0).min(inside.saturating_sub(MARKS));
-        self.rows.clear();
-        for line in lines.iter().skip(self.top).take(room) {
-            let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
-            match line {
-                Line::Heading(heading) => {
-                    view.add(&Text::new(app, heading.as_str()).bold().wrap(WrapMode::None));
-                }
-                Line::Said(said) => {
-                    view.add(&Text::new(app, said.as_str()).fg(self.theme.muted).wrap(WrapMode::None));
-                }
+        let lines: Vec<Drawn> = self
+            .lines(app, inside)
+            .into_iter()
+            .map(|line| match line {
+                Line::Heading(heading) => Drawn::Heading(heading),
+                Line::Said(said) => Drawn::Said(said),
                 Line::Choice(choice) => {
-                    let on_cursor = *choice == self.cursor;
-                    if on_cursor {
-                        view.bg(self.theme.surface);
-                    }
-                    let chosen = self.chosen(choice);
-                    let marks = format!("{}{}", if on_cursor { "› " } else { "  " }, if chosen { "● " } else { "  " });
-                    let (name, description) = self.named(app, choice);
-                    let beside = inside.saturating_sub(MARKS + widest + 2);
-                    let name = Text::new(app, cut_end(app, &name, widest)).width(widest as u16).wrap(WrapMode::None);
-                    view.add(&Text::new(app, marks).shrink(0.0).wrap(WrapMode::None)).add(&name);
-                    if !description.is_empty() && beside > 0 {
-                        let description = format!("  {}", cut_end(app, &description, beside));
-                        view.add(&Text::new(app, description).fg(self.theme.muted).wrap(WrapMode::None));
-                    }
+                    let (name, description) = self.named(app, &choice);
+                    Drawn::Choice { name, description, chosen: self.chosen(&choice), on_cursor: choice == self.cursor }
+                }
+            })
+            .collect();
+        let room = usize::from(height).saturating_sub(2);
+        self.top = draw_choices(app, &self.rows, &lines, self.top, room, inside, &self.theme);
+    }
+}
+
+/// A line of a list of choices, as [`draw_choices`] draws it.
+pub(crate) enum Drawn {
+    Heading(String),
+    Said(String),
+    Choice { name: String, description: String, chosen: bool, on_cursor: bool },
+}
+
+/// Draws `room` of `lines` into `rows`, within `inside` columns, from the first at `top`, or from where the line under
+/// the cursor is in view, and returns the first drawn.
+pub(crate) fn draw_choices(
+    app: &App,
+    rows: &View,
+    lines: &[Drawn],
+    top: usize,
+    room: usize,
+    inside: usize,
+    theme: &Theme,
+) -> usize {
+    let mut top = top;
+    if let Some(at) = lines.iter().position(|line| matches!(line, Drawn::Choice { on_cursor: true, .. })) {
+        // What is said directly above the choice, its section's headings among it, comes into view with it.
+        let said = lines[..at].iter().rev().take_while(|line| !matches!(line, Drawn::Choice { .. })).count();
+        let from = at - said;
+        top = top.min(from).max((at + 1).saturating_sub(room));
+    }
+    top = top.min(lines.len().saturating_sub(room));
+    // The names line up, as wide as the widest, so that their descriptions do too.
+    let widest = lines.iter().filter_map(|line| match line {
+        Drawn::Choice { name, .. } => Some(columns(app, name)),
+        _ => None,
+    });
+    let widest = widest.max().unwrap_or(0).min(inside.saturating_sub(MARKS));
+    rows.clear();
+    for line in lines.iter().skip(top).take(room) {
+        let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
+        match line {
+            Drawn::Heading(heading) => {
+                view.add(&Text::new(app, heading.as_str()).bold().wrap(WrapMode::None));
+            }
+            Drawn::Said(said) => {
+                view.add(&Text::new(app, said.as_str()).fg(theme.muted).wrap(WrapMode::None));
+            }
+            Drawn::Choice { name, description, chosen, on_cursor } => {
+                if *on_cursor {
+                    view.bg(theme.surface);
+                }
+                let marks = format!("{}{}", if *on_cursor { "› " } else { "  " }, if *chosen { "● " } else { "  " });
+                let beside = inside.saturating_sub(MARKS + widest + 2);
+                let name = Text::new(app, cut_end(app, name, widest)).width(widest as u16).wrap(WrapMode::None);
+                view.add(&Text::new(app, marks).shrink(0.0).wrap(WrapMode::None)).add(&name);
+                if !description.is_empty() && beside > 0 {
+                    let description = format!("  {}", cut_end(app, description, beside));
+                    view.add(&Text::new(app, description).fg(theme.muted).wrap(WrapMode::None));
                 }
             }
-            self.rows.add(&view);
         }
+        rows.add(&view);
     }
+    top
 }
 
 #[cfg(test)]

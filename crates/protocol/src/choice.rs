@@ -74,3 +74,31 @@ impl Remembered {
         *self != before
     }
 }
+
+/// Which provider writes the text Null Code has written for the user, a new thread's title, a new worktree's branch's
+/// name, a commit's message, and a pull request's title and description, and on what, as T3 Code's one setting of its
+/// text generation model chooses for all of them. The daemon keeps it on its machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Writer {
+    /// The name the daemon knows the provider's agent by.
+    pub agent: String,
+    /// The model, or none for the one the provider's program runs on unless told otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<Model>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub options: Options,
+}
+
+impl Default for Writer {
+    /// T3 Code's: Codex, on its text generation model, reasoning at low effort.
+    fn default() -> Self {
+        let model = Model { id: "gpt-6-luna".to_owned(), name: "GPT-6 Luna".to_owned(), description: String::new() };
+        let low =
+            OptionValue { id: "low".to_owned(), label: "Low".to_owned(), description: String::new(), default: false };
+        Self {
+            agent: "codex".to_owned(),
+            model: Some(model),
+            options: BTreeMap::from([("reasoningEffort".to_owned(), low)]),
+        }
+    }
+}

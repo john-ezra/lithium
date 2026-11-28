@@ -23,7 +23,7 @@ use crate::fit::{
 use crate::limits::duration;
 use crate::machine::{At, Machine, Machines, ProjectAt, ThreadAt};
 use nullcode_protocol::{
-    Head, Organize, Project, ProjectId, Removable, SendId, ThreadId, ThreadState, ThreadSummary, Uncommitted,
+    Head, Organize, Project, ProjectId, Removable, Retitled, SendId, ThreadId, ThreadState, ThreadSummary, Uncommitted,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -81,6 +81,10 @@ pub enum Chosen {
     },
     /// The daemon's scheduled tasks.
     Schedules,
+    /// The writer, to choose who writes the text Null Code has written for the user.
+    Writer,
+    /// The thread to have titled again by the user's provider.
+    Retitle(ThreadAt),
 }
 
 /// A row the cursor may be on: a project's, or a thread's.
@@ -281,6 +285,7 @@ const PROJECT_KEYS: &[&str] = &[
     "v archived",
     SCHEDULED,
     NOTIFY,
+    "w writer",
     "↑↓ choose",
     "ctrl+c quit",
 ];
@@ -289,7 +294,7 @@ const PROJECT_KEYS: &[&str] = &[
 const MARK_UNREAD: &str = "u mark unread";
 const NOTIFY: &str = "b notify";
 const SCHEDULED: &str = "t scheduled tasks";
-const NO_PROJECT_KEYS: &[&str] = &["a add project", "esc back", SCHEDULED, "ctrl+c quit"];
+const NO_PROJECT_KEYS: &[&str] = &["a add project", "esc back", SCHEDULED, "w writer", "ctrl+c quit"];
 const SHUT_KEYS: &[&str] =
     &["enter show settled", "esc back", "a add project", "v archived", SCHEDULED, "↑↓ choose", "ctrl+c quit"];
 const OPEN_KEYS: &[&str] =
@@ -755,6 +760,22 @@ impl List {
         }
     }
 
+    /// Takes it that the user's provider titled `thread` again as `retitled` says, which its summary shows where it
+    /// was renamed, and says so where it kept the title or failed, as T3 Code's notice of it does.
+    pub fn retitled(&mut self, app: &App, retitled: &Retitled) {
+        self.said = match retitled {
+            Retitled::Renamed { .. } => return,
+            Retitled::Kept => Some(Said {
+                text: "Title kept: the current title already fits this thread.".to_owned(),
+                refusing: false,
+            }),
+            Retitled::Failed { reason } => Some(Said {
+                text: format!("Failed to regenerate the thread's title: {}", shown_reason(app, reason)),
+                refusing: true,
+            }),
+        };
+    }
+
     /// Asks again for the folder to add, with `folder` typed, as the daemon would not add it.
     pub fn add_again(&mut self, machine: Machine, folder: &str) {
         self.ask(Asking::Folder(machine), folder);
@@ -872,6 +893,9 @@ impl List {
         if key.matches("b") {
             return Some(Chosen::Notify);
         }
+        if key.matches("w") {
+            return Some(Chosen::Writer);
+        }
         if key.matches("v") {
             self.archive = true;
             self.cursor = None;
@@ -914,6 +938,8 @@ impl List {
                 self.ask(Asking::Name(Spot::Thread(id)), &title);
                 None
             }
+            // As T3 Code offers none while a title is being written.
+            Some(Spot::Thread(id)) if key.matches("g") && !self.threads.get(&id)?.titling => Some(Chosen::Retitle(id)),
             Some(Spot::Settled(project)) if key.matches("enter") => {
                 if !self.open_settled.remove(&project) {
                     self.open_settled.insert(project);
@@ -1378,8 +1404,10 @@ impl List {
                 let settle = if place.settled.is_some() { "s un-settle" } else { "s settle" };
                 let still = thread.is_some_and(|thread| !runs(thread.state));
                 let (archive, unread) = (still.then_some("e archive"), still.then_some(MARK_UNREAD));
-                let keys = ["enter open", "n new thread", "esc back", "d delete", "r rename", pin, settle];
-                let rest = ["a add project", NOTIFY, "v archived", SCHEDULED, "↑↓ choose", "ctrl+c quit"];
+                let titling = thread.is_some_and(|thread| thread.titling);
+                let retitle = if titling { "g regenerating…" } else { "g regenerate title" };
+                let keys = ["enter open", "n new thread", "esc back", "d delete", "r rename", retitle, pin, settle];
+                let rest = ["a add project", NOTIFY, "v archived", SCHEDULED, "w writer", "↑↓ choose", "ctrl+c quit"];
                 keys.into_iter().chain(archive).chain(unread).chain(rest).collect()
             }
         };

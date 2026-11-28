@@ -17,6 +17,7 @@
 //!                        on, as JSON, replaced whole
 //! defaults.json          the permission mode new threads start in, replaced whole
 //! schedules.json         the scheduled tasks, which the daemon's schedules keep, replaced whole at each change
+//! writer.json            who writes the text Null Code has written for the user, as the user chose, replaced whole
 //! ```
 //!
 //! A thread's file is its only copy. Loading a thread replays its changes, and every later change is appended,
@@ -71,6 +72,7 @@ struct Inner {
     remembered: PathBuf,
     linear: PathBuf,
     defaults: PathBuf,
+    writer: PathBuf,
     schedules: PathBuf,
     content: Content,
     next_thread: AtomicU64,
@@ -261,6 +263,7 @@ impl Store {
         let (last_thread, remembered) = (directory.join("last-thread"), directory.join("remembered"));
         let linear = directory.join("linear.json");
         let defaults = directory.join("defaults.json");
+        let writer = directory.join("writer.json");
         let schedules = directory.join("schedules.json");
         // What a daemon that died as it wrote any of them left.
         let _ = std::fs::remove_file(incoming(&projects));
@@ -270,6 +273,7 @@ impl Store {
         let _ = std::fs::remove_file(incoming(&remembered));
         let _ = std::fs::remove_file(incoming(&linear));
         let _ = std::fs::remove_file(incoming(&defaults));
+        let _ = std::fs::remove_file(incoming(&writer));
         let written = read_last_thread(&last_thread)?;
         let highest = thread_ids(&threads)?.into_iter().rev().find(|id| id.0 <= MAX_ID).map_or(0, |id| id.0);
         let next_thread = highest.max(written) + 1;
@@ -284,6 +288,7 @@ impl Store {
             remembered,
             linear,
             defaults,
+            writer,
             schedules,
             content,
             next_thread: AtomicU64::new(next_thread),
@@ -367,6 +372,11 @@ impl Store {
     /// Where the daemon keeps the permission mode new threads start in.
     pub(crate) fn defaults(&self) -> &Path {
         &self.0.defaults
+    }
+
+    /// Where the daemon keeps who writes the text Null Code has written for the user.
+    pub(crate) fn writer(&self) -> &Path {
+        &self.0.writer
     }
 
     /// Where the daemon keeps its scheduled tasks.
@@ -888,6 +898,8 @@ pub(crate) mod tests {
             issues: Vec::new(),
             context: None,
             renamed: None,
+            titled: None,
+            titling: false,
             place: Default::default(),
             pull_requests: Vec::new(),
             watch_wakes: Vec::new(),
