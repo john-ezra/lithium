@@ -15,7 +15,7 @@ use crate::agents::{self, Agent, Agents};
 use crate::catch_up::same;
 use crate::changes::{Asked, Changes};
 use crate::chooser::{self, Chooser, Chose};
-use crate::conversation::{self, Conversation, Delegated, Key};
+use crate::conversation::{self, Conversation, Delegated, Key, Scrolled};
 use crate::fit::{
     columns, cut_end, cut_start, fitted, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
 };
@@ -23,13 +23,14 @@ use crate::limits::{self, Form, Said};
 use crate::link::{Disconnected, Reconnected};
 use crate::list::{Chosen, List, branch_shown, state_word};
 use crate::page;
+use crate::recall::{self, Direction};
 use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
 use nullcode_protocol::{
     ClientMessage, DaemonMessage, NewWorktree, Reply, Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadState,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
-use opentui::native::WrapMode;
+use opentui::native::{EditorQuery, WrapMode};
 use opentui::prelude::*;
 use opentui::style::Span;
 use std::cell::{Cell, RefCell};
@@ -128,6 +129,7 @@ pub fn build(
         submitted: HashMap::new(),
         opening: VecDeque::new(),
         wanted: None,
+        recalled: None,
         drafts: HashMap::new(),
         chosen: HashMap::new(),
         notes: Vec::new(),
@@ -269,6 +271,10 @@ pub fn build(
     app.on_message({
         let screen = screen.clone();
         move |cx, disconnected: &Disconnected| screen.borrow_mut().disconnect(cx.app(), disconnected.clone())
+    });
+    app.on_message({
+        let screen = screen.clone();
+        move |cx, Scrolled: &Scrolled| screen.borrow().refresh(cx.app())
     });
     app.on_message({
         let screen = screen.clone();
@@ -492,6 +498,8 @@ struct Screen {
     opening: VecDeque<Opening>,
     /// The thread chosen in the list that the user waits there to see, until it shows or the user leaves the list.
     wanted: Option<ThreadId>,
+    /// The prompt Up or Down last put in the box, of the thread it was put there for.
+    recalled: Option<(ThreadId, recall::Position)>,
     /// What was typed in the message box of each thread followed and not shown, and not sent.
     drafts: HashMap<ThreadId, Draft>,
     /// What the user chose in the chooser for each thread to run on, which each message sent from the thread's page
@@ -726,15 +734,63 @@ impl Screen {
             Shown::New(_) => return false,
         };
         let did = conversation.borrow_mut().key(app, key);
+        let direction = match () {
+            () if key.matches("up") => Some(Direction::Back),
+            () if key.matches("down") => Some(Direction::Forward),
+            () => None,
+        };
+        let recalled = did == Key::Passed && direction.is_some_and(|direction| self.recall(direction));
         self.refresh(app);
         match did {
-            Key::Passed => false,
+            Key::Passed => recalled,
             Key::Taken => true,
             Key::Sends(message) => {
                 (self.send)(message);
                 true
             }
         }
+    }
+
+    /// Puts in the box the prompt `direction` steps to among those the user sent in the thread shown, as T3 Code's
+    /// composer does, and says whether it did; if not, the key moves the cursor. It steps only while no question asks,
+    /// since the box may be replying to it, and only from an empty box or one that holds the prompt last recalled
+    /// here, with the cursor on its first row going back or its last going forward. The cursor ends at the prompt's
+    /// end.
+    fn recall(&mut self, direction: Direction) -> bool {
+        let Shown::Thread(conversation) = &self.shown else { return false };
+        let conversation = conversation.borrow();
+        let thread = conversation.thread();
+        let position = self.recalled.as_ref().filter(|(id, _)| *id == thread.id).map(|(_, position)| position);
+        let current = self.message.text();
+        if conversation.questions_ask() || (position.is_none() && !current.is_empty()) || !self.at_edge(direction) {
+            return false;
+        }
+        let Some(step) = recall::step(direction, &recall::entries(thread), position, &current) else { return false };
+        let id = thread.id;
+        drop(conversation);
+        self.recalled = step.position.map(|position| (id, position));
+        self.message.set_text(step.prompt);
+        true
+    }
+
+    /// Whether the message box's cursor is on its first row, going back, or its last, going forward, as the box wraps
+    /// its text, with nothing selected; an empty box is on both.
+    fn at_edge(&self, direction: Direction) -> bool {
+        let text = self.message.text();
+        if text.is_empty() {
+            return true;
+        }
+        let view = self.message.view();
+        let offset = |query| view.position(query).ok().map(|position| position.offset);
+        let row = self.message.cursor().0;
+        let on_edge = match direction {
+            Direction::Back => row == 0 && offset(EditorQuery::VisualLineStart) == Some(0),
+            Direction::Forward => {
+                let last = u32::try_from(text.split('\n').count() - 1).unwrap_or(u32::MAX);
+                row == last && offset(EditorQuery::VisualLineEnd) == offset(EditorQuery::EndOfLine)
+            }
+        };
+        on_edge && view.selection().ok().flatten().is_none_or(|(start, end)| start == end)
     }
 
     /// Shows where the thread stands in the bar, and in the terminal's while it shows, or the link while it is down,
@@ -746,7 +802,7 @@ impl Screen {
             conversation.borrow_mut().set_typed(app, self.message.text());
         }
         let width = usize::from(app.size().0);
-        let (title, folder, branch, agent, state, (running, delegates)) = match &self.shown {
+        let (title, folder, branch, agent, state, (running, delegates), (scrolls, away)) = match &self.shown {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
@@ -754,12 +810,13 @@ impl Screen {
                 let (folder, agent) = (thread.folder.clone(), thread.agent.clone());
                 let (title, branch) = (self.titled(thread), branch_shown(app, thread.head.as_ref(), thread.worktree));
                 let stops = (conversation.interrupts(), conversation.delegates());
-                (title, folder, branch, agent, state, stops)
+                let scrolled = (conversation.scrolls(), conversation.away_from_end());
+                (title, folder, branch, agent, state, stops, scrolled)
             }
             Shown::New(New { agent, folder, stage, .. }) => {
                 let state = if matches!(stage, Stage::Starting(_)) { "starting" } else { "idle" };
                 let agent = agent.as_ref().or(self.first_agent.as_ref()).cloned().unwrap_or_default();
-                (String::new(), folder.clone(), String::new(), agent, state, (false, false))
+                (String::new(), folder.clone(), String::new(), agent, state, (false, false), (false, false))
             }
         };
         let terminal = matches!(&self.shown, Shown::Thread(conversation) if conversation.borrow().thread().terminal);
@@ -797,6 +854,7 @@ impl Screen {
             Some("ctrl+t threads"),
             (!self.kept.is_empty()).then_some("ctrl+r kept"),
             (reachable && !naming).then_some("enter send"),
+            away.then_some("ctrl+end latest"),
             views.then_some("ctrl+o changes"),
             (views && self.has_agents()).then_some("ctrl+a agents"),
             (reachable && !self.starting() && self.selection().is_some()).then_some("ctrl+p settings"),
@@ -806,6 +864,7 @@ impl Screen {
             Some("ctrl+c quit"),
             views.then_some("ctrl+] terminal"),
             (!naming).then_some("shift+enter new line"),
+            scrolls.then_some("pgup pgdn scroll"),
         ];
         let hints: Vec<&str> = hints.into_iter().flatten().collect();
         // The border's two corners, and a stretch of it on each side of the title.
@@ -1802,6 +1861,34 @@ mod tests {
 
         assert_eq!(unnamed(&sent.borrow()), [message(THREAD, "What is two plus two?")]);
         assert!(!app.render().text().contains("What is two plus two?"));
+    }
+
+    /// Up puts the prompts the user sent back in the box, newest first, and Down goes forward again, past the newest
+    /// to an empty box, as T3 Code's composer does; but Up never takes the place of what the user is typing.
+    #[test]
+    fn up_recalls_the_prompts_sent_newest_first_and_never_replaces_what_is_typed() {
+        let mut thread = earlier();
+        thread.apply(&ThreadEvent::MessageWaiting {
+            item: ItemId(2),
+            text: "Second".to_owned(),
+            send_id: None,
+            selection: None,
+        });
+        thread.apply(&ThreadEvent::TurnStarted { message: ItemId(2) });
+        let (app, sent) = showing(80, 20, thread);
+
+        for key in ["up", "up", "down", "enter"] {
+            app.press(key);
+        }
+        app.type_text("A draft");
+        for key in ["up", "enter", "up", "down"] {
+            app.press(key);
+        }
+        app.type_text("Fresh");
+        app.press("enter");
+
+        let texts = ["Second", "A draft", "Fresh"];
+        assert_eq!(unnamed(&sent.borrow()), texts.map(|text| message(THREAD, text)));
     }
 
     /// The bar follows where Git says the thread's folder stands, as the daemon tells it: a branch, a commit off every

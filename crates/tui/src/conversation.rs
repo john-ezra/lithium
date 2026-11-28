@@ -14,7 +14,7 @@ use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
 use opentui::widget::MarkdownColors;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
@@ -29,6 +29,10 @@ pub enum Key {
     /// Taken, asking the daemon for this.
     Sends(ClientMessage),
 }
+
+/// Said by the conversation shown when it comes to be scrolled away from its end, or back to it, or to be longer than
+/// its rows, or no longer, which the keys line follows.
+pub struct Scrolled;
 
 /// A thread's conversation, and the widgets that show it.
 pub struct Conversation {
@@ -117,6 +121,16 @@ impl Conversation {
         });
         conversation.borrow_mut().draw_afresh(app);
         scroll.scroll_to_bottom();
+        // The keys line names the keys that scroll, and the one back to the end, only while they would move it.
+        let (me, proxy, told) = (Rc::downgrade(&conversation), app.proxy(), Cell::new((false, false)));
+        scroll.on_scroll(move |_, _| {
+            let Some(conversation) = me.upgrade() else { return };
+            let Ok(conversation) = conversation.try_borrow() else { return };
+            let now = (conversation.away_from_end(), conversation.scrolls());
+            if told.replace(now) != now {
+                let _ = proxy.send(Scrolled);
+            }
+        });
         conversation
     }
 
@@ -595,6 +609,9 @@ impl Conversation {
     /// Acts on `key` before the message box sees it, and says what it did. The keys that answer what asks are never
     /// text, so the message box keeps every other key.
     pub fn key(&mut self, app: &App, key: &KeyEvent) -> Key {
+        if self.scroll_key(key) {
+            return Key::Taken;
+        }
         if key.matches("escape") && self.reachable && self.delegates() {
             return Key::Sends(ClientMessage::Stop { thread: self.thread.id });
         }
@@ -682,6 +699,44 @@ impl Conversation {
             return Key::Taken;
         };
         Key::Sends(ClientMessage::Reply { thread: asking.thread, item: asking.item, question: at, reply })
+    }
+
+    /// Scrolls the conversation as `key` asks, if it is a key that scrolls it and the conversation has rows on screen,
+    /// and says whether it did: page up and page down by its rows but two, as T3 Code pages by its height but a margin
+    /// that keeps a line of what was there in sight; alt+up and alt+down by a row; and ctrl+home and ctrl+end to its
+    /// start and its end, where it follows the conversation again as it grows. None of them is the message box's.
+    fn scroll_key(&self, key: &KeyEvent) -> bool {
+        let rows = f64::from(self.given.conversation);
+        if rows == 0.0 {
+            return false;
+        }
+        let page = (rows - 2.0).max(1.0);
+        match () {
+            () if key.matches("pageup") => drop(self.scroll.scroll_by(0.0, -page)),
+            () if key.matches("pagedown") => drop(self.scroll.scroll_by(0.0, page)),
+            () if key.matches("alt+up") => drop(self.scroll.scroll_by(0.0, -1.0)),
+            () if key.matches("alt+down") => drop(self.scroll.scroll_by(0.0, 1.0)),
+            () if key.matches("ctrl+home") => drop(self.scroll.scroll_to(0.0, 0.0)),
+            () if key.matches("ctrl+end") => drop(self.scroll.scroll_to_bottom()),
+            () => return false,
+        }
+        true
+    }
+
+    /// Whether questions ask in the panel, which the message box may then reply to in the user's own words.
+    pub fn questions_ask(&self) -> bool {
+        matches!(self.asking.as_ref().map(|asking| &asking.answering), Some(Answering::Question(_)))
+    }
+
+    /// Whether the conversation is scrolled away from its end, as of the last frame, which ctrl+end goes back to.
+    pub fn away_from_end(&self) -> bool {
+        let below = (self.scroll.content_view().rect().height - self.scroll.rect().height).max(0.0).floor();
+        self.given.conversation > 0 && self.scroll.scroll_position().1 < f64::from(below)
+    }
+
+    /// Whether the conversation is longer than the rows it has, so that the keys that scroll it move it.
+    pub fn scrolls(&self) -> bool {
+        self.given.conversation > 0 && self.scroll.content_view().rect().height > self.scroll.rect().height
     }
 
     /// What the user can interrupt the turn that runs by, if the daemon can be reached: the item that opened it, or,

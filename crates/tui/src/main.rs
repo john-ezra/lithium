@@ -9,6 +9,7 @@ mod link;
 mod list;
 mod machines;
 mod page;
+mod recall;
 #[cfg(test)]
 mod reconnecting;
 mod screen;
