@@ -193,6 +193,16 @@ impl Git {
         files: Option<&[String]>,
     ) -> Result<Option<String>, String> {
         let specs = files.map(pathspecs);
+        if specs.is_none() {
+            // Staging everything marks each unmerged file resolved, conflict markers and all.
+            let conflicted = self.unresolved_conflicts(folder).await?;
+            if !conflicted.is_empty() {
+                let conflicted = conflicted.join(", ");
+                return Err(format!(
+                    "Cannot commit with unresolved merge conflicts in {conflicted}. Resolve them, then commit."
+                ));
+            }
+        }
         let mut adding = vec!["add", "-A", "--"];
         match &specs {
             Some(specs) => adding.extend(specs.iter().map(String::as_str)),
@@ -221,6 +231,58 @@ impl Git {
         ran(committed).succeeded("Git would not commit")?;
         let head = self.run(folder, Purpose::Read, PRINTED, ["rev-parse", "HEAD"]).await?;
         Ok(Some(head.succeeded("Git cannot say which commit it made")?.value().to_owned()))
+    }
+
+    /// The unmerged files that still hold a merge's conflict markers, as T3 Code tells them: those in which Git reports
+    /// both an opening and a closing marker, since a lone `=======` may be the file's own, as a heading's underline.
+    async fn unresolved_conflicts(&self, folder: &Path) -> Result<Vec<String>, String> {
+        let unmerged = ["-c", "diff.relative=false", "diff", "--name-only", "--diff-filter=U", "-z"];
+        let unmerged = self.run(folder, Purpose::Draft, STATUS_PRINTED, unmerged).await?;
+        let unmerged = unmerged.succeeded("Git cannot list the unmerged files")?.stdout;
+        let unmerged: Vec<String> = unmerged.split('\0').filter(|file| !file.is_empty()).map(str::to_owned).collect();
+        if unmerged.is_empty() {
+            return Ok(Vec::new());
+        }
+        let specs = pathspecs(&unmerged);
+        let checking = ["-c", "diff.relative=false", "diff", "--check", "--no-color", "--"];
+        let checking = checking.into_iter().chain(specs.iter().map(String::as_str));
+        let reports = ran(self.output(folder, Purpose::Draft, STATUS_PRINTED, checking).await?).stdout;
+        let mut conflicted = Vec::new();
+        let mut empty_tree = None;
+        for (file, spec) in unmerged.iter().zip(&specs) {
+            let marked: Vec<usize> = reports
+                .lines()
+                .filter_map(|report| report.strip_prefix(file.as_str())?.strip_prefix(':'))
+                .filter_map(|report| report.strip_suffix(": leftover conflict marker")?.parse::<usize>().ok())
+                .filter_map(|line| line.checked_sub(1))
+                .collect();
+            if marked.is_empty() {
+                continue;
+            }
+            if empty_tree.is_none() {
+                let hashed = self.run(folder, Purpose::Read, PRINTED, ["hash-object", "-t", "tree", "/dev/null"]);
+                empty_tree = Some(hashed.await?.succeeded("Git cannot name the empty tree")?.value().to_owned());
+            }
+            let empty_tree = empty_tree.as_deref().unwrap_or_default();
+            // Git numbers the lines it reports as its filters give them, which a diff of the file from nothing prints;
+            // it is read in full, as T3 Code reads it, so that a large resolved file can still be committed.
+            let whole = ["-c", "diff.relative=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--text"];
+            let whole = whole.into_iter().chain([empty_tree, "--", spec]);
+            let whole = self.run(folder, Purpose::Draft, usize::MAX, whole).await?;
+            let whole = whole.succeeded("Git cannot read a conflicted file")?.stdout;
+            let lines: Vec<&str> = whole
+                .lines()
+                .skip_while(|line| !line.starts_with("@@"))
+                .skip(1)
+                .filter_map(|line| line.strip_prefix('+'))
+                .collect();
+            let reported =
+                |marker: char| marked.iter().any(|&line| lines.get(line).is_some_and(|line| line.starts_with(marker)));
+            if reported('<') && reported('>') {
+                conflicted.push(file.clone());
+            }
+        }
+        Ok(conflicted)
     }
 
     /// Every local branch's name.
@@ -488,5 +550,49 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{git, isolated};
+    use super::*;
+    use crate::store::tests::TestDirectory;
+
+    /// Committing everything in the middle of a merge whose conflicts are unresolved records nothing and leaves the
+    /// conflicts as they were, where staging the files would take their markers as the resolution.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn committing_everything_refuses_a_merge_whose_conflicts_still_hold_their_markers() {
+        let directory = TestDirectory::new();
+        let folder = directory.beside("merging");
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = std::fs::canonicalize(folder).unwrap();
+        git(&folder, &["init", "--quiet", "--initial-branch=main"]);
+        git(&folder, &["config", "user.name", "Test"]);
+        git(&folder, &["config", "user.email", "test@example.com"]);
+        std::fs::write(folder.join("notes.txt"), "First\n").unwrap();
+        git(&folder, &["add", "notes.txt"]);
+        git(&folder, &["commit", "--quiet", "-m", "First"]);
+        git(&folder, &["switch", "--quiet", "-c", "other"]);
+        std::fs::write(folder.join("notes.txt"), "Theirs\n").unwrap();
+        git(&folder, &["commit", "--quiet", "-am", "Theirs"]);
+        git(&folder, &["switch", "--quiet", "main"]);
+        std::fs::write(folder.join("notes.txt"), "Ours\n").unwrap();
+        git(&folder, &["commit", "--quiet", "-am", "Ours"]);
+        let merging = std::process::Command::new("git")
+            .current_dir(&folder)
+            .args(["merge", "--quiet", "other"])
+            .env_clear()
+            .envs(isolated())
+            .output()
+            .unwrap();
+        assert!(!merging.status.success(), "the merge had no conflict");
+        let before = git(&folder, &["rev-parse", "HEAD"]);
+
+        let committed = Git::with_settings("/dev/null").commit_changes(&folder, "Merge", "", None).await;
+
+        assert!(committed.is_err(), "{committed:?}");
+        assert_eq!(git(&folder, &["rev-parse", "HEAD"]), before);
+        assert_eq!(git(&folder, &["diff", "--name-only", "--diff-filter=U"]), "notes.txt");
     }
 }
