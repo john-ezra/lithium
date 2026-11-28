@@ -95,7 +95,7 @@ pub mod tools;
 pub use attachment::{Attachment, ContentHash};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 pub use frame::{DecodeError, decode, encode, written};
-pub use local::{LocalUser, local_socket_path};
+pub use local::{LONGEST_SOCKET_PATH, LocalUser, local_socket_path, temporary_path_for_sockets};
 pub use log::log_panics_by_place_only;
 pub use send_id::SendId;
 pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalSession, TerminalSize};

@@ -552,6 +552,9 @@ dependencies = [
 [[package]]
 name = "nullcode-testing"
 version = "0.1.0"
+dependencies = [
+ "nullcode-protocol",
+]
 
 [[package]]
 name = "nullcoded"

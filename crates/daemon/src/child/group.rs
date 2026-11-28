@@ -6,6 +6,13 @@
 //! A group is signalled only while its leader, the adapter, is unreaped. Until then no other group can be given the
 //! group's id, so a signal cannot reach a stranger's processes, however long the group has been empty.
 //!
+//! A group has ended only once its ending is over and its leader is reaped, which whoever holds the leader does as
+//! it stops letting the group be signalled. A group goes into the table only with what takes it out again, the
+//! program [`Started`], and is found there by an entry of its own, never by its leader's id, which the system may give
+//! another once the leader is reaped. An exited leader not yet reaped is still there to anything that looks,
+//! as `kill` with no signal looks, and its group with it, so that a program started beside it could take the last
+//! one for one still running.
+//!
 //! Every adapter is started here, so that a thread has one at a time, the next started only once the group of the
 //! last has ended, and none is started once its provider is stopping.
 //!
@@ -28,7 +35,7 @@ use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -71,7 +78,7 @@ pub(crate) struct Groups(Arc<Shared>);
 
 struct Shared {
     state: Mutex<State>,
-    /// Woken as a group ends.
+    /// Woken as a group's ending is over, and as it ends.
     ended: Notify,
     /// How long a group's processes have to end once asked: [`ASKED_TO_END`], or a test's own.
     asked_to_end: Duration,
@@ -85,16 +92,35 @@ impl Default for Shared {
 
 #[derive(Default)]
 struct State {
-    /// The groups whose leaders are unreaped, which alone may be signalled, by their leaders' ids.
-    groups: HashMap<Pid, Group>,
+    /// The groups whose leaders are unreaped, which alone may be signalled, each by its entry.
+    groups: HashMap<Entry, Group>,
+    /// The number the next group's entry is given.
+    entered: u64,
     /// Whether the provider is stopping, after which no adapter starts.
     stopping: bool,
-    /// The threads a group of whose was taken as ended without being known to be empty, as when a process in it
-    /// outlived being killed, until ending the thread's groups says so.
+    /// The threads a group of whose had its ending taken as over without being known to be empty, as when a process
+    /// in it outlived being killed, until ending the thread's groups says so.
     outlived: HashSet<ThreadId>,
 }
 
+impl State {
+    /// Puts `group` in the table, under an entry of its own.
+    fn insert(&mut self, group: Group) -> Entry {
+        let entry = Entry(self.entered);
+        self.entered += 1;
+        self.groups.insert(entry, group);
+        entry
+    }
+}
+
+/// A group's place in the table, given to no other group, as its leader's id may be once it is reaped: whoever waits
+/// for a group, ends it, or signals it, finds it by its entry, so that none of them can take a later group for it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Entry(u64);
+
 struct Group {
+    /// Its leader, by the id the system gave it.
+    leader: Pid,
     /// The thread the adapter answers, or whose terminal the shell runs in, or none for a program of no thread's.
     thread: Option<ThreadId>,
     /// The program as the log names it, such as "Claude's adapter".
@@ -128,9 +154,9 @@ enum Stage {
     Running,
     /// Its processes have been asked to end, and are being given time to, or are being killed.
     Ending,
-    /// Nothing is left in it but its leader, waiting to be reaped, if it was `emptied`; or else what outlived being
-    /// killed, or what could not be told to have ended.
-    Ended {
+    /// Its ending is over: nothing is left in it but its leader, for whoever holds it to reap, if it was `emptied`; or
+    /// else what outlived being killed, or what could not be told to have ended.
+    Over {
         emptied: bool,
     },
 }
@@ -148,14 +174,14 @@ impl Groups {
     }
 
     /// Starts `command` as the adapter of `thread`, named in the log as `named`, the leader of a process group of
-    /// its own, once the group of every adapter the thread has had has ended, ending any that has not. It fails once
-    /// the provider is stopping.
+    /// its own, once the group of every adapter the thread has had has ended, its leader reaped, ending any that has
+    /// not. It fails once the provider is stopping.
     pub(crate) async fn start(
         &self,
         thread: ThreadId,
         named: &'static str,
         command: &mut Command,
-    ) -> io::Result<Child> {
+    ) -> io::Result<Started> {
         loop {
             let left: Vec<_> = {
                 let mut state = self.lock();
@@ -165,20 +191,16 @@ impl Groups {
                 let left: Vec<_> = state
                     .groups
                     .iter()
-                    .filter(|(_, group)| group.thread == Some(thread) && !matches!(group.stage, Stage::Ended { .. }))
-                    .map(|(&leader, _)| leader)
+                    .filter(|(_, group)| group.thread == Some(thread))
+                    .map(|(&entry, _)| entry)
                     .collect();
                 if left.is_empty() {
-                    let child = command.process_group(0).kill_on_drop(true).spawn()?;
-                    let leader = Pid::of(&child).expect("a process just started is unreaped");
-                    let group = Group { thread: Some(thread), named, stage: Stage::Running, ends: Ends::Group };
-                    state.groups.insert(leader, group);
-                    return Ok(child);
+                    return self.spawned(&mut state, command.process_group(0), Some(thread), named, Ends::Group);
                 }
                 left
             };
-            for leader in left {
-                self.end(leader).await;
+            for entry in left {
+                self.end(entry).await;
             }
         }
     }
@@ -186,7 +208,7 @@ impl Groups {
     /// Starts `command`, named in the log as `named`, as the leader of a session of its own, and so of a process
     /// group of its own and with no controlling terminal, for no thread, beside any number of others. It fails once
     /// this is stopping.
-    pub(crate) fn start_session(&self, named: &'static str, command: &mut Command) -> io::Result<Child> {
+    pub(crate) fn start_session(&self, named: &'static str, command: &mut Command) -> io::Result<Started> {
         let mut state = self.lock();
         if state.stopping {
             return Err(io::Error::other("the daemon is stopping"));
@@ -195,10 +217,7 @@ impl Groups {
         unsafe {
             command.pre_exec(|| if libc::setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) });
         }
-        let child = command.kill_on_drop(true).spawn()?;
-        let leader = Pid::of(&child).expect("a process just started is unreaped");
-        state.groups.insert(leader, Group { thread: None, named, stage: Stage::Running, ends: Ends::Group });
-        Ok(child)
+        self.spawned(&mut state, command, None, named, Ends::Group)
     }
 
     /// Starts `command`, named in the log as `named`, as the leader of a session of its own whose controlling
@@ -209,7 +228,7 @@ impl Groups {
         thread: ThreadId,
         named: &'static str,
         command: &mut Command,
-    ) -> io::Result<Child> {
+    ) -> io::Result<Started> {
         let mut state = self.lock();
         if state.stopping {
             return Err(io::Error::other("the daemon is stopping"));
@@ -227,34 +246,53 @@ impl Groups {
                 Ok(())
             });
         }
-        let child = command.kill_on_drop(true).spawn()?;
-        let leader = Pid::of(&child).expect("a process just started is unreaped");
-        state.groups.insert(leader, Group { thread: Some(thread), named, stage: Stage::Running, ends: Ends::Session });
-        Ok(child)
+        self.spawned(&mut state, command, Some(thread), named, Ends::Session)
     }
 
-    /// Sends `signal` to every process that ending the processes of `leader` reaches, as its group's `ends` says, if
-    /// the leader is unreaped: its group, and of a session, each other group found in it. The session is scanned with
-    /// the table let go, so that a slow scan holds up no other start or end.
-    fn signal(&self, leader: Pid, signal: libc::c_int) {
-        let ends = {
+    /// Spawns `command` and puts its group in `state`, the table, as `thread`'s, named `named`, ended as `ends` says,
+    /// in the one step that makes what takes it out again.
+    fn spawned(
+        &self,
+        state: &mut State,
+        command: &mut Command,
+        thread: Option<ThreadId>,
+        named: &'static str,
+        ends: Ends,
+    ) -> io::Result<Started> {
+        let child = command.kill_on_drop(true).spawn()?;
+        let leader = Pid::of(&child).expect("a process just started is unreaped");
+        let entry = state.insert(Group { leader, thread, named, stage: Stage::Running, ends });
+        Ok(Started { groups: self.clone(), entry, leader, child: Some(child) })
+    }
+
+    /// Sends `signal` to every process that ending the processes of the group at `entry` reaches, as its `ends` says,
+    /// if it is in the table: its group, and of a session, each other group found in it, and says whether it was. The
+    /// session is scanned with the table let go, so that a slow scan holds up no other start or end.
+    fn signal(&self, entry: Entry, signal: libc::c_int) -> bool {
+        let (leader, ends) = {
             let state = self.lock();
-            let Some(group) = state.groups.get(&leader) else { return };
+            let Some(group) = state.groups.get(&entry) else { return false };
             // While the lock is held the leader is unreaped, so no other group can have been given its id.
-            leader.signal_group(signal);
-            group.ends
+            group.leader.signal_group(signal);
+            (group.leader, group.ends)
         };
         if ends == Ends::Session
             && let Some(scan) = members(leader, ends)
         {
             let state = self.lock();
-            if state.groups.contains_key(&leader) {
+            if state.groups.contains_key(&entry) {
                 // Each group was read from a process in the session just now. A group's id is not given to another
                 // while a process is in it, and once it empties is given again only when the system's process ids
                 // come round to it, which they take long to.
                 scan.groups_besides(leader).into_iter().for_each(|group| group.signal_group(signal));
             }
         }
+        true
+    }
+
+    /// Whether the group at `entry` is in the table, and so its leader unreaped and its id its own.
+    fn holds(&self, entry: Entry) -> bool {
+        self.lock().groups.contains_key(&entry)
     }
 
     /// Whether the processes of `leader` have ended, as `ends` reaches them: the leader has exited and nothing else
@@ -263,90 +301,99 @@ impl Groups {
         exited(leader.0) && others_in(leader, ends) == Some(false)
     }
 
-    fn ends(&self, leader: Pid) -> Ends {
-        self.lock().groups.get(&leader).map_or(Ends::Group, |group| group.ends)
+    /// Ends the group at `entry`, and returns once it has ended, its leader reaped by whoever holds it. A group is
+    /// asked once: the first to end it starts its ending, and everyone, the first too, waits for that, which goes on
+    /// in a task of its own however many stop waiting.
+    async fn end(&self, entry: Entry) {
+        self.begin_ending(entry);
+        self.until(|state| !state.groups.contains_key(&entry)).await;
     }
 
-    /// Ends the group of `leader`, and returns once it has ended. A group is asked once: the first to end it starts
-    /// its ending, and everyone, the first too, waits for that, which goes on in a task of its own however many stop
-    /// waiting. It does not reap the leader.
-    pub(crate) async fn end(&self, leader: Pid) {
-        loop {
-            let ended = self.0.ended.notified();
-            let first = {
-                let mut state = self.lock();
-                let Some(group) = state.groups.get_mut(&leader) else {
-                    return;
-                };
-                match group.stage {
-                    Stage::Running => {
-                        group.stage = Stage::Ending;
-                        Some(group.named)
-                    }
-                    Stage::Ending => None,
-                    Stage::Ended { .. } => return,
+    /// Starts the ending of the group at `entry`, unless it has begun.
+    fn begin_ending(&self, entry: Entry) {
+        let ending = {
+            let mut state = self.lock();
+            match state.groups.get_mut(&entry) {
+                Some(group) if group.stage == Stage::Running => {
+                    group.stage = Stage::Ending;
+                    let (leader, ends, named) = (group.leader, group.ends, group.named);
+                    Ending { groups: self.clone(), entry, leader, ends, named }
                 }
-            };
-            // Spawned with the lock released: a runtime shutting down can drop the task as it is spawned, and the
-            // ending, dropped, takes the lock to end the group at once.
-            if let Some(named) = first {
-                tokio::spawn(Ending { groups: self.clone(), leader, named }.run());
+                _ => return,
             }
-            ended.await;
-        }
+        };
+        // Spawned with the lock released: a runtime shutting down can drop the task as it is spawned, and the ending,
+        // dropped, takes the lock to end the group at once.
+        tokio::spawn(ending.run());
     }
 
-    /// Returns once the group of `leader` has ended, or been given up on, by whoever ended it.
-    async fn ended_by_anyone(&self, leader: Pid) {
+    /// Returns once the ending of the group at `entry` is over, the group emptied or given up on, by whoever ended
+    /// it, or once the group has ended.
+    async fn until_over(&self, entry: Entry) {
+        self.until(|state| state.groups.get(&entry).is_none_or(|group| matches!(group.stage, Stage::Over { .. })))
+            .await;
+    }
+
+    /// Returns once `done` holds of the groups, as it is asked again each time a group's ending is over or it ends.
+    async fn until(&self, done: impl Fn(&State) -> bool) {
         loop {
-            let ended = self.0.ended.notified();
-            if self.lock().groups.get(&leader).is_none_or(|group| matches!(group.stage, Stage::Ended { .. })) {
+            let changed = self.0.ended.notified();
+            if done(&self.lock()) {
                 return;
             }
-            ended.await;
+            changed.await;
         }
     }
 
     /// Ends the group of every program `thread` has had here, each adapter or terminal's shell, and returns once each
     /// has ended, with whether every group the thread has had is known to have been left empty.
     pub(crate) async fn end_all_of(&self, thread: ThreadId) -> bool {
-        let leaders: Vec<_> = self
+        let entries: Vec<_> = self
             .lock()
             .groups
             .iter()
             .filter(|(_, group)| group.thread == Some(thread))
-            .map(|(&leader, _)| leader)
+            .map(|(&entry, _)| entry)
             .collect();
-        for leader in leaders {
-            self.end(leader).await;
+        for entry in entries {
+            self.end(entry).await;
         }
         !self.lock().outlived.remove(&thread)
     }
 
-    /// Takes the group of `leader` as ended, `emptied` or not, and wakes whoever waits for it.
-    fn ended(&self, leader: Pid, emptied: bool) {
-        {
+    /// Takes the ending of the group at `entry` as over, `emptied` or not, if it is in the table, wakes whoever waits
+    /// for it, and says whether it was.
+    fn ending_over(&self, entry: Entry, emptied: bool) -> bool {
+        let held = {
             let mut state = self.lock();
             let State { groups, outlived, .. } = &mut *state;
-            if let Some(group) = groups.get_mut(&leader) {
-                group.stage = Stage::Ended { emptied };
+            if let Some(group) = groups.get_mut(&entry) {
+                group.stage = Stage::Over { emptied };
                 if let (false, Some(thread)) = (emptied, group.thread) {
                     outlived.insert(thread);
                 }
+                true
+            } else {
+                false
             }
-        }
+        };
         self.0.ended.notify_waiters();
+        held
     }
 
-    /// Ends the group of `leader` at once, if it has not ended, killing what is left in it until nothing is,
+    /// Ends the group at `entry` at once, if its ending is not over, killing what is left in it until nothing is,
     /// without waiting on the runtime, for when no task can be run.
-    fn end_now(&self, leader: Pid) {
-        if self.lock().groups.get(&leader).is_none_or(|group| matches!(group.stage, Stage::Ended { .. })) {
-            return;
-        }
-        let (killing, ends) = (std::time::Instant::now() + KILLED_WITHIN, self.ends(leader));
+    fn end_now(&self, entry: Entry) {
+        let ending = self.lock().groups.get(&entry).and_then(|group| match group.stage {
+            Stage::Over { .. } => None,
+            Stage::Running | Stage::Ending => Some((group.leader, group.ends)),
+        });
+        let Some((leader, ends)) = ending else { return };
+        let killing = std::time::Instant::now() + KILLED_WITHIN;
         let emptied = loop {
-            self.signal(leader, libc::SIGKILL);
+            if !self.signal(entry, libc::SIGKILL) {
+                return;
+            }
             if Self::emptied(leader, ends) {
                 break true;
             }
@@ -355,27 +402,93 @@ impl Groups {
             }
             std::thread::sleep(Duration::from_millis(1));
         };
-        self.ended(leader, emptied);
+        self.ending_over(entry, emptied);
     }
 
-    /// Holds `child`, an adapter this started, until `asked` is ready, the adapter exits, or anyone else has ended its
-    /// group, as the provider's stopping does, then ends its group and reaps it, returning how it exited. Dropped
-    /// first, as when the runtime shuts down, it ends the group at once.
-    pub(crate) async fn end_when(self, child: Child, asked: impl Future) -> io::Result<ExitStatus> {
-        self.held(child, asked).await.0
+    /// Takes the group at `entry`, whose ending is over, out of the table, reaping `child`, its leader, if it has
+    /// exited, and wakes whoever waits for the group to have ended. Returns how the leader exited, and whether its
+    /// group, or its session, is known to have been left empty.
+    fn reap(&self, entry: Entry, child: &mut Child) -> (io::Result<ExitStatus>, bool) {
+        let (status, removed) = {
+            let mut state = self.lock();
+            // Reaped under the lock that takes the group out, so that no one finds the group ended with its leader
+            // still there, and no one signals the group once the system may give its id to another. Unreaped, as
+            // one that outlived being killed is, the leader is left to the runtime to reap, if it ever exits.
+            let status =
+                child.try_wait().and_then(|status| status.ok_or_else(|| io::Error::other("it outlived being killed")));
+            (status, state.groups.remove(&entry))
+        };
+        self.0.ended.notify_waiters();
+        (status, matches!(removed, Some(Group { stage: Stage::Over { emptied: true }, .. })))
     }
 
-    /// Holds `child`, a terminal's shell this started, as [`end_when`](Self::end_when) does, and returns whether every
-    /// process in its session is known to have ended.
-    pub(crate) async fn session_ended_when(self, child: Child, asked: impl Future) -> bool {
-        self.held(child, asked).await.1
+    /// Kills every process in the group of every adapter not yet reaped, at once, for a daemon that cannot wait any
+    /// longer.
+    pub(crate) fn kill_all(&self) {
+        let entries: Vec<_> = self.lock().groups.keys().copied().collect();
+        for entry in entries {
+            self.signal(entry, libc::SIGKILL);
+        }
     }
 
-    /// Holds `child` as [`end_when`](Self::end_when) says, and returns how it exited and whether its group, or its
-    /// session, is known to have been left empty.
-    async fn held(self, child: Child, asked: impl Future) -> (io::Result<ExitStatus>, bool) {
-        let leader = Pid::of(&child).expect("a program this started is reaped only here");
-        let mut reaping = Reaping { groups: self, leader, child: Some(child) };
+    /// Starts no more adapters, and ends the group of every adapter not yet reaped, so that nothing an adapter
+    /// started outlives the daemon. It returns once every group has ended, which each ending bounds.
+    pub(crate) async fn stop(&self) {
+        let entries: Vec<_> = {
+            let mut state = self.lock();
+            state.stopping = true;
+            state.groups.keys().copied().collect()
+        };
+        let mut ending = tokio::task::JoinSet::new();
+        for entry in entries {
+            let groups = self.clone();
+            ending.spawn(async move { groups.end(entry).await });
+        }
+        ending.join_all().await;
+    }
+}
+
+/// A program started here, the leader of a group in the table, which owns taking that group out again. Held to its
+/// end, as [`end_when`](Self::end_when) holds it, it is reaped as its group ends; dropped first, as when the task
+/// meant to hold it is cancelled before it runs, it has its group ended at once, and is reaped then. Since the group
+/// goes into the table only as this is made, no group is ever in it without something to take it out.
+pub(crate) struct Started {
+    groups: Groups,
+    entry: Entry,
+    leader: Pid,
+    /// The program, until it is reaped or let go.
+    child: Option<Child>,
+}
+
+impl Started {
+    /// The id the system gave the program, which is its group's.
+    pub(crate) fn pid(&self) -> libc::pid_t {
+        self.leader.0
+    }
+
+    /// The daemon's ends of the program's standard input, output, and error, each that was piped, given once.
+    pub(crate) fn pipes(&mut self) -> (Option<ChildStdin>, Option<ChildStdout>, Option<ChildStderr>) {
+        let child = self.child.as_mut().expect("a program is held until it is reaped");
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    }
+
+    /// Holds the program, an adapter, until `asked` is ready, it exits, or anyone else has ended its group, as the
+    /// provider's stopping does, then ends its group and reaps it, returning how it exited. Dropped first, as when
+    /// the runtime shuts down, it ends the group at once.
+    pub(crate) async fn end_when(self, asked: impl Future) -> io::Result<ExitStatus> {
+        self.held(asked).await.0
+    }
+
+    /// Holds the program, a terminal's shell, as [`end_when`](Self::end_when) does, and returns whether every process
+    /// in its session is known to have ended.
+    pub(crate) async fn session_ended_when(self, asked: impl Future) -> bool {
+        self.held(asked).await.1
+    }
+
+    /// Holds the program as [`end_when`](Self::end_when) says, and returns how it exited and whether its group, or
+    /// its session, is known to have been left empty.
+    async fn held(mut self, asked: impl Future) -> (io::Result<ExitStatus>, bool) {
+        let leader = self.leader;
         let exits = async {
             // Without the signal, only asking ends the group.
             let Ok(mut exits) = signal(SignalKind::child()) else { return std::future::pending().await };
@@ -388,27 +501,21 @@ impl Groups {
         tokio::select! {
             _ = asked => {}
             () = exits => {}
-            // Ended, maybe given up on with the adapter still running, which would then never exit.
-            () = reaping.groups.ended_by_anyone(leader) => {}
+            // Its ending over, maybe given up on with the adapter still running, which would then never exit.
+            () = self.groups.until_over(self.entry) => {}
         }
-        reaping.groups.end(leader).await;
-        let mut child = reaping.child.take().expect("a program this started is reaped once");
-        let removed = reaping.groups.lock().groups.remove(&leader);
-        let emptied = matches!(removed, Some(Group { stage: Stage::Ended { emptied: true }, .. }));
-        if exited(leader.0) {
-            (child.wait().await, emptied)
-        } else {
-            // Waiting for it would never end. Unreaped, it is reaped by the runtime, if it ever exits.
-            (Err(io::Error::other("it outlived being killed")), emptied)
-        }
+        self.groups.begin_ending(self.entry);
+        self.groups.until_over(self.entry).await;
+        let mut child = self.child.take().expect("a program this started is reaped once");
+        self.groups.reap(self.entry, &mut child)
     }
 
-    /// Holds `child`, a program this started with its stdout and stderr piped, as [`end_when`](Self::end_when) does,
-    /// until `asked` is ready or it has printed more than is `kept`, reading what it writes meanwhile, and returns how
-    /// it exited and what is kept of what its group wrote once that ending has returned, whether the group was left
+    /// Holds the program, started with its stdout and stderr piped, as [`end_when`](Self::end_when) does, until
+    /// `asked` is ready or it has printed more than is `kept`, reading what it writes meanwhile, and returns how it
+    /// exited and what is kept of what its group wrote once that ending has returned, whether the group was left
     /// empty or given up on, without waiting for its pipes to close.
-    pub(crate) async fn output_when(self, mut child: Child, asked: impl Future, kept: Kept) -> io::Result<Written> {
-        let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+    pub(crate) async fn output_when(mut self, asked: impl Future, kept: Kept) -> io::Result<Written> {
+        let (_input, Some(mut stdout), Some(mut stderr)) = self.pipes() else {
             unreachable!("both were asked to be piped");
         };
         let full = Notify::new();
@@ -419,35 +526,20 @@ impl Groups {
             }
         };
         let (mut out, mut err) = (Stream::new(Keeping::First(kept.stdout)), Stream::new(Keeping::Last(kept.stderr)));
-        let ending = self.end_when(child, asked);
+        let ending = self.end_when(asked);
         let (status, read) = written_until(ending, (&mut stdout, &mut out), (&mut stderr, &mut err), &full).await;
         read?;
         Ok(Written { status: status?, cut: out.cut, stdout: out.kept(), stderr: err.kept() })
     }
+}
 
-    /// Kills every process in the group of every adapter not yet reaped, at once, for a daemon that cannot wait any
-    /// longer.
-    pub(crate) fn kill_all(&self) {
-        let leaders: Vec<Pid> = self.lock().groups.keys().copied().collect();
-        for leader in leaders {
-            self.signal(leader, libc::SIGKILL);
+impl Drop for Started {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            self.groups.end_now(self.entry);
+            // No one is left to be told how it exited.
+            let _ = self.groups.reap(self.entry, &mut child);
         }
-    }
-
-    /// Starts no more adapters, and ends the group of every adapter not yet reaped, so that nothing an adapter
-    /// started outlives the daemon. It returns once every group has ended, which each ending bounds.
-    pub(crate) async fn stop(&self) {
-        let leaders: Vec<_> = {
-            let mut state = self.lock();
-            state.stopping = true;
-            state.groups.keys().copied().collect()
-        };
-        let mut ending = tokio::task::JoinSet::new();
-        for leader in leaders {
-            let groups = self.clone();
-            ending.spawn(async move { groups.end(leader).await });
-        }
-        ending.join_all().await;
     }
 }
 
@@ -455,65 +547,54 @@ impl Groups {
 /// one waiting for it waits for ever.
 struct Ending {
     groups: Groups,
+    entry: Entry,
     leader: Pid,
+    ends: Ends,
     named: &'static str,
 }
 
 impl Ending {
     /// Asks every process in the group to end, waits up to the groups' time to end once asked for them to, and then
-    /// kills what is left until nothing is.
+    /// kills what is left until nothing is. It stops once the group has left the table, as when whoever held it has
+    /// ended it at once and reaped its leader, whose id may be another's from then on.
     async fn run(self) {
-        let (groups, leader) = (&self.groups, self.leader);
-        let ends = groups.ends(leader);
+        let (groups, entry, leader, ends) = (&self.groups, self.entry, self.leader, self.ends);
         for &signal in ends.asking() {
-            groups.signal(leader, signal);
+            groups.signal(entry, signal);
         }
         let asked = Instant::now() + groups.0.asked_to_end;
-        while !Groups::emptied(leader, ends) && Instant::now() < asked {
+        while groups.holds(entry) && !Groups::emptied(leader, ends) && Instant::now() < asked {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let killing = Instant::now() + KILLED_WITHIN;
-        let emptied = loop {
-            groups.signal(leader, libc::SIGKILL);
+        let (emptied, others) = loop {
+            if !groups.signal(entry, libc::SIGKILL) {
+                return;
+            }
             // A process forking as the signal comes can leave a child the signal missed.
             let others = others_in(leader, ends);
             if exited(leader.0) && others == Some(false) {
-                break true;
+                break (true, others);
             }
             if Instant::now() >= killing {
-                let (named, of) = (self.named, if ends == Ends::Session { "session" } else { "group" });
-                match others {
-                    None => eprintln!("nullcoded: could not tell whether the {of} of {named} had ended"),
-                    Some(_) => eprintln!("nullcoded: a process in the {of} of {named} outlived being killed"),
-                }
-                break false;
+                break (false, others);
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         };
-        groups.ended(leader, emptied);
+        // Still in the table as its ending is over, the group was its leader's own all the while it was looked at.
+        if groups.ending_over(entry, emptied) && !emptied {
+            let (named, of) = (self.named, if ends == Ends::Session { "session" } else { "group" });
+            match others {
+                None => eprintln!("nullcoded: could not tell whether the {of} of {named} had ended"),
+                Some(_) => eprintln!("nullcoded: a process in the {of} of {named} outlived being killed"),
+            }
+        }
     }
 }
 
 impl Drop for Ending {
     fn drop(&mut self) {
-        self.groups.end_now(self.leader);
-    }
-}
-
-/// An adapter waiting to be reaped. Dropped before it has been, it has its group ended at once, and is left to the
-/// runtime to reap.
-struct Reaping {
-    groups: Groups,
-    leader: Pid,
-    child: Option<Child>,
-}
-
-impl Drop for Reaping {
-    fn drop(&mut self) {
-        if self.child.is_some() {
-            self.groups.end_now(self.leader);
-            self.groups.lock().groups.remove(&self.leader);
-        }
+        self.groups.end_now(self.entry);
     }
 }
 
@@ -981,7 +1062,7 @@ pub(crate) mod tests {
     /// Starts, as an adapter in `groups`, a command that, asked to end, takes a moment to, and then marks `done`, and
     /// else waits, asked or not, unless `stubborn`, until killed. It returns once the command is ready to be asked,
     /// since asked before, it would end at once.
-    async fn ending_slowly(groups: &Groups, done: &std::path::Path, stubborn: bool) -> Child {
+    async fn ending_slowly(groups: &Groups, done: &std::path::Path, stubborn: bool) -> Started {
         let ready = done.with_extension("ready");
         let trap = if stubborn { "trap '' TERM" } else { r#"trap 'sleep 1; : > "$0"; exit 0' TERM"# };
         let mut command = Command::new("sh");
@@ -1000,44 +1081,67 @@ pub(crate) mod tests {
         let directory = TestDirectory::new();
         let (groups, done) = (Groups::default(), directory.beside("given-time"));
         let child = ending_slowly(&groups, &done, false).await;
-        let leader = Pid::of(&child).unwrap();
-        let held = tokio::spawn(groups.clone().end_when(child, std::future::pending::<()>()));
+        let entry = child.entry;
+        let held = tokio::spawn(child.end_when(std::future::pending::<()>()));
 
-        let _ = tokio::time::timeout(Duration::from_millis(200), groups.end(leader)).await;
-        groups.end(leader).await;
+        let _ = tokio::time::timeout(Duration::from_millis(200), groups.end(entry)).await;
+        groups.end(entry).await;
 
         held.abort();
         assert!(done.exists(), "the group was killed before its time to end was up");
     }
 
     /// A runtime shutting down cancels a task as it is spawned, once its workers have closed its list of tasks. A
-    /// group whose ending is cancelled so is ended at once, and whoever ended it is not left waiting.
+    /// group whose ending is cancelled so is ended at once, its holder reaps it, and whoever ended it, waiting as any
+    /// waiter does, is woken as it is reaped.
     #[test]
     fn a_group_ended_as_the_runtime_shuts_down_is_ended_at_once() {
         let (groups, running, directory) =
             (Groups::default(), tokio::runtime::Runtime::new().unwrap(), TestDirectory::new());
-        let mut child = running.block_on(ending_slowly(&groups, &directory.beside("shut-down"), true));
-        let leader = Pid::of(&child).unwrap();
+        let child = running.block_on(ending_slowly(&groups, &directory.beside("shut-down"), true));
+        let entry = child.entry;
+        let (hold, holding) = tokio::sync::oneshot::channel::<()>();
+        // Held only once the test says, so that whoever ended the group is waiting before its leader is reaped.
+        let held = running.spawn(async move {
+            let _ = holding.await;
+            child.end_when(std::future::pending::<()>()).await
+        });
         let shut = tokio::runtime::Runtime::new().unwrap();
         let shutting = shut.handle().clone();
         // Dropped, it returns only once its workers have stopped, and so have closed its list of tasks. Shut down in
         // the background, it could still take in a task spawned and cancel it only later, as a worker got to it.
         drop(shut);
 
-        let (done, ended) = std::sync::mpsc::channel();
+        let (said, heard) = std::sync::mpsc::channel();
         let ending = groups.clone();
         std::thread::spawn(move || {
             let _entered = shutting.enter();
-            let mut end = std::pin::pin!(ending.end(leader));
-            let ready = end.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_ready();
-            let _ = done.send(ready);
+            let waker = std::task::Waker::from(Arc::new(Unpark(std::thread::current())));
+            let mut end = pin!(ending.end(entry));
+            let mut waiting = || end.as_mut().poll(&mut std::task::Context::from_waker(&waker)).is_pending();
+            let _ = said.send(waiting());
+            while waiting() {
+                std::thread::park();
+            }
+            let _ = said.send(false);
         });
-        let ended = ended.recv_timeout(Duration::from_secs(5));
+        let waited = heard.recv_timeout(HUNG);
+        let _ = hold.send(());
+        let ended = heard.recv_timeout(HUNG);
 
-        // The group is this test's, its leader unreaped.
-        leader.signal_group(libc::SIGKILL);
-        running.block_on(child.wait()).unwrap();
-        assert_eq!(ended, Ok(true), "whoever ended the group was left waiting");
+        assert_eq!(waited, Ok(true), "whoever ended the group found it ended before its leader was reaped");
+        assert_eq!(ended, Ok(false), "whoever ended the group was left waiting");
+        let status = running.block_on(held).unwrap();
+        assert!(status.is_ok_and(|status| !status.success()), "the group's leader was not killed and reaped");
+    }
+
+    /// Wakes a thread that parks until it is woken.
+    struct Unpark(std::thread::Thread);
+
+    impl std::task::Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
     }
 
     /// The leaders of the groups of which the system is taken, in these tests, to be unable to tell whether anything
@@ -1066,11 +1170,11 @@ pub(crate) mod tests {
         let mut known = Vec::new();
         for untold in [false, true] {
             let child = ending_slowly(&groups, &directory.beside(&format!("told-{untold}")), false).await;
-            let leader = Pid::of(&child).unwrap();
+            let leader = child.leader;
             if untold {
                 UNTOLD.lock().unwrap().push(leader);
             }
-            let held = tokio::spawn(groups.clone().end_when(child, std::future::pending::<()>()));
+            let held = tokio::spawn(child.end_when(std::future::pending::<()>()));
             known.push(groups.end_all_of(ThreadId(1)).await);
             let _ = held.await;
             UNTOLD.lock().unwrap().retain(|&untold| untold != leader);
@@ -1079,25 +1183,23 @@ pub(crate) mod tests {
         assert_eq!(known, [true, false, true], "known to have ended, the group told and untold, then nothing left");
     }
 
-    /// A daemon that cannot wait any longer for its adapters kills what is left of them as it goes.
+    /// A daemon that cannot wait any longer for its adapters kills what is left of them as it goes. No one holds the
+    /// program as the test looks, so that its leader stays unreaped, and its group's id its own, until it is dropped.
     #[tokio::test(flavor = "multi_thread")]
     async fn killing_every_group_at_once_leaves_none() {
         let (groups, directory) = (Groups::default(), TestDirectory::new());
         let child = ending_slowly(&groups, &directory.beside("killed"), true).await;
-        let leader = Pid::of(&child).unwrap();
-        let held = tokio::spawn(groups.clone().end_when(child, std::future::pending::<()>()));
+        let leader = child.leader;
 
         groups.kill_all();
-        let killed = tokio::time::timeout(Duration::from_secs(1), async {
+        let killed = tokio::time::timeout(HUNG, async {
             while !Groups::emptied(leader, Ends::Group) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         });
 
         let killed = killed.await.is_ok();
-        // The group is this test's, its leader unreaped.
-        leader.signal_group(libc::SIGKILL);
-        held.abort();
+        drop(child);
         assert!(killed, "a group was left");
     }
 
@@ -1137,7 +1239,7 @@ pub(crate) mod tests {
         let mut command = Command::new("sh");
         command.arg("-c").arg(script).stdout(Stdio::piped()).stderr(Stdio::piped());
         let child = groups.start_session("a test's command", &mut command).unwrap();
-        let ran = groups.output_when(child, std::future::pending::<()>(), kept);
+        let ran = child.output_when(std::future::pending::<()>(), kept);
         tokio::time::timeout(Duration::from_secs(50), ran).await.expect("the program was never ended").unwrap()
     }
 
@@ -1175,22 +1277,244 @@ pub(crate) mod tests {
 
     /// A program whose group someone else ends, as the daemon's stopping does, is let go once that ending returns,
     /// though it gave up on the group with the program still running: whoever holds the program waits neither for it,
-    /// which may never exit, nor for what it was to be ended at. The ending here is a stand-in for one that gave up.
+    /// which may never exit, nor for what it was to be ended at, and whoever waits for its thread's groups to end is
+    /// woken as it is let go, and told, once, that the group is not known to have ended. The ending here is a
+    /// stand-in for one that gave up.
     #[tokio::test]
     async fn a_program_is_let_go_once_its_group_is_ended_by_anyone_though_the_ending_gave_up() {
         let groups = Groups::default();
         let mut command = Command::new("sleep");
-        let child = groups.start_session("a test's command", command.arg("60")).unwrap();
-        let leader = Pid::of(&child).unwrap();
-        let mut held = tokio::spawn(groups.clone().end_when(child, std::future::pending::<()>()));
+        let child = groups.start(ThreadId(1), "a test's command", command.arg("60")).await.unwrap();
+        let entry = child.entry;
+        groups.lock().groups.get_mut(&entry).unwrap().stage = Stage::Ending;
+        let mut ending_all = pin!(groups.end_all_of(ThreadId(1)));
+        let mut poll = || ending_all.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        let waited = poll().is_pending();
 
-        groups.ended(leader, false);
-        let let_go = tokio::time::timeout(Duration::from_secs(50), &mut held).await;
+        groups.ending_over(entry, false);
+        // Its ending over, the group is not yet ended: no one has taken it to be held.
+        let unreaped = poll().is_pending();
+        let mut held = tokio::spawn(child.end_when(std::future::pending::<()>()));
+        let let_go = tokio::time::timeout(HUNG, &mut held).await;
+        let known = tokio::time::timeout(HUNG, ending_all).await;
+        let known_again = tokio::time::timeout(HUNG, groups.end_all_of(ThreadId(1))).await;
 
-        // Dropped, the program is killed, as the test's own.
+        // Let go, the program is killed, as the test's own.
         held.abort();
+        assert!(waited, "the thread's groups were taken to have ended before the ending gave up");
+        assert!(unreaped, "the thread's groups were taken to have ended before the program was let go");
         let status = let_go.expect("the program was held after its group was ended").unwrap();
         assert_eq!(status.unwrap_err().to_string(), "it outlived being killed");
+        assert_eq!((known, known_again), (Ok(false), Ok(true)), "the group given up on was not told of once");
+    }
+
+    /// A thread's next adapter starts only once the last one's group has ended, its leader reaped: until then the
+    /// system shows the leader, and so the last adapter, to anything that looks, as the next might. Here the last
+    /// adapter's ending is over with no one yet to reap it, as when the task that holds it has yet to run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_threads_next_adapter_starts_only_once_the_last_ones_leader_is_reaped() {
+        let groups = Groups::default();
+        let (mut last, mut next) = (Command::new("sleep"), Command::new("sleep"));
+        let last = groups.start(ThreadId(1), "a test's command", last.arg("60")).await.unwrap();
+        let entry = last.entry;
+        let mut starting = pin!(groups.start(ThreadId(1), "a test's command", next.arg("60")));
+        let mut poll = || starting.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+
+        let began = poll().is_pending();
+        tokio::time::timeout(HUNG, groups.until_over(entry)).await.expect("the last one's ending never ended");
+        let over = poll();
+
+        assert!(began, "the next adapter started before the last one's group was asked to end");
+        assert!(over.is_pending(), "the next adapter started with the last one's leader unreaped");
+        let held = tokio::spawn(last.end_when(std::future::pending::<()>()));
+        let next = tokio::time::timeout(HUNG, starting).await.expect("the next adapter never started").unwrap();
+        // The group leaves the table only as its leader is reaped, under the one lock.
+        let last_left = !groups.lock().groups.contains_key(&entry);
+        drop(next);
+        let reaped = tokio::time::timeout(HUNG, held).await.expect("the last adapter was never reaped").unwrap();
+        assert!(last_left, "the next adapter started with the last one's group in the table");
+        assert!(reaped.is_ok_and(|status| !status.success()), "the last adapter was not ended and reaped");
+    }
+
+    /// Longer than any wait in these tests takes on a loaded machine, so that only a wait that would never end runs
+    /// past it.
+    const HUNG: Duration = Duration::from_secs(50);
+
+    /// Starts, as an adapter of thread 1 in `groups`, a command that starts a process in its group and waits for it,
+    /// and returns, once that process is ready, the program and the end of the output both write to, which reads to
+    /// its end only once neither holds it.
+    async fn with_one_in_its_group(groups: &Groups) -> (Started, ChildStdout) {
+        let mut command = Command::new("sh");
+        command.args(["-c", "(echo ready; exec sleep 600) & wait"]).stdout(Stdio::piped());
+        let mut started = groups.start(ThreadId(1), "a test's command", &mut command).await.unwrap();
+        let (_, Some(mut output), _) = started.pipes() else { unreachable!("its output was asked to be piped") };
+        let mut ready = [0; 6];
+        output.read_exact(&mut ready).await.unwrap();
+        assert_eq!(&ready, b"ready\n");
+        (started, output)
+    }
+
+    /// What is left of a group, after [`with_one_in_its_group`], that should not be: its row in the table, its leader
+    /// unreaped, and a process in it, holding its output open, each said if so. The leader is asked of only as a
+    /// child of the test's, as [`unreaped`] asks, and the process only by the output it holds, so that no id given to
+    /// another since is ever taken for either.
+    async fn left_of(groups: &Groups, entry: Entry, leader: Pid, mut output: ChildStdout) -> Vec<&'static str> {
+        let mut left = Vec::new();
+        if groups.holds(entry) {
+            left.push("its row");
+        }
+        if unreaped(leader) {
+            left.push("its leader, unreaped");
+        }
+        if tokio::time::timeout(HUNG, output.read_to_end(&mut Vec::new())).await.is_err() {
+            left.push("a process in it");
+        }
+        left
+    }
+
+    /// Whether `pid`, a child of the test's, has exited and is yet to be reaped. The system answers only of the
+    /// test's own children: an id it has given another since is not one, unless the test started that one too and it
+    /// has exited, which can only make this say yes where the answer is no.
+    fn unreaped(pid: Pid) -> bool {
+        loop {
+            // SAFETY: an all-zero siginfo_t is a valid one, which waitid fills in if the process has exited.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+            // SAFETY: info is a siginfo_t that lives across the call.
+            if unsafe { libc::waitid(libc::P_PID, pid.0 as libc::id_t, &mut info, options) } == 0 {
+                return reports_an_exit(&info);
+            }
+            if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                return false;
+            }
+        }
+    }
+
+    /// Starts a command as in [`with_one_in_its_group`] and hands it to a holder that is cancelled before it first
+    /// runs, as a runtime shutting down, or anyone aborting the task, may cancel it; and says what is left of it.
+    async fn held_by_one_cancelled_at_once(groups: &Groups) -> Vec<&'static str> {
+        let (started, output) = with_one_in_its_group(groups).await;
+        let (entry, leader) = (started.entry, started.leader);
+        let holder = tokio::spawn(started.end_when(std::future::pending::<()>()));
+        holder.abort();
+        assert!(holder.await.unwrap_err().is_cancelled(), "the holder ran before it was cancelled");
+        left_of(groups, entry, leader, output).await
+    }
+
+    /// A program whose holder is cancelled before it first runs, or never run at all, still has its group ended, its
+    /// leader reaped, and its row taken out, and whoever waits for it is woken: ending the thread's groups, stopping,
+    /// and starting the thread's next adapter each return, and so does one already waiting as the holder goes.
+    #[tokio::test]
+    async fn a_group_whose_holder_never_ran_still_ends() {
+        let mut left = Vec::new();
+        let groups = Groups::default();
+        left.push(("ending the thread's groups", held_by_one_cancelled_at_once(&groups).await));
+        let ended_all = tokio::time::timeout(HUNG, groups.end_all_of(ThreadId(1))).await;
+
+        let groups = Groups::default();
+        left.push(("stopping", held_by_one_cancelled_at_once(&groups).await));
+        let stopped = tokio::time::timeout(HUNG, groups.stop()).await;
+
+        let groups = Groups::default();
+        left.push(("the next start", held_by_one_cancelled_at_once(&groups).await));
+        let mut next = Command::new("sleep");
+        let started = tokio::time::timeout(HUNG, groups.start(ThreadId(1), "a test's command", next.arg("60"))).await;
+
+        let groups = Groups::default();
+        let (started_first, output) = with_one_in_its_group(&groups).await;
+        let (entry, leader) = (started_first.entry, started_first.leader);
+        let mut ending_all = pin!(groups.end_all_of(ThreadId(1)));
+        let waiting =
+            ending_all.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending();
+        let holder = tokio::spawn(started_first.end_when(std::future::pending::<()>()));
+        holder.abort();
+        let _ = holder.await;
+        let woken = tokio::time::timeout(HUNG, ending_all).await;
+        left.push(("one waiting already", left_of(&groups, entry, leader, output).await));
+
+        let groups = Groups::default();
+        let (shell, output) = with_one_in_its_group(&groups).await;
+        let (entry, leader) = (shell.entry, shell.leader);
+        drop(shell.session_ended_when(std::future::pending::<()>()));
+        left.push(("a session never held", left_of(&groups, entry, leader, output).await));
+
+        let groups = Groups::default();
+        let mut command = Command::new("sleep");
+        command.arg("60").stdout(Stdio::piped()).stderr(Stdio::piped());
+        let child = groups.start_session("a test's command", &mut command).unwrap();
+        drop(child.output_when(std::future::pending::<()>(), Kept { stdout: 1, stderr: 1 }));
+        let stopped_unread = tokio::time::timeout(HUNG, groups.stop()).await;
+
+        for (case, left) in left {
+            assert!(left.is_empty(), "{case}: left {left:?}");
+        }
+        assert!(ended_all.is_ok(), "ending the thread's groups waited for a holder that never ran");
+        assert!(stopped.is_ok(), "stopping waited for a holder that never ran");
+        assert!(started.is_ok(), "the thread's next adapter waited for a holder that never ran");
+        assert!(waiting, "the one waiting already took the group to have ended before its holder went");
+        assert!(woken.is_ok(), "the one waiting already was not woken as the holder went");
+        assert!(stopped_unread.is_ok(), "stopping waited for a program whose output was never read");
+    }
+
+    /// A waiter waits for the group it began waiting for, and not for a later one whose leader the system gave the
+    /// same id once the first was reaped, which may be another thread's and run for long. The table is the test's,
+    /// and no signal is sent.
+    #[tokio::test]
+    async fn a_waiter_is_not_held_by_a_later_group_given_the_same_id() {
+        let groups = Groups::default();
+        let group = |thread, stage| Group {
+            leader: Pid(4000),
+            thread: Some(ThreadId(thread)),
+            named: "a test's command",
+            stage,
+            ends: Ends::Group,
+        };
+        let first = groups.lock().insert(group(1, Stage::Over { emptied: true }));
+        let mut ending = pin!(groups.end(first));
+        let mut poll = || ending.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        let waited = poll().is_pending();
+
+        // Reaped by its holder, and the id given at once to another thread's group.
+        groups.lock().groups.remove(&first);
+        groups.0.ended.notify_waiters();
+        groups.lock().insert(group(2, Stage::Running));
+        let ended = poll().is_ready();
+
+        assert!(waited, "the waiter did not wait for the group to be reaped");
+        assert!(ended, "the waiter followed a later group given the same id");
+    }
+
+    /// An ending under way stops once its group has left the table, as when whoever held the group ended it at once
+    /// and reaped its leader: the leader's id may name another's group by then, so the ending looks at it no more,
+    /// and says nothing of it. Here the row is taken out while the leader runs on, as a later group given its id
+    /// would, and the ending would otherwise wait out the whole of its time and say the group outlived it.
+    #[tokio::test]
+    async fn an_ending_whose_group_has_left_the_table_stops_at_once() {
+        use tokio::io::AsyncBufReadExt;
+        let groups = Groups::asked_to_end_within(HUNG);
+        let mut command = Command::new("sh");
+        command.args(["-c", "trap 'echo asked' TERM; echo ready; while :; do sleep 0.1; done"]).stdout(Stdio::piped());
+        let mut started = groups.start(ThreadId(1), "a test's command", &mut command).await.unwrap();
+        let (entry, leader) = (started.entry, started.leader);
+        let (_, Some(output), _) = started.pipes() else { unreachable!("its output was asked to be piped") };
+        let mut said = tokio::io::BufReader::new(output).lines();
+        let ready = said.next_line().await.unwrap();
+        // The test holds the leader, unreaped, from here.
+        let mut child = started.child.take().unwrap();
+        drop(started);
+        groups.lock().groups.get_mut(&entry).unwrap().stage = Stage::Ending;
+        let ending = Ending { groups: groups.clone(), entry, leader, ends: Ends::Group, named: "a test's command" };
+        let ending = tokio::spawn(ending.run());
+        let asked = said.next_line().await.unwrap();
+
+        groups.lock().groups.remove(&entry);
+        let stopped = tokio::time::timeout(HUNG / 2, ending).await;
+
+        // The leader is this test's, unreaped.
+        leader.signal_group(libc::SIGKILL);
+        child.wait().await.unwrap();
+        assert_eq!((ready.as_deref(), asked.as_deref()), (Some("ready"), Some("asked")));
+        assert!(stopped.is_ok(), "the ending went on after its group left the table");
     }
 
     /// Answers to [`judged`]'s questions, in order, for a process asked of as one of the session of `LEADER`, which
