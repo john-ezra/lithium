@@ -349,6 +349,11 @@ impl ClaudeAgent {
             let env: Map<String, Value> = env.iter().map(|(name, value)| ((*name).to_owned(), json!(value))).collect();
             options["mcpServers"] =
                 json!({"nullcode": {"type": "stdio", "command": command, "args": args, "env": env}});
+            // On `claude`'s command line, which every Claude Code reads, rather than over its input, which one older
+            // than the SDK's own cannot read and ends the session on; and said, since the SDK warns on the adapter's
+            // stderr while it is not. Other accounts can read the token there but cannot use it, as the socket is the
+            // user's alone.
+            options["mcpServersDelivery"] = json!("argv");
             // The daemon's own tools, which it checks itself, are never put to the user.
             options["allowedTools"] = json!(["mcp__nullcode__*"]);
         }

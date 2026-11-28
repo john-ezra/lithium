@@ -185,8 +185,14 @@ impl Allowed {
                 libraries_of(&claude)?,
                 "the shared libraries the stand-in for `claude` is linked against, as the dynamic loader finds them",
             )],
-            starts: Vec::new(),
-            makes: Vec::new(),
+            // The bridge to the daemon's tools, the daemon's own program, by the name the kernel gives the daemon's
+            // file, which the daemon reads to name it, and the SDK tells `claude` to start as a tool server.
+            starts: vec![Start::by(&adapter.daemon)?],
+            makes: vec![
+                // The bridge, in the moment between its start and its running, which gives itself its standard input
+                // and output, the stand-in's pipes to it, by their numbers.
+                Held::Renumbers,
+            ],
         };
         Ok(self.with(vec![daemon, node, claude]))
     }
@@ -286,6 +292,9 @@ mod tests {
         assert!(laid.judged(daemon, &claude_named).is_some(), "the daemon was allowed to start `claude`");
         assert_eq!(laid.judged(node, &claude_named), None, "Node was refused `claude`");
         assert!(laid.judged(node, &start(claude)).is_some(), "Node was allowed `claude` by another name");
+        assert_eq!(laid.judged(claude, &start(daemon)), None, "the stand-in was refused the bridge");
+        assert!(laid.judged(node, &start(daemon)).is_some(), "Node was allowed to start the bridge");
+        assert!(laid.judged(claude, &node_named).is_some(), "the stand-in was allowed to start Node");
     }
 
     /// A path, named as it is and leading there, of which nothing is a link.
@@ -338,8 +347,10 @@ mod tests {
         assert!(laid.judged(daemon, &asks).is_some(), "the daemon was allowed to ask whether a pipe is a terminal");
         assert_eq!(laid.judged(daemon, &signals), None, "the daemon was refused signalling its children");
         assert!(laid.judged(node, &signals).is_some(), "Node was allowed to signal its children");
-        assert_eq!((laid.judged(node, &renumbers), laid.judged(daemon, &renumbers)), (None, None));
-        for reach in [asks, signals, renumbers] {
+        let (by_node, by_daemon) = (laid.judged(node, &renumbers), laid.judged(daemon, &renumbers));
+        assert_eq!((by_node, by_daemon, laid.judged(claude, &renumbers)), (None, None, None));
+        assert!(laid.allowed.judge(None, &renumbers).is_some(), "a program the observer could not name renumbered");
+        for reach in [asks, signals] {
             assert!(laid.judged(claude, &reach).is_some(), "the stand-in was allowed {reach}");
             assert!(
                 laid.allowed.judge(None, &reach).is_some(),

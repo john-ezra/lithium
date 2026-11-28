@@ -44,7 +44,7 @@ pub fn bridge() -> ExitCode {
     // The program's input, once it ends, ends what the daemon reads, and the daemon then closes the connection.
     std::thread::spawn(move || {
         if let Ok(mut writing) = writing {
-            let _ = io::copy(&mut io::stdin().lock(), &mut writing);
+            let _ = copy_flushed(&mut io::stdin().lock(), &mut writing);
             let _ = writing.shutdown(Shutdown::Write);
         }
     });
@@ -53,7 +53,8 @@ pub fn bridge() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Copies `from` to `to` until `from` ends, flushing each time it has read, so that no message waits in `to`.
+/// Copies `from` to `to` until `from` ends, flushing each time it has read, so that no message waits in `to`. Not
+/// `io::copy`, which between a pipe and a socket has the kernel splice them, a call the bridge need not make.
 fn copy_flushed(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
     let mut buffer = [0; 8192];
     loop {

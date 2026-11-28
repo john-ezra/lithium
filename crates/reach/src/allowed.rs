@@ -185,6 +185,12 @@ impl Allowed {
                          whether it may read, so that the libraries in it are seen when they are opened",
             },
             Rule {
+                covers: Covers::Each(vec!["/proc/self/exe".into()]),
+                verdict: Verdict::Looks,
+                reason: "the link to the program the process runs, which the daemon reads as it starts, to name itself \
+                         to Claude as the bridge `claude` starts to reach the daemon's tools",
+            },
+            Rule {
                 covers: Covers::Each(vec!["/proc/self/maps".into()]),
                 verdict: Verdict::Allowed,
                 reason: "the program's own memory map, which glibc reads to find the main thread's stack when Rust, \

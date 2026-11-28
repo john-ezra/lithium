@@ -7,7 +7,9 @@
 use crate::terminal::Terminal;
 use nullcode_protocol::{Answer, Hello, ItemKind, ItemState, Thread, ThreadId, decode};
 use nullcode_reach::shell_stand_in::{EXIT, HEARD, PROMPT};
-use nullcode_reach::stand_in::{CALL_A_TOOL, RAN, REFUSED, RESUMED, STOPPED, WAIT as WAIT_TO_BE_INTERRUPTED, WAITING};
+use nullcode_reach::stand_in::{
+    ASK_WHAT_TO_DELEGATE_TO, CALL_A_TOOL, RAN, REFUSED, RESUMED, STOPPED, WAIT as WAIT_TO_BE_INTERRUPTED, WAITING,
+};
 use nullcode_reach::{
     Address, Allowed, ClaudeAdapter, Git, Observation, Observed, Opened, Places, Reach, Reached, SDK, Shell,
 };
@@ -419,6 +421,8 @@ fn converse_with_claude(
     let began = |thread: &Thread| thread.items.iter().any(|item| item.text == WAITING);
     file.wait_until("the stand-in's reply begun", |thread| turns_ended(thread) == 2 && began(thread))?;
     file.press_until(&mut terminal, ESCAPE, "the end of its turn, interrupted", |thread| turns_ended(thread) == 3)?;
+    send(&mut terminal, ASK_WHAT_TO_DELEGATE_TO)?;
+    file.wait_until("the end of its turn", |thread| turns_ended(thread) == 4)?;
     terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
     starting.finish(connects())?;
     started.signal(libc::SIGTERM)?;
@@ -440,7 +444,7 @@ fn converse_with_claude(
     let opening = Running::new("nullcode, opening the thread on Claude again and sending a message", opening, runs);
     terminal.wait_for("idle", WAIT)?;
     send(&mut terminal, MESSAGE)?;
-    file.wait_until("the end of its turn", |thread| turns_ended(thread) == 4)?;
+    file.wait_until("the end of its turn", |thread| turns_ended(thread) == 5)?;
     terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
     opening.finish(connects())?;
     resumed.signal(libc::SIGTERM)?;
@@ -451,9 +455,14 @@ fn converse_with_claude(
         // The stand-in says it stopped only once the SDK's request to stop reaches it, which an interrupt the daemon
         // gave up waiting on never does.
         Turn { message: WAIT_TO_BE_INTERRUPTED, items: vec![said(WAITING), said(STOPPED), interrupted()] },
+        Turn { message: ASK_WHAT_TO_DELEGATE_TO, items: vec![called(ItemState::Complete), said(DELEGATES_TO)] },
         Turn { message: MESSAGE, items: vec![said(RESUMED)] },
     ])
 }
+
+/// What the stand-in for `claude` replies once the daemon's tool, which it calls through the bridge, has named the
+/// agents the daemon in the check registers, which are the daemon's own.
+const DELEGATES_TO: &str = "This thread can delegate to: claude, antigravity, codex, test";
 
 /// What the interface quits on and shows the list by, and the keys that allow a request, deny it, and interrupt a
 /// turn, that choose, on a new thread's page, to start it in a new worktree, that open a thread's terminal and go

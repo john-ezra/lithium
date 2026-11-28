@@ -232,6 +232,7 @@ async fn a_program_reaches_the_daemons_tools_through_the_bridge_and_is_told_what
 
     assert_eq!(options["mcpServers"].as_object().map(|servers| servers.len()), Some(1), "{options}");
     assert_eq!(options["allowedTools"], json!(["mcp__nullcode__*"]), "{options}");
+    assert_eq!(options["mcpServersDelivery"], "argv", "{options}");
     assert_eq!(server["type"], "stdio");
     assert_eq!((server["command"].as_str(), &server["args"]), (Some(BRIDGE), &json!(["tools"])));
     assert_eq!(server["env"]["NULLCODE_SOCKET"].as_str(), path.0.to_str());
