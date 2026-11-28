@@ -2276,6 +2276,11 @@ impl Screen {
             let text = conversation.borrow_mut().edit_next(app, self.message.text());
             into_box(self, text);
             true
+        } else if key.matches("enter") && editing {
+            // As T3 Code saves an edit of a waiting message before the box's words can answer a request.
+            let text = self.message.text();
+            self.send_typed(app, &text, false);
+            true
         } else if key.matches("escape") && editing {
             self.end_edit(app, Edited::Cancelled);
             true
