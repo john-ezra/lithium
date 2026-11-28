@@ -4,8 +4,8 @@
 
 use nullcode_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest};
 use nullcode_protocol::{
-    ClientMessage, DaemonMessage, Hello, RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadSummary, decode,
-    encode,
+    ClientMessage, DaemonMessage, Hello, RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadSummary,
+    decode, encode,
 };
 use nullcode_testing::TestFolder;
 use nullcoded::{Agents, Git, LocalSocket, Store, Terminals, serve};

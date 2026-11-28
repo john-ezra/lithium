@@ -170,7 +170,11 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
     agents
         .register_choosing("claude", move |folder, session| Box::new(claude.agent(folder, session)), listers.0)
         .register_choosing("codex", move |folder, conversation| Box::new(codex.agent(folder, conversation)), listers.1)
-        .register_choosing("antigravity", move |folder, session| Box::new(antigravity.agent(folder, session)), listers.2)
+        .register_choosing(
+            "antigravity",
+            move |folder, session| Box::new(antigravity.agent(folder, session)),
+            listers.2,
+        )
         .register_choosing("test", |_, _| Box::new(TestAgent::default()), TestAgent::lister())
 }
 
