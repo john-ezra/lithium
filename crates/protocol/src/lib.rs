@@ -1652,10 +1652,12 @@ impl Thread {
             ThreadEvent::SettingsChanged { settings } => self.settings = settings.clone(),
             ThreadEvent::LimitsChanged { limits } => self.limits = limits.clone(),
             ThreadEvent::Selected { selection } => {
-                // What the program said of its mode was of the one the thread ran in before, until it says again.
+                // The runtime mode the program said it moved into was of the one the thread ran in before, until it
+                // says again; its words for its mode stay, since a program may say them before the thread records
+                // what it was asked to run on.
                 let held = self.selection.as_ref();
                 if held.is_none_or(|held| (held.mode, held.plan) != (selection.mode, selection.plan)) {
-                    (self.settings.mode, self.settings.runtime_mode) = (None, None);
+                    self.settings.runtime_mode = None;
                 }
                 self.selection = Some(selection.clone());
             }
