@@ -158,6 +158,13 @@ impl Conversation {
         }
     }
 
+    /// Whether what asks is a request that enter denies with the words the message box holds, as it does while the
+    /// daemon can be reached.
+    pub fn takes_words(&self) -> bool {
+        let takes = |item: &Item| item.request.as_ref().is_some_and(|request| request.takes.words);
+        self.reachable && self.asking_item().is_some_and(|(_, item)| takes(item))
+    }
+
     /// Takes it that the daemon can be asked about the thread, or that it cannot.
     pub fn set_reachable(&mut self, app: &App, reachable: bool) {
         self.reachable = reachable;
@@ -181,7 +188,7 @@ impl Conversation {
         let (line, glanced, named, choices) = match &asking.answering {
             Answering::Request => {
                 let glanced = item.attachments.iter().flat_map(glance).count().min(GLANCE_LINES + 1);
-                (request_line(item), glanced, REQUEST_HINTS, 0)
+                (request_line(item), glanced, request_hints(item), 0)
             }
             Answering::Question(_) => {
                 let (at, question, count) = shown_question(item)?;
@@ -246,7 +253,7 @@ impl Conversation {
         };
         let mut open: HashMap<ItemId, &Item> = HashMap::new();
         for item in thread.items.iter().filter(|item| item.state == ItemState::Open) {
-            if let Some(call) = item.request.and_then(|request| request.call) {
+            if let Some(call) = item.request.as_ref().and_then(|request| request.call) {
                 open.entry(call).or_insert(item);
             }
         }
@@ -372,7 +379,7 @@ impl Conversation {
     /// The way to show `item`, which joins the end of the conversation.
     fn way_to_show(&self, app: &App, item: &Item) -> Shown {
         let theme = &self.theme;
-        if let Some(call) = item.request.and_then(|request| request.call)
+        if let Some(call) = item.request.as_ref().and_then(|request| request.call)
             && let Some(Shown::Own { body: Body::Tool(_), .. }) = self.items.get(&call)
         {
             return Shown::Through(call);
@@ -618,7 +625,7 @@ impl Conversation {
         };
         let (line, attachments, keys) = match &asking.answering {
             Answering::Request => {
-                let keys = vec![named(REQUEST_HINTS, asking.armed).into()];
+                let keys = vec![named(request_hints(item), asking.armed).into()];
                 (request_line(item), &item.attachments[..], keys)
             }
             Answering::Question(choosing) => {
@@ -662,20 +669,27 @@ impl Conversation {
         match self.asking.as_ref().filter(|_| self.reachable).map(|asking| &asking.answering) {
             Some(Answering::Request) => self.request_key(app, key),
             Some(Answering::Question(_)) => self.questions_key(app, key),
-            None if key.matches("ctrl+y") || key.matches("ctrl+n") => Key::Taken,
+            None if ANSWER_KEYS.iter().any(|answer| key.matches(*answer)) => Key::Taken,
             None => Key::Passed,
         }
     }
 
-    /// Acts on `key` for the request that asks: ctrl+y allows it, and ctrl+n denies it.
+    /// Acts on `key` for the request that asks: ctrl+y allows it, ctrl+n denies it, and, where it takes them, ctrl+s
+    /// allows it for the session, and enter denies it with the words the message box holds, if it holds any.
     fn request_key(&mut self, app: &App, key: &KeyEvent) -> Key {
-        let (allow, deny) = (key.matches("ctrl+y"), key.matches("ctrl+n"));
-        let Some(&Asking { thread, item: request, armed, .. }) = self.asking.as_ref() else {
+        let Some((&Asking { thread, item: request, armed, .. }, item)) = self.asking_item() else {
             return Key::Passed;
         };
-        if !allow && !deny {
-            return Key::Passed;
-        }
+        let takes = item.request.as_ref().map(|request| request.takes).unwrap_or_default();
+        let words = takes.words && key.matches("enter") && !self.typed.trim().is_empty();
+        let answer = match () {
+            () if key.matches("ctrl+y") => Answer::Allow,
+            () if key.matches("ctrl+n") => Answer::Deny,
+            () if key.matches("ctrl+s") && takes.session => Answer::AllowForSession,
+            () if key.matches("ctrl+s") => return Key::Taken,
+            () if words => Answer::DenyWith(self.typed.clone()),
+            () => return Key::Passed,
+        };
         // A key pressed as a request comes, or held down since one was answered, is not yet an answer.
         if !armed {
             self.arm(app);
@@ -686,7 +700,6 @@ impl Conversation {
         if key.kind == KeyEventKind::Repeat {
             return Key::Taken;
         }
-        let answer = if allow { Answer::Allow } else { Answer::Deny };
         Key::Sends(vec![ClientMessage::Answer { thread, item: request, answer }])
     }
 
@@ -699,7 +712,7 @@ impl Conversation {
     fn questions_key(&mut self, app: &App, key: &KeyEvent) -> Key {
         let (forward, back, choose) = (key.matches("tab"), key.matches("shift+tab"), key.matches("ctrl+y"));
         if !(forward || back || choose) {
-            return if key.matches("ctrl+n") { Key::Taken } else { Key::Passed };
+            return if key.matches("ctrl+n") || key.matches("ctrl+s") { Key::Taken } else { Key::Passed };
         }
         if !self.asking.as_ref().is_some_and(|asking| asking.armed) {
             self.arm(app);
@@ -1270,8 +1283,18 @@ fn request_line(request: &Item) -> String {
     format!("? {}", printable(&request.text))
 }
 
-/// The keys that answer a request.
-const REQUEST_HINTS: &[&str] = &["ctrl+y allow", "ctrl+n deny"];
+/// The keys that answer a request, and one that allows it for the session, where it takes that. Enter denies it
+/// with words, where it takes them, which the message box says instead.
+const REQUEST_HINTS: &[&str] = &["ctrl+y allow", "ctrl+n deny", "ctrl+s allow for session"];
+
+/// The keys that answer a request or choose for questions, which are never text, whether or not anything asks.
+const ANSWER_KEYS: &[&str] = &["ctrl+y", "ctrl+n", "ctrl+s"];
+
+/// The keys that answer `request`.
+fn request_hints(request: &Item) -> &'static [&'static str] {
+    let session = request.request.as_ref().is_some_and(|request| request.takes.session);
+    &REQUEST_HINTS[..if session { 3 } else { 2 }]
+}
 
 /// `hints` in rows of at most `width` columns, as many to a row as fit.
 fn hint_rows(hints: &[&str], width: usize) -> Vec<String> {
@@ -1498,9 +1521,10 @@ impl Lines {
                 self.glance(app, room, &[], theme.muted);
             }
             ItemState::Complete | ItemState::Failed => {
-                let answered = match request.request.and_then(|request| request.answer) {
+                let answered = match request.request.as_ref().and_then(|request| request.answer.as_ref()) {
                     Some(Answer::Allow) => "Allowed:",
-                    Some(Answer::Deny) => "Denied:",
+                    Some(Answer::AllowForSession) => "Allowed for the session:",
+                    Some(Answer::Deny | Answer::DenyWith(_)) => "Denied:",
                     None => "Not answered:",
                 };
                 self.show(app, room, answered.fg(theme.muted), &request.text, "", true);
@@ -1614,9 +1638,9 @@ pub(crate) fn asking(thread: &Thread) -> Option<&Item> {
 /// The oldest permission request of `thread` still open about the call `call`.
 fn open_request_about(thread: &Thread, call: ItemId) -> Option<&Item> {
     let after = thread.items.iter().rposition(|item| item.id == call)?;
-    thread.items[after + 1..]
-        .iter()
-        .find(|item| item.state == ItemState::Open && item.request.is_some_and(|request| request.call == Some(call)))
+    thread.items[after + 1..].iter().find(|item| {
+        item.state == ItemState::Open && item.request.as_ref().is_some_and(|request| request.call == Some(call))
+    })
 }
 
 /// The item already in the conversation that `event` changes, if it changes one.
@@ -1681,7 +1705,7 @@ fn quote(app: &App, color: Color, child: &impl Widget) -> View {
 mod tests {
     use super::*;
     use crate::testing::*;
-    use nullcode_protocol::{ContentHash, DaemonMessage};
+    use nullcode_protocol::{ContentHash, DaemonMessage, Takes};
 
     #[test]
     fn a_reply_grows_on_screen_piece_by_piece_below_the_earlier_conversation() {
@@ -2127,8 +2151,8 @@ mod tests {
             if !key.is_empty() {
                 app.press(key);
             }
-            let ended = match answered {
-                Some(answer) => ThreadEvent::Answered { item: ItemId(4), answer },
+            let ended = match &answered {
+                Some(answer) => ThreadEvent::Answered { item: ItemId(4), answer: answer.clone() },
                 None => ThreadEvent::ItemFailed { item: ItemId(4) },
             };
             app.proxy().send(event(ended)).unwrap();
@@ -2547,8 +2571,13 @@ mod tests {
     fn a_late_client_draws_what_a_watching_client_draws_after_every_event() {
         let item = ItemId;
         let text = str::to_owned;
-        let asked =
-            |id, text: &str, call| ThreadEvent::Asked { item: ItemId(id), text: text.to_owned(), call, input: None };
+        let asked = |id, text: &str, call| ThreadEvent::Asked {
+            item: ItemId(id),
+            text: text.to_owned(),
+            call,
+            input: None,
+            takes: Takes::default(),
+        };
         let input = |id, text: &str| ThreadEvent::AttachmentAdded { item: ItemId(id), attachment: inline(text) };
         let events = [
             ThreadEvent::MessageWaiting { item: item(2), text: text("Take notes"), send_id: None, selection: None },

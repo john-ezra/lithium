@@ -9,7 +9,7 @@ use agent_client_protocol_schema::v1::InitializeRequest;
 use client::{Client, Run, SocketPath, supervised, temp_folder};
 use nullcode_protocol::{
     Answer, Attachment, ClientMessage, ItemId, ItemKind, ItemState, Limits, Model, Request, RuntimeMode, Selection,
-    SendId, Setting, Settings, Thread,
+    SendId, Setting, Settings, Takes, Thread,
 };
 use nullcoded::{Adapter, Agents, Antigravity};
 use serde_json::{Value, json};
@@ -373,8 +373,9 @@ async fn recorded_requests_allowed_once_and_denied_once_reach_antigravity_as_its
         ]
     );
     let (allowed, denied) = (&thread.items[2], &thread.items[6]);
-    assert_eq!(allowed.request, Some(Request { call: Some(thread.items[1].id), answer: Some(Answer::Allow) }));
-    assert_eq!(denied.request, Some(Request { call: Some(thread.items[5].id), answer: Some(Answer::Deny) }));
+    let takes = Takes::default();
+    assert_eq!(allowed.request, Some(Request { call: Some(thread.items[1].id), answer: Some(Answer::Allow), takes }));
+    assert_eq!(denied.request, Some(Request { call: Some(thread.items[5].id), answer: Some(Answer::Deny), takes }));
     let [Attachment::Inline { text, .. }] = &allowed.attachments[..] else { panic!("{allowed:#?}") };
     assert_eq!(text, "CommandLine: touch allowed.txt\nWaitMsBeforeAsync: 5000\ntoolSummary: Touch allowed.txt");
     let returned = |item: usize| match &thread.items[item].attachments[..] {
@@ -879,8 +880,8 @@ async fn in_full_access_a_call_is_allowed_once_without_asking() {
     );
 }
 
-/// Null Code offers only allowing a call once or denying it. A request that offers no option for the user's answer
-/// is answered as cancelled, which allows nothing, rather than with an option that allows more than the user did.
+/// A request that offers no option for the user's answer, as one allowed once that offers no allowing once, is
+/// answered as cancelled, which allows nothing, rather than with an option that allows more than the user did.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_with_no_option_for_the_users_answer_is_answered_as_cancelled() {
     let permission = json!({"jsonrpc": "2.0", "id": 4, "method": "session/request_permission", "params": {

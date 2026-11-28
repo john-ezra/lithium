@@ -14,7 +14,7 @@ use crate::agent::{Agent, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, 
 use crate::child::group::Groups;
 use crate::child::{ANSWER_WITHIN, Adapter, Awaited, Owed, Ungiven};
 use crate::tools::{self, Bridge, Issued};
-use ask::{Asked, Question};
+use ask::{Allowed, Asked, Question};
 use nullcode_protocol::DecodeError;
 use nullcode_protocol::{Answer, ItemKind, Model, ModelList, RuntimeMode, Selection, Settings, ThreadId};
 use protocol::{
@@ -202,7 +202,13 @@ impl Codex {
     /// An agent for a thread whose folder is `folder`, an absolute path that is valid UTF-8, resuming `conversation`,
     /// Codex's id for the thread's conversation, if it has one.
     pub fn agent(&self, folder: &Path, conversation: Option<String>) -> CodexAgent {
-        CodexAgent { codex: self.clone(), folder: folder.to_owned(), conversation, server: None }
+        CodexAgent {
+            codex: self.clone(),
+            folder: folder.to_owned(),
+            conversation,
+            server: None,
+            allowed: Allowed::default(),
+        }
     }
 }
 
@@ -214,6 +220,7 @@ pub struct CodexAgent {
     conversation: Option<String>,
     /// The app-server of the last turn, kept only while it is known to be well.
     server: Option<Server>,
+    allowed: Allowed,
 }
 
 /// An app-server that has a conversation loaded.
@@ -553,6 +560,8 @@ struct Following<'t> {
     /// The requests put to the user that Codex waits on, by Codex's id for each: the request's item, and what it
     /// asks.
     asked: HashMap<RequestId, (OpenItem, Asked)>,
+    /// What the user has allowed for the session.
+    allowed: &'t mut Allowed,
     interrupted: bool,
     /// The id of the request that interrupted the turn, once sent.
     interrupt: Option<RequestId>,
@@ -782,7 +791,7 @@ impl Following<'_> {
             }
         }
         for (id, (_, asked)) in self.asked.drain() {
-            self.server.adapter.send(&protocol::answer(&id, &asked.result(Answer::Deny)));
+            self.server.adapter.send(&protocol::answer(&id, &asked.result(&Answer::Deny)));
         }
     }
 
@@ -800,13 +809,16 @@ impl Following<'_> {
                 self.interrupted = true;
                 self.interrupt = Some(self.server.interrupt(&turn));
                 for (id, (_, asked)) in self.asked.drain() {
-                    self.server.adapter.send(&protocol::answer(&id, &asked.result(Answer::Deny)));
+                    self.server.adapter.send(&protocol::answer(&id, &asked.result(&Answer::Deny)));
                 }
             }
             FromUser::Answer { request, answer } => {
                 let answered = self.asked.iter().find(|(_, (item, _))| item.id() == request).map(|(id, _)| id.clone());
                 if let Some((id, (_, asked))) = answered.and_then(|id| self.asked.remove_entry(&id)) {
-                    self.server.adapter.send(&protocol::answer(&id, &asked.result(answer)));
+                    if answer == Answer::AllowForSession {
+                        self.allowed.keep(&asked, self.turn.selection().mode);
+                    }
+                    self.server.adapter.send(&protocol::answer(&id, &asked.result(&answer)));
                 }
             }
             // Codex asks the user no questions, so none is replied to.
@@ -882,13 +894,15 @@ impl Following<'_> {
         let Some(translator) = self.translator.as_ref().filter(|_| !self.interrupted) else {
             return turn_away(&mut self.server.adapter, &id, Some(kind));
         };
-        if let Some(answer) = ask::unasked(&request, self.turn.selection().mode) {
+        let mode = self.turn.selection().mode;
+        if let Some(answer) = ask::unasked(&request, mode).or_else(|| self.allowed.unasked(kind, mode)) {
             return self.server.adapter.send(&protocol::answer(&id, &answer));
         }
         let Question { call, text, detail, asked } = ask::question(translator, &request);
         let detail = detail.join("\n");
         let call = call.and_then(|call| self.items.get(&call));
-        let item = self.turn.ask(&text, call, (!detail.is_empty()).then_some(detail.as_str())).await;
+        let input = (!detail.is_empty()).then_some(detail.as_str());
+        let item = self.turn.ask(&text, call, input, asked.takes()).await;
         self.asked.insert(id, (item, asked));
     }
 }
@@ -951,6 +965,7 @@ impl Agent for CodexAgent {
                 translator: None,
                 items: HashMap::new(),
                 asked: HashMap::new(),
+                allowed: &mut self.allowed,
                 interrupted: false,
                 interrupt: None,
                 steering: Vec::new(),
