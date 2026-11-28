@@ -38,8 +38,9 @@ pub fn request(args: impl IntoIterator<Item = OsString>) -> Result<MachinesReque
             Ok(MachinesRequest::Forget { name: forgotten.to_owned(), side: Side::Allowed })
         }
         [reached, address, code] if !reached.starts_with('-') => {
+            // The argument is not shown: a code given where the address goes would be printed.
             let address: SocketAddr = address.parse().map_err(|_| {
-                format!("{address:?} is not an IP address and a port, as 192.0.2.7:7300 or [2001:db8::7]:7300")
+                "the address is not an IP address and a port, as 192.0.2.7:7300 or [2001:db8::7]:7300".to_owned()
             })?;
             let code = PairingCode::read(code)?;
             Ok(MachinesRequest::Pair { name: reached.to_owned(), address, code })

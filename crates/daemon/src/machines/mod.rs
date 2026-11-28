@@ -243,7 +243,11 @@ impl Machines {
             let mut codes = lock(&self.codes);
             codes.iter().position(|code| &code.psk == psk).map(|at| codes.remove(at))
         };
-        let Some(Code { name, .. }) = code else { return false };
+        let Some(Code { name, expires, .. }) = code else { return false };
+        // The code may have run out while the handshake that opened with it went on.
+        if expires <= SystemTime::now() {
+            return false;
+        }
         let _writing = lock(&self.writing);
         let kept = files::read_allowed(&self.directory).and_then(|mut allowed| {
             if allowed.iter().any(|allowed| allowed.name == name && allowed.key != caller) {
