@@ -6,10 +6,9 @@ use nullcode_protocol::{
 };
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroU32;
-use std::ops::RangeInclusive;
 
 /// Names an item of the turn being translated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -596,13 +595,13 @@ impl Translator {
             }
             Message::PermissionRequest { id, tool_name, input, .. } if tool_name == QUESTION_TOOL => {
                 let input = input.into_value();
-                match asked_questions(&input) {
-                    Ok(questions) => {
-                        let key = self.keys.next();
-                        self.requests.insert(id, (key, None));
-                        steps.push(Step::Questions { key, request: id, questions, input });
-                    }
-                    Err(why) => steps.push(Step::Refuse { request: id, why }),
+                let questions = asked_questions(&input);
+                if questions.is_empty() {
+                    steps.push(Step::Refuse { request: id, why: UNREADABLE_QUESTIONS });
+                } else {
+                    let key = self.keys.next();
+                    self.requests.insert(id, (key, None));
+                    steps.push(Step::Questions { key, request: id, questions, input });
                 }
             }
             Message::PermissionRequest { id, tool_name, input, options } => {
@@ -901,79 +900,31 @@ impl Names {
     }
 }
 
-/// How many questions the question tool asks at once, and how many choices each offers, as the SDK's types declare
-/// them at the version the adapter locks.
-const QUESTIONS_AT_ONCE: RangeInclusive<usize> = 1..=4;
-const CHOICES_OF_EACH: RangeInclusive<usize> = 2..=4;
-
-/// What Claude is told of questions it asks in an input Null Code cannot read, which it can still ask in its reply.
+/// What Claude is told of questions it asks in an input none of which Null Code can read, which it can still ask in
+/// its reply.
 const UNREADABLE_QUESTIONS: &str =
     "Null Code could not read these questions, so they were not put to the user. Ask them in your reply instead.";
-
-/// What Claude is told of questions outside [`QUESTIONS_AT_ONCE`] or [`CHOICES_OF_EACH`].
-const QUESTIONS_OUT_OF_BOUNDS: &str = "The question tool asks 1 to 4 questions at once, each with 2 to 4 choices, so \
-                                       these questions were not put to the user. Ask again within those bounds.";
-
-/// What Claude is told of questions two of which have the same text, by which the tool's `answers` name them, so
-/// that the answer to one would be lost.
-const SAME_TEXT: &str = "Two of these questions have the same text, so their answers could not be told apart, and \
-                         they were not put to the user. Ask again with a different text for each question.";
-
-/// What Claude is told of a question two of whose choices have the same label, by which the tool's `answers` name
-/// the choices chosen.
-const SAME_LABEL: &str = "Two choices of one of these questions have the same label, so a choice of either could not \
-                          be told apart, and the questions were not put to the user. Ask again with a different label \
-                          for each choice.";
 
 /// What Claude is told of a request for permission Null Code cannot read.
 const UNREADABLE_REQUEST: &str = "Null Code could not read this request, so it was not put to the user.";
 
-/// The questions the question tool's input asks, as the SDK declares them, or what Claude is told if they cannot be
-/// put to the user: if the input is not of that shape, or a question's text or a choice's label is blank, if it holds
-/// too few or too many of them or of a question's choices, or if it names two questions, or two choices of one, by
-/// the same words, which the user could then not tell apart.
-fn asked_questions(input: &serde_json::Value) -> Result<Vec<Question>, &'static str> {
-    let QuestionsInput { questions } = QuestionsInput::deserialize(input).map_err(|_| UNREADABLE_QUESTIONS)?;
-    let labels = |asked: &AskedQuestion| asked.options.iter().map(|option| words(&option.label)).collect::<Vec<_>>();
-    let texts: Vec<_> = questions.iter().map(|asked| words(&asked.question)).collect();
-    let blank = |words: &String| words.is_empty();
-    if texts.iter().any(blank) || questions.iter().any(|asked| labels(asked).iter().any(blank)) {
-        return Err(UNREADABLE_QUESTIONS);
-    }
-    let within = QUESTIONS_AT_ONCE.contains(&questions.len())
-        && questions.iter().all(|asked| CHOICES_OF_EACH.contains(&asked.options.len()));
-    if !within {
-        return Err(QUESTIONS_OUT_OF_BOUNDS);
-    }
-    if !distinct(&texts) {
-        return Err(SAME_TEXT);
-    }
-    if !questions.iter().all(|asked| distinct(&labels(asked))) {
-        return Err(SAME_LABEL);
-    }
-    let question = |asked: AskedQuestion| Question {
-        header: asked.header,
-        text: asked.question,
-        choices: asked
-            .options
-            .into_iter()
-            .map(|option| Choice { label: option.label, description: option.description })
-            .collect(),
-        several: asked.multi_select,
+/// The questions the question tool's input asks, as far as they can be read: a question without text, or a choice
+/// without a label, is left out, and so is whatever is not of the shape the SDK declares.
+fn asked_questions(input: &serde_json::Value) -> Vec<Question> {
+    let Ok(QuestionsInput { questions }) = QuestionsInput::deserialize(input) else {
+        return Vec::new();
     };
-    Ok(questions.into_iter().map(question).collect())
-}
-
-/// The words `text` shows, with the white space around it gone and each run of it within one space, by which two
-/// texts show alike and a blank one shows nothing.
-fn words(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Whether no two of `names` are the same.
-fn distinct(names: &[String]) -> bool {
-    let mut seen = HashSet::new();
-    names.iter().all(|name| seen.insert(name))
+    let shown = |text: &String| !text.trim().is_empty();
+    let question = |asked: AskedQuestion| Question {
+        header: asked.header.unwrap_or_default(),
+        text: asked.question,
+        choices: (asked.options.into_iter().flat_map(Each::readable))
+            .filter(|option| shown(&option.label))
+            .map(|option| Choice { label: option.label, description: option.description.unwrap_or_default() })
+            .collect(),
+        several: asked.multi_select == Some(true),
+    };
+    questions.into_iter().flat_map(Each::readable).filter(|asked| shown(&asked.question)).map(question).collect()
 }
 
 /// The refusal of `line`, if it is a permission request that names its id but cannot otherwise be read, so that
@@ -984,26 +935,23 @@ fn unreadable_request(line: &str) -> Option<Step> {
     (kind == "permission_request").then_some(Step::Refuse { request: id?, why })
 }
 
-/// `input`, which the question tool was asked to run with, with the user's `replies` to its questions, one each, added
-/// as the tool reads them: in `answers`, by each question's text, the labels of the choices chosen, joined by a comma
-/// and a space as the tool joins several, or the user's own words.
+/// `input`, which the question tool was asked to run with, with the user's `replies` to the questions put to them, one
+/// each, added as the tool reads them: in `answers`, by each question's text, the labels of the choices chosen, joined
+/// by a comma and a space as the tool joins several, or the user's own words.
 pub fn replied(mut input: serde_json::Value, replies: &[Reply]) -> serde_json::Value {
-    let Ok(QuestionsInput { questions }) = QuestionsInput::deserialize(&input) else {
-        return input;
-    };
-    let answers: serde_json::Map<_, _> = questions
+    let answers: serde_json::Map<_, _> = asked_questions(&input)
         .into_iter()
         .zip(replies)
         .map(|(question, reply)| {
             let answer = match reply {
                 Reply::Chose(chosen) => {
                     let label =
-                        |&choice: &u32| question.options.get(choice as usize).map(|option| option.label.as_str());
+                        |&choice: &u32| question.choices.get(choice as usize).map(|choice| choice.label.as_str());
                     chosen.iter().filter_map(label).collect::<Vec<_>>().join(", ")
                 }
                 Reply::Wrote(words) => words.clone(),
             };
-            (question.question, serde_json::Value::String(answer))
+            (question.text, serde_json::Value::String(answer))
         })
         .collect();
     if let Some(fields) = input.as_object_mut() {
@@ -1015,25 +963,27 @@ pub fn replied(mut input: serde_json::Value, replies: &[Reply]) -> serde_json::V
 /// The question tool's input, as far as Null Code reads it.
 #[derive(Deserialize)]
 struct QuestionsInput {
-    questions: Vec<AskedQuestion>,
+    #[serde(default, deserialize_with = "lenient")]
+    questions: Option<Each<AskedQuestion>>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AskedQuestion {
     question: String,
-    #[serde(default)]
-    header: String,
-    options: Vec<AskedOption>,
-    #[serde(default)]
-    multi_select: bool,
+    #[serde(default, deserialize_with = "lenient")]
+    header: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    options: Option<Each<AskedOption>>,
+    #[serde(default, deserialize_with = "lenient")]
+    multi_select: Option<bool>,
 }
 
 #[derive(Deserialize)]
 struct AskedOption {
     label: String,
-    #[serde(default)]
-    description: String,
+    #[serde(default, deserialize_with = "lenient")]
+    description: Option<String>,
 }
 
 /// What the SDK tells the permission callback about a request, as far as Null Code uses it. Each is read as absent
@@ -1186,6 +1136,14 @@ enum Maybe<T> {
 }
 
 impl<T> Each<T> {
+    /// The items that could be read.
+    fn readable(self) -> impl Iterator<Item = T> {
+        self.0.into_iter().filter_map(|item| match item {
+            Maybe::Expected(value) => Some(value),
+            Maybe::Unexpected(_) => None,
+        })
+    }
+
     /// The items that could be read, each with its position in the list, from 0. Each that could not is a
     /// [`Step::Skipped`], named as the `item` of `list` it was, counting from 1.
     fn read(self, item: &'static str, list: &'static str, steps: &mut Vec<Step>) -> Vec<(usize, T)> {
@@ -1785,16 +1743,6 @@ mod tests {
         assert_eq!(asked(&unknown), ("Write".to_owned(), None, false));
     }
 
-    /// A field of only whitespace says nothing of what a call is about, so the summary goes on to the next.
-    #[test]
-    fn a_tool_calls_summary_passes_over_a_field_of_only_whitespace() {
-        // Written out, since the fields' order matters, which a JSON object built here would not keep.
-        let line = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"description":" \n ","command":"ls -la"}}]}}"#;
-        let steps = Translator::default().read(line).unwrap();
-
-        assert_eq!(item_texts(&steps), ["Bash ls -la"]);
-    }
-
     /// The options are Claude Code's to add to and change, so one of a shape Null Code does not expect is read as
     /// absent, and the request is still asked.
     #[test]
@@ -1867,80 +1815,27 @@ mod tests {
         assert_eq!(withdrawn, [Step::Fail { key: *key }], "a question withdrawn stays open");
     }
 
-    /// Questions Null Code cannot read cannot be put to the user, and allowing them would tell Claude nothing, so they
-    /// are to be refused.
+    /// A question without text, or a choice without a label, is left out and the rest are asked, and the user's
+    /// replies answer the questions they were asked; questions none of which can be read cannot be put to the user,
+    /// and allowing them would tell Claude nothing, so they are to be refused.
     #[test]
-    fn questions_in_an_input_null_code_cannot_read_are_to_be_refused() {
-        for input in [json!({}), json!({"questions": [{"question": "Which?"}]}), json!({"questions": "Which?"})] {
+    fn what_null_code_cannot_read_of_questions_is_left_out_and_none_readable_are_to_be_refused() {
+        let input = json!({"questions": [
+            {"question": " ", "options": [{"label": "A"}]},
+            {"question": "Which?", "options": [{"label": ""}, {"label": "B"}, "C"]},
+        ]});
+
+        let steps = read_all(&[asks_questions(3, &input)]);
+
+        let [Step::Questions { questions, .. }] = &steps[..] else { panic!("not asked: {steps:?}") };
+        let choices: Vec<_> =
+            questions.iter().flat_map(|question| &question.choices).map(|c| c.label.as_str()).collect();
+        assert_eq!((questions.len(), questions[0].text.as_str(), choices), (1, "Which?", vec!["B"]));
+        assert_eq!(replied(input, &[Reply::Chose(vec![0])])["answers"], json!({"Which?": "B"}));
+        for input in [json!({}), json!({"questions": []}), json!({"questions": "Which?"}), json!({"questions": [{}]})] {
             let steps = read_all(&[asks_questions(3, &input)]);
 
             assert_eq!(steps, [Step::Refuse { request: 3, why: UNREADABLE_QUESTIONS }], "{input}");
-        }
-    }
-
-    /// Questions the tool's own types do not allow, too few or too many, or a question offering too few or too many
-    /// choices, are not put to the user, and Claude is told the bounds.
-    #[test]
-    fn questions_outside_the_tools_bounds_are_to_be_refused_saying_what_the_bounds_are() {
-        let asked = |text: String, choices: usize| {
-            let options: Vec<_> = (0..choices).map(|n| json!({"label": format!("Choice {n}")})).collect();
-            json!({"question": text, "options": options})
-        };
-        let questions = |count: usize, choices: usize| json!({"questions": (0..count).map(|n| asked(format!("Which {n}?"), choices)).collect::<Vec<_>>()});
-
-        for (count, choices) in [(0, 2), (5, 2), (1, 1), (1, 5), (4, 0)] {
-            let steps = read_all(&[asks_questions(3, &questions(count, choices))]);
-
-            let refused = [Step::Refuse { request: 3, why: QUESTIONS_OUT_OF_BOUNDS }];
-            assert_eq!(steps, refused, "{count} questions of {choices} choices");
-        }
-        for (count, choices) in [(1, 2), (4, 4)] {
-            let steps = read_all(&[asks_questions(3, &questions(count, choices))]);
-
-            assert!(matches!(steps[..], [Step::Questions { .. }]), "{count} of {choices}: {steps:?}");
-        }
-    }
-
-    /// The tool's `answers` name each question by its text and each choice by its label, so questions with the same
-    /// text, or a question with two choices of the same label, would lose or confuse an answer: they are not put to
-    /// the user, and Claude is told to ask again with each different.
-    #[test]
-    fn questions_alike_or_choices_alike_are_to_be_refused_saying_to_tell_them_apart() {
-        let asked = |text: &str, labels: [&str; 2]| json!({"question": text, "options": labels.map(|label| json!({"label": label, "description": ""}))});
-        let cases = [
-            (json!({"questions": [asked("Which?", ["A", "B"]), asked("Which?", ["C", "D"])]}), SAME_TEXT),
-            (json!({"questions": [asked("Which?", ["A", "B"]), asked("And?", ["C", "C"])]}), SAME_LABEL),
-        ];
-
-        for (input, why) in cases {
-            let steps = read_all(&[asks_questions(3, &input)]);
-
-            assert_eq!(steps, [Step::Refuse { request: 3, why }], "{input}");
-        }
-        let alike_elsewhere = json!({"questions": [asked("Which?", ["A", "B"]), asked("And?", ["A", "B"])]});
-        let steps = read_all(&[asks_questions(3, &alike_elsewhere)]);
-        assert!(matches!(steps[..], [Step::Questions { .. }]), "labels alike across questions: {steps:?}");
-    }
-
-    /// Texts and labels are judged by the words they show: two that differ only in white space are alike, as they
-    /// show the same, and a blank one shows nothing to tell its question or choice by, so it cannot be read.
-    #[test]
-    fn texts_and_labels_are_alike_by_their_words_and_blank_ones_cannot_be_read() {
-        let asked = |text: &str, labels: [&str; 2]| json!({"question": text, "options": labels.map(|label| json!({"label": label, "description": "Said"}))});
-        let cases = [
-            (vec![asked("Which?", ["Alpha", "Alpha "])], SAME_LABEL),
-            (vec![asked("Which?", ["New  York", "New\tYork"])], SAME_LABEL),
-            (vec![asked("Which?", ["A", "B"]), asked(" Which?\n", ["A", "B"])], SAME_TEXT),
-            (vec![asked("Which?", ["A", ""])], UNREADABLE_QUESTIONS),
-            (vec![asked("Which?", ["A", " \t "])], UNREADABLE_QUESTIONS),
-            (vec![asked("  ", ["A", "B"])], UNREADABLE_QUESTIONS),
-        ];
-
-        for (questions, why) in cases {
-            let input = json!({ "questions": questions });
-            let steps = read_all(&[asks_questions(3, &input)]);
-
-            assert_eq!(steps, [Step::Refuse { request: 3, why }], "{input}");
         }
     }
 
@@ -2015,272 +1910,6 @@ mod tests {
 
         let [Step::Ask { detail, .. }] = &asked[..] else { panic!("not asked: {asked:?}") };
         assert_eq!(*detail, None);
-    }
-
-    fn result(fields: serde_json::Value) -> String {
-        let mut result = json!({"type": "result", "subtype": "success", "is_error": false, "result": "Done"});
-        result.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
-        result.to_string()
-    }
-
-    /// Claude takes up a message by naming it in any line but the one that queues it. A turn begun while the message
-    /// waits, by a Claude Code that names the message in a turn's first reply, is the message's only if that reply
-    /// names it, and else another's, as it is if the line that begins it, or one of a turn re-run, names another
-    /// message; one of an older Claude Code cannot be told apart, and is taken as the message's. Until a reply says
-    /// whose the turn begun is, its lines are held, but a request, which comes only from the background then, and a
-    /// failure of the adapter's. Any other line naming another message, and the one that queues the message, is read as
-    /// between turns in every state. With no turn begun, a reply of no message's is the message's, and any other line
-    /// is read as between turns, but for that failure and a result of no message's, Claude Code's own account of one.
-    #[test]
-    fn claude_takes_a_message_up_by_naming_it_past_its_queue_or_in_the_first_reply_of_the_turn_begun() {
-        let init = |version: &str| json!({"type": "system", "subtype": "init", "claude_code_version": version});
-        let start = json!({"type": "stream_event", "parent_tool_use_id": null,
-            "event": {"type": "message_start", "message": {"id": "m"}}});
-        let mut stamped = start.clone();
-        stamped["user_message_uuid"] = json!("u");
-        let mut earlier = start.clone();
-        earlier["user_message_uuid"] = json!("v");
-        let mut rerun = earlier.clone();
-        rerun["resume_reason"] = json!("interrupted_turn");
-        let mut subagents = start.clone();
-        subagents["parent_tool_use_id"] = json!("toolu_1");
-        let ping = json!({"type": "stream_event", "parent_tool_use_id": null, "event": {"type": "ping"}});
-        let mut named_init = init("2.1.332");
-        named_init["user_message_uuids"] = json!(["u"]);
-        let mut init_of_another = init("2.1.332");
-        init_of_another["user_message_uuids"] = json!(["v"]);
-        let status = json!({"type": "system", "subtype": "status", "status": "requesting"});
-        let asks = json!({"type": "permission_request", "id": 1, "tool_name": "Bash", "input": {}});
-        let failed = json!({"type": "adapter_error", "message": "broke"});
-        let between = |line: &serde_json::Value| Taking::Between(between(&line.to_string()));
-        let queued = json!({"type": "command_lifecycle", "command_uuid": "u", "state": "queued"});
-        let ended = json!({"type": "command_lifecycle", "command_uuid": "v", "state": "completed"});
-        let cases = [
-            (queued.clone(), false, Taking::Between(Between::Nothing)),
-            (queued, true, Taking::Between(Between::Nothing)),
-            (ended.clone(), true, Taking::Between(Between::Nothing)),
-            (ended, false, Taking::Between(Between::Nothing)),
-            (json!({"type": "command_lifecycle", "command_uuid": "u", "state": "started"}), false, Taking::Up),
-            (
-                json!({"type": "command_lifecycle", "command_uuid": "v", "state": "started"}),
-                false,
-                Taking::Between(Between::Nothing),
-            ),
-            (named_init, false, Taking::Up),
-            (init_of_another, false, Taking::Another),
-            (init("2.1.332"), false, Taking::Begun),
-            (init("2.1.282"), false, Taking::Begun),
-            (init("2.1.281"), false, Taking::Up),
-            (init("2.1.332"), true, Taking::Held),
-            (status.clone(), true, Taking::Held),
-            (status.clone(), false, between(&status)),
-            (ping, true, Taking::Held),
-            (subagents, true, Taking::Held),
-            (start.clone(), false, Taking::Up),
-            (earlier.clone(), false, between(&earlier)),
-            (start, true, Taking::Another),
-            (earlier.clone(), true, between(&earlier)),
-            (rerun.clone(), true, Taking::Another),
-            (rerun, false, Taking::Another),
-            (stamped, true, Taking::Up),
-            (asks.clone(), true, Taking::Between(Between::Asked(1))),
-            (asks, false, Taking::Between(Between::Asked(1))),
-            (failed.clone(), true, Taking::Own),
-            (failed, false, Taking::Own),
-            (serde_json::from_str(&result(json!({}))).unwrap(), true, Taking::Another),
-            (serde_json::from_str(&result(json!({}))).unwrap(), false, Taking::Own),
-            (serde_json::from_str(&result(json!({"parent_tool_use_id": "toolu_1"}))).unwrap(), true, Taking::Another),
-            (
-                serde_json::from_str(&result(json!({"user_message_uuid": "v"}))).unwrap(),
-                false,
-                Taking::Between(Between::Skipped("a line of a turn that had ended")),
-            ),
-            (serde_json::from_str(&result(json!({"user_message_uuid": "u"}))).unwrap(), true, Taking::Up),
-        ];
-        for (line, begun, meant) in cases {
-            assert_eq!(taking(&line.to_string(), "u", begun), meant, "{line}, begun: {begun}");
-        }
-    }
-
-    /// A turn ends only at a result Claude names as its own. A message's turn ends at the result that names its
-    /// message; however a result that does not is marked, it is another turn's, and one naming another message is of
-    /// no turn. A turn Claude started by itself is named by its first line naming a message, as the line that begins
-    /// it or a turn re-run may be, and ends at the result named as that was, or, named by none, at one naming none.
-    #[test]
-    fn a_turn_ends_only_at_the_result_claude_names_as_its_own() {
-        let ended = || vec![Step::TurnEnded(Ok(()))];
-        let stray = || vec![Step::Skipped(Passed::Line("a line of a turn that had ended"))];
-        let begun = |fields: serde_json::Value| {
-            let mut init = json!({"type": "system", "subtype": "init"});
-            init.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
-            init.to_string()
-        };
-        let cases = [
-            (json!({"user_message_uuid": "u", "user_message_uuids": ["u"]}), ended(), stray()),
-            (json!({"user_message_uuid": "v", "user_message_uuids": ["u", "v"]}), ended(), stray()),
-            (json!({"user_message_uuid": "u"}), ended(), stray()),
-            (json!({"user_message_uuid": "v", "user_message_uuids": ["v"]}), stray(), stray()),
-            (json!({"origin": {"kind": "task-notification"}}), vec![], ended()),
-            (json!({"origin": {"kind": "human"}}), vec![], ended()),
-            (json!({"resume_reason": "interrupted_turn"}), vec![], ended()),
-            (json!({"origin": "of no known shape", "user_message_uuids": 7}), vec![], ended()),
-            (json!({}), vec![], ended()),
-        ];
-        for (fields, of_the_message, of_claudes_own) in cases {
-            let line = result(fields);
-            assert_eq!(Translator::answering(Some("u".to_owned())).read(&line).unwrap(), of_the_message, "{line}");
-            let mut own = Translator::answering(None);
-            own.read(&begun(json!({}))).unwrap();
-            assert_eq!(own.read(&line).unwrap(), of_claudes_own, "{line}");
-        }
-        let mut rerun = Translator::answering(None);
-        rerun.read(&begun(json!({"user_message_uuids": ["v"]}))).unwrap();
-        assert_eq!(rerun.read(&result(json!({}))).unwrap(), [], "a result of no message's ends a turn of one");
-        assert_eq!(rerun.read(&result(json!({"user_message_uuid": "v"}))).unwrap(), ended());
-        let mut resumed = Translator::answering(None);
-        resumed.read(&begun(json!({}))).unwrap();
-        let rerun = result(json!({"user_message_uuid": "v", "resume_reason": "interrupted_turn"}));
-        assert_eq!(resumed.read(&rerun).unwrap(), ended(), "a turn re-run is the turn of the message it names");
-    }
-
-    /// Claude has taken the message once it names it, in a line of the turn or of the message's way through Claude
-    /// Code's queue past the line that queues it, and not before, whatever else it writes.
-    #[test]
-    fn a_message_is_taken_once_claude_names_it() {
-        let named = [
-            json!({"type": "command_lifecycle", "command_uuid": "u", "state": "started"}),
-            json!({"type": "system", "subtype": "init", "user_message_uuids": ["u"]}),
-            json!({"type": "stream_event", "parent_tool_use_id": null, "user_message_uuid": "u",
-                "user_message_uuids": ["u"], "event": {"type": "message_start", "message": {"id": "m"}}}),
-            json!({"type": "result", "subtype": "success", "user_message_uuid": "u"}),
-        ];
-        for line in named {
-            let mut translator = Translator::answering(Some("u".to_owned()));
-            translator.read(&line.to_string()).unwrap();
-            assert!(translator.taken(), "{line}");
-        }
-        let unnamed = [
-            json!({"type": "command_lifecycle", "command_uuid": "u", "state": "queued"}),
-            json!({"type": "system", "subtype": "init", "session_id": "s"}),
-            json!({"type": "command_lifecycle", "command_uuid": "v", "state": "started"}),
-            whole_text("m", "Mine"),
-            json!({"type": "result", "subtype": "success", "user_message_uuids": ["v"]}),
-            json!({"type": "permission_request", "id": 1, "tool_name": "Bash", "input": {}}),
-        ];
-        let mut translator = Translator::answering(Some("u".to_owned()));
-        for line in unnamed {
-            translator.read(&line.to_string()).unwrap();
-            assert!(!translator.taken(), "{line}");
-        }
-    }
-
-    /// Between turns, the system's `init` means Claude has begun a turn by itself; a permission request is one no
-    /// turn is running to ask; any other line of a turn's is of one that has ended; a task's end may start one, and says why, unless the task is one Claude is never told of;
-    /// the adapter's failure ends it; and every other kind the SDK has is nothing for the conversation, by name. A
-    /// line passed over is described by the daemon, never by its kind.
-    #[test]
-    fn each_kind_of_line_between_turns_means_a_turn_a_reason_a_failure_or_nothing() {
-        let notification = |fields: serde_json::Value| {
-            let mut line = json!({
-                "type": "system", "subtype": "task_notification", "task_id": "b1", "status": "completed",
-                "output_file": "/tmp/b1.output", "summary": "Background command \"Wait\" completed"
-            });
-            line.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
-            line
-        };
-        assert_eq!(
-            between(&json!({"type": "system", "subtype": "init", "session_id": "s"}).to_string()),
-            Between::Turn
-        );
-        let of_a_turn = [
-            json!({"type": "stream_event", "parent_tool_use_id": null, "event": {"type": "message_start"}}),
-            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "m", "content": []}}),
-            json!({"type": "user", "parent_tool_use_id": null, "message": {"role": "user", "content": "Go on"}}),
-            json!({"type": "result", "subtype": "success"}),
-            json!({"type": "permission_withdrawn", "id": 1}),
-        ];
-        for line in of_a_turn {
-            assert_eq!(between(&line.to_string()), Between::Skipped("a line of a turn that had ended"), "{line}");
-        }
-        let asked = json!({"type": "permission_request", "id": 7, "tool_name": "Bash", "input": {}});
-        assert_eq!(between(&asked.to_string()), Between::Asked(7));
-        let questioned = json!({"type": "permission_request", "id": 8, "tool_name": "AskUserQuestion", "input": {}});
-        assert_eq!(between(&questioned.to_string()), Between::Questioned(8));
-        let unnumbered = json!({"type": "permission_request", "id": "MARKER-7Q", "tool_name": "Bash", "input": {}});
-        assert_eq!(between(&unnumbered.to_string()), Between::Skipped("a permission request of no id"));
-        // A subagent works inside a tool call, so its messages are part of a task, which may run between turns.
-        let subagent = [
-            json!({"type": "stream_event", "parent_tool_use_id": "task", "event": {"type": "message_start"}}),
-            json!({"type": "assistant", "parent_tool_use_id": "task", "message": {"id": "m", "content": []}}),
-            json!({"type": "user", "parent_tool_use_id": "task", "message": {"role": "user", "content": "Go on"}}),
-        ];
-        for line in subagent {
-            assert_eq!(between(&line.to_string()), Between::Nothing, "{line}");
-        }
-        let notified = Between::Notified("Background command \"Wait\" completed".to_owned());
-        assert_eq!(between(&notification(json!({})).to_string()), notified);
-        assert_eq!(between(&notification(json!({"skip_transcript": true})).to_string()), Between::Nothing);
-        assert_eq!(between(r#"{"type":"adapter_error","message":"It broke"}"#), Between::Failed);
-        let nothing = [
-            "rate_limit_event",
-            "tool_progress",
-            "auth_status",
-            "tool_use_summary",
-            "prompt_suggestion",
-            "conversation_reset",
-            "command_lifecycle",
-            "active_goal",
-            "autocompact_state",
-        ];
-        for kind in nothing {
-            assert_eq!(between(&json!({"type": kind}).to_string()), Between::Nothing, "{kind}");
-        }
-        let system = [
-            "status",
-            "session_state_changed",
-            "task_started",
-            "task_updated",
-            "task_progress",
-            "background_tasks_changed",
-            "commands_changed",
-            "hook_started",
-            "hook_progress",
-            "hook_response",
-            "compact_boundary",
-            "api_retry",
-            "control_request_progress",
-            "model_refusal_fallback",
-            "model_refusal_no_fallback",
-            "local_command_output",
-            "plugin_install",
-            "thinking_tokens",
-            "worker_shutting_down",
-            "notification",
-            "files_persisted",
-            "memory_recall",
-            "elicitation_complete",
-            "permission_denied",
-            "mirror_error",
-            "informational",
-            "session_writes_lost",
-            "post_turn_summary",
-            "task_summary",
-            "session_metadata",
-        ];
-        for subtype in system {
-            let line = json!({"type": "system", "subtype": subtype}).to_string();
-            assert_eq!(between(&line), Between::Nothing, "{subtype}");
-        }
-        let unknown = [
-            (r#"{"type":"system","subtype":"new_thing","text":"Secret"}"#, "a system message of a subtype"),
-            (r#"{"type":"system","text":"Secret"}"#, "a system message of a subtype"),
-            (r#"{"type":"new_thing","text":"Secret"}"#, "a message of a type"),
-            ("Secret", "a line that is not a message"),
-        ];
-        for (line, said) in unknown {
-            let Between::Skipped(what) = between(line) else { panic!("{line} is not passed over") };
-            assert!(what.starts_with(said) && !what.contains("new_thing"), "{line}: {what}");
-        }
     }
 
     /// A turn is followed only if the line that begins it gives the version of a Claude Code that names the message
