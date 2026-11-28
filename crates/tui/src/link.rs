@@ -1,5 +1,6 @@
 //! The interface's link to its daemon: a connection, and once the app runs, a new connection each time one drops.
 
+use nullcode_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest};
 use nullcode_protocol::{
     ClientMessage, DaemonMessage, DecodeError, Hello, LocalUser, PROTOCOL_VERSION, Thread, ThreadId, decode, encode,
 };
@@ -91,7 +92,36 @@ impl Link {
         Ok(Self::connect_as(path, LocalUser::current(), HELLO_WITHIN).await?)
     }
 
+    /// Connects to the daemon at `path` as [`Self::connect`] does, to speak the machines protocol in its place.
+    pub async fn connect_for_machines(path: &Path) -> io::Result<Self> {
+        let opening = encode(&MachinesHello::current());
+        let mut link = Self::meet(path, LocalUser::current(), HELLO_WITHIN, &opening).await?;
+        let line = next_line(&mut link.lines).await?;
+        link.received += 1;
+        let hello: MachinesHello = decode(&line).map_err(|error| unreadable(link.received, error))?;
+        if !hello.is_compatible() {
+            return Err(io::Error::other(format!(
+                "the daemon speaks machines protocol {}, and this nullcode speaks {MACHINES_VERSION}",
+                hello.machines
+            )));
+        }
+        Ok(link)
+    }
+
+    /// Asks the daemon `request`, over a link [`Self::connect_for_machines`] made, and returns its answer.
+    pub async fn ask(&mut self, request: &MachinesRequest) -> io::Result<MachinesAnswer> {
+        self.writer.write_all(&encode(request)).await?;
+        let line = next_line(&mut self.lines).await?;
+        self.received += 1;
+        decode(&line).map_err(|error| unreadable(self.received, error))
+    }
+
     async fn connect_as(path: &Path, user: LocalUser, hello_within: Duration) -> Result<Self, Failed> {
+        Self::meet(path, user, hello_within, &encode(&Hello::current())).await
+    }
+
+    /// Connects to the daemon at `path`, run by `user`, and exchanges hellos, the client's first line being `opening`.
+    async fn meet(path: &Path, user: LocalUser, hello_within: Duration, opening: &[u8]) -> Result<Self, Failed> {
         let stream = UnixStream::connect(path).await.map_err(|error| match error.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => Failed::Unanswered(io::Error::new(
                 error.kind(),
@@ -124,7 +154,7 @@ impl Link {
         let mut reader = BufReader::new(reader);
 
         let exchange = async {
-            writer.write_all(&encode(&Hello::current())).await?;
+            writer.write_all(opening).await?;
             let mut line = Vec::new();
             reader.read_until(b'\n', &mut line).await?;
             match line.pop() {

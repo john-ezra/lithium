@@ -5,6 +5,7 @@ mod fit;
 mod limits;
 mod link;
 mod list;
+mod machines;
 mod page;
 #[cfg(test)]
 mod reconnecting;
@@ -23,30 +24,66 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const USAGE: &str = "\
+const SYNOPSIS: &str = "\
 usage: nullcode [--agent <name>] [<folder>]
-       nullcode --thread <id>
+       nullcode --thread <id>";
 
+const ABOUT: &str = "\
 Shows a new thread on the agent the daemon knows as <name>, or on the daemon's first agent, working in <folder>, the
 current directory unless given, which starts with the first message sent to it. With --thread, opens the daemon's
 thread <id> instead. Either way, ctrl+t lists every thread the daemon has, to open another or start one.";
 
+/// Every way `nullcode` is run, then what each does.
+fn usage() -> String {
+    format!("{SYNOPSIS}\n{}\n\n{ABOUT}\n\n{}", machines::SYNOPSIS, machines::ABOUT)
+}
+
 fn main() -> ExitCode {
     // Set before the interface takes the terminal, whose own hook restores it and then calls this one.
     log_panics_by_place_only("nullcode");
-    let request = match Request::from_args(std::env::args_os().skip(1)) {
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|first| first == "pair").is_some() {
+        return pair(args);
+    }
+    let request = match Request::from_args(args) {
         Ok(Some(request)) => request,
         Ok(None) => {
-            println!("{USAGE}");
+            println!("{}", usage());
             return ExitCode::SUCCESS;
         }
         Err(error) => {
-            eprintln!("{}\n\n{USAGE}", failure(&error));
+            eprintln!("{}\n\n{}", failure(&error), usage());
             return ExitCode::FAILURE;
         }
     };
     match run(request) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{}", failure(&error));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Carries out `nullcode pair` as the arguments after it say.
+fn pair(args: impl Iterator<Item = OsString>) -> ExitCode {
+    let request = match machines::request(args) {
+        Ok(request) => request,
+        Err(error) => {
+            eprintln!("{}\n\n{}", failure(&error), usage());
+            return ExitCode::FAILURE;
+        }
+    };
+    let done = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())
+        .and_then(|runtime| runtime.block_on(machines::run(request, &local_socket_path())));
+    match done {
+        Ok(said) => {
+            println!("{said}");
+            ExitCode::SUCCESS
+        }
         Err(error) => {
             eprintln!("{}", failure(&error));
             ExitCode::FAILURE

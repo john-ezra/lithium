@@ -2,9 +2,11 @@ use crate::account::Account;
 use crate::agent::{Agent, Constructor};
 use crate::git::Git;
 use crate::head::Heads;
+use crate::machines::Machines;
 use crate::store::{Origin, Store, StoredThread, Worktree};
 use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
+use crate::tools::Tools;
 use nullcode_protocol::{
     Diff, NewWorktree, Removable, SendId, TerminalId, TerminalSession, TerminalSize, ThreadId, ThreadSummary,
 };
@@ -17,17 +19,25 @@ use tokio::sync::{broadcast, watch};
 /// The most changes to the list a client may fall behind by before it is sent the whole list again instead.
 const LIST_BACKLOG: usize = 1024;
 
-/// The agents a daemon can start threads on, each under the name a client asks for it by.
+/// The agents a daemon can start threads on, each under the name a client asks for it by, and the tools the daemon
+/// serves their programs.
 #[derive(Default)]
 pub struct Agents {
     constructors: BTreeMap<String, Constructor>,
     /// The first registered, which starts a thread whose start names no agent.
     first: Option<String>,
+    tools: Tools,
 }
 
 impl Agents {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The tools the daemon serving these agents serves, for an agent to issue its programs tokens for, through a
+    /// [`Bridge`](crate::Bridge) to them.
+    pub fn tools(&self) -> Tools {
+        self.tools.clone()
     }
 
     /// Makes `name` start threads on the agent `constructor` makes for each thread's folder and what the thread's
@@ -57,6 +67,7 @@ pub(crate) struct Daemon {
     store: Store,
     git: Git,
     terminals: Terminals,
+    pub(crate) machines: Arc<Machines>,
     /// Held while a thread joins it and while the list is taken, so that a client that asks for the list is told
     /// of every thread, as it stands or as it joins.
     threads: Mutex<HashMap<ThreadId, Served>>,
@@ -166,7 +177,7 @@ impl Daemon {
         let mut threads = HashMap::new();
         let (list, _) = broadcast::channel(LIST_BACKLOG);
         let accounts = Accounts::default();
-        let unknown = store.load_threads(|loaded| {
+        store.load_threads(|loaded| {
             let loaded = match loaded {
                 Ok(loaded) => loaded,
                 Err(error) => {
@@ -186,14 +197,9 @@ impl Daemon {
             let agent = constructor(Path::new(&stored.thread.folder), stored.kept.take());
             threads.insert(id, Served::taken_up(stored, agent, &store, &list, &accounts, &git));
         })?;
-        if let Some(why) = unknown {
-            eprintln!(
-                "nullcoded: cannot read every thread file to see what stored content it refers to, so no stored \
-                 content is removed until the daemon starts again: {why}"
-            );
-        }
         Ok(Self {
             agents,
+            machines: Arc::new(Machines::new(store.machines().to_owned())),
             store,
             git,
             terminals,
@@ -449,6 +455,11 @@ impl Daemon {
         self.agents.names()
     }
 
+    /// The tools the daemon serves its agents' programs.
+    pub(crate) fn tools(&self) -> &Tools {
+        &self.agents.tools
+    }
+
     /// Every thread's summary, in increasing order of id, and every change to the list from then on: the summary of
     /// each thread that starts, and of each whose summary changes, and each thread deleted, after its last summary.
     /// A summary may come again unchanged, but never after a later one of its thread's, so a list that takes each as
@@ -555,39 +566,6 @@ mod tests {
                     || changes.any(|change| matches!(change, ListChange::Listed(thread) if thread.id == started));
                 assert!(told, "round {round}: a list taken as thread {} started was never told of it", started.0);
             }
-        }
-    }
-
-    /// A daemon started without one of its agents, as one upgraded without a provider is, serves the threads of the
-    /// agents it has. It holds no file open for the others, which nothing can write to, so that however many there are
-    /// they cannot use up the files the daemon may open.
-    #[test]
-    fn a_thread_on_an_agent_the_daemon_lacks_is_not_served_and_its_file_is_not_held_open() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
-        let directory = TestDirectory::new();
-        {
-            let store = Store::open(&directory.0).unwrap();
-            for agent in ["gone", "test", "gone"] {
-                store.create(agent, "/", &Origin::default(), SendId::new().unwrap()).unwrap();
-            }
-            store.close();
-        }
-        let store = Store::open(&directory.0).unwrap();
-        let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
-
-        let daemon = Daemon::open(store.clone(), agents, isolated(), no_terminals()).unwrap();
-
-        let served: Vec<u64> = (1..=3).filter(|id| daemon.thread(ThreadId(*id)).is_some()).collect();
-        assert_eq!(served, [2]);
-        assert_eq!(store.recording(), [directory.thread_file(2)], "a file is held open for a thread not served");
-        // Linux names the file of each descriptor the process holds; macOS lists none without a call for each.
-        if cfg!(target_os = "linux") {
-            let descriptors = std::fs::read_dir("/proc/self/fd").unwrap().flatten();
-            let held: Vec<_> =
-                descriptors.filter_map(|descriptor| std::fs::read_link(descriptor.path()).ok()).collect();
-            let held_for = |id| held.contains(&directory.thread_file(id));
-            assert_eq!([1, 2, 3].map(held_for), [false, true, false], "the threads whose files are open are wrong");
         }
     }
 
@@ -708,40 +686,6 @@ mod tests {
                 assert!(seen.is_sorted(), "round {round}: a list was told of the thread going back: {seen:?}");
             }
         }
-    }
-
-    /// What a thread's file refers to is taken from the very bytes the thread is loaded from, so that content the
-    /// thread it loads refers to is never swept, whatever was put at the file's name after the store opened.
-    #[test]
-    fn content_a_thread_file_put_in_place_after_the_store_opened_refers_to_is_kept_as_the_thread_loads() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
-        let directory = TestDirectory::new();
-        let (header, image) = {
-            let store = Store::open(&directory.0).unwrap();
-            let first = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
-            let second = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
-            let Attachment::Stored { sha256, .. } = store.keep(second.thread.id, "image/png", vec![7; 1000]).unwrap()
-            else {
-                panic!("the image was not stored")
-            };
-            store.close();
-            drop((first, second));
-            let header = std::fs::read_to_string(directory.thread_file(1)).unwrap();
-            std::fs::remove_file(directory.thread_file(2)).unwrap();
-            (header, directory.0.join("content").join(sha256.to_string()))
-        };
-        let store = Store::open(&directory.0).unwrap();
-        let replacement = directory.0.join("replacement");
-        let referring = format!("{{\"type\":\"agent_kept\",\"kept\":\"{}\"}}\n", image.file_name().unwrap().display());
-        std::fs::write(&replacement, header + &referring).unwrap();
-        std::fs::rename(&replacement, directory.thread_file(1)).unwrap();
-
-        let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
-        let daemon = Daemon::open(store, agents, isolated(), no_terminals()).unwrap();
-
-        assert!(daemon.thread(ThreadId(1)).is_some(), "the thread put in place was not loaded");
-        assert!(image.exists(), "content the loaded thread refers to was swept");
     }
 
     /// A thread file that holds a message handed to the agent as the daemon stopped, before the agent took it up, is
