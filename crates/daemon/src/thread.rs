@@ -478,6 +478,9 @@ async fn answer(
     let folder = record.lock().thread.folder.clone();
     // An agent that panicked as it waited to wake is not asked again until it has taken a turn.
     let mut listening = true;
+    // How many turns the thread had as the last turn here ended, when its checkpoint was made, or found not to be
+    // makeable, as it would be again before the next turn.
+    let mut checkpointed = None;
     loop {
         let opening = tokio::select! {
             // A rewind comes before any turn, which would otherwise be rewound with the rest; and what the agent has
@@ -501,7 +504,9 @@ async fn answer(
                 None => return,
             },
         };
-        if let Some(checkpoints) = &checkpoints {
+        if let Some(checkpoints) = &checkpoints
+            && checkpointed != Some(record.turns())
+        {
             checkpoints.before_turn(Path::new(&folder), record.turns()).await;
         }
         let Some((mut turn, interrupted)) = Turn::begin(record.clone(), store.clone(), account.clone(), &opening)
@@ -520,7 +525,9 @@ async fn answer(
         }
         turn.finish(ending);
         if let Some(checkpoints) = &checkpoints {
-            checkpoints.after_turn(Path::new(&folder), record.turns()).await;
+            let turns = record.turns();
+            checkpoints.after_turn(Path::new(&folder), turns).await;
+            checkpointed = Some(turns);
         }
     }
 }
