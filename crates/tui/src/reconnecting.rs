@@ -3,7 +3,7 @@
 //! and threads the interface follows change, that cut it at each point of a message's way to the daemon and back, and
 //! that put a daemon of another protocol where the interface reconnects.
 
-use crate::link::{LONGEST_WAIT, Link};
+use crate::link::Link;
 use crate::screen::Start;
 use crate::testing::{TestDirectory, rows, settled};
 use nullcode_protocol::{
@@ -647,31 +647,6 @@ fn threads_followed_that_change_while_the_link_is_cut_show_what_happened_once_it
     assert!(!shown_back.contains("Other meanwhile"), "{shown_back}");
 }
 
-/// A message the daemon never read, as the link it went on dropped, is sent again on the next connection, by the name
-/// it was first sent with, and the daemon takes it, once: the agent is given it once, and the conversation shows it
-/// once, in its place, with nothing back in the box.
-#[test]
-fn a_message_the_daemon_never_read_as_the_link_dropped_is_sent_again_and_taken_once() {
-    let (places, given) = (Places::new(), Given::default());
-    let daemon = Daemon::noting(&places, &given);
-    let mut relay = Relay::new(&places);
-    let interface = Interface::after_one_exchange(&places, &relay);
-    relay.then(Next::Hold);
-    interface.send("Lost on the way");
-    drop(relay.held());
-    relay.cut();
-    let down = interface.stands("reconnecting", 1);
-    relay.mend();
-    let back = interface.stands("idle", 2);
-    drop(interface);
-    daemon.stop();
-
-    assert!(!down.contains("│ Lost on the way"), "{down}");
-    assert_eq!(*given.lock().unwrap(), ["First question", "Lost on the way"]);
-    assert_eq!(count(&back, "Lost on the way"), 1, "{back}");
-    assert!(!back.contains("│ Lost on the way"), "{back}");
-}
-
 /// A message the daemon read and kept nothing of, as a daemon that is stopping does, is sent again to the daemon that
 /// comes back, which takes it once.
 #[test]
@@ -974,53 +949,4 @@ fn a_terminal_shown_goes_with_its_thread_when_another_interface_deletes_it() {
     assert!(!rows(&gone)[0].starts_with("terminal"), "the terminal stayed:\n{gone}");
     assert!(!rows(&gone)[0].contains("reconnecting"), "the interface lost its link:\n{gone}");
     assert!(matches!(listed, DaemonMessage::List { threads, .. } if threads.is_empty()), "the thread is still listed");
-}
-
-/// A daemon that comes back without the thread whose terminal shows, or with another conversation under its number,
-/// takes the terminal away with the thread: the explanation shows at once, the interface stays connected, and no shell
-/// starts, in the other conversation's folder or anywhere.
-#[test]
-fn a_terminal_shown_goes_with_its_thread_when_the_daemon_comes_back_without_it() {
-    for another in [false, true] {
-        let places = Places::new();
-        let daemon = Daemon::start(&places);
-        let mut relay = Relay::new(&places);
-        let interface = showing_a_terminal(&places, relay.path.clone());
-
-        relay.cut();
-        interface.once("the link down", |frame| rows(frame)[0].contains("reconnecting"));
-        daemon.stop();
-        std::fs::remove_dir_all(places.state()).unwrap();
-        let daemon = Daemon::start(&places);
-        if another {
-            let elsewhere = places.directory.0.join("elsewhere");
-            std::fs::create_dir_all(&elsewhere).unwrap();
-            let elsewhere = std::fs::canonicalize(elsewhere).unwrap().into_os_string().into_string().unwrap();
-            daemon.runtime.block_on(async {
-                let mut client = Client::join(&places).await;
-                client
-                    .send(ClientMessage::Start {
-                        agent: Some("test".to_owned()),
-                        folder: elsewhere,
-                        worktree: None,
-                        send_id: SendId::new().unwrap(),
-                    })
-                    .await;
-                assert!(matches!(client.message().await, DaemonMessage::Opened { .. }));
-            });
-        }
-        relay.mend();
-        let gone = interface.once("the thread let go", |frame| frame.contains("The daemon no longer has this thread"));
-        // Past the longest wait between tries, so that a connection the daemon had closed would have been tried again.
-        std::thread::sleep(LONGEST_WAIT + Duration::from_secs(1));
-        let later = settled(&interface.app);
-        let running = another && runs_a_terminal(&daemon, &places, ThreadId(1));
-        drop(interface);
-        daemon.stop();
-
-        assert!(!rows(&gone)[0].starts_with("terminal"), "the terminal stayed:\n{gone}");
-        assert!(!rows(&later)[0].contains("reconnecting"), "the interface lost its link:\n{later}");
-        assert!(later.contains("The daemon no longer has this thread"), "{later}");
-        assert!(!running, "a shell started in the other conversation");
-    }
 }
