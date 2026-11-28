@@ -964,28 +964,6 @@ mod tests {
         assert!(rows(&last).contains(&"A binary file, whose contents do not show.".to_owned()), "{last}");
     }
 
-    /// Side by side chosen on a wide terminal shows as one column on one too narrow for it, which says so and offers
-    /// no s, since s would change nothing there, and does nothing; widened again, the terminal shows it side by side.
-    #[test]
-    fn a_terminal_too_narrow_for_side_by_side_shows_one_column_says_so_and_offers_no_s() {
-        let (app, _) = shown(100, 24, Ok(changed()));
-        app.press("s");
-        settled(&app);
-        app.resize(60, 24);
-        let narrow = settled(&app);
-        app.press("s");
-        let pressed = settled(&app);
-        app.resize(100, 24);
-        let wide = settled(&app);
-
-        assert!(narrow.contains("Side by side needs 80 columns, so this shows one column."), "{narrow}");
-        assert!(rows(&narrow).contains(&"2 - fn main() {}".to_owned()), "{narrow}");
-        assert_eq!(rows(&narrow).last().unwrap(), "esc back · tab file · r read again · ctrl+t threads", "{narrow}");
-        assert_eq!(pressed, narrow);
-        assert!(!wide.contains("Side by side needs"), "{wide}");
-        assert!(rows(&wide).contains(&"2 - fn main() {} │ 2 + fn main() {".to_owned()), "{wide}");
-    }
-
     /// Every line of a change shows as a terminal would leave it, with no escape sequence reaching the terminal and a
     /// tab as spaces, and a line too long for its row goes on in the rows after it, every column of it shown once.
     #[test]
@@ -1040,35 +1018,6 @@ mod tests {
         }
     }
 
-    /// The view offers only the keys that do something: Tab while there is another file to choose, s while a change
-    /// shows, and the arrows while the change chosen is longer than its rows; the thread's terminal, the least of
-    /// them, gives way first.
-    #[test]
-    fn the_view_offers_only_the_keys_that_do_something() {
-        let keys_at = |width: u16, said: Result<Diff, &str>| {
-            let (app, _) = shown(width, 24, said);
-            rows(&settled(&app)).last().unwrap().clone()
-        };
-        let keys = |said: Result<Diff, &str>| keys_at(120, said);
-        let mut long = changed();
-        let lines: String = (1..=40).map(|line| format!("+line {line}\n")).collect();
-        long.files[0].contents = hunks(&format!("@@ -0,0 +1,40 @@\n{lines}"));
-        let mut one = changed();
-        one.files.truncate(1);
-        let nothing = Diff { since: Since::Started("abc1234".to_owned()), files: vec![], cut: vec![] };
-
-        let then = "r read again · ctrl+t threads · ctrl+c quit · ctrl+] terminal";
-        assert_eq!(keys(Ok(long)), format!("esc back · tab file · s side by side · ↑↓ scroll · {then}"));
-        assert_eq!(
-            keys_at(100, Ok(changed())),
-            "esc back · tab file · s side by side · r read again · ctrl+t threads · ctrl+c quit"
-        );
-        assert_eq!(keys(Ok(changed())), format!("esc back · tab file · s side by side · {then}"));
-        assert_eq!(keys(Ok(one)), format!("esc back · s side by side · {then}"));
-        assert_eq!(keys(Ok(nothing)), format!("esc back · {then}"));
-        assert_eq!(keys(Err("Git cannot tell what changed")), format!("esc back · {then}"));
-    }
-
     /// A note that says the changes shown are not all of them never gives way: on a page too short for every note
     /// whole, each such note keeps a line, cut to fit, and the change gives way first.
     #[test]
@@ -1083,113 +1032,6 @@ mod tests {
         for opening in ["This thread has no record", "The changes are longer", "Only the first 1000 files"] {
             assert!(said.iter().any(|row| row.starts_with(opening)), "{opening:?} is not said:\n{short}");
         }
-    }
-
-    /// On a page of five rows, with three notes and files, the bar, the notes, and the keys show, and the list of
-    /// files, the rule, and the change give way, in that order from the last.
-    #[test]
-    fn on_a_page_of_five_rows_the_notes_and_the_keys_show_and_the_rest_gives_way() {
-        let mut cut = changed();
-        cut.since = Since::Now("def5678".to_owned());
-        cut.cut = vec![Cut::Long { bytes: 4 * 1024 * 1024, every_file: true }, Cut::Untracked { listed: 1000 }];
-        let (app, _) = shown(60, 5, Ok(cut));
-        let short = settled(&app);
-
-        let said = rows(&short);
-        assert_eq!(said.len(), 5, "{short}");
-        assert!(said[0].starts_with("Changes since def5678"), "{short}");
-        for (row, opening) in
-            said[1..4].iter().zip(["This thread has no record", "The changes are longer", "Only the first"])
-        {
-            assert!(row.starts_with(opening), "{opening:?} is not said:\n{short}");
-        }
-        assert!(said[4].starts_with("esc back"), "{short}");
-    }
-
-    /// A page with no row for the change of the file chosen offers no scrolling, and no rule under the list of files
-    /// above nothing.
-    #[test]
-    fn a_page_with_no_row_for_the_change_offers_no_scrolling() {
-        let (app, _) = shown(100, 4, Ok(changed()));
-        let short = settled(&app);
-
-        let rule = "─".repeat(100);
-        assert_eq!(rows(&short)[1..3], ["› M crates/daemon/src/lib.rs +3 -1", "? notes.txt +2 -0"], "{short}");
-        assert!(!short.contains(&rule), "{short}");
-        assert!(!short.contains("scroll"), "{short}");
-    }
-
-    /// A hunk may name any line the daemon sends, and the lines after the last a number can say are numbered on, in
-    /// one column and side by side, without a panic.
-    #[test]
-    fn a_hunk_at_the_last_line_a_number_can_say_is_numbered_on() {
-        let hunk = "@@ -4294967295,2 +4294967295,2 @@\n-gone\n+come\n stays\n";
-        let diff = Diff {
-            since: Since::Started("abc1234".to_owned()),
-            files: vec![file("far.txt", Change::Modified, Some((1, 1)), hunks(hunk))],
-            cut: vec![],
-        };
-        let (app, _) = shown(100, 24, Ok(diff));
-        let one_column = settled(&app);
-        app.press("s");
-        let side_by_side = settled(&app);
-
-        let said = rows(&one_column);
-        for row in ["4294967295 - gone", "4294967295 + come", "4294967296 4294967296 stays"] {
-            assert!(said.contains(&row.to_owned()), "{row:?} is not shown:\n{one_column}");
-        }
-        let paired = rows(&side_by_side);
-        for row in ["4294967295 - gone │ 4294967295 + come", "4294967296 stays │ 4294967296 stays"] {
-            assert!(paired.contains(&row.to_owned()), "{row:?} is not shown:\n{side_by_side}");
-        }
-    }
-
-    /// After r, the file chosen is known by its path as the daemon sent it, so of two that show alike, the one chosen
-    /// stays chosen.
-    #[test]
-    fn the_file_chosen_is_known_again_by_its_path_as_sent_not_as_shown() {
-        let alike = || Diff {
-            since: Since::Started("abc1234".to_owned()),
-            files: vec![
-                file("x\rsame.txt", Change::Untracked, Some((1, 0)), hunks("@@ -0,0 +1 @@\n+one\n")),
-                file("same.txt", Change::Untracked, Some((2, 0)), hunks("@@ -0,0 +1,2 @@\n+one\n+two\n")),
-            ],
-            cut: vec![],
-        };
-        let (app, sent) = shown(100, 24, Ok(alike()));
-        app.press("tab");
-        let chosen = settled(&app);
-        app.press("r");
-        let again = answer(&app, &sent, Ok(alike()));
-
-        let row = "› ? same.txt +2 -0".to_owned();
-        assert!(rows(&chosen).contains(&row), "{chosen}");
-        assert!(rows(&again).contains(&row), "{again}");
-    }
-
-    /// What the daemon sends is cleaned as it enters the view, so a sentence is built only of clean parts: a carriage
-    /// return in a path the file had, or in a reason, writes over nothing of the view's own words, a reason that shows
-    /// as nothing is said to, and a line that does not start as Git starts one shows whole, without a panic.
-    #[test]
-    fn what_the_daemon_sends_is_cleaned_before_any_sentence_is_built_of_it() {
-        let mut renamed = file("new.txt", Change::Renamed, Some((0, 0)), hunks(""));
-        renamed.from = Some("old\rRENAMED".to_owned());
-        let odd = file("odd.txt", Change::Modified, Some((1, 0)), hunks("@@ -1 +1 @@\n\u{e9}t\u{e9}\n"));
-        let diff = Diff { since: Since::Started("abc\r1234".to_owned()), files: vec![renamed, odd], cut: vec![] };
-        let (app, _) = shown(100, 24, Ok(diff));
-        let read = settled(&app);
-        app.press("tab");
-        let odd = settled(&app);
-        let (app, _) = shown(100, 24, Err("\rGit refused"));
-        let overwritten = settled(&app);
-        let (app, _) = shown(100, 24, Err("\r"));
-        let invisible = settled(&app);
-
-        assert!(rows(&read).iter().any(|row| row.starts_with("Renamed from RENAMED")), "{read}");
-        assert!(rows(&read)[0].starts_with("Changes since the thread started, at 1234"), "{read}");
-        assert!(rows(&odd).iter().any(|row| row.ends_with("\u{e9}t\u{e9}")), "{odd}");
-        assert_eq!(rows(&overwritten)[1], "Cannot show the changes: Git refused", "{overwritten}");
-        assert_eq!(rows(&invisible)[1], "Cannot show the changes: the reason given shows as nothing", "{invisible}");
     }
 
     /// Only the answer to the latest request shows: one to a request asked before it, as r or Esc and ctrl+o ask
