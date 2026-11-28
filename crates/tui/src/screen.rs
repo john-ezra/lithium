@@ -28,6 +28,7 @@ use crate::list::{Chosen, List, branch_shown, state_word};
 use crate::menu::{self, Keyed, Menu};
 use crate::page;
 use crate::recall::{self, Direction};
+use crate::rewind::{self, Rewind};
 use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
 use nullcode_protocol::{
@@ -119,8 +120,9 @@ pub fn build(
     let chooser = Chooser::new(app);
     let agents = Agents::new(app);
     let actions = Actions::new(app);
+    let rewind = Rewind::new(app);
     app.root().add(&page).add(&list.view).add(&changes.view).add(&terminal.view).add(&chooser.view).add(&agents.view);
-    app.root().add(&actions.view);
+    app.root().add(&actions.view).add(&rewind.view);
     let mut following = HashSet::new();
     let shown = match start {
         Start::Thread(thread) => {
@@ -159,6 +161,8 @@ pub fn build(
         chooser,
         agents,
         actions,
+        rewind,
+        rewinding: None,
         home,
         machine,
         disconnected: None,
@@ -210,6 +214,9 @@ pub fn build(
                 DaemonMessage::Snapshot { thread } => screen.install(app, thread.clone()),
                 DaemonMessage::Event { thread, event } if let Some(conversation) = screen.conversation_of(*thread) => {
                     conversation.borrow_mut().apply(app, event);
+                    if let ThreadEvent::Rewound { message } = event {
+                        screen.rewound(app, *thread, *message, None);
+                    }
                     screen.follow_edit(app);
                     // Words sent as a reply, or with a denial, leave the box only once the thread has taken them, so
                     // an answer refused loses nothing typed.
@@ -224,6 +231,9 @@ pub fn build(
                 DaemonMessage::Event { thread, event } => {
                     if let Some(followed) = screen.followed.get_mut(thread) {
                         followed.apply(event);
+                    }
+                    if let ThreadEvent::Rewound { message } = event {
+                        screen.rewound(app, *thread, *message, None);
                     }
                 }
                 DaemonMessage::Opened { thread } => screen.opened(app, thread.clone()),
@@ -292,6 +302,9 @@ pub fn build(
                     screen.list_changed(app);
                 }
                 DaemonMessage::Gone { thread } => screen.gone(app, *thread),
+                DaemonMessage::NotRewound { thread, message, reason } => {
+                    screen.rewound(app, *thread, *message, Some(reason));
+                }
                 DaemonMessage::NotKept { thread, send_id, reason } => screen.not_kept(app, *thread, *send_id, reason),
                 DaemonMessage::Terminal { thread, following, event } if screen.terminal.thread() == Some(*thread) => {
                     screen.terminal.take(app, *following, event);
@@ -397,6 +410,8 @@ enum Over {
     Agents,
     /// The Git actions of the folder of the thread shown.
     Actions,
+    /// T3 Code's question to rewind the thread shown to before one of its messages.
+    Rewind,
 }
 
 impl Over {
@@ -404,7 +419,7 @@ impl Over {
     fn is_about_the_thread(self) -> bool {
         match self {
             Self::List => false,
-            Self::Changes | Self::Terminal | Self::Chooser | Self::Agents | Self::Actions => true,
+            Self::Changes | Self::Terminal | Self::Chooser | Self::Agents | Self::Actions | Self::Rewind => true,
         }
     }
 }
@@ -584,6 +599,10 @@ struct Screen {
     chooser: Chooser,
     agents: Agents,
     actions: Actions,
+    rewind: Rewind,
+    /// The rewind asked of the daemon and not yet answered: of which thread, to before which message, and that
+    /// message's prompt, which goes back to the thread's box once the thread is rewound.
+    rewinding: Option<(ThreadId, ItemId, String)>,
     /// The home directory, which folders show from as `~`.
     home: Option<String>,
     /// The other machine the daemon runs on, by the name this one knows it by, if it runs on one.
@@ -633,6 +652,7 @@ struct Screen {
 const YIELDING: &[&str] = &[
     "ctrl+end latest",
     "ctrl+o changes",
+    "ctrl+e edit from here",
     "ctrl+a agents",
     "ctrl+p settings",
     "ctrl+] terminal",
@@ -776,6 +796,7 @@ impl Screen {
                 Over::Chooser => self.chooser_key(app, key) && !key.matches("ctrl+c"),
                 Over::Agents => self.agents_key(app, key) && !key.matches("ctrl+c"),
                 Over::Actions => self.actions_key(app, key) && !key.matches("ctrl+c"),
+                Over::Rewind => self.rewind_key(app, key) && !key.matches("ctrl+c"),
             };
         }
         if let Some(keyed) = self.menu.key(key, &self.message.text(), self.menu_rows.get() > 0) {
@@ -828,6 +849,12 @@ impl Screen {
         }
         if key.matches("ctrl+]") {
             self.show_terminal(app);
+            return true;
+        }
+        if key.matches("ctrl+e") {
+            if self.rewinds() {
+                self.cover(app, Over::Rewind);
+            }
             return true;
         }
         if key.matches("ctrl+p") {
@@ -1050,6 +1077,7 @@ impl Screen {
             (queue && waits).then_some("ctrl+q edit"),
             away.then_some("ctrl+end latest"),
             views.then_some("ctrl+o changes"),
+            self.rewinds().then_some("ctrl+e edit from here"),
             (views && self.has_agents()).then_some("ctrl+a agents"),
             (reachable && !self.starting() && self.selection().is_some()).then_some("ctrl+p settings"),
             naming.then_some("tab message"),
@@ -1363,6 +1391,11 @@ impl Screen {
                 self.agents.show(app, &title, agents);
             }
             Over::Actions => self.draw_over(app),
+            Over::Rewind => {
+                if let Shown::Thread(conversation) = &self.shown {
+                    self.rewind.show(app, conversation.borrow().thread());
+                }
+            }
         }
     }
 
@@ -1432,6 +1465,58 @@ impl Screen {
 
     /// Acts on `key` while the agents of the thread shown show, and says whether it did, as it does every key: enter
     /// opens the thread chosen, x stops it, if it runs and the daemon can be told, and escape goes back.
+    /// Whether ctrl+e may show T3 Code's question to rewind the thread shown: the daemon can be asked, no turn runs, as
+    /// T3 Code offers it only then, and the thread has a message of the user's that opened a turn.
+    fn rewinds(&self) -> bool {
+        let Shown::Thread(conversation) = &self.shown else { return false };
+        let conversation = conversation.borrow();
+        let thread = conversation.thread();
+        let idle = thread.running_turn.is_none() && thread.waiting.is_empty();
+        self.reachable() && idle && !Rewind::messages(thread).is_empty()
+    }
+
+    /// Acts on `key` while the question to rewind the thread shown shows, and says whether it did, as it does every
+    /// key: a rewind chosen is asked of the daemon, and the thread shows again.
+    fn rewind_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        match self.rewind.key(app, key) {
+            Some(rewind::Chosen::Rewind { thread, message, files, prompt }) => {
+                if self.reachable() && (self.send)(ClientMessage::Rewind { thread, message, files }) {
+                    self.rewinding = Some((thread, message, prompt));
+                }
+                self.reveal(app);
+            }
+            Some(rewind::Chosen::Back) => self.reveal(app),
+            None => {}
+        }
+        true
+    }
+
+    /// Takes it that the thread `id` was rewound to before `message`, as the daemon says, or not, for `refused`: the
+    /// prompt of a rewind asked here goes back to the thread's box below what it holds, as T3 Code puts it back, or
+    /// the page says why not.
+    fn rewound(&mut self, app: &App, id: ThreadId, message: ItemId, refused: Option<&str>) {
+        let Some((thread, asked, prompt)) = self.rewinding.take() else { return };
+        if (thread, asked) != (id, message) {
+            self.rewinding = Some((thread, asked, prompt));
+            return;
+        }
+        match refused {
+            Some(reason) => self.tell(id, &format!("Not rewound: {}", shown_reason(app, reason))),
+            None => {
+                let held = self.box_text(Some(id));
+                let text = if held.is_empty() { prompt } else { format!("{held}\n\n{prompt}") };
+                match self.shown_id() == Some(id) {
+                    true => {
+                        self.message.set_text(text);
+                        self.follow_menu(false);
+                    }
+                    false => self.drafts.entry(id).or_default().text = text,
+                }
+            }
+        }
+        self.refresh(app);
+    }
+
     fn agents_key(&mut self, app: &App, key: &KeyEvent) -> bool {
         match self.agents.key(key) {
             Some(agents::Chosen::Open(id)) => self.open(app, id),
@@ -1602,6 +1687,7 @@ impl Screen {
             Over::Chooser => self.chooser.hide(),
             Over::Agents => self.agents.hide(),
             Over::Actions => self.actions.hide(),
+            Over::Rewind => self.rewind.hide(),
         }
     }
 
@@ -1621,6 +1707,7 @@ impl Screen {
                 self.draw_terminal(app);
             }
             Some(Over::Chooser) => self.chooser.draw(app),
+            Some(Over::Rewind) => self.rewind.draw(app),
             Some(Over::Agents) => {
                 let (title, agents) = self.agents_of().unwrap_or_default();
                 self.agents.draw(app, &title, agents);
@@ -1723,8 +1810,16 @@ impl Screen {
     /// Asks the daemon what has changed in the folder of `thread`, which the changes then show being read, or why
     /// they cannot be.
     fn read_changes(&mut self, app: &App, thread: ThreadId) {
-        let request = self.changes.reading(thread);
-        if !(self.send)(ClientMessage::Diff { thread, request }) {
+        let turns = match self.conversation_of(thread) {
+            Some(conversation) => {
+                let conversation = conversation.borrow();
+                let thread = conversation.thread();
+                thread.turns.iter().copied().filter(|turn| Some(*turn) != thread.running_turn).collect()
+            }
+            None => Vec::new(),
+        };
+        let (request, turn) = self.changes.reading(thread, turns);
+        if !(self.send)(ClientMessage::Diff { thread, request, turn }) {
             self.changes.unanswered(app, DROPPED);
         }
     }

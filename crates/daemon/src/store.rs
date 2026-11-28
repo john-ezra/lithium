@@ -447,9 +447,7 @@ impl Store {
         if id.0 > MAX_ID {
             return Err(refuse(format!("its id is above the largest a thread may have, {MAX_ID}")));
         }
-        let Replayed { thread, kept, origin, handed, whole } = replay(id, &contents).map_err(refuse)?;
-        let ids = thread.items.iter().map(|item| item.id).chain(thread.waiting.iter().map(|message| message.id));
-        let next_item = ids.map(|id| id.0 + 1).max().unwrap_or(0);
+        let Replayed { thread, next_item, kept, origin, handed, whole } = replay(id, &contents).map_err(refuse)?;
         let (length, whole) = (contents.len() as u64, whole as u64);
         let file = ThreadFile { path, target: Arc::new(OnDisk), length, whole };
         Ok(LoadedThread { thread, next_item, kept, origin, handed, file })
@@ -621,6 +619,9 @@ pub fn read_thread(id: ThreadId, contents: &[u8]) -> Result<Thread, String> {
 /// What a thread file holds.
 struct Replayed {
     thread: Thread,
+    /// One more than the largest id any item the file holds a change of was given, rewound since or not, so that no
+    /// id is given again.
+    next_item: u64,
     kept: Option<String>,
     origin: Origin,
     handed: Option<ItemId>,
@@ -655,7 +656,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
     let worktree = origin.worktree.is_some();
     let (started_by, delegated_from) = (header.send_id, header.delegated_from);
     let mut thread = Thread { started_by, worktree, delegated_from, ..Thread::new(id, header.agent, header.folder) };
-    let (mut kept, mut handed) = (None, None);
+    let (mut kept, mut handed, mut next_item) = (None, None, 0);
     for (number, line) in (2..).zip(lines) {
         let change: Change = decode(line).map_err(|error| format!("line {number} is {error}"))?;
         match change {
@@ -672,13 +673,24 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
                     item.0
                 ));
             }
+            Change::Thread(
+                ref event @ (ThreadEvent::ItemStarted { item, .. }
+                | ThreadEvent::Asked { item, .. }
+                | ThreadEvent::Questioned { item, .. }
+                | ThreadEvent::Woke { item, .. }
+                | ThreadEvent::MessageWaiting { item, .. }
+                | ThreadEvent::WakeWaiting { item, .. }),
+            ) => {
+                next_item = next_item.max(item.0 + 1);
+                thread.apply(event);
+            }
             Change::Thread(event) => thread.apply(&event),
             Change::Kept(Kept { kept: value }) => kept = Some(value),
             Change::HandedOver(HandedOver { message }) => handed = Some(message),
         }
     }
     let handed = handed.filter(|handed| thread.waiting.iter().any(|message| message.id == *handed));
-    Ok(Replayed { thread, kept, origin, handed, whole })
+    Ok(Replayed { thread, next_item, kept, origin, handed, whole })
 }
 
 /// The ids of the thread files in `threads`, in increasing order, each named as [`thread_id`] says.
@@ -777,6 +789,7 @@ pub(crate) mod tests {
             selection: None,
             tasks: Vec::new(),
             delegated_from: None,
+            turns: vec![ItemId(0)],
             items: vec![
                 Item {
                     id: ItemId(0),

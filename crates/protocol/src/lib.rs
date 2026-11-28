@@ -242,6 +242,12 @@ pub enum ClientMessage {
     /// holds; its branch stays either way. A send, interrupt, answer, reply, or look naming a thread the daemon no
     /// longer has changes nothing.
     Delete { thread: ThreadId, remove_worktree: bool },
+    /// Rewinds the conversation of `thread` to before the user's message `message`, as T3 Code's "Edit from here"
+    /// does, if no turn runs and the agent's provider can: the provider's conversation goes back with it, and the
+    /// thread's clients are told with a [`ThreadEvent::Rewound`]. With `files`, the thread's folder is first put back
+    /// as its checkpoint before that turn holds it, which only a thread in a worktree no other thread works in may
+    /// ask. The daemon says why it did not with a [`DaemonMessage::NotRewound`].
+    Rewind { thread: ThreadId, message: ItemId, files: bool },
     /// Asks whether deleting `thread` could remove its worktree: whether it works in a worktree the daemon made for it
     /// that no other thread works in, and what removing it would lose. The daemon answers with a
     /// [`DaemonMessage::Worktree`], which may come after the answers to what was sent after it.
@@ -274,7 +280,14 @@ pub enum ClientMessage {
     /// which may come after the answers to what was sent after it. `request` is the client's number for the request,
     /// which the answer names. It ends any `Diff` the connection sent before that has not been answered, which then
     /// is not; a thread the daemon does not have is answered with a `NoDiff`.
-    Diff { thread: ThreadId, request: u64 },
+    /// With `turn`, it asks instead what the turn that item opened changed, from the thread's checkpoint before it
+    /// to its checkpoint after it.
+    Diff {
+        thread: ThreadId,
+        request: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<ItemId>,
+    },
     /// Asks where the folder of `thread` stands in Git for its Git actions, which the daemon reads now, without asking
     /// any remote, and answers with a [`DaemonMessage::GitStatus`] or a [`DaemonMessage::NoGitStatus`] naming
     /// `request`, which may come after the answers to what was sent after it.
@@ -436,6 +449,13 @@ pub enum DaemonMessage {
         thread: ThreadId,
         request: u64,
         diff: Diff,
+    },
+    /// Why the [`ClientMessage::Rewind`] of `thread` to before `message` was not done, in words for the user, when
+    /// nothing of the thread, its provider's conversation, or its folder was changed.
+    NotRewound {
+        thread: ThreadId,
+        message: ItemId,
+        reason: String,
     },
     /// Why there is no diff of `thread` for the [`ClientMessage::Diff`] numbered `request`, in words for the user:
     /// its folder is in no repository, say, or Git refused, or the daemon has no such thread.
@@ -727,6 +747,11 @@ pub enum ThreadEvent {
     WaitingRemoved {
         item: ItemId,
     },
+    /// The conversation went back to before the turn the user's message `message` opened, as the user asked: that
+    /// message, and every item and turn after it, are no longer in the thread.
+    Rewound {
+        message: ItemId,
+    },
 }
 
 /// A task a thread's agent delegated to another thread, its child, as the delegating thread holds it.
@@ -851,6 +876,10 @@ pub struct Thread {
     /// The task this thread was started for, if it is a child thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_from: Option<DelegatedFrom>,
+    /// The item that opened each of the thread's turns, the oldest first: a user's message it answered, or the agent's
+    /// reason for it. The thread's checkpoint numbered `n` is of its folder once its first `n` turns had ended.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turns: Vec<ItemId>,
 }
 
 /// What the user chose for a thread's agent to run on. A thread that holds none runs on the provider's own model in
@@ -1317,6 +1346,7 @@ impl Thread {
             selection: None,
             tasks: Vec::new(),
             delegated_from: None,
+            turns: Vec::new(),
         }
     }
 
@@ -1330,6 +1360,7 @@ impl Thread {
             }
             ThreadEvent::TurnStarted { message } => {
                 self.running_turn = Some(*message);
+                self.turns.push(*message);
                 self.join(*message);
             }
             ThreadEvent::Steered { message } => self.join(*message),
@@ -1341,6 +1372,7 @@ impl Thread {
             ThreadEvent::WaitingRemoved { item } => self.waiting.retain(|waiting| waiting.id != *item),
             ThreadEvent::Woke { item, text } => {
                 self.running_turn = Some(*item);
+                self.turns.push(*item);
                 self.items.push(Item {
                     id: *item,
                     kind: ItemKind::Wake,
@@ -1353,6 +1385,14 @@ impl Thread {
                 });
             }
             ThreadEvent::TurnCompleted => self.running_turn = None,
+            ThreadEvent::Rewound { message } => {
+                if let Some(turn) = self.turns.iter().position(|turn| turn == message) {
+                    self.turns.truncate(turn);
+                }
+                if let Some(at) = self.items.iter().position(|item| item.id == *message) {
+                    self.items.truncate(at);
+                }
+            }
             ThreadEvent::HeadChanged { head } => self.head = head.clone(),
             ThreadEvent::Terminal { running } => self.terminal = *running,
             ThreadEvent::SettingsChanged { settings } => self.settings = settings.clone(),

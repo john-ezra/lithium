@@ -437,7 +437,7 @@ fn numstat(listed: &str) -> Vec<ChangedFile> {
 }
 
 /// A finished `git`, read as [`Git::run`] reads one, though it printed more than was kept.
-fn ran(written: Written) -> Ran {
+pub(super) fn ran(written: Written) -> Ran {
     let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
     Ran { code: written.status.code(), stdout: text(written.stdout), stderr: text(written.stderr) }
 }

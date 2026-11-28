@@ -337,12 +337,21 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         });
                         continue;
                     }
-                    ClientMessage::Diff { thread: id, request } => {
+                    ClientMessage::Rewind { thread: id, message, files } => {
+                        let (rewinding, outbox) = (daemon.rewind(id, message, files), outbox.clone());
+                        reading.spawn(async move {
+                            if let Err(reason) = rewinding.await {
+                                let _ = outbox.send(DaemonMessage::NotRewound { thread: id, message, reason }).await;
+                            }
+                        });
+                        continue;
+                    }
+                    ClientMessage::Diff { thread: id, request, turn } => {
                         if let Some(earlier) = asked.take() {
                             earlier.abort();
                         }
                         // A client may name a thread another has just deleted.
-                        let Some(diff) = daemon.diff(id) else {
+                        let Some(diff) = daemon.diff(id, turn) else {
                             writer.send(&DaemonMessage::NoDiff { thread: id, request, reason: no_such_thread(id) }).await?;
                             continue;
                         };

@@ -278,6 +278,7 @@ fn after_one_exchange(thread: &Thread, message: &str, send_id: SendId) -> Thread
     Thread {
         items: vec![said(0, message, send_id), item(1, ItemKind::AssistantText, REPLY, Complete)],
         running_turn: None,
+        turns: vec![ItemId(0)],
         ..thread.clone()
     }
 }

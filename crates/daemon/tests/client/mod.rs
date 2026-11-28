@@ -4,8 +4,8 @@
 
 use nullcode_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest};
 use nullcode_protocol::{
-    ClientMessage, DaemonMessage, Hello, RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadSummary,
-    decode, encode,
+    ClientMessage, DaemonMessage, Hello, ItemId, RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId,
+    ThreadSummary, decode, encode,
 };
 use nullcode_testing::TestFolder;
 use nullcoded::{Agents, Git, LocalSocket, Store, Terminals, serve};
@@ -265,6 +265,21 @@ impl Client {
         self.send(ClientMessage::Send { steer: None, thread: thread.id, text, send_id, selection }).await;
         for event in self.events_until_turn_completes(thread.id).await {
             thread.apply(&event);
+        }
+    }
+
+    /// Rewinds `thread` to before the turn its message `message` opened, its files too for `files`, and applies the
+    /// rewind to `thread`, failing the test if the daemon refuses it.
+    pub async fn rewind(&mut self, thread: &mut Thread, message: ItemId, files: bool) {
+        self.send(ClientMessage::Rewind { thread: thread.id, message, files }).await;
+        loop {
+            match self.message().await.expect("the daemon answers") {
+                DaemonMessage::Event { thread: id, event: event @ ThreadEvent::Rewound { .. } } if id == thread.id => {
+                    return thread.apply(&event);
+                }
+                DaemonMessage::NotRewound { reason, .. } => panic!("not rewound: {reason}"),
+                _ => {}
+            }
         }
     }
 

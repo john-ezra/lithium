@@ -1,5 +1,6 @@
 //! What has changed in a thread's folder, which ctrl+o shows in the thread's place: since when, the files that changed
-//! with how many lines each gained and lost, and the change of the file chosen, in one column or side by side.
+//! with how many lines each gained and lost, and the change of the file chosen, in one column or side by side. Left and
+//! right choose instead one turn's own changes, as T3 Code's list of turns does, and back to all since the start.
 //!
 //! The daemon reads what changed when asked, and the view shows that until it is asked again. What the daemon sends is
 //! from outside, so it is cleaned where it enters the view, once, and the view's own words are built only of what is
@@ -8,7 +9,7 @@
 //! rows that fit are given widgets, so a change of thousands of lines costs what a screenful does.
 
 use crate::fit::{broken, columns, cut_end, cut_start, fitted, one_line, printable, shown_reason, wrapped};
-use nullcode_protocol::{Change, Contents, Cut, Diff, FileDiff, Since, ThreadId};
+use nullcode_protocol::{Change, Contents, Cut, Diff, FileDiff, ItemId, Since, ThreadId};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -51,6 +52,10 @@ pub struct Changes {
     keys: Text,
     /// The thread whose changes show, and what is known of them.
     thread: Option<ThreadId>,
+    /// The turns of the thread that have ended, by the item that opened each, the oldest first, and the one whose own
+    /// changes show, if one is chosen rather than all since the start.
+    turns: Vec<ItemId>,
+    turn: Option<ItemId>,
     state: State,
     /// The number of the latest request for them, the only one whose answer is taken.
     asked: u64,
@@ -167,6 +172,8 @@ impl Changes {
             rows,
             keys,
             thread: None,
+            turns: Vec::new(),
+            turn: None,
             state: State::Reading,
             asked: 0,
             keep: None,
@@ -181,21 +188,24 @@ impl Changes {
         }
     }
 
-    /// Shows the changes of `thread` as being read, from the first file once they are, unless they are its again,
-    /// and gives the number of the request that reads them, the one answer to which is taken.
-    pub fn reading(&mut self, thread: ThreadId) -> u64 {
+    /// Shows the changes of `thread`, whose ended turns are `turns`, as being read, from the first file once they are,
+    /// unless they are its again, and gives the number of the request that reads them, the one answer to which is
+    /// taken, and the turn whose own changes they are, if one is chosen and still in the thread.
+    pub fn reading(&mut self, thread: ThreadId, turns: Vec<ItemId>) -> (u64, Option<ItemId>) {
         if self.thread == Some(thread) {
             if let State::Read(_) = &self.state {
                 self.keep = self.sent.get(self.chosen).cloned();
             }
         } else {
-            (self.chosen, self.top, self.files_top, self.keep) = (0, 0, 0, None);
+            (self.chosen, self.top, self.files_top, self.keep, self.turn) = (0, 0, 0, None, None);
         }
+        self.turn = self.turn.filter(|turn| turns.contains(turn));
+        self.turns = turns;
         self.thread = Some(thread);
         self.state = State::Reading;
         self.laid = None;
         self.asked += 1;
-        self.asked
+        (self.asked, self.turn)
     }
 
     /// Takes what the daemon said of the changes for the request numbered `request`, if it is the latest and not yet
@@ -237,6 +247,20 @@ impl Changes {
             return Some(Asked::Terminal);
         }
         if key.matches("r") {
+            return Some(Asked::Read);
+        }
+        if key.matches("left") || key.matches("right") {
+            let at = self.turn.and_then(|turn| self.turns.iter().position(|opened| *opened == turn));
+            let chosen = match (key.matches("left"), at) {
+                (true, None) => self.turns.last().copied(),
+                (true, Some(at)) => Some(self.turns[at.saturating_sub(1)]),
+                (false, Some(at)) => self.turns.get(at + 1).copied(),
+                (false, None) => None,
+            };
+            if chosen == self.turn {
+                return None;
+            }
+            (self.turn, self.chosen, self.top, self.files_top, self.keep) = (chosen, 0, 0, 0, None);
             return Some(Asked::Read);
         }
         // Too narrow for two sides, s would change nothing, so it keeps what was chosen for a wider terminal.
@@ -355,6 +379,7 @@ impl Changes {
                 let title = match &diff.since {
                     Since::Started(commit) => format!("Changes since the thread started, at {commit}"),
                     Since::Now(commit) => format!("Changes since {commit}"),
+                    Since::Turn(turn) => format!("Changes in {}", self.turn_name(*turn)),
                 };
                 let files = match diff.files.len() {
                     1 => "1 file".to_owned(),
@@ -381,6 +406,7 @@ impl Changes {
             Some("esc back"),
             (files > 1).then_some("tab file"),
             (files > 0 && width >= SIDE_BY_SIDE_LEAST).then_some(other_way),
+            (!self.turns.is_empty()).then_some("←→ turn"),
             scrolls.then_some("↑↓ scroll"),
             reachable.then_some("r read again"),
             Some("ctrl+t threads"),
@@ -396,10 +422,11 @@ impl Changes {
             State::Refused(why) => Some((why.clone(), self.theme.error)),
             State::Read(diff) if diff.files.is_empty() => {
                 let since = match diff.since {
-                    Since::Started(_) => "since the thread started",
-                    Since::Now(_) => "since that commit",
+                    Since::Started(_) => "Nothing has changed since the thread started.",
+                    Since::Now(_) => "Nothing has changed since that commit.",
+                    Since::Turn(_) => "Nothing changed in this turn.",
                 };
-                Some((format!("Nothing has changed {since}."), self.theme.muted))
+                Some((since.to_owned(), self.theme.muted))
             }
             State::Read(_) => None,
         };
@@ -414,6 +441,15 @@ impl Changes {
         self.draw_files(app, room.listed);
         self.rule.visible(room.rule).set_text("─".repeat(usize::from(width)));
         self.draw_change(app, room.change);
+    }
+
+    /// The turn the item `turn` opened as the title names it: the latest, as T3 Code names it, or by its number.
+    fn turn_name(&self, turn: ItemId) -> String {
+        match self.turns.iter().position(|opened| *opened == turn) {
+            Some(at) if at + 1 == self.turns.len() => "the latest turn".to_owned(),
+            Some(at) => format!("turn {}", at + 1),
+            None => "a turn".to_owned(),
+        }
     }
 
     /// Draws the list of files in `room` rows, from the one that keeps the file chosen in view.
@@ -570,6 +606,7 @@ fn cleaned(app: &App, diff: &Diff) -> Diff {
     let since = match &diff.since {
         Since::Started(commit) => Since::Started(one_line(app, commit)),
         Since::Now(commit) => Since::Now(one_line(app, commit)),
+        Since::Turn(turn) => Since::Turn(*turn),
     };
     let files = diff
         .files
