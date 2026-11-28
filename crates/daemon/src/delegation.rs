@@ -1,5 +1,7 @@
 //! Delegation: a thread's agent hands a task to another agent, which runs it as a child thread, an ordinary thread
-//! given the task's text alone, and the child's result comes back to the delegating thread, its parent.
+//! given the task's text alone, and the child's result comes back to the delegating thread, its parent. The child
+//! works in its parent's folder, or in a new worktree made from the commit the parent's folder is at, which holds
+//! none of the parent's uncommitted edits.
 //!
 //! The parent's file holds each task, from its start, which names the child's id, reserved before the child's file
 //! is made, to its end, with what it came to, kept in the parent's own record so that it outlives the child; and how
@@ -17,12 +19,16 @@
 //! A daemon that stops while a child runs comes back with the child's turn failed, as every such turn is, which
 //! settles it and so ends its task; and with every ended task its parent's agent was not told of woken for.
 
+mod followup;
+
+pub(crate) use followup::send;
+
 use crate::daemon::Daemon;
 use crate::store::Store;
 use crate::thread::{Begun, Thread};
 use nullcode_protocol::{
-    Attachment, Item, ItemKind, Model, RuntimeMode, Selection, Task, TaskStatus, Thread as Snapshot, ThreadEvent,
-    ThreadId, ThreadState,
+    Attachment, Item, ItemKind, Model, NewWorktree, RuntimeMode, Selection, Task, TaskStatus, Thread as Snapshot,
+    ThreadEvent, ThreadId, ThreadState,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,6 +46,8 @@ pub(crate) struct Asked {
     /// The task's text, which the child is given as its first message.
     pub task: String,
     pub title: Option<String>,
+    /// Whether the child works in a new worktree of its own, rather than in its parent's folder.
+    pub worktree: bool,
     /// The kind of sub-agent the child acts as, which leads its message, if not a general one.
     pub role: Option<String>,
     /// The agent the child runs on, or the parent's.
@@ -80,16 +88,8 @@ pub(crate) async fn delegate(daemon: &Daemon, parent: ThreadId, asked: Asked) ->
         return Err(Refusal::new("invalid_request", message));
     }
     let mode = asked.mode.unwrap_or(held.mode);
-    if mode > held.mode {
-        let message =
-            format!("Child runtime mode {} is broader than parent mode {}.", mode_name(mode), mode_name(held.mode));
-        return Err(Refusal::new("runtime_mode_escalation_denied", message));
-    }
     let plan = asked.plan.unwrap_or(held.plan);
-    if held.plan && !plan {
-        let message = "Child interaction mode default is broader than parent mode plan.";
-        return Err(Refusal::new("interaction_mode_escalation_denied", message));
-    }
+    within(&held, mode, plan)?;
     let model = match asked.model {
         Some(id) => Some(daemon.model_named(&agent, id)),
         None if agent == parent_agent => held.model,
@@ -120,7 +120,8 @@ pub(crate) async fn delegate(daemon: &Daemon, parent: ThreadId, asked: Asked) ->
         None | Some("general") => asked.task,
         Some(role) => format!("Act as the {role} sub-agent for this task.\n\n{}", asked.task),
     };
-    match daemon.start_child(&parent, &task, prompt).await {
+    let worktree = asked.worktree.then(NewWorktree::default);
+    match daemon.start_child(&parent, &task, worktree.as_ref(), prompt).await {
         Ok(child) => {
             tokio::spawn(follow(daemon.store().clone(), parent.clone(), child, task.id));
         }
@@ -151,6 +152,20 @@ pub(crate) fn cancel(daemon: &Daemon, parent: &Thread, task: &Task) {
     {
         stop(daemon, &child);
     }
+}
+
+/// Refuses a child in runtime mode `mode`, planning first if `plan`, that would be broader than a parent holding `held`.
+pub(crate) fn within(held: &Selection, mode: RuntimeMode, plan: bool) -> Result<(), Refusal> {
+    if mode > held.mode {
+        let message =
+            format!("Child runtime mode {} is broader than parent mode {}.", mode_name(mode), mode_name(held.mode));
+        return Err(Refusal::new("runtime_mode_escalation_denied", message));
+    }
+    if held.plan && !plan {
+        let message = "Child interaction mode default is broader than parent mode plan.";
+        return Err(Refusal::new("interaction_mode_escalation_denied", message));
+    }
+    Ok(())
 }
 
 /// Follows each task of each thread among `threads` that has not ended, as a daemon that comes back does: one whose

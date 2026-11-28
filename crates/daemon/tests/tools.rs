@@ -4,6 +4,7 @@
 //! starts is a process whose group it ends.
 
 mod client;
+mod repository;
 
 use client::{Client, HUNG, Run, SocketPath, temp_folder};
 use nullcode_protocol::tools::ToolsToken;
@@ -12,6 +13,7 @@ use nullcode_protocol::{
     ThreadId, encode,
 };
 use nullcoded::{Agents, Antigravity, Bridge, Claude, Codex, REPLY, TestAgent};
+use repository::{folder_beside, git, repository, text};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -294,7 +296,11 @@ async fn a_program_reaches_the_daemons_tools_through_the_bridge_and_is_told_what
     assert!(opened["result"]["capabilities"]["tools"].is_object(), "{opened}");
     let listed = bridge.ask("tools/list", json!({})).await;
     let names: Vec<_> = listed["result"]["tools"].as_array().unwrap().iter().map(|tool| &tool["name"]).collect();
-    assert_eq!(names, ["orchestrator_capabilities", "delegate_task", "task_status", "task_cancel"], "{listed}");
+    assert_eq!(
+        names,
+        ["orchestrator_capabilities", "delegate_task", "task_status", "task_cancel", "thread_send"],
+        "{listed}"
+    );
     let answer = bridge.ask("tools/call", json!({"name": "orchestrator_capabilities", "arguments": {}})).await;
 
     let result = &answer["result"];
@@ -508,6 +514,43 @@ async fn a_delegated_tasks_result_reaches_the_parents_record_and_wakes_it() {
     );
 }
 
+/// A message to a child whose task has ended, from the user and then from its parent through `thread_send`, is each
+/// time a new task of the parent's, which ends once the child has answered it and wakes the parent again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_to_a_finished_child_from_the_user_or_its_parent_is_a_new_task_that_wakes_the_parent() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let (_, child) = started(&bridge.delegate(json!({"task": "Say hello.", "target": {"agent": "test"}})).await);
+    interrupt(&mut client, &mut thread).await;
+    client.follow_until(&mut thread, |thread| told(thread, 1).is_some()).await;
+
+    let mut user = Client::join(&path.0).await;
+    let (text, send_id) = ("Say it again.".to_owned(), SendId::new().unwrap());
+    user.send(ClientMessage::Send { thread: child, text, send_id, selection: None }).await;
+    client.follow_until(&mut thread, |thread| told(thread, 2).is_some()).await;
+    send(&mut client, &thread, HOLD).await;
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+    let arguments = json!({"threadId": child.0, "message": "Once more."});
+    let sent = bridge.ask("tools/call", json!({"name": "thread_send", "arguments": arguments})).await;
+    interrupt(&mut client, &mut thread).await;
+    client.follow_until(&mut thread, |thread| told(thread, 3).is_some()).await;
+
+    assert_eq!(sent["result"]["structuredContent"]["taskId"], 3, "{sent}");
+    for task in [2, 3] {
+        let held = thread.task(task).unwrap();
+        assert_eq!(held.child, child);
+        let ended = held.ended.clone().expect("the task did not end");
+        assert_eq!(ended.status, TaskStatus::Completed);
+        assert_eq!(ended.result, Attachment::Inline { media_type: "text/markdown".to_owned(), text: REPLY.to_owned() });
+        let woken = told(&thread, task).unwrap();
+        assert!(woken.starts_with(&format!("Delegated task {task} (Say hello.) in child thread {}", child.0)));
+    }
+    assert_eq!(thread.tasks.len(), 3);
+}
+
 /// A child asked for in a mode broader than its parent's is refused, saying why, and starts nothing; one that asks
 /// for no mode runs in its parent's.
 #[tokio::test(flavor = "multi_thread")]
@@ -636,4 +679,54 @@ async fn deleting_a_child_ends_its_task_as_stopped_and_wakes_the_parent() {
     let ended = thread.task(1).unwrap().ended.clone().unwrap();
     assert_eq!(ended.status, TaskStatus::Cancelled);
     assert!(told(&thread, 1).unwrap().starts_with(&format!("Delegated task 1 (Child) in child thread {}", child.0)));
+}
+
+/// A child delegated with `isolation` 'worktree' works in a new worktree at the commit its parent's folder is at,
+/// holding none of the edits the parent's folder has not committed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_in_a_worktree_works_at_its_parents_commit_without_its_uncommitted_edits() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let folder = repository(&path, "project");
+    std::fs::write(folder.join("README.md"), "Edited\n").unwrap();
+    std::fs::write(folder.join("notes.txt"), "Not yet added\n").unwrap();
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", text(&folder)).await;
+    send(&mut client, &thread, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+
+    let asked = json!({"task": "Say hello.", "target": {"agent": "test"}, "isolation": "worktree"});
+    let (_, child) = started(&bridge.delegate(asked).await);
+    let child = Client::join(&path.0).await.open(child).await;
+
+    let worktree = Path::new(&child.folder);
+    assert!(child.worktree, "{child:?}");
+    assert_ne!(worktree, folder);
+    assert_eq!(git(worktree, &["rev-parse", "HEAD"]), git(&folder, &["rev-parse", "HEAD"]));
+    assert_eq!(git(worktree, &["status", "--porcelain"]), "");
+    assert_eq!(std::fs::read_to_string(worktree.join("README.md")).unwrap(), "A project\n");
+    interrupt(&mut client, &mut thread).await;
+}
+
+/// A child delegated with `isolation` 'worktree' from a folder Git cannot make a worktree of is never started, and
+/// its task fails, saying why in Git's words.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worktree_git_refuses_fails_the_task_with_gits_reason() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let folder = folder_beside(&path, "plain");
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", text(&folder)).await;
+    send(&mut client, &thread, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+
+    let asked = json!({"task": "Say hello.", "target": {"agent": "test"}, "isolation": "worktree"});
+    let answer = bridge.delegate(asked).await;
+
+    started(&answer);
+    let said = &answer["structuredContent"];
+    assert_eq!(said["status"], "failed", "{answer}");
+    assert!(said["summary"].as_str().unwrap().contains("not a git repository"), "{answer}");
+    assert_eq!(Client::join(&path.0).await.list().await.len(), 1);
+    interrupt(&mut client, &mut thread).await;
 }

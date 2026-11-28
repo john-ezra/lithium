@@ -19,7 +19,7 @@ const WAIT: Duration = Duration::from_secs(30);
 const LONGEST_WAIT: Duration = Duration::from_secs(45);
 
 /// What a running task's result tells the agent to do next.
-const NEXT: &str = "This thread is woken with the task's result once it ends. Do not poll it or wait on it: go on with \
+pub(super) const NEXT: &str = "This thread is woken with the task's result once it ends. Do not poll it or wait on it: go on with \
                     any other work, and end your turn when there is none.";
 
 const ROLES: [&str; 6] = ["implementation", "research", "review", "design", "test", "general"];
@@ -28,8 +28,8 @@ pub(super) const DELEGATE: Tool = Tool {
     name: "delegate_task",
     title: "Delegate a task to another agent",
     description: "Starts a child thread on an agent, given only `task` as its first message: none of this \
-                  conversation reaches it. It works in this thread's folder. Returns its `taskId` at once, unless \
-                  `mode` is 'wait'; once the child settles, this thread is told what it came to. Put no secrets in \
+                  conversation reaches it. It works in this thread's folder, or with `isolation` 'worktree' in a \
+                  checkout of its own. Returns its `taskId` at once, unless `mode` is 'wait'; once the child settles, this thread is told what it came to. Put no secrets in \
                   `task`.",
     input: delegate_input,
     read_only: false,
@@ -97,8 +97,10 @@ fn delegate_input() -> Value {
                 "additionalProperties": false,
             },
             "role": {"type": "string", "enum": ROLES},
-            "isolation": {"type": "string", "enum": ["shared"],
-                "description": "'shared', the default and the only one yet: the child works in this thread's folder."},
+            "isolation": {"type": "string", "enum": ["shared", "worktree"],
+                "description": "'shared', the default: the child works in this thread's folder. 'worktree': it \
+                    works in a new worktree, on a branch of its own, made from this folder's commit, for a separate \
+                    checkout or pull request per child. Uncommitted edits stay out of it."},
             "mode": {"type": "string", "enum": ["async", "wait"],
                 "description": "'async', the default, returns at once. 'wait' returns once the task ends, the child \
                     asks the user something, or `timeoutMs` passes, only if this turn needs the result."},
@@ -159,7 +161,7 @@ fn delegate(caller: Caller, arguments: Map<String, Value>) -> Calling {
         let mode = one_of(&arguments, "runtimeMode", &modes)?;
         let mode = RuntimeMode::ALL.into_iter().find(|known| Some(mode_name(*known)) == mode);
         let plan = one_of(&arguments, "interactionMode", &["inherit", "default", "plan"])?;
-        one_of(&arguments, "isolation", &["shared"])?;
+        let worktree = one_of(&arguments, "isolation", &["shared", "worktree"])? == Some("worktree");
         let waits = one_of(&arguments, "mode", &["async", "wait"])? == Some("wait");
         let timeout = match arguments.get("timeoutMs").and_then(Value::as_f64) {
             Some(millis) if millis.is_finite() => Duration::from_millis(millis.clamp(1.0, 45_000.0) as u64),
@@ -167,6 +169,7 @@ fn delegate(caller: Caller, arguments: Map<String, Value>) -> Calling {
         };
         let asked = Asked {
             task,
+            worktree,
             title: text(&arguments, "title", TITLE_LIMIT)?,
             role: one_of(&arguments, "role", &ROLES)?.map(str::to_owned),
             agent: text(&target, "agent", usize::MAX)?,

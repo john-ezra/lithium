@@ -138,7 +138,9 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                     }
                     // A client may name a thread another has just deleted, which it has yet to be told of.
                     ClientMessage::Send { thread: id, text, send_id, selection } => {
-                        let sent = daemon.thread(id).map(|thread| thread.send(text, send_id, selection));
+                        let sent = daemon
+                            .thread(id)
+                            .map(|thread| crate::delegation::send(daemon, &thread, text, send_id, selection, None));
                         let Some(Err(reason)) = sent else {
                             continue;
                         };
