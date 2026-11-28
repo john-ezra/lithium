@@ -373,17 +373,24 @@ impl Git {
         worktrees: &Path,
     ) -> Result<Made, String> {
         let starting = Starting::new(&self.starts);
+        // Else read as an option; Git refuses every other name it would not give a branch as it makes it.
+        if branch.is_some_and(|branch| branch.starts_with('-')) {
+            return Err("a branch's name cannot start with -".to_owned());
+        }
         let Found { repository, prefix, commit } = self.find(folder).await?;
         let making = self.making_of(&repository);
         let _making = making.lock().await;
-        let branches = ["for-each-ref", "--format=%(refname)", "refs/heads/"];
-        let branches = self.run(folder, Purpose::Find, BRANCHES_PRINTED, branches).await?;
-        let branches = branches.succeeded("Git cannot list the repository's branches")?;
-        // A branch's name holds no line break, which Git refuses in one.
-        let branches: Vec<&str> = branches.stdout.lines().filter_map(|line| line.strip_prefix("refs/heads/")).collect();
         let branch = match branch {
-            Some(branch) => self.checked(folder, branch, &branches).await?,
-            None => unused_branch(&branches),
+            Some(branch) => branch.to_owned(),
+            None => {
+                let branches = ["for-each-ref", "--format=%(refname)", "refs/heads/"];
+                let branches = self.run(folder, Purpose::Find, BRANCHES_PRINTED, branches).await?;
+                let branches = branches.succeeded("Git cannot list the repository's branches")?;
+                // A branch's name holds no line break, which Git refuses in one.
+                let branches: Vec<&str> =
+                    branches.stdout.lines().filter_map(|line| line.strip_prefix("refs/heads/")).collect();
+                unused_branch(&branches)
+            }
         };
 
         let directory = unused_folder(
@@ -397,6 +404,9 @@ impl Git {
         let made = Making { repository: PathBuf::from(&repository), directory, branch, commit };
         let worktree = Worktree { path, branch: made.branch.clone(), repository };
         let working = if prefix.is_empty() { made.directory.clone() } else { made.directory.join(&prefix) };
+        // Only a branch Git made for the start is the start's to take away.
+        let branched = ["branch", made.branch.as_str(), made.commit.as_str()];
+        self.run(folder, Purpose::Make, PRINTED, branched).await?.succeeded("Git would not make the branch")?;
         if let Err(refused) = self.make(folder, &worktree, &made, &prefix, &working).await {
             return Err(self.take_away(&made, refused).await);
         }
@@ -411,8 +421,7 @@ impl Git {
         making.entry(repository.to_owned()).or_default().clone()
     }
 
-    /// Makes the branch `made` names, at its commit, and then `worktree` of the repository `folder` is in, checked out
-    /// on it, and checks that the folder a thread started from `prefix` would work in, `working`, is one
+    /// Makes `worktree` of the repository `folder` is in, checked out on the branch `made` names, and checks that the folder a thread started from `prefix` would work in, `working`, is one
     /// of the worktree's. The error says, for the user, why not.
     async fn make(
         &self,
@@ -422,8 +431,6 @@ impl Git {
         prefix: &str,
         working: &Path,
     ) -> Result<(), String> {
-        let branched = ["branch", made.branch.as_str(), made.commit.as_str()];
-        self.run(folder, Purpose::Make, PRINTED, branched).await?.succeeded("Git would not make the branch")?;
         let added = ["worktree", "add", "--quiet", worktree.path.as_str(), worktree.branch.as_str()];
         self.run(folder, Purpose::Make, PRINTED, added).await?.succeeded("Git would not make the worktree")?;
         let within =
@@ -449,12 +456,7 @@ impl Git {
         }
         let deleted = self.run(repository, Purpose::Undo, PRINTED, ["branch", "-D", "--", &made.branch]).await;
         if !deleted.is_ok_and(|deleted| deleted.code == Some(0)) {
-            let reference = format!("refs/heads/{}", made.branch);
-            let found = self.run(repository, Purpose::Undo, PRINTED, ["rev-parse", "--verify", "--quiet", &reference]);
-            // No such branch: Git never made it.
-            if !found.await.is_ok_and(|found| found.code == Some(1)) {
-                left.push(format!("the branch {}", made.branch));
-            }
+            left.push(format!("the branch {}", made.branch));
         }
         match &left[..] {
             [] => why,
@@ -502,23 +504,6 @@ impl Git {
             }
         }
         Ok(Found { repository, prefix, commit })
-    }
-
-    /// `branch`, if Git takes it as the name of a new branch, which no branch among `branches` has, as found by
-    async fn checked(&self, folder: &Path, branch: &str, branches: &[&str]) -> Result<String, String> {
-        if branch == "@" {
-            return Err("Git reads @ as the commit the folder is at, so it cannot name a branch".to_owned());
-        }
-        let named = self.run(folder, Purpose::Find, PRINTED, ["check-ref-format", "--branch", branch]).await?;
-        let named = named.succeeded(&format!("Git would not name a branch {branch}"))?;
-        // Git reads a name such as `@{-1}` as another branch's.
-        if named.value() != branch {
-            return Err(format!("Git reads {branch} as the name of another branch"));
-        }
-        if branches.contains(&branch) {
-            return Err(format!("the repository has a branch named {branch} already"));
-        }
-        Ok(branch.to_owned())
     }
 
     /// Runs `git` in `folder` for `purpose` with `args`, as [`output`](Self::output) does, and refuses it if it printed

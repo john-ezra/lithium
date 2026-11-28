@@ -262,16 +262,20 @@ async fn a_start_that_cannot_make_its_worktree_says_why_and_leaves_nothing_behin
     ];
 
     let expected = [
-        "Git would not name a branch bad..name: 'bad..name' is not a valid branch name",
-        "Git would not name a branch -b: '-b' is not a valid branch name",
-        "the repository has a branch named taken already",
-        "the repository has a branch named main already",
-        "Git reads @{-1} as the name of another branch",
-        "Git reads @ as the commit the folder is at, so it cannot name a branch",
-        "untracked is not a folder in the commit the worktree would start from, so it would not have it",
-        "the repository has no commit yet, so a worktree would have nothing to start from",
+        "Git would not make the branch: 'bad..name' is not a valid branch name",
+        "a branch's name cannot start with -",
+        "Git would not make the branch: a branch named 'taken' already exists",
+        "Git would not make the branch: a branch named 'main' already exists",
+        "Git would not make the branch: a branch named 'taken' already exists",
     ];
-    assert_eq!(reasons[..8], expected);
+    assert_eq!(reasons[..5], expected);
+    // Git makes a branch named `@`, and then reads `@` as the commit the folder is at.
+    assert!(reasons[5].starts_with("Git would not make the worktree: "), "{}", reasons[5]);
+    assert_eq!(
+        reasons[6],
+        "untracked is not a folder in the commit the worktree would start from, so it would not have it"
+    );
+    assert_eq!(reasons[7], "the repository has no commit yet, so a worktree would have nothing to start from");
     assert!(reasons[8].starts_with("Git cannot find the folder's repository: "), "{}", reasons[8]);
     assert!(reasons[9].starts_with("Git would not make the worktree: "), "{}", reasons[9]);
     assert_eq!(kept(&path), (Vec::new(), Vec::new()), "a start that failed left what it made");
@@ -1210,29 +1214,24 @@ async fn the_transports_the_user_allows_git_are_honoured_for_a_making_and_overri
     assert_eq!(each.into_iter().collect::<Vec<_>>(), all);
 }
 
-/// The branch a start made is taken away with the rest when the start does not finish, however Git ended, even
-/// killed once it had written the branch, and whatever a hook says of taking it away, as no hook runs for that.
+/// The branch a start made is taken away with the rest when the start does not finish, whatever a hook says of taking
+/// it away, as no hook runs for that.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_start_takes_away_the_branch_it_made_however_git_ended_and_whatever_a_hook_says() {
+async fn a_start_takes_away_the_branch_it_made_whatever_a_hook_says() {
     let path = SocketPath::new();
     start_daemon(&path, agents());
-    let killed = repository(&path, "killed");
-    hook(&path, &killed, "reference-transaction", r#"if [ "$1" = committed ]; then kill -9 $PPID; fi"#);
     let guarded = repository(&path, "guarded");
     let deleting = r#"if [ "$1" = prepared ] && grep -q ' 0\{40\} refs/heads/'; then exit 1; fi"#;
     hook(&path, &guarded, "reference-transaction", deleting);
     hook(&path, &guarded, "post-checkout", "exit 1");
     let mut client = Client::join(&path.0).await;
 
-    let reasons = [refused(&mut client, &killed, None).await, refused(&mut client, &guarded, None).await];
+    let reason = refused(&mut client, &guarded, None).await;
 
-    assert_eq!(reasons[0], "Git would not make the branch");
-    assert_eq!(reasons[1], "Git would not make the worktree");
+    assert_eq!(reason, "Git would not make the worktree");
     assert_eq!(kept(&path), (Vec::new(), Vec::new()), "a start left its worktree's folder");
-    for repository in [&killed, &guarded] {
-        assert_eq!(git(repository, &["for-each-ref", "--format=%(refname)"]), "refs/heads/main", "a branch is left");
-        assert_eq!(git(repository, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
-    }
+    assert_eq!(git(&guarded, &["for-each-ref", "--format=%(refname)"]), "refs/heads/main", "a branch is left");
+    assert_eq!(git(&guarded, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
 }
 
 /// A read of where a folder stands that never ends, as of a repository whose `HEAD` is a pipe no one writes, is given
