@@ -28,6 +28,10 @@
 //! unanswered. A [`ClientMessage::Content`] asks for the whole of a text the daemon keeps, as an attachment refers to
 //! it, which the daemon answers with a [`DaemonMessage::Content`] or a [`DaemonMessage::NoContent`].
 //!
+//! A [`ClientMessage::Search`] asks which threads match what the user typed, by their titles, branches, and projects
+//! and by the text of their messages, which the daemon finds among what it holds and answers with a
+//! [`DaemonMessage::Found`].
+//!
 //! A [`ClientMessage::GitStatus`] asks where a thread's folder stands for its Git actions, as a [`GitStatus`] read from
 //! what the repository holds, which no remote is asked for, answered with a [`DaemonMessage::GitStatus`] or a
 //! [`DaemonMessage::NoGitStatus`]. A [`ClientMessage::GitAct`] runs one of those actions, a commit, a push, a pull
@@ -125,6 +129,7 @@ mod hex;
 mod local;
 mod log;
 pub mod machines;
+mod search;
 mod send_id;
 mod terminal;
 pub mod tools;
@@ -136,6 +141,7 @@ pub use frame::{DecodeError, decode, encode};
 pub use git::{ChangedFile, GitAct, GitAction, GitDone, GitStatus};
 pub use local::{LONGEST_SOCKET_PATH, LocalUser, local_socket_path, state_directory, temporary_path_for_sockets};
 pub use log::log_panics_by_place_only;
+pub use search::{FoundMessage, FoundThread, Hint, HintField, Marked, folded};
 pub use send_id::SendId;
 pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalSize};
 
@@ -276,6 +282,11 @@ pub enum ClientMessage {
     /// client's number for the request, which the answer, a [`DaemonMessage::Files`], names, and which may come after
     /// the answers to what was sent after it.
     Files { folder: String, query: String, request: u64 },
+    /// Asks which of the daemon's threads match `query`, as T3 Code's command palette searches them: by title,
+    /// branch, and project, and by the text of their messages, leaving out the threads agents delegated tasks to.
+    /// `request` is the client's number for the request, which the answer, a [`DaemonMessage::Found`], names, and
+    /// which may come after the answers to what was sent after it.
+    Search { query: String, request: u64 },
     /// Asks what differs in the repository of the folder of `thread` from the commit the folder was at when the
     /// thread started, or, for a thread with no record of that, from the commit it is at now. The daemon reads it
     /// from Git now, and answers once Git has said, with a [`DaemonMessage::Diff`] or a [`DaemonMessage::NoDiff`],
@@ -469,6 +480,13 @@ pub enum DaemonMessage {
         request: u64,
         entries: Vec<FileEntry>,
         truncated: bool,
+    },
+    /// The threads the [`ClientMessage::Search`] numbered `request` found: those whose title, branch, or project
+    /// matched, best first, at most 20, and then, best first, at most 10 others whose messages matched.
+    Found {
+        request: u64,
+        threads: Vec<FoundThread>,
+        messages: Vec<FoundMessage>,
     },
     /// What differs in the repository of the folder of `thread`, as the [`ClientMessage::Diff`] numbered `request`
     /// asked.

@@ -364,6 +364,15 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         });
                         continue;
                     }
+                    ClientMessage::Search { query, request } => {
+                        let (found, outbox) = (daemon.search(query), outbox.clone());
+                        reading.spawn(async move {
+                            let found = found.await;
+                            let (threads, messages) = (found.threads, found.messages);
+                            let _ = outbox.send(DaemonMessage::Found { request, threads, messages }).await;
+                        });
+                        continue;
+                    }
                     ClientMessage::Diff { thread: id, request } => {
                         if let Some(earlier) = asked.take() {
                             earlier.abort();
