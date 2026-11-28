@@ -80,6 +80,7 @@ pub(crate) fn earlier() -> Thread {
         tasks: Vec::new(),
         delegated_from: None,
         pull_requests: Vec::new(),
+        watch_wakes: Vec::new(),
         items: vec![
             Item {
                 id: ItemId(0),

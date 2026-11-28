@@ -2,10 +2,11 @@ use crate::account::{Account, Following};
 use crate::agent::{self, Agent, EndedFuture, Ending, FromUser, Opening, Start, Turn, TurnFailed};
 use crate::delegation;
 use crate::store::{Journal, Store, StoredThread, Unrecorded};
+use crate::watch::{self, WatchRead};
 use nullcode_protocol::{
     Answer, Attachment, DelegatedFrom, Head, Item, ItemId, ItemKind, ItemState, Limits, Project, ProjectId,
-    PullRequestLink, Question, Remembered, Reply, Selection, SendId, Settings, Takes, Task, TaskStatus,
-    Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary, WaitingMessage,
+    PullRequestLink, PullRequestSnapshot, PullRequestWatch, Question, Remembered, Reply, Selection, SendId, Settings,
+    Takes, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary, WaitingMessage,
 };
 use std::io;
 use std::path::Path;
@@ -250,6 +251,123 @@ impl Thread {
         match Record::publish_locked(&mut state, unlinked) {
             true => Ok(true),
             false => Err("Null Code is stopping, so the link was not taken away."),
+        }
+    }
+
+    /// The thread's latest item, if it has any.
+    pub(crate) fn latest_item(&self) -> Option<ItemId> {
+        self.record.lock().thread.items.last().map(|item| item.id)
+    }
+
+    /// What each tool call that completed after the item `since`, or in the whole conversation without one, ran, in
+    /// one line.
+    pub(crate) fn calls_since(&self, since: Option<ItemId>) -> Vec<String> {
+        let state = self.record.lock();
+        let items = &state.thread.items;
+        let from = since.and_then(|since| items.iter().position(|item| item.id == since)).map_or(0, |at| at + 1);
+        let completed = |item: &&Item| item.kind == ItemKind::ToolCall && item.state == ItemState::Complete;
+        items[from..].iter().filter(completed).map(|item| item.text.clone()).collect()
+    }
+
+    /// Begins `watch`, of the pull request `link` names, read as `snapshot` if it was read, linking it first unless it
+    /// is linked; or says, for the agent, why the thread's file could not take it.
+    pub(crate) fn begin_watch(
+        &self,
+        link: PullRequestLink,
+        watch: PullRequestWatch,
+        snapshot: Option<PullRequestSnapshot>,
+    ) -> Result<(), &'static str> {
+        let mut state = self.record.lock();
+        let (host, repository, number) = (link.host.clone(), link.repository.clone(), link.number);
+        let linked = state.thread.pull_requests.iter().any(|held| held.names(&host, &repository, number));
+        let synced = |snapshot| ThreadEvent::PullRequestSynced {
+            host: host.clone(),
+            repository: repository.clone(),
+            number,
+            snapshot,
+        };
+        let watched = ThreadEvent::PullRequestWatched {
+            host: host.clone(),
+            repository: repository.clone(),
+            number,
+            watch: Box::new(watch),
+        };
+        let kept = (linked || Record::publish_locked(&mut state, ThreadEvent::PullRequestLinked { link }))
+            && snapshot.is_none_or(|snapshot| Record::publish_locked(&mut state, synced(snapshot)))
+            && Record::publish_locked(&mut state, watched);
+        kept.then_some(()).ok_or("Null Code is stopping, so the watch was not kept.")
+    }
+
+    /// Makes `change` to the watch of the linked pull request `number` of `repository` on `host`, if one is on, and
+    /// says whether one was; or, for the agent, why the thread's file could not take the change.
+    pub(crate) fn change_watch(
+        &self,
+        host: &str,
+        repository: &str,
+        number: u64,
+        change: impl FnOnce(&mut PullRequestWatch),
+    ) -> Result<bool, &'static str> {
+        let mut state = self.record.lock();
+        let link = state.thread.pull_requests.iter().find(|link| link.names(host, repository, number));
+        let Some(watch) = link.and_then(PullRequestLink::watching) else { return Ok(false) };
+        let mut changed = watch.clone();
+        change(&mut changed);
+        if changed == *watch {
+            return Ok(true);
+        }
+        let (host, repository) = (host.to_owned(), repository.to_owned());
+        let watched = ThreadEvent::PullRequestWatched { host, repository, number, watch: Box::new(changed) };
+        match Record::publish_locked(&mut state, watched) {
+            true => Ok(true),
+            false => Err("Null Code is stopping, so the change to the watch was not kept."),
+        }
+    }
+
+    /// Ends every watch of the thread's that is on, as the user's stop does.
+    pub(crate) fn end_watches(&self) {
+        for link in self.pull_requests().iter().filter(|link| link.watching().is_some()) {
+            // A thread whose file takes nothing more has nothing more to stop.
+            let _ = self.change_watch(&link.host, &link.repository, link.number, |watch| watch.ended = true);
+        }
+    }
+
+    /// Records what reading the pull requests of `reads` found, each only while the watch it read is still on, and
+    /// wakes the agent, in a message of the daemon's queued after the turns before it, with what they found that it
+    /// is to be told of, as [`watch::wake`] puts it.
+    pub(crate) fn read_watches(&self, reads: Vec<WatchRead>) {
+        let mut state = self.record.lock();
+        let mut news = Vec::new();
+        for read in reads {
+            let WatchRead { host, repository, number, started, watch, snapshot, news: found } = read;
+            let Some(link) = state.thread.pull_requests.iter().find(|link| link.names(&host, &repository, number))
+            else {
+                continue;
+            };
+            if link.watching().is_none_or(|on| on.started != started) {
+                continue;
+            }
+            let watched = link.watch.as_deref() != Some(&watch);
+            if let Some(snapshot) = snapshot.filter(|snapshot| link.snapshot.as_ref() != Some(snapshot)) {
+                let (host, repository) = (host.clone(), repository.clone());
+                Record::publish_locked(
+                    &mut state,
+                    ThreadEvent::PullRequestSynced { host, repository, number, snapshot },
+                );
+            }
+            if watched {
+                let watch = Box::new(watch);
+                Record::publish_locked(&mut state, ThreadEvent::PullRequestWatched { host, repository, number, watch });
+            }
+            news.extend(found);
+        }
+        let Some((text, summary)) = watch::wake(news) else { return };
+        let item = state.next_id();
+        let woken = ThreadEvent::WakeWaiting { item, text, tasks: Vec::new(), news: Some(summary) };
+        let queued = Record::publish_locked(&mut state, woken);
+        drop(state);
+        if queued {
+            // Fails only once the runtime is shutting down, which ends the thread's task.
+            let _ = self.waiting.send(());
         }
     }
 
@@ -744,7 +862,7 @@ impl Record {
         }
         let (text, tasks) = (delegation::wake_text(&ended), ended.iter().map(|task| task.id).collect());
         let item = state.next_id();
-        Self::publish_locked(state, ThreadEvent::WakeWaiting { item, text, tasks })
+        Self::publish_locked(state, ThreadEvent::WakeWaiting { item, text, tasks, news: None })
     }
 
     /// Whether the user has interrupted the running turn.

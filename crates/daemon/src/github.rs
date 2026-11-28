@@ -1,10 +1,12 @@
 //! GitHub, reached through the user's own `gh`, signed in as he signed it in, which the daemon holds no token for. It
 //! is asked what a Git action needs, the open pull request of a branch, the repository's default branch, and to open a
-//! pull request, and what the agents' pull request tools in [`pulls`] ask of a pull request. Its prompts, its update
+//! pull request, what the agents' pull request tools in [`pulls`] ask of a pull request, and what a pull request's
+//! watch asks of one, in [`watch`]. Its prompts, its update
 //! checks, and its telemetry are turned off, so that it asks nothing of the user and sends GitHub nothing but what it
 //! is asked.
 
 pub(crate) mod pulls;
+pub(crate) mod watch;
 
 use crate::git::Git;
 use crate::git::actions::Scratch;
@@ -123,6 +125,51 @@ pub(crate) async fn rest(
         args.extend(["--input", "-"]);
     }
     gh_given(git, folder, &args, body.as_deref(), kept).await
+}
+
+/// What a conditional read of a REST resource came to.
+pub(crate) enum Revalidated {
+    /// It is as it was when it had the validator sent, which GitHub answers without counting against the user's
+    /// limit.
+    Unchanged,
+    /// It changed, or no validator was sent: its new validator, if GitHub gave one, and what it is now.
+    Changed { etag: Option<String>, body: String },
+}
+
+/// Asks GitHub's REST API on `host` for `path`, unless it is as it was when GitHub gave it the validator `etag`.
+pub(crate) async fn revalidate(
+    git: &Git,
+    folder: &Path,
+    host: &str,
+    path: &str,
+    etag: Option<&str>,
+) -> Result<Revalidated, String> {
+    let quiet: Vec<(&str, &OsStr)> = QUIET.iter().map(|(name, value)| (*name, OsStr::new(value))).collect();
+    let validator = etag.map(|etag| format!("If-None-Match: {etag}"));
+    let mut args = vec!["api", "--hostname", host, "--include", path];
+    if let Some(validator) = &validator {
+        args.extend(["--header", validator]);
+    }
+    let ran = git.program_keeping("gh", folder, &args, None, &quiet, LIMIT, PRINTED).await?;
+    let printed = String::from_utf8_lossy(&ran.stdout);
+    // `gh` fails on any answer but a success, a 304 included, which it still prints the head of.
+    let (head, body) = printed.split_once("\r\n\r\n").unwrap_or((&printed, ""));
+    let mut lines = head.lines();
+    let status = lines.next().and_then(|line| line.split_whitespace().nth(1)).unwrap_or_default();
+    match status {
+        "304" if etag.is_some() => Ok(Revalidated::Unchanged),
+        "200" if ran.status.success() && !ran.cut => {
+            let etag = lines.find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim().eq_ignore_ascii_case("etag").then(|| value.trim().to_owned())
+            });
+            Ok(Revalidated::Changed { etag, body: body.to_owned() })
+        }
+        _ => Err(match String::from_utf8_lossy(&ran.stderr).trim() {
+            "" => format!("GitHub CLI failed with code {}.", ran.status.code().unwrap_or(-1)),
+            said => format!("GitHub CLI failed: {said}"),
+        }),
+    }
 }
 
 /// Runs `gh pr` with `args` in `folder`, with `input` on its standard input where there is one.
