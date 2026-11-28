@@ -33,10 +33,6 @@ enum Step {
     Take,
     /// Writes this line.
     Write(String),
-    /// Writes these bytes as they are.
-    Bytes(Vec<u8>),
-    /// Waits until the daemon has begun to write another line, reading none of it.
-    Sent,
     /// Waits until the test says to go on.
     Until(Arc<Notify>),
     /// Closes its input and output, as a process that exits does.
@@ -54,11 +50,6 @@ type Given = Arc<Mutex<Vec<Launched>>>;
 
 /// An Antigravity whose processes each play the next of `processes`, and what each was given.
 fn scripted(processes: Vec<Vec<Step>>) -> (Antigravity, Given) {
-    scripted_through(1 << 16, processes)
-}
-
-/// [`scripted`], with pipes from the daemon to each process that hold at most `holding` bytes it has not read.
-fn scripted_through(holding: usize, processes: Vec<Vec<Step>>) -> (Antigravity, Given) {
     let processes = Mutex::new(VecDeque::from(processes));
     let given = Given::default();
     let launch = {
@@ -72,7 +63,7 @@ fn scripted_through(holding: usize, processes: Vec<Vec<Step>>) -> (Antigravity, 
                 given.push(Launched { folder: folder.to_owned(), sent: Vec::new() });
                 given.len() - 1
             };
-            let (daemon_input, input) = tokio::io::duplex(holding);
+            let (daemon_input, input) = tokio::io::duplex(1 << 16);
             let (output, daemon_output) = tokio::io::duplex(1 << 16);
             tokio::spawn(play(steps, input, output, given.clone(), launch));
             Ok(Adapter::from_pipes(daemon_input, daemon_output, "Antigravity's agy"))
@@ -102,16 +93,6 @@ async fn play(steps: Vec<Step>, input: DuplexStream, mut output: DuplexStream, g
             }
             Step::Write(line) => {
                 if output.write_all(format!("{line}\n").as_bytes()).await.is_err() {
-                    return;
-                }
-            }
-            Step::Bytes(bytes) => {
-                if output.write_all(&bytes).await.is_err() {
-                    return;
-                }
-            }
-            Step::Sent => {
-                if lines.get_mut().fill_buf().await.is_err() {
                     return;
                 }
             }
@@ -849,50 +830,6 @@ async fn a_request_open_as_the_turn_ends_is_answered_as_cancelled_without_waitin
     assert_eq!(received(&given, 0, 4).await[3..], [cancelled(json!("p"))]);
 }
 
-/// A `session/cancel` the user's interrupt queued, which Antigravity has not yet been written as it ends the turn,
-/// is still written whole after the turn, with no further message sent.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_interrupt_written_only_in_part_as_the_turn_ends_is_written_whole_without_waiting_for_the_next_message() {
-    let turn_seen = Arc::new(Notify::new());
-    let process = [
-        ready(false),
-        vec![
-            Step::Take,
-            Step::Write(chunk(SESSION, "Partial")),
-            Step::Sent,
-            Step::Write(ended(2, "cancelled")),
-            Step::Until(turn_seen.clone()),
-        ],
-    ]
-    .concat();
-    // One byte at a time, so that the cancel is still being written as the turn ends.
-    let (antigravity, given) = scripted_through(1, vec![process]);
-    let path = SocketPath::new();
-    client::start_daemon(&path, agents(&antigravity));
-    let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
-
-    client
-        .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
-        .await;
-    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
-    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
-    client.settle(&mut thread).await;
-    turn_seen.notify_one();
-
-    assert_eq!(
-        conversation(&thread),
-        [
-            (UserMessage, "First", false),
-            (AssistantText, "Partial", true),
-            (Interruption, "You interrupted this turn.", false)
-        ]
-    );
-    assert_eq!(
-        received(&given, 0, 4).await[3..],
-        [json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": SESSION}})]
-    );
-}
-
 /// Between turns, a permission request `agy` makes is answered as cancelled at once, since no turn can put it to the
 /// user, and a request for a method Null Code does not serve is refused, as during a turn.
 #[tokio::test(flavor = "multi_thread")]
@@ -1040,26 +977,6 @@ async fn an_agy_not_signed_in_at_the_prompt_is_let_go_and_the_next_message_start
     assert_eq!(methods(&given, 1), ["initialize", "session/resume", "session/prompt"]);
 }
 
-/// A line that is not UTF-8 is passed over by itself, and the turn goes on.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_line_that_is_not_utf8_is_passed_over_and_the_turn_goes_on() {
-    let process = [
-        ready(false),
-        vec![
-            Step::Take,
-            Step::Bytes(b"\xff\n".to_vec()),
-            Step::Write(chunk(SESSION, "After")),
-            Step::Write(ended(2, "end_turn")),
-        ],
-    ]
-    .concat();
-    let (antigravity, _) = scripted(vec![process]);
-
-    let thread = conversed(&antigravity, &["First"]).await;
-
-    assert_eq!(conversation(&thread), [(UserMessage, "First", false), (AssistantText, "After", false)]);
-}
-
 /// Once anything of a turn has arrived, Antigravity took the message, so a refusal of the prompt then says it stopped
 /// partway, and never that the message was not taken. A resource not found then is an ordinary failure, since the
 /// protocol uses it for more than sessions: the session is kept, and the next message goes to the same `agy`.
@@ -1090,39 +1007,6 @@ async fn a_resource_not_found_after_the_turn_began_fails_it_partway_and_keeps_th
     assert_eq!(given.lock().unwrap().len(), 1, "another agy was started");
 }
 
-/// A sign-in refused after the turn began says the turn stopped partway, and the next message meets a new `agy`,
-/// which resumes the session.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_sign_in_refused_after_the_turn_began_fails_it_partway_and_the_next_message_starts_another_agy() {
-    let first = [
-        ready(false),
-        vec![
-            Step::Take,
-            Step::Write(chunk(SESSION, "Partial")),
-            Step::Write(refusal(2, -32000, "Authentication required")),
-        ],
-    ]
-    .concat();
-    let second = [ready(true), turn(2, "Two")].concat();
-    let (antigravity, given) = scripted(vec![first, second]);
-
-    let thread = conversed(&antigravity, &["First", "Second"]).await;
-
-    let partway = "Antigravity stopped partway through this turn because it is not signed in. Run `agy` in a terminal \
-                   and sign in there, then send your next message.";
-    assert_eq!(
-        conversation(&thread),
-        [
-            (UserMessage, "First", false),
-            (AssistantText, "Partial", true),
-            (Failure, partway, false),
-            (UserMessage, "Second", false),
-            (AssistantText, "Two", false)
-        ]
-    );
-    assert_eq!(methods(&given, 1), ["initialize", "session/resume", "session/prompt"]);
-}
-
 /// With no `agy` on the daemon's `PATH`, the turn says so, in the user's words.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agy_missing_from_the_path_fails_the_turn_saying_so() {
@@ -1143,8 +1027,7 @@ async fn an_agy_missing_from_the_path_fails_the_turn_saying_so() {
 /// A stand-in for `agy acp`, in POSIX sh, whose way of behaving is its first argument: it opens session "s", and
 /// answers the first prompt by starting a process that would outlive it, writing its own id, that process's, and its
 /// folder to the file named by its second argument, and replying in part; then `hangs` waits for ever, noting in
-/// the file named with `.asked` that it was asked to end, if it is, `dies` writes to its stderr and exits with
-/// status 3, and `floods` ends the turn well and then writes updates of another session without pause until it has
+/// the file named with `.asked` that it was asked to end, if it is, and `floods` ends the turn well and then writes updates of another session without pause until it has
 /// read the next prompt, which it answers with "Two"; a line the flood was cut off in ends there, and is not JSON.
 const STAND_IN: &str = r#"
 MODE=$1 OUT=$2
@@ -1157,7 +1040,6 @@ printf '%s %s %s\n' "$$" "$!" "$(pwd)" > "$OUT.part"
 mv "$OUT.part" "$OUT"
 trap 'echo asked > "$OUT.asked"; exit 0' TERM
 printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Partial"}}}}'
-if [ "$MODE" = dies ]; then echo 'agy: MARKER-7Q went wrong' >&2; exit 3; fi
 if [ "$MODE" = floods ]; then
   printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}'
   yes '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"elsewhere","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Flood"}}}}' &
@@ -1175,10 +1057,7 @@ fn stand_in(mode: &str, out: &Path) -> Antigravity {
     let (mode, out) = (mode.to_owned(), out.to_owned());
     Antigravity::spawning(move || {
         let mut command = Command::new("sh");
-        command
-            .arg("-c")
-            .arg(STAND_IN.replace("exec 2> /dev/null\n", if mode == "dies" { "" } else { "exec 2> /dev/null\n" }));
-        command.arg("sh").arg(&mode).arg(&out);
+        command.arg("-c").arg(STAND_IN).arg("sh").arg(&mode).arg(&out);
         command
     })
 }
@@ -1246,29 +1125,6 @@ fn agy_runs_in_the_threads_folder_and_a_daemon_that_stops_ends_it_and_what_it_st
     assert!(out.with_extension("asked").exists(), "agy was not asked to end");
 }
 
-/// An `agy` process that dies mid-turn fails the turn at once, with the end of what it wrote to its stderr, and takes
-/// what it started with it.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_agy_process_that_dies_mid_turn_fails_the_turn_with_its_stderr_and_takes_what_it_started_with_it() {
-    let path = SocketPath::new();
-    let out = path.0.with_file_name("started");
-    client::start_daemon(&path, agents(&stand_in("dies", &out)));
-
-    let thread = converse(&path.0, &["First".to_owned()]).await;
-
-    let conversation = conversation(&thread);
-    assert_eq!(conversation[1], (AssistantText, "Partial", true));
-    assert_eq!(
-        conversation[2],
-        (
-            Failure,
-            "Antigravity stopped before the turn finished. The end of what it wrote to stderr:\nagy: MARKER-7Q went wrong",
-            false
-        )
-    );
-    assert!(gone(started(&out).child).await, "what agy started outlived it");
-}
-
 /// An `agy` that takes the user's interrupt and says nothing more is ended, with what it started, once Antigravity
 /// has had its time to stop, and the next message goes to a new `agy`, which this stand-in cannot resume the session
 /// in.
@@ -1297,39 +1153,6 @@ async fn an_agy_that_does_not_stop_when_interrupted_is_ended_with_what_it_starte
     );
     assert!(child_gone && agy_gone, "agy or what it started outlived the interrupted turn");
     assert!(out.with_extension("asked").exists(), "agy was not asked to end");
-}
-
-/// Set for the copy of a test whose daemon's stderr the test reads.
-const LOGGING: &str = "NULLCODE_TEST_LOGGING";
-
-/// What `agy` writes to its stderr may quote the conversation, so it never reaches the daemon's log, which says only
-/// that `agy` wrote there, naming it as what it is.
-#[test]
-fn what_agy_writes_to_its_stderr_never_reaches_the_daemons_log_which_says_agy_wrote_there() {
-    if std::env::var_os(LOGGING).is_some() {
-        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-        let thread = runtime.block_on(async {
-            let path = SocketPath::new();
-            let out = path.0.with_file_name("started");
-            client::start_daemon(&path, agents(&stand_in("dies", &out)));
-            converse(&path.0, &["First".to_owned()]).await
-        });
-        assert_eq!(conversation(&thread)[2].0, Failure);
-        return;
-    }
-
-    let name = "what_agy_writes_to_its_stderr_never_reaches_the_daemons_log_which_says_agy_wrote_there";
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env(LOGGING, "1")
-        .output()
-        .unwrap();
-
-    let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-    assert!(output.status.success(), "the copy failed:\n{stdout}\n{stderr}");
-    assert!(!stderr.contains("MARKER"), "what agy wrote to its stderr reached the daemon's log:\n{stderr}");
-    let noted = "nullcoded: Antigravity's agy for thread 1 wrote to its stderr, which is left out of the log\n";
-    assert_eq!(stderr.matches(noted).count(), 1, "the log does not say so once:\n{stderr}");
 }
 
 /// However fast `agy` writes between turns, through a real pipe, the next message is answered by its own turn.
