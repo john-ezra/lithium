@@ -1117,54 +1117,6 @@ async fn a_line_that_is_not_utf8_is_passed_over_and_the_turn_goes_on() {
     assert_eq!(conversation(&thread), [(UserMessage, "First", false), (AssistantText, "After", false)]);
 }
 
-/// A line `agy` had begun to write as the next turn started it wrote before it read that turn's prompt, so it is
-/// dealt with as written between turns, however much of it comes after the turn has started. The turn starts as the
-/// message waits, and opens in the conversation only once `agy` answers, so it is given time to start before the
-/// rest of the line comes.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_line_begun_between_turns_and_finished_as_the_next_turn_starts_is_not_that_turns() {
-    let go_on = Arc::new(Notify::new());
-    let stray = chunk(SESSION, "Stray");
-    let (begun, rest) = stray.split_at(stray.len() / 2);
-    let process = [
-        ready(false),
-        vec![
-            Step::Take,
-            Step::Write(chunk(SESSION, "One")),
-            // One write, so that the daemon receives the beginning of the line with the answer before it.
-            Step::Bytes(format!("{}\n{begun}", ended(2, "end_turn")).into_bytes()),
-            Step::Until(go_on.clone()),
-            Step::Bytes(format!("{rest}\n").into_bytes()),
-        ],
-        turn(3, "Two"),
-    ]
-    .concat();
-    let (antigravity, given) = scripted(vec![process]);
-    let path = SocketPath::new();
-    client::start_daemon(&path, agents(&antigravity));
-    let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
-
-    client.exchange(&mut thread, "First").await;
-    client
-        .send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned(), send_id: SendId::new().unwrap() })
-        .await;
-    client.follow_until(&mut thread, |thread| thread.waiting.iter().any(|message| message.text == "Second")).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    go_on.notify_one();
-    client.settle(&mut thread).await;
-
-    assert_eq!(
-        conversation(&thread),
-        [
-            (UserMessage, "First", false),
-            (AssistantText, "One", false),
-            (UserMessage, "Second", false),
-            (AssistantText, "Two", false)
-        ]
-    );
-    assert_eq!(methods(&given, 0), ["initialize", "session/new", "session/prompt", "session/prompt"]);
-}
-
 /// Once anything of a turn has arrived, Antigravity took the message, so a refusal of the prompt then says it stopped
 /// partway, and never that the message was not taken. A resource not found then is an ordinary failure, since the
 /// protocol uses it for more than sessions: the session is kept, and the next message goes to the same `agy`.

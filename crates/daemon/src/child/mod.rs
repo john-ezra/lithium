@@ -149,17 +149,6 @@ impl Output {
         }
         Ok(Some(Cut { at, text }))
     }
-
-    /// How many lines have begun to arrive that [`next_line`](Self::next_line) has yet to return.
-    fn begun(&self) -> usize {
-        let held = self.reader.buffer();
-        let whole = held.iter().filter(|&&byte| byte == b'\n').count();
-        let unfinished = match held.last() {
-            Some(&last) => last != b'\n',
-            None => !self.partial.is_empty(),
-        };
-        whole + usize::from(unfinished)
-    }
 }
 
 /// A running adapter, such as Claude's or Codex's app-server, or a stand-in for one: lines of JSON go in, and lines
@@ -468,17 +457,6 @@ impl Adapter {
         Ok(self.readable().await?.map(|(_, line)| line))
     }
 
-    /// The next line the adapter wrote, as [`line`](Self::line) returns it, or else a line that is not UTF-8, which
-    /// `line` passes over, as an error of the kind [`io::ErrorKind::InvalidData`]: for a reader that counts the lines
-    /// it reads, or to which such a line says more than that it was passed over.
-    pub(crate) async fn line_or_skipped(&mut self) -> io::Result<Option<String>> {
-        match self.cut().await? {
-            Some(Cut { text: Some(line), .. }) => Ok(Some(line)),
-            Some(Cut { text: None, .. }) => Err(io::Error::new(io::ErrorKind::InvalidData, "a line that is not UTF-8")),
-            None => Ok(None),
-        }
-    }
-
     /// The next line the adapter wrote that is UTF-8, with where in the output it began, as [`line`](Self::line) says.
     async fn readable(&mut self) -> io::Result<Option<(u64, String)>> {
         loop {
@@ -490,8 +468,7 @@ impl Adapter {
         }
     }
 
-    /// The next line the adapter wrote, read ahead or not, as [`line_or_skipped`](Self::line_or_skipped) says, with
-    /// where in the output it began.
+    /// The next line the adapter wrote, read ahead or not, UTF-8 or not, with where in the output it began.
     async fn cut(&mut self) -> io::Result<Option<Cut>> {
         loop {
             if let Some((at, line)) = self.unread.pop_front() {
@@ -570,13 +547,6 @@ impl Adapter {
     /// Passes over the line [`peek`](Self::peek) returned.
     pub(crate) fn skip(&mut self) {
         self.unread.pop_front();
-    }
-
-    /// How many lines the adapter has begun to write that [`line_or_skipped`](Self::line_or_skipped) has yet to
-    /// return: those read ahead, each whole one the daemon has received, and the one it has received only part of, if
-    /// any.
-    pub(crate) fn begun(&self) -> usize {
-        self.unread.len() + self.output.begun()
     }
 
     /// The lines the adapter has written that [`line`](Self::line) has not yet returned, read without waiting for
@@ -794,24 +764,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A line the output ends in the middle of was cut short, as by the program stopping as it wrote it, and is no
-    /// line: the output has ended, whatever the part written holds.
-    #[tokio::test]
-    async fn a_line_the_output_ends_in_the_middle_of_is_the_end_of_the_output() {
-        for cut in [b"{\"id\":0,\"res".as_slice(), b"\xff", b"{\"id\":0,\"result\":{}}"] {
-            let (daemon_input, _input) = tokio::io::duplex(64);
-            let (mut output, daemon_output) = tokio::io::duplex(64);
-            let mut adapter = Adapter::from_pipes(daemon_input, daemon_output, "a test's adapter");
-
-            output.write_all(&[b"whole\n".as_slice(), cut].concat()).await.unwrap();
-            drop(output);
-            let whole = adapter.line_or_skipped().await.unwrap();
-            let after = adapter.line_or_skipped().await.unwrap();
-
-            assert_eq!((whole.as_deref(), after), (Some("whole"), None), "{cut:?}");
-        }
-    }
-
     /// Sending never waits on the adapter, and never holds up reading it, though it is not reading what it is sent:
     /// each line goes out while the adapter is read, or as writing out waits, whole and in the order sent, however often
     /// a read is dropped partway, as the thread drops its wait for Claude to start a turn whenever a message is to be
@@ -843,11 +795,10 @@ pub(crate) mod tests {
     }
 
     /// Lines are read whole however they arrive and however often a read is dropped partway, without their line
-    /// endings; a line that is not UTF-8 is passed over by itself; the adapter counts the lines it has begun to
-    /// receive and not returned, the one it has only part of among them; and a last line with no ending was cut short,
-    /// and is the end of the output.
+    /// endings; a line that is not UTF-8 is passed over by itself; and a last line with no ending was cut short, and
+    /// is the end of the output.
     #[tokio::test]
-    async fn lines_are_read_whole_and_the_adapter_counts_those_it_has_begun_to_receive() {
+    async fn lines_are_read_whole_and_one_cut_short_is_the_end_of_the_output() {
         let (daemon_input, _input) = tokio::io::duplex(64);
         let (mut output, daemon_output) = tokio::io::duplex(64);
         let mut adapter = Adapter::from_pipes(daemon_input, daemon_output, "a test's adapter");
@@ -857,21 +808,16 @@ pub(crate) mod tests {
 
         output.write_all(b"one\r\n\xff\ntwo\nthr").await.unwrap();
         let first = line(&mut adapter).await.unwrap();
-        let begun = adapter.begun();
-        let not_utf8 = adapter.line_or_skipped().await.unwrap_err().kind();
         let second = line(&mut adapter).await.unwrap();
         let cut = tokio::time::timeout(Duration::from_millis(20), adapter.line()).await;
-        let begun_after = adapter.begun();
         output.write_all(b"ee\nlast").await.unwrap();
         drop(output);
         let third = line(&mut adapter).await.unwrap();
         let cut_short = line(&mut adapter).await.unwrap();
         let ended = line(&mut adapter).await.unwrap();
 
-        assert_eq!((first.as_deref(), begun, not_utf8), (Some("one"), 3, io::ErrorKind::InvalidData));
-        assert_eq!(second.as_deref(), Some("two"));
+        assert_eq!((first.as_deref(), second.as_deref()), (Some("one"), Some("two")));
         assert!(cut.is_err(), "a line was read before it was whole");
-        assert_eq!(begun_after, 1);
         assert_eq!((third.as_deref(), cut_short, ended), (Some("three"), None, None));
     }
 

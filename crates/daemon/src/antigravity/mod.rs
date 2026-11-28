@@ -240,34 +240,6 @@ impl Connection {
         }
     }
 
-    /// Deals with the lines `agy` had begun to write as the turn started, as written between turns, since it wrote
-    /// them before it could read the turn's prompt, however much of them is still to come. Returns whether `agy` is
-    /// still there to be sent the prompt.
-    async fn finish_between(&mut self, turn: &mut Turn) -> Result<bool, TurnFailed> {
-        let mut begun = self.adapter.begun();
-        while begun > 0 {
-            let line = tokio::select! {
-                line = self.adapter.line_or_skipped() => line,
-                action = turn.from_user() => match action {
-                    FromUser::Interrupt => return Err(TurnFailed(INTERRUPTED.to_owned())),
-                    // The turn has asked nothing yet, and only its own open requests are answered, so none comes;
-                    // were one to, the same line is waited for again.
-                    FromUser::Answer { .. } | FromUser::Reply { .. } => continue,
-                },
-            };
-            begun -= 1;
-            match line {
-                Ok(Some(line)) => {
-                    let incoming = self.calls.read(&line);
-                    self.unasked(incoming);
-                }
-                Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
-                Ok(None) | Err(_) => return Ok(false),
-            }
-        }
-        Ok(true)
-    }
-
     /// Sends `text` as a prompt in the session, writes it whole, and returns the call's id; or `None` if `agy`
     /// ends first, so that the prompt did not reach it. The prompt's answer is the model's work, which may take as
     /// long as the work does, but `agy` reads what it is sent as it comes, so a prompt it has not read all of within
@@ -328,9 +300,7 @@ impl AntigravityAgent {
     /// kept from the last turn: that one, unless it is found to have ended, or else a new one, which resumes the
     /// session if there is one. The prompt is written whole once, whichever it is.
     async fn deliver(&mut self, text: &str, turn: &mut Turn) -> Result<(Connection, i64, bool), TurnFailed> {
-        if let Some(mut connection) = self.connection.take()
-            && connection.finish_between(turn).await?
-        {
+        if let Some(mut connection) = self.connection.take() {
             if let Err(failed) = turn.handing_over() {
                 self.connection = Some(connection);
                 return Err(failed);
