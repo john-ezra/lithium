@@ -5,6 +5,7 @@
 
 use super::rpc::{self, Calls, Incoming, Refusal};
 use super::{API_KEY, Antigravity, cancelled, translate};
+use crate::accounts::Setup;
 use crate::child::Awaited;
 use crate::git::actions::Scratch;
 use crate::writer::{WRITING_LIMIT, Write, Writing, json_object};
@@ -69,7 +70,7 @@ impl Antigravity {
 
     /// What Antigravity wrote, in a session opened in `folder`, in answer to what `writing` asks.
     async fn converse(&self, folder: &Path, writing: &Writing) -> Result<String, String> {
-        let (mut helper, opened) = Helper::open(self, folder).await.map_err(said)?;
+        let (mut helper, opened) = Helper::open(self, folder, self.launching.now()).await.map_err(said)?;
         let session = translate::opened(&opened).filter(|session| is_uuid_v4(session));
         let Some(session) = session else {
             return Err("Antigravity returned an invalid text helper session ID.".to_owned());
@@ -101,10 +102,20 @@ impl Antigravity {
             if config.model.as_deref() != Some(model) {
                 let option = config.model_option.clone().unwrap_or_else(|| "model".to_owned());
                 let set = SetSessionConfigOptionRequest::new(session.clone(), option, model);
-                helper.call("session/set_config_option", set).await.map_err(|halted| match halted {
+                let answered = helper.call("session/set_config_option", set).await.map_err(|halted| match halted {
                     Halted::SignIn => SIGN_IN.to_owned(),
                     _ => "Could not select the Antigravity model for text generation.".to_owned(),
                 })?;
+                config.model = Some(model.to_owned());
+                config.hear_answer(&answered);
+            }
+        }
+        // As a thread's session sets it: a level Antigravity refuses as invalid is passed over, leaving its own.
+        if let Some((option, level)) = config.thinking_chosen(&writing.options) {
+            let set = SetSessionConfigOptionRequest::new(session.clone(), option, level.as_str());
+            match helper.call("session/set_config_option", set).await {
+                Ok(_) | Err(Halted::Invalid) => {}
+                Err(halted) => return Err(said(halted)),
             }
         }
         let text = format!("{ONLY_THE_INPUT}{}", writing.prompt);
@@ -127,6 +138,8 @@ pub(super) enum Halted {
     SignIn,
     /// It refused the call, did not answer it, or does not speak version 1 of the protocol.
     Failed,
+    /// It refused the call's parameters as invalid.
+    Invalid,
     /// It asked for something before it answered, which it was refused, ending the call, for this reason.
     Asked(&'static str),
 }
@@ -136,16 +149,20 @@ fn said(halted: Halted) -> String {
     match halted {
         Halted::Unstarted(error) => format!("Antigravity would not start: {error}"),
         Halted::SignIn => SIGN_IN.to_owned(),
-        Halted::Failed => FAILED.to_owned(),
+        Halted::Failed | Halted::Invalid => FAILED.to_owned(),
         Halted::Asked(refusal) => refusal.to_owned(),
     }
 }
 
 impl Helper {
-    /// An `agy` of `antigravity`'s, started for no thread in `folder`, that has agreed on version 1 of the protocol,
-    /// signed in as the account says, and opened a session there offered no tools; and what opening it answered.
-    pub(super) async fn open(antigravity: &Antigravity, folder: &Path) -> Result<(Self, Box<RawValue>), Halted> {
-        let setup = antigravity.launching.now();
+    /// An `agy` of `antigravity`'s, started as `setup` says for no thread in `folder`, that has agreed on version 1
+    /// of the protocol, signed in as the account says, and opened a session there offered no tools; and what opening
+    /// it answered.
+    pub(super) async fn open(
+        antigravity: &Antigravity,
+        folder: &Path,
+        setup: Setup,
+    ) -> Result<(Self, Box<RawValue>), Halted> {
         let keyed = setup.key.is_some();
         let adapter = (antigravity.launch)(None, folder.to_owned(), None, setup).await.map_err(Halted::Unstarted)?;
         let mut helper = Helper { adapter, calls: Calls::default() };
@@ -170,6 +187,7 @@ impl Helper {
                 Ok(Incoming::Answer { id: answered, outcome }) if answered == id => {
                     return outcome.map_err(|refusal| match refusal.code {
                         ErrorCode::AuthRequired => Halted::SignIn,
+                        ErrorCode::InvalidParams => Halted::Invalid,
                         _ => Halted::Failed,
                     });
                 }

@@ -9,7 +9,7 @@
 use super::attach::Prompts;
 use crate::agent::Given;
 use nullcode_protocol::{
-    Command, Context, ItemKind, Model, ModelOption, OptionValue, RuntimeMode, Selection, Setting, Settings,
+    Command, Context, ItemKind, Model, ModelOption, OptionValue, Options, RuntimeMode, Selection, Setting, Settings,
 };
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -487,6 +487,17 @@ impl Configurable {
             named.or_else(|| Setting::new(mode.clone()))
         });
         Settings { model: self.model.clone().and_then(Setting::new), mode, runtime_mode: None, plan: false }
+    }
+
+    /// The option that sets the session's thinking, and the level of it in `chosen` to set it to, as T3 Code sets an
+    /// option chosen beside the model: only one the session offers now, at a value it offers, where the session runs
+    /// at another.
+    pub(crate) fn thinking_chosen(&self, chosen: &Options) -> Option<(String, String)> {
+        let thinking = self.thinking.as_ref()?;
+        let level = chosen.get(&thinking.option.id)?;
+        let offered = thinking.option.values.iter().any(|value| value.id == level.id);
+        (offered && thinking.current.as_ref() != Some(&level.id))
+            .then(|| (thinking.option.id.clone(), level.id.clone()))
     }
 
     /// Takes what `result` says, the result of opening a session or of setting one of its options.
