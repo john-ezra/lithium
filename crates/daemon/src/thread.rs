@@ -633,18 +633,12 @@ impl Record {
     }
 
     /// Why the running turn's message may not be given to the agent, in words for the user, unless the agent was
-    /// handed it already, as before a turn the agent woke for: changes to the thread missing from its file, if they
-    /// still are once it has been tried again, or the thread's `folder` not being there. An agent that never hands a
-    /// message to a program of its own says nothing first.
+    /// handed it already, as before a turn the agent woke for: the thread's `folder` not being there. An agent that
+    /// never hands a message to a program of its own says nothing first.
     fn refusal(&self, folder: &str) -> Option<TurnFailed> {
-        let state = self.lock();
-        if Self::handed(&state) {
+        if Self::handed(&self.lock()) {
             return None;
         }
-        if let Some(reason) = state.journal.behind_now() {
-            return Some(agent::unsaved(&reason));
-        }
-        drop(state);
         (!Path::new(folder).is_dir()).then(|| {
             TurnFailed(format!(
                 "The folder this thread works in, {folder}, is not there, so the message was not sent to the agent. \
@@ -1078,47 +1072,6 @@ mod tests {
             [gate, bell],
             opened,
         )
-    }
-
-    /// A message is refused only while the file cannot be written: one whose turn comes just after a write failed, as
-    /// the turn before ended, is answered if the file can be written again by then, and the file has it all.
-    #[tokio::test]
-    async fn a_message_is_answered_once_the_file_can_be_written_again_though_the_last_write_failed() {
-        use crate::store::tests::{Fault, Faults, failing_thread};
-        let directory = TestDirectory::new();
-        let store = Store::open(&directory.0).unwrap();
-        let faults = Faults::default();
-        let (gate, prompts) = (Arc::new(tokio::sync::Notify::new()), Arc::new(Mutex::new(Vec::new())));
-        let agent = Gated { gate: gate.clone(), prompts: prompts.clone() };
-        let thread = Thread::start(
-            failing_thread(&directory, &store, 1, faults.clone()),
-            store.clone(),
-            Box::new(agent),
-            unlisted(),
-            Account::new(false),
-        );
-        let (_, mut events) = thread.subscribe().unwrap();
-        thread.send("First".to_owned(), SendId::new().unwrap()).unwrap();
-        while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnStarted { .. }) {}
-        thread.send("Second".to_owned(), SendId::new().unwrap()).unwrap();
-        waits(&mut events, "Second").await;
-
-        // The reply's start and end are written, and the end of the turn is not.
-        faults.lock().unwrap().extend([Fault::Succeeds, Fault::Succeeds, Fault::Refused]);
-        gate.notify_one();
-        let mut completed = 0;
-        while completed < 2 {
-            completed += usize::from(events.recv().await.unwrap() == ThreadEvent::TurnCompleted);
-        }
-
-        let answered = |text: &str| (ItemKind::AssistantText, text.to_owned());
-        let user = |text: &str| (ItemKind::UserMessage, text.to_owned());
-        let conversation = [user("First"), answered("Answered"), user("Second"), answered("Answered")];
-        assert_eq!(shown(&thread), conversation);
-        assert_eq!(*prompts.lock().unwrap(), [r#"Message("First")"#, r#"Message("Second")"#]);
-        // The file keeps no limits, which are the account's.
-        let held = Snapshot { limits: Limits::NotYetKnown, ..thread.subscribe().unwrap().0 };
-        assert_eq!(store.load(thread.id()).unwrap().thread, held, "the file lacks part of the thread");
     }
 
     /// A message is taken only once the thread's file has it whole, and only then is anyone told it waits. One the file
@@ -1788,44 +1741,6 @@ mod tests {
                 (ItemKind::Interruption, "You interrupted this turn.".to_owned()),
             ]
         );
-    }
-
-    /// A message handed over is the agent's from then on, so a turn set aside as the agent woke first comes back to
-    /// the agent however the file fares meanwhile: it is never refused as a message not sent, and what the agent
-    /// writes of it is answered in its turn.
-    #[tokio::test]
-    async fn a_message_handed_over_before_the_agent_woke_is_answered_though_the_file_cannot_be_written_meanwhile() {
-        use crate::store::tests::{Fault, Faults, failing_thread};
-        let directory = TestDirectory::new();
-        let store = Store::open(&directory.0).unwrap();
-        let faults = Faults::default();
-        let (gate, opened) = (Arc::<tokio::sync::Notify>::default(), Opened::default());
-        let agent = Overtaken { gate: Arc::clone(&gate), opened: Arc::clone(&opened), began: false };
-        let stored = failing_thread(&directory, &store, 1, faults.clone());
-        let thread = Thread::start(stored, store.clone(), Box::new(agent), unlisted(), Account::new(false));
-        let (_, mut events) = thread.subscribe().unwrap();
-        thread.send("First".to_owned(), SendId::new().unwrap()).unwrap();
-        while opened.lock().unwrap().is_empty() {
-            tokio::task::yield_now().await;
-        }
-
-        // Every write from here fails for a while, through the agent's own turn and as the message's comes back.
-        faults.lock().unwrap().extend([Fault::Refused; 20]);
-        gate.notify_one();
-        let mut completed = 0;
-        while completed < 2 {
-            completed += usize::from(events.recv().await.unwrap() == ThreadEvent::TurnCompleted);
-        }
-
-        assert_eq!(*opened.lock().unwrap(), [r#"Message("First")"#, "Woke", r#"Message("First")"#]);
-        let answered = |text: &str| (ItemKind::AssistantText, text.to_owned());
-        let conversation = [
-            (ItemKind::Wake, "Began".to_owned()),
-            answered("Answered"),
-            (ItemKind::UserMessage, "First".to_owned()),
-            answered("Answered"),
-        ];
-        assert_eq!(shown(&thread), conversation);
     }
 
     /// A message handed over is the agent's from then on, so a turn set aside as the agent woke first comes back to

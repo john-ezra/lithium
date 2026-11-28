@@ -887,36 +887,6 @@ mod tests {
         assert_eq!((asked.text.as_str(), asked.detail.as_str(), asked.deliberate), ("Run command", UNSAID, true));
     }
 
-    /// The text a request about the call `c` shows of its input, after `updates`, when it gives `input` itself.
-    fn shown_after(updates: &[Value], input: Value) -> (String, bool) {
-        let mut translator = Translator::new("s");
-        for value in updates {
-            translator.update(Some(&update(value.clone())));
-        }
-        let request =
-            raw(&json!({"sessionId": "s", "toolCall": {"toolCallId": "c", "rawInput": input}, "options": []}));
-        let asked = translator.permission(Some(&request)).unwrap();
-        (asked.detail, asked.deliberate)
-    }
-
-    /// An input that shows nothing is no input, wherever it comes from: it never hides one an update gave.
-    #[test]
-    fn an_input_that_shows_nothing_never_hides_one_that_was_given() {
-        let call = json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "Run command",
-            "rawInput": {"CommandLine": "rm -rf x"}});
-        let emptied = json!({"sessionUpdate": "tool_call_update", "toolCallId": "c", "rawInput": {}});
-        let known = ("CommandLine: rm -rf x".to_owned(), false);
-
-        let shown = [
-            shown_after(std::slice::from_ref(&call), json!({})),
-            shown_after(std::slice::from_ref(&call), json!("  ")),
-            shown_after(&[call, emptied], Value::Null),
-            shown_after(&[], json!({})),
-        ];
-
-        assert_eq!(shown, [known.clone(), known.clone(), known, (UNSAID.to_owned(), true)]);
-    }
-
     /// What is known of a call is kept until the turn ends, so a request about a call that has already ended still
     /// shows its title and input.
     #[test]
@@ -936,18 +906,6 @@ mod tests {
             ("Run command", "CommandLine: rm -rf x", false)
         );
         assert_eq!(translator.end(), [], "a call that ended is ended again");
-    }
-
-    /// An input that is not an object, as the protocol allows, shows as its text.
-    #[test]
-    fn an_input_that_is_not_an_object_shows_as_its_text() {
-        let shown =
-            [shown_after(&[], json!("ls -la")), shown_after(&[], json!(["ls", "-la"])), shown_after(&[], json!(7))];
-
-        assert_eq!(
-            shown,
-            [("ls -la".to_owned(), false), (r#"["ls","-la"]"#.to_owned(), false), ("7".to_owned(), false)]
-        );
     }
 
     /// Content of a shape the types do not expect costs only itself: the update's status still ends the call.

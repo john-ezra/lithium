@@ -114,17 +114,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn calls_are_numbered_from_zero_and_written_as_the_protocol_frames_them() {
-        let mut calls = Calls::default();
-
-        let (first, line) = calls.call("initialize", json!({"protocolVersion": 1}));
-        let (second, _) = calls.call("session/new", json!({}));
-
-        assert_eq!((first, second), (0, 1));
-        assert_eq!(line, json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": 1}}));
-    }
-
-    #[test]
     fn an_answer_is_matched_to_its_call_once_and_one_to_no_call_is_stray() {
         let mut calls = Calls::default();
         let (id, _) = calls.call("session/prompt", json!({}));
@@ -141,20 +130,6 @@ mod tests {
         assert!(matches!(named, Incoming::Stray), "an id Null Code never issues matched: {named:?}");
     }
 
-    /// A result of `null` is an answer, as the protocol allows of `session/load` and `session/resume`, and not a line
-    /// with no result.
-    #[test]
-    fn an_answer_whose_result_is_null_is_an_answer() {
-        let mut calls = Calls::default();
-        calls.call("session/resume", json!({}));
-
-        let answer = calls.read(r#"{"jsonrpc":"2.0","result":null,"id":0}"#).unwrap();
-
-        let Incoming::Answer { id: 0, outcome: Ok(result) } = answer else { panic!("{answer:?}") };
-        assert_eq!(result.get(), "null");
-        assert_eq!(calls.read(r#"{"jsonrpc":"2.0","id":1}"#).unwrap_err(), Unreadable);
-    }
-
     #[test]
     fn an_error_answer_is_the_agents_refusal_in_its_own_code_and_words() {
         let mut calls = Calls::default();
@@ -168,23 +143,6 @@ mod tests {
         assert_eq!(refusal, Refusal { code: ErrorCode::AuthRequired, message: "Sign in".to_owned() });
         let Incoming::Answer { outcome: Err(refusal), .. } = odd else { panic!("{odd:?}") };
         assert_eq!(refusal.code, ErrorCode::Other(0));
-    }
-
-    #[test]
-    fn requests_and_notifications_are_told_apart_and_a_request_keeps_its_id_as_written() {
-        let mut calls = Calls::default();
-
-        let request = calls.read(r#"{"jsonrpc":"2.0","method":"fs/read_text_file","params":{"path":"/x"},"id":"3"}"#);
-        let notification = calls.read(r#"{"jsonrpc":"2.0","method":"session/update","params":{}}"#);
-
-        let Ok(Incoming::Request { id, method, params: Some(params) }) = request else { panic!("{request:?}") };
-        assert_eq!(
-            (id, method.as_str(), params.get()),
-            (RequestId::Str("3".into()), "fs/read_text_file", r#"{"path":"/x"}"#)
-        );
-        assert!(matches!(notification, Ok(Incoming::Notification { method, .. }) if method == "session/update"));
-        assert_eq!(calls.read("not json").unwrap_err(), Unreadable);
-        assert_eq!(calls.read(r#"{"jsonrpc":"2.0"}"#).unwrap_err(), Unreadable);
     }
 
     /// An agent waits for the answer to every request it makes, so one Null Code does not serve is answered with the

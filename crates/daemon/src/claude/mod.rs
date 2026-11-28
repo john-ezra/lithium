@@ -336,14 +336,14 @@ impl Kept {
         self.calls += 1;
         let id = self.calls;
         call["id"] = json!(id);
-        let mut owed = self.adapter.ask(&call).await;
+        let owed = self.adapter.ask(&call);
         loop {
-            let line = match self.adapter.awaiting(Some(&mut owed)).await {
-                Awaited::Line { line, may_answer } => match translate::answer(&line, id).filter(|_| may_answer) {
+            let line = match self.adapter.awaiting(Some(&owed)).await {
+                Awaited::Line(line) => match translate::answer(&line, id) {
                     Some(answered) => return Some(answered),
                     None => line,
                 },
-                Awaited::Unreadable | Awaited::Ended | Awaited::Late | Awaited::Untaken => return None,
+                Awaited::Ended | Awaited::Late => return None,
             };
             // A turn's lines are all held once its first is.
             if !self.held.is_empty() {
