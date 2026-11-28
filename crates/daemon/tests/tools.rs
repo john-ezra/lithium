@@ -294,7 +294,7 @@ async fn a_program_reaches_the_daemons_tools_through_the_bridge_and_is_told_what
     assert!(opened["result"]["capabilities"]["tools"].is_object(), "{opened}");
     let listed = bridge.ask("tools/list", json!({})).await;
     let names: Vec<_> = listed["result"]["tools"].as_array().unwrap().iter().map(|tool| &tool["name"]).collect();
-    assert_eq!(names, ["orchestrator_capabilities", "delegate_task", "task_status"], "{listed}");
+    assert_eq!(names, ["orchestrator_capabilities", "delegate_task", "task_status", "thread_send"], "{listed}");
     let answer = bridge.ask("tools/call", json!({"name": "orchestrator_capabilities", "arguments": {}})).await;
 
     let result = &answer["result"];
@@ -506,6 +506,43 @@ async fn a_delegated_tasks_result_reaches_the_parents_record_and_wakes_it() {
         child.items.first().map(|item| (item.kind, item.text.as_str())),
         Some((ItemKind::UserMessage, "Say hello."))
     );
+}
+
+/// A message to a child whose task has ended, from the user and then from its parent through `thread_send`, is each
+/// time a new task of the parent's, which ends once the child has answered it and wakes the parent again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_to_a_finished_child_from_the_user_or_its_parent_is_a_new_task_that_wakes_the_parent() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let (_, child) = started(&bridge.delegate(json!({"task": "Say hello.", "target": {"agent": "test"}})).await);
+    interrupt(&mut client, &mut thread).await;
+    client.follow_until(&mut thread, |thread| told(thread, 1).is_some()).await;
+
+    let mut user = Client::join(&path.0).await;
+    let (text, send_id) = ("Say it again.".to_owned(), SendId::new().unwrap());
+    user.send(ClientMessage::Send { thread: child, text, send_id, selection: None }).await;
+    client.follow_until(&mut thread, |thread| told(thread, 2).is_some()).await;
+    send(&mut client, &thread, HOLD).await;
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+    let arguments = json!({"threadId": child.0, "message": "Once more."});
+    let sent = bridge.ask("tools/call", json!({"name": "thread_send", "arguments": arguments})).await;
+    interrupt(&mut client, &mut thread).await;
+    client.follow_until(&mut thread, |thread| told(thread, 3).is_some()).await;
+
+    assert_eq!(sent["result"]["structuredContent"]["taskId"], 3, "{sent}");
+    for task in [2, 3] {
+        let held = thread.task(task).unwrap();
+        assert_eq!(held.child, child);
+        let ended = held.ended.clone().expect("the task did not end");
+        assert_eq!(ended.status, TaskStatus::Completed);
+        assert_eq!(ended.result, Attachment::Inline { media_type: "text/markdown".to_owned(), text: REPLY.to_owned() });
+        let woken = told(&thread, task).unwrap();
+        assert!(woken.starts_with(&format!("Delegated task {task} (Say hello.) in child thread {}", child.0)));
+    }
+    assert_eq!(thread.tasks.len(), 3);
 }
 
 /// A child asked for in a mode broader than its parent's is refused, saying why, and starts nothing; one that asks

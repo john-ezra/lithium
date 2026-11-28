@@ -3,8 +3,8 @@ use crate::agent::{self, Agent, EndedFuture, Ending, FromUser, Opening, Start, T
 use crate::delegation;
 use crate::store::{Journal, Store, StoredThread, Unrecorded};
 use nullcode_protocol::{
-    Answer, Attachment, DelegatedFrom, Head, Item, ItemId, ItemKind, ItemState, Limits, Question, Reply, Selection, SendId, Settings,
-    Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary, WaitingMessage,
+    Answer, Attachment, DelegatedFrom, Head, Item, ItemId, ItemKind, ItemState, Limits, Question, Reply, Selection,
+    SendId, Settings, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary, WaitingMessage,
 };
 use std::io;
 use std::path::Path;

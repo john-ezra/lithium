@@ -140,7 +140,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                     ClientMessage::Send { thread: id, text, send_id, selection } => {
                         let sent = daemon
                             .thread(id)
-                            .map(|thread| crate::delegation::send(&daemon, &thread, text, send_id, selection, None));
+                            .map(|thread| crate::delegation::send(daemon, &thread, text, send_id, selection, None));
                         let Some(Err(reason)) = sent else {
                             continue;
                         };
