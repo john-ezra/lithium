@@ -220,7 +220,7 @@ impl Schedules {
 
     /// Holds the task `id` as running, unless it is already.
     pub(crate) fn reserve(&self, id: ScheduleId) -> Option<Reserved<'_>> {
-        self.running().insert(id).then_some(Reserved { schedules: self, id })
+        self.running().insert(id).then(|| Reserved { schedules: self, id })
     }
 
     /// Changes the tasks as `change` does, keeps them in the file, and tells each follower, or changes nothing if
@@ -262,4 +262,32 @@ impl Schedules {
 /// Why the daemon cannot act on the task `id`, which it does not have, in words for the user.
 pub(crate) fn no_such_task(id: ScheduleId) -> String {
     format!("Scheduled task {} was not found.", id.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::tests::TestDirectory;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// A task asked to run while it runs is refused, at once, and the run it is running keeps it reserved until it
+    /// ends.
+    #[test]
+    fn a_task_reserved_again_while_it_runs_is_refused_and_stays_reserved() {
+        let directory = TestDirectory::new();
+        let schedules = Schedules::open(directory.beside("schedules.json")).unwrap();
+        let (done, reserved) = mpsc::channel();
+        std::thread::spawn(move || {
+            let id = ScheduleId(1);
+            let first = schedules.reserve(id);
+            let again = [schedules.reserve(id).is_some(), schedules.reserve(id).is_some()];
+            drop(first);
+            done.send((again, schedules.reserve(id).is_some())).unwrap();
+        });
+
+        let reserved = reserved.recv_timeout(Duration::from_secs(10)).expect("reserving again does not hang");
+
+        assert_eq!(reserved, ([false, false], true));
+    }
 }
