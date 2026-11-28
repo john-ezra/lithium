@@ -121,6 +121,7 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
         watcher.open(thread.id).await;
         deleter
             .send(ClientMessage::Send {
+                steer: None,
                 thread: thread.id,
                 text: "Run it".to_owned(),
                 send_id: SendId::new().unwrap(),
@@ -154,6 +155,7 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
         for client in [&mut deleter, &mut watcher] {
             client
                 .send(ClientMessage::Send {
+                    steer: None,
                     thread: running.id,
                     text: "After".to_owned(),
                     send_id: SendId::new().unwrap(),
@@ -281,7 +283,14 @@ fn a_file_the_user_attached_is_where_the_agent_is_pointed_and_goes_with_its_conv
         };
         let (text, send_id) = ("Look".to_owned(), SendId::new().unwrap());
         client
-            .send(ClientMessage::Send { thread: thread.id, text, send_id, selection: None, attachments: vec![shot] })
+            .send(ClientMessage::Send {
+                steer: None,
+                thread: thread.id,
+                text,
+                send_id,
+                selection: None,
+                attachments: vec![shot],
+            })
             .await;
         for event in client.events_until_turn_completes(thread.id).await {
             thread.apply(&event);

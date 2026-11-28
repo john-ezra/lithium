@@ -5,23 +5,21 @@
 
 use super::follow;
 use crate::daemon::Daemon;
-use crate::thread::{Begun, Thread};
-use nullcode_protocol::{Attachment, Selection, SendId, Task, ThreadId};
+use crate::thread::{Begun, Sent, Thread};
+use nullcode_protocol::{Task, ThreadId};
 use std::sync::Arc;
 
-/// Sends `text`, with the files the user attached to it, `attachments`, to `thread`, as [`Thread::send`] says, from the thread `sender`, or else from the user, and returns
+/// Sends `sent` to `thread`, as [`Thread::send`] says, from the thread `sender`, or else from the user, and returns
 /// the task of the thread that delegated to it that the message is part of, if it is new to the thread and part of
 /// one: the task that has yet to end, or a new one, recorded as the message is sent. The error is the send's.
 pub(crate) fn send(
     daemon: &Daemon,
     thread: &Arc<Thread>,
-    text: String,
-    send_id: SendId,
-    selection: Option<Selection>,
-    attachments: Vec<Attachment>,
+    sent: Sent,
     sender: Option<ThreadId>,
 ) -> Result<Option<u32>, String> {
-    if !thread.send(text, send_id, selection.clone(), attachments)? {
+    let selection = sent.selection.clone();
+    if !thread.send(sent)? {
         return Ok(None);
     }
     let Some(from) = thread.delegated_from() else { return Ok(None) };

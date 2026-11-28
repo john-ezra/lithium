@@ -54,7 +54,16 @@ async fn converse_in(path: &Path, mode: RuntimeMode, prompts: &[String]) -> (Thr
     let mut events = Vec::new();
     for prompt in prompts {
         let (text, send_id, selection) = (prompt.clone(), SendId::new().unwrap(), selection.clone());
-        client.send(ClientMessage::Send { thread: thread.id, text, send_id, selection, attachments: Vec::new() }).await;
+        client
+            .send(ClientMessage::Send {
+                steer: None,
+                attachments: Vec::new(),
+                thread: thread.id,
+                text,
+                send_id,
+                selection,
+            })
+            .await;
         for event in client.events_until_turn_completes(thread.id).await {
             thread.apply(&event);
             events.push(event);
@@ -538,6 +547,7 @@ async fn a_recorded_interrupt_mid_tool_call_ends_the_turn_and_the_next_message_r
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: prompt.clone(),
             send_id: SendId::new().unwrap(),
@@ -592,6 +602,7 @@ async fn replay_answered(path: &str, answer: Answer) -> (Thread, Item, Vec<Value
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: prompt,
             send_id: SendId::new().unwrap(),
@@ -700,6 +711,7 @@ async fn a_request_allowed_for_the_session_keeps_what_claude_code_suggests_for_t
             text: "Test".to_owned(),
             send_id,
             selection: None,
+            steer: None,
             attachments: Vec::new(),
         })
         .await;
@@ -739,6 +751,7 @@ async fn a_turn_claude_ends_once_interrupted_keeps_its_adapter_for_the_next_mess
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
@@ -776,6 +789,7 @@ async fn an_adapter_that_does_not_stop_when_interrupted_is_ended_and_the_next_me
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
@@ -901,6 +915,7 @@ fn a_daemon_that_stops_ends_its_adapters_and_the_processes_they_started() {
         let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
         client
             .send(ClientMessage::Send {
+                steer: None,
                 thread: thread.id,
                 text: "First".to_owned(),
                 send_id: SendId::new().unwrap(),
@@ -925,6 +940,7 @@ async fn partly_replied(path: &Path) -> (Client, Thread) {
     let (mut client, mut thread) = Client::with_thread(path, "claude", &temp_folder()).await;
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
@@ -1352,6 +1368,7 @@ async fn turns_claude_starts_by_itself_between_the_users_show_why_as_their_own_a
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
@@ -1396,6 +1413,7 @@ async fn converse_settled(path: &Path, prompts: &[&str]) -> Thread {
         for &prompt in prompts {
             client
                 .send(ClientMessage::Send {
+                    steer: None,
                     thread: thread.id,
                     text: prompt.to_owned(),
                     send_id: SendId::new().unwrap(),
@@ -1763,6 +1781,7 @@ async fn a_recorded_session_in_which_claude_asks_questions_replays_with_the_repl
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: prompt.clone(),
             send_id: SendId::new().unwrap(),
@@ -1933,6 +1952,7 @@ async fn an_adapter_that_writes_while_not_reading_is_still_read_and_hears_the_in
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
@@ -1978,6 +1998,7 @@ async fn a_turn_claude_starts_by_itself_ends_only_at_a_result_of_its_own() {
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
@@ -2035,6 +2056,7 @@ async fn a_turn_claude_starts_by_itself_asks_permission_and_hears_the_answer() {
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
@@ -2084,6 +2106,7 @@ async fn a_turn_claude_starts_by_itself_is_interrupted_by_naming_what_opened_it(
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
@@ -2150,6 +2173,7 @@ async fn a_recorded_session_in_which_claude_wakes_by_itself_replays_each_turn_in
     start_daemon(&path, scripted(recording.processes, given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
     let send = |text: &String| ClientMessage::Send {
+        steer: None,
         thread: thread.id,
         text: text.clone(),
         send_id: SendId::new().unwrap(),
@@ -2389,6 +2413,7 @@ fn a_message_handed_to_claude_as_the_daemon_stopped_is_never_sent_again_and_its_
         client.exchange(&mut thread, "First").await;
         client
             .send(ClientMessage::Send {
+                steer: None,
                 thread: thread.id,
                 text: "Second".to_owned(),
                 send_id: SendId::new().unwrap(),
@@ -2464,6 +2489,7 @@ async fn replay_interrupted_call(changed: impl FnOnce(&mut Vec<String>)) -> Thre
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: prompts[0].clone(),
             send_id: SendId::new().unwrap(),
@@ -2538,7 +2564,7 @@ async fn a_call_that_fails_by_itself_as_the_user_interrupts_still_shows_why() {
 fn chosen(model: Option<&str>, mode: RuntimeMode, plan: bool) -> Selection {
     let model =
         model.map(|id| nullcode_protocol::Model { id: id.to_owned(), name: id.to_owned(), description: String::new() });
-    Selection { model, mode, plan }
+    Selection { model, mode, plan, ..Selection::default() }
 }
 
 /// Sends `text` to `thread` to run on what the user chose.
@@ -2548,20 +2574,35 @@ async fn exchange_on(client: &mut Client, thread: &mut Thread, selection: Select
 }
 
 /// Claude Code takes a permission mode only as its query starts, so a change of mode starts Claude again in it,
-/// resuming the session, as T3 Code does; a change of model is set on the Claude that runs, which answers it.
+/// resuming the session, as T3 Code does; a change of model, or of the effort or fast mode, is set on the Claude that
+/// runs, which answers it, and a Claude started again is started with them, and with the context window chosen.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_change_of_mode_starts_claude_again_in_it_and_a_change_of_model_is_set_on_the_claude_that_runs() {
-    let set = json!({"type": "call_result", "id": 1, "result": null}).to_string();
+async fn a_change_of_mode_starts_claude_again_in_it_and_a_change_of_model_or_its_options_is_set_on_the_claude_that_runs()
+ {
+    let set = |id: u64| json!({"type": "call_result", "id": id, "result": null}).to_string();
     let given = Arc::new(Mutex::new(Vec::new()));
     let path = SocketPath::new();
     // The first Claude would answer a third message, were it sent one.
-    let first = vec![reply("One"), vec![set], reply("Two"), reply("Unsent")];
+    let first = vec![reply("One"), vec![set(1)], vec![set(2)], reply("Two"), reply("Unsent")];
     start_daemon(&path, scripted(vec![first, vec![reply("Three")]], given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    let value = |id: &str| nullcode_protocol::OptionValue {
+        id: id.to_owned(),
+        label: id.to_owned(),
+        description: String::new(),
+        default: false,
+    };
+    let options = |chosen: &[(&str, &str)]| chosen.iter().map(|&(id, chosen)| (id.to_owned(), value(chosen))).collect();
+    let quick = Selection {
+        options: options(&[("effort", "high"), ("fastMode", "on")]),
+        ..chosen(Some("sonnet"), RuntimeMode::FullAccess, false)
+    };
+    let wide = options(&[("effort", "high"), ("fastMode", "on"), ("contextWindow", "1m")]);
+    let asking = Selection { options: wide, ..chosen(Some("sonnet"), RuntimeMode::ApprovalRequired, false) };
 
     exchange_on(&mut client, &mut thread, chosen(None, RuntimeMode::FullAccess, false), "First").await;
-    exchange_on(&mut client, &mut thread, chosen(Some("sonnet"), RuntimeMode::FullAccess, false), "Second").await;
-    exchange_on(&mut client, &mut thread, chosen(Some("sonnet"), RuntimeMode::ApprovalRequired, false), "Third").await;
+    exchange_on(&mut client, &mut thread, quick, "Second").await;
+    exchange_on(&mut client, &mut thread, asking, "Third").await;
 
     let replies: Vec<_> = conversation(&thread).into_iter().filter(|(kind, ..)| *kind == AssistantText).collect();
     assert_eq!(
@@ -2580,8 +2621,11 @@ async fn a_change_of_mode_starts_claude_again_in_it_and_a_change_of_model_is_set
         |text: &str| launches.iter().find(|launch| launch.iter().any(|line| line["message"] == user(text)["message"]));
     let first = given_to("Second").expect("the second message did not reach the Claude that ran");
     assert!(first.iter().any(|line| line["type"] == "set_model" && line["model"] == "sonnet"), "{first:#?}");
+    let flags = json!({"effortLevel": "high", "fastMode": true});
+    assert!(first.iter().any(|line| line["type"] == "apply_flag_settings" && line["settings"] == flags), "{first:#?}");
     let again = given_to("Third").expect("the third message reached no Claude");
-    assert_eq!((&again[0]["permissionMode"], &again[0]["model"]), (&json!("default"), &json!("sonnet")));
+    assert_eq!((&again[0]["permissionMode"], &again[0]["model"]), (&json!("default"), &json!("sonnet[1m]")));
+    assert_eq!((&again[0]["effort"], &again[0]["settings"]), (&json!("high"), &json!({"fastMode": true})));
 }
 
 /// A model Claude Code will not change to fails the turn before its message is sent, on the Claude that runs, which
@@ -2735,6 +2779,6 @@ async fn the_models_offered_are_claudes_own_but_its_default_and_are_asked_for_on
     }
 
     let sonnet = nullcode_protocol::Model { id: "sonnet".into(), name: "Sonnet".into(), description: "Fast".into() };
-    let models = nullcode_protocol::ModelList::Listed { models: vec![sonnet] };
+    let models = nullcode_protocol::ModelList::Listed { models: vec![sonnet], options: Default::default() };
     assert_eq!(lists, [models.clone(), models]);
 }

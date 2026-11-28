@@ -1,7 +1,7 @@
 use crate::daemon::{Daemon, Opened, no_such_thread};
 use crate::machines::{Answered, carry};
 use crate::terminal::{Feed, Following};
-use crate::thread::{ListChange, Thread};
+use crate::thread::{ListChange, Sent, Thread};
 use nullcode_protocol::machines::{MachinesAnswer, MachinesHello, Opening};
 use nullcode_protocol::{
     ClientMessage, DaemonMessage, DecodeError, Hello, NewWorktree, SendId, TerminalEvent, ThreadEvent, ThreadId,
@@ -131,23 +131,54 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                             let (threads, changes) = daemon.list();
                             followed.spawn(follow_list(daemon.clone(), changes, outbox.clone()));
                             daemon.read_heads();
-                            DaemonMessage::List { agents: daemon.agents(), choosing: daemon.choosing(), threads }
+                            DaemonMessage::List {
+                                agents: daemon.agents(),
+                                choosing: daemon.choosing(),
+                                remembered: daemon.remembered(),
+                                threads,
+                            }
                         };
                         writer.send(&answer).await?;
                         continue;
                     }
                     // A client may name a thread another has just deleted, which it has yet to be told of.
-                    ClientMessage::Send { thread: id, text, send_id, selection, attachments } => {
+                    ClientMessage::Send { thread: id, text, send_id, selection, steer, attachments } => {
                         let Some(thread) = daemon.thread(id) else { continue };
                         // Kept before the message, which refers to them, and in the order sent, as all that is sent.
                         let sent = match crate::attachments::keep(daemon.store(), id, attachments).await {
-                            Ok(kept) => crate::delegation::send(daemon, &thread, text, send_id, selection, kept, None),
+                            Ok(kept) => {
+                                let message = Sent { text, send_id, selection: selection.clone(), steer, attachments: kept };
+                                let sent = crate::delegation::send(daemon, &thread, message, None);
+                                // One sent again carries what it carried before, and changes nothing remembered.
+                                if let (Ok(_), Some(selection)) = (&sent, &selection) {
+                                    daemon.remember(&thread.runs_on().0, selection);
+                                }
+                                sent
+                            }
                             Err(reason) => Err(reason),
                         };
                         let Err(reason) = sent else {
                             continue;
                         };
                         writer.send(&DaemonMessage::NotKept { thread: id, send_id, reason }).await?;
+                        continue;
+                    }
+                    ClientMessage::SendNow { thread: id, item, turn } => {
+                        if let Some(thread) = daemon.thread(id) {
+                            thread.send_now(item, turn);
+                        }
+                        continue;
+                    }
+                    ClientMessage::EditWaiting { thread: id, item, text } => {
+                        if let Some(thread) = daemon.thread(id) {
+                            thread.edit_waiting(item, text);
+                        }
+                        continue;
+                    }
+                    ClientMessage::RemoveWaiting { thread: id, item } => {
+                        if let Some(thread) = daemon.thread(id) {
+                            thread.remove_waiting(item);
+                        }
                         continue;
                     }
                     ClientMessage::Interrupt { thread: id, turn } => {
@@ -239,6 +270,48 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         let (models, outbox) = (daemon.models(agent.clone()), outbox.clone());
                         reading.spawn(async move {
                             let _ = outbox.send(DaemonMessage::Models { agent, models: models.await }).await;
+                        });
+                        continue;
+                    }
+                    ClientMessage::GitStatus { thread: id, request } => {
+                        let Some(status) = daemon.git_status(id) else {
+                            let reason = no_such_thread(id);
+                            writer.send(&DaemonMessage::NoGitStatus { thread: id, request, reason }).await?;
+                            continue;
+                        };
+                        let outbox = outbox.clone();
+                        reading.spawn(async move {
+                            let answer = match status.await {
+                                Ok(status) => DaemonMessage::GitStatus { thread: id, request, status },
+                                Err(reason) => DaemonMessage::NoGitStatus { thread: id, request, reason },
+                            };
+                            let _ = outbox.send(answer).await;
+                        });
+                        continue;
+                    }
+                    ClientMessage::GitAct { thread: id, request, act } => {
+                        let Some(acting) = daemon.acting(id) else {
+                            let (title, reason) = ("Action failed".to_owned(), no_such_thread(id));
+                            writer.send(&DaemonMessage::GitFailed { thread: id, request, title, reason }).await?;
+                            continue;
+                        };
+                        // An action runs to its end whether or not the client stays to hear of it, as a commit or a
+                        // push cut off part way would leave the repository as no one asked.
+                        let outbox = outbox.clone();
+                        tokio::spawn(async move {
+                            let telling = outbox.clone();
+                            let progress = move |step: &str| {
+                                let step = DaemonMessage::GitProgress { thread: id, request, step: step.to_owned() };
+                                let _ = telling.try_send(step);
+                            };
+                            let answer = match crate::git_actions::act(acting, act, progress).await {
+                                Ok(done) => DaemonMessage::GitActed { thread: id, request, done },
+                                Err(failed) => {
+                                    let title = failed.title.to_owned();
+                                    DaemonMessage::GitFailed { thread: id, request, title, reason: failed.reason }
+                                }
+                            };
+                            let _ = outbox.send(answer).await;
                         });
                         continue;
                     }
@@ -621,10 +694,12 @@ async fn follow_list(
         let message = match changes.recv().await {
             Ok(ListChange::Listed(thread)) => DaemonMessage::Listed { thread },
             Ok(ListChange::Unlisted(thread)) => DaemonMessage::Unlisted { thread },
+            Ok(ListChange::Remembered(agent, remembered)) => DaemonMessage::Remembered { agent, remembered },
             Err(RecvError::Lagged(_)) => {
                 let threads;
                 (threads, changes) = daemon.list();
-                DaemonMessage::List { agents: daemon.agents(), choosing: daemon.choosing(), threads }
+                let (agents, choosing, remembered) = (daemon.agents(), daemon.choosing(), daemon.remembered());
+                DaemonMessage::List { agents, choosing, remembered, threads }
             }
             Err(RecvError::Closed) => return None,
         };

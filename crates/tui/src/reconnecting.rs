@@ -568,6 +568,7 @@ impl Client {
     /// Sends `text` to `thread`, which this connection follows, idle, and waits for the turn that answers it to end.
     async fn exchange(&mut self, thread: ThreadId, text: &str) {
         self.send(ClientMessage::Send {
+            steer: None,
             thread,
             text: text.to_owned(),
             send_id: SendId::new().unwrap(),

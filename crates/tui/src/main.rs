@@ -1,3 +1,4 @@
+mod actions;
 mod agents;
 mod attach;
 mod catch_up;

@@ -188,6 +188,8 @@ pub enum ClientRequest {
     ThreadResume(ThreadResumeParams),
     #[serde(rename = "turn/start")]
     TurnStart(TurnStartParams),
+    #[serde(rename = "turn/steer")]
+    TurnSteer(TurnSteerParams),
     #[serde(rename = "turn/interrupt")]
     TurnInterrupt(TurnInterruptParams),
 }
@@ -311,11 +313,14 @@ pub enum ModeKind {
     Default,
 }
 
-/// Definition `v2/Settings`, of which Null Code sets the model alone, so that Codex gives the mode its own
-/// instructions.
+/// Definition `v2/Settings`, of which Null Code sets the model and the reasoning effort chosen, so that Codex gives
+/// the mode its own instructions.
 #[derive(Debug, Serialize)]
 pub struct CollaborationSettings {
     pub model: String,
+    /// The reasoning effort chosen, which the mode would otherwise take over from the turn's own, or none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 /// Definition `v2/ThreadStartParams`.
@@ -354,6 +359,12 @@ pub struct TurnStartParams {
     pub approval_policy: AskForApproval,
     pub approvals_reviewer: ApprovalsReviewer,
     pub sandbox_policy: SandboxPolicy,
+    /// The reasoning effort chosen, or none for Codex's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// The service tier chosen, or none for Codex's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     /// Plan or not, which names a model, and so is left out where none is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collaboration_mode: Option<CollaborationMode>,
@@ -365,6 +376,16 @@ pub struct TurnStartParams {
 pub enum UserInput {
     Text { text: String },
     Image { url: String },
+}
+
+/// Definition `v2/TurnSteerParams`: input for the turn that runs, which Codex refuses if `expected_turn_id` is not
+/// that turn.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnSteerParams {
+    pub thread_id: String,
+    pub expected_turn_id: String,
+    pub input: Vec<UserInput>,
 }
 
 /// Definition `v2/TurnInterruptParams`.
@@ -412,6 +433,35 @@ pub struct ModelEntry {
     /// By which a turn is set to run on it.
     pub model: String,
     pub display_name: String,
+    pub description: String,
+    pub supported_reasoning_efforts: Vec<ReasoningEffortOption>,
+    pub default_reasoning_effort: String,
+    #[serde(default)]
+    pub service_tiers: Vec<ServiceTier>,
+    /// The ids of the service tiers that a Codex older than `service_tiers` lists instead.
+    #[serde(default)]
+    pub additional_speed_tiers: Vec<String>,
+    #[serde(default)]
+    pub default_service_tier: Option<String>,
+}
+
+/// Definition `v2/ReasoningEffortOption`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct ReasoningEffortOption {
+    pub reasoning_effort: String,
+    /// Read for its being there, as T3 Code shows an effort by its name alone.
+    #[serde(rename = "description")]
+    pub _description: String,
+}
+
+/// Definition `v2/ModelServiceTier`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct ServiceTier {
+    pub id: String,
+    pub name: String,
     pub description: String,
 }
 
@@ -1396,6 +1446,11 @@ mod tests {
                 exclude_turns: true,
                 config: Some(config()),
             }),
+            ClientRequest::TurnSteer(TurnSteerParams {
+                thread_id: thread(),
+                expected_turn_id: "turn".to_owned(),
+                input: vec![UserInput::Text { text: "And this".to_owned() }],
+            }),
             ClientRequest::TurnInterrupt(TurnInterruptParams { thread_id: thread(), turn_id: "turn".to_owned() }),
         ];
         let granular = Granular {
@@ -1421,8 +1476,11 @@ mod tests {
             ),
         ];
         for (approval_policy, approvals_reviewer, sandbox_policy, mode) in policies {
-            let settings = CollaborationSettings { model: "gpt-6.2-sol".to_owned() };
+            let effort = matches!(mode, ModeKind::Plan).then(|| "high".to_owned());
+            let settings = CollaborationSettings { model: "gpt-6.2-sol".to_owned(), reasoning_effort: effort.clone() };
             requests.push(ClientRequest::TurnStart(TurnStartParams {
+                effort,
+                service_tier: matches!(mode, ModeKind::Plan).then(|| "fast".to_owned()),
                 thread_id: thread(),
                 input: vec![
                     UserInput::Text { text: "Hello".to_owned() },
@@ -1593,6 +1651,18 @@ mod tests {
                 model: "gpt-6.2-sol".to_owned(),
                 display_name: "GPT-6.2 Sol".to_owned(),
                 description: "Codex's own.".to_owned(),
+                supported_reasoning_efforts: vec![ReasoningEffortOption {
+                    reasoning_effort: "high".to_owned(),
+                    _description: "Harder.".to_owned(),
+                }],
+                default_reasoning_effort: "high".to_owned(),
+                service_tiers: vec![ServiceTier {
+                    id: "fast".to_owned(),
+                    name: "Fast".to_owned(),
+                    description: String::new(),
+                }],
+                additional_speed_tiers: vec!["fast".to_owned()],
+                default_service_tier: Some("fast".to_owned()),
             }],
             next_cursor: Some("page".to_owned()),
         };

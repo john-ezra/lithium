@@ -1,7 +1,8 @@
 //! The screen: a thread, or a view that takes its place, as the list of the daemon's threads does, which ctrl+t
 //! shows, what has changed in the thread's folder, which ctrl+o shows, the thread's terminal, which ctrl+] shows, and
-//! the chooser of what the thread runs on, which ctrl+p shows, and the agents of the thread, which ctrl+a shows: the
-//! thread it was delegated from and the tasks it delegated.
+//! the chooser of what the thread runs on, which ctrl+p shows, the agents of the thread, which ctrl+a shows: the
+//! thread it was delegated from and the tasks it delegated, and the Git actions of the thread's folder, which ctrl+g
+//! shows.
 //!
 //! The screen follows the threads under the one shown, the tasks it delegated that have yet to end and theirs, so
 //! that what they ask the user asks on its page too.
@@ -11,15 +12,16 @@
 //! going back to it shows it at once, as it stands, and each new connection the link brings after one drops is asked
 //! again for every thread followed.
 
+use crate::actions::{self, Actions};
 use crate::agents::{self, Agent, Agents};
 use crate::attach::{self, Pasted};
 use crate::catch_up::same;
 use crate::changes::{Asked, Changes};
 use crate::chooser::{self, Chooser, Chose};
-use crate::conversation::{self, Conversation, Delegated, Key, Scrolled};
+use crate::conversation::{self, Conversation, Delegated, Editing, Key, Scrolled};
 use crate::drafts::Drafts;
 use crate::fit::{
-    columns, cut_end, cut_start, fitted, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
+    columns, cut_end, cut_start, fitted_yielding, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
 };
 use crate::limits::{self, Form, Said};
 use crate::link::{Disconnected, Reconnected};
@@ -30,14 +32,15 @@ use crate::recall::{self, Direction};
 use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
 use nullcode_protocol::{
-    Answer, ClientMessage, ContentHash, DaemonMessage, NewWorktree, Reply, Selection, SendId, Thread, ThreadEvent,
-    ThreadId, ThreadState, Upload,
+    Answer, ClientMessage, ContentHash, DaemonMessage, ItemId, NewWorktree, Remembered, Reply, RuntimeMode, Selection,
+    SendId, Thread, ThreadEvent, ThreadId, ThreadState, Upload,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
 use opentui::prelude::*;
 use opentui::style::Span;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::rc::Rc;
@@ -119,7 +122,9 @@ pub fn build(
     let terminal = TerminalPage::new(app);
     let chooser = Chooser::new(app);
     let agents = Agents::new(app);
+    let actions = Actions::new(app);
     app.root().add(&page).add(&list.view).add(&changes.view).add(&terminal.view).add(&chooser.view).add(&agents.view);
+    app.root().add(&actions.view);
     let mut following = HashSet::new();
     let shown = match start {
         Start::Thread(thread) => {
@@ -151,11 +156,13 @@ pub fn build(
         kept: Vec::new(),
         first_agent: None,
         choosing: Vec::new(),
+        remembered: BTreeMap::new(),
         list,
         changes,
         terminal,
         chooser,
         agents,
+        actions,
         home,
         machine,
         disconnected: None,
@@ -209,6 +216,7 @@ pub fn build(
                 DaemonMessage::Snapshot { thread } => screen.install(app, thread.clone()),
                 DaemonMessage::Event { thread, event } if let Some(conversation) = screen.conversation_of(*thread) => {
                     conversation.borrow_mut().apply(app, event);
+                    screen.follow_edit(app);
                     // Words sent as a reply, or with a denial, leave the box only once the thread has taken them, so
                     // an answer refused loses nothing typed.
                     if let ThreadEvent::Replied { reply: Reply::Wrote(words), .. }
@@ -230,11 +238,16 @@ pub fn build(
                         screen.refused(app, asked, reason);
                     }
                 }
-                DaemonMessage::List { agents, choosing, threads } => {
+                DaemonMessage::List { agents, choosing, remembered, threads } => {
                     screen.first_agent = agents.first().cloned();
                     screen.choosing.clone_from(choosing);
+                    screen.remembered.clone_from(remembered);
                     screen.list.replace(threads.clone());
                     screen.list_changed(app);
+                }
+                DaemonMessage::Remembered { agent, remembered } => {
+                    screen.remembered.insert(agent.clone(), remembered.clone());
+                    screen.refresh(app);
                 }
                 DaemonMessage::Listed { thread } => {
                     screen.list.update(thread.clone());
@@ -242,6 +255,24 @@ pub fn build(
                 }
                 DaemonMessage::Diff { request, diff, .. } => screen.answered(app, *request, Ok(diff)),
                 DaemonMessage::NoDiff { request, reason, .. } => screen.answered(app, *request, Err(reason)),
+                DaemonMessage::GitStatus { request, status, .. } => screen.git_said(app, |actions| {
+                    actions.status_read(*request, Ok(status));
+                    false
+                }),
+                DaemonMessage::NoGitStatus { request, reason, .. } => screen.git_said(app, |actions| {
+                    actions.status_read(*request, Err(reason));
+                    false
+                }),
+                DaemonMessage::GitProgress { request, step, .. } => screen.git_said(app, |actions| {
+                    actions.progressed(*request, step);
+                    false
+                }),
+                DaemonMessage::GitActed { request, done, .. } => {
+                    screen.git_said(app, |actions| actions.ended(*request, Ok(done)));
+                }
+                DaemonMessage::GitFailed { request, title, reason, .. } => {
+                    screen.git_said(app, |actions| actions.ended(*request, Err((title, reason))));
+                }
                 DaemonMessage::Content { sha256, text } => screen.took_content(app, *sha256, Ok(text)),
                 DaemonMessage::NoContent { sha256, reason } => screen.took_content(app, *sha256, Err(reason)),
                 DaemonMessage::Unlisted { thread } => {
@@ -358,41 +389,7 @@ pub fn build(
         let screen = screen.clone();
         move |cx, _, _| screen.borrow_mut().follow_box(cx.app(), false)
     });
-    message.on_submit({
-        move |cx, text| {
-            let mut screen = screen.borrow_mut();
-            let screen = &mut *screen;
-            // A message that cannot reach the daemon stays in the box rather than vanish.
-            let empty = text.trim().is_empty() && screen.attached.is_empty();
-            if empty || !screen.reachable() || screen.starting() {
-                return;
-            }
-            let worktree = screen.choice.wanted();
-            let files = screen.attached.clone();
-            // What is sent and not taken, the connection having ended, is sent again on the next, as is what the
-            // daemon has yet to show it took.
-            let sent = match &mut screen.shown {
-                Shown::New(New { agent, folder, stage, .. }) => Starting::new(worktree, text, files).map(|starting| {
-                    if (screen.send)(starting.message(agent, folder)) {
-                        screen.opening.push_back(Opening::Start);
-                    }
-                    *stage = Stage::Starting(starting);
-                }),
-                Shown::Thread(conversation) => {
-                    let thread = conversation.borrow().thread().id;
-                    screen.submit(thread, text, files)
-                }
-            };
-            match sent {
-                Ok(()) => {
-                    screen.empty_box();
-                    screen.notes.clear();
-                }
-                Err(error) => screen.note(format!("Not sent, as the system gave nothing to name it by: {error}.")),
-            }
-            screen.refresh(cx.app());
-        }
-    });
+    message.on_submit(move |cx, text| screen.borrow_mut().send_typed(cx.app(), text, true));
     message.focus();
 }
 
@@ -421,6 +418,8 @@ enum Over {
     Chooser,
     /// The thread the thread shown was delegated from, and the tasks it delegated.
     Agents,
+    /// The Git actions of the folder of the thread shown.
+    Actions,
 }
 
 impl Over {
@@ -428,7 +427,7 @@ impl Over {
     fn is_about_the_thread(self) -> bool {
         match self {
             Self::List => false,
-            Self::Changes | Self::Terminal | Self::Chooser | Self::Agents => true,
+            Self::Changes | Self::Terminal | Self::Chooser | Self::Agents | Self::Actions => true,
         }
     }
 }
@@ -492,6 +491,8 @@ struct Submitted {
     files: Vec<Upload>,
     /// What it was sent to run on, as the choice in force then.
     selection: Option<Selection>,
+    /// The turn it was sent into, which it joins if that turn still runs, and else waits for its own.
+    steer: Option<ItemId>,
     /// Whether the connection now up took it, and else it is to be sent again to the next.
     handed: bool,
 }
@@ -499,9 +500,33 @@ struct Submitted {
 impl Submitted {
     /// The message, for the thread `thread`, as it is sent each time.
     fn message(&self, thread: ThreadId) -> ClientMessage {
-        let (text, send_id, selection) = (self.text.clone(), self.send_id, self.selection.clone());
-        ClientMessage::Send { thread, text, send_id, selection, attachments: self.files.clone() }
+        let (text, send_id, selection, steer) = (self.text.clone(), self.send_id, self.selection.clone(), self.steer);
+        ClientMessage::Send { thread, text, send_id, selection, steer, attachments: self.files.clone() }
     }
+}
+
+/// Where the thread shown stands for the keys of its waiting messages.
+#[derive(Clone, Copy, Default)]
+struct Queue {
+    /// A turn runs, which a message can be sent into.
+    turn: bool,
+    /// A message of the user's waits.
+    waits: bool,
+    /// The box edits a waiting message.
+    editing: bool,
+}
+
+/// How the user ends the edit of a waiting message.
+#[derive(Clone, Copy)]
+enum Edited {
+    /// The message takes what the box holds.
+    Saved,
+    /// The message stays as it was.
+    Cancelled,
+    /// The message goes, never to be sent.
+    Removed,
+    /// The message takes what the box holds and joins the turn that runs.
+    SentNow,
 }
 
 /// What was typed for a page that no longer holds it and was not sent, which the screen keeps until the user puts it
@@ -582,11 +607,14 @@ struct Screen {
     first_agent: Option<String>,
     /// The agents that take the user's choice of what they run on, as the daemon has said.
     choosing: Vec<String>,
+    /// What the daemon remembers of the user's choices on each agent, which a new thread starts on, as it last said.
+    remembered: BTreeMap<String, Remembered>,
     list: List,
     changes: Changes,
     terminal: TerminalPage,
     chooser: Chooser,
     agents: Agents,
+    actions: Actions,
     /// The home directory, which folders show from as `~`.
     home: Option<String>,
     /// The other machine the daemon runs on, by the name this one knows it by, if it runs on one.
@@ -633,6 +661,23 @@ struct Screen {
     refusal: Text,
     send: Box<dyn FnMut(ClientMessage) -> bool>,
 }
+
+/// The keys under the message box that give way first where the row has no room for every key, so that quitting, the
+/// tool calls, and the Git actions stay named on a terminal of 80 columns: views the user finds again from the list
+/// of threads, help with typing, attaching, and scrolling, and the other ways to send a message than enter.
+const YIELDING: &[&str] = &[
+    "backspace unattach",
+    "ctrl+end latest",
+    "ctrl+o changes",
+    "ctrl+a agents",
+    "ctrl+p settings",
+    "ctrl+] terminal",
+    "ctrl+v image",
+    "shift+enter new line",
+    "pgup pgdn scroll",
+    "ctrl+shift+enter send now",
+    "ctrl+enter queue",
+];
 
 /// The most lines of the message box's text that show at once.
 const MESSAGE_LINES: u16 = 8;
@@ -768,6 +813,7 @@ impl Screen {
                 Over::Terminal => self.terminal_key(app, key),
                 Over::Chooser => self.chooser_key(app, key) && !key.matches("ctrl+c"),
                 Over::Agents => self.agents_key(app, key) && !key.matches("ctrl+c"),
+                Over::Actions => self.actions_key(app, key) && !key.matches("ctrl+c"),
             };
         }
         if let Some(keyed) = self.menu.key(key, &self.message.text(), self.menu_rows.get() > 0) {
@@ -781,6 +827,18 @@ impl Screen {
                 }
             }
             self.follow_box(app, false);
+            return true;
+        }
+        if key.matches("ctrl+g")
+            && let Some(thread) = self.shown_id()
+        {
+            if self.reachable() {
+                let request = self.actions.show(thread);
+                if !(self.send)(ClientMessage::GitStatus { thread, request }) {
+                    self.actions.unanswered(DROPPED);
+                }
+                self.cover(app, Over::Actions);
+            }
             return true;
         }
         if key.matches("ctrl+a") {
@@ -814,7 +872,7 @@ impl Screen {
             self.show_chooser(app);
             return true;
         }
-        if self.message.is_focused() && key.matches("ctrl+v") {
+        if self.attaching() && key.matches("ctrl+v") {
             app.read_clipboard_as(&attach::CLIPBOARD_IMAGES, |cx, outcome| {
                 // Back to the screen, which the read began inside of.
                 let _ = cx.app().proxy().send(Clipped(outcome));
@@ -825,6 +883,9 @@ impl Screen {
         if self.unattaches() && key.matches("backspace") {
             self.attached.pop();
             self.refresh(app);
+            return true;
+        }
+        if self.queue_key(app, key) {
             return true;
         }
         let conversation = match &self.shown {
@@ -864,7 +925,13 @@ impl Screen {
 
     /// Whether backspace now takes away the last file attached: one is, and the box it types in is empty.
     fn unattaches(&self) -> bool {
-        !self.attached.is_empty() && self.message.is_focused() && self.message.text().is_empty()
+        !self.attached.is_empty() && self.attaching() && self.message.text().is_empty()
+    }
+
+    /// Whether files may be attached in the message box: it has the keyboard, and edits no waiting message, whose
+    /// files stay as they were sent.
+    fn attaching(&self) -> bool {
+        self.message.is_focused() && self.editing().is_none()
     }
 
     /// Attaches the image the clipboard gave, as `outcome`, to the message in the box shown, or says why not.
@@ -879,6 +946,9 @@ impl Screen {
     /// Takes `text`, pasted into the message box, as [`attach::pasted`] says, and says whether it attached it, or
     /// what it named, in place of typing it in.
     fn paste(&mut self, app: &App, text: &str) -> bool {
+        if self.editing().is_some() {
+            return false;
+        }
         match attach::pasted(text, &self.attached, self.home.as_deref()) {
             Pasted::Text => return false,
             Pasted::Files(files) => self.attached.extend(files),
@@ -985,13 +1055,17 @@ impl Screen {
     fn refresh(&self, app: &App) {
         if let Shown::Thread(conversation) = &self.shown {
             let typed = self.message.text();
-            if let Some(started_by) = conversation.borrow().thread().started_by {
-                self.kept_drafts.keep(app, started_by, &typed);
+            let conversation_now = conversation.borrow();
+            if let Some(started_by) = conversation_now.thread().started_by {
+                // What the box held before an edit of a waiting message is the draft, rather than the edit.
+                let draft = conversation_now.editing().map_or(typed.as_str(), |editing| editing.draft.as_str());
+                self.kept_drafts.keep(app, started_by, draft);
             }
+            drop(conversation_now);
             conversation.borrow_mut().set_typed(app, typed);
         }
         let width = usize::from(app.size().0);
-        let (title, folder, branch, agent, state, (running, delegates), (scrolls, away)) = match &self.shown {
+        let (title, folder, branch, agent, state, (running, delegates), (scrolls, away), queue) = match &self.shown {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
@@ -1000,12 +1074,18 @@ impl Screen {
                 let (title, branch) = (self.titled(thread), branch_shown(app, thread.head.as_ref(), thread.worktree));
                 let stops = (conversation.interrupts(), conversation.delegates());
                 let scrolled = (conversation.scrolls(), conversation.away_from_end());
-                (title, folder, branch, agent, state, stops, scrolled)
+                let queue = Queue {
+                    turn: thread.running_turn.is_some(),
+                    waits: !conversation.users_waiting().is_empty(),
+                    editing: conversation.editing().is_some(),
+                };
+                (title, folder, branch, agent, state, stops, scrolled, queue)
             }
             Shown::New(New { agent, folder, stage, .. }) => {
                 let state = if matches!(stage, Stage::Starting(_)) { "starting" } else { "idle" };
                 let agent = agent.as_ref().or(self.first_agent.as_ref()).cloned().unwrap_or_default();
-                (String::new(), folder.clone(), String::new(), agent, state, (false, false), (false, false))
+                let nothing = (false, false);
+                (String::new(), folder.clone(), String::new(), agent, state, nothing, nothing, Queue::default())
             }
         };
         let terminal = matches!(&self.shown, Shown::Thread(conversation) if conversation.borrow().thread().terminal);
@@ -1044,12 +1124,17 @@ impl Screen {
         let (worktree, naming) = (choosing && self.choice.is_on(), choosing && self.choice.has_keyboard());
         // The views of a thread the daemon has, which it is asked for.
         let views = reachable && self.shown_id().is_some();
+        let Queue { turn, waits, editing } = queue;
+        let queue = reachable && !editing;
         let hints = [
-            (reachable && delegates).then_some("esc stop"),
-            (reachable && running && !delegates).then_some("esc interrupt"),
+            (queue && delegates).then_some("esc stop"),
+            (queue && running && !delegates).then_some("esc interrupt"),
+            (reachable && editing).then_some("esc cancel"),
             Some("ctrl+t threads"),
             (!self.kept.is_empty()).then_some("ctrl+r kept"),
-            (reachable && !naming).then_some("enter send"),
+            (reachable && !naming).then_some(if editing { "enter save" } else { "enter send" }),
+            (reachable && editing).then_some("ctrl+x remove"),
+            (queue && waits).then_some("ctrl+q edit"),
             away.then_some("ctrl+end latest"),
             self.unattaches().then_some("backspace unattach"),
             views.then_some("ctrl+o changes"),
@@ -1060,10 +1145,13 @@ impl Screen {
             choosing.then_some(if worktree { "ctrl+g no worktree" } else { "ctrl+g worktree" }),
             Some("ctrl+c quit"),
             views.then_some("ctrl+] terminal"),
-            calls.then_some("ctrl+x calls"),
-            (!naming).then_some("ctrl+v image"),
+            (calls && !editing).then_some("ctrl+x calls"),
+            views.then_some("ctrl+g git"),
+            (!naming && !editing).then_some("ctrl+v image"),
             (!naming).then_some("shift+enter new line"),
             scrolls.then_some("pgup pgdn scroll"),
+            (reachable && turn && (editing || waits)).then_some("ctrl+shift+enter send now"),
+            (queue && turn).then_some("ctrl+enter queue"),
         ];
         let menu = (self.menu.is_open() && self.menu_rows.get() > 0).then_some(&self.menu);
         let hints = hints.into_iter().flatten().filter(|hint| {
@@ -1075,7 +1163,7 @@ impl Screen {
             false => menu.map_or(&[][..], Menu::hints).iter().copied().chain(hints).collect(),
         };
         // The border's two corners, and a stretch of it on each side of the title.
-        self.message_box.bottom_title(fitted(app, &hints, width.saturating_sub(4)));
+        self.message_box.bottom_title(fitted_yielding(app, hints, YIELDING, width.saturating_sub(4)));
         let others = match self.disconnected {
             Some(_) => 0,
             None => self.list.asking_besides(self.shown_id()),
@@ -1113,10 +1201,14 @@ impl Screen {
         let shown = |part: Option<&str>| part.map(|part| cut_end(app, &one_line(app, part), SETTING_MOST));
         // A thread whose agent takes the user's choice shows what a message sent now would run on, with the model the
         // program says it runs on where none is chosen.
-        let chosen = |Selection { model, mode, plan }: Selection, reported: Option<&str>| {
+        let chosen = |Selection { model, mode, plan, options }: Selection, reported: Option<&str>| {
             let mode = chooser::mode_name(mode);
             let mode = if plan { format!("{mode} · {}", chooser::PLAN) } else { mode.to_owned() };
-            (shown(model.as_ref().map(|model| model.name.as_str()).or(reported)).unwrap_or_default(), mode)
+            let model = shown(model.as_ref().map(|model| model.name.as_str()).or(reported)).unwrap_or_default();
+            // As T3 Code names the options beside the model, those chosen otherwise than they would be unchosen.
+            let options = options.values().filter(|value| !value.default).map(|value| shown(Some(&value.label)));
+            let model = [Some(model)].into_iter().chain(options).flatten().filter(|part| !part.is_empty());
+            (model.collect::<Vec<_>>().join(" · "), mode)
         };
         let (model, mode, said) = match &self.shown {
             Shown::Thread(conversation) => {
@@ -1207,7 +1299,7 @@ impl Screen {
         let placeholder = if words { WORDS_PLACEHOLDER } else { PLACEHOLDER };
         self.message.placeholder(cut_end(app, placeholder, usize::from(inside)));
         let typed = self.message.view().measure(u32::from(inside), u32::from(MESSAGE_LINES));
-        let tray = u16::from(!self.attached.is_empty());
+        let tray = u16::from(!self.attached.is_empty() && self.editing().is_none());
         let rows = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
         let wants = page::Wants {
             session,
@@ -1283,8 +1375,14 @@ impl Screen {
     /// Shows `shown` in place of the thread shown, which stays followed with what was typed for it and what its page
     /// says of that, or which is forgotten if it had yet to start.
     fn show_page(&mut self, app: &App, shown: Shown) {
+        // An edit of a waiting message ends with its page, which keeps what its box held before the edit.
+        let edited = match &self.shown {
+            Shown::Thread(conversation) => conversation.borrow_mut().end_edit(app),
+            Shown::New(_) => None,
+        };
+        let text = edited.map_or_else(|| self.message.text(), |edited| edited.draft);
         let files = std::mem::take(&mut self.attached);
-        let typed = Draft { text: self.message.text(), files, notes: std::mem::take(&mut self.notes) };
+        let typed = Draft { text, files, notes: std::mem::take(&mut self.notes) };
         self.body.clear();
         let draft = match &shown {
             Shown::Thread(conversation) => {
@@ -1358,11 +1456,15 @@ impl Screen {
                 self.terminal.view.visible(true);
                 self.draw_over(app);
             }
-            Over::Chooser => self.chooser.show(app, self.selection().unwrap_or_default()),
+            Over::Chooser => {
+                let remembered = self.shown_agent().and_then(|agent| self.remembered.get(&agent).cloned());
+                self.chooser.show(app, self.selection().unwrap_or_default(), remembered.unwrap_or_default());
+            }
             Over::Agents => {
                 let (title, agents) = self.agents_of().unwrap_or_default();
                 self.agents.show(app, &title, agents);
             }
+            Over::Actions => self.draw_over(app),
         }
     }
 
@@ -1418,9 +1520,16 @@ impl Screen {
             }
             Shown::New(New { agent, choice, .. }) => {
                 let agent = agent.as_ref().or(self.first_agent.as_ref())?;
-                self.choosing.contains(agent).then(|| choice.as_deref().cloned().unwrap_or_default())
+                choice.as_deref().cloned().or_else(|| self.starts_on(agent))
             }
         }
+    }
+
+    /// What a new thread on `agent` starts on with nothing chosen for it, if the agent takes the user's choice: what
+    /// the daemon remembers of the user's choices on the agent.
+    fn starts_on(&self, agent: &str) -> Option<Selection> {
+        let remembered = self.remembered.get(agent).map(Remembered::selection);
+        self.choosing.iter().any(|choosing| choosing == agent).then(|| remembered.unwrap_or_default())
     }
 
     /// Acts on `key` while the agents of the thread shown show, and says whether it did, as it does every key: enter
@@ -1435,6 +1544,45 @@ impl Screen {
             _ => self.draw_over(app),
         }
         true
+    }
+
+    /// Acts on `key` while the Git actions of the thread's folder show, and says whether the view took it: a key it
+    /// does not take goes on to the commit message being typed. Each action the view asks for is sent to the daemon.
+    fn actions_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        let (took, asked) = self.actions.key(app, key, self.reachable());
+        match asked {
+            Some(actions::Asked::Back) => {
+                self.reveal(app);
+                return true;
+            }
+            Some(actions::Asked::Act { request, act }) => {
+                if let Some(thread) = self.actions.thread()
+                    && !(self.send)(ClientMessage::GitAct { thread, request, act })
+                {
+                    self.actions.unanswered(DROPPED);
+                }
+            }
+            None => {}
+        }
+        self.draw_over(app);
+        took
+    }
+
+    /// Hands the Git actions what the daemon said, by `taking`, which says whether an action ended, after which the
+    /// folder is read again, and draws them if they show.
+    fn git_said(&mut self, app: &App, taking: impl FnOnce(&mut Actions) -> bool) {
+        if taking(&mut self.actions)
+            && self.reachable()
+            && let Some(thread) = self.actions.thread()
+        {
+            let request = self.actions.reading();
+            if !(self.send)(ClientMessage::GitStatus { thread, request }) {
+                self.actions.unanswered(DROPPED);
+            }
+        }
+        if self.over == Some(Over::Actions) {
+            self.draw_over(app);
+        }
     }
 
     /// The title of the thread shown, and its agents, for the agents' view: the thread it was delegated from, while
@@ -1555,6 +1703,7 @@ impl Screen {
             }
             Over::Chooser => self.chooser.hide(),
             Over::Agents => self.agents.hide(),
+            Over::Actions => self.actions.hide(),
         }
     }
 
@@ -1577,6 +1726,15 @@ impl Screen {
             Some(Over::Agents) => {
                 let (title, agents) = self.agents_of().unwrap_or_default();
                 self.agents.draw(app, &title, agents);
+            }
+            Some(Over::Actions) => {
+                if let Shown::Thread(conversation) = &self.shown {
+                    let conversation = conversation.borrow();
+                    let thread = conversation.thread();
+                    let folder = one_line(app, &folder_as_shown(&thread.folder, self.home.as_deref()));
+                    let reachable = self.reachable();
+                    self.actions.draw(app, &thread.title(), &folder, down, reachable);
+                }
             }
             None => {}
         }
@@ -1618,7 +1776,14 @@ impl Screen {
         match self.list.key(app, key, (&folder, agent.as_deref())) {
             Some(Chosen::Open(id)) => self.open(app, id),
             Some(Chosen::New { agent, folder }) => {
-                self.show_page(app, Shown::New(New::typing(agent, folder)));
+                // As T3 Code carries the model, its options, and Plan of the thread shown into a new thread on the same
+                // agent, which runs in the mode new threads run in.
+                let carried = self
+                    .selection()
+                    .filter(|_| agent.as_ref().or(self.first_agent.as_ref()) == self.shown_agent().as_ref());
+                let mut new = New::typing(agent, folder);
+                new.choice = carried.map(|selection| Box::new(Selection { mode: RuntimeMode::default(), ..selection }));
+                self.show_page(app, Shown::New(new));
             }
             Some(Chosen::Back) => self.reveal(app),
             Some(Chosen::Ask(id)) => {
@@ -1728,6 +1893,7 @@ impl Screen {
             Some(Opening::Start) => {
                 // The choice was the new thread's, which is now started.
                 self.choice.reset();
+                let agent = thread.agent.clone();
                 let conversation = Conversation::new(app, thread, true);
                 self.body.add(&conversation.borrow().view);
                 let (Starting { first, files, first_id, .. }, choice) =
@@ -1736,12 +1902,14 @@ impl Screen {
                         _ => unreachable!("a thread starts only from the new thread shown, which shows until it has"),
                     };
                 self.reveal(app);
-                // A choice made for the new thread is the thread's now, and its first message carries it.
-                if let Some(selection) = choice {
-                    self.chosen.insert(id, *selection);
+                // A choice made for the new thread, or else what a new thread of its agent starts on, is the thread's
+                // now, and its first message carries it.
+                if let Some(selection) = choice.map(|choice| *choice).or_else(|| self.starts_on(&agent)) {
+                    self.chosen.insert(id, selection);
                 }
                 let selection = self.chosen.get(&id).cloned();
-                let mut first = Submitted { send_id: first_id, text: first, files, selection, handed: false };
+                let mut first =
+                    Submitted { send_id: first_id, text: first, files, selection, steer: None, handed: false };
                 first.handed = (self.send)(first.message(id));
                 self.submitted.entry(id).or_default().push(first);
             }
@@ -1786,6 +1954,7 @@ impl Screen {
         match self.conversation_of(id) {
             Some(conversation) => {
                 conversation.borrow_mut().show(app, thread);
+                self.follow_edit(app);
                 self.refresh(app);
             }
             None => drop(self.followed.insert(id, thread)),
@@ -1888,14 +2057,150 @@ impl Screen {
         }
     }
 
-    /// Sends `text`, typed in the box of the thread `id`, as a new message, or says why the system gave nothing to
-    /// name it by.
-    fn submit(&mut self, id: ThreadId, text: &str, files: Vec<Upload>) -> io::Result<()> {
-        let (send_id, selection) = (SendId::new()?, self.chosen.get(&id).cloned());
-        let mut submitted = Submitted { send_id, text: text.to_owned(), files, selection, handed: false };
-        submitted.handed = (self.send)(submitted.message(id));
-        self.submitted.entry(id).or_default().push(submitted);
+    /// Sends `text`, typed in the box of the thread `id`, with `files` attached, as a new message, into the turn
+    /// `steer` names if it is given, or says why the system gave nothing to name it by.
+    fn submit(&mut self, id: ThreadId, text: &str, files: Vec<Upload>, steer: Option<ItemId>) -> io::Result<()> {
+        let send_id = SendId::new()?;
+        let selection = self.chosen.get(&id).cloned();
+        let submitted = Submitted { send_id, text: text.to_owned(), files, selection, steer, handed: false };
+        let handed = (self.send)(submitted.message(id));
+        self.submitted.entry(id).or_default().push(Submitted { handed, ..submitted });
         Ok(())
+    }
+
+    /// Sends `text`, typed in the box: as the first message of the new thread shown, or as a message of the thread
+    /// shown, which joins the turn that runs if `steer`, as T3 Code sends one by default, and else waits for a turn
+    /// of its own; or, while the box edits a waiting message, saves the edit.
+    fn send_typed(&mut self, app: &App, text: &str, steer: bool) {
+        // A message that cannot reach the daemon stays in the box rather than vanish.
+        let empty = text.trim().is_empty() && (self.attached.is_empty() || self.editing().is_some());
+        if empty || !self.reachable() || self.starting() {
+            return;
+        }
+        if self.editing().is_some() {
+            return self.end_edit(app, Edited::Saved);
+        }
+        let worktree = self.choice.wanted();
+        let files = self.attached.clone();
+        // What is sent and not taken, the connection having ended, is sent again on the next, as is what the
+        // daemon has yet to show it took.
+        let sent = match &mut self.shown {
+            Shown::New(New { agent, folder, stage, .. }) => Starting::new(worktree, text, files).map(|starting| {
+                if (self.send)(starting.message(agent, folder)) {
+                    self.opening.push_back(Opening::Start);
+                }
+                *stage = Stage::Starting(starting);
+            }),
+            Shown::Thread(conversation) => {
+                let (thread, running) = {
+                    let conversation = conversation.borrow();
+                    (conversation.thread().id, conversation.thread().running_turn)
+                };
+                self.submit(thread, text, files, running.filter(|_| steer))
+            }
+        };
+        match sent {
+            Ok(()) => {
+                self.empty_box();
+                self.notes.clear();
+            }
+            Err(error) => self.note(format!("Not sent, as the system gave nothing to name it by: {error}.")),
+        }
+        self.refresh(app);
+    }
+
+    /// The thread shown and the waiting message its box edits, if it edits one.
+    fn editing(&self) -> Option<(ThreadId, ItemId)> {
+        let Shown::Thread(conversation) = &self.shown else { return None };
+        let conversation = conversation.borrow();
+        conversation.editing().map(|editing| (conversation.thread().id, editing.message))
+    }
+
+    /// Acts on `key` for the user's waiting messages of the thread shown, as T3 Code's keys and its buttons for them
+    /// act, and says whether it did: ctrl+q edits the message that waited last in the box, or, while one is edited,
+    /// the one before it, or, past the first, gives the box back what it held; while one is edited,
+    /// escape cancels the edit and ctrl+x removes the message; ctrl+shift+enter sends the one edited, as saved, or
+    /// else the one that waited first, into the turn that runs; and ctrl+enter sends what the box holds to wait for
+    /// a turn of its own, where enter would send it into the turn.
+    fn queue_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        let Shown::Thread(conversation) = &self.shown else { return false };
+        let conversation = conversation.clone();
+        // Choosing among the calls has every key until it ends.
+        if !self.reachable() || conversation.borrow().chooses_calls() {
+            return false;
+        }
+        let editing = self.editing().is_some();
+        let into_box = |screen: &mut Self, text: Option<String>| {
+            let Some(text) = text else { return };
+            screen.message.set_text(text);
+            screen.refresh(app);
+        };
+        if key.matches("ctrl+q") {
+            let text = conversation.borrow_mut().edit_next(app, self.message.text());
+            into_box(self, text);
+            true
+        } else if key.matches("escape") && editing {
+            self.end_edit(app, Edited::Cancelled);
+            true
+        } else if key.matches("ctrl+x") && editing {
+            self.end_edit(app, Edited::Removed);
+            true
+        } else if key.matches("ctrl+shift+enter") {
+            if editing {
+                self.end_edit(app, Edited::SentNow);
+            } else {
+                let (thread, first) = {
+                    let conversation = conversation.borrow();
+                    (conversation.thread().clone(), conversation.users_waiting().first().copied())
+                };
+                if let (Some(item), Some(turn)) = (first, thread.running_turn) {
+                    (self.send)(ClientMessage::SendNow { thread: thread.id, item, turn });
+                }
+            }
+            true
+        } else if key.matches("ctrl+enter") && !editing {
+            let text = self.message.text();
+            self.send_typed(app, &text, false);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ends the edit of a waiting message, as `how` says, and puts back in the box what it held before.
+    fn end_edit(&mut self, app: &App, how: Edited) {
+        let Shown::Thread(conversation) = &self.shown else { return };
+        let (thread, running) = {
+            let conversation = conversation.borrow();
+            (conversation.thread().id, conversation.thread().running_turn)
+        };
+        let Some(Editing { message: item, original, draft }) = conversation.borrow_mut().end_edit(app) else { return };
+        let text = self.message.text();
+        if matches!(how, Edited::Saved | Edited::SentNow) && text != original && !text.trim().is_empty() {
+            (self.send)(ClientMessage::EditWaiting { thread, item, text });
+        }
+        match how {
+            Edited::Removed => drop((self.send)(ClientMessage::RemoveWaiting { thread, item })),
+            Edited::SentNow => {
+                if let Some(turn) = running {
+                    (self.send)(ClientMessage::SendNow { thread, item, turn });
+                }
+            }
+            Edited::Saved | Edited::Cancelled => {}
+        }
+        self.message.set_text(draft);
+        self.refresh(app);
+    }
+
+    /// Ends the edit in the box of the thread shown if the message edited no longer waits, as when its turn started:
+    /// what was typed for it stays in the box, to be sent as a new message, if it was changed and the box held nothing
+    /// before, as T3 Code keeps it, and else the box holds again what it held before.
+    fn follow_edit(&mut self, app: &App) {
+        let Shown::Thread(conversation) = &self.shown else { return };
+        let Some(Editing { original, draft, .. }) = conversation.borrow_mut().edit_gone(app) else { return };
+        if !draft.is_empty() || self.message.text() == original {
+            self.message.set_text(draft);
+        }
     }
 
     /// Empties the box shown, of its text and the files attached.
@@ -2051,6 +2356,7 @@ impl Screen {
             }
         }
         self.changes.unanswered(app, DROPPED);
+        self.actions.unanswered(DROPPED);
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_reachable(app, false);
         }
@@ -2213,7 +2519,8 @@ mod tests {
         app.press("enter");
 
         let texts = ["Second", "A draft", "Fresh"];
-        assert_eq!(unnamed(&sent.borrow()), texts.map(|text| message(THREAD, text)));
+        // The turn the second message opened runs still, so each goes into it.
+        assert_eq!(unnamed(&sent.borrow()), texts.map(|text| message_into(THREAD, text, ItemId(2))));
     }
 
     /// While a menu shows, enter chooses from it rather than sending what is half typed: the file chosen is mentioned
@@ -2391,7 +2698,12 @@ mod tests {
         let sent_back = sent.borrow()[sent_down.len()..].to_vec();
         let answered = [ThreadEvent::Answered { item: ItemId(2), answer: Answer::Allow }, ThreadEvent::TurnCompleted];
         for message in [
-            DaemonMessage::List { agents: vec!["test".to_owned()], threads: threads(), choosing: Vec::new() },
+            DaemonMessage::List {
+                remembered: Default::default(),
+                agents: vec!["test".to_owned()],
+                threads: threads(),
+                choosing: Vec::new(),
+            },
             DaemonMessage::Opened { thread: earlier_and_meanwhile() },
             DaemonMessage::Opened { thread: changed(notes(4), &answered) },
         ] {
@@ -2531,7 +2843,7 @@ mod tests {
         assert!(catching_up.contains("│ Too soon"), "{catching_up}");
         assert_eq!(sent_at_once, 2, "an answer key acted the moment the thread was caught up");
         let allow = ClientMessage::Answer { thread: THREAD, item: ItemId(4), answer: Answer::Allow };
-        let send = message(THREAD, "Too soon");
+        let send = message_into(THREAD, "Too soon", ItemId(2));
         assert_eq!(unnamed(&sent.borrow())[2..], [allow, send]);
     }
 
@@ -2575,7 +2887,12 @@ mod tests {
         app.proxy().send(dropped()).unwrap();
         app.proxy().send(Reconnected).unwrap();
         app.proxy()
-            .send(DaemonMessage::List { agents: vec!["test".to_owned()], threads, choosing: Vec::new() })
+            .send(DaemonMessage::List {
+                remembered: Default::default(),
+                agents: vec!["test".to_owned()],
+                threads,
+                choosing: Vec::new(),
+            })
             .unwrap();
     }
 
@@ -2769,6 +3086,7 @@ mod tests {
         assert_eq!(sent_again, [], "a message the thread holds was sent again");
         assert_eq!(taken.matches("Asked as it dropped").count(), 1, "{taken}");
         let again = |send_id| ClientMessage::Send {
+            steer: None,
             thread: THREAD,
             text: "Asked as it dropped".to_owned(),
             send_id,
@@ -2953,7 +3271,12 @@ mod tests {
     fn what_was_typed_for_a_new_thread_left_or_one_with_no_message_yet_is_kept_and_named_by_what_it_has() {
         let (app, _) = new_thread(Some("test"), PROJECT);
         app.proxy()
-            .send(DaemonMessage::List { agents: vec!["test".to_owned()], threads: threads(), choosing: Vec::new() })
+            .send(DaemonMessage::List {
+                remembered: Default::default(),
+                agents: vec!["test".to_owned()],
+                threads: threads(),
+                choosing: Vec::new(),
+            })
             .unwrap();
         app.type_text("An idea for later");
         app.press("ctrl+t");
@@ -3013,7 +3336,12 @@ mod tests {
         let down = settled(&app);
         app.proxy().send(Reconnected).unwrap();
         app.proxy()
-            .send(DaemonMessage::List { agents: vec!["test".to_owned()], threads: Vec::new(), choosing: Vec::new() })
+            .send(DaemonMessage::List {
+                remembered: Default::default(),
+                agents: vec!["test".to_owned()],
+                threads: Vec::new(),
+                choosing: Vec::new(),
+            })
             .unwrap();
         let back = settled(&app);
         app.proxy().send(DaemonMessage::Opened { thread: Thread::new(ThreadId(7), "test", PROJECT) }).unwrap();
@@ -3089,7 +3417,12 @@ mod tests {
         let mut threads = threads();
         threads.push(summary(5, PROJECT, "Write the notes", ThreadState::Asking));
         app.proxy()
-            .send(DaemonMessage::List { agents: vec!["test".to_owned()], threads, choosing: Vec::new() })
+            .send(DaemonMessage::List {
+                remembered: Default::default(),
+                agents: vec!["test".to_owned()],
+                threads,
+                choosing: Vec::new(),
+            })
             .unwrap();
         app.advance(ARM_AFTER);
         settled(&app);
@@ -3311,7 +3644,14 @@ mod tests {
         let (app, sent) = new_thread(None, PROJECT);
         let no_agent = settled(&app);
         let agents = vec!["claude".to_owned(), "test".to_owned()];
-        app.proxy().send(DaemonMessage::List { agents, threads: threads(), choosing: Vec::new() }).unwrap();
+        app.proxy()
+            .send(DaemonMessage::List {
+                remembered: Default::default(),
+                agents,
+                threads: threads(),
+                choosing: Vec::new(),
+            })
+            .unwrap();
         let named = settled(&app);
         app.type_text("Hello");
         app.press("enter");
@@ -3843,7 +4183,12 @@ mod tests {
         let sent_before = unnamed(&sent.borrow());
         let elsewhere = vec![summary(4, "/srv/other", "Another store's thread", ThreadState::Idle)];
         app.proxy()
-            .send(DaemonMessage::List { agents: vec!["test".to_owned()], threads: elsewhere, choosing: Vec::new() })
+            .send(DaemonMessage::List {
+                remembered: Default::default(),
+                agents: vec!["test".to_owned()],
+                threads: elsewhere,
+                choosing: Vec::new(),
+            })
             .unwrap();
         settled(&app);
         app.press("d");
@@ -3881,7 +4226,16 @@ mod tests {
         let mut listed = summary(5, PROJECT, "Write the notes", ThreadState::Asking);
         listed.parent = Some(THREAD);
         let threads = vec![summary(THREAD.0, PROJECT, "Earlier question", ThreadState::Working), listed];
-        (parent, child, DaemonMessage::List { agents: vec!["test".to_owned()], threads, choosing: Vec::new() })
+        (
+            parent,
+            child,
+            DaemonMessage::List {
+                remembered: Default::default(),
+                agents: vec!["test".to_owned()],
+                threads,
+                choosing: Vec::new(),
+            },
+        )
     }
 
     /// A child's permission request asks on its parent's page too, led by the child's title, and the answer keys

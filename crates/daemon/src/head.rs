@@ -11,6 +11,7 @@ use tokio::sync::broadcast::{self, error::RecvError, error::TryRecvError};
 use tokio::sync::mpsc;
 
 /// What asks for one thread's folder to be read.
+#[derive(Clone)]
 pub(crate) struct Heads(mpsc::UnboundedSender<()>);
 
 impl Heads {
@@ -82,6 +83,7 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use crate::store::{Origin, Store};
     use crate::test_agent::TestAgent;
+    use crate::thread::Sent;
     use nullcode_protocol::SendId;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -119,7 +121,7 @@ mod tests {
         }
 
         for text in ["One", "Two", "Three"] {
-            thread.send(text.to_owned(), SendId::new().unwrap(), None, Vec::new()).unwrap();
+            thread.send(Sent::typed(text.to_owned())).unwrap();
             while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
             heads.read();
         }

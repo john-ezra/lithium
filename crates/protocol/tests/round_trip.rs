@@ -1,13 +1,15 @@
 use nullcode_protocol::{
-    Answer, Attachment, Bytes, Change, Choice, ClientMessage, Command, CommandList, ContentHash, Contents, Cut,
-    DaemonMessage, DelegatedFrom, Delivery, Diff, FileDiff, FileEntry, Head, Heard, Hello, Item, ItemId, ItemKind,
-    ItemState, Limit, Limits, Lines, Model, ModelList, Models, NewWorktree, Question, Questions, Removable, Reply,
-    Request, RuntimeMode, Selection, SendId, Setting, Settings, Since, Skill, Takes, Task, TaskEnd, TaskStatus,
-    TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Uncommitted,
-    Used, WaitingMessage, Window, decode, encode,
+    Answer, Attachment, Bytes, Change, ChangedFile, Choice, ClientMessage, Command, CommandList, ContentHash, Contents,
+    Cut, DaemonMessage, DelegatedFrom, Delivery, Diff, FileDiff, FileEntry, GitAct, GitAction, GitDone, GitStatus,
+    Head, Heard, Hello, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, Model, ModelList, ModelOption, Models,
+    NewWorktree, OptionValue, Options, Question, Questions, Remembered, Removable, Reply, Request, RuntimeMode,
+    Selection, SendId, Setting, Settings, Since, Skill, Takes, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId,
+    TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Uncommitted, Used, WaitingMessage, Window,
+    decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::num::NonZeroU32;
 
@@ -63,8 +65,16 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let model = Model { id: text.clone(), name: text.clone(), description: text.clone() };
     let selections: Vec<_> = RuntimeMode::ALL
         .into_iter()
-        .map(|mode| Selection { model: None, mode, plan: false })
-        .chain([Selection { model: Some(model.clone()), mode: RuntimeMode::Auto, plan: true }])
+        .map(|mode| Selection { mode, ..Selection::default() })
+        .chain([Selection {
+            model: Some(model.clone()),
+            mode: RuntimeMode::Auto,
+            plan: true,
+            options: Options::from([(
+                text.clone(),
+                OptionValue { id: text.clone(), label: text.clone(), description: String::new(), default: true },
+            )]),
+        }])
         .collect();
     let task = Task {
         id: 1,
@@ -156,16 +166,28 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             send_id,
         });
     }
-    round_trip(&ClientMessage::Send { thread, text: text.clone(), send_id, selection: None, attachments: Vec::new() });
+    round_trip(&ClientMessage::Send {
+        thread,
+        text: text.clone(),
+        send_id,
+        selection: None,
+        steer: Some(item),
+        attachments: Vec::new(),
+    });
     for selection in &selections {
+        let selection = Some(selection.clone());
         round_trip(&ClientMessage::Send {
             thread,
             text: text.clone(),
             send_id,
-            selection: Some(selection.clone()),
+            selection,
+            steer: None,
             attachments: Vec::new(),
         });
     }
+    round_trip(&ClientMessage::SendNow { thread, item, turn: item });
+    round_trip(&ClientMessage::EditWaiting { thread, item, text: text.clone() });
+    round_trip(&ClientMessage::RemoveWaiting { thread, item });
     round_trip(&ClientMessage::Open { thread });
     round_trip(&ClientMessage::Interrupt { thread, turn: item });
     round_trip(&ClientMessage::Stop { thread });
@@ -178,7 +200,10 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::Diff { thread, request: u64::MAX });
     round_trip(&ClientMessage::Models { agent: text.clone() });
     let models = vec![model, Model { id: text.clone(), name: text.clone(), description: String::new() }];
-    round_trip(&DaemonMessage::Models { agent: text.clone(), models: ModelList::Listed { models } });
+    let value = |default| OptionValue { id: text.clone(), label: text.clone(), description: text.clone(), default };
+    let option = ModelOption { id: text.clone(), label: text.clone(), values: vec![value(true), value(false)] };
+    let options = BTreeMap::from([(text.clone(), vec![option])]);
+    round_trip(&DaemonMessage::Models { agent: text.clone(), models: ModelList::Listed { models, options } });
     round_trip(&DaemonMessage::Models { agent: text.clone(), models: ModelList::Unavailable { reason: text.clone() } });
     round_trip(&ClientMessage::Commands { agent: text.clone(), folder: text.clone() });
     let (commands, skills) = (
@@ -236,6 +261,40 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let diff = Diff { since: Since::Started("a1b2c3d".to_owned()), files, cut: Vec::new() };
     round_trip(&DaemonMessage::Diff { thread, request: 1, diff });
     round_trip(&DaemonMessage::NoDiff { thread, request: u64::MAX, reason: text.clone() });
+    let status = GitStatus {
+        branch: Some(text.clone()),
+        default_branch: true,
+        upstream: Some(text.clone()),
+        ahead: 2,
+        behind: u64::MAX,
+        ahead_of_default: Some(0),
+        primary_remote: true,
+        files: vec![ChangedFile { path: text.clone(), insertions: 1, deletions: 0 }],
+    };
+    round_trip(&ClientMessage::GitStatus { thread, request: 2 });
+    round_trip(&DaemonMessage::GitStatus { thread, request: 2, status });
+    round_trip(&DaemonMessage::GitStatus { thread, request: 3, status: GitStatus::default() });
+    round_trip(&DaemonMessage::NoGitStatus { thread, request: 3, reason: text.clone() });
+    for action in
+        [GitAction::Commit, GitAction::Push, GitAction::CreatePr, GitAction::CommitPush, GitAction::CommitPushPr]
+    {
+        let files = Some(vec![text.clone()]);
+        let act = GitAct::Run { action, message: Some(text.clone()), feature_branch: true, files };
+        round_trip(&ClientMessage::GitAct { thread, request: 4, act });
+        let act = GitAct::Run { action, message: None, feature_branch: false, files: None };
+        round_trip(&ClientMessage::GitAct { thread, request: 4, act });
+    }
+    round_trip(&ClientMessage::GitAct { thread, request: 5, act: GitAct::Pull });
+    round_trip(&DaemonMessage::GitProgress { thread, request: 5, step: text.clone() });
+    let done = GitDone {
+        title: text.clone(),
+        description: Some(text.clone()),
+        branch: Some(text.clone()),
+        pull_request: Some(text.clone()),
+    };
+    round_trip(&DaemonMessage::GitActed { thread, request: 5, done });
+    round_trip(&DaemonMessage::GitActed { thread, request: 5, done: GitDone::default() });
+    round_trip(&DaemonMessage::GitFailed { thread, request: 5, title: text.clone(), reason: text.clone() });
     let sha256 = ContentHash([0xcd; 32]);
     round_trip(&ClientMessage::Content { sha256 });
     round_trip(&DaemonMessage::Content { sha256, text: text.clone() });
@@ -266,8 +325,13 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         .map(|state| ThreadSummary { state, title: text.clone(), ..snapshot.summary() });
     let agents = vec!["claude".to_owned(), "test".to_owned()];
     let choosing = vec!["claude".to_owned()];
-    round_trip(&DaemonMessage::List { agents, choosing, threads: summaries.to_vec() });
-    round_trip(&DaemonMessage::List { agents: Vec::new(), choosing: Vec::new(), threads: Vec::new() });
+    let remembered = Remembered { model: selections.last().unwrap().model.clone(), options: BTreeMap::new() };
+    let remembered = BTreeMap::from([(text.clone(), remembered)]);
+    round_trip(&DaemonMessage::List { agents, choosing, remembered: remembered.clone(), threads: summaries.to_vec() });
+    let (agents, choosing, threads) = (Vec::new(), Vec::new(), Vec::new());
+    round_trip(&DaemonMessage::List { agents, choosing, remembered: BTreeMap::new(), threads });
+    let remembered = Remembered { options: BTreeMap::from([(text.clone(), Options::new())]), ..Remembered::default() };
+    round_trip(&DaemonMessage::Remembered { agent: text.clone(), remembered });
     round_trip(&DaemonMessage::Listed { thread: summaries[2].clone() });
     round_trip(&ClientMessage::Delete { thread, remove_worktree: false });
     round_trip(&ClientMessage::Delete { thread, remove_worktree: true });
@@ -303,6 +367,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             attachments: Vec::new(),
         },
         ThreadEvent::TurnStarted { message: item },
+        ThreadEvent::Steered { message: item },
+        ThreadEvent::WaitingEdited { item, text: text.clone() },
+        ThreadEvent::WaitingRemoved { item },
         ThreadEvent::Woke { item, text: text.clone() },
         ThreadEvent::ItemStarted { item, kind: ItemKind::AssistantText, text: text.clone() },
         ThreadEvent::TextAppended { item, text: text.clone() },

@@ -4,11 +4,11 @@
 
 mod client;
 
-use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Thinking, ToolCall, UserMessage};
+use ItemKind::{AssistantText, Failure, Interruption, Notice, PermissionRequest, Thinking, ToolCall, UserMessage};
 use client::{Client, Run, SocketPath, supervised, temp_folder};
 use nullcode_protocol::{
-    Answer, Attachment, ClientMessage, Heard, ItemId, ItemKind, ItemState, Limit, Limits, Model, Request, RuntimeMode,
-    Selection, SendId, Setting, Settings, Takes, Thread, Used, Window,
+    Answer, Attachment, ClientMessage, Heard, ItemId, ItemKind, ItemState, Limit, Limits, Model, OptionValue, Request,
+    RuntimeMode, Selection, SendId, Setting, Settings, Takes, Thread, Used, Window,
 };
 use nullcoded::{Adapter, Agents, Codex};
 use serde::Deserialize;
@@ -462,6 +462,7 @@ async fn a_recorded_turn_the_user_interrupts_ends_as_interrupted() {
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: prompt.clone(),
             send_id: SendId::new().unwrap(),
@@ -501,6 +502,7 @@ async fn a_recorded_turn_interrupted_while_its_command_runs_ends_the_command_wit
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: prompt.clone(),
             send_id: SendId::new().unwrap(),
@@ -530,6 +532,57 @@ async fn a_recorded_turn_interrupted_while_its_command_runs_ends_the_command_wit
             None,
             [recorded_turn_start(3, conversation, &prompt, "gpt-6-luna"), turn_interrupt(4, conversation, turn)]
         )]
+    );
+}
+
+/// A message sent into the running turn reaches Codex as input for that turn, named, and one Codex does not take, as
+/// it does not one that comes as the turn ends, is said not to have been read, the turn ending only once Codex has
+/// said so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_sent_into_the_turn_goes_to_codex_and_one_it_refuses_as_the_turn_ends_is_said_to_be_unread() {
+    let on_it = json!({"type": "agentMessage", "id": "turn-reply", "text": "On it"});
+    let refused = json!({"id": 4, "error": {"code": -32600, "message": "no active turn to steer"}});
+    let exchanges = vec![
+        exchange(
+            turn_start(3, "conversation", "First"),
+            [turn_started(3, "turn"), told("item/completed", "turn", on_it)],
+        ),
+        exchange(json!({"id": 4, "method": "turn/steer"}), [turn_completed("turn", "completed"), refused]),
+    ];
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![greeted(false).into_iter().chain(exchanges).collect()], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
+
+    let id = thread.id;
+    let send = |text: &str, steer| ClientMessage::Send {
+        attachments: Vec::new(),
+        thread: id,
+        text: text.to_owned(),
+        send_id: SendId::new().unwrap(),
+        selection: supervised(),
+        steer,
+    };
+    client.send(send("First", None)).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == AssistantText)).await;
+    client.send(send("Second", thread.running_turn)).await;
+    client.settle(&mut thread).await;
+
+    let steer = json!({
+        "id": 4, "method": "turn/steer",
+        "params": {"threadId": "conversation", "expectedTurnId": "turn", "input": [{"type": "text", "text": "Second"}]}
+    });
+    assert_eq!(played(&given).await[0][4..], [turn_start(3, "conversation", "First"), steer]);
+    let notice = "Codex did not take the message sent into this turn, so it has not read it. Send it again to have it \
+                  answered. Codex said: no active turn to steer";
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "On it", false),
+            (UserMessage, "Second", false),
+            (Notice, notice, false)
+        ]
     );
 }
 
@@ -608,6 +661,7 @@ async fn answering(exchanges: Vec<Exchange>, prompts: &[&str], answer: Option<An
         };
         client
             .send(ClientMessage::Send {
+                steer: None,
                 thread: thread.id,
                 text: (*prompt).to_owned(),
                 send_id: SendId::new().unwrap(),
@@ -710,6 +764,7 @@ async fn commands_allowed_for_the_session_run_unasked_until_the_mode_changes() {
                 text: prompt.to_owned(),
                 send_id,
                 selection,
+                steer: None,
                 attachments: Vec::new(),
             })
             .await;
@@ -797,6 +852,7 @@ async fn a_request_open_when_the_user_interrupts_is_declined_after_the_interrupt
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: "Tidy up".to_owned(),
             send_id: SendId::new().unwrap(),
@@ -853,9 +909,10 @@ fn tool_server_asks(id: i64, form: Value) -> Value {
     })
 }
 
-/// The model and mode a message is sent on reach Codex with its turn, as T3 Code tells Codex of them.
+/// The model, mode, reasoning effort, and service tier a message is sent on reach Codex with its turn, as T3 Code tells
+/// Codex of them.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_model_and_mode_a_message_is_sent_on_reach_codex_with_its_turn() {
+async fn the_model_mode_and_options_a_message_is_sent_on_reach_codex_with_its_turn() {
     let exchanges = vec![exchange(json!({"id": 3, "method": "turn/start"}), {
         let [replied, completed] = reply("turn", "Planned.");
         [turn_started(3, "turn"), replied, completed]
@@ -866,7 +923,11 @@ async fn the_model_and_mode_a_message_is_sent_on_reach_codex_with_its_turn() {
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
     let model = Model { id: "gpt-6.2-sol".to_owned(), name: "GPT-6.2 Sol".to_owned(), description: String::new() };
-    let selection = Selection { model: Some(model), mode: RuntimeMode::Auto, plan: true };
+    let value =
+        |id: &str| OptionValue { id: id.to_owned(), label: id.to_owned(), description: String::new(), default: false };
+    let options =
+        [("reasoningEffort", "high"), ("serviceTier", "fast")].map(|(id, chosen)| (id.to_owned(), value(chosen)));
+    let selection = Selection { model: Some(model), mode: RuntimeMode::Auto, plan: true, options: options.into() };
     client.exchange_on(&mut thread, "Plan it", Some(selection)).await;
 
     let params = &played(&given).await[0][4]["params"];
@@ -874,7 +935,9 @@ async fn the_model_and_mode_a_message_is_sent_on_reach_codex_with_its_turn() {
         (&params["model"], &params["approvalPolicy"], &params["approvalsReviewer"], &params["sandboxPolicy"]),
         (&json!("gpt-6.2-sol"), &json!("on-request"), &json!("auto_review"), &json!({"type": "workspaceWrite"}))
     );
-    assert_eq!(params["collaborationMode"], json!({"mode": "plan", "settings": {"model": "gpt-6.2-sol"}}));
+    assert_eq!((&params["effort"], &params["serviceTier"]), (&json!("high"), &json!("fast")));
+    let settings = json!({"model": "gpt-6.2-sol", "reasoning_effort": "high"});
+    assert_eq!(params["collaborationMode"], json!({"mode": "plan", "settings": settings}));
 }
 
 /// In Full access, where a new thread starts, a command Codex asks to run and a tool server's request are allowed
@@ -1286,6 +1349,7 @@ fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_th
         let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
         client
             .send(ClientMessage::Send {
+                steer: None,
                 thread: thread.id,
                 text: prompts[0].clone(),
                 send_id: SendId::new().unwrap(),
@@ -1497,6 +1561,7 @@ async fn answering_recorded(recording: Recording, answer: Answer) -> (Thread, Ve
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: prompt,
             send_id: SendId::new().unwrap(),
@@ -1690,6 +1755,7 @@ async fn an_interrupt_while_codex_is_being_started_ends_the_turn_at_once_and_not
 
         client
             .send(ClientMessage::Send {
+                steer: None,
                 thread: thread.id,
                 text: "First".to_owned(),
                 send_id: SendId::new().unwrap(),
@@ -1771,6 +1837,7 @@ async fn a_turn_codex_ends_once_interrupted_keeps_its_app_server_for_the_next_me
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
@@ -1810,6 +1877,7 @@ async fn an_interrupt_before_codex_names_the_turn_ends_it_at_once_and_stops_the_
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
@@ -1888,6 +1956,7 @@ async fn an_app_server_that_does_not_stop_when_interrupted_is_ended_with_what_it
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
@@ -1926,6 +1995,7 @@ fn a_daemon_that_stops_ends_its_app_servers_and_the_processes_they_started() {
         let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
         client
             .send(ClientMessage::Send {
+                steer: None,
                 thread: thread.id,
                 text: "First".to_owned(),
                 send_id: SendId::new().unwrap(),

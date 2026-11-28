@@ -268,6 +268,14 @@ impl Translator {
         Ok(Asked { text, detail, call: call.map(|call| call.key), kind, ours, allow_once, allow_always, reject_once })
     }
 
+    /// Ends the text or thinking streaming as a message joins the turn, so that what streams next, which answers the
+    /// message, comes after it.
+    pub(crate) fn steered(&mut self) -> Vec<Step> {
+        let mut steps = Vec::new();
+        self.end_streaming(&mut steps);
+        steps
+    }
+
     /// Ends what the turn left open as it ends well: the text or thinking streaming, and each call, with what it had
     /// returned.
     pub(crate) fn end(&mut self) -> Vec<Step> {
@@ -321,6 +329,9 @@ pub(crate) struct Agreed {
     pub load: bool,
     /// What it takes in a prompt besides text.
     pub prompts: Prompts,
+    /// Whether a prompt sent while a turn runs joins that turn, as `agy` from 1.5.0 takes one, where before it
+    /// refused one.
+    pub steers: bool,
 }
 
 /// What the result of `initialize` says, or `None` if it does not say which version of the protocol Antigravity
@@ -336,7 +347,28 @@ pub(crate) fn initialized(result: &RawValue) -> Option<Agreed> {
         audio: prompts.audio.unwrap_or(false),
         embedded: prompts.embedded_context.unwrap_or(false),
     };
-    Some(Agreed { version: answer.protocol_version, resume, load: capabilities.load_session.unwrap_or(false), prompts })
+    let steers = answer.agent_info.and_then(|info| info.version).is_some_and(|version| steers(&version));
+    Some(Agreed {
+        version: answer.protocol_version,
+        resume,
+        load: capabilities.load_session.unwrap_or(false),
+        prompts,
+        steers,
+    })
+}
+
+/// Whether `agy` of `version` takes a prompt sent while a turn runs into that turn, as T3 Code reads the version:
+/// from the three numbers it starts with.
+fn steers(version: &str) -> bool {
+    let mut rest = version.trim();
+    let mut number = |last: bool| {
+        let end = rest.find(|character: char| !character.is_ascii_digit()).unwrap_or(rest.len());
+        let (digits, after) = rest.split_at(end);
+        rest = if last { after } else { after.strip_prefix('.')? };
+        digits.parse::<u64>().ok()
+    };
+    let (Some(major), Some(minor), Some(patch)) = (number(false), number(false), number(true)) else { return false };
+    (major, minor, patch) >= (1, 5, 0)
 }
 
 /// The session the result of `session/new` names, if it names one.
@@ -505,6 +537,14 @@ struct InitializeAnswer {
     protocol_version: u64,
     #[serde(default, deserialize_with = "lenient")]
     agent_capabilities: Option<AgentCapabilities>,
+    #[serde(default, deserialize_with = "lenient")]
+    agent_info: Option<AgentInfo>,
+}
+
+#[derive(Deserialize)]
+struct AgentInfo {
+    #[serde(default, deserialize_with = "lenient")]
+    version: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1201,16 +1241,31 @@ mod tests {
 
         let resumes = json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true,
             "sessionCapabilities": {"resume": {}, "made_up": 7}}, "authMethods": [{"made": "up"}]});
-        assert_eq!(read(resumes), Some(Agreed { version: 1, resume: true, load: true, prompts: Prompts::default() }));
+        assert_eq!(
+            read(resumes),
+            Some(Agreed { version: 1, resume: true, load: true, prompts: Prompts::default(), steers: false })
+        );
         let odd = json!({"protocolVersion": 2, "agentCapabilities": {"loadSession": "yes", "sessionCapabilities": 7}});
-        assert_eq!(read(odd), Some(Agreed { version: 2, resume: false, load: false, prompts: Prompts::default() }));
+        assert_eq!(
+            read(odd),
+            Some(Agreed { version: 2, resume: false, load: false, prompts: Prompts::default(), steers: false })
+        );
         let turned_off = json!({"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"resume": false}}});
         assert_eq!(
             read(turned_off),
-            Some(Agreed { version: 1, resume: false, load: false, prompts: Prompts::default() })
+            Some(Agreed { version: 1, resume: false, load: false, prompts: Prompts::default(), steers: false })
         );
         let null = json!({"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"resume": null}}});
-        assert_eq!(read(null), Some(Agreed { version: 1, resume: false, load: false, prompts: Prompts::default() }));
+        assert_eq!(
+            read(null),
+            Some(Agreed { version: 1, resume: false, load: false, prompts: Prompts::default(), steers: false })
+        );
+        let steers = |version: &str| {
+            let answer = json!({"protocolVersion": 1, "agentInfo": {"name": "agy", "version": version}});
+            read(answer).is_some_and(|agreed| agreed.steers)
+        };
+        assert!(steers("1.5.0") && steers(" 1.10.2-beta") && steers("2.0.0"));
+        assert!(!steers("1.4.9") && !steers("1.5") && !steers("v1.5.0") && !steers(""));
         assert_eq!(read(json!({"protocolVersion": "1"})), None);
         assert_eq!(read(json!({})), None);
     }

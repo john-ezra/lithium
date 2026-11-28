@@ -29,15 +29,24 @@
 //! unanswered. A [`ClientMessage::Content`] asks for the whole of a text the daemon keeps, as an attachment refers to
 //! it, which the daemon answers with a [`DaemonMessage::Content`] or a [`DaemonMessage::NoContent`].
 //!
+//! A [`ClientMessage::GitStatus`] asks where a thread's folder stands for its Git actions, as a [`GitStatus`] read from
+//! what the repository holds, which no remote is asked for, answered with a [`DaemonMessage::GitStatus`] or a
+//! [`DaemonMessage::NoGitStatus`]. A [`ClientMessage::GitAct`] runs one of those actions, a commit, a push, a pull
+//! request, the three in turn, or a pull, which runs to its end whether or not the client stays: the daemon tells the
+//! client each step as it begins with a [`DaemonMessage::GitProgress`], and its end with a [`DaemonMessage::GitActed`]
+//! or a [`DaemonMessage::GitFailed`]. Each names the request it answers.
+//!
 //! A thread also says what its agent runs on, its [`Settings`], as the agent's provider says, which the thread keeps,
 //! and the user's [`Limits`] on the provider's account, as the provider last said during a turn, which the daemon
 //! keeps only while it runs, for every thread of that agent at once.
 //!
 //! A thread whose agent takes the user's choice of what it runs on holds that choice, its [`Selection`]: a model, a
-//! [`RuntimeMode`], and whether it plans first. Each message the user sends carries the choice in force as it was
-//! sent, which the message's turn runs on, and which the thread holds from the moment that message is handed to the
-//! agent. A [`ClientMessage::Models`] asks which models an agent offers, which the daemon asks the agent's provider
-//! once and then holds, and answers with a [`DaemonMessage::Models`].
+//! [`RuntimeMode`], whether it plans first, and the [`Options`] chosen beside the model. Each message the user sends
+//! carries the choice in force as it was sent, which the message's turn runs on, and which the thread holds from the
+//! moment that message is handed to the agent. A [`ClientMessage::Models`] asks which models an agent offers, with the
+//! [`ModelOption`]s of each, which the daemon asks the agent's provider once and then holds, and answers with a
+//! [`DaemonMessage::Models`]. The daemon remembers, for each agent, the model and options of the last message the user
+//! sent on it, which a new thread of it starts on, as [`Remembered`] says, and tells the list of it.
 //!
 //! An agent may delegate a task to a child thread through the daemon's tools. The parent holds each task it delegated
 //! as a [`Task`], from [`ThreadEvent::TaskStarted`] to [`ThreadEvent::TaskEnded`], which carries the result; the child
@@ -101,8 +110,10 @@
 //! never by what it held, and [`log_panics_by_place_only`] has a program log its panics by where they happened.
 
 mod attachment;
+mod choice;
 mod diff;
 mod frame;
+mod git;
 mod hex;
 mod local;
 mod log;
@@ -112,8 +123,10 @@ mod terminal;
 pub mod tools;
 
 pub use attachment::{Attachment, ContentHash, Upload};
+pub use choice::{ModelOption, OptionValue, Options, Remembered};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 pub use frame::{DecodeError, decode, encode};
+pub use git::{ChangedFile, GitAct, GitAction, GitDone, GitStatus};
 pub use local::{LONGEST_SOCKET_PATH, LocalUser, local_socket_path, state_directory, temporary_path_for_sockets};
 pub use log::log_panics_by_place_only;
 pub use send_id::SendId;
@@ -121,11 +134,12 @@ pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalSize};
 
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 26;
+pub const PROTOCOL_VERSION: u32 = 30;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +194,8 @@ pub enum ClientMessage {
     /// [`DaemonMessage::NotKept`].
     /// It carries `selection`, what its turn runs on, if the thread's agent takes such a choice, and the files the
     /// user attached to it, in the order attached, which the daemon keeps with the message as [`Attachment::File`]s.
+    /// With `steer`, the message is sent to steer the running turn that item opened, as [`ClientMessage::SendNow`]
+    /// sends a waiting one.
     Send {
         thread: ThreadId,
         text: String,
@@ -188,7 +204,21 @@ pub enum ClientMessage {
         selection: Option<Selection>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<Upload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        steer: Option<ItemId>,
     },
+    /// Sends the user's message `item`, which waits in `thread`, into the turn that the item `turn` opened, if that
+    /// turn is running and its agent has taken up what opened it: the agent is given the message as part of that
+    /// turn, and the message joins the conversation there, as [`ThreadEvent::Steered`], once the agent takes it. An
+    /// agent that cannot take a message into a running turn, a turn that ends first, and a message that is a command,
+    /// as `/compact` is, which would replace the turn's task, leave the message waiting for a turn of its own.
+    SendNow { thread: ThreadId, item: ItemId, turn: ItemId },
+    /// Puts `text` in place of the text of the user's message `item`, which waits in `thread`, if it still waits and
+    /// its agent has yet to be given it, as [`ThreadEvent::WaitingEdited`].
+    EditWaiting { thread: ThreadId, item: ItemId, text: String },
+    /// Takes the user's message `item` out of those that wait in `thread`, if it still waits and its agent has yet to
+    /// be given it, as [`ThreadEvent::WaitingRemoved`]: it is never sent, and leaves no trace in the conversation.
+    RemoveWaiting { thread: ThreadId, item: ItemId },
     /// Interrupts the turn that the item `turn` opened, the message it answers or the agent's [`ItemKind::Wake`], if
     /// that turn is running when the daemon receives the interrupt: its agent is asked to stop, the permission
     /// requests still open end unanswered at once, as does any it asks after, and the turn ends as interrupted,
@@ -250,6 +280,14 @@ pub enum ClientMessage {
     /// which the answer names. It ends any `Diff` the connection sent before that has not been answered, which then
     /// is not; a thread the daemon does not have is answered with a `NoDiff`.
     Diff { thread: ThreadId, request: u64 },
+    /// Asks where the folder of `thread` stands in Git for its Git actions, which the daemon reads now, without asking
+    /// any remote, and answers with a [`DaemonMessage::GitStatus`] or a [`DaemonMessage::NoGitStatus`] naming
+    /// `request`, which may come after the answers to what was sent after it.
+    GitStatus { thread: ThreadId, request: u64 },
+    /// Carries out `act` in the folder of `thread`, as the user asked: the daemon says each step as it begins with a
+    /// [`DaemonMessage::GitProgress`], and what it came to with a [`DaemonMessage::GitActed`] or a
+    /// [`DaemonMessage::GitFailed`], each naming `request`. It goes on whether or not the connection does.
+    GitAct { thread: ThreadId, request: u64, act: GitAct },
     /// Asks for the whole of the content the daemon keeps by the SHA-256 `sha256`, as an [`Attachment::Stored`] of
     /// text refers to it, to show the user all of it. The daemon reads it now, and answers once it has, with a
     /// [`DaemonMessage::Content`] or a [`DaemonMessage::NoContent`], which may come after the answers to what was sent
@@ -358,13 +396,22 @@ pub enum DaemonMessage {
     },
     /// Every thread the daemon has, in increasing order of id, which replaces the client's list, and the names of the
     /// agents it can start threads on, the first being the one a [`ClientMessage::Start`] that names none starts on,
-    /// and of those that take the user's choice of what they run on. It answers a [`ClientMessage::List`], and may come
-    /// again at any time.
+    /// and of those that take the user's choice of what they run on, with what it remembers of the user's choices on
+    /// each, by the agent's name, for those it remembers anything of. It answers a [`ClientMessage::List`], and may
+    /// come again at any time.
     List {
         agents: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         choosing: Vec<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        remembered: BTreeMap<String, Remembered>,
         threads: Vec<ThreadSummary>,
+    },
+    /// What the daemon now remembers of the user's choices on the agent named `agent`, which replaces what the client
+    /// was told of it before, for a connection that follows the list.
+    Remembered {
+        agent: String,
+        remembered: Remembered,
     },
     /// A thread that started, or whose summary changed, which replaces any summary of it the client's list holds.
     Listed {
@@ -400,6 +447,39 @@ pub enum DaemonMessage {
     NoDiff {
         thread: ThreadId,
         request: u64,
+        reason: String,
+    },
+    /// Where the folder of `thread` stands in Git, as the [`ClientMessage::GitStatus`] numbered `request` asked.
+    GitStatus {
+        thread: ThreadId,
+        request: u64,
+        status: GitStatus,
+    },
+    /// Why Git cannot say where the folder of `thread` stands, for the [`ClientMessage::GitStatus`] numbered
+    /// `request`, in words for the user: its folder is in no repository, say, or the daemon has no such thread.
+    NoGitStatus {
+        thread: ThreadId,
+        request: u64,
+        reason: String,
+    },
+    /// The step the [`ClientMessage::GitAct`] numbered `request` has begun, in words for the user.
+    GitProgress {
+        thread: ThreadId,
+        request: u64,
+        step: String,
+    },
+    /// What the [`ClientMessage::GitAct`] numbered `request` came to.
+    GitActed {
+        thread: ThreadId,
+        request: u64,
+        done: GitDone,
+    },
+    /// Why the [`ClientMessage::GitAct`] numbered `request` failed, in words for the user, under `title`. What it did
+    /// before it failed, as a commit made before a push that failed, stays done.
+    GitFailed {
+        thread: ThreadId,
+        request: u64,
+        title: String,
         reason: String,
     },
     /// The whole of the content kept by the SHA-256 `sha256`, as a [`ClientMessage::Content`] asked, as text, each
@@ -642,6 +722,20 @@ pub enum ThreadEvent {
         text: String,
         tasks: Vec<u32>,
     },
+    /// The waiting message `message` steers the running turn: its agent was given it as part of that turn, and it
+    /// joins the conversation here, complete, as a [`ItemKind::UserMessage`] among the turn's items.
+    Steered {
+        message: ItemId,
+    },
+    /// The user put `text` in place of the text of the waiting message `item`.
+    WaitingEdited {
+        item: ItemId,
+        text: String,
+    },
+    /// The user took the waiting message `item` out of those that wait. It leaves no trace.
+    WaitingRemoved {
+        item: ItemId,
+    },
 }
 
 /// A task a thread's agent delegated to another thread, its child, as the delegating thread holds it.
@@ -768,7 +862,7 @@ pub struct Thread {
     pub delegated_from: Option<DelegatedFrom>,
 }
 
-/// What the user chose for a thread's agent to run on. A new thread runs on the provider's own model in
+/// What the user chose for a thread's agent to run on. A thread that holds none runs on the provider's own model in
 /// [`RuntimeMode::FullAccess`], not planning first.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Selection {
@@ -780,6 +874,10 @@ pub struct Selection {
     /// Whether the agent plans before it acts, whatever `mode` says, which then holds again once it no longer plans.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plan: bool,
+    /// The values chosen for the options the model's provider offers beside it, as the [`ModelOption`]s listed with
+    /// the model name them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub options: Options,
 }
 
 /// What the agent may do without asking the user, the same four for every provider, each of which its agent puts
@@ -818,8 +916,13 @@ pub struct Model {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ModelList {
-    /// In the order the provider gives them.
-    Listed { models: Vec<Model> },
+    /// In the order the provider gives them, with the options the provider offers beside each, by the model's id, for
+    /// each that has any.
+    Listed {
+        models: Vec<Model>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        options: BTreeMap<String, Vec<ModelOption>>,
+    },
     /// None can be listed now, for this reason, in words for the user.
     Unavailable { reason: String },
 }
@@ -1239,20 +1342,15 @@ impl Thread {
             }
             ThreadEvent::TurnStarted { message } => {
                 self.running_turn = Some(*message);
-                if let Some(position) = self.waiting.iter().position(|waiting| waiting.id == *message) {
-                    let WaitingMessage { id, text, send_id, attachments, .. } = self.waiting.remove(position);
-                    self.items.push(Item {
-                        id,
-                        kind: ItemKind::UserMessage,
-                        text,
-                        attachments,
-                        state: ItemState::Complete,
-                        request: None,
-                        questions: None,
-                        send_id,
-                    });
+                self.join(*message);
+            }
+            ThreadEvent::Steered { message } => self.join(*message),
+            ThreadEvent::WaitingEdited { item, text } => {
+                if let Some(waiting) = self.waiting.iter_mut().find(|waiting| waiting.id == *item) {
+                    waiting.text.clone_from(text);
                 }
             }
+            ThreadEvent::WaitingRemoved { item } => self.waiting.retain(|waiting| waiting.id != *item),
             ThreadEvent::Woke { item, text } => {
                 self.running_turn = Some(*item);
                 self.items.push(Item {
@@ -1373,6 +1471,28 @@ impl Thread {
                 }
             }
         }
+    }
+
+    /// Moves the waiting message `message`, if it waits, into the conversation, after every item so far.
+    fn join(&mut self, message: ItemId) {
+        let Some(position) = self.waiting.iter().position(|waiting| waiting.id == message) else { return };
+        let WaitingMessage { id, text, send_id, attachments, .. } = self.waiting.remove(position);
+        self.items.push(Item {
+            id,
+            kind: ItemKind::UserMessage,
+            text,
+            attachments,
+            state: ItemState::Complete,
+            request: None,
+            questions: None,
+            send_id,
+        });
+    }
+
+    /// Whether the user may change or remove the waiting message `message`, or send it into a running turn: it is
+    /// the user's, not the daemon's message telling the agent of ended tasks.
+    pub fn users_waiting(&self, message: ItemId) -> bool {
+        self.waiting.iter().any(|waiting| waiting.id == message) && self.woken_by(message).next().is_none()
     }
 
     fn task_mut(&mut self, id: u32) -> Option<&mut Task> {

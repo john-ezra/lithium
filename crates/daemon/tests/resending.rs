@@ -63,7 +63,14 @@ fn noting(given: &Given) -> Agents {
 }
 
 fn send(thread: ThreadId, text: &str, send_id: SendId) -> ClientMessage {
-    ClientMessage::Send { thread, text: text.to_owned(), send_id, selection: None, attachments: Vec::new() }
+    ClientMessage::Send {
+        steer: None,
+        attachments: Vec::new(),
+        thread,
+        text: text.to_owned(),
+        send_id,
+        selection: None,
+    }
 }
 
 fn start(folder: &str, send_id: SendId) -> ClientMessage {

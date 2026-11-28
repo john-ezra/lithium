@@ -18,6 +18,10 @@
 
 It adds one member of its own, `codex`, naming the version that printed the schema, and writes the result with each object's members in name order. Nothing it keeps is otherwise changed: the descriptions and titles are Codex's.
 
+## Added by hand
+
+The `turn/steer` branch of `ClientRequest` and the definition `v2/TurnSteerParams` it refers to were added by hand, in the shape and words of the neighbouring branches and of T3 Code's generated copy of Codex's schema (`packages/effect-codex-app-server/src/_generated/schema.gen.ts`), because the work that first sent `turn/steer` could not run `codex`. The next run of `bin/codex-schema`, which now keeps `turn/steer`, replaces them with what Codex prints, and `bin/codex-schema --check` says whether that differs.
+
 ## What was left out
 
 - Every definition of the bundle's 788 that the messages Null Code speaks do not refer to.

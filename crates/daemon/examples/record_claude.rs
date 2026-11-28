@@ -142,6 +142,7 @@ async fn talk(socket: &Path, folder: &str, prompt: &str, mut interrupt: Option<D
         match message {
             DaemonMessage::Opened { thread: opened } => {
                 let send = ClientMessage::Send {
+                    steer: None,
                     thread: opened.id,
                     text: prompt.to_owned(),
                     send_id: SendId::new().unwrap(),

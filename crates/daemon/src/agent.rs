@@ -172,6 +172,10 @@ pub enum FromUser {
     /// The user replied to the questions [`Turn::ask_questions`] asked as the item `questions`, one reply each, in
     /// their order, each fitting its question.
     Reply { questions: ItemId, replies: Vec<Reply> },
+    /// The user sends the waiting message of this id into the turn, to steer it. An agent that can give it to its
+    /// program as part of the running turn takes it with [`Turn::steer`]; one that cannot passes over this, and the
+    /// message waits for a turn of its own.
+    Steer(ItemId),
 }
 
 /// What opens a turn in the thread's record.
@@ -221,10 +225,7 @@ impl Turn {
         opening: &Opening,
     ) -> Option<(Self, oneshot::Receiver<()>)> {
         let (chose, attached) = match opening {
-            Opening::Message(message) => {
-                let attached = message.attachments.iter().filter_map(|attachment| Attached::of(&store, attachment));
-                (message.selection.clone(), attached.collect())
-            }
+            Opening::Message(message) => (message.selection.clone(), attached(&store, &message.attachments)),
             Opening::Woke(_) => (None, Vec::new()),
         };
         let (opening, from_user, interrupted) = record.begin_turn(opening)?;
@@ -305,6 +306,20 @@ impl Turn {
     pub fn ask_questions(&mut self, questions: Vec<Question>) -> OpenItem {
         self.record.take_up();
         OpenItem(self.record.ask_questions(questions))
+    }
+
+    /// Takes the waiting message `message`, which the user sends into this turn with [`FromUser::Steer`], and returns
+    /// it as it stands, edits and all, once the thread's file records that the message joins the conversation here,
+    /// as part of this turn. Only then may the agent give it to its program, and it never gives it again. `None` says
+    /// the message is not to be given: the user has removed it or interrupted the turn, or the file cannot be written.
+    pub fn steer(&mut self, message: ItemId) -> Option<WaitingMessage> {
+        self.record.steer(message)
+    }
+
+    /// The files the user attached to a message, `attachments`, as the agent is handed them, as a message sent into
+    /// the turn with [`Self::steer`] carries them.
+    pub fn attached(&self, attachments: &[Attachment]) -> Vec<Attached> {
+        attached(&self.store, attachments)
     }
 
     /// What the user chose for the agent to run on, for an agent that takes such a choice: what the message the turn
@@ -408,12 +423,17 @@ impl Turn {
     }
 }
 
+/// What each of `attachments` that is a file the user attached is handed to the agent as, with `store` keeping it.
+fn attached(store: &Store, attachments: &[Attachment]) -> Vec<Attached> {
+    attachments.iter().filter_map(|attachment| Attached::of(store, attachment)).collect()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::store::Origin;
     use crate::store::tests::TestDirectory;
-    use crate::thread::Thread;
+    use crate::thread::{Sent, Thread};
     use nullcode_protocol::SendId;
     use tokio::sync::broadcast;
     use tokio::time::{Duration, Instant};
@@ -440,7 +460,7 @@ pub(crate) mod tests {
         let sent = Instant::now();
         for batch in batches {
             for message in *batch {
-                thread.send((*message).to_owned(), SendId::new().unwrap(), None, Vec::new()).unwrap();
+                thread.send(Sent::typed((*message).to_owned())).unwrap();
             }
             for _ in *batch {
                 tokio::time::timeout(within, ended(&mut events)).await.ok()?;

@@ -115,7 +115,9 @@ fn agents(path: &SocketPath, piece: Duration) -> (Agents, Claude) {
     let bridge = Bridge::new(agents.tools(), BRIDGE.into(), path.0.clone()).unwrap();
     let claude = Claude::spawning(stand_in(STAND_IN, path), [path_variable()], None).offering(bridge);
     let registered = claude.clone();
-    let listed: nullcoded::Lister = Arc::new(|| Box::pin(std::future::ready(ModelList::Listed { models: Vec::new() })));
+    let listed: nullcoded::Lister = Arc::new(|| {
+        Box::pin(std::future::ready(ModelList::Listed { models: Vec::new(), options: Default::default() }))
+    });
     let agents = agents
         .register_choosing("claude", move |folder, kept| Box::new(registered.agent(folder, kept)), listed)
         .register("test", move |_, _| Box::new(TestAgent::new(piece)));
@@ -183,11 +185,12 @@ async fn send_on(client: &mut Client, thread: &Thread, text: &str, selection: Op
     let send_id = SendId::new().unwrap();
     client
         .send(ClientMessage::Send {
+            steer: None,
+            attachments: Vec::new(),
             thread: thread.id,
             text: text.to_owned(),
             send_id,
             selection,
-            attachments: Vec::new(),
         })
         .await;
 }
@@ -541,7 +544,15 @@ async fn a_message_to_a_finished_child_from_the_user_or_its_parent_is_a_new_task
 
     let mut user = Client::join(&path.0).await;
     let (text, send_id) = ("Say it again.".to_owned(), SendId::new().unwrap());
-    user.send(ClientMessage::Send { thread: child, text, send_id, selection: None, attachments: Vec::new() }).await;
+    user.send(ClientMessage::Send {
+        steer: None,
+        attachments: Vec::new(),
+        thread: child,
+        text,
+        send_id,
+        selection: None,
+    })
+    .await;
     client.follow_until(&mut thread, |thread| told(thread, 2).is_some()).await;
     send(&mut client, &thread, HOLD).await;
     client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
@@ -570,7 +581,8 @@ async fn a_child_asked_for_in_a_broader_mode_than_its_parents_is_refused() {
     let path = SocketPath::new();
     let _claude = start_daemon(&path);
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
-    let supervised = Selection { model: None, mode: RuntimeMode::ApprovalRequired, plan: false };
+    let supervised =
+        Selection { model: None, mode: RuntimeMode::ApprovalRequired, plan: false, ..Selection::default() };
     send_on(&mut client, &thread, HOLD, Some(supervised)).await;
     let mut bridge = Bridged::start(&server(&path).await);
     bridge.initialize().await;

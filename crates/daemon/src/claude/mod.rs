@@ -4,6 +4,7 @@
 
 mod attach;
 mod commands;
+mod options;
 mod translate;
 
 pub use translate::takes_up;
@@ -67,6 +68,10 @@ fn removal_denied(warning: &str) -> String {
 const MODEL_REFUSED: &str = "Claude Code would not change to the model chosen, so this message was not sent. Send it \
                              again to try once more, or choose another model.";
 
+/// Why a turn fails where Claude Code would not change to the effort or the fast mode chosen.
+const FLAGS_REFUSED: &str = "Claude Code would not change to the reasoning or the fast mode chosen, so this message was \
+                             not sent. Send it again to try once more, or choose otherwise.";
+
 /// Why a turn fails that would end what Claude runs in the background, by replacing its program to change its mode.
 const BACKGROUND_BLOCKS: &str = "Claude is still running background agents or commands, and this change of mode would \
                                  end them. Wait for them to finish, then send the message again.";
@@ -94,17 +99,31 @@ fn permission_mode(selection: &Selection) -> &'static str {
     }
 }
 
-/// What an adapter runs on: the model, by the name the SDK sets it by, or none for Claude Code's own, and the
-/// permission mode, which a query takes as it starts.
+/// What an adapter runs on: the model, by the name the SDK sets it by, or none for Claude Code's own; the permission
+/// mode, which a query takes as it starts; and the effort and fast mode, where they are chosen, or else Claude Code's
+/// own settings for them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct On {
     model: Option<String>,
     mode: &'static str,
+    effort: Option<String>,
+    fast: Option<bool>,
 }
 
 impl On {
     fn of(selection: Selection) -> Self {
-        Self { mode: permission_mode(&selection), model: selection.model.map(|model| model.id) }
+        let options::Compiled { model, effort, fast } = options::compile(selection.model.as_ref(), &selection.options);
+        Self { mode: permission_mode(&selection), model, effort, fast }
+    }
+
+    /// The flag settings that set Claude Code running to the effort and fast mode of this, as the SDK takes them, the
+    /// fast mode, where none is chosen, being left to Claude Code's own settings.
+    fn flags(&self) -> Value {
+        let mut flags = json!({"fastMode": self.fast});
+        if let Some(effort) = &self.effort {
+            flags["effortLevel"] = json!(effort);
+        }
+        flags
     }
 }
 
@@ -275,13 +294,12 @@ impl Claude {
                     return unlisted("Claude's adapter would not start to say which models Claude offers.");
                 };
                 let mut kept = Kept::new(adapter, On::default());
-                kept.adapter.send(&claude.agent(&here, None).options(&On { model: None, mode: "default" }, None));
-                let call = json!({"type": "supported_models", "fields": translate::MODEL_FIELDS});
+                let on = On { mode: "default", ..On::default() };
+                kept.adapter.send(&claude.agent(&here, None).options(&on, None));
+                let call = json!({"type": "supported_models", "fields": options::MODEL_FIELDS});
                 match kept.call(call).await {
-                    Some(Answered::With(listed)) => match translate::models(listed) {
-                        Some(models) => ModelList::Listed { models },
-                        None => unlisted("Claude did not say which models it offers."),
-                    },
+                    Some(Answered::With(listed)) => options::models(listed)
+                        .unwrap_or_else(|| unlisted("Claude did not say which models it offers.")),
                     Some(Answered::Refused) => unlisted("Claude did not say which models it offers."),
                     None => unlisted("Claude's adapter stopped before saying which models Claude offers."),
                 }
@@ -301,7 +319,7 @@ impl Claude {
                     return CommandList::Unavailable { reason: reason.to_owned() };
                 };
                 let mut kept = Kept::new(adapter, On::default());
-                kept.adapter.send(&claude.agent(&folder, None).options(&On { model: None, mode: "default" }, None));
+                kept.adapter.send(&claude.agent(&folder, None).options(&On { mode: "default", ..On::default() }, None));
                 let commands = kept.listed("supported_commands", &commands::COMMAND_FIELDS).await;
                 let skills = kept.listed("skills", &commands::SKILL_FIELDS).await;
                 commands::listed(commands, skills)
@@ -396,9 +414,11 @@ impl Kept {
     }
 
     /// Whether it may run a turn on `on`: a permission mode is taken only as a query starts, so it must have started in
-    /// the mode, and not have gone into plan mode by itself since, as Claude does where its leaving plan is denied.
+    /// the mode, and not have gone into plan mode by itself since, as Claude does where its leaving plan is denied; and
+    /// an effort, once set, is cleared, for Claude Code to go back to its own settings, only by a new query.
     fn runs(&self, on: &On) -> bool {
-        self.on.mode == on.mode && (self.said.as_deref() != Some(PLAN) || on.mode == PLAN)
+        let clears_effort = self.on.effort.is_some() && on.effort.is_none();
+        self.on.mode == on.mode && (self.said.as_deref() != Some(PLAN) || on.mode == PLAN) && !clears_effort
     }
 
     /// The permission mode Claude Code runs in, as it last said, or else as it was started in.
@@ -417,6 +437,23 @@ impl Kept {
             Some(Answered::Refused) => return Some(false),
             None => {
                 eprintln!("nullcoded: let go of Claude's adapter, which did not answer a change of model");
+                return None;
+            }
+        }
+        Some(true)
+    }
+
+    /// Sets the effort and fast mode Claude runs with to those of `on`, unless it runs with them, as [`Self::set_model`]
+    /// says.
+    async fn set_flags(&mut self, on: &On) -> Option<bool> {
+        if (&self.on.effort, self.on.fast) == (&on.effort, on.fast) {
+            return Some(true);
+        }
+        match self.call(json!({"type": "apply_flag_settings", "settings": on.flags(), "fields": []})).await {
+            Some(Answered::With(_)) => (self.on.effort, self.on.fast) = (on.effort.clone(), on.fast),
+            Some(Answered::Refused) => return Some(false),
+            None => {
+                eprintln!("nullcoded: let go of Claude's adapter, which did not answer a change of its settings");
                 return None;
             }
         }
@@ -522,6 +559,9 @@ impl Kept {
                             };
                             allowing(id, translate::replied(input, &replies))
                         }
+                        // Not yet sent into Claude's turn, which T3 Code does by a priority in Claude Code's queue
+                        // that this daemon does not yet follow, so the message waits for a turn of its own.
+                        FromUser::Steer(_) => continue,
                     };
                     self.adapter.send(&line);
                     continue;
@@ -595,6 +635,12 @@ impl ClaudeAgent {
         if let Some(model) = &on.model {
             options["model"] = json!(model);
         }
+        if let Some(effort) = &on.effort {
+            options["effort"] = json!(effort);
+        }
+        if let Some(fast) = on.fast {
+            options["settings"] = json!({"fastMode": fast});
+        }
         let program = match &self.claude.program {
             Program::Given(program) => program.clone(),
             Program::OnPath => find_program("claude"),
@@ -644,7 +690,8 @@ impl ClaudeAgent {
                 return Err(TurnFailed(BACKGROUND_BLOCKS.to_owned()));
             }
             if kept.runs(&on)
-                && let Some(set) = kept.set_model(&on.model).await
+                && let Some(model) = kept.set_model(&on.model).await
+                && let Some(flags) = kept.set_flags(&on).await
             {
                 let content = kept.content(prompt).await;
                 let content = match attach::content(content, turn.attachments(), &mut self.sent).await {
@@ -655,9 +702,10 @@ impl ClaudeAgent {
                     }
                 };
                 let message = message(content);
-                let handing = match set {
-                    true => turn.handing_over(),
-                    false => Err(TurnFailed(MODEL_REFUSED.to_owned())),
+                let handing = match (model, flags) {
+                    (true, true) => turn.handing_over(),
+                    (false, _) => Err(TurnFailed(MODEL_REFUSED.to_owned())),
+                    (true, false) => Err(TurnFailed(FLAGS_REFUSED.to_owned())),
                 };
                 if let Err(failed) = handing {
                     self.kept = Some(kept);

@@ -2,15 +2,18 @@ use crate::account::Account;
 use crate::agent::{Agent, Commander, Constructor, Lister};
 use crate::files;
 use crate::git::{Git, Made};
+use crate::git_actions::Acting;
 use crate::head::Heads;
 use crate::machines::Machines;
+use crate::remembered::Remembering;
 use crate::store::{Origin, Store, StoredThread, Worktree};
 use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
 use crate::tools::Tools;
 use nullcode_protocol::{
-    CommandList, ContentHash, DelegatedFrom, Diff, FileEntry, ItemId, Model, ModelList, NewWorktree, Removable, SendId,
-    Task, TerminalId, TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
+    CommandList, ContentHash, DelegatedFrom, Diff, FileEntry, GitStatus, ItemId, Model, ModelList, ModelOption,
+    NewWorktree, Remembered, Removable, Selection, SendId, Task, TerminalId, TerminalSize, ThreadEvent, ThreadId,
+    ThreadSummary,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -102,10 +105,14 @@ pub(crate) struct Daemon {
     list: Listing,
     /// The account each agent's threads run under, by the agent's name, once a thread of it has started.
     accounts: Accounts,
-    /// The models each agent offers, by the agent's name, once its provider has listed them: one list for the agent,
-    /// held while the daemon runs.
-    models: Arc<Mutex<HashMap<String, Vec<Model>>>>,
+    /// The models each agent offers, by the agent's name, once its provider has listed them, with the options offered
+    /// beside each: one list for the agent, held while the daemon runs.
+    models: Arc<Mutex<HashMap<String, Listed>>>,
+    remembering: Remembering,
 }
+
+/// The models an agent's provider listed, with the options it offers beside each, by the model's id.
+type Listed = (Vec<Model>, BTreeMap<String, Vec<ModelOption>>);
 
 /// Why no models are listed for an agent that takes no choice of what it runs on.
 const NOT_CHOSEN: &str = "Null Code cannot change the model or the permission mode of this agent yet.";
@@ -238,6 +245,7 @@ impl Daemon {
         Ok(Self {
             agents,
             machines: Arc::new(Machines::new(store.machines().to_owned())),
+            remembering: Remembering::open(store.remembered().to_owned()),
             store,
             git,
             terminals,
@@ -440,6 +448,29 @@ impl Daemon {
         Some(async move { git.diff(Path::new(&folder), started_at.as_deref()).await })
     }
 
+    /// What reads where the folder of the thread `id` stands for its Git actions, if there is such a thread. The error
+    /// says, for the user, why Git cannot say.
+    pub(crate) fn git_status(
+        &self,
+        id: ThreadId,
+    ) -> Option<impl Future<Output = Result<GitStatus, String>> + Send + 'static> {
+        let folder = self.lock().get(&id)?.thread.folder();
+        let git = self.git.clone();
+        Some(async move { git.action_status(Path::new(&folder)).await })
+    }
+
+    /// What a Git action of the thread `id` is carried out with, if there is such a thread.
+    pub(crate) fn acting(&self, id: ThreadId) -> Option<Acting> {
+        let threads = self.lock();
+        let served = threads.get(&id)?;
+        Some(Acting {
+            git: self.git.clone(),
+            thread: served.thread.clone(),
+            heads: served.head.clone(),
+            models: Box::pin(self.models("codex".to_owned())),
+        })
+    }
+
     /// What reads the whole of the content kept by `hash`, as text. The error says, for the user, why it cannot be
     /// read.
     pub(crate) fn content(&self, hash: ContentHash) -> impl Future<Output = Result<String, String>> + Send + 'static {
@@ -462,12 +493,12 @@ impl Daemon {
         let models = Arc::clone(&self.models);
         async move {
             let Some(lister) = lister else { return ModelList::Unavailable { reason: NOT_CHOSEN.to_owned() } };
-            if let Some(models) = held {
-                return ModelList::Listed { models };
+            if let Some((models, options)) = held {
+                return ModelList::Listed { models, options };
             }
             let listed = lister().await;
-            if let ModelList::Listed { models: listed } = &listed {
-                models.lock().expect("the models are consistent").insert(agent, listed.clone());
+            if let ModelList::Listed { models: listed, options } = &listed {
+                models.lock().expect("the models are consistent").insert(agent, (listed.clone(), options.clone()));
             }
             listed
         }
@@ -610,7 +641,21 @@ impl Daemon {
 
     /// The models the agent named `agent` offers, if its provider has listed them while the daemon runs.
     pub(crate) fn held_models(&self, agent: &str) -> Option<Vec<Model>> {
-        self.models.lock().expect("the models are consistent").get(agent).cloned()
+        self.models.lock().expect("the models are consistent").get(agent).map(|(models, _)| models.clone())
+    }
+
+    /// What the daemon remembers of the user's choices on each agent, by the agent's name.
+    pub(crate) fn remembered(&self) -> BTreeMap<String, Remembered> {
+        self.remembering.all()
+    }
+
+    /// Takes `selection` as what the user last sent on the agent named `agent`, which new threads of the agent start
+    /// on, and tells the list if that changes what is remembered.
+    pub(crate) fn remember(&self, agent: &str, selection: &Selection) {
+        if let Some(remembered) = self.remembering.take(agent, selection) {
+            // Fails only where no one follows the list.
+            let _ = self.list.send(ListChange::Remembered(agent.to_owned(), remembered));
+        }
     }
 
     /// The model the agent named `agent` names `id`, as its provider listed it, or by its id alone.
@@ -681,6 +726,7 @@ mod tests {
     use crate::agent::{Start, Turn, TurnFuture};
     use crate::store::tests::TestDirectory;
     use crate::test_agent::TestAgent;
+    use crate::thread::Sent;
     use nullcode_protocol::{Attachment, ItemId, ItemKind, ThreadEvent, ThreadState};
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -781,7 +827,7 @@ mod tests {
                     })
                     .collect();
                 listing.wait();
-                thread.send(format!("message {turn}"), SendId::new().unwrap(), None, Vec::new()).unwrap();
+                thread.send(Sent::typed(format!("message {turn}"))).unwrap();
                 let ended = Instant::now() + Duration::from_secs(10);
                 while thread.hold_summary().unwrap().summary().state != ThreadState::Idle {
                     assert!(Instant::now() < ended, "turn {turn} did not end within ten seconds");
@@ -834,7 +880,7 @@ mod tests {
                     })
                     .collect();
                 listing.wait();
-                thread.send(title.clone(), SendId::new().unwrap(), None, Vec::new()).unwrap();
+                thread.send(Sent::typed(title.clone())).unwrap();
                 let ended = Instant::now() + Duration::from_secs(10);
                 while thread.hold_summary().unwrap().summary().state != ThreadState::Idle {
                     assert!(Instant::now() < ended, "round {round}: the turn did not end within ten seconds");
