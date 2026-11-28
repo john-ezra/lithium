@@ -353,30 +353,6 @@ async fn a_partial_clone_whose_diff_fails_for_another_reason_says_what_git_said(
     assert!(reason.ends_with(PARTIAL), "{reason}");
 }
 
-/// The change of a file that would be longer than the daemon sends of one, 256 KiB, as sent, is not shown, though the
-/// file is shorter than that: each line added gains a `+`, and each byte that is not UTF-8 is sent as three.
-#[tokio::test]
-async fn the_change_of_a_file_too_long_to_send_is_not_shown_though_the_file_is_short() {
-    let path = SocketPath::new();
-    start_daemon(&path, agents());
-    let project = repository(&path, "project");
-    let mut client = Client::join(&path.0).await;
-    let thread = start(&mut client, &project, None).await;
-    let unreadable = [[0xff; 50].as_slice(), b"\n"].concat().repeat(2000);
-    std::fs::write(project.join("README.md"), &unreadable).unwrap();
-    std::fs::write(project.join("lines.txt"), "x\n".repeat(100_000)).unwrap();
-    assert!(unreadable.len() < 256 * 1024 && 2 * 100_000 < 256 * 1024);
-
-    let diff = diff(&mut client, thread.id).await.unwrap();
-
-    let expected = [
-        file("README.md", Change::Modified, Some((2000, 1)), Contents::TooLarge),
-        file("lines.txt", Change::Untracked, Some((100_000, 0)), Contents::TooLarge),
-    ];
-    assert_eq!(diff.files, expected);
-    assert_eq!(diff.cut, []);
-}
-
 /// Each file Git does not track that is binary is read only as far as tells it is, and that is counted in what the
 /// daemon reads of a diff, 4 MiB, past which no more is read.
 #[tokio::test]
