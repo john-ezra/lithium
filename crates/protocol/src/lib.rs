@@ -112,7 +112,7 @@ pub mod tools;
 pub use attachment::{Attachment, ContentHash};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 pub use frame::{DecodeError, decode, encode};
-pub use local::{LONGEST_SOCKET_PATH, LocalUser, local_socket_path, temporary_path_for_sockets};
+pub use local::{LONGEST_SOCKET_PATH, LocalUser, local_socket_path, state_directory, temporary_path_for_sockets};
 pub use log::log_panics_by_place_only;
 pub use send_id::SendId;
 pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalSize};
@@ -409,6 +409,9 @@ pub struct Uncommitted {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadSummary {
     pub id: ThreadId,
+    /// As [`Thread::started_by`] gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<SendId>,
     pub agent: String,
     pub folder: String,
     /// What the thread is about, as [`Thread::title`] gives it.
@@ -1303,6 +1306,7 @@ impl Thread {
     pub fn summary(&self) -> ThreadSummary {
         ThreadSummary {
             id: self.id,
+            started_by: self.started_by,
             agent: self.agent.clone(),
             folder: self.folder.clone(),
             title: self.title().into_owned(),

@@ -16,6 +16,7 @@ use crate::catch_up::same;
 use crate::changes::{Asked, Changes};
 use crate::chooser::{self, Chooser, Chose};
 use crate::conversation::{self, Conversation, Delegated, Key, Scrolled};
+use crate::drafts::Drafts;
 use crate::fit::{
     columns, cut_end, cut_start, fitted, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
 };
@@ -59,6 +60,7 @@ pub fn build(
     start: Start,
     home: Option<String>,
     machine: Option<String>,
+    kept: Drafts,
     now: impl Fn() -> u64 + 'static,
     send: impl FnMut(ClientMessage) -> bool + 'static,
 ) {
@@ -119,7 +121,11 @@ pub fn build(
         Start::New { agent, folder } => Shown::New(New::typing(agent, folder)),
     };
     if let Shown::Thread(conversation) = &shown {
-        body.add(&conversation.borrow().view);
+        let conversation = conversation.borrow();
+        body.add(&conversation.view);
+        if let Some(started_by) = conversation.thread().started_by {
+            message.set_text(kept.read(started_by));
+        }
     }
     let screen = Rc::new(RefCell::new(Screen {
         shown,
@@ -131,6 +137,7 @@ pub fn build(
         wanted: None,
         recalled: None,
         drafts: HashMap::new(),
+        kept_drafts: kept,
         chosen: HashMap::new(),
         notes: Vec::new(),
         kept: Vec::new(),
@@ -229,6 +236,10 @@ pub fn build(
                 DaemonMessage::Deleted { thread, not_removed } => {
                     match screen.opening.pop_front() {
                         Some(Opening::Delete(asked)) if asked == *thread => {
+                            if let Some(started_by) = screen.list.summary(asked).and_then(|summary| summary.started_by)
+                            {
+                                screen.kept_drafts.forget(started_by);
+                            }
                             screen.list.deleted(app, asked, not_removed.as_deref());
                         }
                         Some(Opening::Delete(asked)) => screen.list.not_deleted(asked),
@@ -502,6 +513,8 @@ struct Screen {
     recalled: Option<(ThreadId, recall::Position)>,
     /// What was typed in the message box of each thread followed and not shown, and not sent.
     drafts: HashMap<ThreadId, Draft>,
+    /// What was typed for each thread and not sent, as this machine keeps it across restarts.
+    kept_drafts: Drafts,
     /// What the user chose in the chooser for each thread to run on, which each message sent from the thread's page
     /// carries until the daemon takes one that carried it. A message sent with none runs on what the thread holds.
     chosen: HashMap<ThreadId, Selection>,
@@ -677,6 +690,10 @@ impl Screen {
         if key.kind == KeyEventKind::Release {
             return false;
         }
+        // The app's own key that ends it.
+        if key.matches("ctrl+c") {
+            self.kept_drafts.flush();
+        }
         if let Some(over) = self.over {
             return match over {
                 // The app's own keys, such as ctrl+c, still reach it.
@@ -799,7 +816,11 @@ impl Screen {
     /// among them.
     fn refresh(&self, app: &App) {
         if let Shown::Thread(conversation) = &self.shown {
-            conversation.borrow_mut().set_typed(app, self.message.text());
+            let typed = self.message.text();
+            if let Some(started_by) = conversation.borrow().thread().started_by {
+                self.kept_drafts.keep(app, started_by, &typed);
+            }
+            conversation.borrow_mut().set_typed(app, typed);
         }
         let width = usize::from(app.size().0);
         let (title, folder, branch, agent, state, (running, delegates), (scrolls, away)) = match &self.shown {
@@ -1068,8 +1089,11 @@ impl Screen {
         self.body.clear();
         let draft = match &shown {
             Shown::Thread(conversation) => {
-                self.body.add(&conversation.borrow().view);
-                self.drafts.remove(&conversation.borrow().thread().id)
+                let conversation = conversation.borrow();
+                self.body.add(&conversation.view);
+                let thread = conversation.thread();
+                let kept = |started_by| Draft { text: self.kept_drafts.read(started_by), notes: Vec::new() };
+                self.drafts.remove(&thread.id).or_else(|| thread.started_by.map(kept))
             }
             Shown::New(_) => {
                 self.choice.reset();
@@ -1079,6 +1103,9 @@ impl Screen {
         match self.replace_shown(app, shown) {
             Shown::Thread(left) => {
                 let left = left.borrow().thread().clone();
+                if let Some(started_by) = left.started_by {
+                    self.kept_drafts.keep_now(started_by, &typed.text);
+                }
                 if !typed.text.is_empty() || !typed.notes.is_empty() {
                     self.drafts.insert(left.id, typed);
                 }
@@ -1599,6 +1626,9 @@ impl Screen {
     /// Lets go of the thread `id`, which has been deleted, as of any thread the daemon no longer has, once the
     /// connection no longer follows it.
     fn gone(&mut self, app: &App, id: ThreadId) {
+        if let Some(started_by) = self.held(id).and_then(|thread| thread.started_by) {
+            self.kept_drafts.forget(started_by);
+        }
         self.following.remove(&id);
         self.let_go(app, id, DELETED.to_owned());
         self.list_changed(app);
@@ -1689,7 +1719,12 @@ impl Screen {
     fn put_in_box(&mut self, id: Option<ThreadId>, texts: Vec<String>) {
         let text = above(texts, &self.box_text(id));
         match id {
-            Some(id) if self.shown_id() != Some(id) => self.drafts.entry(id).or_default().text = text,
+            Some(id) if self.shown_id() != Some(id) => {
+                if let Some(started_by) = self.followed.get(&id).and_then(|thread| thread.started_by) {
+                    self.kept_drafts.keep_now(started_by, &text);
+                }
+                self.drafts.entry(id).or_default().text = text;
+            }
             _ => drop(self.message.set_text(text)),
         }
     }
@@ -1861,6 +1896,27 @@ mod tests {
 
         assert_eq!(unnamed(&sent.borrow()), [message(THREAD, "What is two plus two?")]);
         assert!(!app.render().text().contains("What is two plus two?"));
+    }
+
+    /// What was typed for a thread and not sent is in its box when the interface starts again, kept on quitting
+    /// though typing had not paused; once sent, it is not.
+    #[test]
+    fn a_threads_draft_is_in_its_box_after_the_interface_quits_and_starts_again_until_it_is_sent() {
+        let directory = TestDirectory::new("drafts");
+        let open = || starting_with(80, 20, Start::Thread(Box::new(earlier())), Drafts::in_state(&directory.0));
+        let typed = |app: &TestApp| settled(app).lines().any(|line| line.contains("│ Half a thought"));
+        let (first, _) = open();
+        first.type_text("Half a thought");
+        first.press("ctrl+c");
+
+        let (again, sent) = open();
+        let kept = typed(&again);
+        again.press("enter");
+        again.press("ctrl+c");
+
+        assert!(kept, "the draft is not in the box:\n{}", settled(&again));
+        assert_eq!(unnamed(&sent.borrow()), [message(THREAD, "Half a thought")]);
+        assert!(!typed(&open().0), "the draft sent is back in the box");
     }
 
     /// Up puts the prompts the user sent back in the box, newest first, and Down goes forward again, past the newest

@@ -966,6 +966,7 @@ fn folder_beside(path: &SocketPath, name: &str) -> String {
 fn summary(thread: &Thread, title: &str, state: ThreadState) -> ThreadSummary {
     ThreadSummary {
         id: thread.id,
+        started_by: thread.started_by,
         agent: thread.agent.clone(),
         folder: thread.folder.clone(),
         title: title.to_owned(),
