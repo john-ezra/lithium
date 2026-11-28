@@ -1053,6 +1053,10 @@ pub struct Settings {
     /// The permission mode, which says what the agent may do without asking, in words for the user, such as
     /// `default` or `accept edits`.
     pub mode: Option<Setting>,
+    /// The one of the [`RuntimeMode`]s that `mode` is, where it is one and the agent can tell, as where the program
+    /// has moved its session into another mode by itself. It goes with `mode`, and is not there without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_mode: Option<RuntimeMode>,
 }
 
 /// [`Settings`] as a line gives them, before each is known to say anything.
@@ -1060,11 +1064,15 @@ pub struct Settings {
 struct SettingsSaid {
     model: Option<String>,
     mode: Option<String>,
+    #[serde(default)]
+    runtime_mode: Option<RuntimeMode>,
 }
 
 impl From<SettingsSaid> for Settings {
-    fn from(SettingsSaid { model, mode }: SettingsSaid) -> Self {
-        Self { model: model.and_then(Setting::new), mode: mode.and_then(Setting::new) }
+    fn from(SettingsSaid { model, mode, runtime_mode }: SettingsSaid) -> Self {
+        let mode = mode.and_then(Setting::new);
+        let runtime_mode = runtime_mode.filter(|_| mode.is_some());
+        Self { model: model.and_then(Setting::new), mode, runtime_mode }
     }
 }
 
@@ -1445,7 +1453,14 @@ impl Thread {
             ThreadEvent::Terminal { running } => self.terminal = *running,
             ThreadEvent::SettingsChanged { settings } => self.settings = settings.clone(),
             ThreadEvent::LimitsChanged { limits } => self.limits = limits.clone(),
-            ThreadEvent::Selected { selection } => self.selection = Some(selection.clone()),
+            ThreadEvent::Selected { selection } => {
+                // What the program said of its mode was of the one the thread ran in before, until it says again.
+                let held = self.selection.as_ref();
+                if held.is_none_or(|held| (held.mode, held.plan) != (selection.mode, selection.plan)) {
+                    (self.settings.mode, self.settings.runtime_mode) = (None, None);
+                }
+                self.selection = Some(selection.clone());
+            }
             ThreadEvent::TaskStarted { task } => self.tasks.push(Task::clone(task)),
             ThreadEvent::TaskEnded { task, status, result } => {
                 if let Some(task) = self.task_mut(*task) {

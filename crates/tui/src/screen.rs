@@ -1252,7 +1252,17 @@ impl Screen {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
                 let (model, mode) = match self.selection() {
-                    Some(selection) => chosen(selection, thread.settings.model.as_deref()),
+                    Some(mut selection) => {
+                        // A message sent in the mode the thread runs in goes to the program's session as it is, which
+                        // the program may have moved into another mode by itself.
+                        let held = thread.selection.as_ref().map(|held| (held.mode, held.plan));
+                        if let Some(mode) = thread.settings.runtime_mode
+                            && held == Some((selection.mode, selection.plan))
+                        {
+                            (selection.mode, selection.plan) = (mode, false);
+                        }
+                        chosen(selection, thread.settings.model.as_deref())
+                    }
                     None => {
                         let (model, mode) = (thread.settings.model.as_deref(), thread.settings.mode.as_deref());
                         (shown(model).unwrap_or_default(), shown(mode).unwrap_or_default())
@@ -4122,7 +4132,7 @@ mod tests {
     }
 
     fn claude_settings() -> Settings {
-        Settings { model: Setting::new("claude-fable-5-2"), mode: Setting::new("accept edits") }
+        Settings { model: Setting::new("claude-fable-5-2"), mode: Setting::new("accept edits"), runtime_mode: None }
     }
 
     const WEEK: u32 = 7 * 24 * 60;
@@ -4175,6 +4185,40 @@ mod tests {
         assert_eq!(shown, expected);
         let narrowest = session_rows(&thread, &[7]).remove(0);
         assert!(narrowest.starts_with('┃'), "a row with no room for the least of it: {narrowest:?}");
+    }
+
+    /// Where the program moves its session into another mode by itself, as Claude does on a request allowed for the
+    /// session, the row says the mode the next message would run in, which is the session's; one sent in another mode
+    /// opens another session, so the row says that mode once a message waits to run in it.
+    #[test]
+    fn the_row_says_the_mode_the_session_moved_itself_into_until_a_message_waits_in_another() {
+        let said = |words: &str, mode: RuntimeMode| Settings {
+            model: Setting::new("claude-fable-5-2"),
+            mode: Setting::new(words),
+            runtime_mode: Some(mode),
+        };
+        let supervised = Selection { mode: RuntimeMode::ApprovalRequired, ..Selection::default() };
+        let thread = in_session(said("default", RuntimeMode::ApprovalRequired), Limits::NotYetKnown);
+        let (app, _) = showing(100, 20, Thread { selection: Some(supervised), ..thread });
+        let before = rows(&settled(&app))[1].clone();
+
+        let moved = said("accept edits", RuntimeMode::AutoAcceptEdits);
+        app.proxy().send(event(ThreadEvent::SettingsChanged { settings: moved })).unwrap();
+        let moved = rows(&settled(&app))[1].clone();
+        let full_access = Selection { mode: RuntimeMode::FullAccess, ..Selection::default() };
+        let waiting = ThreadEvent::MessageWaiting {
+            item: ItemId(1),
+            text: "Then run the tests".to_owned(),
+            send_id: None,
+            selection: Some(full_access),
+            attachments: Vec::new(),
+        };
+        app.proxy().send(event(waiting)).unwrap();
+        let chosen = rows(&settled(&app))[1].clone();
+
+        assert!(before.contains("Supervised"), "{before}");
+        assert!(moved.contains("Auto-accept edits") && !moved.contains("Supervised"), "{moved}");
+        assert!(chosen.contains("Full access"), "{chosen}");
     }
 
     /// A limit says how old it is once that matters, and when its window resets, as time passes; once a window has

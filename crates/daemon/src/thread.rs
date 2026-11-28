@@ -879,10 +879,11 @@ impl Record {
     pub(crate) fn settle(&self, said: Settings) {
         let mut state = self.lock();
         let held = &state.thread.settings;
-        let settings = Settings {
-            model: said.model.or_else(|| held.model.clone()),
-            mode: said.mode.or_else(|| held.mode.clone()),
+        let (mode, runtime_mode) = match said.mode {
+            Some(mode) => (Some(mode), said.runtime_mode),
+            None => (held.mode.clone(), held.runtime_mode),
         };
+        let settings = Settings { model: said.model.or_else(|| held.model.clone()), mode, runtime_mode };
         if settings != *held {
             Self::publish_locked(&mut state, ThreadEvent::SettingsChanged { settings });
         }
@@ -2296,7 +2297,7 @@ mod tests {
     }
 
     fn settings(model: &str, mode: &str) -> Settings {
-        Settings { model: Setting::new(model), mode: Setting::new(mode) }
+        Settings { model: Setting::new(model), mode: Setting::new(mode), runtime_mode: None }
     }
 
     fn window(minutes: u32) -> Window {
@@ -2318,7 +2319,7 @@ mod tests {
         let said = vec![
             (settings("model one", "default"), Vec::new()),
             (settings("model one", "default"), Vec::new()),
-            (Settings { model: None, mode: Setting::new("plan") }, Vec::new()),
+            (Settings { mode: Setting::new("plan"), ..Settings::default() }, Vec::new()),
             (Settings::default(), Vec::new()),
         ];
         let thread = saying(&store, &Account::new(false), said);
