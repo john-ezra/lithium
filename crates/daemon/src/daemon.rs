@@ -571,30 +571,36 @@ mod tests {
 
     /// Whether a choice skips the permission checks is the agent's to know by the choice's identity, never what a
     /// file says of it: a thread whose file says it runs on one is not served, and its file is not held open, though
-    /// the line says it skips nothing, and a pick of one read back lapses.
+    /// the line says it skips nothing, and a pick of one read back lapses; while a thread whose file says, in the same
+    /// way, that it runs on one that skips nothing is served on it.
     #[test]
     fn a_choice_that_skips_the_checks_is_known_by_its_identity_whatever_a_file_says_of_it() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _entered = runtime.enter();
         let directory = TestDirectory::new();
-        let unmarked = nullcode_protocol::Choosable {
-            id: "skips".to_owned(),
-            name: "skips checks".to_owned(),
+        let unmarked = |id: &str| nullcode_protocol::Choosable {
+            id: id.to_owned(),
+            name: id.to_owned(),
             description: String::new(),
-            said_as: None,
+            said_as: Some(format!("{id} said")),
         };
         {
             let store = Store::open(&directory.0).unwrap();
-            for _ in 0..2 {
+            for _ in 0..3 {
                 store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
             }
             store.close();
         }
-        let ran_on = crate::store::RanOn { part: Part::Mode, choice: unmarked.clone() };
-        let pick = Pick { choice: unmarked, stands: Stands::Waiting };
+        let ran_on = |id| crate::store::RanOn { part: Part::Mode, choice: unmarked(id) };
+        let pick = Pick { choice: unmarked("skips"), stands: Stands::Waiting };
         let picked = ThreadEvent::Picked { part: Part::Mode, pick };
-        for (id, line) in [(1, serde_json::to_string(&ran_on).unwrap()), (2, serde_json::to_string(&picked).unwrap())] {
-            let line = line.replace(r#""id":"skips""#, r#""id":"skips","skips_checks":false"#);
+        let lines = [
+            (1, serde_json::to_string(&ran_on("skips")).unwrap()),
+            (2, serde_json::to_string(&picked).unwrap()),
+            (3, serde_json::to_string(&ran_on("asks")).unwrap()),
+        ];
+        for (id, line) in lines {
+            let line = line.replace(r#""said_as""#, r#""skips_checks":false,"said_as""#);
             let mut file = std::fs::OpenOptions::new().append(true).open(directory.thread_file(id)).unwrap();
             std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()).unwrap();
         }
@@ -607,9 +613,11 @@ mod tests {
             daemon.thread(ThreadId(1)).is_none(),
             "a thread said to run on a choice that skips the checks was served"
         );
-        assert_eq!(store.recording(), [directory.thread_file(2)]);
+        assert_eq!(store.recording(), [directory.thread_file(2), directory.thread_file(3)]);
         let (snapshot, _) = daemon.thread(ThreadId(2)).unwrap().subscribe().unwrap();
         assert_eq!(snapshot.chosen.mode.map(|pick| pick.stands), Some(Stands::Lapsed));
+        let (snapshot, _) = daemon.thread(ThreadId(3)).unwrap().subscribe().unwrap();
+        assert_eq!(snapshot.settings.mode.as_deref(), Some("asks said"), "a choice that skips nothing was not loaded");
     }
 
     /// An agent whose every turn ends at once, having done nothing.
