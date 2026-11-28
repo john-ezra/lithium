@@ -279,10 +279,8 @@ impl Claude {
                 kept.adapter.send(&claude.agent(&here, None).options(&on, None));
                 let call = json!({"type": "supported_models", "fields": options::MODEL_FIELDS});
                 match kept.call(call).await {
-                    Some(Answered::With(listed)) => match options::models(listed) {
-                        Some((models, options)) => ModelList::Listed { models, options },
-                        None => unlisted("Claude did not say which models it offers."),
-                    },
+                    Some(Answered::With(listed)) => options::models(listed)
+                        .unwrap_or_else(|| unlisted("Claude did not say which models it offers.")),
                     Some(Answered::Refused) => unlisted("Claude did not say which models it offers."),
                     None => unlisted("Claude's adapter stopped before saying which models Claude offers."),
                 }

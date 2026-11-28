@@ -2,7 +2,7 @@
 //! them: how hard the model reasons, whether it answers in fast mode, and, for a model Claude Code lists both with and
 //! without its larger context window, which window it runs with.
 
-use nullcode_protocol::{Model, ModelOption, OptionValue, Options};
+use nullcode_protocol::{Model, ModelList, ModelOption, OptionValue, Options};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -66,7 +66,7 @@ fn effort_label(effort: &str) -> &str {
 /// One with no such name is passed over, and so is Claude Code's `default`, which names no model but whichever Claude
 /// Code runs on unless told otherwise. A model listed again with its larger context window is that model with the
 /// window to choose.
-pub fn models(listed: serde_json::Value) -> Option<(Vec<Model>, BTreeMap<String, Vec<ModelOption>>)> {
+pub fn models(listed: serde_json::Value) -> Option<ModelList> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Listed {
@@ -117,5 +117,5 @@ pub fn models(listed: serde_json::Value) -> Option<(Vec<Model>, BTreeMap<String,
         let description = model.description.clone().unwrap_or_default();
         models.push(Model { name: name.unwrap_or_else(|| id.clone()), description, id });
     }
-    Some((models, options))
+    Some(ModelList::Listed { models, options })
 }
