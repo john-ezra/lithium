@@ -18,7 +18,7 @@ use crate::agents::{self, Agent, Agents};
 use crate::attach::{self, Pasted};
 use crate::catch_up::same;
 use crate::changes::{Asked, Changes};
-use crate::chooser::{self, Chooser, Chose};
+use crate::chooser::{self, Chooser, Choosing, Chose};
 use crate::conversation::{self, Conversation, Delegated, Editing, Key, Scrolled};
 use crate::drafts::Drafts;
 use crate::find::{self, FindLine};
@@ -37,8 +37,8 @@ use crate::search::{self, Search};
 use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
 use nullcode_protocol::{
-    Answer, ClientMessage, ContentHash, DaemonMessage, ItemId, NewWorktree, Organize, Project, ProjectId, Remembered,
-    Reply, RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadState, Upload,
+    Answer, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, ItemId, NewWorktree, Organize, Project,
+    ProjectId, Remembered, Reply, RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadState, Upload,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
@@ -55,10 +55,11 @@ use std::time::Duration;
 pub enum Start {
     /// A thread the daemon has, which the connection follows.
     Thread(Box<Thread>),
-    /// A thread to start on `agent`, or on the daemon's first agent, in `folder` once its first message is sent.
+    /// A thread to start in `folder` once its first message is sent, on `agent` if it is named, and else on the agent
+    /// a new thread there starts on.
     New { agent: Option<String>, folder: String },
     /// The list, with no page behind it to go back to, for the user to add a project or choose one, a new thread in
-    /// which starts on `agent`, or on the daemon's first agent.
+    /// which starts on `agent` if it is named.
     Projects { agent: Option<String> },
 }
 
@@ -153,8 +154,8 @@ pub fn build(
             following.insert(thread.id);
             Shown::Thread(Conversation::new(app, *thread, true))
         }
-        Start::New { agent, folder } => Shown::New(New::typing(agent, folder)),
-        Start::Projects { agent } => Shown::New(New::typing(agent, String::new())),
+        Start::New { agent, folder } => Shown::New(New::named(agent, folder)),
+        Start::Projects { agent } => Shown::New(New::named(agent, String::new())),
     };
     if let Shown::Thread(conversation) = &shown {
         let conversation = conversation.borrow();
@@ -178,9 +179,12 @@ pub fn build(
         chosen: HashMap::new(),
         notes: Vec::new(),
         kept: Vec::new(),
-        first_agent: None,
+        agent_names: Vec::new(),
         choosing: Vec::new(),
         remembered: BTreeMap::new(),
+        last_agent: None,
+        default_mode: RuntimeMode::default(),
+        defaults_of: None,
         list,
         changes,
         terminal,
@@ -282,7 +286,7 @@ pub fn build(
                     }
                 }
                 DaemonMessage::List { agents, choosing, remembered, projects, threads } => {
-                    screen.first_agent = agents.first().cloned();
+                    screen.agent_names.clone_from(agents);
                     screen.choosing.clone_from(choosing);
                     screen.remembered.clone_from(remembered);
                     let shown = screen.shown_id();
@@ -294,11 +298,13 @@ pub fn build(
                     screen.list_changed(app);
                 }
                 DaemonMessage::ProjectUnlisted { project } => {
+                    screen.project_gone(app, *project);
                     screen.list.remove_project(*project);
                     screen.list_changed(app);
                 }
                 DaemonMessage::Project { project } => screen.project_answered(app, project.clone()),
                 DaemonMessage::ProjectRemoved { project } => {
+                    screen.project_gone(app, *project);
                     match screen.opening.pop_front() {
                         Some(Opening::RemoveProject(asked)) if asked == *project => screen.list.removed(app, asked),
                         Some(Opening::RemoveProject(asked)) => screen.list.not_removed(asked),
@@ -316,6 +322,11 @@ pub fn build(
                 }
                 DaemonMessage::Remembered { agent, remembered } => {
                     screen.remembered.insert(agent.clone(), remembered.clone());
+                    screen.last_agent = Some(agent.clone());
+                    screen.refresh(app);
+                }
+                DaemonMessage::NewThreads { mode, agent } => {
+                    (screen.default_mode, screen.last_agent) = (*mode, agent.clone());
                     screen.refresh(app);
                 }
                 DaemonMessage::Listed { thread } => {
@@ -351,11 +362,9 @@ pub fn build(
                 DaemonMessage::Deleted { thread, not_removed } => {
                     match screen.opening.pop_front() {
                         Some(Opening::Delete(asked)) if asked == *thread => {
-                            if let Some(started_by) = screen.list.summary(asked).and_then(|summary| summary.started_by)
-                            {
+                            if let Some(started_by) = screen.list.deleted(app, asked, not_removed.as_deref()) {
                                 screen.kept_drafts.forget(started_by);
                             }
-                            screen.list.deleted(app, asked, not_removed.as_deref());
                         }
                         Some(Opening::Delete(asked)) => screen.list.not_deleted(asked),
                         _ => {}
@@ -368,14 +377,17 @@ pub fn build(
                 }
                 DaemonMessage::Gone { thread } => screen.gone(app, *thread),
                 DaemonMessage::NotKept { thread, send_id, reason } => screen.not_kept(app, *thread, *send_id, reason),
+                DaemonMessage::NotChanged { thread, text, reason, .. } => {
+                    screen.not_changed(app, *thread, text.as_deref(), reason);
+                }
                 DaemonMessage::Terminal { thread, following, event } if screen.terminal.thread() == Some(*thread) => {
                     screen.terminal.take(app, *following, event);
                     screen.draw_over(app);
                 }
                 DaemonMessage::Terminal { .. } => {}
                 DaemonMessage::Models { agent, models } => {
-                    if screen.over == Some(Over::Chooser) && screen.shown_agent().as_ref() == Some(agent) {
-                        screen.chooser.listed(app, models.clone());
+                    if screen.over == Some(Over::Chooser) {
+                        screen.chooser.listed(app, agent, models.clone());
                     }
                 }
                 DaemonMessage::Commands { agent, folder, commands } => {
@@ -554,19 +566,30 @@ impl Over {
     }
 }
 
-/// A thread yet to start, which its first message starts on `agent`, or on the daemon's first agent, in `folder`.
+/// A thread yet to start in `folder`, which its first message starts.
 struct New {
-    agent: Option<String>,
     folder: String,
+    /// The agent the user named for it, on the command line or by choosing one of its models, which goes before
+    /// every default.
+    named: Option<String>,
+    /// The agent of the page it was asked for from, and what that page's thread runs on if it runs on the same agent,
+    /// which come after the project's own default, as T3 Code carries them.
+    carried: Option<Box<(String, Option<Selection>)>>,
     stage: Stage,
     /// What the user chose for it to run on, which goes with it, and which its first message carries.
     choice: Option<Box<Selection>>,
 }
 
 impl New {
-    /// The thread yet to start on `agent` in `folder`, its first message being typed, with nothing chosen for it.
-    fn typing(agent: Option<String>, folder: String) -> Self {
-        Self { agent, folder, stage: Stage::Typing, choice: None }
+    /// The thread yet to start in `folder`, on `agent` if it is named, its first message being typed, with nothing
+    /// chosen for it.
+    fn named(agent: Option<String>, folder: String) -> Self {
+        Self { folder, named: agent, carried: None, stage: Stage::Typing, choice: None }
+    }
+
+    /// The thread yet to start in `folder`, asked for from a page on `agent`, whose thread runs on `selection`.
+    fn carried(agent: Option<String>, selection: Option<Selection>, folder: String) -> Self {
+        Self { carried: agent.map(|agent| Box::new((agent, selection))), ..Self::named(None, folder) }
     }
 }
 
@@ -582,6 +605,10 @@ enum Stage {
 /// A new thread's start, as it was sent, and its first message, which the thread is sent once started.
 struct Starting {
     start: SendId,
+    /// The agent it starts on, if the daemon has said which agents there are, and else its first.
+    agent: Option<String>,
+    /// What its first message runs on, if its agent takes the user's choice.
+    selection: Option<Box<Selection>>,
     worktree: Option<NewWorktree>,
     first: String,
     /// The files attached to the first message.
@@ -590,16 +617,22 @@ struct Starting {
 }
 
 impl Starting {
-    /// The start of a new thread, `worktree` as asked, whose first message is `first`, with `files` attached, each
-    /// named anew, or why the system gave nothing to name them by.
-    fn new(worktree: Option<NewWorktree>, first: &str, files: Vec<Upload>) -> io::Result<Self> {
+    /// The start of a new thread on `agent`, running on `selection`, `worktree` as asked, whose first message is
+    /// `first`, with `files` attached, each named anew, or why the system gave nothing to name them by.
+    fn new(
+        (agent, selection): (Option<String>, Option<Selection>),
+        worktree: Option<NewWorktree>,
+        first: &str,
+        files: Vec<Upload>,
+    ) -> io::Result<Self> {
         let (start, first_id) = (SendId::new()?, SendId::new()?);
-        Ok(Self { start, worktree, first: first.to_owned(), files, first_id })
+        let selection = selection.map(Box::new);
+        Ok(Self { start, agent, selection, worktree, first: first.to_owned(), files, first_id })
     }
 
-    /// The start, for the new thread on `agent` in `folder`, as it is sent each time.
-    fn message(&self, agent: &Option<String>, folder: &str) -> ClientMessage {
-        let (agent, folder, worktree) = (agent.clone(), folder.to_owned(), self.worktree.clone());
+    /// The start, for the new thread in `folder`, as it is sent each time.
+    fn message(&self, folder: &str) -> ClientMessage {
+        let (agent, folder, worktree) = (self.agent.clone(), folder.to_owned(), self.worktree.clone());
         ClientMessage::Start { agent, folder, worktree, send_id: self.start }
     }
 }
@@ -683,6 +716,8 @@ enum Opening {
     AddProject(String),
     /// A project the user renamed, which the daemon answers by [`DaemonMessage::Project`].
     RenameProject,
+    /// A project whose defaults for new threads the user set, which the daemon answers by [`DaemonMessage::Project`].
+    SetDefaults,
     /// A project the user removed, which the daemon answers by [`DaemonMessage::ProjectRemoved`].
     RemoveProject(ProjectId),
     /// A thread the user organized, as `change` asked, which the daemon answers by [`DaemonMessage::Organized`].
@@ -736,12 +771,19 @@ struct Screen {
     /// What was typed for pages that no longer hold it, oldest first, which no page can drop: a thread's the daemon
     /// no longer has, or a new thread's left before it started. Every page says so until ctrl+r puts it in its box.
     kept: Vec<Kept>,
-    /// The agent a thread whose start names none starts on, once the daemon has said.
-    first_agent: Option<String>,
+    /// The daemon's agents, the first of which a new thread starts on where nothing else says which, once it has said.
+    agent_names: Vec<String>,
     /// The agents that take the user's choice of what they run on, as the daemon has said.
     choosing: Vec<String>,
     /// What the daemon remembers of the user's choices on each agent, which a new thread starts on, as it last said.
     remembered: BTreeMap<String, Remembered>,
+    /// The agent the user last sent a message on, which a new thread starts on where nothing before it says, as the
+    /// daemon last said.
+    last_agent: Option<String>,
+    /// The permission mode a new thread starts in where its project names none, as the daemon last said.
+    default_mode: RuntimeMode,
+    /// The project whose defaults for new threads the chooser shows, while it shows them.
+    defaults_of: Option<ProjectId>,
     list: List,
     changes: Changes,
     terminal: TerminalPage,
@@ -889,7 +931,8 @@ fn with_folder(app: &App, title: &str, folder: &str, room: usize) -> Option<Stri
 /// The columns between what the session row says on its left and its right.
 const SESSION_GAP: usize = 2;
 
-/// What the session row says: the model and the mode on its left, and the limits on its right.
+/// What the session row says: the model and the mode on its left, and how full the context is and the limits on its
+/// right.
 type SessionSaid = (String, Vec<Span<'static>>);
 
 /// How often the session row says again how long ago the limits were heard, and how long until they reset.
@@ -899,10 +942,10 @@ const AGES_EVERY: Duration = Duration::from_secs(30);
 /// identifier is, shows where the row has room for it.
 const SETTING_MOST: usize = 24;
 
-/// What the session row says, in `room` columns: on its left the `model` and the `mode`, and on its right the limits,
-/// as much as fits of what `said` says of them, in one order at every width, so that a narrower row never shows what a
-/// wider one did not: first the limits `said` has give way before the model, down to the first of those it keeps;
-/// then the model; then the mode; and then the rest of those kept, one by one.
+/// What the session row says, in `room` columns: on its left the `model` and the `mode`, and on its right the context
+/// and the limits, as much as fits of what `said` says of them, in one order at every width, so that a narrower row
+/// never shows what a wider one did not: first those `said` has give way before the model, down to the first of those
+/// it keeps; then the model; then the mode; and then the rest of those kept, one by one.
 fn session<'a>(app: &App, model: &str, mode: &str, said: &'a Said, room: usize) -> (String, Option<&'a Form>) {
     let both = [model, mode].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
     let lefts = [both.as_str(), mode, ""];
@@ -1071,6 +1114,13 @@ impl Screen {
             }
             Shown::New(_) => return false,
         };
+        // As T3 Code refuses words for a request while files are attached to them, which stay in the box.
+        let words = key.matches("enter") && !self.message.text().trim().is_empty();
+        if words && !self.attached.is_empty() && conversation.borrow().takes_words() {
+            self.note("Send approval feedback without attachments or added context.".to_owned());
+            self.refresh(app);
+            return true;
+        }
         let did = conversation.borrow_mut().key(app, key);
         let direction = match () {
             () if key.matches("up") => Some(Direction::Back),
@@ -1209,9 +1259,8 @@ impl Screen {
                 let compacts = settled && !thread.items.is_empty();
                 menu::Context { agent: Some(thread.agent.clone()), folder: thread.folder.clone(), chooses, compacts }
             }
-            Shown::New(New { agent, folder, .. }) => {
-                let agent = agent.clone().or_else(|| self.first_agent.clone());
-                menu::Context { agent, folder: folder.clone(), chooses, compacts: false }
+            Shown::New(new) => {
+                menu::Context { agent: self.new_agent(new), folder: new.folder.clone(), chooses, compacts: false }
             }
         })
     }
@@ -1233,11 +1282,16 @@ impl Screen {
             conversation.borrow_mut().set_typed(app, typed);
         }
         let width = usize::from(app.size().0);
-        let (title, folder, branch, agent, state, (running, delegates), (scrolls, away), queue) = match &self.shown {
+        let (title, folder, branch, agent, state, (running, stops), (scrolls, away), queue) = match &self.shown {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
                 let state = state_word(thread.state(), &self.theme).0;
+                let watched: Vec<String> = thread.watched().map(|link| format!("#{}", link.number)).collect();
+                let state = match watched.is_empty() {
+                    true => state.to_owned(),
+                    false => format!("{state} · watching {}", watched.join(", ")),
+                };
                 let (folder, agent) = (thread.folder.clone(), thread.agent.clone());
                 let (title, branch) = (self.titled(thread), branch_shown(app, thread.head.as_ref(), thread.worktree));
                 // Beside the branch, as T3 Code shows a thread's issues among its details.
@@ -1245,7 +1299,7 @@ impl Screen {
                 let branch =
                     [branch, one_line(app, &badge)].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>();
                 let branch = branch.join(" · ");
-                let stops = (conversation.interrupts(), conversation.delegates());
+                let stops = (conversation.interrupts(), conversation.stops());
                 let scrolled = (conversation.scrolls(), conversation.away_from_end());
                 let queue = Queue {
                     turn: thread.running_turn.is_some(),
@@ -1254,11 +1308,11 @@ impl Screen {
                 };
                 (title, folder, branch, agent, state, stops, scrolled, queue)
             }
-            Shown::New(New { agent, folder, stage, .. }) => {
-                let state = if matches!(stage, Stage::Starting(_)) { "starting" } else { "idle" };
-                let agent = agent.as_ref().or(self.first_agent.as_ref()).cloned().unwrap_or_default();
+            Shown::New(new) => {
+                let state = if matches!(new.stage, Stage::Starting(_)) { "starting" } else { "idle" }.to_owned();
+                let (folder, agent) = (new.folder.clone(), self.new_agent(new).unwrap_or_default());
                 let nothing = (false, false);
-                (String::new(), folder.clone(), String::new(), agent, state, nothing, nothing, Queue::default())
+                (String::new(), folder, String::new(), agent, state, nothing, nothing, Queue::default())
             }
         };
         let terminal = matches!(&self.shown, Shown::Thread(conversation) if conversation.borrow().thread().terminal);
@@ -1272,7 +1326,7 @@ impl Screen {
         let status = match &self.disconnected {
             Some(disconnected) => down_word(disconnected).to_owned(),
             None if terminal => format!("{state} · terminal open"),
-            None => state.to_owned(),
+            None => state,
         };
         let status = match &self.machine {
             Some(machine) => format!("on {} · {status}", one_line(app, machine)),
@@ -1300,13 +1354,16 @@ impl Screen {
         let Queue { turn, waits, editing } = queue;
         let queue = reachable && !editing;
         let hints = [
-            (queue && delegates).then_some("esc stop"),
-            (queue && running && !delegates).then_some("esc interrupt"),
+            (queue && stops).then_some("esc stop"),
+            (queue && running && !stops).then_some("esc interrupt"),
             (reachable && editing).then_some("esc cancel"),
             Some("ctrl+t threads"),
             (!self.kept.is_empty()).then_some("ctrl+r kept"),
             (reachable && !naming).then_some(if editing { "enter save" } else { "enter send" }),
             (reachable && editing).then_some("ctrl+x remove"),
+            // While a turn runs, the ways to send into it matter more than the help that gives way after them.
+            (queue && turn).then_some("ctrl+enter queue"),
+            (reachable && turn && (editing || waits)).then_some("ctrl+shift+enter send now"),
             (queue && waits).then_some("ctrl+q edit"),
             away.then_some("ctrl+end latest"),
             self.unattaches().then_some("backspace unattach"),
@@ -1324,8 +1381,6 @@ impl Screen {
             (!naming && !editing).then_some("ctrl+v image"),
             (!naming).then_some("shift+enter new line"),
             scrolls.then_some("pgup pgdn scroll"),
-            (reachable && turn && (editing || waits)).then_some("ctrl+shift+enter send now"),
-            (queue && turn).then_some("ctrl+enter queue"),
             self.shown_id().is_some().then_some("ctrl+f find"),
             self.disconnected.is_none().then_some("ctrl+k search"),
         ];
@@ -1403,13 +1458,24 @@ impl Screen {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
                 let (model, mode) = match self.selection() {
-                    Some(selection) => chosen(selection, thread.settings.model.as_deref()),
+                    Some(mut selection) => {
+                        // A message sent in the mode the thread runs in goes to the program's session as it is, which
+                        // the program may have moved into another mode by itself.
+                        let held = thread.selection.as_ref().map(|held| (held.mode, held.plan));
+                        if let Some(mode) = thread.settings.runtime_mode
+                            && held == Some((selection.mode, selection.plan))
+                        {
+                            (selection.mode, selection.plan) = (mode, false);
+                        }
+                        chosen(selection, thread.settings.model.as_deref())
+                    }
                     None => {
                         let (model, mode) = (thread.settings.model.as_deref(), thread.settings.mode.as_deref());
                         (shown(model).unwrap_or_default(), shown(mode).unwrap_or_default())
                     }
                 };
-                (model, mode, limits::said(&thread.limits, (self.now)(), &self.theme))
+                let said = limits::said(&thread.limits, (self.now)(), &self.theme);
+                (model, mode, limits::with_context(said, thread.context, &self.theme))
             }
             Shown::New(_) => {
                 let (model, mode) = chosen(self.selection()?, None);
@@ -1604,8 +1670,8 @@ impl Screen {
                 self.followed.insert(left.id, left);
             }
             // A new thread's page goes with nothing to keep it, so the screen keeps what was typed on it.
-            Shown::New(New { agent, folder, .. }) if !typed.text.is_empty() || !typed.files.is_empty() => {
-                let agent = agent.or(self.first_agent.clone());
+            Shown::New(new) if !typed.text.is_empty() || !typed.files.is_empty() => {
+                let (agent, folder) = (self.new_agent(&new), new.folder);
                 let whose =
                     format!("a new thread in {}, which was not started", self.place_of(app, &folder, agent.as_deref()));
                 self.kept.push(Kept { text: typed.text, files: typed.files, whose });
@@ -1651,10 +1717,7 @@ impl Screen {
                 self.terminal.view.visible(true);
                 self.draw_over(app);
             }
-            Over::Chooser => {
-                let remembered = self.shown_agent().and_then(|agent| self.remembered.get(&agent).cloned());
-                self.chooser.show(app, self.selection().unwrap_or_default(), remembered.unwrap_or_default());
-            }
+            Over::Chooser => {}
             Over::Agents => {
                 let (title, agents) = self.agents_of().unwrap_or_default();
                 self.agents.show(app, &title, agents);
@@ -1667,14 +1730,40 @@ impl Screen {
         }
     }
 
-    /// Shows the chooser in the page's place, asking the daemon which models the agent offers, if the agent of the
-    /// thread shown takes the user's choice of what it runs on, the thread is not starting, and the daemon can be
-    /// asked.
+    /// Shows the chooser in the page's place, if the agent of the thread shown takes the user's choice of what it runs
+    /// on, the thread is not starting, and the daemon can be asked: the models of the thread's agent, or, for a thread
+    /// that has not started, of every agent that takes the choice, as T3 Code offers every provider until a thread
+    /// starts.
     fn show_chooser(&mut self, app: &App) {
-        let chooses = self.reachable() && !self.starting() && self.selection().is_some();
-        if let Some(agent) = self.shown_agent().filter(|_| chooses) {
+        let chooses = self.reachable() && !self.starting();
+        let (Some(selection), Some(agent)) = (self.selection().filter(|_| chooses), self.shown_agent()) else { return };
+        let (agents, reported) = match &self.shown {
+            Shown::Thread(conversation) => {
+                let reported = conversation.borrow().thread().settings.model.as_deref().map(str::to_owned);
+                (vec![agent.clone()], reported)
+            }
+            Shown::New(_) => (self.choosing.clone(), None),
+        };
+        self.defaults_of = None;
+        self.cover_with_chooser(app, Choosing::Thread { agents, agent, selection, reported });
+    }
+
+    /// Shows the chooser in the list's place, on what the new threads of the project `id` start on, if the daemon can
+    /// be told.
+    fn show_defaults(&mut self, app: &App, id: ProjectId) {
+        let Some(project) = self.list.project(id).filter(|_| self.disconnected.is_none()) else { return };
+        let (title, defaults) = (project.title.clone(), project.defaults.clone());
+        let agents = self.choosing.clone();
+        self.defaults_of = Some(id);
+        self.cover_with_chooser(app, Choosing::Defaults { title, agents, defaults, mode: self.default_mode });
+    }
+
+    /// Shows the chooser on `choosing`, asking the daemon which models each agent it offers lists.
+    fn cover_with_chooser(&mut self, app: &App, choosing: Choosing) {
+        self.cover(app, Over::Chooser);
+        self.chooser.show(app, choosing, self.remembered.clone());
+        for agent in self.chooser.agents().to_vec() {
             (self.send)(ClientMessage::Models { agent });
-            self.cover(app, Over::Chooser);
         }
     }
 
@@ -1694,24 +1783,32 @@ impl Screen {
     fn shown_agent(&self) -> Option<String> {
         match &self.shown {
             Shown::Thread(conversation) => Some(conversation.borrow().thread().agent.clone()),
-            Shown::New(New { agent, .. }) => agent.clone().or_else(|| self.first_agent.clone()),
+            Shown::New(new) => self.new_agent(new),
         }
     }
 
     /// Acts on `key` while the chooser is shown, and says whether it did, as it does every key.
     fn chooser_key(&mut self, app: &App, key: &KeyEvent) -> bool {
         match self.chooser.key(app, key) {
-            Some(Chose::Took(selection)) => {
+            Some(Chose::Took { agent, selection }) => {
                 match &mut self.shown {
                     Shown::Thread(conversation) => {
                         let thread = conversation.borrow().thread().id;
                         self.chosen.insert(thread, selection);
                     }
-                    Shown::New(new) => new.choice = Some(Box::new(selection)),
+                    Shown::New(new) => (new.named, new.choice) = (Some(agent), Some(Box::new(selection))),
                 }
                 self.reveal(app);
             }
+            Some(Chose::Back) if self.defaults_of.take().is_some() => self.show_list(app),
             Some(Chose::Back) => self.reveal(app),
+            Some(Chose::Defaults(defaults)) => {
+                let project = self.defaults_of.expect("the chooser sets defaults only of the project it shows");
+                if (self.send)(ClientMessage::SetProjectDefaults { project, defaults }) {
+                    self.opening.push_back(Opening::SetDefaults);
+                }
+            }
+            Some(Chose::DefaultMode(mode)) => drop((self.send)(ClientMessage::SetDefaultMode { mode })),
             None => {}
         }
         true
@@ -1719,7 +1816,7 @@ impl Screen {
 
     /// What a message sent now from the page shown would run on, if the thread's agent takes the user's choice: what
     /// the user chose here, or else what the last message waiting was sent to run on, or else what the thread holds,
-    /// as the daemon hands each its turn in order.
+    /// as the daemon hands each its turn in order; or, for a new thread, what it starts on.
     fn selection(&self) -> Option<Selection> {
         match &self.shown {
             Shown::Thread(conversation) => {
@@ -1729,18 +1826,53 @@ impl Screen {
                 let held = thread.selection.as_ref()?;
                 Some(self.chosen.get(&thread.id).or(waiting).unwrap_or(held).clone())
             }
-            Shown::New(New { agent, choice, .. }) => {
-                let agent = agent.as_ref().or(self.first_agent.as_ref())?;
-                choice.as_deref().cloned().or_else(|| self.starts_on(agent))
+            Shown::New(new) => {
+                let agent = self.new_agent(new)?;
+                let carried = new.carried.as_deref().filter(|(carried, _)| *carried == agent);
+                let carried = carried.and_then(|(_, selection)| selection.as_ref());
+                new.choice.as_deref().cloned().or_else(|| self.starts_on(&agent, &new.folder, carried))
             }
         }
     }
 
-    /// What a new thread on `agent` starts on with nothing chosen for it, if the agent takes the user's choice: what
-    /// the daemon remembers of the user's choices on the agent.
-    fn starts_on(&self, agent: &str) -> Option<Selection> {
-        let remembered = self.remembered.get(agent).map(Remembered::selection);
-        self.choosing.iter().any(|choosing| choosing == agent).then(|| remembered.unwrap_or_default())
+    /// The agent the new thread `new` starts on, once the daemon has said which agents there are, in T3 Code's order:
+    /// the one the user named for it; the agent of its project's own default model; the agent of the page it was
+    /// asked for from; the agent last used; and the daemon's first.
+    fn new_agent(&self, new: &New) -> Option<String> {
+        let known = |agent: &String| self.agent_names.contains(agent);
+        let default = self.project_defaults(&new.folder).model.map(|model| model.agent);
+        new.named
+            .clone()
+            .or_else(|| default.filter(known))
+            .or_else(|| Some(new.carried.as_ref()?.0.clone()))
+            .or_else(|| self.last_agent.clone().filter(known))
+            .or_else(|| self.agent_names.first().cloned())
+    }
+
+    /// What a new thread on `agent` in `folder` starts on with nothing chosen for it, if the agent takes the user's
+    /// choice, in T3 Code's order: the model and options of its project's own default, if it is on the agent; what the
+    /// thread it was asked from runs on, as `carried`; and what the daemon remembers of the user's choices on the
+    /// agent. It starts in its project's own mode, or else the mode for new threads, and keeps Plan as it is carried.
+    fn starts_on(&self, agent: &str, folder: &str, carried: Option<&Selection>) -> Option<Selection> {
+        if !self.choosing.iter().any(|choosing| choosing == agent) {
+            return None;
+        }
+        let Defaults { model, mode } = self.project_defaults(folder);
+        let own = model.filter(|model| model.agent == agent);
+        let own = own.map(|DefaultModel { model, options, .. }| Selection {
+            model: Some(model),
+            options,
+            ..Selection::default()
+        });
+        let remembered = || self.remembered.get(agent).map(Remembered::selection);
+        let started = own.or_else(|| carried.cloned()).or_else(remembered).unwrap_or_default();
+        let plan = carried.is_some_and(|carried| carried.plan);
+        Some(Selection { mode: mode.unwrap_or(self.default_mode), plan, ..started })
+    }
+
+    /// What the project of `folder` says its new threads start on, if the list has it.
+    fn project_defaults(&self, folder: &str) -> Defaults {
+        self.list.project_in(folder).map(|project| project.defaults.clone()).unwrap_or_default()
     }
 
     /// Acts on `key` while the agents of the thread shown show, and says whether it did, as it does every key: enter
@@ -1779,6 +1911,13 @@ impl Screen {
         took
     }
 
+    /// A new thread in `folder`, asked for from the page shown, which is on `agent`: as T3 Code carries the model, its
+    /// options, and Plan of the thread shown into a new thread on the same agent.
+    fn new_from_here(&self, agent: Option<String>, folder: String) -> New {
+        let carried = self.selection().filter(|_| agent.is_some() && agent == self.shown_agent());
+        New::carried(agent, carried, folder)
+    }
+
     /// Acts on `key` while the issues show, as the view takes every key but the app's own.
     fn issues_key(&mut self, app: &App, key: &KeyEvent) -> bool {
         let (thread, linked, project) = self.issues_here();
@@ -1800,7 +1939,8 @@ impl Screen {
             Some(issues::Asked::Start { project, text }) => {
                 if let Some(folder) = self.list.project(project).map(|project| project.folder.clone()) {
                     let (_, agent, _) = self.here();
-                    self.show_page(app, Shown::New(New::typing(agent, folder)));
+                    let new = self.new_from_here(agent, folder);
+                    self.show_page(app, Shown::New(new));
                     self.message.set_text(&text);
                     return self.follow_box(app, false);
                 }
@@ -2077,7 +2217,9 @@ impl Screen {
                 let thread = conversation.thread();
                 (thread.folder.clone(), Some(thread.agent.clone()), Some(thread.project))
             }
-            Shown::New(new) => (new.folder.clone(), new.agent.clone(), None),
+            Shown::New(new) => {
+                (new.folder.clone(), new.named.clone().or_else(|| Some(new.carried.as_ref()?.0.clone())), None)
+            }
         }
     }
 
@@ -2092,15 +2234,10 @@ impl Screen {
         match self.list.key(app, key, here) {
             Some(Chosen::Open(id)) => self.open(app, id),
             Some(Chosen::New { agent, folder }) => {
-                // As T3 Code carries the model, its options, and Plan of the thread shown into a new thread on the same
-                // agent, which runs in the mode new threads run in.
-                let carried = self
-                    .selection()
-                    .filter(|_| agent.as_ref().or(self.first_agent.as_ref()) == self.shown_agent().as_ref());
-                let mut new = New::typing(agent, folder);
-                new.choice = carried.map(|selection| Box::new(Selection { mode: RuntimeMode::default(), ..selection }));
+                let new = self.new_from_here(agent, folder);
                 self.show_page(app, Shown::New(new));
             }
+            Some(Chosen::Defaults(project)) => self.show_defaults(app, project),
             Some(Chosen::Back) => self.reveal(app),
             Some(Chosen::Add(folder)) => {
                 if (self.send)(ClientMessage::AddProject { folder: folder.clone() }) {
@@ -2252,15 +2389,17 @@ impl Screen {
                 let agent = thread.agent.clone();
                 let conversation = Conversation::new(app, thread, true);
                 self.body.add(&conversation.borrow().view);
-                let (Starting { first, files, first_id, .. }, choice) =
+                let (Starting { first, files, first_id, selection, .. }, folder) =
                     match self.replace_shown(app, Shown::Thread(conversation)) {
-                        Shown::New(New { stage: Stage::Starting(starting), choice, .. }) => (starting, choice),
+                        Shown::New(New { stage: Stage::Starting(starting), folder, .. }) => (starting, folder),
                         _ => unreachable!("a thread starts only from the new thread shown, which shows until it has"),
                     };
                 self.reveal(app);
-                // A choice made for the new thread, or else what a new thread of its agent starts on, is the thread's
-                // now, and its first message carries it.
-                if let Some(selection) = choice.map(|choice| *choice).or_else(|| self.starts_on(&agent)) {
+                // What the new thread was to start on, or, where its start named no agent, what a new thread on the
+                // agent it started on starts on, is the thread's now, and its first message carries it.
+                if let Some(selection) =
+                    selection.map(|selection| *selection).or_else(|| self.starts_on(&agent, &folder, None))
+                {
                     self.chosen.insert(id, selection);
                 }
                 let selection = self.chosen.get(&id).cloned();
@@ -2337,11 +2476,31 @@ impl Screen {
                 Some(thread) => self.open(app, thread),
                 None => {
                     let (_, agent, _) = self.here();
-                    self.show_page(app, Shown::New(New::typing(agent, folder)));
+                    self.show_page(app, Shown::New(New::carried(agent, None, folder)));
+                    self.list.choose_project(id);
                 }
             }
         }
         self.list_changed(app);
+    }
+
+    /// Takes it that the project `id` is gone, before the list forgets it. A new thread shown in it gives way to where
+    /// T3 Code goes once the project of the draft shown is removed, its home: a new thread in the project first in the
+    /// list, or else, with none left, the list with no page behind it. The list stays, if it shows.
+    fn project_gone(&mut self, app: &App, id: ProjectId) {
+        let Shown::New(New { named, carried, folder, .. }) = &self.shown else { return };
+        if self.list.project_in(folder).is_none_or(|project| project.id != id) {
+            return;
+        }
+        let (named, carried) = (named.clone(), carried.clone());
+        let home = self.list.home(id).map(|project| project.folder.clone());
+        let listed = self.over == Some(Over::List);
+        let new = New { named, carried, ..New::named(None, home.clone().unwrap_or_default()) };
+        self.show_page(app, Shown::New(new));
+        self.nowhere = home.is_none();
+        if listed || self.nowhere {
+            self.show_list(app);
+        }
     }
 
     /// Says why the daemon would not open or start what the screen `asked` for, where the user waits for it: on the
@@ -2371,6 +2530,9 @@ impl Screen {
             Opening::RenameProject => {
                 self.list.tell(format!("Cannot rename it: {}", shown_reason(app, reason)));
             }
+            Opening::SetDefaults => {
+                self.list.tell(format!("Cannot set its defaults: {}", shown_reason(app, reason)));
+            }
             Opening::RemoveProject(id) => {
                 self.list.not_removed(id);
                 self.list.tell(format!("Cannot remove it: {}", shown_reason(app, reason)));
@@ -2394,6 +2556,20 @@ impl Screen {
             id,
             &format!("Not taken, as the daemon could not keep it: {}. It is in the box.", shown_reason(app, reason)),
         );
+        self.refresh(app);
+    }
+
+    /// Says that the daemon did not change a waiting message of the thread `id` as asked, as it had left the queue,
+    /// for `reason`, and puts the edit refused, `text`, back in the thread's box, so that what was typed is not lost.
+    fn not_changed(&mut self, app: &App, id: ThreadId, text: Option<&str>, reason: &str) {
+        let reason = shown_reason(app, reason);
+        match text {
+            Some(text) => {
+                self.put_in_box(Some(id), vec![text.to_owned()], Vec::new());
+                self.tell(id, &format!("Not edited: {reason}. The edit is in the box."));
+            }
+            None => self.tell(id, &format!("Not removed: {reason}.")),
+        }
         self.refresh(app);
     }
 
@@ -2474,11 +2650,16 @@ impl Screen {
         }
         let worktree = self.choice.wanted();
         let files = self.attached.clone();
+        // What a new thread starts on is settled as its first message is sent, and holds however often it is sent.
+        let on = match &self.shown {
+            Shown::New(new) => (self.new_agent(new), self.selection()),
+            Shown::Thread(_) => (None, None),
+        };
         // What is sent and not taken, the connection having ended, is sent again on the next, as is what the
         // daemon has yet to show it took.
         let sent = match &mut self.shown {
-            Shown::New(New { agent, folder, stage, .. }) => Starting::new(worktree, text, files).map(|starting| {
-                if (self.send)(starting.message(agent, folder)) {
+            Shown::New(New { folder, stage, .. }) => Starting::new(on, worktree, text, files).map(|starting| {
+                if (self.send)(starting.message(folder)) {
                     self.opening.push_back(Opening::Start);
                 }
                 *stage = Stage::Starting(starting);
@@ -2530,6 +2711,11 @@ impl Screen {
         if key.matches("ctrl+q") {
             let text = conversation.borrow_mut().edit_next(app, self.message.text());
             into_box(self, text);
+            true
+        } else if key.matches("enter") && editing {
+            // As T3 Code saves an edit of a waiting message before the box's words can answer a request.
+            let text = self.message.text();
+            self.send_typed(app, &text, false);
             true
         } else if key.matches("escape") && editing {
             self.end_edit(app, Edited::Cancelled);
@@ -2689,7 +2875,7 @@ impl Screen {
                 files.append(&mut self.attached);
                 self.body.clear();
                 let (agent, folder) = (Some(thread.agent.clone()), thread.folder.clone());
-                self.replace_shown(app, Shown::New(New::typing(agent, folder)));
+                self.replace_shown(app, Shown::New(New::named(agent, folder)));
                 self.empty_box();
                 self.notes =
                     vec![format!("The daemon no longer has this thread: {why}. Enter starts a new thread here.")];
@@ -2743,7 +2929,7 @@ impl Screen {
             }
         }
         for asked in std::mem::take(&mut self.opening) {
-            if let Opening::Thread(_) | Opening::AddProject(_) | Opening::RenameProject = asked {
+            if let Opening::Thread(_) | Opening::AddProject(_) | Opening::RenameProject | Opening::SetDefaults = asked {
                 self.refused(app, asked, DROPPED);
             }
         }
@@ -2772,8 +2958,8 @@ impl Screen {
             self.opening.push_back(Opening::Again(id));
             (self.send)(ClientMessage::Open { thread: id });
         }
-        if let Shown::New(New { agent, folder, stage: Stage::Starting(starting), .. }) = &self.shown
-            && (self.send)(starting.message(agent, folder))
+        if let Shown::New(New { folder, stage: Stage::Starting(starting), .. }) = &self.shown
+            && (self.send)(starting.message(folder))
         {
             self.opening.push_back(Opening::Start);
         }
@@ -4169,8 +4355,8 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow())[1..], [send("Hello"), send("And then")]);
     }
 
-    /// A new thread that names no agent starts on the daemon's first, which it shows once the daemon has said which
-    /// that is, while the start still leaves the choice to the daemon.
+    /// A new thread that names no agent, where nothing else says which, starts on the daemon's first, which it shows
+    /// once the daemon has said which that is, and its start names.
     #[test]
     fn a_new_thread_that_names_no_agent_shows_the_daemons_first_once_the_daemon_has_named_it() {
         let (app, sent) = new_thread(None, PROJECT);
@@ -4191,7 +4377,7 @@ mod tests {
 
         assert_eq!(rows(&no_agent)[0], "new thread · ~/project idle", "{no_agent}");
         assert_eq!(rows(&named)[0], "new thread · ~/project · claude idle", "{named}");
-        assert_eq!(unnamed(&sent.borrow())[..], [start(None, PROJECT)]);
+        assert_eq!(unnamed(&sent.borrow())[..], [start(Some("claude"), PROJECT)]);
     }
 
     /// A new thread the daemon will not start says why, and its first message goes back in the box, above anything
@@ -4543,7 +4729,7 @@ mod tests {
     }
 
     fn claude_settings() -> Settings {
-        Settings { model: Setting::new("claude-fable-5-2"), mode: Setting::new("accept edits") }
+        Settings { model: Setting::new("claude-fable-5-2"), mode: Setting::new("accept edits"), runtime_mode: None }
     }
 
     const WEEK: u32 = 7 * 24 * 60;
@@ -4596,6 +4782,40 @@ mod tests {
         assert_eq!(shown, expected);
         let narrowest = session_rows(&thread, &[7]).remove(0);
         assert!(narrowest.starts_with('┃'), "a row with no room for the least of it: {narrowest:?}");
+    }
+
+    /// Where the program moves its session into another mode by itself, as Claude does on a request allowed for the
+    /// session, the row says the mode the next message would run in, which is the session's; one sent in another mode
+    /// opens another session, so the row says that mode once a message waits to run in it.
+    #[test]
+    fn the_row_says_the_mode_the_session_moved_itself_into_until_a_message_waits_in_another() {
+        let said = |words: &str, mode: RuntimeMode| Settings {
+            model: Setting::new("claude-fable-5-2"),
+            mode: Setting::new(words),
+            runtime_mode: Some(mode),
+        };
+        let supervised = Selection { mode: RuntimeMode::ApprovalRequired, ..Selection::default() };
+        let thread = in_session(said("default", RuntimeMode::ApprovalRequired), Limits::NotYetKnown);
+        let (app, _) = showing(100, 20, Thread { selection: Some(supervised), ..thread });
+        let before = rows(&settled(&app))[1].clone();
+
+        let moved = said("accept edits", RuntimeMode::AutoAcceptEdits);
+        app.proxy().send(event(ThreadEvent::SettingsChanged { settings: moved })).unwrap();
+        let moved = rows(&settled(&app))[1].clone();
+        let full_access = Selection { mode: RuntimeMode::FullAccess, ..Selection::default() };
+        let waiting = ThreadEvent::MessageWaiting {
+            item: ItemId(1),
+            text: "Then run the tests".to_owned(),
+            send_id: None,
+            selection: Some(full_access),
+            attachments: Vec::new(),
+        };
+        app.proxy().send(event(waiting)).unwrap();
+        let chosen = rows(&settled(&app))[1].clone();
+
+        assert!(before.contains("Supervised"), "{before}");
+        assert!(moved.contains("Auto-accept edits") && !moved.contains("Supervised"), "{moved}");
+        assert!(chosen.contains("Full access"), "{chosen}");
     }
 
     /// A limit says how old it is once that matters, and when its window resets, as time passes; once a window has

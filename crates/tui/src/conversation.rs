@@ -4,7 +4,9 @@
 //! nothing of other threads, and says what the user's keys asked of the daemon rather than send it.
 
 use crate::find::{self, Look};
-use crate::fit::{broken, columns, cut_end, least, one_line, printable, printable_line, wrapped, wrapped_within};
+use crate::fit::{
+    broken, columns, cut_end, least, one_line, pre_wrapped, printable, printable_line, wrapped, wrapped_within,
+};
 use crate::{attach, input, page};
 use nullcode_protocol::{
     Answer, Attachment, ClientMessage, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
@@ -307,7 +309,8 @@ impl Conversation {
     }
 
     /// Shows each item and each waiting message of the thread not yet shown, each waiting message as it now reads,
-    /// marking the one edited, and stops showing each message that no longer waits.
+    /// marking the one edited, and stops showing each message that no longer waits; those from the first that has
+    /// moved among the waiting are drawn again in their new order.
     fn add_new(&mut self, app: &App) {
         let waiting = &self.thread.waiting;
         self.waiting_messages.retain(|row| {
@@ -317,6 +320,11 @@ impl Conversation {
             }
             waits
         });
+        let in_place = self.waiting_messages.iter().zip(waiting).take_while(|(row, message)| row.id == message.id);
+        let in_place = in_place.count();
+        for row in self.waiting_messages.drain(in_place..) {
+            row.view.detach();
+        }
         let muted = self.theme.muted;
         for message in &waiting[self.waiting_messages.len()..] {
             let text = Text::new(app, "").fg(muted);
@@ -401,7 +409,7 @@ impl Conversation {
         }
         let column = View::new(app).column();
         let body = match item.kind {
-            ItemKind::UserMessage if self.thread.woken_by(item.id).next().is_some() => {
+            ItemKind::UserMessage if self.thread.is_wake(item.id) => {
                 let words = Text::new(app, "").fg(theme.muted);
                 column.add(&quote(app, theme.muted, &words));
                 Body::Wake(words)
@@ -674,7 +682,7 @@ impl Conversation {
         if let Some(did) = self.calls_key(app, key) {
             return did;
         }
-        if key.matches("escape") && self.reachable && self.delegates() {
+        if key.matches("escape") && self.reachable && self.stops() {
             return Key::Sends(vec![ClientMessage::Stop { thread: self.thread.id }]);
         }
         if key.matches("escape")
@@ -1179,9 +1187,10 @@ impl Conversation {
         self.interruptible().is_some()
     }
 
-    /// Whether a task the thread delegated has yet to end, which escape then stops, down the tree, with the turn.
-    pub fn delegates(&self) -> bool {
-        self.thread.tasks.iter().any(|task| task.ended.is_none())
+    /// Whether escape stops the thread now: a task it delegated has yet to end, which the stop ends, down the tree,
+    /// with the turn, or it watches a pull request, whose watch the stop ends, as T3 Code's stop does.
+    pub fn stops(&self) -> bool {
+        self.thread.tasks.iter().any(|task| task.ended.is_none()) || self.thread.watched().next().is_some()
     }
 }
 
@@ -1279,7 +1288,9 @@ fn draw_rows(body: &Body, app: &App, item: &Item, open: Option<&Item>, drawing: 
     let Drawing { room, asking, theme, .. } = *drawing;
     match body {
         Body::Tool(lines) => {
-            lines.row.bg(if drawing.marked == Some(item.id) { theme.surface } else { Color::TRANSPARENT });
+            let chosen = drawing.marked == Some(item.id);
+            lines.row.bg(if chosen { theme.surface } else { Color::TRANSPARENT });
+            let room = lines.choose(room, chosen);
             let Some(request) = open else {
                 let (mark, color) = match item.state {
                     ItemState::Open => ("○", theme.muted),
@@ -1666,9 +1677,13 @@ pub(crate) fn outcome(status: TaskStatus) -> &'static str {
     }
 }
 
-/// What the daemon's message `message` in `thread` shows as, if it is the one telling its agent of ended tasks: the
-/// task's title and how it ended, or how many ended and theirs.
+/// What the daemon's message `message` in `thread` shows as, if it is one telling its agent of ended tasks, the
+/// task's title and how it ended, or how many ended and theirs, or of changes on the pull requests it watches, what
+/// changed.
 fn wake_line(app: &App, thread: &Thread, message: ItemId) -> Option<String> {
+    if let Some(wake) = thread.watch_wake(message) {
+        return Some(format!("Pull request watch: {}", one_line(app, &wake.summary)));
+    }
     let tasks: Vec<&Task> = thread.woken_by(message).collect();
     let statuses = || tasks.iter().filter_map(|task| task.ended.as_ref().map(|ended| ended.status));
     let verb = match () {
@@ -1692,6 +1707,9 @@ const GLANCE_LINES: usize = 4;
 /// The columns a glance is indented by under its line.
 const GLANCE_INDENT: u16 = 2;
 
+/// What marks the call chosen while the user chooses among them, as the lists and menus mark the row chosen.
+const CHOSEN: &str = "› ";
+
 /// How long a request has asked, unchanged, with no answer key pressed, before the answer keys act on it: long
 /// enough that a key meant for something else, or held down, as the request comes is not taken for an answer, and
 /// short enough not to be waited for.
@@ -1702,6 +1720,8 @@ pub const ARM_AFTER: Duration = Duration::from_millis(500);
 struct Lines {
     /// Holds the line, across the conversation, which marks it.
     row: View,
+    /// Before the line of the call chosen while the user chooses among them, its mark, as a list marks its row.
+    gutter: Text,
     line: Text,
     under: Text,
     muted: Color,
@@ -1713,9 +1733,16 @@ impl Lines {
         let line = Text::new(app, "").wrap(WrapMode::None);
         // Each line cut to its row before it is shown.
         let under = Text::new(app, "").padding_edge(Edge::Left, GLANCE_INDENT).wrap(WrapMode::None).visible(false);
-        let row = View::new(app).row().child(&line);
+        let gutter = Text::new(app, CHOSEN).shrink(0.0).wrap(WrapMode::None).visible(false);
+        let row = View::new(app).row().child(&gutter).child(&line);
         column.add(&row).add(&under);
-        Self { row, line, under, muted: app.theme().muted }
+        Self { row, gutter, line, under, muted: app.theme().muted }
+    }
+
+    /// Marks the line as the call `chosen`, or not, and says the room of `room` that leaves the line.
+    fn choose(&self, room: usize, chosen: bool) -> usize {
+        self.gutter.visible(chosen);
+        if chosen { room.saturating_sub(CHOSEN.chars().count()) } else { room }
     }
 
     /// Shows in a row of `room` columns `mark`, then `text`, from the tool, then `note`, words of the screen's own,
@@ -1769,7 +1796,7 @@ impl Lines {
                 spans.push(rest_part.to_owned().into());
             }
         }
-        let mut text = |text: &str| rows.extend(printable(text).lines().flat_map(|line| broken(app, line, room)));
+        let mut text = |text: &str| rows.extend(printable(text).lines().flat_map(|line| pre_wrapped(app, line, room)));
         for attachment in &item.attachments {
             match held("output", attachment) {
                 Ok(whole) => text(&whole),
@@ -1949,6 +1976,7 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::Steered { .. }
         | ThreadEvent::WaitingEdited { .. }
         | ThreadEvent::WaitingRemoved { .. }
+        | ThreadEvent::WaitingMoved { .. }
         | ThreadEvent::Renamed { .. }
         | ThreadEvent::Pinned { .. }
         | ThreadEvent::Unpinned
@@ -1965,6 +1993,7 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::Terminal { .. }
         | ThreadEvent::SettingsChanged { .. }
         | ThreadEvent::LimitsChanged { .. }
+        | ThreadEvent::ContextChanged { .. }
         | ThreadEvent::Selected { .. }
         | ThreadEvent::TaskStarted { .. }
         | ThreadEvent::TaskEnded { .. }
@@ -1973,6 +2002,8 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::Seen { .. }
         | ThreadEvent::PullRequestLinked { .. }
         | ThreadEvent::PullRequestUnlinked { .. }
+        | ThreadEvent::PullRequestSynced { .. }
+        | ThreadEvent::PullRequestWatched { .. }
         | ThreadEvent::IssueLinked { .. }
         | ThreadEvent::IssueUnlinked { .. } => None,
     }
@@ -2239,7 +2270,7 @@ mod tests {
         let wake = "Delegated task 1 (Review the diff) in child thread 7 [completed]:\nFirst line";
         for message in [
             event(ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Completed, result }),
-            event(ThreadEvent::WakeWaiting { item: ItemId(4), text: wake.to_owned(), tasks: vec![1] }),
+            event(ThreadEvent::WakeWaiting { item: ItemId(4), text: wake.to_owned(), tasks: vec![1], news: None }),
         ] {
             app.proxy().send(message).unwrap();
         }

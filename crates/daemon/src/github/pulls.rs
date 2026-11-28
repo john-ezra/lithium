@@ -2,7 +2,7 @@
 //! conversation, its diff, the repository's pull requests, a merge pinned to the head the agent read, a review, a reply
 //! on a review thread or a comment, an edit, and the logs of its failed checks, and their re-run.
 
-use super::{Printed, Target, graphql, pr, rest};
+use super::{Printed, Target, graphql, graphql_tolerating, pr, rest};
 use crate::git::Git;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -133,7 +133,7 @@ pub(crate) struct Comment {
     pub(crate) review_state: Option<String>,
 }
 
-const CHECK_FIELDS: &str = "
+pub(super) const CHECK_FIELDS: &str = "
     __typename
     ... on StatusContext { context state targetUrl description createdAt isRequired(pullRequestNumber: $number) }
     ... on CheckRun {
@@ -177,7 +177,12 @@ pub(crate) async fn detail(git: &Git, folder: &Path, target: &Target) -> Result<
         "number": target.number,
         "headRef": format!("refs/pull/{}/head", target.number),
     });
-    let data = graphql(git, folder, &target.host, &query, variables).await?;
+    // GitHub may lack the pull request's `refs/pull/<number>/head` though it has the pull request, and then fails only
+    // the comparison against it, which is then not known.
+    let missing_pull_ref = |error: &Value| {
+        error["type"] == "NOT_FOUND" && error["path"] == json!(["repository", "pullRequest", "baseRef", "compare"])
+    };
+    let data = graphql_tolerating(git, folder, &target.host, &query, variables, missing_pull_ref).await?;
     let pull = &data["repository"]["pullRequest"];
     if pull.is_null() {
         return Err(format!("GitHub has no pull request #{} in {}.", target.number, target.repository()));
@@ -326,7 +331,7 @@ fn status_of(check: &RawCheck) -> &'static str {
 
 /// The checks of a head, as T3 Code makes them of GitHub's list: each named check once, its latest run, and a
 /// cancelled run of a pull request's workflow left out where a later run of that workflow replaced it.
-fn checks(contexts: &[Value]) -> Vec<Check> {
+pub(super) fn checks(contexts: &[Value]) -> Vec<Check> {
     let raw: Vec<RawCheck> = contexts.iter().filter_map(|context| RawCheck::deserialize(context).ok()).collect();
     let lineage = |run: &WorkflowRun| format!("{} {}", run.workflow.id, run.event);
     let mut newest: HashMap<String, u64> = HashMap::new();

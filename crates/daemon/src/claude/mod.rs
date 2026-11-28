@@ -16,7 +16,9 @@ use crate::attachments;
 use crate::child::group::Groups;
 use crate::child::{Adapter, Awaited};
 use crate::tools::{Bridge, Issued, Server};
-use nullcode_protocol::{Answer, CommandList, ItemId, ItemKind, ModelList, RuntimeMode, Selection, Takes, ThreadId};
+use nullcode_protocol::{
+    Answer, CommandList, Context, ItemId, ItemKind, ModelList, RuntimeMode, Selection, Takes, ThreadId,
+};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -97,6 +99,13 @@ fn permission_mode(selection: &Selection) -> &'static str {
         RuntimeMode::Auto => AUTO,
         RuntimeMode::FullAccess => BYPASS,
     }
+}
+
+/// The runtime mode Claude Code's permission mode `mode` is, as [`permission_mode`] puts each, if it puts one so.
+fn runtime_mode(mode: &str) -> Option<RuntimeMode> {
+    RuntimeMode::ALL
+        .into_iter()
+        .find(|runtime| permission_mode(&Selection { mode: *runtime, ..Selection::default() }) == mode)
 }
 
 /// What an adapter runs on: the model, by the name the SDK sets it by, or none for Claude Code's own; the permission
@@ -338,6 +347,8 @@ impl Claude {
             handed: None,
             not_bypassing: false,
             sent: 0,
+            windows: HashMap::new(),
+            used: None,
         }
     }
 }
@@ -372,6 +383,10 @@ pub struct ClaudeAgent {
     /// How much of the session's requests, in bytes, the messages the daemon has sent take, by which an image
     /// attached is handed to Claude inline only while the requests have room for it. Counted while the daemon runs.
     sent: u64,
+    /// The size of each model's context window, by the model's name, as Claude Code's results last said.
+    windows: HashMap<String, u64>,
+    /// The model of Claude's last request, and how many tokens of its window that request filled.
+    used: Option<(String, u64)>,
 }
 
 /// An adapter kept from the last turn, with what it wrote that is still to be read, which goes with it.
@@ -1002,6 +1017,16 @@ impl ClaudeAgent {
                     }
                 }
                 Step::Limits(limits) => turn.limits(limits),
+                Step::Used { model, used } => {
+                    turn.context(Context { used, size: self.windows.get(&model).copied() });
+                    self.used = Some((model, used));
+                }
+                Step::Windows(windows) => {
+                    self.windows.extend(windows);
+                    if let Some((model, used)) = &self.used {
+                        turn.context(Context { used: *used, size: self.windows.get(model).copied() });
+                    }
+                }
                 Step::Background(works) => kept.background = works,
                 Step::TurnEnded(outcome) => return Read::Ended(outcome),
                 Step::AdapterFailed(reason) => return Read::AdapterFailed(reason),

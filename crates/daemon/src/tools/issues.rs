@@ -8,7 +8,7 @@
 //! bound project, and then only to be read, as T3 Code reads an issue outside every project's own teams.
 
 use super::Caller;
-use super::mcp::{Calling, Failure, Tool};
+use super::mcp::{Access, Calling, Failure, Tool};
 use crate::linear::issues::{self, HOST, TRACKER};
 use crate::linear::{Connected, Linear, Reason, Refusal};
 use nullcode_protocol::{IssueLink, IssueLinkSource, ProjectId, ThreadId};
@@ -60,7 +60,7 @@ pub(super) const LIST: Tool = Tool {
         });
         object(properties.as_object().cloned().unwrap_or_default(), &[])
     },
-    read_only: true,
+    access: Access::Reads,
     open_world: true,
     call: list,
 };
@@ -71,7 +71,7 @@ pub(super) const READ: Tool = Tool {
     description: "Read an issue: body, state, labels, assignees, recent comments and linked pull requests. Pass its \
                   url, or its key.",
     input: || object(target_properties(), &[]),
-    read_only: true,
+    access: Access::Reads,
     open_world: true,
     call: read,
 };
@@ -92,7 +92,7 @@ pub(super) const CREATE: Tool = Tool {
         });
         object(properties.as_object().cloned().unwrap_or_default(), &["title"])
     },
-    read_only: false,
+    access: Access::Acts,
     open_world: true,
     call: create,
 };
@@ -106,7 +106,7 @@ pub(super) const COMMENT: Tool = Tool {
         properties.insert("body".to_owned(), json!({"type": "string", "minLength": 1, "maxLength": BODY_LIMIT}));
         object(properties, &["body"])
     },
-    read_only: false,
+    access: Access::Acts,
     open_world: true,
     call: comment,
 };
@@ -121,7 +121,7 @@ pub(super) const SET_STATE: Tool = Tool {
         properties.insert("state".to_owned(), state);
         object(properties, &["state"])
     },
-    read_only: false,
+    access: Access::Acts,
     open_world: true,
     call: set_state,
 };
@@ -136,7 +136,7 @@ pub(super) const LINK: Tool = Tool {
         properties.insert("threadId".to_owned(), thread_property());
         object(properties, &[])
     },
-    read_only: false,
+    access: Access::Acts,
     open_world: false,
     call: link,
 };
@@ -150,7 +150,7 @@ pub(super) const UNLINK: Tool = Tool {
         properties.insert("threadId".to_owned(), thread_property());
         object(properties, &[])
     },
-    read_only: false,
+    access: Access::Acts,
     open_world: false,
     call: unlink,
 };
@@ -164,7 +164,7 @@ pub(super) const LIST_THREAD: Tool = Tool {
         properties.insert("threadId".to_owned(), thread_property());
         object(properties, &[])
     },
-    read_only: true,
+    access: Access::Reads,
     open_world: false,
     call: list_thread,
 };
