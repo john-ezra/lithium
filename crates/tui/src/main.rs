@@ -6,6 +6,7 @@ mod changes;
 mod chooser;
 mod conversation;
 mod drafts;
+mod find;
 mod fit;
 mod input;
 mod limits;
@@ -19,6 +20,7 @@ mod recall;
 #[cfg(test)]
 mod reconnecting;
 mod screen;
+mod search;
 mod terminal;
 #[cfg(test)]
 mod testing;

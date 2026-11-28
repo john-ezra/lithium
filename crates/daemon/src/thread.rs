@@ -138,6 +138,14 @@ impl Thread {
         self.record.subscribe()
     }
 
+    /// What `read` makes of the thread as it stands, which it reads under the thread's lock, so that it should be
+    /// quick; or `None` once the thread is deleted.
+    pub(crate) fn read<R>(&self, read: impl FnOnce(&Snapshot) -> R) -> Option<R> {
+        let state = self.record.lock();
+        state.events.as_ref()?;
+        Some(read(&state.thread))
+    }
+
     /// Every event that changes the thread from now on, or none once the thread is deleted.
     pub fn events(&self) -> Option<broadcast::Receiver<ThreadEvent>> {
         Some(self.record.lock().events.as_ref()?.subscribe())

@@ -3,6 +3,7 @@
 //! it, so that a client that opens the thread late draws what one that watched every event come draws. It knows
 //! nothing of other threads, and says what the user's keys asked of the daemon rather than send it.
 
+use crate::find::{self, Look};
 use crate::fit::{
     broken, columns, cut_end, least, one_line, pre_wrapped, printable, printable_line, wrapped, wrapped_within,
 };
@@ -15,7 +16,7 @@ use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
-use opentui::widget::MarkdownColors;
+use opentui::widget::{InlineSpan, MarkdownColors};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
@@ -79,6 +80,8 @@ pub struct Conversation {
     waiting_messages: Vec<WaitingRow>,
     /// The user's waiting message the message box edits, if it edits one.
     editing: Option<Editing>,
+    /// What find found, while it looks for something.
+    finding: Option<Finding>,
     scroll: ScrollBox,
     panel: Panel,
     /// The conversation, scrolled, above the panel.
@@ -126,6 +129,7 @@ impl Conversation {
                 waiting,
                 waiting_messages: Vec::new(),
                 editing: None,
+                finding: None,
                 scroll: scroll.clone(),
                 panel,
                 view,
@@ -234,10 +238,15 @@ impl Conversation {
         }
     }
 
-    /// Shows `thread`, as the daemon tells it whole, in place of everything shown.
+    /// Shows `thread`, as the daemon tells it whole, in place of everything shown, and finds again in it what find
+    /// looked for, if it looked for anything.
     pub fn show(&mut self, app: &App, thread: Thread) {
         self.thread = thread;
+        let sought = self.finding.take().map(|finding| finding.marking.borrow().sought.iter().collect::<String>());
         self.draw_afresh(app);
+        if let Some(sought) = sought {
+            self.find(app, &sought, None);
+        }
     }
 
     /// Draws again, for the terminal's width, what is cut to it: the rows of calls, of requests, and of questions, in
@@ -766,7 +775,7 @@ impl Conversation {
     /// and says whether it did: page up and page down by its rows but two, as T3 Code pages by its height but a margin
     /// that keeps a line of what was there in sight; alt+up and alt+down by a row; and ctrl+home and ctrl+end to its
     /// start and its end, where it follows the conversation again as it grows. None of them is the message box's.
-    fn scroll_key(&self, key: &KeyEvent) -> bool {
+    pub fn scroll_key(&self, key: &KeyEvent) -> bool {
         let rows = f64::from(self.given.conversation);
         if rows == 0.0 {
             return false;
@@ -977,6 +986,183 @@ impl Conversation {
         self.end_edit(app)
     }
 
+    /// Finds `query` in the conversation as it reads, ignoring case, marking each match, and steps to the first at or
+    /// after the top of what shows, or, `from` a message, the first in it or after it; or, where none is, the first.
+    /// It says which match it stepped to of how many, or nothing where nothing is looked for. What it found stays as
+    /// found until it is asked again, as T3 Code's find answers for the thread as it stood when asked.
+    ///
+    /// It finds in the user's messages and in the agent's finished replies, in a reply's prose but not its code
+    /// blocks, which are drawn without a way to mark what they hold.
+    pub fn find(&mut self, app: &App, query: &str, from: Option<ItemId>) -> Option<(usize, usize)> {
+        self.end_find();
+        let sought = find::sought(query);
+        if sought.is_empty() {
+            return None;
+        }
+        let look = Look::new(&self.theme);
+        let marking = Rc::new(RefCell::new(Marking { sought, active: None, look, counting: None }));
+        let mut finding = Finding { matches: Vec::new(), at: None, marking, hooked: Vec::new() };
+        for item in &self.thread.items {
+            // Text holding no match holds none as it reads.
+            let ranges = find::occurrences(&item.text, &finding.marking.borrow().sought);
+            if ranges.is_empty() {
+                continue;
+            }
+            match self.items.get(&item.id) {
+                Some(Shown::Own { body: Body::Plain(_), .. }) => {
+                    finding.matches.extend(ranges.iter().map(|range| Match { item: item.id, offset: range.start }));
+                }
+                Some(Shown::Own { body: Body::Markdown(markdown, _), .. })
+                    if item.kind == ItemKind::AssistantText && item.state != ItemState::Open =>
+                {
+                    let (marking, id) = (Rc::downgrade(&finding.marking), item.id);
+                    finding.marking.borrow_mut().counting = Some(Counting { item: id, from: 0, found: Vec::new() });
+                    let text = item.text.clone();
+                    markdown.inline_hook(move |spans, context| mark_reply(&marking, id, &text, spans, context.source));
+                    finding.hooked.push(id);
+                    let counted = finding.marking.borrow_mut().counting.take();
+                    let found = counted.map(|counted| counted.found).unwrap_or_default();
+                    finding.matches.extend(found.into_iter().map(|offset| Match { item: id, offset }));
+                }
+                _ => {}
+            }
+        }
+        let order: HashMap<ItemId, usize> =
+            self.thread.items.iter().enumerate().map(|(at, item)| (item.id, at)).collect();
+        let start = match from.and_then(|from| order.get(&from)) {
+            Some(&from) => {
+                finding.matches.iter().position(|found| order.get(&found.item).is_some_and(|at| *at >= from))
+            }
+            None => {
+                let top = self.scroll.scroll_position().1;
+                finding.matches.iter().position(|found| self.row_of(app, found).is_some_and(|row| row >= top))
+            }
+        };
+        let total = finding.matches.len();
+        let plain: Vec<ItemId> =
+            finding.matches.iter().map(|found| found.item).filter(|id| !finding.hooked.contains(id)).collect();
+        self.finding = Some(finding);
+        for id in dedup(plain) {
+            self.mark_found(id);
+        }
+        if total == 0 {
+            return Some((0, 0));
+        }
+        let at = start.unwrap_or(0);
+        self.step_to(app, at);
+        Some((at, total))
+    }
+
+    /// Steps find to the next match, `forward`, or the one before, round from the last to the first, and says which it
+    /// stepped to of how many; or nothing where nothing is looked for.
+    pub fn find_step(&mut self, app: &App, forward: bool) -> Option<(usize, usize)> {
+        let finding = self.finding.as_ref()?;
+        let total = finding.matches.len();
+        let Some(at) = finding.at else { return Some((0, total)) };
+        let at = if forward { (at + 1) % total } else { (at + total - 1) % total };
+        self.step_to(app, at);
+        Some((at, total))
+    }
+
+    /// Which match find stepped to of how many, while it looks for something.
+    pub fn found(&self) -> Option<(usize, usize)> {
+        self.finding.as_ref().map(|finding| (finding.at.unwrap_or(0), finding.matches.len()))
+    }
+
+    /// Ends find, which marks nothing more.
+    pub fn end_find(&mut self) {
+        let Some(finding) = self.finding.take() else { return };
+        for id in &finding.hooked {
+            if let Some(Shown::Own { body: Body::Markdown(markdown, _), .. }) = self.items.get(id) {
+                markdown.remove_inline_hook();
+            }
+        }
+        for found in dedup(finding.matches.iter().map(|found| found.item).collect()) {
+            if let (Some(Shown::Own { body: Body::Plain(text), .. }), Some(item)) =
+                (self.items.get(&found), item(&self.thread, found))
+            {
+                text.set_text(item.text.as_str());
+            }
+        }
+    }
+
+    /// Steps find to the match numbered `at`, marking it more strongly than the rest, and scrolls to it.
+    fn step_to(&mut self, app: &App, at: usize) {
+        let Some(finding) = self.finding.as_mut() else { return };
+        let was = finding.at.replace(at).map(|was| finding.matches[was].item);
+        let now = finding.matches[at].item;
+        let nth = finding.matches[..at].iter().rev().take_while(|found| found.item == now).count();
+        finding.marking.borrow_mut().active = Some((now, nth));
+        if let Some(was) = was.filter(|was| *was != now) {
+            self.mark_found(was);
+        }
+        self.mark_found(now);
+        // Laid out as it now stands only by the next frame, which the scroll then follows.
+        let (me, asked) = (self.me.clone(), app.frame_number());
+        app.animate(move |cx, _| {
+            if cx.app().frame_number() <= asked {
+                return true;
+            }
+            let Some(conversation) = me.upgrade() else { return false };
+            let Ok(conversation) = conversation.try_borrow() else { return true };
+            conversation.scroll_to_found(cx.app());
+            false
+        });
+    }
+
+    /// Marks the matches find found in the item `id`, the one stepped to more strongly.
+    fn mark_found(&self, id: ItemId) {
+        let (Some(finding), Some(item)) = (&self.finding, item(&self.thread, id)) else { return };
+        match self.items.get(&id) {
+            Some(Shown::Own { body: Body::Plain(text), .. }) => {
+                let marking = finding.marking.borrow();
+                let ranges = find::occurrences(&item.text, &marking.sought);
+                let active = marking.active.filter(|(at, _)| *at == id).map(|(_, nth)| nth);
+                let pieces =
+                    find::marked(vec![Span::raw(item.text.clone())], |piece| piece, &ranges, active, &marking.look);
+                text.set_text(pieces);
+            }
+            Some(Shown::Own { body: Body::Markdown(markdown, _), .. }) if finding.hooked.contains(&id) => {
+                // The hook numbers the matches only as it runs over the whole reply.
+                finding.marking.borrow_mut().counting = Some(Counting { item: id, from: 0, found: Vec::new() });
+                markdown.rerun_inline_hook(|_| true);
+                finding.marking.borrow_mut().counting = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// Scrolls the conversation to bring the match find stepped to to the middle of its rows, as T3 Code's find does.
+    fn scroll_to_found(&self, app: &App) {
+        let Some(finding) = &self.finding else { return };
+        let Some(row) = finding.at.and_then(|at| self.row_of(app, &finding.matches[at])) else { return };
+        let rows = f64::from(self.scroll.rect().height);
+        self.scroll.scroll_to(0.0, (row - (rows - 1.0) / 2.0).max(0.0).floor());
+    }
+
+    /// The row of the conversation `found` is on, from its first row, as the last frame laid the conversation out: in
+    /// a message, the row its wrapping puts it on, and in a reply, which Markdown lays out, as far down its rows as the
+    /// paragraph holding it is down its lines.
+    fn row_of(&self, app: &App, found: &Match) -> Option<f64> {
+        let top = self.scroll.content_view().rect().screen_y;
+        let item = item(&self.thread, found.item)?;
+        match self.items.get(&found.item)? {
+            Shown::Own { body: Body::Plain(text), .. } => {
+                let rect = text.rect();
+                let room = rect.width.max(0.0) as usize;
+                let above = wrapped(app, &item.text[..found.offset], room).len().saturating_sub(1);
+                Some(rect.screen_y - top + above as f64)
+            }
+            Shown::Own { body: Body::Markdown(markdown, _), .. } => {
+                let rect = markdown.rect();
+                let lines = item.text.lines().count().max(1);
+                let above = item.text[..found.offset].matches('\n').count();
+                Some(rect.screen_y - top + f64::from(rect.height) * above as f64 / lines as f64)
+            }
+            _ => None,
+        }
+    }
+
     /// The user's messages that wait, oldest first, which the user may edit, remove, or send into the turn.
     pub fn users_waiting(&self) -> Vec<ItemId> {
         let waiting = self.thread.waiting.iter().map(|message| message.id);
@@ -999,6 +1185,81 @@ impl Conversation {
     pub fn delegates(&self) -> bool {
         self.thread.tasks.iter().any(|task| task.ended.is_none())
     }
+}
+
+/// What find found: each match, in the order the conversation reads, the one stepped to, and what marks them.
+struct Finding {
+    matches: Vec<Match>,
+    at: Option<usize>,
+    marking: Rc<RefCell<Marking>>,
+    /// The replies whose Markdown marks the matches in them, which it does by the hook find gives it.
+    hooked: Vec<ItemId>,
+}
+
+/// A match find found in the item `item`, at the byte `offset` of its text, or, in a reply, of the paragraph holding
+/// it.
+struct Match {
+    item: ItemId,
+    offset: usize,
+}
+
+/// What the hooks that mark the matches in the agent's replies read: what is looked for, the match stepped to, by
+/// its item and its number among the item's matches, and, while a reply is marked afresh, where its matches are.
+struct Marking {
+    sought: Vec<char>,
+    active: Option<(ItemId, usize)>,
+    look: Look,
+    counting: Option<Counting>,
+}
+
+/// The matches of the reply `item` as its hook runs over it whole, by the offset in its text of the paragraph that
+/// holds each, found from `from` on, as its paragraphs come in order.
+struct Counting {
+    item: ItemId,
+    from: usize,
+    found: Vec<usize>,
+}
+
+/// The pieces of a paragraph of the reply `item`, whose text is `text`, with the matches in them marked, as the hook
+/// gets them with the paragraph's `source`.
+fn mark_reply(
+    marking: &Weak<RefCell<Marking>>,
+    item: ItemId,
+    text: &str,
+    pieces: Vec<InlineSpan>,
+    source: &str,
+) -> Vec<InlineSpan> {
+    let Some(marking) = marking.upgrade() else { return pieces };
+    let Ok(mut marking) = marking.try_borrow_mut() else { return pieces };
+    let read: String = pieces.iter().map(|piece| piece.span.content.as_ref()).collect();
+    let ranges = find::occurrences(&read, &marking.sought);
+    if ranges.is_empty() {
+        return pieces;
+    }
+    let first = match &mut marking.counting {
+        Some(counting) if counting.item == item => {
+            let at = text
+                .get(counting.from..)
+                .and_then(|rest| rest.find(source))
+                .map_or(counting.from, |at| counting.from + at);
+            counting.from = at;
+            let first = counting.found.len();
+            counting.found.extend(std::iter::repeat_n(at, ranges.len()));
+            Some(first)
+        }
+        _ => None,
+    };
+    let active = match (first, marking.active) {
+        (Some(first), Some((at, nth))) if at == item => nth.checked_sub(first).filter(|nth| *nth < ranges.len()),
+        _ => None,
+    };
+    find::marked(pieces, |piece| &mut piece.span, &ranges, active, &marking.look)
+}
+
+/// `ids` in their order, each once.
+fn dedup(mut ids: Vec<ItemId>) -> Vec<ItemId> {
+    ids.dedup();
+    ids
 }
 
 /// What drawing the rows of a call, a request, or questions takes besides the item: the columns they have, what asks

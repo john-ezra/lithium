@@ -28,6 +28,7 @@ mod jsonrpc;
 mod machines;
 mod projects;
 mod remembered;
+mod search;
 mod socket;
 mod store;
 mod terminal;

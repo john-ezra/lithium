@@ -468,6 +468,17 @@ impl List {
         self.threads.get(&id)
     }
 
+    /// The project `id`, as the daemon last told it.
+    pub fn project(&self, id: ProjectId) -> Option<&Project> {
+        self.projects.get(&id)
+    }
+
+    /// The summary of each thread that shows in a row of its own and is not archived, as the daemon last told it, in
+    /// no order.
+    pub fn listed(&self) -> impl Iterator<Item = &ThreadSummary> {
+        self.threads.values().filter(|thread| !self.under_parent(thread) && thread.place.archived.is_none())
+    }
+
     /// The project whose folder is `folder`, if one is.
     pub fn project_in(&self, folder: &str) -> Option<&Project> {
         self.projects.values().find(|project| project.folder == folder)

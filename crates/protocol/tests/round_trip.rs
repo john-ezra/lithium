@@ -1,11 +1,12 @@
 use nullcode_protocol::{
     Answer, Attachment, Bytes, Change, ChangedFile, Choice, ClientMessage, Command, CommandList, ContentHash, Contents,
-    Cut, DaemonMessage, DelegatedFrom, Delivery, Diff, FileDiff, FileEntry, GitAct, GitAction, GitDone, GitStatus,
-    Head, Heard, Hello, Input, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, LinkSource, Model, ModelList,
-    ModelOption, Models, NewWorktree, OptionValue, Options, Organize, Place, Project, ProjectId, PullRequestLink,
-    Question, Questions, Remembered, Removable, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings,
-    Since, Skill, Takes, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent,
-    ThreadId, ThreadState, ThreadSummary, Uncommitted, Used, WaitingMessage, Window, decode, encode,
+    Cut, DaemonMessage, DelegatedFrom, Delivery, Diff, FileDiff, FileEntry, FoundMessage, FoundThread, GitAct,
+    GitAction, GitDone, GitStatus, Head, Heard, Hello, Hint, HintField, Input, Item, ItemId, ItemKind, ItemState,
+    Limit, Limits, Lines, LinkSource, Marked, Model, ModelList, ModelOption, Models, NewWorktree, OptionValue, Options,
+    Organize, Place, Project, ProjectId, PullRequestLink, Question, Questions, Remembered, Removable, Reply, Request,
+    RuntimeMode, Selection, SendId, Setting, Settings, Since, Skill, Takes, Task, TaskEnd, TaskStatus, TerminalEvent,
+    TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Uncommitted, Used,
+    WaitingMessage, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -235,6 +236,19 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::Files { folder: text.clone(), query: text.clone(), request: u64::MAX });
     let entries = vec![FileEntry { path: text.clone(), folder: true }];
     round_trip(&DaemonMessage::Files { request: u64::MAX, entries, truncated: true });
+    round_trip(&ClientMessage::Search { query: text.clone(), request: u64::MAX });
+    let marks = vec![Marked { start: 0, end: u32::MAX }];
+    let threads = [HintField::Branch, HintField::Project]
+        .map(|field| FoundThread { thread, hint: Some(Hint { field, text: text.clone(), marks: marks.clone() }) });
+    let messages = vec![FoundMessage {
+        thread,
+        item,
+        user: true,
+        snippet: text.clone(),
+        marks: marks.clone(),
+        find: text.clone(),
+    }];
+    round_trip(&DaemonMessage::Found { request: u64::MAX, threads: threads.to_vec(), messages });
     let changes = every(Change::Added, |change| match change {
         Change::Added => Some(Change::Deleted),
         Change::Deleted => Some(Change::Modified),
