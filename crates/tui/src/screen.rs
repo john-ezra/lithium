@@ -345,6 +345,7 @@ pub fn build(
                     screen.menu.found(*request, entries.clone());
                     screen.refresh(app);
                 }
+                DaemonMessage::Linear { .. } => {}
             }
             if !matches!(message, DaemonMessage::Terminal { .. } | DaemonMessage::Diff { .. }) {
                 screen.follow_delegated(app);

@@ -123,6 +123,7 @@ mod diff;
 mod frame;
 mod git;
 mod hex;
+mod linear;
 mod local;
 mod log;
 pub mod machines;
@@ -135,6 +136,9 @@ pub use choice::{ModelOption, OptionValue, Options, Remembered};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 pub use frame::{DecodeError, decode, encode};
 pub use git::{ChangedFile, GitAct, GitAction, GitDone, GitStatus};
+pub use linear::{
+    Binding, IssueLink, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, LinkSource, Team, TeamIssues,
+};
 pub use local::{LONGEST_SOCKET_PATH, LocalUser, local_socket_path, state_directory, temporary_path_for_sockets};
 pub use log::log_panics_by_place_only;
 pub use send_id::SendId;
@@ -341,6 +345,10 @@ pub enum ClientMessage {
     /// The daemon answers with [`DaemonMessage::ProjectRemoved`] once it is gone, or with [`DaemonMessage::Refused`],
     /// when the threads deleted until then stay deleted.
     RemoveProject { project: ProjectId },
+    /// Asks `ask` of the daemon's connection to Linear, which the daemon answers with a [`DaemonMessage::Linear`]
+    /// naming `request`, which may come after the answers to what was sent after it. Only this, and an agent's own
+    /// call of the daemon's tools for issues, has the daemon reach Linear.
+    Linear { request: u64, ask: LinearAsk },
 }
 
 /// A new Git worktree for a thread to start in, on a new branch from the commit the folder's repository is at.
@@ -577,6 +585,11 @@ pub enum DaemonMessage {
         send_id: SendId,
         reason: String,
     },
+    /// What came of the [`ClientMessage::Linear`] numbered `request`.
+    Linear {
+        request: u64,
+        answer: LinearAnswer,
+    },
 }
 
 /// A worktree the daemon made for a thread, which no other thread works in, and which deleting the thread may remove.
@@ -808,6 +821,15 @@ pub enum ThreadEvent {
     WaitingRemoved {
         item: ItemId,
     },
+    /// The issue `link` names was linked to the thread, by the user or its agent.
+    IssueLinked {
+        link: IssueLink,
+    },
+    /// The issue `key` of the team `team` is no longer linked to the thread. The issue itself is not changed.
+    IssueUnlinked {
+        team: String,
+        key: String,
+    },
 }
 
 /// A task a thread's agent delegated to another thread, its child, as the delegating thread holds it.
@@ -935,6 +957,9 @@ pub struct Thread {
     /// The task this thread was started for, if it is a child thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_from: Option<DelegatedFrom>,
+    /// The issues linked to the thread, in the order they were linked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<IssueLink>,
 }
 
 /// What the user chose for a thread's agent to run on. A thread that holds none runs on the provider's own model in
@@ -1405,6 +1430,7 @@ impl Thread {
             selection: None,
             tasks: Vec::new(),
             delegated_from: None,
+            issues: Vec::new(),
         }
     }
 
@@ -1427,6 +1453,12 @@ impl Thread {
                 }
             }
             ThreadEvent::WaitingRemoved { item } => self.waiting.retain(|waiting| waiting.id != *item),
+            ThreadEvent::IssueLinked { link } => {
+                if !self.issues.iter().any(|held| held.names(&link.team, &link.key)) {
+                    self.issues.push(link.clone());
+                }
+            }
+            ThreadEvent::IssueUnlinked { team, key } => self.issues.retain(|held| !held.names(team, key)),
             ThreadEvent::Woke { item, text } => {
                 self.running_turn = Some(*item);
                 self.items.push(Item {
