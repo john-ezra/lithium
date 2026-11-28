@@ -158,10 +158,6 @@ impl Content {
 
 /// Has the disk keep what has been made, renamed, and removed in `directory`.
 pub(super) fn sync_directory(directory: &Path) -> io::Result<()> {
-    #[cfg(test)]
-    if tests::failing(directory) {
-        return Err(io::Error::other("the test has this directory's sync fail"));
-    }
     File::open(directory)?.sync_all()
 }
 
@@ -190,24 +186,7 @@ pub(super) mod tests {
     use crate::store::tests::TestDirectory;
     use crate::store::{Origin, Store};
     use nullcode_protocol::SendId;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    thread_local! {
-        /// The directory whose syncs on this thread fail, if one does.
-        pub(in crate::store) static FAILING: std::cell::RefCell<Option<PathBuf>> =
-            const { std::cell::RefCell::new(None) };
-        /// Whether that directory, once a sync of it fails, lets nothing more be made in it or removed from it.
-        pub(in crate::store) static SEALED_ON_FAILING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-
-    /// Whether syncing `directory` is to fail on this thread.
-    pub(super) fn failing(directory: &Path) -> bool {
-        let failing = FAILING.with_borrow(|failing| failing.as_deref() == Some(directory));
-        if failing && SEALED_ON_FAILING.get() {
-            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o500)).unwrap();
-        }
-        failing
-    }
+    use std::os::unix::fs::MetadataExt;
 
     /// The store in `directory`, opened, and a thread it has made, to keep content for.
     fn keeping(directory: &TestDirectory) -> (Store, ThreadId) {

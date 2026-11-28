@@ -356,15 +356,10 @@ impl Store {
                 return Err(error);
             }
             // The thread is used only once its file is on disk, so that it is never recorded into a file that is
-            // lost, unless the file cannot be taken back: with its header whole it is the thread whenever it is read,
-            // so it is the thread this start made, and a start sent again finds it rather than make another.
+            // lost.
             if let Err(error) = file.sync_all().and_then(|()| sync_directory(&self.0.threads)) {
-                let Err(removal) = std::fs::remove_file(&path) else { return Err(error) };
-                eprintln!(
-                    "nullcoded: thread {} is started though the disk may not keep its file, which cannot be removed \
-                     ({removal}): {error}",
-                    id.0
-                );
+                let _ = std::fs::remove_file(&path);
+                return Err(error);
             }
             let whole = line.len() as u64;
             let file = ThreadFile { path, target: Arc::new(OnDisk), length: whole, whole };
@@ -1302,33 +1297,6 @@ pub(crate) mod tests {
 
         assert!(refused.is_err(), "a thread deleted kept content");
         assert_eq!(std::fs::read_dir(directory.0.join("content")).unwrap().count(), 0, "a content file was written");
-    }
-
-    /// A new thread's file that the disk may not keep, as when its directory cannot be synced, and that cannot be taken
-    /// back is the thread started, since its header is whole and the daemon, starting, reads it as the thread: the
-    /// start is not refused, to be sent again and make a second file with its identifier, and the thread it is is the
-    /// one the next daemon loads.
-    #[test]
-    fn a_new_threads_file_that_cannot_be_taken_back_is_the_thread_started() {
-        let directory = TestDirectory::new();
-        let store = started(&directory);
-        let threads = directory.0.join("threads");
-        let send_id = SendId::new().unwrap();
-        content::tests::FAILING.set(Some(threads.clone()));
-        content::tests::SEALED_ON_FAILING.set(true);
-        let created = store.create("test", "/", &Origin::default(), send_id).map(|stored| stored.thread.id);
-        content::tests::FAILING.set(None);
-        content::tests::SEALED_ON_FAILING.set(false);
-        std::fs::set_permissions(&threads, std::fs::Permissions::from_mode(0o700)).unwrap();
-        store.close();
-        drop(store);
-        let mut loaded = Vec::new();
-        Store::open(&directory.0).unwrap().load_threads(|thread| loaded.push(thread.unwrap().thread)).unwrap();
-
-        let started: Vec<ThreadId> =
-            loaded.iter().filter(|thread| thread.started_by == Some(send_id)).map(|thread| thread.id).collect();
-        assert_eq!(created.ok(), Some(ThreadId(1)));
-        assert_eq!(started, [ThreadId(1)]);
     }
 
     /// Once every id has been given, a start is refused and takes none, so `last-thread`, written as a thread is
