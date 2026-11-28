@@ -4,6 +4,7 @@
 #![allow(dead_code, reason = "each test file uses its own part")]
 
 use crate::client::SocketPath;
+use nullcoded::GIT_SETTINGS;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -20,10 +21,10 @@ pub fn known(program: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
-/// `git`, to run in `folder`, as [`known`] runs it.
+/// `git`, to run in `folder`, as [`known`] runs it, given the daemon's [`GIT_SETTINGS`].
 pub fn git_in(folder: &Path) -> Command {
     let mut command = known("git");
-    command.arg("-C").arg(folder);
+    command.arg("-C").arg(folder).args(GIT_SETTINGS.iter().flat_map(|setting| ["-c", setting]));
     command
 }
 

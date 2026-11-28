@@ -205,7 +205,7 @@ mod tests {
     #[test]
     fn what_the_program_says_when_it_stops_is_one_printable_line() {
         let directory = TestDirectory::new("failure");
-        let path = directory.0.join("x\rbad\u{1b}]0;title\u{7}/so\u{301}ck\n界");
+        let path = directory.socket("x\rbad\u{1b}]0;title\u{7}/so\u{301}ck\n界");
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let error = runtime.block_on(Link::connect(&path)).err().expect("no daemon listens there");
 

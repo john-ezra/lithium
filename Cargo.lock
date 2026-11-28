@@ -523,6 +523,7 @@ name = "nullcode"
 version = "0.1.0"
 dependencies = [
  "nullcode-protocol",
+ "nullcode-testing",
  "nullcoded",
  "opentui",
  "tokio",
@@ -549,12 +550,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nullcode-testing"
+version = "0.1.0"
+
+[[package]]
 name = "nullcoded"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol-schema",
  "libc",
  "nullcode-protocol",
+ "nullcode-testing",
  "serde",
  "serde_json",
  "sha2",
