@@ -176,7 +176,7 @@ impl Translator {
 
     fn started(&mut self, item: ThreadItem, steps: &mut Vec<Step>) {
         match item {
-            ThreadItem::AgentMessage { id, text } => {
+            ThreadItem::AgentMessage { id, text } | ThreadItem::Plan { id, text } => {
                 self.texts
                     .entry(id.clone())
                     .or_insert_with(|| Text::new(ItemKind::AssistantText))
@@ -203,7 +203,7 @@ impl Translator {
 
     fn completed(&mut self, item: ThreadItem, steps: &mut Vec<Step>) {
         let (id, whole) = match &item {
-            ThreadItem::AgentMessage { id, text } => (id, text.clone()),
+            ThreadItem::AgentMessage { id, text } | ThreadItem::Plan { id, text } => (id, text.clone()),
             ThreadItem::Reasoning { id, summary, .. } => (id, summary.join(PARTS)),
             item => {
                 let Some((id, title)) = call(item) else { return };
@@ -219,8 +219,10 @@ impl Translator {
                 return;
             }
         };
-        let kind =
-            if matches!(item, ThreadItem::AgentMessage { .. }) { ItemKind::AssistantText } else { ItemKind::Thinking };
+        let kind = match item {
+            ThreadItem::AgentMessage { .. } | ThreadItem::Plan { .. } => ItemKind::AssistantText,
+            _ => ItemKind::Thinking,
+        };
         let text = self.texts.remove(id).unwrap_or_else(|| Text::new(kind));
         text.settle(id, &whole, steps);
     }

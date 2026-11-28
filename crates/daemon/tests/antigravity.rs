@@ -6,7 +6,7 @@ mod client;
 
 use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Thinking, ToolCall, UserMessage};
 use agent_client_protocol_schema::v1::InitializeRequest;
-use client::{Client, Run, SocketPath, temp_folder};
+use client::{Client, Run, SocketPath, supervised, temp_folder};
 use nullcode_protocol::{
     Answer, Attachment, ClientMessage, ItemId, ItemKind, ItemState, Limits, Request, SendId, Setting, Settings, Thread,
 };
@@ -152,8 +152,8 @@ fn prompts(steps: &[Step]) -> Vec<String> {
 }
 
 fn agents(antigravity: &Antigravity) -> Agents {
-    let antigravity = antigravity.clone();
-    Agents::new().register("antigravity", move |folder, kept| Box::new(antigravity.agent(folder, kept)))
+    let (lister, antigravity) = (antigravity.lister(), antigravity.clone());
+    Agents::new().register_choosing("antigravity", move |folder, kept| Box::new(antigravity.agent(folder, kept)), lister)
 }
 
 /// Starts a thread on Antigravity and sends it `prompts` one turn apart, returning the thread after them.
@@ -323,7 +323,7 @@ async fn replay_answering(answers: [Answer; 2]) -> Thread {
                 thread: thread.id,
                 text: prompt,
                 send_id: SendId::new().unwrap(),
-                selection: None,
+                selection: supervised(),
             })
             .await;
         let requests = |thread: &Thread| thread.items.iter().filter(|item| item.kind == PermissionRequest).count();
@@ -700,7 +700,7 @@ async fn what_agy_writes_that_null_code_does_not_know_is_passed_over_and_an_unkn
     client::start_daemon(&path, agents(&antigravity));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
-    client.exchange(&mut thread, "First").await;
+    client.exchange_on(&mut thread, "First", supervised()).await;
     client.exchange(&mut thread, "Second").await;
 
     assert_eq!(
@@ -749,7 +749,7 @@ async fn a_request_open_as_the_user_interrupts_is_answered_as_cancelled() {
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
-            selection: None,
+            selection: supervised(),
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
@@ -792,7 +792,7 @@ async fn a_request_with_no_option_for_the_users_answer_is_answered_as_cancelled(
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
-            selection: None,
+            selection: supervised(),
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
@@ -843,7 +843,10 @@ async fn a_request_open_as_the_turn_ends_is_answered_as_cancelled_without_waitin
     .concat();
     let (antigravity, given) = scripted(vec![process]);
 
-    let thread = conversed(&antigravity, &["First"]).await;
+    let path = SocketPath::new();
+    client::start_daemon(&path, agents(&antigravity));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
+    client.exchange_on(&mut thread, "First", supervised()).await;
 
     assert_eq!(conversation(&thread)[1..], [(PermissionRequest, "ls", true)]);
     assert_eq!(received(&given, 0, 4).await[3..], [cancelled(json!("p"))]);
@@ -933,7 +936,7 @@ async fn a_request_shows_the_input_its_calls_updates_gave_or_else_says_none_was_
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
-            selection: None,
+            selection: supervised(),
         })
         .await;
     for (count, answer) in [(1, Answer::Allow), (2, Answer::Deny)] {

@@ -24,7 +24,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines};
 use tokio::process::Command;
 
 fn agents(codex: Codex) -> Agents {
-    Agents::new().register("codex", move |folder, kept| Box::new(codex.agent(folder, kept)))
+    let lister = codex.lister();
+    Agents::new().register_choosing("codex", move |folder, kept| Box::new(codex.agent(folder, kept)), lister)
 }
 
 /// Serves a daemon whose `codex` agent is `codex`, until the test's runtime ends.

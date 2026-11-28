@@ -6,7 +6,7 @@
 //! version Null Code was built with would fail to read whole. So they are read here with types of this module's own,
 //! which read only what Null Code uses and pass over the rest, a part at a time.
 
-use nullcode_protocol::{ItemKind, Setting, Settings};
+use nullcode_protocol::{ItemKind, Model, RuntimeMode, Selection, Setting, Settings};
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
@@ -63,6 +63,8 @@ pub(crate) struct Asked {
     pub deliberate: bool,
     /// The tool call the request is about, if the turn holds it.
     pub call: Option<Key>,
+    /// What kind of call it is, as Antigravity says, such as `read` or `execute`, if it says.
+    pub kind: Option<String>,
     /// The options that allow the call once and reject it once, by their ids, if Antigravity offers them.
     pub allow_once: Option<String>,
     pub reject_once: Option<String>,
@@ -258,7 +260,8 @@ impl Translator {
         let (allow_once, reject_once) = (option("allow_once"), option("reject_once"));
         let deliberate = input.is_none();
         let detail = input.map_or_else(|| UNSAID.to_owned(), |input| input.0);
-        Ok(Asked { text, detail, deliberate, call: call.map(|call| call.key), allow_once, reject_once })
+        let kind = params.tool_call.kind;
+        Ok(Asked { text, detail, deliberate, call: call.map(|call| call.key), kind, allow_once, reject_once })
     }
 
     /// Ends what the turn left open as it ends well: the text or thinking streaming, and each call, with what it had
@@ -336,7 +339,7 @@ pub(crate) fn opened(result: &RawValue) -> Option<String> {
 pub(crate) fn settings(result: &RawValue) -> Settings {
     let Ok(answer) = serde_json::from_str::<SessionAnswer>(result.get()) else { return Settings::default() };
     let model = answer.config_options.into_iter().flat_map(|options| options.0).find_map(|option| match option {
-        Maybe::Expected(ConfigOption { category: Some(category), current_value: Some(value) })
+        Maybe::Expected(ConfigOption { category: Some(category), current_value: Some(value), .. })
             if category == "model" =>
         {
             Some(value)
@@ -351,6 +354,119 @@ pub(crate) fn settings(result: &RawValue) -> Settings {
         current.flatten().and_then(|name| Setting::new(name.to_lowercase())).or_else(|| Setting::new(current_mode_id))
     });
     Settings { model: model.and_then(Setting::new), mode }
+}
+
+/// What a session can be set to run on, and what it runs on, as Antigravity last said.
+#[derive(Debug, Default)]
+pub(crate) struct Configurable {
+    /// The id of the option that sets the session's mode, if Antigravity offers one; otherwise a mode is set by the
+    /// protocol's own call for it.
+    pub mode_option: Option<String>,
+    /// The ids of the modes the session can run in.
+    pub modes: Vec<String>,
+    pub mode: Option<String>,
+    /// The id of the option that sets the model, if Antigravity offers one.
+    pub model_option: Option<String>,
+    pub models: Vec<Model>,
+    pub model: Option<String>,
+}
+
+impl Configurable {
+    /// Takes what `result` says, the result of opening a session or of setting one of its options.
+    pub(crate) fn hear_answer(&mut self, result: &RawValue) {
+        let Ok(answer) = serde_json::from_str::<SessionAnswer>(result.get()) else { return };
+        if let Some(ModeState { current_mode_id, available_modes }) = answer.modes {
+            let modes = available_modes.into_iter().flat_map(|modes| modes.0);
+            let modes: Vec<_> = modes.filter_map(|mode| expected(mode).map(|mode| mode.id)).collect();
+            if !modes.is_empty() {
+                self.modes = modes;
+            }
+            self.mode = Some(current_mode_id);
+        }
+        if let Some(options) = answer.config_options {
+            self.hear_options(options);
+        }
+    }
+
+    /// Takes what the parameters of a `session/update` notification of the session `session` say of the session's
+    /// mode or options, if they say anything.
+    pub(crate) fn hear_update(&mut self, session: &str, params: Option<&RawValue>) {
+        let Some(Ok(params)) = params.map(|params| serde_json::from_str::<UpdateParams>(params.get())) else { return };
+        if params.session_id != session {
+            return;
+        }
+        match serde_json::from_str::<Configured>(params.update.get()) {
+            Ok(Configured::CurrentModeUpdate { current_mode_id }) => self.mode = Some(current_mode_id),
+            Ok(Configured::ConfigOptionUpdate { config_options }) => self.hear_options(config_options),
+            Ok(Configured::Other) | Err(_) => {}
+        }
+    }
+
+    fn hear_options(&mut self, options: Each<ConfigOption>) {
+        for option in options.0.into_iter().filter_map(expected) {
+            let ConfigOption { id: Some(id), category: Some(category), current_value, options } = option else {
+                continue;
+            };
+            let choices: Vec<Choice> = options
+                .into_iter()
+                .flat_map(|options| options.0)
+                .filter_map(expected)
+                .flat_map(|listed| match listed {
+                    Listed::One(choice) => vec![choice],
+                    Listed::Group { options } => options.0.into_iter().filter_map(expected).collect(),
+                })
+                .collect();
+            match category.as_str() {
+                "mode" => {
+                    self.mode_option = Some(id);
+                    self.mode = current_value.or(self.mode.take());
+                    if !choices.is_empty() {
+                        self.modes = choices.into_iter().map(|choice| choice.value).collect();
+                    }
+                }
+                "model" => {
+                    self.model_option = Some(id);
+                    self.model = current_value.or(self.model.take());
+                    if !choices.is_empty() {
+                        self.models = choices
+                            .into_iter()
+                            .map(|Choice { value, name, description }| Model {
+                                name: name.unwrap_or_else(|| value.clone()),
+                                id: value,
+                                description: description.unwrap_or_default(),
+                            })
+                            .collect();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The mode a session runs in for what the user chose, of the modes `modes`, as T3 Code puts it: Plan while the user
+/// plans first, Antigravity's own Auto in Auto, each where the session has it, and otherwise its default, in which
+/// Antigravity asks before what its own settings say and Null Code answers as the user's mode does.
+pub(crate) fn mode_for(selection: &Selection, modes: &[String]) -> String {
+    // A mode may be named by an address that ends in its name.
+    let named = |name: &str| modes.iter().find(|mode| mode.rsplit('#').next() == Some(name));
+    let planning = if selection.plan { named("plan").or_else(|| named("architect")) } else { None };
+    let auto = if selection.mode == RuntimeMode::Auto { named("auto") } else { None };
+    planning.or(auto).cloned().unwrap_or_else(|| "default".to_owned())
+}
+
+/// Whether a permission request for a call of the kind `kind` is allowed without asking the user in `mode`, as T3
+/// Code decides it: a read never asks but in Auto, where Antigravity's own Auto has judged already what it asks, an
+/// edit does not in Auto-accept edits, and nothing does in Full access.
+pub(crate) fn allowed_unasked(mode: RuntimeMode, kind: Option<&str>) -> bool {
+    let reads = matches!(kind, Some("read" | "search" | "think"));
+    let edits = matches!(kind, Some("edit" | "delete" | "move"));
+    match mode {
+        RuntimeMode::ApprovalRequired => reads,
+        RuntimeMode::AutoAcceptEdits => reads || edits,
+        RuntimeMode::Auto => false,
+        RuntimeMode::FullAccess => true,
+    }
 }
 
 /// Why a turn ended, when Antigravity gives a reason Null Code does not know, or none.
@@ -432,9 +548,42 @@ struct ModeInfo {
 #[serde(rename_all = "camelCase")]
 struct ConfigOption {
     #[serde(default, deserialize_with = "lenient")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
     category: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     current_value: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    options: Option<Each<Listed>>,
+}
+
+/// A choice of an option, or a group of them.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Listed {
+    One(Choice),
+    Group { options: Each<Choice> },
+}
+
+#[derive(Deserialize)]
+struct Choice {
+    value: String,
+    #[serde(default, deserialize_with = "lenient")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    description: Option<String>,
+}
+
+/// The updates that say what a session runs on.
+#[derive(Deserialize)]
+#[serde(tag = "sessionUpdate", rename_all = "snake_case")]
+enum Configured {
+    #[serde(rename_all = "camelCase")]
+    CurrentModeUpdate { current_mode_id: String },
+    #[serde(rename_all = "camelCase")]
+    ConfigOptionUpdate { config_options: Each<ConfigOption> },
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Deserialize)]
@@ -540,6 +689,8 @@ struct RequestedCall {
     title: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     raw_input: Option<Input>,
+    #[serde(default, deserialize_with = "lenient")]
+    kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -559,6 +710,14 @@ struct Each<T>(Vec<Maybe<T>>);
 enum Maybe<T> {
     Expected(T),
     Unexpected(#[allow(dead_code, reason = "read only to tell it from what is expected")] IgnoredAny),
+}
+
+/// What `maybe` holds, if it is of the shape expected.
+fn expected<T>(maybe: Maybe<T>) -> Option<T> {
+    match maybe {
+        Maybe::Expected(value) => Some(value),
+        Maybe::Unexpected(_) => None,
+    }
 }
 
 /// A value of the shape `T`, or else `None`, as for a value that is missing.
@@ -843,6 +1002,7 @@ mod tests {
                 detail: "CommandLine: touch a\nWaitMsBeforeAsync: 5000".to_owned(),
                 deliberate: false,
                 call: Some(Key(1)),
+                kind: None,
                 allow_once: Some("allow".to_owned()),
                 reject_once: Some("deny".to_owned()),
             }
