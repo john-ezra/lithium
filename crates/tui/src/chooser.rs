@@ -207,7 +207,7 @@ impl Chooser {
     pub fn draw(&mut self, app: &App) {
         let (width, height) = app.size();
         let inside = usize::from(width).saturating_sub(2);
-        self.title.set_text(cut_end(app, "Model and permission mode", inside));
+        self.title.set_text(cut_end(app, "Model, options, and permission mode", inside));
         self.keys.set_text(fitted(app, KEYS, usize::from(width)));
         let room = usize::from(height).saturating_sub(2);
         let lines = self.lines(app, inside);
