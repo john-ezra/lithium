@@ -105,16 +105,16 @@
 //! client types reaches it as [`ClientMessage::TerminalInput`]. Whether a terminal runs is part of the thread,
 //! [`Thread::terminal`], so every client of the thread knows, following it or not.
 //!
-//! A [`ClientMessage::Delete`] deletes a thread: its agent is stopped, its terminal ended, and its record removed from
-//! disk, with the stored content no other thread refers to. The provider's own transcript of it, if the provider keeps
-//! one, is left alone. Once the thread is gone from disk the daemon answers with [`DaemonMessage::Deleted`], ends the
-//! thread for each connection that follows it with [`DaemonMessage::Gone`], after its last event, and takes it out of
-//! the list for each that follows the list with [`DaemonMessage::Unlisted`], after its last summary. A daemon
-//! never gives a deleted thread's id to another thread of the same state, so a client that still holds it is never
-//! shown another conversation under it by that daemon, or by one that comes back on that state. A daemon on other state
-//! numbers its threads by its own count, so an id names a thread only within one daemon's state. A connection that
-//! follows the thread's terminal is told it ended as for any terminal, by the terminal's own [`TerminalEvent::Ended`],
-//! which may come before the thread's end or after it.
+//! A [`ClientMessage::Delete`] deletes a thread: its agent is stopped, its terminal ended, its checkpoints let go of,
+//! and its record removed from disk, with the stored content no other thread refers to. The provider's own transcript
+//! of it, if the provider keeps one, is left alone. Once the thread is gone from disk the daemon answers with
+//! [`DaemonMessage::Deleted`], ends the thread for each connection that follows it with [`DaemonMessage::Gone`], after
+//! its last event, and takes it out of the list for each that follows the list with [`DaemonMessage::Unlisted`], after
+//! its last summary. A daemon never gives a deleted thread's id to another thread of the same state, so a client that
+//! still holds it is never shown another conversation under it by that daemon, or by one that comes back on that state.
+//! A daemon on other state numbers its threads by its own count, so an id names a thread only within one daemon's
+//! state. A connection that follows the thread's terminal is told it ended as for any terminal, by the terminal's own
+//! [`TerminalEvent::Ended`], which may come before the thread's end or after it.
 //!
 //! A client that pairs this machine with another speaks the [`machines`] protocol in place of this one, which its
 //! first line says.
@@ -266,12 +266,12 @@ pub enum ClientMessage {
     /// [`ThreadEvent::Answered`]. An answer to a request that has ended, or whose turn the user has interrupted, or
     /// that does not fit, changes nothing.
     Answer { thread: ThreadId, item: ItemId, answer: Answer },
-    /// Deletes the thread: its turn, if one runs, ends where it is, its agent is stopped, and its record is removed
-    /// from disk, with every stored content no other thread refers to, or, for any the daemon cannot remove then, at
-    /// its next start. The provider's own transcript of it is left alone. A worktree the daemon made for the thread is
-    /// left as it is, unless `remove_worktree`, when, once nothing of the thread runs, Git removes it, whatever it
-    /// holds; its branch stays either way. A send, interrupt, answer, reply, or look naming a thread the daemon no
-    /// longer has changes nothing.
+    /// Deletes the thread: its turn, if one runs, ends where it is, its agent is stopped, its checkpoints are let go of
+    /// in its folder's repository, and its record is removed from disk, with every stored content no other thread
+    /// refers to, or, for any the daemon cannot remove then, at its next start. The provider's own transcript of it is
+    /// left alone. A worktree the daemon made for the thread is left as it is, unless `remove_worktree`, when, once
+    /// nothing of the thread runs, Git removes it, whatever it holds; its branch stays either way. A send, interrupt,
+    /// answer, reply, or look naming a thread the daemon no longer has changes nothing.
     Delete { thread: ThreadId, remove_worktree: bool },
     /// Rewinds the conversation of `thread` to before the user's message `message`, as T3 Code's "Edit from here"
     /// does, if no turn runs and the agent's provider can: the provider's conversation goes back with it, and the

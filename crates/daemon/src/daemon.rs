@@ -786,21 +786,30 @@ impl Daemon {
         (!shared).then_some(worktree)
     }
 
-    /// Deletes the thread `id`, as [`Thread::delete`] says, takes it out of the table once it is gone from disk, and
-    /// ends its agent and its terminal, as [`Thread::stop`] and [`Terminals::end_all_of`] say. It returns once the
-    /// thread is gone from disk; or, if `remove_worktree`, once the worktree the daemon made for it is removed, if it
-    /// made one, which Git does only once nothing of the thread runs, with why not if it was not. The error says, for
-    /// the user, why the thread was not deleted.
+    /// Deletes the thread `id`, as [`Thread::delete`] says, takes it out of the table once it is gone from disk, ends
+    /// its agent and its terminal, as [`Thread::stop`] and [`Terminals::end_all_of`] say, and then lets go of its
+    /// checkpoints, as [`Checkpoints::forget_all`] says. It returns once the thread is gone from disk; or, if
+    /// `remove_worktree`, once the worktree the daemon made for it is removed, if it made one, which Git does only once
+    /// nothing of the thread runs, with why not if it was not. The error says, for the user, why the thread was not
+    /// deleted.
     pub(crate) async fn delete(&self, id: ThreadId, remove_worktree: bool) -> Result<Option<String>, String> {
         let thread = self.thread(id).ok_or_else(|| no_such_thread(id))?;
         thread.delete(self.store.clone()).await.map_err(|error| error.to_string())?;
         let served = self.lock().remove(&id);
         let worktree = served.as_ref().and_then(|served| served.origin.worktree.clone()).filter(|_| remove_worktree);
+        let forgetting = served.as_ref().map(|served| {
+            let repository = served.origin.worktree.as_ref().map(|worktree| worktree.repository.clone());
+            (served.checkpoints.clone(), [Some(thread.folder()), repository])
+        });
         // Its terminal, if one runs, begins to end as it is dropped, as every follower of it is told.
         drop(served);
         let terminals = self.terminals.clone();
         let ending = async move {
             tokio::join!(thread.stop(), terminals.end_all_of(id));
+            if let Some((checkpoints, places)) = forgetting {
+                let places: Vec<&Path> = places.iter().flatten().map(Path::new).collect();
+                checkpoints.forget_all(&places).await;
+            }
         };
         let Some(worktree) = worktree else {
             tokio::spawn(ending);

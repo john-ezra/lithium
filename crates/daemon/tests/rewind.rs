@@ -7,7 +7,7 @@ mod repository;
 use client::{Client, SocketPath, start_daemon};
 use nullcode_protocol::{ClientMessage, DaemonMessage, Diff, ItemId, NewWorktree, SendId, Thread};
 use nullcoded::{Agent, Agents, RewindFuture, Start, Turn, TurnFuture};
-use repository::{repository, text};
+use repository::{git, repository, text};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -103,4 +103,52 @@ async fn a_thread_rewound_to_before_a_message_with_its_files_is_as_it_was_before
     assert_eq!(Client::join(&path.0).await.open(thread.id).await, thread, "another client sees it otherwise");
     assert!(folder.join("first.txt").exists());
     assert!(!folder.join("second.txt").exists(), "the file the rewound turn wrote is still there");
+}
+
+/// Deleted, a thread takes its checkpoints out of its folder's repository, as T3 Code does, and leaves another
+/// thread's of the same folder there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_deleted_takes_its_checkpoints_and_leaves_another_threads() {
+    let path = SocketPath::new();
+    let agents = Agents::new().register("writer", |folder, _| -> Box<dyn Agent> {
+        Box::new(Writer { folder: folder.to_owned(), rewound: Arc::default() })
+    });
+    start_daemon(&path, agents);
+    let project = repository(&path, "project");
+    let mut client = Client::join(&path.0).await;
+    let mut started = Vec::new();
+    for message in ["deleted", "kept"] {
+        let send_id = SendId::new().unwrap();
+        let start = ClientMessage::Start {
+            agent: Some("writer".to_owned()),
+            folder: text(&project).to_owned(),
+            worktree: None,
+            send_id,
+        };
+        client.send(start).await;
+        let mut thread = loop {
+            if let Some(DaemonMessage::Opened { thread }) = client.message().await {
+                break thread;
+            }
+        };
+        client.exchange(&mut thread, message).await;
+        turn_paths(&mut client, &thread, thread.turns[0]).await;
+        started.push((thread.id, format!("refs/nullcode/checkpoints/{send_id}/")));
+    }
+    let [(deleted, deleted_refs), (_, kept_refs)] = &started[..] else { unreachable!() };
+    let checkpoints = || git(&project, &["for-each-ref", "--format=%(refname)", "refs/nullcode/checkpoints/"]);
+    assert!(checkpoints().contains(deleted_refs.as_str()), "{}", checkpoints());
+
+    client.send(ClientMessage::Delete { thread: *deleted, remove_worktree: false }).await;
+    while !matches!(client.message().await.expect("the daemon answers"), DaemonMessage::Deleted { .. }) {}
+    for _ in 0..250 {
+        if !checkpoints().contains(deleted_refs.as_str()) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let left = checkpoints();
+    assert!(!left.contains(deleted_refs.as_str()), "the deleted thread's checkpoints are still there: {left}");
+    assert_eq!(left, format!("{kept_refs}0\n{kept_refs}1"), "another thread's checkpoints went with it");
 }

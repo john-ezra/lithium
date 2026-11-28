@@ -191,6 +191,36 @@ impl Git {
             let _ = self.run(folder, purpose, PRINTED, ["update-ref", "-d", reference]).await;
         }
     }
+
+    /// Deletes every checkpoint under `prefix`, a thread's, as T3 Code does as the thread is deleted: in the repository
+    /// of the first of `places` that Git can list refs in, the refs under `prefix` whose last part names a checkpoint,
+    /// a turn's number or a rewind's, each by its own name, never what it points to. A place that is gone or in no
+    /// repository, and a ref already gone, are passed over.
+    pub(crate) async fn forget_all_checkpoints(&self, places: &[&Path], prefix: &str) {
+        let purpose = || Purpose::Checkpoint(Deadline::after(CHECKPOINT_LIMIT));
+        let named = |name: &str| name == "rewinding" || (!name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()));
+        for place in places {
+            let listing = ["for-each-ref", "--format=%(refname)", prefix];
+            let Ok(Ran { code: Some(0), stdout, .. }) = self.run(place, purpose(), STATUS_PRINTED, listing).await
+            else {
+                continue;
+            };
+            let deleting: String = stdout
+                .lines()
+                .filter(|reference| reference.strip_prefix(prefix).is_some_and(named))
+                .map(|reference| format!("delete {reference}\0\0"))
+                .collect();
+            if deleting.is_empty() {
+                return;
+            }
+            let Ok(scratch) = Scratch::new() else { return };
+            let file = scratch.0.join("deleting");
+            let Ok(input) = std::fs::write(&file, deleting).and_then(|()| std::fs::File::open(&file)) else { return };
+            let deletion = ["update-ref", "--no-deref", "-z", "--stdin"];
+            let _ = self.output_fed(place, purpose(), PRINTED, deletion, &[], Some(input)).await;
+            return;
+        }
+    }
 }
 
 /// Whether `printed`, what a `git clean` printed, has a line that begins with `mark`.

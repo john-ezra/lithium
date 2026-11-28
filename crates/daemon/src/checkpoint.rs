@@ -1,9 +1,10 @@
 //! A thread's checkpoints, one of its folder as each turn ends, as T3 Code keeps them: the checkpoint numbered `n` is
 //! of the folder once the thread's first `n` turns had ended, `0` before any. As each turn ends, its own is made; and
 //! before a turn that does not follow one ended so, as a thread's first turn, the first since the daemon started, or
-//! the first after a rewind, the one it starts from is made if it is missing, within [`BASELINE_WITHIN`]. A turn's changes are what differs from the
-//! checkpoint before it to its own; and the folder may be put back as the checkpoint before a turn holds it, as the
-//! user rewinds the conversation to before it. What Git does of each is [`crate::git`]'s to say.
+//! the first after a rewind, the one it starts from is made if it is missing, within [`BASELINE_WITHIN`]. A turn's
+//! changes are what differs from the checkpoint before it to its own; and the folder may be put back as the checkpoint
+//! before a turn holds it, as the user rewinds the conversation to before it. A thread deleted lets go of them all.
+//! What Git does of each is [`crate::git`]'s to say.
 
 use crate::git::Git;
 use nullcode_protocol::{Diff, ItemId, SendId, ThreadId};
@@ -99,5 +100,11 @@ impl Checkpoints {
         let mut left: Vec<String> = (kept + 1..=turns).map(|n| self.reference(n)).collect();
         left.push(self.rewinding());
         self.git.forget_checkpoints(folder, &left).await;
+    }
+
+    /// Lets go of every checkpoint of the thread, as it is deleted, in the repository of the first of `places` that is
+    /// in one.
+    pub(crate) async fn forget_all(&self, places: &[&Path]) {
+        self.git.forget_all_checkpoints(places, &format!("{REFERENCES}/{}/", self.name)).await;
     }
 }
