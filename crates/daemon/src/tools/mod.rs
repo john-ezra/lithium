@@ -10,8 +10,9 @@
 //! with it is let go at the next line it sends. Beyond the token, a connection is checked only as every connection to
 //! the socket is, for being of the user's own account, and read only as a client's is.
 //!
-//! Each call is checked as it starts for a turn of the calling thread that runs, one the agent began by itself
-//! included, and refused in words for the program otherwise; one that outlives its turn is still answered. Nothing
+//! Each call of a tool that acts is checked as it starts for a turn of the calling thread that runs, one the agent
+//! began by itself included, and refused in words for the program otherwise; one that outlives its turn is still
+//! answered. A tool that only reads is answered whether or not a turn runs. Nothing
 //! here knows which provider's program calls.
 
 mod bridge;

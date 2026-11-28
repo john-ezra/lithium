@@ -5,8 +5,8 @@
 //!
 //! A call of a tool succeeds with what the tool says as structured content, and the same as text for a program that
 //! reads no structured content; it fails, as the tool's own failure, with the failure's code and message as text
-//! alone, `{"code":...,"message":...}`. Every call is refused so, with [`NOT_ACTIVE`], unless its thread runs a turn
-//! as it starts.
+//! alone, `{"code":...,"message":...}`. A call of a tool that acts is refused so, with [`NOT_ACTIVE`], unless its
+//! thread runs a turn as it starts; a tool that only reads may be called at any time.
 
 use super::{Caller, capabilities};
 use crate::jsonrpc::{self, Message};
@@ -37,7 +37,7 @@ pub(super) struct Tool {
     pub description: &'static str,
     /// The JSON Schema of its arguments.
     pub input: fn() -> Value,
-    /// Whether it changes nothing, so that a program may call it as freely as it reads.
+    /// Whether it changes nothing, so that a program may call it as freely as it reads, and at any time.
     pub read_only: bool,
     pub call: fn(Caller, Map<String, Value>) -> Calling,
 }
@@ -144,9 +144,9 @@ fn listed(tool: &Tool) -> Value {
 }
 
 /// The answer to the call `id` of `tool` from `caller` with `arguments`, once the tool has answered: refused if the
-/// caller's thread runs no turn as it starts.
+/// tool acts and the caller's thread runs no turn as it starts.
 pub(super) async fn call(caller: Caller, id: Id, tool: &'static Tool, arguments: Map<String, Value>) -> Value {
-    let active = caller.daemon.thread(caller.thread).is_some_and(|thread| thread.turn_running());
+    let active = tool.read_only || caller.daemon.thread(caller.thread).is_some_and(|thread| thread.turn_running());
     let outcome = match active {
         true => (tool.call)(caller, arguments).await,
         false => Err(Failure {

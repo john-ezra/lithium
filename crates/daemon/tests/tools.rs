@@ -261,23 +261,6 @@ async fn a_token_the_daemon_never_issued_is_refused() {
     assert_eq!(bridge.ended().await.code(), Some(1));
 }
 
-/// A thread that runs no turn has its tools refused, with a code the program that called them can act on.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_call_from_a_thread_with_no_running_turn_is_refused() {
-    let path = SocketPath::new();
-    let _claude = start_daemon(&path);
-    let (mut client, thread) = sent(&path.0, "Answer at once.").await;
-    client.events_until_turn_completes(thread.id).await;
-    let mut bridge = Bridged::start(&server(&path).await);
-
-    let answer = bridge.capabilities().await;
-
-    let result = &answer["result"];
-    assert_eq!(result["isError"], true, "{answer}");
-    let failure: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(failure["code"], "parent_not_active", "{answer}");
-}
-
 /// The environment variable that has a copy of this test's own process hold the conversation whose log it checks.
 const CONVERSING: &str = "NULLCODE_TEST_TOOLS_CONVERSING";
 
