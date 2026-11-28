@@ -8,8 +8,9 @@ use ItemKind::{
 };
 use client::{Client, Run, SocketPath, temp_folder};
 use nullcode_protocol::{
-    Answer, Attachment, ClientMessage, DaemonMessage, Heard, Item, ItemId, ItemKind, ItemState, Limit, Limits, Reply,
-    Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, Thread, ThreadEvent, Used, Window,
+    Answer, Attachment, Bytes, ClientMessage, DaemonMessage, Heard, Item, ItemId, ItemKind, ItemState, Limit, Limits,
+    Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, Thread, ThreadEvent, Upload, Used,
+    Window,
 };
 use nullcoded::{Adapter, Agents, Claude};
 use serde::Deserialize;
@@ -776,6 +777,64 @@ async fn a_turn_claude_ends_once_interrupted_keeps_its_adapter_for_the_next_mess
     );
     let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
     assert_eq!(launches, [vec![options(None), user("First"), json!({"type": "interrupt"}), user("Second")]]);
+}
+
+/// A message sent into a running turn goes to Claude to take up next, as T3 Code steers one, with its files as a
+/// message that opens a turn carries them, and is answered in that turn: Claude ending the turn on its first reply
+/// before it has taken the message up ends nothing, since it answers the message next, naming it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_sent_into_the_turn_goes_to_claude_next_and_is_answered_in_that_turn() {
+    let working = reply("Working");
+    let ended_before_reading = json!({
+        "type": "result", "subtype": "success", "is_error": false, "result": "Working",
+        "user_message_uuids": [EARLIER_UUID], "session_id": "s"
+    });
+    let steered = [vec![ended_before_reading.to_string()], reply("Steered")].concat();
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![working[..2].to_vec(), steered]], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    let id = thread.id;
+    let pixels = b"\x89PNG\r\n\x1a\n pixels".to_vec();
+    let shot = Upload {
+        name: "shot.png".to_owned(),
+        media_type: "image/png".to_owned(),
+        bytes: Bytes(pixels.clone()),
+        pasted: false,
+    };
+    let send = |text: &str, steer, attachments| ClientMessage::Send {
+        thread: id,
+        text: text.to_owned(),
+        send_id: SendId::new().unwrap(),
+        selection: None,
+        attachments,
+        steer,
+    };
+    client.send(send("First", None, Vec::new())).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Working")).await;
+    client.send(send("Second", thread.running_turn, vec![shot])).await;
+    tokio::time::timeout(Duration::from_secs(10), client.settle(&mut thread)).await.expect("the turn never ended");
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "Working", false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Steered", false),
+        ]
+    );
+    let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
+    let content = launches[0][2]["message"]["content"].clone();
+    let source = json!({"type": "base64", "media_type": "image/png", "data": Bytes(pixels).base64()});
+    assert_eq!(content[0], json!({"type": "image", "source": source}));
+    let pointed = content[1]["text"].as_str().unwrap();
+    assert!(pointed.starts_with("Second\n\n[Attached image \"shot.png\" is saved at: /"), "{pointed}");
+    let mut steer = user("Second");
+    steer["message"]["content"] = content;
+    steer["priority"] = json!("next");
+    assert_eq!(launches, [vec![options(None), user("First"), steer]]);
 }
 
 /// An adapter that has stopped answering is ended once Claude has had its time to stop, and the next message goes
