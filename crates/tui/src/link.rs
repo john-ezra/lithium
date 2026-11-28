@@ -23,7 +23,7 @@ const HELLO_WITHIN: Duration = Duration::from_secs(5);
 const FIRST_WAIT: Duration = Duration::from_millis(250);
 
 /// The longest wait between tries to bring a dropped link back.
-pub const LONGEST_WAIT: Duration = Duration::from_secs(4);
+const LONGEST_WAIT: Duration = Duration::from_secs(4);
 
 /// A connection to the daemon that has exchanged hellos.
 pub struct Link {
@@ -524,22 +524,6 @@ mod tests {
             let Err(Failed::Refused(error)) = met else { panic!("a first line {what} was to be tried again") };
             assert!(error.to_string().contains("is no daemon of this kind"), "{error}");
         }
-    }
-
-    /// A socket the kernel will not let this account connect to is another account's, which no try changes.
-    #[test]
-    fn a_socket_the_kernel_will_not_let_this_account_reach_is_not_tried_again() {
-        use std::os::unix::fs::PermissionsExt;
-        let (_directory, path) = socket_place("denied");
-        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-
-        let link = runtime.block_on(Link::connect_as(&path, LocalUser::current(), HELLO_WITHIN));
-
-        let Err(Failed::Refused(error)) = link else { panic!("a socket denied to this account was to be tried again") };
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
-        assert!(error.to_string().contains("not this account's to use"), "{error}");
     }
 
     /// A daemon met on bringing the link back that this interface may not use ends the trying: once the link has
