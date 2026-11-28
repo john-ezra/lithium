@@ -76,6 +76,19 @@ fn sign_in_name(sign_in: SignIn) -> &'static str {
     }
 }
 
+/// `accounts`, each provider's together, in the order the providers first come, its first account first, so that the
+/// view heads each provider once.
+fn by_provider(mut accounts: Vec<Account>) -> Vec<Account> {
+    let mut providers: Vec<String> = Vec::new();
+    for account in &accounts {
+        if !providers.contains(&account.provider) {
+            providers.push(account.provider.clone());
+        }
+    }
+    accounts.sort_by_key(|account| (providers.iter().position(|kind| *kind == account.provider), !account.is_first()));
+    accounts
+}
+
 pub struct Accounts {
     pub view: View,
     title: Text,
@@ -112,7 +125,8 @@ impl Accounts {
 
     /// Shows `accounts`, those of the machine named `machine` where the interface links to more than one.
     pub fn show(&mut self, app: &App, accounts: Vec<Account>, machine: Option<String>) {
-        (self.accounts, self.machine, self.cursor, self.asking) = (accounts, machine, Row::Account(0), None);
+        (self.accounts, self.machine, self.cursor, self.asking) =
+            (by_provider(accounts), machine, Row::Account(0), None);
         self.notice.visible(false);
         self.view.visible(true);
         self.draw(app);
@@ -125,7 +139,7 @@ impl Accounts {
     /// Takes `accounts` as the daemon now has them, keeping the cursor on the row it was on where that is still there.
     pub fn listed(&mut self, app: &App, accounts: Vec<Account>) {
         let on = self.accounts.get(self.cursor.account()).map(|account| account.id.clone());
-        self.accounts = accounts;
+        self.accounts = by_provider(accounts);
         let at = on.and_then(|id| self.accounts.iter().position(|account| account.id == id));
         self.cursor = match (at, self.cursor) {
             (Some(at), Row::Variable(_, variable)) => Row::Variable(at, variable),

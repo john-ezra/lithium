@@ -425,8 +425,8 @@ fn woken(thread: &Thread) -> Result<String, String> {
 }
 
 /// What the stand-in for `claude` replies once the daemon's tool, which it calls through the bridge, has named the
-/// agents the daemon in the check registers, which are the daemon's own.
-const DELEGATES_TO: &str = "This thread can delegate to: claude, antigravity, codex, test";
+/// agents of the user's accounts with the daemon in the check, which are its own, and not its built-in test agent.
+const DELEGATES_TO: &str = "This thread can delegate to: claude, antigravity, codex";
 
 /// What the interface quits on and shows the list by, and the keys that allow a request, deny it, and interrupt a
 /// turn, that choose, on a new thread's page, to start it in a new worktree, that open a thread's terminal and go

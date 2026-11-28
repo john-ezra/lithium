@@ -1038,6 +1038,14 @@ impl Daemon {
         self.agents.names()
     }
 
+    /// The agents an agent's tools tell a thread on `own` of: those of the user's accounts, in the order of
+    /// [`Self::agents`], as T3 Code tells of its provider instances, and `own`, so that the built-in test agent is
+    /// named only to a thread on it.
+    pub(crate) fn told_agents(&self, own: &str) -> Vec<String> {
+        let accounts: Vec<String> = self.accounts().into_iter().map(|account| account.id).collect();
+        self.agents().into_iter().filter(|agent| agent == own || accounts.contains(agent)).collect()
+    }
+
     /// Whether the agent named `agent` takes the user's choice of what it runs on.
     pub(crate) fn chooses(&self, agent: &str) -> bool {
         self.agents.chooses(agent)

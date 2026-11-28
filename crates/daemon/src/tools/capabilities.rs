@@ -36,7 +36,7 @@ fn call(caller: Caller, _arguments: Map<String, Value>) -> Calling {
         let modes: Vec<&str> = RuntimeMode::ALL.into_iter().map(mode_name).collect();
         let agents: Vec<Value> = caller
             .daemon
-            .agents()
+            .told_agents(&agent)
             .into_iter()
             .map(|agent| match (caller.daemon.chooses(&agent), caller.daemon.held_models(&agent)) {
                 (false, _) => json!({"agent": agent, "note": ON_ITS_DEFAULT}),

@@ -622,6 +622,15 @@ impl Offered {
         self.accounts.iter().find(|account| account.id == agent).map_or(agent, |account| account.name.as_str())
     }
 
+    /// The agents ctrl+p offers the models of, for what is on `own`, if anything is: those of the user's accounts that
+    /// take the user's choice, as T3 Code's picker offers its provider instances, and `own`, so that the built-in test
+    /// agent is offered only where it was asked for.
+    fn offered_to_choose(&self, own: Option<&str>) -> Vec<String> {
+        let offered =
+            |agent: &&String| Some(agent.as_str()) == own || self.accounts.iter().any(|account| account.id == **agent);
+        self.choosing.iter().filter(offered).cloned().collect()
+    }
+
     /// Each account's name by its id, which is the name of its agent.
     fn names(&self) -> BTreeMap<String, String> {
         self.accounts.iter().map(|account| (account.id.clone(), account.name.clone())).collect()
@@ -657,6 +666,9 @@ const DROPPED: &str = "the link to the daemon dropped before it answered";
 
 /// Why the daemon no longer has a thread it deleted, as the page and what is kept of the thread say.
 const DELETED: &str = "this conversation was deleted";
+
+/// Where the thread shown stands, in the bar, while a rewind asked here has yet to be answered, in T3 Code's words.
+const REWINDING: &str = "rewinding conversation";
 
 /// What the page says once the link will not come back, of what it put back in the box that the daemon had yet to
 /// show it took: a message, or a new thread's start.
@@ -1461,7 +1473,7 @@ impl Screen {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
-                let state = state_word(thread.state(), &self.theme).0;
+                let state = if self.rewinding_shown() { REWINDING } else { state_word(thread.state(), &self.theme).0 };
                 let watched: Vec<String> = thread.watched().map(|link| format!("#{}", link.number)).collect();
                 let state = match watched.is_empty() {
                     true => state.to_owned(),
@@ -1530,13 +1542,15 @@ impl Screen {
         let views = reachable && self.shown_id().is_some();
         let Queue { turn, waits, editing } = queue;
         let queue = reachable && !editing;
+        // As T3 Code's composer takes no message while a rewind runs.
+        let sends = reachable && !naming && !self.rewinding_shown();
         let hints = [
             (queue && stops).then_some("esc stop"),
             (queue && running && !stops).then_some("esc interrupt"),
             (reachable && editing).then_some("esc cancel"),
             Some("ctrl+t threads"),
             (!self.kept.is_empty()).then_some("ctrl+r kept"),
-            (reachable && !naming).then_some(if editing { "enter save" } else { "enter send" }),
+            sends.then_some(if editing { "enter save" } else { "enter send" }),
             (reachable && editing).then_some("ctrl+x remove"),
             // While a turn runs, the ways to send into it matter more than the help that gives way after them.
             (queue && turn).then_some("ctrl+enter queue"),
@@ -1955,7 +1969,10 @@ impl Screen {
                 let reported = conversation.borrow().thread().settings.model.as_deref().map(str::to_owned);
                 (vec![agent.clone()], reported)
             }
-            Shown::New(_) => (self.offered(self.on).map(|offered| offered.choosing.clone()).unwrap_or_default(), None),
+            Shown::New(_) => {
+                let offered = self.offered(self.on).map(|offered| offered.offered_to_choose(Some(&agent)));
+                (offered.unwrap_or_default(), None)
+            }
         };
         self.defaults_of = None;
         self.cover_with_chooser(app, Choosing::Thread { agents, agent, selection, reported });
@@ -1967,7 +1984,8 @@ impl Screen {
         let Some(project) = self.list.on(id.machine).project(id.id).filter(|_| self.up(id.machine)) else { return };
         let (title, defaults) = (project.title.clone(), project.defaults.clone());
         let offered = self.offered(id.machine);
-        let agents = offered.map(|offered| offered.choosing.clone()).unwrap_or_default();
+        let own = defaults.model.as_ref().map(|model| model.agent.as_str());
+        let agents = offered.map(|offered| offered.offered_to_choose(own)).unwrap_or_default();
         let mode = offered.map(|offered| offered.default_mode).unwrap_or_default();
         self.defaults_of = Some(id);
         self.cover_with_chooser(app, Choosing::Defaults { title, agents, defaults, mode });
@@ -2149,7 +2167,13 @@ impl Screen {
         let conversation = conversation.borrow();
         let thread = conversation.thread();
         let idle = thread.running_turn.is_none() && thread.waiting.is_empty();
-        self.reachable() && idle && !Rewind::messages(thread).is_empty()
+        self.reachable() && idle && !Rewind::messages(thread).is_empty() && !self.rewinding_shown()
+    }
+
+    /// Whether a rewind asked here of the thread shown has yet to be answered, while which T3 Code's composer takes no
+    /// message and starts no other rewind.
+    fn rewinding_shown(&self) -> bool {
+        self.shown_id().is_some_and(|shown| self.rewinding.keys().any(|(thread, _)| *thread == shown))
     }
 
     /// Acts on `key` while the question to rewind the thread shown shows, and says whether it did, as it does every
@@ -3053,7 +3077,7 @@ impl Screen {
     fn send_typed(&mut self, app: &App, text: &str, steer: bool) {
         // A message that cannot reach the daemon stays in the box rather than vanish.
         let empty = text.trim().is_empty() && (self.attached.is_empty() || self.editing().is_some());
-        if empty || !self.reachable() || self.starting() {
+        if empty || !self.reachable() || self.starting() || self.rewinding_shown() {
             return;
         }
         if self.editing().is_some() {
@@ -3352,6 +3376,7 @@ impl Screen {
         self.list.set_down(machine, Some(down_word(&disconnected)));
         self.disconnected.insert(machine, disconnected);
         self.following.retain(|thread| thread.machine != machine);
+        self.rewinding.retain(|(thread, _), _| thread.machine != machine);
         self.list.unlist(machine);
         for (_, submitted) in self.submitted.iter_mut().filter(|(thread, _)| thread.machine == machine) {
             submitted.iter_mut().for_each(|submitted| submitted.handed = false);
