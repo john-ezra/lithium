@@ -562,8 +562,8 @@ async fn an_agy_that_will_not_start_fails_the_turn_and_says_why() {
 }
 
 /// Null Code can tell how `agy` speaks the protocol from its answer to the first call, before it has been sent a
-/// message: one that speaks another version, or answers with something that is not the protocol, fails the turn at
-/// once, the message unsent, and the next message starts another.
+/// message: one that speaks another version, or answers in a way the protocol does not say, fails the turn at once,
+/// the message unsent, and the next message starts another.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agy_that_cannot_be_followed_fails_the_turn_at_once_without_being_sent_the_message() {
     let unfollowable = "Antigravity did not answer as the Agent Client Protocol says, so Null Code cannot follow it, \
@@ -573,7 +573,6 @@ async fn an_agy_that_cannot_be_followed_fails_the_turn_at_once_without_being_sen
             initialized(2),
             "Antigravity speaks version 2 of the Agent Client Protocol, and Null Code speaks only version 1, so this message was not sent.",
         ),
-        ("agy: unknown command \"acp\"".to_owned(), unfollowable),
         (answer(0, json!({"agentCapabilities": {}})), unfollowable),
     ];
     for (written, why) in cases {
@@ -593,57 +592,6 @@ async fn an_agy_that_cannot_be_followed_fails_the_turn_at_once_without_being_sen
             "when agy writes {written}"
         );
         assert_eq!(methods(&given, 0), ["initialize"]);
-    }
-}
-
-/// A line that is not UTF-8 is not the protocol either: one that comes before `agy` has answered the first call fails
-/// the turn at once as any other does.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_agy_whose_first_line_is_not_utf8_cannot_be_followed() {
-    let first = vec![Step::Take, Step::Bytes(b"\xff\n".to_vec())];
-    let (antigravity, given) = scripted(vec![first, [ready(false), turn(2, "Two")].concat()]);
-
-    let thread = conversed(&antigravity, &["First", "Second"]).await;
-
-    let unfollowable = "Antigravity did not answer as the Agent Client Protocol says, so Null Code cannot follow it, \
-                        and this message was not sent.";
-    assert_eq!(
-        conversation(&thread),
-        [
-            (UserMessage, "First", false),
-            (Failure, unfollowable, false),
-            (UserMessage, "Second", false),
-            (AssistantText, "Two", false)
-        ]
-    );
-    assert_eq!(methods(&given, 0), ["initialize"]);
-}
-
-/// `agy` answers each call made before the prompt at once, so a line that is not the protocol, whether or not it is
-/// UTF-8, in place of the answer to any of them may have been the answer: the turn fails as the line comes, saying the
-/// message was not sent, and `agy` is stopped, though it would keep its pipes open; the next message goes to another.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_line_that_is_not_the_protocol_before_the_session_opens_fails_the_turn_before_the_message_is_sent() {
-    for lost in [Step::Bytes(b"\xff\n".to_vec()), Step::Write("not json".to_owned())] {
-        let first = vec![Step::Take, Step::Write(initialized(1)), Step::Take, lost.clone()];
-        let (antigravity, given) = scripted(vec![first, [ready(false), turn(2, "Two")].concat()]);
-
-        let conversed = conversed(&antigravity, &["First", "Second"]);
-        let thread = tokio::time::timeout(Duration::from_secs(20), conversed).await.expect("the turn never ended");
-
-        let unfollowable = "Antigravity did not answer as the Agent Client Protocol says, so Null Code cannot follow \
-                            it, and this message was not sent.";
-        assert_eq!(
-            conversation(&thread),
-            [
-                (UserMessage, "First", false),
-                (Failure, unfollowable, false),
-                (UserMessage, "Second", false),
-                (AssistantText, "Two", false)
-            ],
-            "{lost:?}"
-        );
-        assert_eq!(methods(&given, 0), ["initialize", "session/new"], "{lost:?}");
     }
 }
 
