@@ -1,8 +1,9 @@
 //! Antigravity, reached by speaking the Agent Client Protocol to `agy acp` over its standard input and output.
 //! Null Code is the protocol's client: it opens a session in the thread's folder, sends each message as a prompt,
 //! shows what Antigravity streams back, puts Antigravity's permission requests to the user, and passes on the
-//! user's interrupt. It offers Antigravity nothing of its own to use: no reading or writing of files and no
-//! terminals, so everything Antigravity does it does itself, and asks permission for as its settings say.
+//! user's interrupt. It offers Antigravity nothing of its own to use but the daemon's tools: no reading or writing of
+//! files and no terminals, so everything else Antigravity does it does itself, and asks permission for as its settings
+//! say.
 
 mod rpc;
 mod translate;
@@ -10,11 +11,12 @@ mod translate;
 use crate::agent::{Agent, EndedFuture, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
 use crate::child::group::Groups;
 use crate::child::{ANSWER_WITHIN, Adapter, Awaited};
+use crate::tools::{Bridge, Issued, Server};
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
-    CancelNotification, ContentBlock, ErrorCode, InitializeRequest, LoadSessionRequest, NewSessionRequest,
-    PromptRequest, RequestId, RequestPermissionOutcome, RequestPermissionResponse, ResumeSessionRequest,
-    SelectedPermissionOutcome, TextContent,
+    CancelNotification, ContentBlock, EnvVariable, ErrorCode, InitializeRequest, LoadSessionRequest, McpServer,
+    McpServerStdio, NewSessionRequest, PromptRequest, RequestId, RequestPermissionOutcome, RequestPermissionResponse,
+    ResumeSessionRequest, SelectedPermissionOutcome, TextContent,
 };
 use nullcode_protocol::{Answer, ItemId, ThreadId};
 use rpc::{Calls, Incoming, Refusal, Unreadable};
@@ -28,14 +30,19 @@ use std::sync::Arc;
 use tokio::process::Command;
 use translate::{Key, Step, Translator};
 
-/// Starts an `agy acp`, or a stand-in for one, for a thread whose folder is given.
-type Launch = dyn Fn(ThreadId, PathBuf) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>> + Send + Sync;
+/// Starts an `agy acp`, or a stand-in for one, for a thread whose folder is given, holding what it is handed for as
+/// long as it runs.
+type Launch = dyn Fn(ThreadId, PathBuf, Option<Issued>) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
+    + Send
+    + Sync;
 
-/// How the daemon reaches Antigravity: how it starts `agy acp` for a thread.
+/// How the daemon reaches Antigravity: how it starts `agy acp` for a thread, and the bridge to the daemon's tools, if
+/// Antigravity is offered them.
 #[derive(Clone)]
 pub struct Antigravity {
     launch: Arc<Launch>,
     groups: Groups,
+    bridge: Option<Bridge>,
 }
 
 /// `error`, from starting `command` in `folder`, in the user's words when it is that the program is not on the
@@ -53,11 +60,12 @@ impl Antigravity {
     /// Reaches Antigravity through whatever `launch` makes for a thread's folder, which speaks the protocol as
     /// `agy acp` does.
     pub fn new(launch: impl Fn(&Path) -> io::Result<Adapter> + Send + Sync + 'static) -> Self {
-        let launch = move |_, folder: PathBuf| -> Pin<Box<dyn Future<Output = _> + Send>> {
+        // What `launch` makes has no process of its own to hold a token for, so any it is handed is dead at once.
+        let launch = move |_, folder: PathBuf, _| -> Pin<Box<dyn Future<Output = _> + Send>> {
             let adapter = launch(&folder);
             Box::pin(async { adapter })
         };
-        Self { launch: Arc::new(launch), groups: Groups::default() }
+        Self { launch: Arc::new(launch), groups: Groups::default(), bridge: None }
     }
 
     /// Reaches Antigravity through processes started from the command `command` makes, each in the thread's folder
@@ -66,17 +74,25 @@ impl Antigravity {
         let groups = Groups::default();
         let launch = {
             let groups = groups.clone();
-            move |thread, folder: PathBuf| -> Pin<Box<dyn Future<Output = _> + Send>> {
+            move |thread, folder: PathBuf, issued| -> Pin<Box<dyn Future<Output = _> + Send>> {
                 let (mut command, groups) = (command(), groups.clone());
                 command.current_dir(&folder);
                 Box::pin(async move {
-                    Adapter::spawn(&mut command, "Antigravity's agy", thread, &groups)
+                    Adapter::spawn(&mut command, "Antigravity's agy", thread, &groups, issued)
                         .await
                         .map_err(|error| unstarted(error, &command, &folder))
                 })
             }
         };
-        Self { launch: Arc::new(launch), groups }
+        Self { launch: Arc::new(launch), groups, bridge: None }
+    }
+
+    /// Offers Antigravity the daemon's tools, through `bridge`, which each session an `agy` opens, resumes, or loads
+    /// starts as the tool server `nullcode`, with a token made as the `agy` starts and live until its process group
+    /// has ended. Only an `agy` [`Self::spawning`] starts holds its token, as what [`Self::new`] makes has no process
+    /// of its own.
+    pub fn offering(self, bridge: Bridge) -> Self {
+        Self { bridge: Some(bridge), ..self }
     }
 
     /// The `agy` on `PATH`, whose sign-in it uses.
@@ -245,6 +261,13 @@ impl Connection {
     }
 }
 
+/// The daemon's tools as `agy` is to start them for a session: `tools` as the server `nullcode`.
+fn mcp_server(tools: &Server) -> McpServer {
+    let env = tools.env.iter().map(|(name, value)| EnvVariable::new(*name, value)).collect();
+    let args = tools.args.iter().map(|arg| (*arg).to_owned()).collect();
+    McpServer::Stdio(McpServerStdio::new("nullcode", &tools.command).args(args).env(env))
+}
+
 /// The answer to a permission request that allows nothing, as the protocol answers one whose turn is cancelled.
 fn cancelled() -> RequestPermissionResponse {
     RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled)
@@ -295,9 +318,12 @@ impl AntigravityAgent {
     /// Starts `agy`, agrees how to speak the protocol with it, and opens the thread's session in it: a new one, kept
     /// for the thread, or else the thread's own, resumed.
     async fn connect(&mut self, turn: &mut Turn) -> Result<Connection, TurnFailed> {
-        let adapter = (self.antigravity.launch)(turn.thread(), self.folder.clone())
-            .await
-            .map_err(|error| TurnFailed(format!("Antigravity would not start: {error}")))?;
+        let would_not_start = |error: io::Error| TurnFailed(format!("Antigravity would not start: {error}"));
+        let issued = self.antigravity.bridge.as_ref().map(|bridge| bridge.issue(turn.thread())).transpose();
+        let (tools, issued) = issued.map_err(would_not_start)?.unzip();
+        let servers: Vec<McpServer> = tools.iter().map(mcp_server).collect();
+        let adapter =
+            (self.antigravity.launch)(turn.thread(), self.folder.clone(), issued).await.map_err(would_not_start)?;
         let mut connection = Connection { adapter, calls: Calls::default(), session: String::new() };
         let initialized = match connection.call("initialize", InitializeRequest::new(ProtocolVersion::V1), turn).await {
             Ok(result) => result,
@@ -315,7 +341,7 @@ impl AntigravityAgent {
             None => return Err(TurnFailed(UNFOLLOWABLE.to_owned())),
         };
         let Some(session) = self.session.clone() else {
-            let params = NewSessionRequest::new(self.folder.clone());
+            let params = NewSessionRequest::new(self.folder.clone()).mcp_servers(servers);
             let opened = match connection.call("session/new", params, turn).await {
                 Ok(result) => result,
                 Err(unanswered) => {
@@ -333,10 +359,15 @@ impl AntigravityAgent {
         };
         let resumed = if agreed.resume {
             connection
-                .call("session/resume", ResumeSessionRequest::new(session.clone(), self.folder.clone()), turn)
+                .call(
+                    "session/resume",
+                    ResumeSessionRequest::new(session.clone(), self.folder.clone()).mcp_servers(servers),
+                    turn,
+                )
                 .await
         } else if agreed.load {
-            connection.call("session/load", LoadSessionRequest::new(session.clone(), self.folder.clone()), turn).await
+            let params = LoadSessionRequest::new(session.clone(), self.folder.clone()).mcp_servers(servers);
+            connection.call("session/load", params, turn).await
         } else {
             return Err(self.lost(turn));
         };

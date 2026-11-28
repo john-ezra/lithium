@@ -248,6 +248,8 @@ pub enum AskForApproval {
 pub struct ThreadStartParams {
     pub cwd: String,
     pub approval_policy: AskForApproval,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config: Option<Config>,
 }
 
 /// Definition `v2/ThreadResumeParams`.
@@ -258,7 +260,13 @@ pub struct ThreadResumeParams {
     pub approval_policy: AskForApproval,
     /// Leaves the thread's turns out of the answer, which would otherwise hold the whole conversation.
     pub exclude_turns: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config: Option<Config>,
 }
+
+/// Settings of Codex's own for the thread, each named by its dotted path in Codex's settings, which it sets over the
+/// user's for this thread alone, leaving the rest of the user's as they are.
+pub type Config = serde_json::Map<String, Value>;
 
 /// Definition `v2/TurnStartParams`.
 #[derive(Debug, Serialize)]
@@ -1163,6 +1171,12 @@ mod tests {
         serde_json::to_value(serializable).unwrap()
     }
 
+    /// Settings for a thread, as the daemon gives them.
+    fn config() -> Config {
+        let server = json!({"command": "/bin/nullcoded", "args": ["tools"], "env": {"NULLCODE_TOOLS": "token"}});
+        Config::from_iter([("mcp_servers.nullcode".to_owned(), server)])
+    }
+
     /// Every message Null Code writes, as it writes it.
     fn written() -> Vec<(&'static str, Value)> {
         let thread = || "thread".to_owned();
@@ -1172,11 +1186,21 @@ mod tests {
                 client_info: ClientInfo { name: "nullcode".to_owned(), version: "0.1.0".to_owned() },
             }),
             ClientRequest::AccountRead(AccountReadParams { refresh_token: false }),
-            ClientRequest::ThreadStart(ThreadStartParams { cwd: "/work".to_owned(), approval_policy: policy }),
+            ClientRequest::ThreadStart(ThreadStartParams {
+                cwd: "/work".to_owned(),
+                approval_policy: policy,
+                config: Some(config()),
+            }),
+            ClientRequest::ThreadStart(ThreadStartParams {
+                cwd: "/work".to_owned(),
+                approval_policy: policy,
+                config: None,
+            }),
             ClientRequest::ThreadResume(ThreadResumeParams {
                 thread_id: thread(),
                 approval_policy: policy,
                 exclude_turns: true,
+                config: Some(config()),
             }),
             ClientRequest::TurnStart(TurnStartParams {
                 thread_id: thread(),
