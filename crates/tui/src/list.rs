@@ -1725,6 +1725,7 @@ mod tests {
                 remembered: Default::default(),
                 threads: Vec::new(),
                 choosing: Vec::new(),
+                accounts: Vec::new(),
             })
             .unwrap();
         app.press("escape");

@@ -96,7 +96,7 @@ pub enum Start<'a> {
 
 /// Makes an agent for a thread whose agent works in the given folder, an absolute path, handing it what an agent of
 /// the thread last kept with [`Turn::keep`], if anything.
-pub type Constructor = Box<dyn Fn(&Path, Option<String>) -> Box<dyn Agent> + Send + Sync>;
+pub type Constructor = Arc<dyn Fn(&Path, Option<String>) -> Box<dyn Agent> + Send + Sync>;
 
 /// Why a turn ended in failure, in words for the user.
 #[derive(Clone, Debug, PartialEq, Eq)]

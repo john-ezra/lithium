@@ -35,6 +35,8 @@ pub(crate) enum ListChange {
     ProjectGone(ProjectId),
     /// What is now remembered of the user's choices on the agent of this name.
     Remembered(String, Remembered),
+    /// An account added, changed, or removed, or whose limits its provider told of.
+    Accounts,
 }
 
 /// How long an interrupted agent has to stop before the daemon ends its turn without it.

@@ -134,6 +134,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                             DaemonMessage::List {
                                 agents: daemon.agents(),
                                 choosing: daemon.choosing(),
+                                accounts: daemon.accounts(),
                                 remembered: daemon.remembered(),
                                 projects,
                                 threads,
@@ -249,6 +250,14 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         });
                         let answer = match organized {
                             Ok(()) => DaemonMessage::Organized { thread: id },
+                            Err(reason) => DaemonMessage::Refused { reason },
+                        };
+                        writer.send(&answer).await?;
+                        continue;
+                    }
+                    ClientMessage::ChangeAccount { change } => {
+                        let answer = match daemon.change_account(change) {
+                            Ok(account) => DaemonMessage::AccountChanged { account },
                             Err(reason) => DaemonMessage::Refused { reason },
                         };
                         writer.send(&answer).await?;
@@ -743,11 +752,17 @@ async fn follow_list(
             Ok(ListChange::Project(project)) => DaemonMessage::ProjectListed { project },
             Ok(ListChange::ProjectGone(project)) => DaemonMessage::ProjectUnlisted { project },
             Ok(ListChange::Remembered(agent, remembered)) => DaemonMessage::Remembered { agent, remembered },
+            Ok(ListChange::Accounts) => DaemonMessage::Accounts {
+                agents: daemon.agents(),
+                choosing: daemon.choosing(),
+                accounts: daemon.accounts(),
+            },
             Err(RecvError::Lagged(_)) => {
                 let (threads, projects);
                 (threads, changes, projects) = daemon.list();
                 let (agents, choosing, remembered) = (daemon.agents(), daemon.choosing(), daemon.remembered());
-                DaemonMessage::List { agents, choosing, remembered, projects, threads }
+                let accounts = daemon.accounts();
+                DaemonMessage::List { agents, choosing, accounts, remembered, projects, threads }
             }
             Err(RecvError::Closed) => return None,
         };

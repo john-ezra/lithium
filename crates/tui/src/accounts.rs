@@ -1,0 +1,436 @@
+//! The user's accounts with the providers, which ctrl+l shows in the page's place, as T3 Code's provider settings and
+//! its usage limits show them: each provider's accounts, each with its limits, the names of the environment variables
+//! its program is started with, its launch arguments, and how it signs in, which the view's keys change. The value of a
+//! variable and an API key are typed in as dots and never drawn: the view says only that one is set.
+
+use crate::fit::{columns, cut_end, fitted, one_line, shown_reason};
+use crate::limits;
+use nullcode_protocol::{Account, AccountChange, SignIn};
+use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
+use opentui::native::WrapMode;
+use opentui::prelude::*;
+use opentui::style::Span;
+
+/// What the user chose in the view.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Chosen {
+    Change(AccountChange),
+    Back,
+}
+
+/// A row of the view that the cursor can be on, each of the account at its index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Row {
+    Account(usize),
+    /// A variable of the account, by its index among the account's.
+    Variable(usize, usize),
+    Arguments(usize),
+    SignIn(usize),
+}
+
+impl Row {
+    fn account(self) -> usize {
+        match self {
+            Self::Account(at) | Self::Variable(at, _) | Self::Arguments(at) | Self::SignIn(at) => at,
+        }
+    }
+}
+
+/// What the view asks the user to type, and for which account, by its id.
+#[derive(Clone, Debug)]
+enum Asking {
+    /// The name of a new account of the provider whose first account this is.
+    NewName(String),
+    Rename(String),
+    VariableName(String),
+    /// The value of the variable of this name.
+    VariableValue(String, String),
+    Arguments(String),
+    Key(String),
+    /// Whether to remove the account, this its name and its provider's, which ctrl+y confirms.
+    Remove(String, String),
+}
+
+impl Asking {
+    /// Whether what is typed is a secret, which shows as dots.
+    fn secret(&self) -> bool {
+        matches!(self, Self::VariableValue(..) | Self::Key(_))
+    }
+}
+
+/// The name of the provider whose first account is named `kind`.
+pub fn provider_name(kind: &str) -> &str {
+    match kind {
+        "claude" => "Claude",
+        "codex" => "Codex",
+        "antigravity" => "Antigravity",
+        other => other,
+    }
+}
+
+/// How an account signs in, as T3 Code names Antigravity's methods.
+fn sign_in_name(sign_in: SignIn) -> &'static str {
+    match sign_in {
+        SignIn::Login => "Google account",
+        SignIn::ApiKey => "Gemini API key",
+    }
+}
+
+pub struct Accounts {
+    pub view: View,
+    title: Text,
+    rows: View,
+    prompt: Text,
+    notice: Text,
+    keys: Text,
+    accounts: Vec<Account>,
+    cursor: Row,
+    /// What the user is asked to type, if anything, and what they have typed.
+    asking: Option<(Asking, String)>,
+    /// The time by the machine's clock, in seconds since the Unix epoch, for how long ago limits were heard.
+    now: Box<dyn Fn() -> u64>,
+    theme: Theme,
+}
+
+impl Accounts {
+    pub fn new(app: &App, now: Box<dyn Fn() -> u64>) -> Self {
+        let theme = app.theme();
+        let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
+        let bar = View::new(app).row().padding_x(1).bg(theme.highlight_bg).child(&title);
+        let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
+        let notice = Text::new(app, "").fg(theme.error).padding_x(1).wrap(WrapMode::None).visible(false);
+        let prompt = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
+        let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+        let view =
+            View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&notice).child(&prompt).child(&keys);
+        view.visible(false);
+        let (accounts, cursor, asking) = (Vec::new(), Row::Account(0), None);
+        Self { view, title, rows, prompt, notice, keys, accounts, cursor, asking, now, theme }
+    }
+
+    pub fn show(&mut self, app: &App) {
+        (self.cursor, self.asking) = (Row::Account(0), None);
+        self.notice.visible(false);
+        self.view.visible(true);
+        self.draw(app);
+    }
+
+    pub fn hide(&mut self) {
+        self.view.visible(false);
+    }
+
+    /// Takes `accounts` as the daemon now has them, keeping the cursor on the row it was on where that is still there.
+    pub fn listed(&mut self, app: &App, accounts: Vec<Account>) {
+        let on = self.accounts.get(self.cursor.account()).map(|account| account.id.clone());
+        self.accounts = accounts;
+        let at = on.and_then(|id| self.accounts.iter().position(|account| account.id == id));
+        self.cursor = match (at, self.cursor) {
+            (Some(at), Row::Variable(_, variable)) => Row::Variable(at, variable),
+            (Some(at), Row::Arguments(_)) => Row::Arguments(at),
+            (Some(at), Row::SignIn(_)) => Row::SignIn(at),
+            (Some(at), Row::Account(_)) => Row::Account(at),
+            (None, _) => Row::Account(0),
+        };
+        let rows = self.cursor_rows();
+        if !rows.contains(&self.cursor) {
+            self.cursor = Row::Account(self.cursor.account().min(self.accounts.len().saturating_sub(1)));
+        }
+        self.draw(app);
+    }
+
+    /// The name of the account a thread names as its agent `agent`, or `agent` itself for one that is no account.
+    pub fn name_of<'a>(&'a self, agent: &'a str) -> &'a str {
+        self.accounts.iter().find(|account| account.id == agent).map_or(agent, |account| account.name.as_str())
+    }
+
+    /// Says, under the rows, why the daemon did not make a change.
+    pub fn tell(&mut self, app: &App, reason: &str) {
+        self.notice.set_text(format!("Cannot change it: {}", shown_reason(app, reason))).visible(true);
+    }
+
+    /// Takes `text`, pasted, as typed, if the view asks for something.
+    pub fn paste(&mut self, app: &App, text: &str) {
+        if let Some((asking, typed)) = &mut self.asking
+            && !matches!(asking, Asking::Remove(..))
+        {
+            typed.extend(text.chars().filter(|char| !matches!(char, '\n' | '\r')));
+            self.draw(app);
+        }
+    }
+
+    /// Acts on `key`, and says what the user chose by it, if anything.
+    pub fn key(&mut self, app: &App, key: &KeyEvent) -> Option<Chosen> {
+        if key.kind == KeyEventKind::Release {
+            return None;
+        }
+        self.notice.visible(false);
+        if self.asking.is_some() {
+            let chosen = self.typed(key);
+            self.draw(app);
+            return chosen;
+        }
+        let rows = self.cursor_rows();
+        let at = rows.iter().position(|row| *row == self.cursor).unwrap_or(0);
+        let Some(account) = self.accounts.get(self.cursor.account()).cloned() else {
+            return (key.matches("escape") || key.matches("ctrl+l")).then_some(Chosen::Back);
+        };
+        let id = account.id.clone();
+        match self.cursor {
+            _ if key.matches("escape") || key.matches("ctrl+l") => return Some(Chosen::Back),
+            _ if key.matches("up") => self.cursor = rows[at.saturating_sub(1)],
+            _ if key.matches("down") => self.cursor = rows[(at + 1).min(rows.len() - 1)],
+            Row::Account(_) if key.matches("a") => self.ask(Asking::NewName(account.provider.clone()), ""),
+            Row::Account(_) if key.matches("r") => self.ask(Asking::Rename(id), &account.name),
+            Row::Account(_) if key.matches("d") && !account.is_first() => {
+                let provider = provider_name(&account.provider).to_owned();
+                self.ask(Asking::Remove(account.name.clone(), provider), "");
+            }
+            Row::Account(_) if key.matches("v") => self.ask(Asking::VariableName(id), ""),
+            Row::Variable(_, variable) if key.matches("enter") => {
+                self.ask(Asking::VariableValue(id, account.variables[variable].clone()), "");
+            }
+            Row::Variable(_, variable) if key.matches("d") => {
+                let name = account.variables[variable].clone();
+                return Some(Chosen::Change(AccountChange::UnsetVariable { account: id, name }));
+            }
+            Row::Arguments(_) if key.matches("enter") => {
+                self.ask(Asking::Arguments(id), account.arguments.as_deref().unwrap_or_default());
+            }
+            Row::SignIn(_) if key.matches("enter") && account.sign_in == Some(SignIn::ApiKey) => {
+                return Some(Chosen::Change(AccountChange::SignInWithLogin { account: id }));
+            }
+            Row::SignIn(_) if key.matches("enter") || key.matches("k") => self.ask(Asking::Key(id), ""),
+            _ => {}
+        }
+        self.draw(app);
+        None
+    }
+
+    /// Acts on `key` while the view asks for something: enter takes what was typed, escape stops asking, and other keys
+    /// type; a removal is confirmed by ctrl+y alone, which is never text, and any other key keeps the account.
+    fn typed(&mut self, key: &KeyEvent) -> Option<Chosen> {
+        let (asking, typed) = self.asking.as_mut()?;
+        if let Asking::Remove(..) = asking {
+            let account = self.accounts.get(self.cursor.account())?.id.clone();
+            self.asking = None;
+            return key.matches("ctrl+y").then_some(Chosen::Change(AccountChange::Remove { account }));
+        }
+        match key.code {
+            KeyCode::Escape => self.asking = None,
+            KeyCode::Backspace => drop(typed.pop()),
+            _ if key.matches("ctrl+u") => typed.clear(),
+            KeyCode::Char(char) if (key.modifiers.without_locks() & !Modifiers::SHIFT).is_empty() => typed.push(char),
+            KeyCode::Enter => {
+                let (asking, typed) = self.asking.take()?;
+                let change = match asking {
+                    Asking::NewName(provider) => AccountChange::Add { provider, name: typed },
+                    Asking::Rename(account) => AccountChange::Rename { account, name: typed },
+                    Asking::VariableName(account) => {
+                        self.asking = Some((Asking::VariableValue(account, typed.trim().to_owned()), String::new()));
+                        return None;
+                    }
+                    Asking::VariableValue(account, name) => AccountChange::SetVariable { account, name, value: typed },
+                    Asking::Arguments(account) => AccountChange::SetArguments { account, arguments: typed },
+                    Asking::Key(account) => AccountChange::SignInWithApiKey { account, key: typed },
+                    Asking::Remove(..) => unreachable!("a removal is confirmed before"),
+                };
+                return Some(Chosen::Change(change));
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn ask(&mut self, asking: Asking, value: &str) {
+        self.asking = Some((asking, value.to_owned()));
+    }
+
+    /// The rows the cursor can be on, in order.
+    fn cursor_rows(&self) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for (at, account) in self.accounts.iter().enumerate() {
+            rows.push(Row::Account(at));
+            rows.extend((0..account.variables.len()).map(|variable| Row::Variable(at, variable)));
+            rows.extend(account.arguments.as_ref().map(|_| Row::Arguments(at)));
+            rows.extend(account.sign_in.map(|_| Row::SignIn(at)));
+        }
+        if rows.is_empty() {
+            rows.push(Row::Account(0));
+        }
+        rows
+    }
+
+    /// The keys that work now, the most important first.
+    fn keys_now(&self) -> Vec<&'static str> {
+        let mut keys = match &self.asking {
+            Some((Asking::Remove(..), _)) => return vec!["ctrl+y remove", "any other key keeps it"],
+            Some(_) => return vec!["enter save", "esc cancel", "ctrl+u clear", "ctrl+c quit"],
+            None => Vec::new(),
+        };
+        let account = self.accounts.get(self.cursor.account());
+        match self.cursor {
+            Row::Account(_) => {
+                keys.extend(["a add account", "r rename"]);
+                if account.is_some_and(|account| !account.is_first()) {
+                    keys.push("d remove");
+                }
+                keys.push("v add variable");
+            }
+            Row::Variable(..) => keys.extend(["enter set value", "d unset"]),
+            Row::Arguments(_) => keys.push("enter edit"),
+            Row::SignIn(_) if account.and_then(|account| account.sign_in) == Some(SignIn::ApiKey) => {
+                keys.extend(["enter use Google account", "k replace key"]);
+            }
+            Row::SignIn(_) => keys.push("enter use API key"),
+        }
+        keys.extend(["esc back", "↑↓ move", "ctrl+c quit"]);
+        keys
+    }
+
+    /// What the view asks, and what has been typed, a secret as dots.
+    fn asked(&self, app: &App) -> Option<String> {
+        let (asking, typed) = self.asking.as_ref()?;
+        let name = |id: &str| self.accounts.iter().find(|account| account.id == id).map_or("", |a| a.name.as_str());
+        let question = match asking {
+            Asking::NewName(provider) => format!("Name of the new {} account: ", provider_name(provider)),
+            Asking::Rename(id) => format!("New name for {}: ", name(id)),
+            Asking::VariableName(id) => format!("Environment variable for {}: ", name(id)),
+            Asking::VariableValue(_, variable) => format!("Value of {variable}: "),
+            Asking::Arguments(id) => format!("Launch arguments for {}: ", name(id)),
+            Asking::Key(id) => format!("Gemini API key for {}: ", name(id)),
+            Asking::Remove(account, provider) => {
+                return Some(format!("Remove the {provider} account {account}? Its saved settings will be removed."));
+            }
+        };
+        let typed = if asking.secret() { "•".repeat(typed.chars().count()) } else { one_line(app, typed) };
+        Some(format!("{question}{typed}▏"))
+    }
+
+    pub fn draw(&mut self, app: &App) {
+        let (width, height) = app.size();
+        let inside = usize::from(width).saturating_sub(2);
+        self.title.set_text("Accounts");
+        let asked = self.asked(app);
+        self.prompt.visible(asked.is_some()).set_text(cut_end(app, asked.as_deref().unwrap_or_default(), inside));
+        self.keys.set_text(fitted(app, &self.keys_now(), usize::from(width)));
+        self.rows.clear();
+        let theme = self.theme;
+        let mut lines: Vec<(Option<Row>, View)> = Vec::new();
+        let mut provider = None;
+        for (at, account) in self.accounts.iter().enumerate() {
+            if provider != Some(&account.provider) {
+                provider = Some(&account.provider);
+                let heading = cut_end(app, provider_name(&account.provider), inside);
+                lines.push((None, View::new(app).row().padding_x(1).child(&Text::new(app, heading).bold())));
+            }
+            lines.push((Some(Row::Account(at)), self.account_line(app, account, Row::Account(at), inside)));
+            for (variable, name) in account.variables.iter().enumerate() {
+                let row = Row::Variable(at, variable);
+                lines.push((Some(row), self.detail(app, row, "Variable", &format!("{} set", one_line(app, name)))));
+            }
+            if let Some(arguments) = &account.arguments {
+                let said = if arguments.is_empty() { "none".to_owned() } else { one_line(app, arguments) };
+                lines.push((Some(Row::Arguments(at)), self.detail(app, Row::Arguments(at), "Launch arguments", &said)));
+            }
+            if let Some(sign_in) = account.sign_in {
+                let said = match sign_in {
+                    SignIn::Login => sign_in_name(sign_in).to_owned(),
+                    SignIn::ApiKey => format!("{}, set", sign_in_name(sign_in)),
+                };
+                lines.push((Some(Row::SignIn(at)), self.detail(app, Row::SignIn(at), "Sign-in", &said)));
+            }
+        }
+        if lines.is_empty() {
+            let none = Text::new(app, cut_end(app, "No accounts yet.", inside)).fg(theme.muted);
+            lines.push((None, View::new(app).row().padding_x(1).child(&none)));
+        }
+        let room = usize::from(height).saturating_sub(2 + usize::from(asked.is_some()));
+        let at = lines.iter().position(|(row, _)| *row == Some(self.cursor)).unwrap_or(0);
+        let top = (at + 1).saturating_sub(room);
+        for (_, line) in lines.iter().skip(top).take(room) {
+            self.rows.add(line);
+        }
+    }
+
+    /// The row of `account`, with its limits on the right as far as they fit.
+    fn account_line(&self, app: &App, account: &Account, row: Row, inside: usize) -> View {
+        let view = self.line(app, row);
+        let said = limits::said(&account.limits, (self.now)(), &self.theme);
+        let name = one_line(app, &account.name);
+        let room = inside.saturating_sub(4);
+        let fits =
+            said.fuller.iter().chain(&said.kept).find(|form| columns(app, &name) + 2 + form.columns(app) <= room);
+        let right: Vec<Span<'static>> = fits.map(|form| form.0.clone()).unwrap_or_default();
+        let taken = fits.map_or(0, |form| form.columns(app) + 2);
+        view.add(&Text::new(app, cut_end(app, &name, room.saturating_sub(taken))).grow(1.0).wrap(WrapMode::None));
+        view.add(&Text::new(app, right).wrap(WrapMode::None));
+        view
+    }
+
+    /// The row of a detail of an account, `label` and what it says.
+    fn detail(&self, app: &App, row: Row, label: &str, said: &str) -> View {
+        let view = self.line(app, row);
+        let label = format!("    {label}  ");
+        let room = usize::from(app.size().0).saturating_sub(6 + columns(app, &label));
+        view.add(&Text::new(app, label).fg(self.theme.muted).wrap(WrapMode::None));
+        view.add(&Text::new(app, cut_end(app, said, room)).wrap(WrapMode::None));
+        view
+    }
+
+    /// A line of the view for `row`, marked where the cursor is.
+    fn line(&self, app: &App, row: Row) -> View {
+        let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
+        let chosen = row == self.cursor;
+        if chosen {
+            view.bg(self.theme.surface);
+        }
+        view.add(&Text::new(app, if chosen { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None));
+        view
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::screen::Start;
+    use crate::testing::{settled, starting};
+    use nullcode_protocol::{Account, AccountChange, ClientMessage, DaemonMessage, Limits, SignIn};
+
+    fn account(id: &str, provider: &str, name: &str) -> Account {
+        Account {
+            id: id.to_owned(),
+            provider: provider.to_owned(),
+            name: name.to_owned(),
+            variables: Vec::new(),
+            arguments: (provider != "antigravity").then(String::new),
+            sign_in: (provider == "antigravity").then_some(SignIn::Login),
+            limits: if provider == "antigravity" { Limits::NoSource } else { Limits::NotYetKnown },
+        }
+    }
+
+    /// The value of a variable shows as dots as it is typed, and never after, and goes to the daemon as typed.
+    #[test]
+    fn a_variables_value_is_typed_as_dots_and_sent_as_typed() {
+        let (app, sent) = starting(100, 20, Start::New { agent: None, folder: "/home/someone".to_owned() });
+        let accounts = vec![account("claude", "claude", "Claude")];
+        let agents = vec!["claude".to_owned()];
+        app.proxy().send(DaemonMessage::Accounts { agents: agents.clone(), choosing: agents, accounts }).unwrap();
+        settled(&app);
+
+        app.press("ctrl+l");
+        app.press("v");
+        app.type_text("ANTHROPIC_API_KEY");
+        app.press("enter");
+        app.paste("sk-secret");
+        let typing = settled(&app);
+        app.press("enter");
+
+        assert!(typing.contains("Value of ANTHROPIC_API_KEY: •••••••••"), "{typing}");
+        assert!(!typing.contains("sk-secret"), "{typing}");
+        let change = AccountChange::SetVariable {
+            account: "claude".to_owned(),
+            name: "ANTHROPIC_API_KEY".to_owned(),
+            value: "sk-secret".to_owned(),
+        };
+        assert_eq!(sent.borrow().last(), Some(&ClientMessage::ChangeAccount { change }));
+    }
+}

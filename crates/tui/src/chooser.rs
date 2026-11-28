@@ -374,6 +374,7 @@ mod tests {
                 remembered: Default::default(),
                 agents: agents.clone(),
                 choosing: agents,
+                accounts: Vec::new(),
                 threads: Vec::new(),
             })
             .unwrap();
@@ -406,6 +407,7 @@ mod tests {
             .send(DaemonMessage::List {
                 agents: agents.clone(),
                 choosing: agents,
+                accounts: Vec::new(),
                 remembered,
                 projects: Vec::new(),
                 threads,

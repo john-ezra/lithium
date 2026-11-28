@@ -12,6 +12,7 @@
 //! going back to it shows it at once, as it stands, and each new connection the link brings after one drops is asked
 //! again for every thread followed.
 
+use crate::accounts::{self, Accounts};
 use crate::actions::{self, Actions};
 use crate::agents::{self, Agent, Agents};
 use crate::attach::{self, Pasted};
@@ -130,8 +131,12 @@ pub fn build(
     let chooser = Chooser::new(app);
     let agents = Agents::new(app);
     let actions = Actions::new(app);
+    let accounts = Accounts::new(app, {
+        let now = now.clone();
+        Box::new(move || now())
+    });
     app.root().add(&page).add(&list.view).add(&changes.view).add(&terminal.view).add(&chooser.view).add(&agents.view);
-    app.root().add(&actions.view);
+    app.root().add(&actions.view).add(&accounts.view);
     let mut following = HashSet::new();
     let nowhere = matches!(start, Start::Projects { .. });
     let shown = match start {
@@ -173,6 +178,7 @@ pub fn build(
         chooser,
         agents,
         actions,
+        accounts,
         home,
         machine,
         disconnected: None,
@@ -252,9 +258,10 @@ pub fn build(
                         screen.refused(app, asked, reason);
                     }
                 }
-                DaemonMessage::List { agents, choosing, remembered, projects, threads } => {
+                DaemonMessage::List { agents, choosing, accounts, remembered, projects, threads } => {
                     screen.first_agent = agents.first().cloned();
                     screen.choosing.clone_from(choosing);
+                    screen.accounts.listed(app, accounts.clone());
                     screen.remembered.clone_from(remembered);
                     let shown = screen.shown_id();
                     screen.list.replace(projects.clone(), threads.clone(), shown);
@@ -284,6 +291,17 @@ pub fn build(
                         screen.list.organized(app, asked, &change);
                     }
                     screen.list_changed(app);
+                }
+                DaemonMessage::Accounts { agents, choosing, accounts } => {
+                    screen.first_agent = agents.first().cloned();
+                    screen.choosing.clone_from(choosing);
+                    screen.accounts.listed(app, accounts.clone());
+                    screen.refresh(app);
+                }
+                DaemonMessage::AccountChanged { .. } => {
+                    if matches!(screen.opening.front(), Some(Opening::ChangeAccount)) {
+                        screen.opening.pop_front();
+                    }
                 }
                 DaemonMessage::Remembered { agent, remembered } => {
                     screen.remembered.insert(agent.clone(), remembered.clone());
@@ -396,10 +414,12 @@ pub fn build(
     // Reached by every paste, after the widget with focus, if one has it; while the terminal opens, none has.
     app.on_paste({
         let screen = screen.clone();
-        move |_, text| {
+        move |cx, text| {
             let mut screen = screen.borrow_mut();
-            if matches!(screen.over, Some(Over::Terminal)) {
-                screen.terminal.paste(text);
+            match screen.over {
+                Some(Over::Terminal) => screen.terminal.paste(text),
+                Some(Over::Accounts) => screen.accounts.paste(cx.app(), text),
+                _ => {}
             }
         }
     });
@@ -460,13 +480,15 @@ enum Over {
     Agents,
     /// The Git actions of the folder of the thread shown.
     Actions,
+    /// The user's accounts with the providers.
+    Accounts,
 }
 
 impl Over {
     /// Whether it is about the thread shown, and so goes when the thread does.
     fn is_about_the_thread(self) -> bool {
         match self {
-            Self::List => false,
+            Self::List | Self::Accounts => false,
             Self::Changes | Self::Terminal | Self::Chooser | Self::Agents | Self::Actions => true,
         }
     }
@@ -605,6 +627,8 @@ enum Opening {
     RemoveProject(ProjectId),
     /// A thread the user organized, as `change` asked, which the daemon answers by [`DaemonMessage::Organized`].
     Organize(ThreadId, Organize),
+    /// A change to the accounts, which the daemon answers by [`DaemonMessage::AccountChanged`].
+    ChangeAccount,
 }
 
 /// Why the daemon will not answer what it was asked on a connection that ended.
@@ -666,6 +690,7 @@ struct Screen {
     chooser: Chooser,
     agents: Agents,
     actions: Actions,
+    accounts: Accounts,
     /// The home directory, which folders show from as `~`.
     home: Option<String>,
     /// The other machine the daemon runs on, by the name this one knows it by, if it runs on one.
@@ -865,6 +890,7 @@ impl Screen {
                 Over::Chooser => self.chooser_key(app, key) && !key.matches("ctrl+c"),
                 Over::Agents => self.agents_key(app, key) && !key.matches("ctrl+c"),
                 Over::Actions => self.actions_key(app, key) && !key.matches("ctrl+c"),
+                Over::Accounts => self.accounts_key(app, key) && !key.matches("ctrl+c"),
             };
         }
         if let Some(keyed) = self.menu.key(key, &self.message.text(), self.menu_rows.get() > 0) {
@@ -902,6 +928,10 @@ impl Screen {
             if !self.starting() {
                 self.show_list(app);
             }
+            return true;
+        }
+        if key.matches("ctrl+l") {
+            self.cover(app, Over::Accounts);
             return true;
         }
         if key.matches("ctrl+r") {
@@ -1158,7 +1188,7 @@ impl Screen {
         };
         // The bar's margins.
         let status = cut_end(app, &status, width.saturating_sub(2));
-        let (title, agent) = (one_line(app, &title), one_line(app, &agent));
+        let (title, agent) = (one_line(app, &title), one_line(app, self.accounts.name_of(&agent)));
         let title = if title.is_empty() { "new thread" } else { &title };
         let folder = one_line(app, &folder_as_shown(&folder, self.home.as_deref()));
         // The bar's margins, and a gap before the status.
@@ -1520,6 +1550,7 @@ impl Screen {
                 self.agents.show(app, &title, agents);
             }
             Over::Actions => self.draw_over(app),
+            Over::Accounts => self.accounts.show(app),
         }
     }
 
@@ -1585,6 +1616,24 @@ impl Screen {
     fn starts_on(&self, agent: &str) -> Option<Selection> {
         let remembered = self.remembered.get(agent).map(Remembered::selection);
         self.choosing.iter().any(|choosing| choosing == agent).then(|| remembered.unwrap_or_default())
+    }
+
+    /// Acts on `key` while the accounts show, and says whether it did, as it does every key: a change chosen goes to
+    /// the daemon, if it can be told, and escape goes back.
+    fn accounts_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        match self.accounts.key(app, key) {
+            Some(accounts::Chosen::Change(change)) => {
+                if self.reachable() && (self.send)(ClientMessage::ChangeAccount { change }) {
+                    self.opening.push_back(Opening::ChangeAccount);
+                } else {
+                    self.accounts.tell(app, DROPPED);
+                    self.accounts.draw(app);
+                }
+            }
+            Some(accounts::Chosen::Back) => self.reveal(app),
+            None => {}
+        }
+        true
     }
 
     /// Acts on `key` while the agents of the thread shown show, and says whether it did, as it does every key: enter
@@ -1759,6 +1808,7 @@ impl Screen {
             Over::Chooser => self.chooser.hide(),
             Over::Agents => self.agents.hide(),
             Over::Actions => self.actions.hide(),
+            Over::Accounts => self.accounts.hide(),
         }
     }
 
@@ -1778,6 +1828,7 @@ impl Screen {
                 self.draw_terminal(app);
             }
             Some(Over::Chooser) => self.chooser.draw(app),
+            Some(Over::Accounts) => self.accounts.draw(app),
             Some(Over::Agents) => {
                 let (title, agents) = self.agents_of().unwrap_or_default();
                 self.agents.draw(app, &title, agents);
@@ -2118,6 +2169,10 @@ impl Screen {
             Opening::Organize(_, change) => {
                 let (verb, _) = organizing(&change);
                 self.list.tell(format!("Cannot {verb} it: {}", shown_reason(app, reason)));
+            }
+            Opening::ChangeAccount => {
+                self.accounts.tell(app, reason);
+                self.draw_over(app);
             }
         }
         self.list_changed(app);
@@ -2836,6 +2891,7 @@ mod tests {
                 agents: vec!["test".to_owned()],
                 threads: threads(),
                 choosing: Vec::new(),
+                accounts: Vec::new(),
             },
             DaemonMessage::Opened { thread: earlier_and_meanwhile() },
             DaemonMessage::Opened { thread: changed(notes(4), &answered) },
@@ -3025,7 +3081,16 @@ mod tests {
             projects.push(project(PROJECT));
         }
         let (agents, remembered) = (vec!["test".to_owned()], Default::default());
-        app.proxy().send(DaemonMessage::List { agents, remembered, projects, threads, choosing: Vec::new() }).unwrap();
+        app.proxy()
+            .send(DaemonMessage::List {
+                agents,
+                remembered,
+                projects,
+                threads,
+                choosing: Vec::new(),
+                accounts: Vec::new(),
+            })
+            .unwrap();
     }
 
     /// A daemon back on the same socket with another store numbers its own threads as the last did. What it opens
@@ -3410,6 +3475,7 @@ mod tests {
                 agents: vec!["test".to_owned()],
                 threads: threads(),
                 choosing: Vec::new(),
+                accounts: Vec::new(),
             })
             .unwrap();
         app.type_text("An idea for later");
@@ -3476,6 +3542,7 @@ mod tests {
                 agents: vec!["test".to_owned()],
                 threads: Vec::new(),
                 choosing: Vec::new(),
+                accounts: Vec::new(),
             })
             .unwrap();
         let back = settled(&app);
@@ -3558,6 +3625,7 @@ mod tests {
                 agents: vec!["test".to_owned()],
                 threads,
                 choosing: Vec::new(),
+                accounts: Vec::new(),
             })
             .unwrap();
         app.advance(ARM_AFTER);
@@ -3788,6 +3856,7 @@ mod tests {
                 agents,
                 threads: threads(),
                 choosing: Vec::new(),
+                accounts: Vec::new(),
             })
             .unwrap();
         let named = settled(&app);
@@ -4328,6 +4397,7 @@ mod tests {
                 agents: vec!["test".to_owned()],
                 threads: elsewhere,
                 choosing: Vec::new(),
+                accounts: Vec::new(),
             })
             .unwrap();
         settled(&app);
@@ -4375,6 +4445,7 @@ mod tests {
                 agents: vec!["test".to_owned()],
                 threads,
                 choosing: Vec::new(),
+                accounts: Vec::new(),
             },
         )
     }

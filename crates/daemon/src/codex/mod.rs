@@ -12,6 +12,7 @@ mod options;
 mod protocol;
 mod translate;
 
+use crate::accounts::{Launching, Setup};
 use crate::agent::{
     Agent, Commander, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
 };
@@ -89,8 +90,8 @@ const UNREADABLE: &str = "Null Code cannot read this request.";
 const DIRECT_ONLY: &[&str] = &["delegate_task"];
 
 /// Starts an app-server for a thread, or for none, in the given folder, holding what it is handed for as long as it
-/// runs.
-type Launch = dyn Fn(Option<ThreadId>, PathBuf, Option<Issued>) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
+/// runs, started as the account's setup says.
+type Launch = dyn Fn(Option<ThreadId>, PathBuf, Option<Issued>, Setup) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
     + Send
     + Sync;
 
@@ -107,6 +108,8 @@ pub struct Codex {
     launch: Arc<Launch>,
     groups: Groups,
     bridge: Option<Bridge>,
+    /// How the account's app-servers are started.
+    launching: Launching,
 }
 
 impl Codex {
@@ -114,15 +117,16 @@ impl Codex {
     pub fn new(launch: impl Fn() -> io::Result<Adapter> + Send + Sync + 'static) -> Self {
         // An app-server with no process of its own has no program to hold a token for, so any it is handed is dead
         // at once.
-        let launch = move |_, _, _| -> Pin<Box<dyn Future<Output = _> + Send>> {
+        let launch = move |_, _, _, _| -> Pin<Box<dyn Future<Output = _> + Send>> {
             let server = launch();
             Box::pin(async { server })
         };
-        Self { launch: Arc::new(launch), groups: Groups::default(), bridge: None }
+        Self { launch: Arc::new(launch), groups: Groups::default(), bridge: None, launching: Launching::default() }
     }
 
     /// Reaches Codex through app-server processes, each started from the command `command` makes, in the thread's
-    /// folder, with `environment` alone.
+    /// folder, with `environment` alone, under the account's variables, and with the account's launch arguments
+    /// after the command's own.
     pub fn spawning(
         command: impl Fn() -> Command + Send + Sync + 'static,
         environment: impl IntoIterator<Item = (OsString, OsString)>,
@@ -131,15 +135,16 @@ impl Codex {
         let groups = Groups::default();
         let launch = {
             let groups = groups.clone();
-            move |thread, folder: PathBuf, issued| -> Pin<Box<dyn Future<Output = _> + Send>> {
+            move |thread, folder: PathBuf, issued, setup: Setup| -> Pin<Box<dyn Future<Output = _> + Send>> {
                 let (mut command, groups) = (command(), groups.clone());
-                command.env_clear().envs(environment.iter().cloned()).current_dir(folder);
+                command.env_clear().envs(setup.environment(environment.iter().cloned()));
+                command.args(&setup.arguments).current_dir(folder);
                 Box::pin(
                     async move { Adapter::spawn(&mut command, "Codex's app-server", thread, &groups, issued).await },
                 )
             }
         };
-        Self { launch: Arc::new(launch), groups, bridge: None }
+        Self { launch: Arc::new(launch), groups, bridge: None, launching: Launching::default() }
     }
 
     /// Offers Codex the daemon's tools, through `bridge`, which each conversation an app-server starts or resumes
@@ -148,6 +153,11 @@ impl Codex {
     /// of its own.
     pub fn offering(self, bridge: Bridge) -> Self {
         Self { bridge: Some(bridge), ..self }
+    }
+
+    /// This Codex, for an account whose app-servers are started as `launching` says at the time.
+    pub fn on(&self, launching: Launching) -> Self {
+        Self { launching, ..self.clone() }
     }
 
     /// The `codex` on `PATH`, as the user runs it, with the sign-in and settings it has: it runs in the thread's
@@ -186,7 +196,8 @@ impl Codex {
     /// that the next request it is sent is the one numbered 1.
     async fn asking(&self) -> Result<Adapter, Unbegun> {
         let here = std::env::current_dir().map_err(|_| Unbegun::Unstarted)?;
-        let mut adapter = (self.launch)(None, here, None).await.map_err(|_| Unbegun::Unstarted)?;
+        let setup = self.launching.now();
+        let mut adapter = (self.launch)(None, here, None, setup).await.map_err(|_| Unbegun::Unstarted)?;
         if call::<InitializeResponse>(&mut adapter, 0, initialize()).await.is_err() {
             return Err(Unbegun::Refused);
         }
@@ -486,8 +497,9 @@ impl Codex {
         let issued = self.bridge.as_ref().map(|bridge| bridge.issue(thread)).transpose();
         let (bridged, held) = issued.map_err(|error| unsent(format!("Codex would not start: {error}")))?.unzip();
         let config = bridged.as_ref().map(config);
+        let setup = self.launching.now();
         let mut adapter =
-            (self.launch)(Some(thread), folder.to_owned(), held).await.map_err(|error| match error.kind() {
+            (self.launch)(Some(thread), folder.to_owned(), held, setup).await.map_err(|error| match error.kind() {
                 // Starting in a folder that is not there fails as a program that is not there does.
                 io::ErrorKind::NotFound if !folder.is_dir() => unsent(format!(
                     "Codex would not start in this thread's folder, {}, which is not there.",
@@ -1572,15 +1584,29 @@ mod tests {
     /// Codex is the user's own program, run as the user runs it, so it is given the daemon's whole environment and
     /// nothing else.
     #[tokio::test]
-    async fn an_app_server_is_started_in_the_whole_environment_it_is_given() {
+    async fn an_app_server_is_started_in_the_whole_environment_it_is_given_under_its_accounts_own() {
         let environment = [
             ("PATH".into(), std::env::var_os("PATH").unwrap()),
+            ("HOME".into(), "/home/someone".into()),
             ("NULLCODE_TEST_MADE_UP".into(), "made up".into()),
             ("CODEX_HOME".into(), "/codex".into()),
         ];
-        let codex = Codex::spawning(|| Command::new("env"), environment.clone());
+        let printing = || {
+            let mut command = Command::new("sh");
+            command.args(["-c", r#"env; printf '%s\n' "$@""#, "sh"]);
+            command
+        };
+        let codex = Codex::spawning(printing, environment.clone());
+        let setup = Setup {
+            variables: vec![
+                ("CODEX_HOME".to_owned(), "~/second".to_owned()),
+                ("OPENAI_API_KEY".to_owned(), "k".to_owned()),
+            ],
+            arguments: vec!["-c".to_owned(), "model=\"a b\"".to_owned()],
+            ..Setup::default()
+        };
 
-        let mut server = (codex.launch)(Some(ThreadId(1)), std::env::temp_dir(), None).await.unwrap();
+        let mut server = (codex.launch)(Some(ThreadId(1)), std::env::temp_dir(), None, setup).await.unwrap();
         let mut given = Vec::new();
         while let Some(line) = server.line().await.unwrap() {
             given.push(line);
@@ -1589,9 +1615,13 @@ mod tests {
 
         let mut expected: Vec<String> = environment
             .iter()
+            .filter(|(name, _)| name != "CODEX_HOME")
             .map(|(name, value)| format!("{}={}", name.to_str().unwrap(), value.to_str().unwrap()))
+            .chain(["CODEX_HOME=/home/someone/second", "OPENAI_API_KEY=k", "-c", "model=\"a b\""].map(String::from))
             .collect();
         expected.sort();
+        // What `sh` sets of itself is no one's.
+        given.retain(|line| !["PWD=", "SHLVL=", "_="].iter().any(|own| line.starts_with(own)));
         assert_eq!(given, expected);
     }
 
@@ -1601,7 +1631,7 @@ mod tests {
         let folder = std::env::temp_dir().canonicalize().unwrap();
         let codex = Codex::spawning(|| Command::new("pwd"), [("PATH".into(), std::env::var_os("PATH").unwrap())]);
 
-        let mut server = (codex.launch)(Some(ThreadId(1)), folder.clone(), None).await.unwrap();
+        let mut server = (codex.launch)(Some(ThreadId(1)), folder.clone(), None, Setup::default()).await.unwrap();
 
         assert_eq!(server.line().await.unwrap().as_deref(), folder.to_str());
     }

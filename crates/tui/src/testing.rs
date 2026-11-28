@@ -369,7 +369,9 @@ pub(crate) fn listing(
     let (app, sent) = showing(width, height, earlier());
     let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
     let projects = projects_of(&threads);
-    app.proxy().send(DaemonMessage::List { agents, choosing, remembered, projects, threads }).unwrap();
+    app.proxy()
+        .send(DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads })
+        .unwrap();
     settled(&app);
     (app, sent)
 }

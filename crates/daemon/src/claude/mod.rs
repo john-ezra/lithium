@@ -4,11 +4,13 @@
 
 mod attach;
 mod commands;
+mod launch;
 mod options;
 mod translate;
 
 pub use translate::takes_up;
 
+use crate::accounts::Launching;
 use crate::agent::{
     Agent, Commander, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
 };
@@ -183,6 +185,8 @@ pub struct Claude {
     environment: Option<Map<String, Value>>,
     groups: Groups,
     bridge: Option<Bridge>,
+    /// How the account's `claude` is started.
+    launching: Launching,
 }
 
 /// Which `claude` the SDK drives.
@@ -211,6 +215,7 @@ impl Claude {
             environment: None,
             groups: Groups::default(),
             bridge: None,
+            launching: Launching::default(),
         }
     }
 
@@ -246,6 +251,7 @@ impl Claude {
             environment: Some(claudes.collect()),
             groups,
             bridge: None,
+            launching: Launching::default(),
         }
     }
 
@@ -255,6 +261,12 @@ impl Claude {
     /// one [`Self::new`] makes has no process of its own.
     pub fn offering(self, bridge: Bridge) -> Self {
         Self { bridge: Some(bridge), ..self }
+    }
+
+    /// This Claude, for an account whose `claude` is started as `launching` says at the time, with the account's
+    /// variables over the environment it has and the account's launch arguments.
+    pub fn on(&self, launching: Launching) -> Self {
+        Self { launching, ..self.clone() }
     }
 
     /// Starts no more adapters, and ends every adapter this Claude started that is still running, and everything
@@ -690,9 +702,16 @@ impl ClaudeAgent {
         if let Some(session) = &self.session {
             options["resume"] = json!(session);
         }
+        let setup = self.claude.launching.now();
         if let Some(environment) = &self.claude.environment {
-            options["env"] = Value::Object(environment.clone());
+            let mut environment = environment.clone();
+            let home = environment.get("HOME").and_then(Value::as_str).map(PathBuf::from);
+            for (name, value) in setup.variables(home.as_deref()) {
+                environment.insert(name, json!(value.to_string_lossy()));
+            }
+            options["env"] = Value::Object(environment);
         }
+        launch::add(&mut options, &setup.arguments);
         if let Some(Server { command, args, env }) = tools {
             let env: Map<String, Value> = env.iter().map(|(name, value)| ((*name).to_owned(), json!(value))).collect();
             options["mcpServers"] =

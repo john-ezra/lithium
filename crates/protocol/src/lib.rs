@@ -123,6 +123,7 @@
 //! Both sides' logs hold no conversation content, so a [`DecodeError`] describes a line by how and where it fails,
 //! never by what it held, and [`log_panics_by_place_only`] has a program log its panics by where they happened.
 
+mod account;
 mod attachment;
 mod choice;
 mod diff;
@@ -137,6 +138,7 @@ mod send_id;
 mod terminal;
 pub mod tools;
 
+pub use account::{Account, AccountChange, SignIn};
 pub use attachment::{Attachment, ContentHash, Upload};
 pub use choice::{ModelOption, OptionValue, Options, Remembered};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
@@ -353,6 +355,10 @@ pub enum ClientMessage {
     /// thread does. The daemon answers with [`DaemonMessage::Organized`] once the thread's file holds the change, or
     /// with [`DaemonMessage::Refused`], saying why not, when nothing changes.
     Organize { thread: ThreadId, change: Organize },
+    /// Changes the accounts threads run on, as `change` says, as T3 Code's settings of its provider instances do. The
+    /// daemon answers with [`DaemonMessage::AccountChanged`] once its file of accounts holds the change, or with
+    /// [`DaemonMessage::Refused`], saying why not, when nothing changes.
+    ChangeAccount { change: AccountChange },
 }
 
 /// A change to how a thread is kept, as T3 Code's menu of a thread offers it, which [`Thread::place`] and
@@ -457,10 +463,26 @@ pub enum DaemonMessage {
         agents: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         choosing: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        accounts: Vec<Account>,
         projects: Vec<Project>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         remembered: BTreeMap<String, Remembered>,
         threads: Vec<ThreadSummary>,
+    },
+    /// The accounts threads run on, each with its limits, and the names of the agents threads start on and of those
+    /// that take the user's choice of what they run on, as [`DaemonMessage::List`] names them, which replace what the
+    /// client was told of them before, for a connection that follows the list: sent whenever an account changes, or
+    /// its provider tells of its limits.
+    Accounts {
+        agents: Vec<String>,
+        choosing: Vec<String>,
+        accounts: Vec<Account>,
+    },
+    /// The account a [`ClientMessage::ChangeAccount`] changed, added, or removed, by its id, whose change the daemon's
+    /// file of accounts holds, and which [`DaemonMessage::Accounts`] tells.
+    AccountChanged {
+        account: String,
     },
     /// What the daemon now remembers of the user's choices on the agent named `agent`, which replaces what the client
     /// was told of it before, for a connection that follows the list.

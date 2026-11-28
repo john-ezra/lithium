@@ -1,3 +1,4 @@
+mod accounts;
 mod actions;
 mod agents;
 mod attach;
