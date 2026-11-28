@@ -109,11 +109,12 @@ impl Thread {
         self.items.iter().filter(|item| item.kind.asks_the_user() && item.state == ItemState::Open).count()
     }
 
-    /// Whether the thread has settled: no turn runs, no message waits, and every task it delegated has ended and been
-    /// told of, so nothing more is to come of what it was asked.
+    /// Whether the thread has settled: no turn runs, no message waits but those held, which wait for the user as T3
+    /// Code's held queue does, and every task it delegated has ended and been told of, so nothing more is to come of
+    /// what it was asked.
     pub fn settled(&self) -> bool {
         let told = |task: &Task| task.ended.is_some() && task.delivered.is_some();
-        self.running_turn.is_none() && self.waiting.is_empty() && self.tasks.iter().all(told)
+        self.running_turn.is_none() && self.next_waiting().is_none() && self.tasks.iter().all(told)
     }
 
     /// The thread as a list of threads gives it.

@@ -9,7 +9,9 @@
 //! [`DaemonMessage::Opened`], then a [`DaemonMessage::Event`] for each change to it; applying those events in order
 //! with [`Thread::apply`] keeps a copy of the thread equal to the daemon's. A message the user sends waits in
 //! [`Thread::waiting`] until the turns before it complete and its agent takes it up, and joins the conversation when
-//! its own turn starts then, so every client sees it from the moment it is sent. An agent may also start a turn by
+//! its own turn starts then, so every client sees it from the moment it is sent. The user's stop holds every message
+//! that waits, as T3 Code's holds its queue, until the user releases them with a [`ClientMessage::Resume`], as
+//! [`WaitingMessage::held`] says. An agent may also start a turn by
 //! itself, with no message to answer, as when a background task of its own finishes, even as it is being given a
 //! message: that turn opens with the agent's reason for it, [`ThreadEvent::Woke`], and the messages sent while it runs
 //! wait behind it as behind any turn. Each turn is named by the item that opened it, the user's message or the agent's
@@ -244,7 +246,10 @@ pub enum ClientMessage {
     /// It carries `selection`, what its turn runs on, if the thread's agent takes such a choice, and the files the
     /// user attached to it, in the order attached, which the daemon keeps with the message as [`Attachment::File`]s.
     /// With `steer`, the message is sent to steer the running turn that item opened, as [`ClientMessage::SendNow`]
-    /// sends a waiting one.
+    /// sends a waiting one. While messages are held, as [`WaitingMessage::held`] says, a message that comes as a turn
+    /// runs is held too, and one that comes while none runs goes ahead of them and is not. A message releases nothing
+    /// by itself: a client a person types into follows it with [`ClientMessage::Resume`], as T3 Code's user's message
+    /// releases what is held, and a script does not.
     Send {
         thread: ThreadId,
         text: String,
@@ -273,19 +278,22 @@ pub enum ClientMessage {
     /// Interrupts the turn that the item `turn` opened, the message it answers or the agent's [`ItemKind::Wake`], if
     /// that turn is running when the daemon receives the interrupt: its agent is asked to stop, the permission
     /// requests still open end unanswered at once, as does any it asks after, and the turn ends as interrupted,
-    /// keeping what it had done, with a [`ItemKind::Interruption`] that says so. The messages that wait are then
-    /// answered in order. A message's turn is running too while the daemon is giving the message to its agent, before
-    /// the agent has taken it up, when the message still waits, first in [`Thread::waiting`], and no turn runs. An
-    /// interrupt of a turn that is not running then, one that has ended or has yet to start, changes nothing, then or
-    /// later.
+    /// keeping what it had done, with a [`ItemKind::Interruption`] that says so. The messages that wait are held then,
+    /// as T3 Code's stop holds them, as [`ThreadEvent::Held`] says. A message's turn is running too while the daemon is
+    /// giving the message to its agent, before the agent has taken it up, when the message still waits, first in
+    /// [`Thread::waiting`], and no turn runs. An interrupt of a turn that is not running then, one that has ended or
+    /// has yet to start, changes nothing, then or later.
     Interrupt { thread: ThreadId, turn: ItemId },
-    /// Stops `thread`, as the user's stop does: each task it delegated that has yet to end is stopped, its child
-    /// stopped so in turn, down the tree, and none of them wakes the thread; and its turn, whichever runs, if one does,
-    /// is interrupted as by [`ClientMessage::Interrupt`]. A stopped task's child gives its agent none of the messages
-    /// waiting in it as it is stopped: the turn of each opens and ends at once with an [`ItemKind::Interruption`]
-    /// saying so. A child still being made is never started. An interrupt stops only the turn, and a child stopped so
-    /// still wakes its parent.
+    /// Stops `thread`, as the user's stop does: the messages that wait are held, as [`ThreadEvent::Held`] says, its
+    /// pull request watches end, each task it delegated that has yet to end is stopped, its child stopped so in turn,
+    /// down the tree, and none of them wakes the thread; and its turn, whichever runs, if one does, is interrupted as by
+    /// [`ClientMessage::Interrupt`]. A stopped task's child gives its agent none of the messages waiting in it as it is
+    /// stopped: the turn of each opens and ends at once with an [`ItemKind::Interruption`] saying so. A child still
+    /// being made is never started. An interrupt stops only the turn, and a child stopped so still wakes its parent.
     Stop { thread: ThreadId },
+    /// Releases every message held in `thread`, as T3 Code's Resume does, as [`ThreadEvent::Released`]: they are
+    /// answered in order from then on.
+    Resume { thread: ThreadId },
     /// Answers the agent's [`ItemKind::PermissionRequest`] `item`, if it is still open when the daemon receives the
     /// answer, and the answer [fits](Answer::fits) it: the answer reaches the agent and every client, as
     /// [`ThreadEvent::Answered`]. An answer to a request that has ended, or whose turn the user has interrupted, or
@@ -933,6 +941,12 @@ pub enum ThreadEvent {
         /// conversation.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<Attachment>,
+        /// It waits held, as [`WaitingMessage::held`] says.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        held: bool,
+        /// No person wrote it, as [`WaitingMessage::unattended`] says.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unattended: bool,
     },
     /// The turn that answers the waiting message `message` starts, as its agent takes the message up, and the message
     /// joins the conversation.
@@ -1052,6 +1066,19 @@ pub enum ThreadEvent {
         tasks: Vec<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         news: Option<String>,
+        /// It waits held, as [`WaitingMessage::held`] says.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        held: bool,
+    },
+    /// The waiting messages `items` are held, as a stop holds every message that waits for the agent, and as T3 Code
+    /// holds its queue: none is given to the agent until it is released.
+    Held {
+        items: Vec<ItemId>,
+    },
+    /// The held messages `items` are released, and are answered in order again: all of them by the user's Resume or
+    /// the user's next message, and those no person wrote once a later turn completes, as T3 Code releases them.
+    Released {
+        items: Vec<ItemId>,
     },
     /// The waiting message `message` steers the running turn: its agent was given it as part of that turn, and it
     /// joins the conversation here, complete, as a [`ItemKind::UserMessage`] among the turn's items.
@@ -1731,6 +1758,14 @@ pub struct WaitingMessage {
     /// The files the user attached to it, as [`ThreadEvent::MessageWaiting`] gives them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+    /// Held, as a stop holds what waits: no agent is given it until it is released, as [`ThreadEvent::Released`]
+    /// says, and the messages after it that are not held are answered before it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
+    /// No person wrote it: an agent sent it, or a scheduled task, or it is the daemon's wake, so a hold on it ends
+    /// once a later turn completes, as T3 Code's does on a message nobody reviews.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unattended: bool,
 }
 
 /// One entry in a thread's conversation.
@@ -1934,10 +1969,21 @@ impl Thread {
     /// that starts for a message that is not waiting, which still runs.
     pub fn apply(&mut self, event: &ThreadEvent) {
         match event {
-            ThreadEvent::MessageWaiting { item, text, send_id, selection, attachments } => {
+            ThreadEvent::MessageWaiting { item, text, send_id, selection, attachments, held, unattended } => {
                 let (text, selection, attachments) = (text.clone(), selection.clone(), attachments.clone());
-                self.waiting.push(WaitingMessage { id: *item, text, send_id: *send_id, selection, attachments });
+                let (send_id, held, unattended) = (*send_id, *held, *unattended);
+                self.waiting.push(WaitingMessage {
+                    id: *item,
+                    text,
+                    send_id,
+                    selection,
+                    attachments,
+                    held,
+                    unattended,
+                });
             }
+            ThreadEvent::Held { items } => self.hold(items, true),
+            ThreadEvent::Released { items } => self.hold(items, false),
             ThreadEvent::TurnStarted { message } => {
                 self.running_turn = Some(*message);
                 self.turns.push(*message);
@@ -2040,7 +2086,7 @@ impl Thread {
                     task.delivered.get_or_insert(Delivery::Read);
                 }
             }
-            ThreadEvent::WakeWaiting { item, text, tasks, news } => {
+            ThreadEvent::WakeWaiting { item, text, tasks, news, held } => {
                 if let Some(summary) = news {
                     self.watch_wakes.push(WatchWake { item: *item, summary: summary.clone() });
                 }
@@ -2051,6 +2097,8 @@ impl Thread {
                     send_id: None,
                     selection: None,
                     attachments: Vec::new(),
+                    held: *held,
+                    unattended: true,
                 });
                 for task in tasks {
                     if let Some(task) = self.task_mut(*task) {
@@ -2160,6 +2208,23 @@ impl Thread {
         });
     }
 
+    /// Holds each of the waiting messages `items`, if `held`, or else releases it.
+    fn hold(&mut self, items: &[ItemId], held: bool) {
+        for waiting in self.waiting.iter_mut().filter(|waiting| items.contains(&waiting.id)) {
+            waiting.held = held;
+        }
+    }
+
+    /// The message the thread answers next: the first that waits and is not held.
+    pub fn next_waiting(&self) -> Option<&WaitingMessage> {
+        self.waiting.iter().find(|waiting| !waiting.held)
+    }
+
+    /// Whether any message waits held, which the user may resume.
+    pub fn holds_queue(&self) -> bool {
+        self.waiting.iter().any(|waiting| waiting.held)
+    }
+
     /// Moves the waiting message `message` just before the waiting message `before`, or, with none, to the end, if
     /// both wait.
     fn move_waiting(&mut self, message: ItemId, before: Option<ItemId>) {
@@ -2252,7 +2317,7 @@ impl Thread {
         let Some(turn) = self.running_turn else {
             let held = || self.pull_requests.iter().any(|link| link.watch.as_ref().is_some_and(|watch| watch.holds()));
             return match self.items.last() {
-                _ if !self.waiting.is_empty() || held() => ThreadState::Working,
+                _ if self.next_waiting().is_some() || held() => ThreadState::Working,
                 Some(last) if last.kind == ItemKind::Failure => ThreadState::Failed,
                 _ => ThreadState::Idle,
             };
@@ -2309,6 +2374,8 @@ mod tests {
             send_id: None,
             selection: None,
             attachments: Vec::new(),
+            held: false,
+            unattended: false,
         }
     }
 

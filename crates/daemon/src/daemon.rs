@@ -582,7 +582,7 @@ impl Daemon {
         let thread = self.start(start, Some(agent), folder, worktree).await.map_err(Unlaunched::Unstarted)?;
         match (message, selection) {
             (Some((text, send_id)), selection) => {
-                let sent = Sent { text, send_id, selection, steer: None, attachments: Vec::new() };
+                let sent = Sent { text, send_id, selection, steer: None, attachments: Vec::new(), unattended: true };
                 if let Err(why) = thread.send(sent) {
                     return Err(Unlaunched::Unkept(thread, why));
                 }
@@ -624,6 +624,8 @@ impl Daemon {
             send_id: Some(message),
             selection: task.selection.clone(),
             attachments: Vec::new(),
+            held: false,
+            unattended: true,
         };
         let from = DelegatedFrom { thread: parent.id(), task: task.id, title: task.title.clone() };
         let (store, id, name) = (self.store.clone(), task.child, task.agent.clone());
@@ -1467,6 +1469,8 @@ mod tests {
             send_id: None,
             selection: None,
             attachments: Vec::new(),
+            held: false,
+            unattended: false,
         };
         let lines = [
             String::from_utf8(nullcode_protocol::encode(&waiting)).unwrap(),
@@ -1554,6 +1558,8 @@ mod tests {
             text: "Check".to_owned(),
             send_id: None,
             selection: None,
+            held: false,
+            unattended: false,
         };
         store
             .create_child(child, "test", &format!("{worktree}/sub"), &Origin::default(), send_id(), from, &first)

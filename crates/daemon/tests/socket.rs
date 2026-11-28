@@ -330,7 +330,9 @@ async fn a_message_gets_a_turn_whose_reply_streams_as_appended_pieces() {
                 text: "Hi there".to_owned(),
                 send_id: Some(send_id),
                 selection: None,
-                attachments: Vec::new()
+                attachments: Vec::new(),
+                held: false,
+                unattended: false,
             },
             &ThreadEvent::TurnStarted { message: ItemId(0) },
             &ThreadEvent::ItemStarted { item: ItemId(1), kind: ItemKind::AssistantText, text: String::new() },
@@ -407,28 +409,32 @@ fn items_from(thread: &Thread, from: usize) -> Vec<(ItemKind, &str, ItemState)> 
     thread.items[from..].iter().map(|item| (item.kind, item.text.as_str(), item.state)).collect()
 }
 
-/// Interrupting stops only the running turn: what it did stays, the conversation says the user interrupted it, and
-/// the message waiting behind it then gets its own turn.
+/// Interrupting stops only the running turn: what it did stays, and the conversation says the user interrupted it.
+/// The message waiting behind it is held, as T3 Code's stop holds its queue, so it does not start; the user's next
+/// message, which the interface follows with a resume, starts at once, ahead of it, and the held message follows.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_interrupted_turn_keeps_what_it_did_says_so_and_the_message_waiting_behind_it_runs() {
+async fn an_interrupted_turn_keeps_what_it_did_says_so_and_holds_the_message_waiting_until_the_users_next() {
     let path = SocketPath::new();
     start_daemon(&path, agents(Duration::from_millis(20)));
     let (mut client, mut thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
+    let send = |thread: ThreadId, text: &str| ClientMessage::Send {
+        steer: None,
+        thread,
+        text: text.to_owned(),
+        send_id: SendId::new().unwrap(),
+        selection: None,
+        attachments: Vec::new(),
+    };
     for text in ["First", "Second"] {
-        client
-            .send(ClientMessage::Send {
-                steer: None,
-                thread: thread.id,
-                text: text.to_owned(),
-                send_id: SendId::new().unwrap(),
-                selection: None,
-                attachments: Vec::new(),
-            })
-            .await;
+        client.send(send(thread.id, text)).await;
     }
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text.len() > 10)).await;
 
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    let interrupted = |thread: &Thread| thread.items.iter().any(|item| item.kind == ItemKind::Interruption);
+    client.follow_until(&mut thread, |thread| interrupted(thread) && thread.running_turn.is_none()).await;
+    client.send(send(thread.id, "Third")).await;
+    client.send(ClientMessage::Resume { thread: thread.id }).await;
     client.settle(&mut thread).await;
 
     let [first, cut, interruption, rest @ ..] = &items_from(&thread, 0)[..] else {
@@ -438,7 +444,8 @@ async fn an_interrupted_turn_keeps_what_it_did_says_so_and_the_message_waiting_b
     assert!(cut.1.len() < REPLY.len() && REPLY.starts_with(cut.1), "not cut short: {cut:?}");
     assert_eq!((cut.0, cut.2), (ItemKind::AssistantText, Failed));
     assert_eq!(*interruption, (ItemKind::Interruption, "You interrupted this turn.", Complete));
-    assert_eq!(rest, [(ItemKind::UserMessage, "Second", Complete), (ItemKind::AssistantText, REPLY, Complete)]);
+    let answered = |text| [(ItemKind::UserMessage, text, Complete), (ItemKind::AssistantText, REPLY, Complete)];
+    assert_eq!(rest, [answered("Third"), answered("Second")].concat(), "the held message started before the next");
 }
 
 /// A client can only name the turn it saw running, which may have ended by the time the daemon reads it; the turn

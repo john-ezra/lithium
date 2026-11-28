@@ -153,7 +153,8 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         // Kept before the message, which refers to them, and in the order sent, as all that is sent.
                         let sent = match crate::attachments::keep(daemon.store(), id, attachments).await {
                             Ok(kept) => {
-                                let message = Sent { text, send_id, selection: selection.clone(), steer, attachments: kept };
+                                let (chosen, unattended) = (selection.clone(), false);
+                                let message = Sent { text, send_id, selection: chosen, steer, attachments: kept, unattended };
                                 let sent = crate::delegation::send(daemon, &thread, message, None);
                                 // One sent again carries what it carried before, and changes nothing remembered.
                                 if let (Ok(_), Some(selection)) = (&sent, &selection) {
@@ -196,15 +197,19 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                     }
                     ClientMessage::Interrupt { thread: id, turn } => {
                         if let Some(thread) = daemon.thread(id) {
-                            thread.interrupt(turn);
+                            thread.interrupt_holding(turn);
                         }
                         continue;
                     }
                     ClientMessage::Stop { thread: id } => {
                         if let Some(thread) = daemon.thread(id) {
-                            // As T3 Code's stop does, it ends the thread's pull request watches too.
-                            thread.end_watches();
                             crate::delegation::stop(daemon, &thread);
+                        }
+                        continue;
+                    }
+                    ClientMessage::Resume { thread: id } => {
+                        if let Some(thread) = daemon.thread(id) {
+                            thread.resume();
                         }
                         continue;
                     }

@@ -142,6 +142,8 @@ fn a_message_taken_before_the_daemon_restarts_is_taken_once_after_it() {
         send_id: Some(waited),
         selection: None,
         attachments: Vec::new(),
+        held: false,
+        unattended: false,
     };
     let mut lines = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
     std::io::Write::write_all(&mut lines, &nullcode_protocol::encode(&waiting)).unwrap();

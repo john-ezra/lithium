@@ -144,7 +144,8 @@ async fn send(daemon: Daemon<'_>, id: ThreadId, text: String, wait: bool, json: 
     let (mut link, mut thread) = opened(daemon, id).await?;
     // Work already under way when the message is sent is not its to wait for.
     let follows_wakes = wait && thread.settled();
-    let queued = thread.running_turn.is_some() || !thread.waiting.is_empty();
+    // A message sent while none runs goes ahead of those held.
+    let queued = thread.running_turn.is_some() || thread.next_waiting().is_some();
     let send_id = SendId::new().map_err(|error| format!("cannot name the message: {error}"))?;
     let sent = ClientMessage::Send { thread: id, text, send_id, selection: None, steer: None, attachments: Vec::new() };
     link.tell(&sent).await.map_err(|error| error.to_string())?;
