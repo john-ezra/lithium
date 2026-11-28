@@ -18,7 +18,7 @@ const WAIT: Duration = Duration::from_secs(30);
 const LONGEST_WAIT: Duration = Duration::from_secs(45);
 
 /// What a running task's result tells the agent to do next.
-const NEXT: &str = "This thread is woken with the task's result once it ends. Do not poll it or wait on it: go on with \
+pub(super) const NEXT: &str = "This thread is woken with the task's result once it ends. Do not poll it or wait on it: go on with \
                     any other work, and end your turn when there is none.";
 
 const ROLES: [&str; 6] = ["implementation", "research", "review", "design", "test", "general"];

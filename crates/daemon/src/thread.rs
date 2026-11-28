@@ -3,7 +3,7 @@ use crate::agent::{self, Agent, EndedFuture, Ending, FromUser, Opening, Start, T
 use crate::delegation;
 use crate::store::{Journal, Store, StoredThread, Unrecorded};
 use nullcode_protocol::{
-    Answer, Attachment, Head, Item, ItemId, ItemKind, ItemState, Limits, Question, Reply, Selection, SendId, Settings,
+    Answer, Attachment, DelegatedFrom, Head, Item, ItemId, ItemKind, ItemState, Limits, Question, Reply, Selection, SendId, Settings,
     Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary, WaitingMessage,
 };
 use std::io;
@@ -135,6 +135,17 @@ impl Thread {
         self.record.lock().thread.task(id).cloned()
     }
 
+    /// The task this thread was started for, if it is a child thread.
+    pub(crate) fn delegated_from(&self) -> Option<DelegatedFrom> {
+        self.record.lock().thread.delegated_from.clone()
+    }
+
+    /// The number of the task delegated to the thread `child` that has yet to end, if one has.
+    pub(crate) fn open_task_of(&self, child: ThreadId) -> Option<u32> {
+        let state = self.record.lock();
+        state.thread.tasks.iter().find(|task| task.child == child && task.ended.is_none()).map(|task| task.id)
+    }
+
     /// Records that the thread's agent delegated a task, made by `task` of its number and of the thread's latest item,
     /// as [`Record::start_task`] says.
     pub(crate) fn start_task(
@@ -201,13 +212,14 @@ impl Thread {
     /// thread's file has it, before anyone is told it waits: the error says, for the user, why the file could not take
     /// it, when nothing of it is in the thread, or ever comes to be. A thread deleted, or whose daemon is stopping,
     /// takes nothing, and says nothing of it here, as its clients are told of that otherwise. The message's turn runs
-    /// on `selection`, if the agent takes such a choice.
-    pub fn send(&self, text: String, send_id: SendId, selection: Option<Selection>) -> Result<(), String> {
-        if self.record.wait(text, send_id, selection)? {
+    /// on `selection`, if the agent takes such a choice. Says whether the message is new to the thread.
+    pub fn send(&self, text: String, send_id: SendId, selection: Option<Selection>) -> Result<bool, String> {
+        let added = self.record.wait(text, send_id, selection)?;
+        if added {
             // Fails only once the runtime is shutting down, which ends the thread's task.
             let _ = self.waiting.send(());
         }
-        Ok(())
+        Ok(added)
     }
 
     /// Interrupts the turn that the item `turn` opened, the message it answers or the agent's reason for starting it,
