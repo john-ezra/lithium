@@ -1849,7 +1849,7 @@ mod tests {
             let read = crate::store::read_thread(id, &std::fs::read(directory.thread_file(id.0)).unwrap()).unwrap();
             assert_eq!((read.worktree, &read), (worktree.is_some(), &loaded.thread), "in a worktree: {worktree:?}");
             assert!(loaded.handed.is_some(), "the hand-over was not read back, in a worktree: {worktree:?}");
-            assert_eq!(loaded.started_at, origin.started_at, "in a worktree: {worktree:?}");
+            assert_eq!(loaded.origin, origin, "in a worktree: {worktree:?}");
             let stored = store.resume(loaded);
             let (gate, opened) = (Arc::<tokio::sync::Notify>::default(), Opened::default());
             let agent = Ringing { gate: Arc::clone(&gate), bell: Arc::default(), opened: Arc::clone(&opened) };
