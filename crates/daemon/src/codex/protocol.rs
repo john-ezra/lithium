@@ -619,6 +619,9 @@ pub struct ElicitationParams {
     /// For a form, what it asks for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_schema: Option<Value>,
+    /// What the tool server says of the request besides, such as whether it may be allowed for the session.
+    #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
 }
 
 /// Definition `CommandExecutionRequestApprovalParams`.
@@ -767,16 +770,18 @@ pub struct DecisionResponse {
 }
 
 /// Definitions `CommandExecutionApprovalDecision` and `FileChangeApprovalDecision`, of which Null Code gives the
-/// two that decide this request alone.
+/// three that keep no rule beyond the session.
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Decision {
     Accept,
+    /// Accepted, and Codex runs the same command or makes the same edit again in this session without asking.
+    AcceptForSession,
     /// Codex does without it, and carries on with the turn.
     Decline,
 }
 
-/// Definition `PermissionsRequestApprovalResponse`: the permissions granted, for this turn alone.
+/// Definition `PermissionsRequestApprovalResponse`: the permissions granted, and for how long.
 #[derive(Debug, Serialize)]
 pub struct PermissionsResponse<'a> {
     pub permissions: &'a Value,
@@ -790,6 +795,9 @@ pub struct ElicitationResponse {
     /// What an accepted form is filled in with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<Value>,
+    /// For how long the tool server is to keep an acceptance, where it is to keep it.
+    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
 }
 
 /// Definition `McpServerElicitationAction`.
@@ -803,11 +811,12 @@ pub enum ElicitationAction {
     Cancel,
 }
 
-/// Definition `PermissionGrantScope`, of which Null Code grants for the turn alone.
+/// Definition `PermissionGrantScope`.
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Scope {
     Turn,
+    Session,
 }
 
 /// The kinds of notification Null Code follows. Definition `ServerNotification`, by `method`.
@@ -1428,19 +1437,28 @@ mod tests {
         }
         let mut written: Vec<_> = requests.into_iter().map(|one| ("ClientRequest", request(7, one))).collect();
         written.push(("ClientNotification", initialized()));
-        for decision in [Decision::Accept, Decision::Decline] {
+        for decision in [Decision::Accept, Decision::AcceptForSession, Decision::Decline] {
             let response = value(DecisionResponse { decision });
             written.push(("CommandExecutionRequestApprovalResponse", response.clone()));
             written.push(("FileChangeRequestApprovalResponse", response));
         }
-        // What a form is filled in with is the tool server's, which Codex's schema leaves open.
+        // What a form is filled in with, and what is said of keeping it, are the tool server's, which Codex's schema
+        // leaves open.
         let filled = [Some(json!({})), None];
         let actions = [ElicitationAction::Accept, ElicitationAction::Decline, ElicitationAction::Cancel];
-        for (action, content) in actions.into_iter().zip(filled.into_iter().cycle()) {
-            written.push(("McpServerElicitationRequestResponse", value(ElicitationResponse { action, content })));
+        let kept = [None, Some(json!({}))];
+        for ((action, content), meta) in
+            actions.into_iter().zip(filled.into_iter().cycle()).zip(kept.into_iter().cycle())
+        {
+            let response = value(ElicitationResponse { action, content, meta });
+            written.push(("McpServerElicitationRequestResponse", response));
         }
-        for asked in [json!({"fileSystem": {"write": ["/work/out"]}, "network": {"enabled": true}}), json!({})] {
-            let response = value(PermissionsResponse { permissions: &asked, scope: Scope::Turn });
+        let scopes = [Scope::Turn, Scope::Session];
+        for (asked, scope) in [json!({"fileSystem": {"write": ["/work/out"]}, "network": {"enabled": true}}), json!({})]
+            .into_iter()
+            .zip(scopes)
+        {
+            let response = value(PermissionsResponse { permissions: &asked, scope });
             written.push(("PermissionsRequestApprovalResponse", response));
         }
         for id in [RequestId::Number(3), RequestId::Text("three".to_owned())] {
@@ -1675,12 +1693,14 @@ mod tests {
                 mode: "form".to_owned(),
                 message: some("Allow the nullcode MCP server to run tool \"delegate_task\"?"),
                 requested_schema: Some(form),
+                meta: Some(json!({"persist": ["session", "always"]})),
             }),
             ServerRequest::Elicitation(ElicitationParams {
                 server_name: "docs".to_owned(),
                 mode: "openai/form".to_owned(),
                 message: some("Sign in"),
                 requested_schema: Some(json!({})),
+                meta: None,
             }),
         ]);
         for request in requests {

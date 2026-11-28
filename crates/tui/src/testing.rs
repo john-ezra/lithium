@@ -6,8 +6,8 @@ use crate::drafts::Drafts;
 use crate::link::Disconnected;
 use crate::screen::{Start, build};
 use nullcode_protocol::{
-    Attachment, Choice, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Question, SendId, Thread,
-    ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode,
+    Attachment, Choice, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Question, SendId, Takes,
+    Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode,
 };
 use nullcode_testing::TestFolder;
 use opentui::testing::TestApp;
@@ -230,7 +230,7 @@ pub(crate) fn asked_unarmed_with(call: Option<ItemId>) -> (TestApp, Rc<RefCell<V
 }
 
 pub(crate) fn asks(item: u64, text: &str, call: Option<ItemId>) -> DaemonMessage {
-    event(ThreadEvent::Asked { item: ItemId(item), text: text.to_owned(), call, input: None })
+    event(ThreadEvent::Asked { item: ItemId(item), text: text.to_owned(), call, input: None, takes: Takes::default() })
 }
 
 /// A screen whose running turn asks permission to write notes, as the item 4, about the call it shows as the

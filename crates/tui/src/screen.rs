@@ -30,8 +30,8 @@ use crate::recall::{self, Direction};
 use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
 use nullcode_protocol::{
-    ClientMessage, ContentHash, DaemonMessage, NewWorktree, Reply, Selection, SendId, Thread, ThreadEvent, ThreadId,
-    ThreadState, Upload,
+    Answer, ClientMessage, ContentHash, DaemonMessage, NewWorktree, Reply, Selection, SendId, Thread, ThreadEvent,
+    ThreadId, ThreadState, Upload,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
@@ -209,9 +209,10 @@ pub fn build(
                 DaemonMessage::Snapshot { thread } => screen.install(app, thread.clone()),
                 DaemonMessage::Event { thread, event } if let Some(conversation) = screen.conversation_of(*thread) => {
                     conversation.borrow_mut().apply(app, event);
-                    // Words sent as a reply leave the box only once the thread has taken them, so a reply refused
-                    // loses nothing typed.
-                    if let ThreadEvent::Replied { reply: Reply::Wrote(words), .. } = event
+                    // Words sent as a reply, or with a denial, leave the box only once the thread has taken them, so
+                    // an answer refused loses nothing typed.
+                    if let ThreadEvent::Replied { reply: Reply::Wrote(words), .. }
+                    | ThreadEvent::Answered { answer: Answer::DenyWith(words), .. } = event
                         && screen.message.text() == *words
                     {
                         screen.empty_box();
@@ -638,6 +639,9 @@ const MESSAGE_LINES: u16 = 8;
 
 /// What the message box says to type while it is empty.
 const PLACEHOLDER: &str = "Message the agent";
+
+/// What the message box says to type while it is empty and a request asks that enter denies with the words typed.
+const WORDS_PLACEHOLDER: &str = "Send feedback to deny this request";
 
 /// The least of a folder the bar shows, cut from its start, rather than none of it.
 const FOLDER_LEAST: usize = 12;
@@ -1199,7 +1203,9 @@ impl Screen {
         // The message box's border and the space on each side of what it holds.
         let inside = width.saturating_sub(4);
         // Cut to one line of the box, so that an empty box, which is measured by it, wants one.
-        self.message.placeholder(cut_end(app, PLACEHOLDER, usize::from(inside)));
+        let words = conversation.is_some_and(|conversation| conversation.borrow().takes_words());
+        let placeholder = if words { WORDS_PLACEHOLDER } else { PLACEHOLDER };
+        self.message.placeholder(cut_end(app, placeholder, usize::from(inside)));
         let typed = self.message.view().measure(u32::from(inside), u32::from(MESSAGE_LINES));
         let tray = u16::from(!self.attached.is_empty());
         let rows = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
@@ -2112,7 +2118,7 @@ mod tests {
     use nullcode_protocol::Bytes;
     use nullcode_protocol::{
         Answer, FileEntry, Head, Heard, ItemId, ItemKind, Limit, Limits, Models, NewWorktree, Question, Reply, Setting,
-        Settings, ThreadEvent, ThreadState, Used, Window,
+        Settings, Takes, ThreadEvent, ThreadState, Used, Window,
     };
     use opentui::testing::TestApp;
     use std::num::NonZeroU32;
@@ -3059,6 +3065,7 @@ mod tests {
                 text: "Write notes.txt".to_owned(),
                 call: Some(ItemId(1)),
                 input: None,
+                takes: Takes::default(),
             },
         ] {
             thread.apply(&event);

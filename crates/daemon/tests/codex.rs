@@ -8,7 +8,7 @@ use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Thinking
 use client::{Client, Run, SocketPath, supervised, temp_folder};
 use nullcode_protocol::{
     Answer, Attachment, ClientMessage, Heard, ItemId, ItemKind, ItemState, Limit, Limits, Model, Request, RuntimeMode,
-    Selection, SendId, Setting, Settings, Thread, Used, Window,
+    Selection, SendId, Setting, Settings, Takes, Thread, Used, Window,
 };
 use nullcoded::{Adapter, Agents, Codex};
 use serde::Deserialize;
@@ -602,7 +602,7 @@ async fn answering(exchanges: Vec<Exchange>, prompts: &[&str], answer: Option<An
     start_daemon(&path, scripted(vec![greeted(false).into_iter().chain(exchanges).collect()], given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
     for prompt in prompts {
-        let Some(answer) = answer else {
+        let Some(answer) = answer.clone() else {
             client.exchange_on(&mut thread, prompt, supervised()).await;
             continue;
         };
@@ -662,10 +662,73 @@ async fn a_command_the_user_denies_is_declined_and_codex_carries_on() {
         ]
     );
     let request = &thread.items[2];
-    assert_eq!(request.request, Some(Request { call: Some(thread.items[1].id), answer: Some(Answer::Deny) }));
+    assert_eq!(
+        request.request,
+        Some(Request {
+            call: Some(thread.items[1].id),
+            answer: Some(Answer::Deny),
+            takes: Takes { session: true, words: false }
+        })
+    );
     let [Attachment::Inline { text, .. }] = &request.attachments[..] else { panic!("{request:#?}") };
     assert_eq!(text, "command: /bin/bash -lc 'rm draft.txt'\ncwd: /work\nreason: Removing a file needs your approval.");
     assert_eq!(given, [turn_start(3, "conversation", "Tidy up"), decided(0, "decline")]);
+}
+
+/// Once a command is allowed for the session, Codex is let run any command unasked for the rest of the session, as T3
+/// Code lets it, until the mode changes, when it asks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_allowed_for_the_session_run_unasked_until_the_mode_changes() {
+    let asks = |id, request, turn| exchange(json!({"id": id}), [turn_started(id, turn), asks_to_run(request, turn)]);
+    let exchanges = vec![
+        asks(3, 0, "one"),
+        exchange(decided(0, "acceptForSession"), reply("one", "Removed.")),
+        asks(4, 1, "two"),
+        exchange(decided(1, "acceptForSession"), reply("two", "Removed again.")),
+        asks(5, 2, "three"),
+        exchange(decided(2, "accept"), reply("three", "Removed once more.")),
+    ];
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![greeted(false).into_iter().chain(exchanges).collect()], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
+    let edits = Some(Selection { mode: RuntimeMode::AutoAcceptEdits, ..Selection::default() });
+
+    for (prompt, selection, answer) in [
+        ("Tidy up", supervised(), Some(Answer::AllowForSession)),
+        ("Again", supervised(), None),
+        ("Once more", edits, Some(Answer::Allow)),
+    ] {
+        let Some(answer) = answer else {
+            client.exchange_on(&mut thread, prompt, selection).await;
+            continue;
+        };
+        let send_id = SendId::new().unwrap();
+        client
+            .send(ClientMessage::Send {
+                thread: thread.id,
+                text: prompt.to_owned(),
+                send_id,
+                selection,
+                attachments: Vec::new(),
+            })
+            .await;
+        let open = |thread: &Thread| {
+            thread.items.iter().any(|item| item.kind == PermissionRequest && item.state == ItemState::Open)
+        };
+        let following = tokio::time::timeout(Duration::from_secs(10), client.follow_until(&mut thread, open));
+        following.await.unwrap_or_else(|_| panic!("\"{prompt}\" was not asked"));
+        let asked = thread.items.iter().rfind(|item| item.kind == PermissionRequest).unwrap().id;
+        client.send(ClientMessage::Answer { thread: thread.id, item: asked, answer }).await;
+        client.settle(&mut thread).await;
+    }
+
+    let asked: Vec<_> = thread.items.iter().filter(|item| item.kind == PermissionRequest).collect();
+    let answers: Vec<_> = asked.iter().map(|item| item.request.as_ref().unwrap().answer.clone()).collect();
+    assert_eq!(answers, [Some(Answer::AllowForSession), Some(Answer::Allow)]);
+    let decisions: Vec<_> =
+        played(&given).await[0].iter().filter(|line| line.get("result").is_some()).cloned().collect();
+    assert_eq!(decisions, [decided(0, "acceptForSession"), decided(1, "acceptForSession"), decided(2, "accept")]);
 }
 
 /// Allowed, Codex is granted what it asked for, for this turn alone.

@@ -66,8 +66,10 @@ pub(crate) struct Asked {
     pub kind: Option<String>,
     /// Whether it is to call a tool of the daemon's own tool server.
     pub ours: bool,
-    /// The options that allow the call once and reject it once, by their ids, if Antigravity offers them.
+    /// The options that allow the call once, allow it always, and reject it once, by their ids, if Antigravity offers
+    /// them.
     pub allow_once: Option<String>,
+    pub allow_always: Option<String>,
     pub reject_once: Option<String>,
 }
 
@@ -258,11 +260,12 @@ impl Translator {
             });
             options.into_iter().find(|option| option.kind == kind).map(|option| option.option_id.clone())
         };
-        let (allow_once, reject_once) = (option("allow_once"), option("reject_once"));
+        let (allow_once, allow_always, reject_once) =
+            (option("allow_once"), option("allow_always"), option("reject_once"));
         let detail = input.map_or_else(|| UNSAID.to_owned(), |input| input.0);
         let naming = serde_json::from_str::<Naming>(params_text);
         let (kind, ours) = (params.tool_call.kind, naming.is_ok_and(|naming| naming.tool_call.ours()));
-        Ok(Asked { text, detail, call: call.map(|call| call.key), kind, ours, allow_once, reject_once })
+        Ok(Asked { text, detail, call: call.map(|call| call.key), kind, ours, allow_once, allow_always, reject_once })
     }
 
     /// Ends what the turn left open as it ends well: the text or thinking streaming, and each call, with what it had
@@ -1062,7 +1065,7 @@ mod tests {
     }
 
     /// A request reads as the call it is about, with the input it would run with in the order written, and names the
-    /// options that allow once and reject once.
+    /// options that allow once, allow always, and reject once.
     #[test]
     fn a_permission_request_names_its_call_its_input_in_order_and_its_once_options() {
         let mut translator = Translator::new("s");
@@ -1081,6 +1084,7 @@ mod tests {
                 kind: None,
                 ours: false,
                 allow_once: Some("allow".to_owned()),
+                allow_always: Some("always".to_owned()),
                 reject_once: Some("deny".to_owned()),
             }
         );

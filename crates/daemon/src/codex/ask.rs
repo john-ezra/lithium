@@ -9,7 +9,7 @@ use super::protocol::{
     PermissionsResponse, Scope, ServerRequest, SpecialPath,
 };
 use super::translate::{Translator, first_line};
-use nullcode_protocol::{Answer, RuntimeMode};
+use nullcode_protocol::{Answer, RuntimeMode, Takes};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -27,46 +27,103 @@ pub struct Question {
 
 /// What a request that Null Code answers asks, by which an answer to it is said.
 pub enum Asked {
-    /// To run a command or make an edit, once, which Codex then does or does without.
-    Decision,
+    /// To run a command or make an edit, as the request of the kind given asks, which Codex then does or does without.
+    Decision(Asking),
     /// To be granted more access, as Codex asks for it.
     Permissions(Value),
-    /// A tool server's word, which allowing gives as this answer.
-    Elicitation(Value),
+    /// A tool server's word, which allowing gives as the answer `once`, and allowing for the session as `session`,
+    /// where the server offers that.
+    Elicitation { once: Value, session: Option<Value> },
 }
 
 impl Asked {
-    /// The result that answers the request as `answer` says. Allowed, a decision is taken once, which is the
-    /// narrowest allowing Codex gives, and access is granted for the turn alone; denied, Codex does without, and a
-    /// request for access is granted none.
-    pub fn result(&self, answer: Answer) -> Value {
+    /// The answers the request takes besides allowing once and denying: allowing for the session, which Codex
+    /// offers for every request but a tool server's, and a tool server where it says so.
+    pub fn takes(&self) -> Takes {
+        let session = match self {
+            Self::Decision(_) | Self::Permissions(_) => true,
+            Self::Elicitation { session, .. } => session.is_some(),
+        };
+        Takes { session, words: false }
+    }
+
+    /// The result that answers the request as `answer` says. Allowed once, a decision is taken once, and access is
+    /// granted for the turn alone; allowed for the session, Codex takes the same again in the session without
+    /// asking, and access is granted for the session; denied, Codex does without, and a request for access is
+    /// granted none.
+    pub fn result(&self, answer: &Answer) -> Value {
         let decision = |decision| serde_json::json!(DecisionResponse { decision });
-        let access = |permissions| serde_json::json!(PermissionsResponse { permissions, scope: Scope::Turn });
-        match (self, answer) {
-            (Self::Decision, Answer::Allow) => decision(Decision::Accept),
-            (Self::Decision, Answer::Deny) => decision(Decision::Decline),
-            (Self::Permissions(asked), Answer::Allow) => access(asked),
-            (Self::Permissions(_), Answer::Deny) => access(&Value::Object(Map::new())),
-            (Self::Elicitation(accepted), Answer::Allow) => accepted.clone(),
-            (Self::Elicitation(_), Answer::Deny) => elicited(ElicitationAction::Decline, None),
+        let access = |permissions, scope| serde_json::json!(PermissionsResponse { permissions, scope });
+        let denied = matches!(answer, Answer::Deny | Answer::DenyWith(_));
+        let session = *answer == Answer::AllowForSession;
+        match self {
+            Self::Decision(_) if denied => decision(Decision::Decline),
+            Self::Decision(_) if session => decision(Decision::AcceptForSession),
+            Self::Decision(_) => decision(Decision::Accept),
+            Self::Permissions(_) if denied => access(&Value::Object(Map::new()), Scope::Turn),
+            Self::Permissions(asked) => access(asked, if session { Scope::Session } else { Scope::Turn }),
+            Self::Elicitation { .. } if denied => elicited(ElicitationAction::Decline, None, None),
+            Self::Elicitation { session: Some(kept), .. } if session => kept.clone(),
+            Self::Elicitation { once, .. } => once.clone(),
+        }
+    }
+
+    /// The kind of request that, once one of it is allowed for the session, Codex is let make again without asking
+    /// for the rest of the session, as T3 Code lets it: any command, or any edit.
+    pub fn kept_for_session(&self) -> Option<Asking> {
+        match self {
+            Self::Decision(kind) => Some(*kind),
+            Self::Permissions(_) | Self::Elicitation { .. } => None,
         }
     }
 }
 
-/// The answer to a tool server's request that is `action`, with what a form is filled in with.
-fn elicited(action: ElicitationAction, content: Option<Value>) -> Value {
-    json!(ElicitationResponse { action, content })
+/// The kinds of request the user has allowed for the session, in the mode they were allowed in, which Codex is
+/// let make again without asking, as T3 Code lets it, until the mode changes.
+#[derive(Default)]
+pub struct Allowed {
+    mode: Option<RuntimeMode>,
+    kinds: Vec<Asking>,
+}
+
+impl Allowed {
+    /// The answer to a request of the kind `kind` in `mode` that allows it for the session unasked, if one of its
+    /// kind was allowed so in that mode.
+    pub fn unasked(&mut self, kind: Asking, mode: RuntimeMode) -> Option<Value> {
+        self.take_mode(mode);
+        self.kinds.contains(&kind).then(|| Asked::Decision(kind).result(&Answer::AllowForSession))
+    }
+
+    /// Keeps the user's allowing of `asked` for the session in `mode`, if it lets Codex make its kind of request again.
+    pub fn keep(&mut self, asked: &Asked, mode: RuntimeMode) {
+        self.take_mode(mode);
+        if let Some(kind) = asked.kept_for_session().filter(|kind| !self.kinds.contains(kind)) {
+            self.kinds.push(kind);
+        }
+    }
+
+    /// Forgets what was allowed in another mode than `mode`.
+    fn take_mode(&mut self, mode: RuntimeMode) {
+        if self.mode.replace(mode) != Some(mode) {
+            self.kinds.clear();
+        }
+    }
+}
+
+/// The answer to a tool server's request that is `action`, with what a form is filled in with, and `meta`.
+fn elicited(action: ElicitationAction, content: Option<Value>, meta: Option<Value>) -> Value {
+    json!(ElicitationResponse { action, content, meta })
 }
 
 /// The result that answers a request of the kind `kind` as denied, which needs nothing else of the request: a tool
 /// server's is cancelled, as nobody refused it.
 pub fn denial(kind: Asking) -> Value {
     let asked = match kind {
-        Asking::Command | Asking::FileChange => Asked::Decision,
+        Asking::Command | Asking::FileChange => Asked::Decision(kind),
         Asking::Permissions => Asked::Permissions(Value::Null),
-        Asking::Elicitation => return elicited(ElicitationAction::Cancel, None),
+        Asking::Elicitation => return elicited(ElicitationAction::Cancel, None, None),
     };
-    asked.result(Answer::Deny)
+    asked.result(&Answer::Deny)
 }
 
 /// The answer to `request` given without asking the user in `mode`, if it is not put to the user. In Full access a
@@ -82,8 +139,8 @@ pub fn unasked(request: &ServerRequest, mode: RuntimeMode) -> Option<Value> {
         {
             Some(json!(DecisionResponse { decision: Decision::Accept }))
         }
-        ServerRequest::Elicitation(asked) => match acceptance(asked) {
-            None => Some(elicited(ElicitationAction::Cancel, None)),
+        ServerRequest::Elicitation(asked) => match acceptance(asked, false) {
+            None => Some(elicited(ElicitationAction::Cancel, None, None)),
             Some(accepted) => full.then_some(accepted),
         },
         _ => None,
@@ -113,7 +170,7 @@ fn command(translator: &Translator, asked: &CommandApprovalParams) -> Question {
     let mut detail = lines(&[("command", asked.command.as_deref()), ("cwd", asked.cwd.as_deref())]);
     detail.extend(network.map(|network| format!("network: {network}")));
     detail.extend(because(asked.reason.as_deref()));
-    Question { call: Some(asked.item_id.clone()), text, detail, asked: Asked::Decision }
+    Question { call: Some(asked.item_id.clone()), text, detail, asked: Asked::Decision(Asking::Command) }
 }
 
 /// A request to edit files, titled by the call that makes the edit, and shown with the changes it makes and the folder
@@ -125,7 +182,7 @@ fn file_change(translator: &Translator, asked: &FileChangeApprovalParams) -> Que
     };
     detail.extend(lines(&[("grant root", asked.grant_root.as_deref())]));
     detail.extend(because(asked.reason.as_deref()));
-    Question { call: Some(asked.item_id.clone()), text, detail, asked: Asked::Decision }
+    Question { call: Some(asked.item_id.clone()), text, detail, asked: Asked::Decision(Asking::FileChange) }
 }
 
 /// A request for more access, for this turn, shown as each path it would read or write and whether it would use the
@@ -142,15 +199,48 @@ fn permissions(asked: &PermissionsApprovalParams) -> Question {
     Question { call: Some(asked.item_id.clone()), text, detail, asked: asked_for }
 }
 
-/// A tool server's request, in its own words, which [`unasked`] has found Null Code can allow.
+/// A tool server's request, in its own words, which [`unasked`] has found Null Code can allow, and which may be allowed
+/// for the session where the server offers that.
 fn elicitation(asked: &ElicitationParams) -> Question {
-    let accepted = acceptance(asked).unwrap_or_else(|| elicited(ElicitationAction::Cancel, None));
+    let once = acceptance(asked, false).unwrap_or_else(|| elicited(ElicitationAction::Cancel, None, None));
+    let session = offers_session(asked).then(|| acceptance(asked, true)).flatten();
     let text = match asked.message.as_deref().and_then(first_line) {
         Some(message) => message.to_owned(),
         None => format!("Allow the tool server {}", asked.server_name),
     };
     let detail = lines(&[("server", Some(&asked.server_name)), ("message", asked.message.as_deref())]);
-    Question { call: None, text, detail, asked: Asked::Elicitation(accepted) }
+    Question { call: None, text, detail, asked: Asked::Elicitation { once, session } }
+}
+
+/// Whether a tool server offers to keep allowing its request for the session, as T3 Code finds it does: by a value
+/// of what it says of the request for keeping, or of a choice of its form, that speaks of the session.
+fn offers_session(asked: &ElicitationParams) -> bool {
+    let persist = asked.meta.as_ref().and_then(|meta| meta.get("persist"));
+    let said = match persist {
+        Some(Value::String(persist)) => vec![persist.as_str()],
+        Some(Value::Array(persist)) => persist.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    };
+    let form = asked.requested_schema.clone().and_then(|schema| serde_json::from_value::<Form>(schema).ok());
+    let fields = form.and_then(|form| form.properties).unwrap_or_default();
+    let choices = fields
+        .values()
+        .flat_map(|field| serde_json::from_value::<Field>(field.clone()).ok())
+        .flat_map(|field| choices(&field));
+    said.into_iter().any(for_session) || choices.into_iter().any(|choice| for_session(&choice))
+}
+
+/// Whether `text` speaks of the session, which then names allowing for the session.
+fn for_session(text: &str) -> bool {
+    text.to_lowercase().contains("session")
+}
+
+/// The values a form's field lets the user choose among.
+fn choices(field: &Field) -> Vec<String> {
+    match &field.one_of {
+        Some(choices) => choices.iter().map(|choice| choice.value.clone()).collect(),
+        None => field.choices.clone().unwrap_or_default(),
+    }
 }
 
 /// A form a tool server asks to be filled in, as far as allowing it once needs.
@@ -185,25 +275,24 @@ struct Choice {
     value: String,
 }
 
-/// The answer that allows a tool server's request once, as T3 Code fills it in: each field of its form with the
-/// choice that allows once, or no to a field that would keep the allowing, or else its default; or `None` where
-/// Null Code cannot allow it, as a page to visit, a form whose required fields that leaves empty, or a kind T3 Code
-/// does not answer.
-fn acceptance(asked: &ElicitationParams) -> Option<Value> {
+/// The answer that allows a tool server's request once, or for the session if `session`, as T3 Code fills it in:
+/// each field of its form with the choice that allows once, or that speaks of the session, or no to a field that
+/// would keep the allowing for good, or else its default, saying for the session that it is kept for the session; or
+/// `None` where Null Code cannot allow it, as a page to visit, a form whose required fields that leaves empty, or a
+/// kind T3 Code does not answer.
+fn acceptance(asked: &ElicitationParams, session: bool) -> Option<Value> {
     if !matches!(asked.mode.as_str(), "form" | "openai/form" | "openaiForm") {
         return None;
     }
+    let meta = session.then(|| json!({"persist": "session"}));
     let form = asked.requested_schema.clone().and_then(|schema| serde_json::from_value::<Form>(schema).ok());
-    let Some(form) = form else { return Some(elicited(ElicitationAction::Accept, None)) };
+    let Some(form) = form else { return Some(elicited(ElicitationAction::Accept, None, meta)) };
     let mut content = Map::new();
     for (key, field) in form.properties.iter().flatten() {
         let field: Field = serde_json::from_value(field.clone()).unwrap_or_default();
-        let choices = match &field.one_of {
-            Some(choices) => choices.iter().map(|choice| choice.value.clone()).collect(),
-            None => field.choices.clone().unwrap_or_default(),
-        };
-        if let Some(once) = choices.into_iter().find(|choice| allows_once(choice)) {
-            content.insert(key.clone(), Value::String(once));
+        let allows = |choice: &String| if session { for_session(choice) } else { allows_once(choice) };
+        if let Some(chosen) = choices(&field).into_iter().find(allows) {
+            content.insert(key.clone(), Value::String(chosen));
         } else if field.kind.as_deref() == Some("boolean") && keeps_field(key, &field) {
             content.insert(key.clone(), Value::Bool(false));
         } else if let Some(default) = field.default.filter(|default| !default.is_null()) {
@@ -213,7 +302,7 @@ fn acceptance(asked: &ElicitationParams) -> Option<Value> {
     if form.required.iter().flatten().any(|key| !content.contains_key(key)) {
         return None;
     }
-    Some(elicited(ElicitationAction::Accept, Some(Value::Object(content))))
+    Some(elicited(ElicitationAction::Accept, Some(Value::Object(content)), meta))
 }
 
 /// Whether `text` speaks of keeping an allowing, for the session or for good.

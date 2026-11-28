@@ -9,7 +9,7 @@ use ItemKind::{
 use client::{Client, Run, SocketPath, temp_folder};
 use nullcode_protocol::{
     Answer, Attachment, ClientMessage, DaemonMessage, Heard, Item, ItemId, ItemKind, ItemState, Limit, Limits, Reply,
-    Request, RuntimeMode, Selection, SendId, Setting, Settings, Thread, ThreadEvent, Used, Window,
+    Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, Thread, ThreadEvent, Used, Window,
 };
 use nullcoded::{Adapter, Agents, Claude};
 use serde::Deserialize;
@@ -574,6 +574,14 @@ async fn a_recorded_interrupt_mid_tool_call_ends_the_turn_and_the_next_message_r
 /// returns the thread, after checking the daemon sent the recording's lines.
 /// The thread is returned with its request as a client first saw it.
 async fn replay_answering(path: &str, answer: Answer) -> (Thread, Item) {
+    let (thread, asked, sent, expected) = replay_answered(path, answer).await;
+    assert_eq!(sent, expected, "the daemon's lines differ from the recording's");
+    (thread, asked)
+}
+
+/// Replays the recorded session at `path`, answering its first request as `answer`, and returns the thread, the
+/// request, what the daemon sent the adapter after the options, and what the recording's client sent.
+async fn replay_answered(path: &str, answer: Answer) -> (Thread, Item, Vec<Value>, Vec<Value>) {
     let recording = Recording::read(path);
     let (prompt, expected) = (recording.prompts().remove(0), recording.sent.clone());
     let selection = Some(Selection { mode: recording.mode(), ..Selection::default() });
@@ -598,8 +606,7 @@ async fn replay_answering(path: &str, answer: Answer) -> (Thread, Item) {
     client.settle(&mut thread).await;
 
     let launches = given.lock().unwrap().clone();
-    assert_eq!(without_ids(&launches[0][1..]), expected, "the daemon's lines differ from the recording's");
-    (thread, asked)
+    (thread, asked, without_ids(&launches[0][1..]), expected)
 }
 
 /// The request shows what Claude asked to do, with its whole input from the moment it asks, and holds the answer;
@@ -625,7 +632,10 @@ async fn a_recorded_request_the_user_allows_lets_the_call_run() {
     assert_eq!((conversation[2].1, conversation[3].1), (command, command));
     let request = &thread.items[3];
     let call = Some(thread.items[2].id);
-    assert_eq!(request.request, Some(Request { call, answer: Some(Answer::Allow) }));
+    assert_eq!(
+        request.request,
+        Some(Request { call, answer: Some(Answer::Allow), takes: Takes { session: true, words: true } })
+    );
     let [Attachment::Inline { text, .. }] = &request.attachments[..] else { panic!("{request:#?}") };
     assert_eq!(
         text,
@@ -646,7 +656,60 @@ async fn a_recorded_request_the_user_denies_fails_the_call_and_claude_carries_on
         [(ToolCall, write, true), (PermissionRequest, write, false), (AssistantText, "write permission denied", false)]
     );
     let call = Some(thread.items[1].id);
-    assert_eq!(thread.items[2].request, Some(Request { call, answer: Some(Answer::Deny) }));
+    assert_eq!(
+        thread.items[2].request,
+        Some(Request { call, answer: Some(Answer::Deny), takes: Takes { session: true, words: true } })
+    );
+}
+
+/// Denied with the user's words, Claude is told them, as T3 Code tells it, and the call fails, Claude carrying on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_denied_with_words_tells_claude_the_words() {
+    let path = "t3code/tool_call_denied_write/claude_transcript.ndjson";
+    let words = "  Write it to notes.md instead\n";
+    let (thread, _, sent, _) = replay_answered(path, Answer::DenyWith(words.to_owned())).await;
+
+    let result = &sent.iter().find(|line| line["type"] == "permission_result").unwrap()["result"];
+    let told = "The user declined this tool call and said:\nWrite it to notes.md instead";
+    assert_eq!(result, &json!({"behavior": "deny", "message": told}));
+    assert_eq!(thread.items[2].request.as_ref().unwrap().answer, Some(Answer::DenyWith(words.to_owned())));
+}
+
+/// Allowed for the session, Claude Code is given what it suggested would allow the call again, kept for the session
+/// alone, so that it does not ask again in the session and writes no rule anywhere that outlasts it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_allowed_for_the_session_keeps_what_claude_code_suggests_for_the_session_alone() {
+    let rule = |destination| {
+        json!({"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "npm test"}], "behavior": "allow",
+            "destination": destination})
+    };
+    let request = json!({"type": "permission_request", "id": 2, "tool_name": "Bash", "input": {"command": "npm test"},
+        "options": {"suggestions": [rule("localSettings")]}});
+    let mut turn = reply("Ran it.");
+    let ended = turn.split_off(1);
+    turn.push(request.to_string());
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![turn, ended]], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    let send_id = SendId::new().unwrap();
+    client
+        .send(ClientMessage::Send {
+            thread: thread.id,
+            text: "Test".to_owned(),
+            send_id,
+            selection: None,
+            attachments: Vec::new(),
+        })
+        .await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
+    let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().id;
+    client.send(ClientMessage::Answer { thread: thread.id, item: asked, answer: Answer::AllowForSession }).await;
+    client.settle(&mut thread).await;
+
+    let result = given.lock().unwrap()[0][2]["result"].clone();
+    assert_eq!((&result["behavior"], &result["updatedPermissions"]), (&json!("allow"), &json!([rule("session")])));
 }
 
 /// The lines of a turn in session `s` that answers the message last sent and has streamed "Partial" so far.
@@ -1613,7 +1676,7 @@ async fn a_permission_request_still_open_when_claudes_turn_ends_is_denied() {
         (AssistantText, "Two"),
     ];
     assert_eq!(kinds, expected);
-    assert_eq!(thread.items[2].request.as_ref().and_then(|request| request.answer), None);
+    assert_eq!(thread.items[2].request.as_ref().and_then(|request| request.answer.as_ref()), None);
     let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
     assert_eq!(launches, [vec![options(None), user("First"), unaskable(1), user("Second")]]);
 }
@@ -2409,7 +2472,8 @@ async fn replay_interrupted_call(changed: impl FnOnce(&mut Vec<String>)) -> Thre
         })
         .await;
     allow_the_request(&mut client, &mut thread).await;
-    let answered = |thread: &Thread| thread.items.iter().any(|item| item.request.is_some_and(|r| r.answer.is_some()));
+    let answered =
+        |thread: &Thread| thread.items.iter().any(|item| item.request.as_ref().is_some_and(|r| r.answer.is_some()));
     client.follow_until(&mut thread, answered).await;
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: thread.running_turn.unwrap() }).await;
     client.settle(&mut thread).await;
