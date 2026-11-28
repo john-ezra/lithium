@@ -1,8 +1,9 @@
 //! The words a thread's page gives the user's usage limits on its agent's provider account, as the daemon last heard
-//! of them, from the fullest to the least, for the page to choose among as its room allows.
+//! of them, and how full the thread's context window is, from the fullest to the least, for the page to choose among
+//! as its room allows.
 
 use crate::fit::columns;
-use nullcode_protocol::{Heard, Limits, Models};
+use nullcode_protocol::{Context, Heard, Limits, Models};
 use opentui::prelude::*;
 use opentui::style::Span;
 use std::cmp::Reverse;
@@ -62,6 +63,49 @@ pub fn said(limits: &Limits, now: u64, theme: &Theme) -> Said {
             aged(form(&uses, theme, Window::used), &uses, now, theme),
         ],
         kept: vec![aged(least.clone(), &[most], now, theme), least],
+    }
+}
+
+/// `said`, with how full the context window is in front of the fullest of it, as the fullest of all, so that it gives
+/// way first. It says the tokens used, against the window's size where that is known, as T3 Code says them, and is in
+/// the colour of a warning from 80% full, and of an error from 90%, as T3 Code colours it.
+pub fn with_context(mut said: Said, context: Option<Context>, theme: &Theme) -> Said {
+    let Some(Context { used, size }) = context else { return said };
+    let (words, color) = match size.filter(|size| *size > 0) {
+        Some(size) => {
+            let full = (used as f64 / size as f64 * 100.0).round();
+            let color = if full >= 90.0 {
+                theme.error
+            } else if full >= 80.0 {
+                theme.warning
+            } else {
+                theme.muted
+            };
+            (format!("context {} / {}", tokens(used), tokens(size)), color)
+        }
+        None => (format!("context {}", tokens(used)), theme.muted),
+    };
+    let mut spans = vec![words.fg(color)];
+    if let Some(Form(fullest)) = said.fuller.first().or(said.kept.first()) {
+        spans.push(" · ".fg(theme.muted));
+        spans.extend(fullest.iter().cloned());
+    }
+    said.fuller.insert(0, Form(spans));
+    said
+}
+
+/// A count of tokens, as T3 Code writes one: whole under a thousand, in thousands with a tenth under ten thousand,
+/// in whole thousands under a million, and in millions with a tenth from there.
+fn tokens(count: u64) -> String {
+    let tenths = |value: f64, unit: &str| format!("{}{unit}", format!("{value:.1}").trim_end_matches(".0"));
+    if count < 1_000 {
+        count.to_string()
+    } else if count < 10_000 {
+        tenths(count as f64 / 1_000.0, "k")
+    } else if count < 999_500 {
+        format!("{}k", (count as f64 / 1_000.0).round())
+    } else {
+        tenths(count as f64 / 1_000_000.0, "m")
     }
 }
 

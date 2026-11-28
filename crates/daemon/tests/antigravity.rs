@@ -8,8 +8,8 @@ use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Thinking
 use agent_client_protocol_schema::v1::InitializeRequest;
 use client::{Client, Run, SocketPath, supervised, temp_folder};
 use nullcode_protocol::{
-    Answer, Attachment, ClientMessage, ItemId, ItemKind, ItemState, Limits, Model, Request, RuntimeMode, Selection,
-    SendId, Setting, Settings, Takes, Thread,
+    Answer, Attachment, ClientMessage, CommandList, DaemonMessage, ItemId, ItemKind, ItemState, Limits, Model,
+    OptionValue, Options, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, Thread,
 };
 use nullcoded::{Adapter, Agents, Antigravity};
 use serde_json::{Value, json};
@@ -204,6 +204,36 @@ async fn a_recorded_turn_streams_antigravitys_reply_in_a_session_opened_in_the_t
     );
     assert_eq!(sent(&given, 0), expected, "the daemon's lines differ from the recording's");
     assert_eq!(given.lock().unwrap()[0].folder, Path::new(&temp_folder()));
+}
+
+/// A client following the list is told the commands a session reports in its thread's folder as soon as it reports
+/// them, as T3 Code tells its clients, so that what it was told before the session began does not stand.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_following_the_list_is_told_the_commands_a_session_reports_as_it_reports_them() {
+    let first = recorded("resume_after_restart.jsonl").remove(0);
+    let prompts = prompts(&first);
+    let (antigravity, _) = scripted(vec![first]);
+    let agents = agents(&antigravity)
+        .listing_commands("antigravity", antigravity.commander())
+        .telling_commands("antigravity", antigravity.changed_commands());
+    let path = SocketPath::new();
+    client::start_daemon(&path, agents);
+    let mut following = Client::join(&path.0).await;
+    following.list().await;
+
+    converse(&path.0, &prompts).await;
+
+    let (agent, folder, commands) = loop {
+        match following.message().await {
+            Some(DaemonMessage::Commands { agent, folder, commands }) => break (agent, folder, commands),
+            Some(_) => {}
+            None => panic!("the daemon closed the connection"),
+        }
+    };
+    assert_eq!((agent.as_str(), folder), ("antigravity", temp_folder()));
+    let CommandList::Listed { commands, .. } = commands else { panic!("no commands: {commands:?}") };
+    let names: Vec<&str> = commands.iter().map(|command| command.name.as_str()).collect();
+    assert_eq!(names, ["compact", "schedule"]);
 }
 
 /// The client capabilities Null Code declares: none, so that Antigravity reads and writes the user's files and runs
@@ -781,10 +811,10 @@ async fn a_request_open_as_the_user_interrupts_is_answered_as_cancelled() {
     assert_eq!(sent[4], json!({"jsonrpc": "2.0", "id": 4, "result": {"outcome": {"outcome": "cancelled"}}}));
 }
 
-/// The model and mode a message is sent on are set on the session before the prompt, by the session's own options
-/// for them, as T3 Code sets them.
+/// The model, mode, and thinking level a message is sent on are set on the session before the prompt, by the
+/// session's own options for them, as T3 Code sets them.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_model_and_mode_a_message_is_sent_on_are_set_on_the_session_before_its_prompt() {
+async fn the_model_mode_and_thinking_a_message_is_sent_on_are_set_on_the_session_before_its_prompt() {
     let choices =
         |values: &[&str]| values.iter().map(|value| json!({"value": value, "name": value})).collect::<Vec<_>>();
     let options = json!([
@@ -792,12 +822,15 @@ async fn the_model_and_mode_a_message_is_sent_on_are_set_on_the_session_before_i
             "options": choices(&["gemini-a", "gemini-b"])},
         {"id": "mode", "category": "mode", "type": "select", "currentValue": "default",
             "options": choices(&["default", "accept-edits", "auto", "plan"])},
+        {"id": "thinking", "category": "thought_level", "type": "select", "currentValue": "low",
+            "options": choices(&["low", "high"])},
     ]);
     let process = [
         vec![Step::Take, Step::Write(initialized(1)), Step::Take],
         vec![Step::Write(answer(1, json!({"sessionId": SESSION, "configOptions": options})))],
         vec![Step::Take, Step::Write(answer(2, json!({}))), Step::Take, Step::Write(answer(3, json!({})))],
-        turn(4, "Planned"),
+        vec![Step::Take, Step::Write(answer(4, json!({})))],
+        turn(5, "Planned"),
     ]
     .concat();
     let (antigravity, given) = scripted(vec![process]);
@@ -806,8 +839,10 @@ async fn the_model_and_mode_a_message_is_sent_on_are_set_on_the_session_before_i
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
     let model = Model { id: "gemini-b".to_owned(), name: "gemini-b".to_owned(), description: String::new() };
-    let selection =
-        Selection { model: Some(model), mode: RuntimeMode::ApprovalRequired, plan: true, ..Selection::default() };
+    let high =
+        OptionValue { id: "high".to_owned(), label: "high".to_owned(), description: String::new(), default: false };
+    let options = Options::from([("thinking".to_owned(), high)]);
+    let selection = Selection { model: Some(model), mode: RuntimeMode::ApprovalRequired, plan: true, options };
     client.exchange_on(&mut thread, "Plan it", Some(selection)).await;
 
     let sent = sent(&given, 0);
@@ -822,7 +857,9 @@ async fn the_model_and_mode_a_message_is_sent_on_are_set_on_the_session_before_i
             ),
         ]
     );
-    assert_eq!(sent[4]["method"], "session/prompt");
+    let thinking = json!({"sessionId": SESSION, "configId": "thinking", "value": "high"});
+    assert_eq!(set(&sent[4]), (json!("session/set_config_option"), thinking));
+    assert_eq!(sent[5]["method"], "session/prompt");
 }
 
 /// The thread runs on what Antigravity confirms the session was set to for a message, not on what the session opened

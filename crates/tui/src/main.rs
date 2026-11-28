@@ -9,6 +9,7 @@ mod drafts;
 mod find;
 mod fit;
 mod input;
+mod issues;
 mod limits;
 mod link;
 mod list;
@@ -20,11 +21,13 @@ mod page;
 mod recall;
 #[cfg(test)]
 mod reconnecting;
+mod rewind;
 mod screen;
 mod search;
 mod terminal;
 #[cfg(test)]
 mod testing;
+mod thread_command;
 mod worktree;
 
 use drafts::Drafts;
@@ -49,10 +52,11 @@ usage: nullcode [--on <machine>] [--agent <name>] [<folder>]
        nullcode [--on <machine>] --thread <id>";
 
 const ABOUT: &str = "\
-Shows a new thread on the agent the daemon knows as <name>, or on the daemon's first agent, in the project the daemon
-has had most recently at work, which starts with the first message sent to it, or, with no project, the list, to add
-one. Given <folder>, shows the oldest thread of the project of <folder>, or a new thread in it where it has none, the
-daemon adding the project if it has none, and making the folder if it is not there. With --thread, opens the daemon's thread <id> instead. Either way, ctrl+t lists every project the
+Shows a new thread in the project the daemon has had most recently at work, which starts with the first message sent
+to it, or, with no project, the list, to add one. The thread starts on the agent the daemon knows as <name>, or else
+on the agent a new thread in the project starts on: the project's own default, the agent last used, or the daemon's
+first agent. Given <folder>, shows the oldest thread of the project of <folder>, or, where it has none or <name> is
+given, a new thread in it, the daemon adding the project if it has none, and making the folder if it is not there. With --thread, opens the daemon's thread <id> instead. Either way, ctrl+t lists every project the
 daemon has, with its threads, and those of every machine this one pairs with, to open another, start one, or add,
 rename, or remove a project. With --on, the thread shown first, and the project of <folder>, are on <machine>, a
 machine this one pairs with, reached through this machine's daemon, and <folder> is a folder there, named by its
@@ -60,7 +64,8 @@ absolute path.";
 
 /// Every way `nullcode` is run, then what each does.
 fn usage() -> String {
-    format!("{SYNOPSIS}\n{}\n\n{ABOUT}\n\n{}", machines::SYNOPSIS, machines::ABOUT)
+    let (machines, threads) = (machines::SYNOPSIS, thread_command::SYNOPSIS);
+    format!("{SYNOPSIS}\n{machines}\n{threads}\n\n{ABOUT}\n\n{}\n\n{}", machines::ABOUT, thread_command::ABOUT)
 }
 
 fn main() -> ExitCode {
@@ -69,6 +74,9 @@ fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1).peekable();
     if args.next_if(|first| first == "pair").is_some() {
         return pair(args);
+    }
+    if args.next_if(|first| first == "thread").is_some() {
+        return thread(args);
     }
     let (on, request) = match Request::from_args(args) {
         Ok(Some(request)) => request,
@@ -116,6 +124,35 @@ fn pair(args: impl Iterator<Item = OsString>) -> ExitCode {
     }
 }
 
+/// Carries out `nullcode thread` as the arguments after it say.
+fn thread(args: impl Iterator<Item = OsString>) -> ExitCode {
+    let (on, command) = match thread_command::command(args) {
+        Ok(asked) => asked,
+        Err(error) => {
+            eprintln!("{}\n\n{}", failure(&error), usage());
+            return ExitCode::FAILURE;
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("{}", failure(&error));
+            return ExitCode::FAILURE;
+        }
+    };
+    let outcome = runtime.block_on(thread_command::run(command, &local_socket_path(), on.as_deref()));
+    if let Some(printed) = outcome.printed {
+        println!("{printed}");
+    }
+    match outcome.failed {
+        None => ExitCode::SUCCESS,
+        Some((code, why)) => {
+            eprintln!("{}", failure(&why));
+            ExitCode::from(code)
+        }
+    }
+}
+
 /// What the program says of `error` when it stops for it, in a line of its own: an error may hold a path or an
 /// argument from outside, which is written to the terminal as text on the screen is.
 fn failure(error: &dyn std::fmt::Display) -> String {
@@ -125,10 +162,10 @@ fn failure(error: &dyn std::fmt::Display) -> String {
 /// The thread the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
 enum Request {
-    /// A new thread, on the daemon's first agent if it names none, in the project most recently at work, if there is
-    /// one.
+    /// A new thread, on `agent` if it names one, in the project most recently at work, if there is one.
     Home { agent: Option<String> },
-    /// A new thread, on the daemon's first agent if it names none, in the project of `folder`, an absolute path.
+    /// The oldest thread of the project of `folder`, an absolute path, or a new thread in it, on `agent` if it names
+    /// one, where it has none or an agent is named.
     Start { agent: Option<String>, folder: String },
     /// A thread the daemon has.
     Open(ThreadId),
@@ -215,8 +252,12 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
         Request::Start { agent, folder } => {
             // The daemon names the folder as it names a thread's, with every link in its path resolved.
             let project = runtime.block_on(link.add_project(&folder))?;
-            let (_, threads) = runtime.block_on(link.list())?;
-            match first_thread(&threads, project.id) {
+            // An agent named asks for a new thread on it, which no thread the project has would be.
+            let first = match agent {
+                Some(_) => None,
+                None => first_thread(&runtime.block_on(link.list())?.1, project.id),
+            };
+            match first {
                 Some(thread) => Start::Thread(Box::new(runtime.block_on(link.open(thread))?)),
                 None => Start::New { agent, folder: project.folder },
             }

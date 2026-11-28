@@ -341,6 +341,12 @@ impl Menu {
             .collect()
     }
 
+    /// Forgets every command and skill a daemon said, as for a page of another machine's, whose daemon is asked again.
+    pub fn forget(&mut self) {
+        self.commands.clear();
+        self.asking.clear();
+    }
+
     /// Forgets what was asked of the daemon and not answered, as for a link that dropped, so that it is asked again.
     pub fn unasked(&mut self) {
         self.asking.clear();

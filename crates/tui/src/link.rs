@@ -296,6 +296,22 @@ impl Link {
         }
     }
 
+    /// Sends `message`, for a link never carried, whose holder reads what comes of it by [`Self::next`].
+    pub async fn tell(&mut self, message: &ClientMessage) -> io::Result<()> {
+        self.writer.write_all(&encode(message)).await
+    }
+
+    /// The next message from the daemon, for a link never carried: first each the link held, in order. The error says,
+    /// for the user, why there is none.
+    pub async fn next(&mut self) -> io::Result<DaemonMessage> {
+        if !self.held.is_empty() {
+            return Ok(self.held.remove(0));
+        }
+        let line = next_line(&mut self.lines).await?;
+        self.received += 1;
+        decode(&line).map_err(|error| unreadable(self.received, error))
+    }
+
     /// Sends `message`, before the link is carried, and returns the daemon's answer, the first message that
     /// `answers`, holding for the app each that comes before it, as a change to the list does once it is asked for.
     /// The error says, for the user, why there is none, a refusal among them, which answers whatever is asked.

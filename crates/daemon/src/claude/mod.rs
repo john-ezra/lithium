@@ -10,13 +10,16 @@ mod translate;
 pub use translate::takes_up;
 
 use crate::agent::{
-    Agent, Commander, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
+    Agent, Commander, EndedFuture, FromUser, Lister, OpenItem, RewindFuture, Start, Turn, TurnFailed, TurnFuture,
+    WakeFuture,
 };
 use crate::attachments;
 use crate::child::group::Groups;
 use crate::child::{Adapter, Awaited};
 use crate::tools::{Bridge, Issued, Server};
-use nullcode_protocol::{Answer, CommandList, ItemId, ItemKind, ModelList, RuntimeMode, Selection, Takes, ThreadId};
+use nullcode_protocol::{
+    Answer, CommandList, Context, ItemId, ItemKind, ModelList, RuntimeMode, Selection, Takes, ThreadId,
+};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -344,7 +347,11 @@ impl Claude {
             kept: None,
             handed: None,
             not_bypassing: false,
+            turns: Vec::new(),
+            resume_at: None,
             sent: 0,
+            windows: HashMap::new(),
+            used: None,
         }
     }
 }
@@ -376,9 +383,19 @@ pub struct ClaudeAgent {
     handed: Option<String>,
     /// Whether the thread has said that Claude Code would not bypass permissions, which it says once.
     not_bypassing: bool,
+    /// The turns this agent has run, by the item that opened each, oldest first, with the last message of Claude's own
+    /// in each, where the conversation stood as it ended, if Claude wrote one.
+    turns: Vec<(ItemId, Option<String>)>,
+    /// The message of Claude's own the conversation was taken back to, at which the next adapter resumes the session,
+    /// until Claude writes a message after it.
+    resume_at: Option<String>,
     /// How much of the session's requests, in bytes, the messages the daemon has sent take, by which an image
     /// attached is handed to Claude inline only while the requests have room for it. Counted while the daemon runs.
     sent: u64,
+    /// The size of each model's context window, by the model's name, as Claude Code's results last said.
+    windows: HashMap<String, u64>,
+    /// The model of Claude's last request, and how many tokens of its window that request filled.
+    used: Option<(String, u64)>,
 }
 
 /// An adapter kept from the last turn, with what it wrote that is still to be read, which goes with it.
@@ -697,6 +714,9 @@ impl ClaudeAgent {
         if let Some(session) = &self.session {
             options["resume"] = json!(session);
         }
+        if let Some(message) = &self.resume_at {
+            options["resumeSessionAt"] = json!(message);
+        }
         if let Some(environment) = &self.claude.environment {
             options["env"] = Value::Object(environment.clone());
         }
@@ -995,6 +1015,12 @@ impl ClaudeAgent {
                         self.session = Some(session);
                     }
                 }
+                Step::Cursor(message) => {
+                    self.resume_at = None;
+                    if let Some((_, cursor)) = self.turns.last_mut() {
+                        *cursor = Some(message);
+                    }
+                }
                 Step::Settings { said, mode } => {
                     turn.settings(said);
                     // The first mode Claude Code says it runs in answers the one the adapter started in.
@@ -1009,6 +1035,16 @@ impl ClaudeAgent {
                     }
                 }
                 Step::Limits(limits) => turn.limits(limits),
+                Step::Used { model, used } => {
+                    turn.context(Context { used, size: self.windows.get(&model).copied() });
+                    self.used = Some((model, used));
+                }
+                Step::Windows(windows) => {
+                    self.windows.extend(windows);
+                    if let Some((model, used)) = &self.used {
+                        turn.context(Context { used: *used, size: self.windows.get(model).copied() });
+                    }
+                }
                 Step::Background(works) => kept.background = works,
                 Step::TurnEnded(outcome) => return Read::Ended(outcome),
                 Step::AdapterFailed(reason) => return Read::AdapterFailed(reason),
@@ -1105,6 +1141,7 @@ impl Agent for ClaudeAgent {
 
     fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
+            self.turns.push((turn.opening(), None));
             let Start::Message(prompt) = start else {
                 // A turn Claude started by itself is read from the adapter that started it, which is kept.
                 let Some(kept) = self.kept.take() else {
@@ -1164,7 +1201,41 @@ impl Agent for ClaudeAgent {
             }
         })
     }
+
+    /// Claude Code resumes a session at any message of Claude's own in its transcript, as T3 Code rewinds it.
+    fn rewinds(&self) -> bool {
+        true
+    }
+
+    /// Ends the kept adapter, so that the next one resumes the session at the last message of Claude's own of the
+    /// turn before the one `to` opened, as T3 Code does; or, before the first turn, starts a session afresh. The later
+    /// turns stay in Claude Code's transcript, off the conversation's path.
+    fn rewind(&mut self, to: ItemId, kept: usize) -> RewindFuture<'_> {
+        Box::pin(async move {
+            let at = self.turns.iter().position(|(opening, _)| *opening == to);
+            let resume_at = match at {
+                _ if kept == 0 => None,
+                Some(at) if at > 0 => match &self.turns[at - 1].1 {
+                    Some(cursor) => Some(cursor.clone()),
+                    None => return Err(NO_CURSOR.to_owned()),
+                },
+                _ => return Err(NO_CURSOR.to_owned()),
+            };
+            if resume_at.is_none() {
+                self.session = None;
+            }
+            self.resume_at = resume_at;
+            (self.kept, self.handed) = (None, None);
+            self.turns.truncate(at.unwrap_or(0));
+            Ok(())
+        })
+    }
 }
+
+/// Why Claude's conversation cannot be taken back to before a turn: the daemon heard of no message of Claude's own as
+/// the turn before it ended, as when that turn ran before the daemon started.
+const NO_CURSOR: &str = "no message of Claude's was recorded for the turn before that message, as there is none for a \
+                         turn before the daemon started";
 
 #[cfg(test)]
 mod tests {

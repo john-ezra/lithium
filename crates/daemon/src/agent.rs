@@ -5,8 +5,8 @@ use crate::attachments::Attached;
 use crate::store::Store;
 use crate::thread::Record;
 use nullcode_protocol::{
-    Answer, Attachment, Command, CommandList, Input, ItemId, ItemKind, Limit, ModelList, Question, Reply, Selection,
-    Settings, Takes, ThreadEvent, ThreadId, WaitingMessage,
+    Answer, Attachment, Command, CommandList, Context, Input, ItemId, ItemKind, Limit, ModelList, Question, Reply,
+    Selection, Settings, Takes, ThreadEvent, ThreadId, WaitingMessage,
 };
 use std::any::Any;
 use std::future::Future;
@@ -61,13 +61,33 @@ pub trait Agent: Send + 'static {
     fn ended(&self, _thread: ThreadId) -> EndedFuture {
         Box::pin(std::future::ready(true))
     }
+
+    /// Whether the agent's provider can take its conversation back to before one of its turns, as [`Self::rewind`]
+    /// does. By default it cannot.
+    fn rewinds(&self) -> bool {
+        false
+    }
+
+    /// Takes the provider's conversation back to before the turn that the item `to` opened, between turns, so that the
+    /// next turn follows on from the turn before that one, or starts the conversation afresh if there was none: the
+    /// thread keeps its first `kept` turns. The error says, for the user, why it could not, when the conversation is as
+    /// it was. Only an agent that [rewinds](Self::rewinds) is asked.
+    fn rewind(&mut self, _to: ItemId, _kept: usize) -> RewindFuture<'_> {
+        Box::pin(std::future::ready(Err(CANNOT_REWIND.to_owned())))
+    }
 }
+
+/// Why the conversation of an agent whose provider cannot take it back was not rewound, as T3 Code says it.
+pub(crate) const CANNOT_REWIND: &str =
+    "This provider does not support reverting conversation history. Start a new thread instead.";
 
 pub type TurnFuture<'a> = Pin<Box<dyn Future<Output = Result<(), TurnFailed>> + Send + 'a>>;
 
 pub type WakeFuture<'a> = Pin<Box<dyn Future<Output = String> + Send + 'a>>;
 
 pub type EndedFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
+
+pub type RewindFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 
 /// Lists the models an agent offers, asking its provider, for no thread.
 pub type Lister = Arc<dyn Fn() -> ListFuture + Send + Sync>;
@@ -83,6 +103,63 @@ pub type CommandsFuture = Pin<Box<dyn Future<Output = CommandList> + Send>>;
 pub(crate) fn compact() -> Command {
     let description = "Summarize the conversation and reduce context usage".to_owned();
     Command { name: "compact".to_owned(), description: Some(description), hint: None }
+}
+
+/// How a compaction of the conversation's context ended, which shows as T3 Code words it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Compacted {
+    /// Done, with how many tokens the context held before and after, where the provider says.
+    Done(Option<(f64, f64)>),
+    /// Failed, with why, where the provider says.
+    Failed(Option<String>),
+    /// Stopped, as the user interrupted it.
+    Stopped,
+}
+
+impl Compacted {
+    pub(crate) fn words(&self) -> String {
+        match self {
+            Compacted::Done(Some((before, after))) => {
+                format!("Context compacted {} → {} tokens", tokens(*before), tokens(*after))
+            }
+            Compacted::Done(None) => "Context compacted".to_owned(),
+            Compacted::Failed(Some(why)) => format!("Context compaction failed\n{why}"),
+            Compacted::Failed(None) => "Context compaction failed".to_owned(),
+            Compacted::Stopped => "Context compaction stopped".to_owned(),
+        }
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        !matches!(self, Compacted::Done(_))
+    }
+}
+
+/// `count` tokens as T3 Code writes them: whole below a thousand, and else in thousands, millions, billions, or
+/// trillions, to two figures below ten, one below a hundred, and none from there.
+fn tokens(count: f64) -> String {
+    if count.round().abs() < 1e3 {
+        return format!("{}", count.round());
+    }
+    let figures = |value: f64| {
+        let places = if value.abs() >= 100.0 {
+            0
+        } else if value.abs() >= 10.0 {
+            1
+        } else {
+            2
+        };
+        let written = format!("{value:.places$}");
+        match written.split_once('.') {
+            Some((whole, fraction)) if fraction.bytes().all(|digit| digit == b'0') => whole.to_owned(),
+            _ => written,
+        }
+    };
+    let (mut scaled, mut unit) = (count / 1e3, 0);
+    while unit < 3 && figures(scaled).parse::<f64>().is_ok_and(|shown| shown.abs() >= 1e3) {
+        scaled /= 1e3;
+        unit += 1;
+    }
+    format!("{}{}", figures(scaled), ["K", "M", "B", "T"][unit])
 }
 
 /// What opened a turn.
@@ -124,6 +201,12 @@ pub(crate) async fn run_turn(agent: &mut dyn Agent, start: Start<'_>, turn: &mut
 /// Waits for `agent` to start a turn by itself, and returns why, or `None` if the agent panicked.
 pub(crate) async fn wake(agent: &mut dyn Agent) -> Option<String> {
     caught(move || agent.wake()).await.ok()
+}
+
+/// Has `agent` take its provider's conversation back to before the turn the item `to` opened, as [`Agent::rewind`]
+/// says, and says why not, as when the agent panics.
+pub(crate) async fn rewind(agent: &mut dyn Agent, to: ItemId, kept: usize) -> Result<(), String> {
+    caught(move || agent.rewind(to, kept)).await.unwrap_or_else(|panic| Err(panicked(panic).0))
 }
 
 /// What the future `start` makes comes to, or the panic of the call that makes it or of the future.
@@ -428,6 +511,12 @@ impl Turn {
     /// them. The daemon keeps them only while it runs.
     pub fn limits(&mut self, limits: Vec<Limit>) {
         self.account.hear(limits);
+    }
+
+    /// The agent's program says how full its model's context window is now, which every client of the thread is told
+    /// and the daemon keeps only while it runs.
+    pub fn context(&mut self, context: Context) {
+        self.record.show_context(context);
     }
 
     pub fn complete(&mut self, OpenItem(item): OpenItem) {
