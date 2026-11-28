@@ -5,6 +5,7 @@
 //! files and no terminals, so everything else Antigravity does it does itself, and asks permission for as its settings
 //! say.
 
+mod attach;
 mod rpc;
 mod translate;
 
@@ -14,9 +15,9 @@ use crate::child::{ANSWER_WITHIN, Adapter, Awaited};
 use crate::tools::{Bridge, Issued, Server};
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
-    CancelNotification, ContentBlock, EnvVariable, ErrorCode, InitializeRequest, LoadSessionRequest, McpServer,
-    McpServerStdio, NewSessionRequest, PromptRequest, RequestId, RequestPermissionOutcome, RequestPermissionResponse,
-    ResumeSessionRequest, SelectedPermissionOutcome, SetSessionConfigOptionRequest, SetSessionModeRequest, TextContent,
+    CancelNotification, EnvVariable, ErrorCode, InitializeRequest, LoadSessionRequest, McpServer, McpServerStdio,
+    NewSessionRequest, PromptRequest, RequestId, RequestPermissionOutcome, RequestPermissionResponse,
+    ResumeSessionRequest, SelectedPermissionOutcome, SetSessionConfigOptionRequest, SetSessionModeRequest,
 };
 use nullcode_protocol::{Answer, ItemId, Model, ModelList, Selection, Takes, ThreadId};
 use rpc::{Calls, Incoming, Refusal, Unreadable};
@@ -165,6 +166,8 @@ struct Connection {
     session: String,
     /// What the session can be set to run on, and runs on.
     config: Configurable,
+    /// What `agy` takes in a prompt besides text, as it said as it started.
+    prompts: attach::Prompts,
     /// Whether this `agy` takes a prompt sent while a turn runs into that turn.
     steers: bool,
 }
@@ -307,7 +310,8 @@ impl Connection {
     /// first, so that the prompt did not reach it. The prompt's answer is the model's work, which may take as long as
     /// the work does, so only the user's interrupt ends the wait, which needs no more than that `agy` is let go.
     async fn prompt(&mut self, text: &str, turn: &mut Turn) -> Result<Option<i64>, TurnFailed> {
-        let prompt = PromptRequest::new(self.session.clone(), vec![ContentBlock::Text(TextContent::new(text))]);
+        let blocks = attach::prompt(text, turn.attachments(), self.prompts).await?;
+        let prompt = PromptRequest::new(self.session.clone(), blocks);
         let (id, line) = self.calls.call("session/prompt", prompt);
         self.adapter.send(&line);
         loop {
@@ -416,6 +420,7 @@ impl AntigravityAgent {
             calls: Calls::default(),
             session: String::new(),
             config: Configurable::default(),
+            prompts: attach::Prompts::default(),
             steers: false,
         };
         let initialized = match connection.call("initialize", InitializeRequest::new(ProtocolVersion::V1), turn).await {
@@ -433,6 +438,7 @@ impl AntigravityAgent {
             }
             None => return Err(TurnFailed(UNFOLLOWABLE.to_owned())),
         };
+        connection.prompts = agreed.prompts;
         connection.steers = agreed.steers;
         let Some(session) = self.session.clone() else {
             let params = NewSessionRequest::new(self.folder.clone()).mcp_servers(servers);
@@ -558,9 +564,11 @@ impl AntigravityAgent {
                         FromUser::Steer(message) if connection.steers && !interrupted => {
                             if let Some(message) = turn.steer(message) {
                                 apply(translator.steered(), turn, &mut items, &mut taken).await;
-                                let text = vec![ContentBlock::Text(TextContent::new(message.text))];
-                                let (id, line) =
-                                    connection.calls.call("session/prompt", PromptRequest::new(connection.session.clone(), text));
+                                let attached = turn.attached(&message.attachments);
+                                let blocks = attach::prompt(&message.text, &attached, connection.prompts).await?;
+                                let (id, line) = connection
+                                    .calls
+                                    .call("session/prompt", PromptRequest::new(connection.session.clone(), blocks));
                                 connection.adapter.send(&line);
                                 superseded.push(std::mem::replace(&mut prompt, id));
                             }
@@ -751,8 +759,8 @@ mod tests {
     use super::*;
     use crate::agent::tests::{Started, answered_within, ended, items, started};
     use crate::child::tests::{LONGER_THAN_THE_PIPE, Script, deaf_after, playing};
+    use crate::thread::Sent;
     use nullcode_protocol::ItemKind::{self, Failure, Interruption, UserMessage};
-    use nullcode_protocol::SendId;
     use serde_json::{Value, json};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -831,7 +839,7 @@ mod tests {
         let agent = deaf(vec![INITIALIZED.to_vec(), OPENED.to_vec()], &let_go);
         let Started { _directory, thread, mut events, .. } = started(Box::new(agent));
 
-        thread.send(LONGER_THAN_THE_PIPE.to_owned(), SendId::new().unwrap(), None, None).unwrap();
+        thread.send(Sent::typed(LONGER_THAN_THE_PIPE.to_owned())).unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;
         thread.interrupt(nullcode_protocol::ItemId(0));
         let in_time = tokio::time::timeout(Duration::from_secs(1), ended(&mut events)).await;

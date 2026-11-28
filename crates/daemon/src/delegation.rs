@@ -311,6 +311,8 @@ pub(crate) async fn result_text(store: &Store, result: &Attachment) -> String {
                 _ => preview.clone().unwrap_or_default(),
             }
         }
+        // A task's result is text the daemon kept, never a file the user attached.
+        Attachment::File { .. } => String::new(),
     }
 }
 
