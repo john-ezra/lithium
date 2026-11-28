@@ -4,7 +4,7 @@ use crate::account::Account;
 use crate::store::Store;
 use crate::thread::Record;
 use nullcode_protocol::{
-    Answer, Attachment, CommandList, ItemId, ItemKind, Limit, ModelList, Question, Reply, Selection, Settings,
+    Answer, Attachment, CommandList, ItemId, ItemKind, Limit, ModelList, Question, Reply, Selection, Settings, Takes,
     ThreadEvent, ThreadId, WaitingMessage,
 };
 use std::any::Any;
@@ -276,10 +276,11 @@ impl Turn {
 
     /// Asks the user's permission to use a tool, in the one line `text`, about the tool call `call` if the agent has
     /// started it, as [`ItemKind::PermissionRequest`] says, showing `input`, the input the tool would run with, as
-    /// text, if the agent has it to show. The request is an item that stays open until the user's answer comes from
-    /// [`Self::from_user`]; an agent that no longer needs the answer fails it, and a request still open when the turn
-    /// ends fails with it. A request asked after the user interrupted the turn is never answered, and ends at once.
-    pub async fn ask(&mut self, text: &str, call: Option<&OpenItem>, input: Option<&str>) -> OpenItem {
+    /// text, if the agent has it to show, taking the answers `takes` says besides allowing once and denying. The
+    /// request is an item that stays open until the user's answer comes from [`Self::from_user`]; an agent that no
+    /// longer needs the answer fails it, and a request still open when the turn ends fails with it. A request asked
+    /// after the user interrupted the turn is never answered, and ends at once.
+    pub async fn ask(&mut self, text: &str, call: Option<&OpenItem>, input: Option<&str>, takes: Takes) -> OpenItem {
         let input = match input {
             Some(input) => Some(self.kept("text/plain", input.as_bytes().to_vec()).await.unwrap_or_else(|error| {
                 let missing = format!("The daemon could not keep the input this would run with: {error}");
@@ -288,7 +289,7 @@ impl Turn {
             None => None,
         };
         self.record.take_up();
-        OpenItem(self.record.ask(text.to_owned(), call.map(OpenItem::id), input))
+        OpenItem(self.record.ask(text.to_owned(), call.map(OpenItem::id), input, takes))
     }
 
     /// Asks the user `questions` at once, as [`ItemKind::Question`] says. The questions are an item that stays open
