@@ -3,7 +3,8 @@
 //! it, so that a client that opens the thread late draws what one that watched every event come draws. It knows
 //! nothing of other threads, and says what the user's keys asked of the daemon rather than send it.
 
-use crate::fit::{columns, cut_end, least, one_line, printable, wrapped, wrapped_within};
+use crate::attach;
+use crate::fit::{columns, cut_end, least, one_line, printable, printable_line, wrapped, wrapped_within};
 use crate::page;
 use nullcode_protocol::{
     Answer, Attachment, ClientMessage, Item, ItemId, ItemKind, ItemState, Question, Reply, Task, TaskStatus, Thread,
@@ -270,10 +271,11 @@ impl Conversation {
         let muted = self.theme.muted;
         for message in &waiting[self.waiting_messages.len()..] {
             let text = wake_line(app, &self.thread, message.id).unwrap_or_else(|| message.text.clone());
-            let column = View::new(app)
-                .column()
-                .child(&Text::new(app, text).fg(muted))
-                .child(&Text::new(app, "waiting").fg(muted).italic());
+            let column = View::new(app).column().child(&Text::new(app, text).fg(muted));
+            for attachment in &message.attachments {
+                column.add(&Text::new(app, attachment_text(attachment)).fg(muted));
+            }
+            column.add(&Text::new(app, "waiting").fg(muted).italic());
             let view = quote(app, muted, &column);
             self.waiting.add(&view);
             self.waiting_messages.push((message.id, view));
@@ -321,6 +323,7 @@ impl Conversation {
         let result = task.ended.as_ref().map(|ended| match &ended.result {
             Attachment::Inline { text, .. } => printable(text),
             Attachment::Stored { preview, .. } => preview.as_deref().map(printable).unwrap_or_default(),
+            Attachment::File { .. } => String::new(),
         });
         let opening: Vec<&str> = result.iter().flat_map(|result| result.lines()).take(RESULT_LINES).collect();
         card.result.set_text(opening.join("\n")).visible(!opening.is_empty());
@@ -1211,6 +1214,7 @@ fn glance(attachment: &Attachment) -> Vec<String> {
         Attachment::Stored { media_type, size, preview, .. } => {
             (preview.as_deref().unwrap_or(""), Some(format!("{media_type} · {}", size_in_words(*size))))
         }
+        Attachment::File { .. } => ("", attach::attached_label(attachment)),
     };
     let text = printable(text);
     let lines: Vec<&str> = text.lines().collect();
@@ -1226,8 +1230,8 @@ fn glance(attachment: &Attachment) -> Vec<String> {
     glance
 }
 
-/// An attachment of an item other than a tool call or a request: an inline one as its text, and stored content as
-/// what it is and how large, under its preview.
+/// An attachment of an item other than a tool call or a request: an inline one as its text, stored content as what it
+/// is and how large, under its preview, and a file the user attached as what it is, its name, and how large.
 fn attachment_text(attachment: &Attachment) -> String {
     match attachment {
         Attachment::Inline { text, .. } => printable(text),
@@ -1235,11 +1239,14 @@ fn attachment_text(attachment: &Attachment) -> String {
             let label = format!("{media_type} · {}", size_in_words(*size));
             preview.as_ref().map_or_else(|| label.clone(), |preview| format!("{}\n… {label}", printable(preview)))
         }
+        Attachment::File { name, media_type, size, pasted, .. } => {
+            attach::label(&printable_line(name), media_type, *size, *pasted)
+        }
     }
 }
 
 /// `bytes` in decimal units, as `812 B` or `48.2 kB`.
-fn size_in_words(bytes: u64) -> String {
+pub(crate) fn size_in_words(bytes: u64) -> String {
     if bytes < 1000 {
         return format!("{bytes} B");
     }
@@ -1394,9 +1401,21 @@ mod tests {
         let (app, _) = screen();
         let mut thread = Thread::new(THREAD, "test", "/home/someone/project");
         for event in [
-            ThreadEvent::MessageWaiting { item: ItemId(0), text: "Running".to_owned(), send_id: None, selection: None },
+            ThreadEvent::MessageWaiting {
+                item: ItemId(0),
+                text: "Running".to_owned(),
+                send_id: None,
+                selection: None,
+                attachments: Vec::new(),
+            },
             ThreadEvent::TurnStarted { message: ItemId(0) },
-            ThreadEvent::MessageWaiting { item: ItemId(1), text: "Next".to_owned(), send_id: None, selection: None },
+            ThreadEvent::MessageWaiting {
+                item: ItemId(1),
+                text: "Next".to_owned(),
+                send_id: None,
+                selection: None,
+                attachments: Vec::new(),
+            },
         ] {
             thread.apply(&event);
         }
@@ -1639,6 +1658,7 @@ mod tests {
                 text: format!("Message {id:02}"),
                 send_id: None,
                 selection: None,
+                attachments: Vec::new(),
             });
             thread.apply(&ThreadEvent::TurnStarted { message: ItemId(id) });
             thread.apply(&ThreadEvent::TurnCompleted);
@@ -1691,7 +1711,7 @@ mod tests {
             app.press(key);
         }
 
-        assert_eq!(keys(&frame), "ctrl+t threads · ctrl+c quit · shift+enter new line");
+        assert_eq!(keys(&frame), "ctrl+t threads · ctrl+c quit · ctrl+v image · shift+enter new line");
         assert_eq!(panel(&frame).first(), Some(&format!("? {WRITE}")), "the request no longer shows:\n{frame}");
         assert!(!panel(&frame).iter().any(|row| row.contains("ctrl+")), "the panel offers the keys:\n{frame}");
         assert!(sent.borrow().is_empty(), "sent {:?} with the daemon gone", sent.borrow());
@@ -2130,9 +2150,21 @@ mod tests {
             |id, text: &str, call| ThreadEvent::Asked { item: ItemId(id), text: text.to_owned(), call, input: None };
         let input = |id, text: &str| ThreadEvent::AttachmentAdded { item: ItemId(id), attachment: inline(text) };
         let events = [
-            ThreadEvent::MessageWaiting { item: item(2), text: text("Take notes"), send_id: None, selection: None },
+            ThreadEvent::MessageWaiting {
+                item: item(2),
+                text: text("Take notes"),
+                send_id: None,
+                selection: None,
+                attachments: Vec::new(),
+            },
             ThreadEvent::TurnStarted { message: item(2) },
-            ThreadEvent::MessageWaiting { item: item(3), text: text("And then?"), send_id: None, selection: None },
+            ThreadEvent::MessageWaiting {
+                item: item(3),
+                text: text("And then?"),
+                send_id: None,
+                selection: None,
+                attachments: Vec::new(),
+            },
             ThreadEvent::ItemStarted { item: item(4), kind: ItemKind::Thinking, text: text("Planning") },
             ThreadEvent::TextAppended { item: item(4), text: text(" the notes.") },
             ThreadEvent::ItemCompleted { item: item(4) },

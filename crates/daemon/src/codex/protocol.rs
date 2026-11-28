@@ -359,11 +359,12 @@ pub struct TurnStartParams {
     pub collaboration_mode: Option<CollaborationMode>,
 }
 
-/// Definition `v2/UserInput`, of which Null Code sends text alone.
+/// Definition `v2/UserInput`, of which Null Code sends text, and images by the URL of their data.
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum UserInput {
     Text { text: String },
+    Image { url: String },
 }
 
 /// Definition `v2/TurnInterruptParams`.
@@ -1414,7 +1415,10 @@ mod tests {
             let settings = CollaborationSettings { model: "gpt-6.2-sol".to_owned() };
             requests.push(ClientRequest::TurnStart(TurnStartParams {
                 thread_id: thread(),
-                input: vec![UserInput::Text { text: "Hello".to_owned() }],
+                input: vec![
+                    UserInput::Text { text: "Hello".to_owned() },
+                    UserInput::Image { url: "data:image/png;base64,iVBORw0KGgo=".to_owned() },
+                ],
                 model: Some("gpt-6.2-sol".to_owned()),
                 approval_policy,
                 approvals_reviewer,

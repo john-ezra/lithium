@@ -18,7 +18,8 @@
 //! [`ClientMessage::Answer`], and so are the questions an agent asks the user, a [`ItemKind::Question`] that any client
 //! may reply to with a [`ClientMessage::Reply`] for each question. The agent's reply streams as
 //! [`ThreadEvent::TextAppended`] changes to its item, never as copies of the whole item. An image or a large output
-//! reaches an item as an [`Attachment`] that refers to content the daemon keeps once, by the content's hash. The daemon
+//! reaches an item as an [`Attachment`] that refers to content the daemon keeps once, by the content's hash, and so does
+//! each file the user attaches to a message, which the client sends whole with it as an [`Upload`]. The daemon
 //! may send a fresh [`DaemonMessage::Snapshot`] of a thread at any time, which replaces the client's copy.
 //!
 //! A [`ClientMessage::Diff`] asks what differs in the repository of a thread's folder from the commit the folder was at
@@ -109,7 +110,7 @@ mod send_id;
 mod terminal;
 pub mod tools;
 
-pub use attachment::{Attachment, ContentHash};
+pub use attachment::{Attachment, ContentHash, Upload};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 pub use frame::{DecodeError, decode, encode};
 pub use local::{LONGEST_SOCKET_PATH, LocalUser, local_socket_path, temporary_path_for_sockets};
@@ -176,13 +177,16 @@ pub enum ClientMessage {
     /// nothing, whatever its text: the thread shows the one it holds, as it would have had this been the first. One
     /// the daemon cannot keep in the thread's file is not taken, and the daemon says so with
     /// [`DaemonMessage::NotKept`].
-    /// It carries `selection`, what its turn runs on, if the thread's agent takes such a choice.
+    /// It carries `selection`, what its turn runs on, if the thread's agent takes such a choice, and the files the
+    /// user attached to it, in the order attached, which the daemon keeps with the message as [`Attachment::File`]s.
     Send {
         thread: ThreadId,
         text: String,
         send_id: SendId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         selection: Option<Selection>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<Upload>,
     },
     /// Interrupts the turn that the item `turn` opened, the message it answers or the agent's [`ItemKind::Wake`], if
     /// that turn is running when the daemon receives the interrupt: its agent is asked to stop, the permission
@@ -456,6 +460,10 @@ pub enum ThreadEvent {
         /// What its turn runs on, if the thread's agent takes such a choice.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         selection: Option<Selection>,
+        /// The files the user attached to it, each an [`Attachment::File`], which the message keeps as it joins the
+        /// conversation.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<Attachment>,
     },
     /// The turn that answers the waiting message `message` starts, as its agent takes the message up, and the message
     /// joins the conversation.
@@ -921,6 +929,9 @@ pub struct WaitingMessage {
     /// What its turn runs on, as [`ThreadEvent::MessageWaiting`] gives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<Selection>,
+    /// The files the user attached to it, as [`ThreadEvent::MessageWaiting`] gives them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
 }
 
 /// One entry in a thread's conversation.
@@ -1105,19 +1116,19 @@ impl Thread {
     /// that starts for a message that is not waiting, which still runs.
     pub fn apply(&mut self, event: &ThreadEvent) {
         match event {
-            ThreadEvent::MessageWaiting { item, text, send_id, selection } => {
-                let (text, selection) = (text.clone(), selection.clone());
-                self.waiting.push(WaitingMessage { id: *item, text, send_id: *send_id, selection });
+            ThreadEvent::MessageWaiting { item, text, send_id, selection, attachments } => {
+                let (text, selection, attachments) = (text.clone(), selection.clone(), attachments.clone());
+                self.waiting.push(WaitingMessage { id: *item, text, send_id: *send_id, selection, attachments });
             }
             ThreadEvent::TurnStarted { message } => {
                 self.running_turn = Some(*message);
                 if let Some(position) = self.waiting.iter().position(|waiting| waiting.id == *message) {
-                    let WaitingMessage { id, text, send_id, .. } = self.waiting.remove(position);
+                    let WaitingMessage { id, text, send_id, attachments, .. } = self.waiting.remove(position);
                     self.items.push(Item {
                         id,
                         kind: ItemKind::UserMessage,
                         text,
-                        attachments: Vec::new(),
+                        attachments,
                         state: ItemState::Complete,
                         request: None,
                         questions: None,
@@ -1157,7 +1168,13 @@ impl Thread {
             }
             ThreadEvent::WakeWaiting { item, text, tasks } => {
                 let text = text.clone();
-                self.waiting.push(WaitingMessage { id: *item, text, send_id: None, selection: None });
+                self.waiting.push(WaitingMessage {
+                    id: *item,
+                    text,
+                    send_id: None,
+                    selection: None,
+                    attachments: Vec::new(),
+                });
                 for task in tasks {
                     if let Some(task) = self.task_mut(*task) {
                         task.delivered.get_or_insert(Delivery::Wake(*item));
@@ -1327,7 +1344,13 @@ mod tests {
     }
 
     fn waits(item: u64, text: &str) -> ThreadEvent {
-        ThreadEvent::MessageWaiting { item: ItemId(item), text: text.to_owned(), send_id: None, selection: None }
+        ThreadEvent::MessageWaiting {
+            item: ItemId(item),
+            text: text.to_owned(),
+            send_id: None,
+            selection: None,
+            attachments: Vec::new(),
+        }
     }
 
     fn turn(message: u64) -> ThreadEvent {

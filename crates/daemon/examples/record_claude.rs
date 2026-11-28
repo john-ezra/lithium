@@ -146,6 +146,7 @@ async fn talk(socket: &Path, folder: &str, prompt: &str, mut interrupt: Option<D
                     text: prompt.to_owned(),
                     send_id: SendId::new().unwrap(),
                     selection: None,
+                    attachments: Vec::new(),
                 };
                 writer.write_all(&encode(&send)).await.map_err(failed)?;
                 thread = Some(opened);

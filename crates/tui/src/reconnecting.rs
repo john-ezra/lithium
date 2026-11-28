@@ -572,6 +572,7 @@ impl Client {
             text: text.to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
         loop {

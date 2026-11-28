@@ -285,7 +285,13 @@ mod tests {
         let Some(ClientMessage::Send { send_id, .. }) = sent.borrow().last().cloned() else { panic!("not sent") };
         let (item, selection) = (ItemId(2), Some(supervised.clone()));
         for taken in [
-            ThreadEvent::MessageWaiting { item, text: "First".to_owned(), send_id: Some(send_id), selection },
+            ThreadEvent::MessageWaiting {
+                item,
+                text: "First".to_owned(),
+                send_id: Some(send_id),
+                selection,
+                attachments: Vec::new(),
+            },
             ThreadEvent::TurnStarted { message: item },
             ThreadEvent::Selected { selection: supervised.clone() },
             // Another interface's message, handed over since.

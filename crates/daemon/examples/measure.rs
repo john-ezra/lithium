@@ -155,7 +155,7 @@ fn measure(directory: &Path, agents: Agents, agent: &str, turns: usize) -> std::
         for attachment in &item.attachments {
             match attachment {
                 Attachment::Inline { text: inline, .. } => text += inline.len() as u64,
-                Attachment::Stored { sha256, size, .. } => {
+                Attachment::Stored { sha256, size, .. } | Attachment::File { sha256, size, .. } => {
                     referred += size;
                     distinct.insert(*sha256);
                 }
@@ -207,6 +207,7 @@ async fn converse(socket: &Path, agent: &str, folder: &Path, turns: usize) -> st
                 text,
                 send_id: SendId::new().unwrap(),
                 selection: None,
+                attachments: Vec::new(),
             }))
             .await?;
         loop {

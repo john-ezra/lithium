@@ -466,6 +466,7 @@ async fn a_recorded_turn_the_user_interrupts_ends_as_interrupted() {
             text: prompt.clone(),
             send_id: SendId::new().unwrap(),
             selection: supervised(),
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == UserMessage)).await;
@@ -504,6 +505,7 @@ async fn a_recorded_turn_interrupted_while_its_command_runs_ends_the_command_wit
             text: prompt.clone(),
             send_id: SendId::new().unwrap(),
             selection: supervised(),
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == ToolCall)).await;
@@ -610,6 +612,7 @@ async fn answering(exchanges: Vec<Exchange>, prompts: &[&str], answer: Option<An
                 text: (*prompt).to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: supervised(),
+                attachments: Vec::new(),
             })
             .await;
         let asked = |thread: &Thread| thread.items.iter().any(|item| item.kind == PermissionRequest);
@@ -735,6 +738,7 @@ async fn a_request_open_when_the_user_interrupts_is_declined_after_the_interrupt
             text: "Tidy up".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: supervised(),
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
@@ -1223,6 +1227,7 @@ fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_th
                 text: prompts[0].clone(),
                 send_id: SendId::new().unwrap(),
                 selection: supervised(),
+                attachments: Vec::new(),
             })
             .await;
         client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
@@ -1433,6 +1438,7 @@ async fn answering_recorded(recording: Recording, answer: Answer) -> (Thread, Ve
             text: prompt,
             send_id: SendId::new().unwrap(),
             selection: supervised(),
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
@@ -1625,6 +1631,7 @@ async fn an_interrupt_while_codex_is_being_started_ends_the_turn_at_once_and_not
                 text: "First".to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: supervised(),
+                attachments: Vec::new(),
             })
             .await;
         client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
@@ -1705,6 +1712,7 @@ async fn a_turn_codex_ends_once_interrupted_keeps_its_app_server_for_the_next_me
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: supervised(),
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
@@ -1743,6 +1751,7 @@ async fn an_interrupt_before_codex_names_the_turn_ends_it_at_once_and_stops_the_
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: supervised(),
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
@@ -1820,6 +1829,7 @@ async fn an_app_server_that_does_not_stop_when_interrupted_is_ended_with_what_it
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: supervised(),
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
@@ -1857,6 +1867,7 @@ fn a_daemon_that_stops_ends_its_app_servers_and_the_processes_they_started() {
                 text: "First".to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: supervised(),
+                attachments: Vec::new(),
             })
             .await;
         client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;

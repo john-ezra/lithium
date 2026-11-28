@@ -11,6 +11,7 @@ mod protocol;
 mod translate;
 
 use crate::agent::{Agent, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
+use crate::attachments::{self, Attached};
 use crate::child::group::Groups;
 use crate::child::{ANSWER_WITHIN, Adapter, Awaited, Owed, Ungiven};
 use crate::tools::{self, Bridge, Issued};
@@ -239,6 +240,7 @@ impl Server {
     /// Hands `text`, the message `turn` answers, to Codex to start a turn with, on what the user chose, returning the
     /// request's id and the answer Codex owes it.
     async fn start(&mut self, turn: &mut Turn, text: &str) -> Result<(RequestId, Owed), TurnFailed> {
+        let input = input(text, turn.attachments()).await?;
         turn.handing_over()?;
         let Selection { model, mode, plan } = turn.selection();
         let model = model.map(|model| model.id);
@@ -250,7 +252,7 @@ impl Server {
         });
         let params = TurnStartParams {
             thread_id: self.conversation.clone(),
-            input: vec![UserInput::Text { text: text.to_owned() }],
+            input,
             model,
             approval_policy,
             approvals_reviewer,
@@ -268,6 +270,18 @@ impl Server {
         self.adapter.send(&protocol::request(id, ClientRequest::TurnInterrupt(params)));
         RequestId::Number(id)
     }
+}
+
+/// What a turn hands Codex of the message `text` and the files `attached` to it, as T3 Code hands it: the text,
+/// pointing Codex to every file, then each image of a type Codex takes, inline, as the URL of its data.
+async fn input(text: &str, attached: &[Attached]) -> Result<Vec<UserInput>, TurnFailed> {
+    let text = attachments::with_paths(text, attached);
+    let mut input: Vec<UserInput> = (!text.is_empty()).then_some(UserInput::Text { text }).into_iter().collect();
+    for image in attached.iter().filter(|file| file.is_native_image()) {
+        let data = image.base64().await.map_err(TurnFailed)?;
+        input.push(UserInput::Image { url: format!("data:{};base64,{data}", image.essence()) });
+    }
+    Ok(input)
 }
 
 /// What Null Code says, after a failure that may be Codex not following the protocol Null Code speaks, of the Codex
@@ -961,6 +975,19 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn an_image_attached_goes_to_codex_after_the_text_that_points_to_it() {
+        let directory = crate::store::tests::TestDirectory::new();
+        let image = crate::attachments::tests::image(&directory);
+
+        let input = input("Look", std::slice::from_ref(&image)).await.unwrap();
+
+        let data = nullcode_protocol::Bytes(crate::attachments::tests::PIXELS.to_vec()).base64();
+        let text = crate::attachments::tests::pointed(&image);
+        let wanted = [UserInput::Text { text }, UserInput::Image { url: format!("data:image/png;base64,{data}") }];
+        assert_eq!(json!(input), json!(wanted));
+    }
 
     /// The lines with which Codex 0.999.0, with someone signed in, answers the first `n` requests of a conversation it
     /// starts as "conversation", the fourth naming the turn "turn", each as a write of its own.

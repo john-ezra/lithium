@@ -63,7 +63,7 @@ fn noting(given: &Given) -> Agents {
 }
 
 fn send(thread: ThreadId, text: &str, send_id: SendId) -> ClientMessage {
-    ClientMessage::Send { thread, text: text.to_owned(), send_id, selection: None }
+    ClientMessage::Send { thread, text: text.to_owned(), send_id, selection: None, attachments: Vec::new() }
 }
 
 fn start(folder: &str, send_id: SendId) -> ClientMessage {
@@ -134,6 +134,7 @@ fn a_message_taken_before_the_daemon_restarts_is_taken_once_after_it() {
         text: "Waited".to_owned(),
         send_id: Some(waited),
         selection: None,
+        attachments: Vec::new(),
     };
     let mut lines = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
     std::io::Write::write_all(&mut lines, &nullcode_protocol::encode(&waiting)).unwrap();

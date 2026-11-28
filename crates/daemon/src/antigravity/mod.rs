@@ -5,6 +5,7 @@
 //! files and no terminals, so everything else Antigravity does it does itself, and asks permission for as its settings
 //! say.
 
+mod attach;
 mod rpc;
 mod translate;
 
@@ -14,9 +15,9 @@ use crate::child::{ANSWER_WITHIN, Adapter, Awaited};
 use crate::tools::{Bridge, Issued, Server};
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
-    CancelNotification, ContentBlock, EnvVariable, ErrorCode, InitializeRequest, LoadSessionRequest, McpServer,
-    McpServerStdio, NewSessionRequest, PromptRequest, RequestId, RequestPermissionOutcome, RequestPermissionResponse,
-    ResumeSessionRequest, SelectedPermissionOutcome, SetSessionConfigOptionRequest, SetSessionModeRequest, TextContent,
+    CancelNotification, EnvVariable, ErrorCode, InitializeRequest, LoadSessionRequest, McpServer, McpServerStdio,
+    NewSessionRequest, PromptRequest, RequestId, RequestPermissionOutcome, RequestPermissionResponse,
+    ResumeSessionRequest, SelectedPermissionOutcome, SetSessionConfigOptionRequest, SetSessionModeRequest,
 };
 use nullcode_protocol::{Answer, ItemId, Model, ModelList, Selection, ThreadId};
 use rpc::{Calls, Incoming, Refusal, Unreadable};
@@ -165,6 +166,8 @@ struct Connection {
     session: String,
     /// What the session can be set to run on, and runs on.
     config: Configurable,
+    /// What `agy` takes in a prompt besides text, as it said as it started.
+    prompts: attach::Prompts,
 }
 
 /// How a turn fails when Antigravity is not signed in, which it says by refusing a call as the protocol says.
@@ -305,7 +308,8 @@ impl Connection {
     /// first, so that the prompt did not reach it. The prompt's answer is the model's work, which may take as long as
     /// the work does, so only the user's interrupt ends the wait, which needs no more than that `agy` is let go.
     async fn prompt(&mut self, text: &str, turn: &mut Turn) -> Result<Option<i64>, TurnFailed> {
-        let prompt = PromptRequest::new(self.session.clone(), vec![ContentBlock::Text(TextContent::new(text))]);
+        let blocks = attach::prompt(text, turn.attachments(), self.prompts).await?;
+        let prompt = PromptRequest::new(self.session.clone(), blocks);
         let (id, line) = self.calls.call("session/prompt", prompt);
         self.adapter.send(&line);
         loop {
@@ -406,8 +410,13 @@ impl AntigravityAgent {
         let servers: Vec<McpServer> = tools.iter().map(mcp_server).collect();
         let adapter =
             (self.antigravity.launch)(turn.thread(), self.folder.clone(), issued).await.map_err(would_not_start)?;
-        let mut connection =
-            Connection { adapter, calls: Calls::default(), session: String::new(), config: Configurable::default() };
+        let mut connection = Connection {
+            adapter,
+            calls: Calls::default(),
+            session: String::new(),
+            config: Configurable::default(),
+            prompts: attach::Prompts::default(),
+        };
         let initialized = match connection.call("initialize", InitializeRequest::new(ProtocolVersion::V1), turn).await {
             Ok(result) => result,
             Err(unanswered) => return Err(Self::unanswered(&mut connection, unanswered, "would not start").await),
@@ -423,6 +432,7 @@ impl AntigravityAgent {
             }
             None => return Err(TurnFailed(UNFOLLOWABLE.to_owned())),
         };
+        connection.prompts = agreed.prompts;
         let Some(session) = self.session.clone() else {
             let params = NewSessionRequest::new(self.folder.clone()).mcp_servers(servers);
             let opened = match connection.call("session/new", params, turn).await {
@@ -796,7 +806,7 @@ mod tests {
         let agent = deaf(vec![INITIALIZED.to_vec(), OPENED.to_vec()], &let_go);
         let Started { _directory, thread, mut events, .. } = started(Box::new(agent));
 
-        thread.send(LONGER_THAN_THE_PIPE.to_owned(), SendId::new().unwrap(), None).unwrap();
+        thread.send(LONGER_THAN_THE_PIPE.to_owned(), SendId::new().unwrap(), None, Vec::new()).unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;
         thread.interrupt(nullcode_protocol::ItemId(0));
         let in_time = tokio::time::timeout(Duration::from_secs(1), ended(&mut events)).await;

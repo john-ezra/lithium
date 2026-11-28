@@ -1,6 +1,7 @@
 //! The interface every agent sits behind, the built-in test agent and each provider alike.
 
 use crate::account::Account;
+use crate::attachments::Attached;
 use crate::store::Store;
 use crate::thread::Record;
 use nullcode_protocol::{
@@ -150,6 +151,8 @@ pub struct Turn {
     opening: ItemId,
     /// What the message the turn answers was sent to run on, if it says.
     chose: Option<Selection>,
+    /// The files the user attached to the message the turn answers.
+    attached: Vec<Attached>,
     /// Whether the turn was set aside, as [`Self::woke_first`] says.
     set_aside: bool,
 }
@@ -212,19 +215,22 @@ impl Turn {
         account: Account,
         opening: &Opening,
     ) -> Option<(Self, oneshot::Receiver<()>)> {
-        let chose = match opening {
-            Opening::Message(message) => message.selection.clone(),
-            Opening::Woke(_) => None,
+        let (chose, attached) = match opening {
+            Opening::Message(message) => {
+                let attached = message.attachments.iter().filter_map(|attachment| Attached::of(&store, attachment));
+                (message.selection.clone(), attached.collect())
+            }
+            Opening::Woke(_) => (None, Vec::new()),
         };
         let (opening, from_user, interrupted) = record.begin_turn(opening)?;
-        Some((Self { record, store, account, from_user, opening, chose, set_aside: false }, interrupted))
+        Some((Self { record, store, account, from_user, opening, chose, attached, set_aside: false }, interrupted))
     }
 
     /// The turn a daemon that stopped left running in the thread, if there is one.
     pub(crate) fn left_running(record: Arc<Record>, store: Store, account: Account) -> Option<Self> {
         let opening = record.running_turn()?;
         let from_user = mpsc::unbounded_channel().1;
-        Some(Self { record, store, account, from_user, opening, chose: None, set_aside: false })
+        Some(Self { record, store, account, from_user, opening, chose: None, attached: Vec::new(), set_aside: false })
     }
 
     /// Records that the agent is about to give the message the turn answers to a program of its own, which it may do
@@ -299,6 +305,12 @@ impl Turn {
     /// answers was sent to run on, or else what the thread runs on.
     pub fn selection(&self) -> Selection {
         self.chose.clone().or_else(|| self.record.selection()).unwrap_or_default()
+    }
+
+    /// The files the user attached to the message the turn answers, in the order attached, as the daemon keeps them:
+    /// none for a turn the agent started by itself.
+    pub fn attachments(&self) -> &[Attached] {
+        &self.attached
     }
 
     /// The thread the turn is in.
@@ -422,7 +434,7 @@ pub(crate) mod tests {
         let sent = Instant::now();
         for batch in batches {
             for message in *batch {
-                thread.send((*message).to_owned(), SendId::new().unwrap(), None).unwrap();
+                thread.send((*message).to_owned(), SendId::new().unwrap(), None, Vec::new()).unwrap();
             }
             for _ in *batch {
                 tokio::time::timeout(within, ended(&mut events)).await.ok()?;

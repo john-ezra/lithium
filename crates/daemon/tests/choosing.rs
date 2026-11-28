@@ -40,7 +40,9 @@ fn each_message_runs_on_the_choice_it_was_sent_with_which_is_kept_across_a_resta
         // The second and third wait behind the first, sent together.
         for (text, selection) in [("First", None), ("Second", Some(&planning)), ("Third", Some(&supervised))] {
             let (text, send_id, selection) = (text.to_owned(), SendId::new().unwrap(), selection.cloned());
-            client.send(ClientMessage::Send { thread: thread.id, text, send_id, selection }).await;
+            client
+                .send(ClientMessage::Send { thread: thread.id, text, send_id, selection, attachments: Vec::new() })
+                .await;
         }
         let mut ran_on = Vec::new();
         for _ in 0..3 {

@@ -137,11 +137,14 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         continue;
                     }
                     // A client may name a thread another has just deleted, which it has yet to be told of.
-                    ClientMessage::Send { thread: id, text, send_id, selection } => {
-                        let sent = daemon
-                            .thread(id)
-                            .map(|thread| crate::delegation::send(daemon, &thread, text, send_id, selection, None));
-                        let Some(Err(reason)) = sent else {
+                    ClientMessage::Send { thread: id, text, send_id, selection, attachments } => {
+                        let Some(thread) = daemon.thread(id) else { continue };
+                        // Kept before the message, which refers to them, and in the order sent, as all that is sent.
+                        let sent = match crate::attachments::keep(daemon.store(), id, attachments).await {
+                            Ok(kept) => crate::delegation::send(daemon, &thread, text, send_id, selection, kept, None),
+                            Err(reason) => Err(reason),
+                        };
+                        let Err(reason) = sent else {
                             continue;
                         };
                         writer.send(&DaemonMessage::NotKept { thread: id, send_id, reason }).await?;

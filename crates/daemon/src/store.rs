@@ -24,7 +24,7 @@ pub(crate) use journal::{Journal, Unrecorded};
 use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
 use nullcode_protocol::{
-    Attachment, ContentHash, DelegatedFrom, ItemId, SendId, Thread, ThreadEvent, ThreadId, decode, encode,
+    Attachment, ContentHash, DelegatedFrom, ItemId, SendId, Thread, ThreadEvent, ThreadId, Upload, decode, encode,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -491,6 +491,19 @@ impl Store {
     pub(crate) fn keep(&self, thread: ThreadId, media_type: &str, bytes: Vec<u8>) -> io::Result<Attachment> {
         let _open = self.writing()?;
         self.0.content.keep(thread, media_type, bytes)
+    }
+
+    /// Keeps the file `upload` the user attached to a message for `thread`, which an agent is then pointed to, in a
+    /// file named by its SHA-256 and the extension of its name, as [`Self::keep`] keeps content, and however small.
+    /// Blocks on the disk.
+    pub(crate) fn keep_upload(&self, thread: ThreadId, upload: Upload) -> io::Result<Attachment> {
+        let _open = self.writing()?;
+        self.0.content.keep_upload(thread, upload)
+    }
+
+    /// Where the file the user attached that `attachment` refers to is kept, if it is one.
+    pub(crate) fn path_of(&self, attachment: &Attachment) -> Option<PathBuf> {
+        self.0.content.path(attachment)
     }
 
     /// The content kept as `hash`, whole. Blocks on the disk.

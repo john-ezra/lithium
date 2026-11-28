@@ -2,6 +2,7 @@
 //! JSON. Everything Null Code decides about Claude is decided here: the options the adapter hands the SDK, and
 //! what each SDK message means for the conversation.
 
+mod attach;
 mod translate;
 
 pub use translate::takes_up;
@@ -280,6 +281,7 @@ impl Claude {
             kept: None,
             handed: None,
             not_bypassing: false,
+            sent: 0,
         }
     }
 }
@@ -311,6 +313,9 @@ pub struct ClaudeAgent {
     handed: Option<String>,
     /// Whether the thread has said that Claude Code would not bypass permissions, which it says once.
     not_bypassing: bool,
+    /// How much of the session's requests, in bytes, the messages the daemon has sent take, by which an image
+    /// attached is handed to Claude inline only while the requests have room for it. Counted while the daemon runs.
+    sent: u64,
 }
 
 /// An adapter kept from the last turn, with what it wrote that is still to be read, which goes with it.
@@ -877,7 +882,8 @@ impl Agent for ClaudeAgent {
                     None => return Err(TurnFailed(STOPPED.to_owned())),
                 },
                 _ => {
-                    let message = json!({"type": "user", "message": {"role": "user", "content": prompt},
+                    let content = attach::content(prompt, turn.attachments(), &mut self.sent).await;
+                    let message = json!({"type": "user", "message": {"role": "user", "content": content.map_err(TurnFailed)?},
                         "parent_tool_use_id": null, "uuid": uuid});
                     self.deliver(turn, &message).await?
                 }

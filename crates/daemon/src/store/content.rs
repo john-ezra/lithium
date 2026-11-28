@@ -1,4 +1,4 @@
-use nullcode_protocol::{Attachment, ContentHash, ThreadId};
+use nullcode_protocol::{Attachment, ContentHash, ThreadId, Upload};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -18,7 +18,9 @@ pub(crate) const PREVIEW_LIMIT: usize = 512;
 /// What a file whose name starts so holds is still being written, and is never referred to.
 const INCOMING: &str = ".incoming-";
 
-/// Content kept once each, in files named by the content's SHA-256, and which threads refer to each.
+/// Content kept once each, in files named by the content's SHA-256, and which threads refer to each. A file the user
+/// attached keeps the extension of its name after the hash, as `<sha256>.png`, so that an agent handed its path reads it
+/// as the kind of file it is; the same content attached under names of other extensions is a file for each.
 pub(super) struct Content {
     directory: PathBuf,
     /// Held from finding that a content's file is missing until the file is on disk under its name and the thread
@@ -80,20 +82,42 @@ impl Content {
             Err(error) => error.into_bytes(),
         };
         let sha256 = ContentHash(Sha256::digest(&bytes).into());
-        let path = self.directory.join(sha256.to_string());
-        {
-            let mut state = self.lock();
-            let State { next, threads } = &mut *state;
-            let Some(referred) = threads.get_mut(&thread) else {
-                return Err(io::Error::new(io::ErrorKind::NotFound, "the conversation has been deleted"));
-            };
-            if !path.exists() {
-                self.write(next, &path, &bytes)?;
-            }
-            referred.insert(sha256);
-        }
+        self.hold(thread, sha256, &sha256.to_string(), &bytes)?;
         let preview = is_text.then(|| opening(&bytes)).filter(|preview| !preview.is_empty()).map(str::to_owned);
         Ok(Attachment::Stored { media_type, sha256, size: bytes.len() as u64, preview })
+    }
+
+    /// Keeps the file `upload` the user attached to a message for `thread`, always in a file of its own, which the
+    /// agent is pointed to, and returns how the conversation refers to it. The error says why it was not kept. Blocks
+    /// on the disk.
+    pub(super) fn keep_upload(&self, thread: ThreadId, upload: Upload) -> io::Result<Attachment> {
+        let Upload { name, media_type, bytes, pasted } = upload;
+        let bytes = bytes.0;
+        let sha256 = ContentHash(Sha256::digest(&bytes).into());
+        self.hold(thread, sha256, &file_name(&sha256, &name), &bytes)?;
+        Ok(Attachment::File { name, media_type, sha256, size: bytes.len() as u64, pasted })
+    }
+
+    /// Has `bytes`, whose SHA-256 is `sha256`, on disk as the file `name`, unless they already are, and notes that
+    /// `thread` refers to them. The error says why they were not, as for a thread deleted.
+    fn hold(&self, thread: ThreadId, sha256: ContentHash, name: &str, bytes: &[u8]) -> io::Result<()> {
+        let path = self.directory.join(name);
+        let mut state = self.lock();
+        let State { next, threads } = &mut *state;
+        let Some(referred) = threads.get_mut(&thread) else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "the conversation has been deleted"));
+        };
+        if !path.exists() {
+            self.write(next, &path, bytes)?;
+        }
+        referred.insert(sha256);
+        Ok(())
+    }
+
+    /// Where the file the user attached that `attachment` refers to is kept, if it is one.
+    pub(super) fn path(&self, attachment: &Attachment) -> Option<PathBuf> {
+        let Attachment::File { name, sha256, .. } = attachment else { return None };
+        Some(self.directory.join(file_name(sha256, name)))
     }
 
     /// The content kept as `hash`, whole. Blocks on the disk.
@@ -106,7 +130,7 @@ impl Content {
     pub(super) fn forget(&self, thread: ThreadId) {
         let mut state = self.lock();
         let referred = state.threads.remove(&thread).unwrap_or_default();
-        let unreferred: Vec<ContentHash> = referred.into_iter().filter(|hash| !state.refer_to(hash)).collect();
+        let unreferred: HashSet<ContentHash> = referred.into_iter().filter(|hash| !state.refer_to(hash)).collect();
         self.remove(unreferred);
     }
 
@@ -114,22 +138,29 @@ impl Content {
     /// file and its content leaves. Blocks on the disk.
     pub(super) fn sweep(&self) -> io::Result<()> {
         let state = self.lock();
-        let mut unreferred = Vec::new();
-        for entry in std::fs::read_dir(&self.directory)? {
-            let name = entry?.file_name();
-            let Some(hash) = name.to_str().and_then(|name| name.parse::<ContentHash>().ok()) else { continue };
-            if !state.refer_to(&hash) {
-                unreferred.push(hash);
-            }
-        }
-        self.remove(unreferred);
-        Ok(())
+        self.remove_where(|hash| !state.refer_to(hash))
     }
 
     /// Removes the files of `contents`, none of which a thread refers to. Called with the content store held.
-    fn remove(&self, contents: Vec<ContentHash>) {
-        for hash in contents {
-            let path = self.directory.join(hash.to_string());
+    fn remove(&self, contents: HashSet<ContentHash>) {
+        if contents.is_empty() {
+            return;
+        }
+        if let Err(error) = self.remove_where(|hash| contents.contains(hash)) {
+            eprintln!("nullcoded: cannot list the content directory to remove what no thread refers to: {error}");
+        }
+    }
+
+    /// Removes every content file whose hash `unreferred` says no thread refers to, under whatever extension. Called
+    /// with the content store held.
+    fn remove_where(&self, unreferred: impl Fn(&ContentHash) -> bool) -> io::Result<()> {
+        for entry in std::fs::read_dir(&self.directory)? {
+            let path = entry?.path();
+            let hash = path.file_name().and_then(|name| name.to_str()).and_then(|name| name.split('.').next());
+            let Some(hash) = hash.and_then(|hash| hash.parse::<ContentHash>().ok()) else { continue };
+            if !unreferred(&hash) {
+                continue;
+            }
             match std::fs::remove_file(&path) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => {
                     eprintln!("nullcoded: cannot remove {}, which no thread refers to: {error}", path.display());
@@ -137,6 +168,7 @@ impl Content {
                 _ => {}
             }
         }
+        Ok(())
     }
 
     /// Writes `bytes` to `path` so that `path` never names less than all of them, and is on disk before any
@@ -158,6 +190,19 @@ impl Content {
             return Err(error);
         }
         sync_directory(&self.directory)
+    }
+}
+
+/// The name of the file that keeps `sha256` for a file the user attached as `name`: the hash, then the extension of
+/// `name`, lowercased, where it is one of up to ten letters and digits, as T3 Code keeps an attachment's.
+fn file_name(sha256: &ContentHash, name: &str) -> String {
+    let extension = Path::new(name).extension().and_then(|extension| extension.to_str()).map(str::to_lowercase);
+    let extension = extension.filter(|extension| {
+        (1..=10).contains(&extension.len()) && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    });
+    match extension {
+        Some(extension) => format!("{sha256}.{extension}"),
+        None => sha256.to_string(),
     }
 }
 

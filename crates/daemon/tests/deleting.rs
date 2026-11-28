@@ -4,7 +4,8 @@ mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
 use nullcode_protocol::{
-    Attachment, ClientMessage, DaemonMessage, ItemKind, SendId, Thread, ThreadEvent, ThreadId, ThreadSummary,
+    Attachment, Bytes, ClientMessage, DaemonMessage, ItemKind, SendId, Thread, ThreadEvent, ThreadId, ThreadSummary,
+    Upload,
 };
 use nullcoded::{Agent, Agents, Start, TestAgent, Turn, TurnFuture};
 use std::path::PathBuf;
@@ -29,6 +30,24 @@ impl Agent for Attaching {
     }
 }
 
+/// An agent whose every turn replies with what it read at each path it was pointed to for the files attached.
+struct Reading;
+
+impl Agent for Reading {
+    fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        Box::pin(async move {
+            let mut read = Vec::new();
+            for file in turn.attachments() {
+                let bytes = std::fs::read(&file.path).unwrap_or_default();
+                read.push(format!("{} {} {}", file.name, file.path.display(), bytes == image()));
+            }
+            let item = turn.start_item(ItemKind::AssistantText, &read.join("\n"));
+            turn.complete(item);
+            Ok(())
+        })
+    }
+}
+
 /// An agent whose turn starts a tool call and never ends.
 struct Running;
 
@@ -46,6 +65,7 @@ fn agents() -> Agents {
         .register("test", |_, _| Box::new(TestAgent::new(Duration::ZERO)))
         .register("attaching", |_, _| Box::new(Attaching))
         .register("running", |_, _| Box::new(Running))
+        .register("reading", |_, _| Box::new(Reading))
 }
 
 fn thread_file(path: &SocketPath, thread: ThreadId) -> PathBuf {
@@ -105,6 +125,7 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
                 text: "Run it".to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: None,
+                attachments: Vec::new(),
             })
             .await;
         let call = |message: &DaemonMessage| {
@@ -137,6 +158,7 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
                     text: "After".to_owned(),
                     send_id: SendId::new().unwrap(),
                     selection: None,
+                    attachments: Vec::new(),
                 })
                 .await;
             client.send(ClientMessage::Interrupt { thread: running.id, turn: running.running_turn.unwrap() }).await;
@@ -241,6 +263,44 @@ fn an_image_two_conversations_show_stays_until_both_are_deleted() {
         assert_eq!(shown, image, "restarted: {restarted}");
         assert_eq!(content_files(&path), Vec::<String>::new(), "restarted: {restarted}: the image outlived both");
     }
+}
+
+/// A file the user attaches to a message is kept where the agent is pointed to it, under its name's extension so that
+/// the agent reads it as the kind of file it is, shows with the message, and goes with its conversation.
+#[test]
+fn a_file_the_user_attached_is_where_the_agent_is_pointed_and_goes_with_its_conversation() {
+    let path = SocketPath::new();
+    let run = Run::start(&path, agents());
+    let (thread, kept) = run.block_on(async {
+        let (mut client, mut thread) = Client::with_thread(&path.0, "reading", &temp_folder()).await;
+        let shot = Upload {
+            name: "Shot.PNG".to_owned(),
+            media_type: "image/png".to_owned(),
+            bytes: Bytes(image()),
+            pasted: false,
+        };
+        let (text, send_id) = ("Look".to_owned(), SendId::new().unwrap());
+        client
+            .send(ClientMessage::Send { thread: thread.id, text, send_id, selection: None, attachments: vec![shot] })
+            .await;
+        for event in client.events_until_turn_completes(thread.id).await {
+            thread.apply(&event);
+        }
+        let kept = content_files(&path);
+        let answer = delete(&mut client, thread.id).await;
+        assert_eq!(answer.last(), Some(&DaemonMessage::Deleted { thread: thread.id, not_removed: None }));
+        (thread, kept)
+    });
+    run.stop();
+
+    let [Attachment::File { name, sha256, size, .. }] = &thread.items[0].attachments[..] else {
+        panic!("the message shows no file attached: {:?}", thread.items[0]);
+    };
+    assert_eq!((name.as_str(), *size), ("Shot.PNG", image().len() as u64));
+    assert_eq!(kept, [format!("{sha256}.png")]);
+    let at = path.state().join("content").join(&kept[0]);
+    assert_eq!(thread.items[1].text, format!("Shot.PNG {} true", at.display()), "the agent was pointed elsewhere");
+    assert_eq!(content_files(&path), Vec::<String>::new(), "the file outlived its conversation");
 }
 
 /// A daemon that stopped after a thread's file was removed, before the content only that thread referred to was,
