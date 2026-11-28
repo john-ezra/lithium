@@ -73,7 +73,8 @@ impl Content {
     /// The error says why they were not kept, as for a thread deleted. Blocks on the disk.
     pub(super) fn keep(&self, thread: ThreadId, media_type: &str, bytes: Vec<u8>) -> io::Result<Attachment> {
         let media_type = media_type.to_owned();
-        let is_text = media_type.starts_with("text/");
+        // A tool's input, kept as the JSON it was given in, reads as text does.
+        let is_text = media_type.starts_with("text/") || media_type == "application/json";
         let bytes = match String::from_utf8(bytes) {
             Ok(text) if is_text && text.len() <= INLINE_LIMIT => return Ok(Attachment::Inline { media_type, text }),
             Ok(text) => text.into_bytes(),

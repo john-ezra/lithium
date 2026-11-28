@@ -33,8 +33,8 @@ mod thread;
 mod tools;
 
 pub use agent::{
-    Agent, Commander, CommandsFuture, Constructor, EndedFuture, FromUser, ListFuture, Lister, OpenItem, Start, Turn,
-    TurnFailed, TurnFuture, WakeFuture,
+    Agent, Commander, CommandsFuture, Constructor, EndedFuture, FromUser, Given, ListFuture, Lister, OpenItem, Start,
+    Turn, TurnFailed, TurnFuture, WakeFuture,
 };
 pub use antigravity::{Antigravity, AntigravityAgent};
 pub use child::Adapter;

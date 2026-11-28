@@ -1,8 +1,8 @@
 use nullcode_protocol::{
     Answer, Attachment, Bytes, Change, ChangedFile, Choice, ClientMessage, Command, CommandList, ContentHash, Contents,
     Cut, DaemonMessage, DelegatedFrom, Delivery, Diff, FileDiff, FileEntry, GitAct, GitAction, GitDone, GitStatus,
-    Head, Heard, Hello, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, Model, ModelList, ModelOption, Models,
-    NewWorktree, OptionValue, Options, Question, Questions, Remembered, Removable, Reply, Request, RuntimeMode,
+    Head, Heard, Hello, Input, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, Model, ModelList, ModelOption,
+    Models, NewWorktree, OptionValue, Options, Question, Questions, Remembered, Removable, Reply, Request, RuntimeMode,
     Selection, SendId, Setting, Settings, Since, Skill, Takes, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId,
     TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Uncommitted, Used, WaitingMessage, Window,
     decode, encode,
@@ -112,6 +112,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             kind,
             text: text.clone(),
             attachments: if id == 3 { attachments.clone() } else { Vec::new() },
+            input: (kind == ItemKind::ToolCall).then(|| Input::Command { command: attachments[0].clone() }),
             state: [ItemState::Open, ItemState::Complete, ItemState::Failed][id as usize % 3],
             request: (kind == ItemKind::PermissionRequest).then(|| Request {
                 call: Some(ItemId(3)),
@@ -343,6 +344,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::AttachmentAdded { item, attachment: attachments[0].clone() },
         ThreadEvent::AttachmentAdded { item, attachment: attachments[1].clone() },
         ThreadEvent::AttachmentAdded { item, attachment: attachments[2].clone() },
+        ThreadEvent::InputGiven { item, input: Input::Command { command: attachments[0].clone() } },
+        ThreadEvent::InputGiven { item, input: Input::Edit { paths: vec![text.clone(), "/b".to_owned()] } },
+        ThreadEvent::InputGiven { item, input: Input::Tool { input: attachments[1].clone() } },
         ThreadEvent::ItemCompleted { item },
         ThreadEvent::ItemFailed { item },
         ThreadEvent::Asked {

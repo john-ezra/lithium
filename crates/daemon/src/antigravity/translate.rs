@@ -6,6 +6,7 @@
 //! version Null Code was built with would fail to read whole. So they are read here with types of this module's own,
 //! which read only what Null Code uses and pass over the rest, a part at a time.
 
+use crate::agent::Given;
 use nullcode_protocol::{ItemKind, Model, RuntimeMode, Selection, Setting, Settings};
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -28,6 +29,11 @@ pub(crate) enum Step {
     Append {
         key: Key,
         text: String,
+    },
+    /// What the tool call `key` was asked to do, whole, in place of what was said of it before.
+    Input {
+        key: Key,
+        given: Given,
     },
     Complete {
         key: Key,
@@ -85,9 +91,13 @@ pub(crate) struct Translator {
 
 struct Call {
     key: Key,
-    /// The call's title and input as Antigravity last gave them.
+    /// The call's title, input, kind, and the paths it is about, as Antigravity last gave them.
     title: String,
     input: Option<Input>,
+    kind: Option<String>,
+    paths: Vec<String>,
+    /// What the call was last said to have been asked to do.
+    given: Option<Given>,
     /// What the call has returned so far, which each update that carries content replaces.
     content: Vec<(String, Vec<u8>)>,
     ended: bool,
@@ -210,7 +220,16 @@ impl Translator {
             let key = self.key();
             let text = title.clone().unwrap_or_else(|| UNTITLED.to_owned());
             steps.push(Step::Start { key, kind: ItemKind::ToolCall, text: text.clone() });
-            let call = Call { key, title: text, input: None, content: Vec::new(), ended: false };
+            let call = Call {
+                key,
+                title: text,
+                input: None,
+                kind: None,
+                paths: Vec::new(),
+                given: None,
+                content: Vec::new(),
+                ended: false,
+            };
             self.calls.insert(update.id.clone(), call);
         }
         let call = self.calls.get_mut(&update.id).expect("the call was just started if it was not already");
@@ -219,6 +238,18 @@ impl Translator {
         }
         if let Some(input) = update.raw_input {
             call.input = Some(input);
+        }
+        if let Some(kind) = update.kind {
+            call.kind = Some(kind);
+        }
+        if let Some(locations) = update.locations {
+            call.paths = locations.0.into_iter().filter_map(expected).map(|location| location.path).collect();
+        }
+        if let Some(given) = call.given()
+            && call.given.as_ref() != Some(&given)
+        {
+            call.given = Some(given.clone());
+            steps.push(Step::Input { key: call.key, given });
         }
         if call.ended {
             return;
@@ -261,7 +292,7 @@ impl Translator {
         };
         let (allow_once, allow_always, reject_once) =
             (option("allow_once"), option("allow_always"), option("reject_once"));
-        let detail = input.map_or_else(|| UNSAID.to_owned(), |input| input.0);
+        let detail = input.map_or_else(|| UNSAID.to_owned(), |input| input.shown);
         let naming = serde_json::from_str::<Naming>(params_text);
         let (kind, ours) = (params.tool_call.kind, naming.is_ok_and(|naming| naming.tool_call.ours()));
         Ok(Asked { text, detail, call: call.map(|call| call.key), kind, ours, allow_once, allow_always, reject_once })
@@ -289,6 +320,25 @@ impl Translator {
             steps.push(Step::Complete { key });
         }
         steps
+    }
+}
+
+impl Call {
+    /// What the call was asked to do, in the form T3 Code keeps for each kind of call: the command line a command runs,
+    /// as its input names it, the paths an edit, a removal, or a move is about, and else the input as Antigravity
+    /// gave it; or nothing, while Antigravity has said none of these.
+    fn given(&self) -> Option<Given> {
+        let command = self.input.as_ref().and_then(|input| {
+            ["CommandLine", "command_line", "commandLine", "command"].iter().find_map(|wanted| {
+                let (_, text) = input.texts.iter().find(|(name, _)| name == wanted)?;
+                Some(text.clone()).filter(|text| !text.trim().is_empty())
+            })
+        });
+        match (self.kind.as_deref(), command) {
+            (Some("execute") | None, Some(command)) => Some(Given::Command(command)),
+            (Some("edit" | "delete" | "move"), _) if !self.paths.is_empty() => Some(Given::Edit(self.paths.clone())),
+            _ => self.input.as_ref().map(|input| Given::Tool(input.json.clone())),
+        }
     }
 }
 
@@ -668,9 +718,19 @@ struct CallUpdate {
     status: Option<Status>,
     #[serde(default, deserialize_with = "lenient")]
     raw_input: Option<Input>,
+    #[serde(default, deserialize_with = "lenient")]
+    kind: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    locations: Option<Each<Location>>,
     /// Read apart from the rest, so that content of a shape the types do not expect costs only itself.
     #[serde(default)]
     content: Option<Maybe<Each<ToolContent>>>,
+}
+
+/// A file a tool call is about.
+#[derive(Deserialize)]
+struct Location {
+    path: String,
 }
 
 #[derive(Deserialize)]
@@ -815,19 +875,39 @@ fn lenient<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> R
     })
 }
 
-/// A tool's input as it is shown, which is never blank: an object's fields each on a line of its own, in the order
-/// Antigravity wrote them, as its name and its text, or its JSON if it is not text; a string as itself; and any other
-/// value as its JSON. An input that would show nothing, as `{}`, `""`, or `null`, is no input, and fails to read.
+/// A tool's input, which is never blank: an input that would show nothing, as `{}`, `""`, or `null`, is no input, and
+/// fails to read.
 #[derive(Clone)]
-struct Input(String);
+struct Input {
+    /// As it is shown: an object's fields each on a line of its own, in the order Antigravity wrote them, as its name
+    /// and its text, or its JSON if it is not text; a string as itself; and any other value as its JSON.
+    shown: String,
+    /// As the JSON Antigravity gave, an object's fields in the order it wrote them.
+    json: String,
+    /// The fields of an object that are text, by name.
+    texts: Vec<(String, String)>,
+}
 
 impl<'de> Deserialize<'de> for Input {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Shown;
 
         impl Shown {
-            fn shown<E: serde::de::Error>(text: String) -> Result<Input, E> {
-                if text.trim().is_empty() { Err(E::custom("an input that shows nothing")) } else { Ok(Input(text)) }
+            fn shown<E: serde::de::Error>(
+                shown: String,
+                json: String,
+                texts: Vec<(String, String)>,
+            ) -> Result<Input, E> {
+                if shown.trim().is_empty() {
+                    Err(E::custom("an input that shows nothing"))
+                } else {
+                    Ok(Input { shown, json, texts })
+                }
+            }
+
+            fn value<E: serde::de::Error>(value: serde_json::Value) -> Result<Input, E> {
+                let json = value.to_string();
+                Self::shown(json.clone(), json, Vec::new())
             }
         }
 
@@ -839,14 +919,19 @@ impl<'de> Deserialize<'de> for Input {
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Input, A::Error> {
-                let mut lines = Vec::new();
+                let (mut lines, mut json, mut texts) = (Vec::new(), Vec::new(), Vec::new());
                 while let Some((name, value)) = fields.next_entry::<String, serde_json::Value>()? {
+                    json.push(format!("{}:{value}", serde_json::Value::from(name.as_str())));
                     lines.push(match value {
-                        serde_json::Value::String(text) => format!("{name}: {text}"),
+                        serde_json::Value::String(text) => {
+                            let line = format!("{name}: {text}");
+                            texts.push((name, text));
+                            line
+                        }
                         value => format!("{name}: {value}"),
                     });
                 }
-                Self::shown(lines.join("\n"))
+                Self::shown(lines.join("\n"), format!("{{{}}}", json.join(",")), texts)
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Input, A::Error> {
@@ -854,27 +939,27 @@ impl<'de> Deserialize<'de> for Input {
                 while let Some(item) = items.next_element()? {
                     read.push(item);
                 }
-                Self::shown(serde_json::Value::Array(read).to_string())
+                Self::value(serde_json::Value::Array(read))
             }
 
             fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Input, E> {
-                Self::shown(text.to_owned())
+                Self::shown(text.to_owned(), serde_json::Value::from(text).to_string(), Vec::new())
             }
 
             fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Input, E> {
-                Self::shown(value.to_string())
+                Self::value(value.into())
             }
 
             fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Input, E> {
-                Self::shown(value.to_string())
+                Self::value(value.into())
             }
 
             fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Input, E> {
-                Self::shown(value.to_string())
+                Self::value(value.into())
             }
 
             fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Input, E> {
-                Self::shown(serde_json::Value::from(value).to_string())
+                Self::value(value.into())
             }
         }
 
@@ -942,6 +1027,41 @@ mod tests {
 
     fn update(update: Value) -> Box<RawValue> {
         raw(&json!({"sessionId": "s", "update": update}))
+    }
+
+    /// A call is given what it was asked to do as T3 Code keeps it, once for each time that changes: a command its
+    /// command line, an edit the files it is about, and any other call its input as Antigravity wrote it.
+    #[test]
+    fn a_call_is_given_its_command_its_files_or_its_input_as_written_each_time_that_changes() {
+        let mut translator = Translator::new("s");
+        let mut read = |update: &str| {
+            let line = format!(r#"{{"sessionId":"s","update":{update}}}"#);
+            let steps = translator.update(Some(&RawValue::from_string(line).unwrap()));
+            steps.into_iter().filter(|step| matches!(step, Step::Input { .. })).collect::<Vec<_>>()
+        };
+        let run = r#"{"sessionUpdate":"tool_call","toolCallId":"r","kind":"execute","title":"touch a",
+            "rawInput":{"CommandLine":"touch a","WaitMsBeforeAsync":5000}}"#;
+        let ran = r#"{"sessionUpdate":"tool_call_update","toolCallId":"r","status":"completed",
+            "rawInput":{"CommandLine":"touch a","WaitMsBeforeAsync":5000}}"#;
+        let edit = r#"{"sessionUpdate":"tool_call","toolCallId":"e","kind":"edit","title":"Edit a",
+            "locations":[{"path":"/work/a.txt","line":3}],"rawInput":{"TargetFile":"/work/a.txt"}}"#;
+        let other = r#"{"sessionUpdate":"tool_call","toolCallId":"o","kind":"other","title":"Run schedule",
+            "rawInput":{"Prompt":"tick","DurationSeconds":30}}"#;
+        let changed = r#"{"sessionUpdate":"tool_call_update","toolCallId":"o","rawInput":{"Prompt":"tock"}}"#;
+
+        let given = [run, ran, edit, other, changed].map(|update| read(&update.replace('\n', "")));
+
+        let input = |key, given| vec![Step::Input { key: Key(key), given }];
+        assert_eq!(
+            given,
+            [
+                input(1, Given::Command("touch a".to_owned())),
+                vec![],
+                input(2, Given::Edit(vec!["/work/a.txt".to_owned()])),
+                input(3, Given::Tool(r#"{"Prompt":"tick","DurationSeconds":30}"#.to_owned())),
+                input(3, Given::Tool(r#"{"Prompt":"tock"}"#.to_owned())),
+            ]
+        );
     }
 
     fn read_all(updates: &[Value]) -> Vec<Step> {

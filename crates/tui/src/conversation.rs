@@ -4,9 +4,9 @@
 //! nothing of other threads, and says what the user's keys asked of the daemon rather than send it.
 
 use crate::fit::{broken, columns, cut_end, least, one_line, printable, wrapped, wrapped_within};
-use crate::page;
+use crate::{input, page};
 use nullcode_protocol::{
-    Answer, Attachment, ClientMessage, ContentHash, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
+    Answer, Attachment, ClientMessage, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
     TaskStatus, Thread, ThreadEvent, ThreadId,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
@@ -249,6 +249,7 @@ impl Conversation {
             marked: self.marked,
             opened: &self.opened,
             contents: &self.contents,
+            folder: &thread.folder,
             theme: &self.theme,
         };
         let mut open: HashMap<ItemId, &Item> = HashMap::new();
@@ -497,6 +498,7 @@ impl Conversation {
                     marked: self.marked,
                     opened: &self.opened,
                     contents: &self.contents,
+                    folder: &thread.folder,
                     theme,
                 };
                 draw_rows(body, app, item, open_request_about(thread, id), &drawing);
@@ -842,8 +844,8 @@ impl Conversation {
         }
     }
 
-    /// Opens the call `call`, asking the daemon for the whole of each text it keeps of what came of it and that has
-    /// not been read, or closes it.
+    /// Opens the call `call`, asking the daemon for the whole of each text it keeps of what the call was given and
+    /// of what came of it, and that has not been read, or closes it.
     fn open_or_close(&mut self, app: &App, call: ItemId) -> Key {
         let mut asks = Vec::new();
         if self.opened.remove(&call) {
@@ -851,8 +853,10 @@ impl Conversation {
             return Key::Taken;
         }
         self.opened.insert(call);
-        let attachments = item(&self.thread, call).map(|item| item.attachments.as_slice()).unwrap_or_default();
-        for attachment in attachments {
+        let held = item(&self.thread, call);
+        let given = held.and_then(|held| held.input.as_ref()).and_then(Input::attachment);
+        let attachments = held.map(|held| held.attachments.as_slice()).unwrap_or_default();
+        for attachment in given.into_iter().chain(attachments) {
             let Attachment::Stored { sha256, preview: Some(_), .. } = attachment else { continue };
             if matches!(self.contents.get(sha256), Some(Fetched::Reading | Fetched::Read(_))) {
                 continue;
@@ -879,8 +883,10 @@ impl Conversation {
             Err(reason) => Fetched::Failed(reason.to_owned()),
         };
         let holds = |item: &Item| {
-            item.attachments
-                .iter()
+            let given = item.input.as_ref().and_then(Input::attachment);
+            given
+                .into_iter()
+                .chain(&item.attachments)
                 .any(|attachment| matches!(attachment, Attachment::Stored { sha256: kept, .. } if *kept == sha256))
         };
         let calls: Vec<ItemId> =
@@ -989,14 +995,15 @@ impl Conversation {
 }
 
 /// What drawing the rows of a call, a request, or questions takes besides the item: the columns they have, what asks
-/// if anything does, the call marked while the user chooses among them, the calls opened, and the content read for
-/// those.
+/// if anything does, the call marked while the user chooses among them, the calls opened, the content read for
+/// those, and the thread's folder, which an edit's files are named from.
 struct Drawing<'a> {
     room: usize,
     asking: Option<ItemId>,
     marked: Option<ItemId>,
     opened: &'a HashSet<ItemId>,
     contents: &'a HashMap<ContentHash, Fetched>,
+    folder: &'a str,
     theme: &'a Theme,
 }
 
@@ -1016,7 +1023,7 @@ fn draw_rows(body: &Body, app: &App, item: &Item, open: Option<&Item>, drawing: 
                 let output = if item.state == ItemState::Failed { theme.error } else { theme.muted };
                 if drawing.opened.contains(&item.id) {
                     lines.show_whole(app, room, mark.fg(color), &item.text);
-                    lines.unfold(app, room, &item.attachments, drawing.contents, output);
+                    lines.unfold(app, room, item, drawing, output);
                 } else {
                     lines.show(app, room, mark.fg(color), &item.text, "", false);
                     lines.glance(app, room, &item.attachments, output);
@@ -1462,39 +1469,51 @@ impl Lines {
         self.line.set_text(vec![mark, format!(" {rest}").into()]);
     }
 
-    /// Shows under the line, in rows of `room` columns, all of each of `attachments`, from the tool, in `color`: a text
-    /// whole, broken where its rows end, and one the daemon keeps once `contents` holds it read, and until then its
-    /// preview, or why it cannot be read; and what else the daemon keeps as what it is and how large. With nothing
-    /// from the tool, it says so.
-    fn unfold(
-        &self,
-        app: &App,
-        room: usize,
-        attachments: &[Attachment],
-        contents: &HashMap<ContentHash, Fetched>,
-        color: Color,
-    ) {
+    /// Shows under the line, in rows of `room` columns, what the call `item` was given, as [`input::lines`] lays it
+    /// out, and under that all of each of its attachments, from the tool, in `color`: a text whole, broken where its
+    /// rows end, and one the daemon keeps once `drawing` holds it read, and until then its preview, or why it cannot
+    /// be read; and what else the daemon keeps as what it is and how large. With nothing from the tool, it says so.
+    fn unfold(&self, app: &App, room: usize, item: &Item, drawing: &Drawing, color: Color) {
         let room = room.saturating_sub(GLANCE_INDENT.into());
-        let mut rows: Vec<String> = Vec::new();
-        let mut text = |text: &str| rows.extend(printable(text).lines().flat_map(|line| broken(app, line, room)));
-        for attachment in attachments {
-            match attachment {
-                Attachment::Inline { text: whole, .. } => text(whole),
-                Attachment::Stored { sha256, preview: Some(preview), media_type, size } => match contents.get(sha256) {
-                    Some(Fetched::Read(whole)) => text(whole),
-                    Some(Fetched::Reading) => text("Loading output…"),
-                    Some(Fetched::Failed(reason)) => text(&format!("Couldn't load output: {reason}")),
-                    None => text(&format!("{preview}\n… {media_type} · {}", size_in_words(*size))),
-                },
-                Attachment::Stored { media_type, size, preview: None, .. } => {
-                    text(&format!("{media_type} · {}", size_in_words(*size)));
+        let (mut rows, mut spans): (Vec<String>, Vec<Span<'static>>) = (Vec::new(), Vec::new());
+        let held = |what: &str, attachment: &Attachment| match attachment {
+            Attachment::Inline { text, .. } => Ok(text.clone()),
+            Attachment::Stored { sha256, preview: Some(preview), media_type, size } => {
+                match drawing.contents.get(sha256) {
+                    Some(Fetched::Read(whole)) => Ok(whole.clone()),
+                    Some(Fetched::Reading) => Err(format!("Loading {what}…")),
+                    Some(Fetched::Failed(reason)) => Err(format!("Couldn't load {what}: {reason}")),
+                    None => Err(format!("{preview}\n… {media_type} · {}", size_in_words(*size))),
                 }
             }
+            Attachment::Stored { media_type, size, preview: None, .. } => {
+                Err(format!("{media_type} · {}", size_in_words(*size)))
+            }
+        };
+        let given =
+            item.input.as_ref().map(|given| input::lines(given, drawing.folder, |held_in| held("input", held_in)));
+        for input::Line { muted, rest } in given.into_iter().flatten() {
+            let (muted, rest) = (printable(&muted), printable(&rest));
+            for (row, broken) in broken(app, &format!("{muted}{rest}"), room).into_iter().enumerate() {
+                let shown_muted = if row == 0 { broken.get(..muted.len().min(broken.len())).unwrap_or("") } else { "" };
+                let (muted_part, rest_part) = broken.split_at(shown_muted.len());
+                spans.push(format!("{}{muted_part}", if spans.is_empty() { "" } else { "\n" }).fg(drawing.theme.muted));
+                spans.push(rest_part.to_owned().into());
+            }
         }
-        if attachments.is_empty() {
+        let mut text = |text: &str| rows.extend(printable(text).lines().flat_map(|line| broken(app, line, room)));
+        for attachment in &item.attachments {
+            match held("output", attachment) {
+                Ok(whole) => text(&whole),
+                Err(instead) => text(&instead),
+            }
+        }
+        if item.attachments.is_empty() {
             text("No output.");
         }
-        self.under.set_text(rows.join("\n").fg(color));
+        let gap = if spans.is_empty() { "" } else { "\n" };
+        spans.push(format!("{gap}{}", rows.join("\n")).fg(color));
+        self.under.set_text(spans);
         self.under.visible(true);
     }
 
@@ -1648,6 +1667,7 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
     match event {
         ThreadEvent::TextAppended { item, .. }
         | ThreadEvent::AttachmentAdded { item, .. }
+        | ThreadEvent::InputGiven { item, .. }
         | ThreadEvent::ItemCompleted { item }
         | ThreadEvent::ItemFailed { item }
         | ThreadEvent::Answered { item, .. }
@@ -2805,16 +2825,21 @@ mod tests {
     /// A tool call chosen by its keys opens to what ran, whole, and all that came of it, what the daemon keeps read
     /// from it, and closes again to its glance; choosing ends without the key that ends it doing anything else.
     #[test]
-    fn a_call_chosen_by_its_keys_opens_to_all_its_output_read_from_the_daemon_and_closes_again() {
+    fn a_call_chosen_by_its_keys_opens_to_all_its_input_and_output_read_from_the_daemon_and_closes_again() {
         let (app, sent) = screen_of_height(40);
+        let given = |item: u64, input: Input| event(ThreadEvent::InputGiven { item: ItemId(item), input });
+        let command = Input::Command { command: inline("cargo test\n  --locked") };
+        let read_input = Input::Tool { input: inline(r#"{"offset":5,"file_path":"/home/someone/project/long.txt"}"#) };
         let output: Vec<String> = (1..=6).map(|n| format!("line {n}")).collect();
         let kept = stored("text/plain", 12_000, Some("first\nsecond"));
         let Attachment::Stored { sha256, .. } = kept else { unreachable!("stored") };
         for message in [
             started(2, ItemKind::ToolCall, "Bash cargo test"),
+            given(2, command),
             attached(2, inline(&output.join("\n"))),
             event(ThreadEvent::ItemCompleted { item: ItemId(2) }),
             started(3, ItemKind::ToolCall, "Read /home/someone/project/long.txt"),
+            given(3, read_input),
             attached(3, kept),
             event(ThreadEvent::ItemCompleted { item: ItemId(3) }),
         ] {
@@ -2837,13 +2862,15 @@ mod tests {
         app.press("escape");
         let closed = app.render().text();
 
-        let shown = ["✓ Bash cargo test", "  line 5", "  line 6", "✓ Read"];
+        let shown = ["✓ Bash cargo test", "  cargo test", "    --locked", "  line 5", "  line 6", "✓ Read"];
         assert!(in_order(&opened, &shown) && !opened.contains("more lines"), "not opened whole:\n{opened}");
+        let read_whole = ["✓ Read", "  offset 5", "  file_path /home/someone/project/long.txt", "  row 1", "  row 10"];
         assert_eq!(asked, Some(ClientMessage::Content { sha256 }));
         assert!(reading.contains("  Loading output…"), "not shown as read:\n{reading}");
-        assert!(in_order(&read, &["✓ Read", "  row 1", "  row 10"]) && !read.contains("first"), "not read:\n{read}");
+        assert!(in_order(&read, &read_whole) && !read.contains("first"), "not read:\n{read}");
         assert!(in_order(&closed, &["  first", "  … text/plain · 12.0 kB"]), "not closed:\n{closed}");
         assert!(!closed.contains("row 1") && in_order(&closed, &["line 6", "✓ Read"]), "not closed:\n{closed}");
+        assert!(!closed.contains("offset"), "input shown closed:\n{closed}");
         assert_eq!(sent.borrow().len(), 1, "a key that chose asked for more: {:?}", sent.borrow());
     }
 
