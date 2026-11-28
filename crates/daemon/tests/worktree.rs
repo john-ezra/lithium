@@ -680,8 +680,8 @@ async fn a_worktree_git_cannot_get_what_it_needs_for_is_refused_in_gits_words_an
 }
 
 /// Making a worktree is a checkout, which runs what the repository sets up for one, as the user's own `git worktree
-/// add` does: its checkout hook and its filters, programs Git starts, which no limit keeps it from as one keeps a
-/// diff's `git`. Git's fsmonitor, which only speeds up later commands, is neither asked nor started.
+/// add` does: its checkout hook and its filters, programs Git starts. Git's fsmonitor, which only speeds up later
+/// commands, is neither asked nor started.
 #[tokio::test(flavor = "multi_thread")]
 async fn making_a_worktree_runs_the_repositorys_checkout_hook_and_filters_but_no_fsmonitor() {
     let path = SocketPath::new();

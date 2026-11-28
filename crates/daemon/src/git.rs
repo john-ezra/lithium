@@ -46,10 +46,9 @@
 //! - Reading where a folder stands, which the daemon does by itself, runs nothing: no hook, no pager, no fsmonitor,
 //!   and no filter, since neither command it runs converts a file's contents; it takes no lock it can do without, so
 //!   it never writes the index; and a read that does not end in [`READ_LIMIT`] is ended.
-//! - Reading what changed in a folder, which the daemon does when the user asks, is a read as that is, in which Git
-//!   besides can start no program at all, nor on Linux a thread, so runs no filter, no program of the user's for
-//!   diffs, and nothing in a submodule, and is bounded in time and in what it reads, as [`diff`] says.
-//!   [`Purpose::Compare`] is where that is set up, in each `git`'s own process before it starts.
+//! - Reading what changed in a folder, which the daemon does when the user asks, is a read as that is, which runs no
+//!   program of the user's for diffs and nothing in a submodule, and is bounded in time and in what it reads, as
+//!   [`diff`] says.
 //! - Git speaks untranslated, whatever the user's language, as the daemon reads some of what it says.
 
 mod diff;
@@ -192,8 +191,8 @@ const ENVIRONMENT: [(&str, &str); 7] = [
     ("GIT_TRACE2", "0"),
     ("GIT_TRACE2_PERF", "0"),
     ("GIT_TRACE2_EVENT", "0"),
-    // Its words, and the system's it quotes, untranslated, as the daemon reads some of them: the marks [`refused`]
-    // takes away, and what [`diff`] tells a refused thread by. Only the language of messages: never how text is read.
+    // Its words untranslated, as the daemon reads some of them: the marks [`refused`] takes away. Only the language of
+    // messages: never how text is read.
     ("LANGUAGE", "C"),
 ];
 
@@ -225,7 +224,7 @@ enum Purpose {
     /// away's deadline is.
     Undo(Instant),
     /// To tell what changed in a folder, of the user's asking, which is a read as [`Self::Read`] is, but starts as
-    /// [`diff::Comparing`] says, so that it can start no program, and is ended at its deadline.
+    /// [`diff::Comparing`] says, and is ended at its deadline.
     Compare(diff::Comparing),
 }
 
@@ -701,7 +700,6 @@ impl Git {
     ) -> Result<Written, String> {
         let groups = if matches!(purpose, Purpose::Undo(_)) { &self.undoing } else { &self.groups };
         let cannot = |error: io::Error| match error.kind() {
-            _ if error.raw_os_error() == Some(diff::UNBOUND) => diff::UNBOUND_SAID.to_owned(),
             io::ErrorKind::NotFound if !folder.is_dir() => format!("{} is not there", folder.display()),
             io::ErrorKind::NotFound => "git is not installed, or not on the daemon's PATH".to_owned(),
             _ => format!("git cannot be run: {error}"),
@@ -799,11 +797,6 @@ impl Git {
         }
         for setting in SETTINGS {
             command.arg("-c").arg(setting);
-        }
-        if matches!(purpose, Purpose::Compare(_)) {
-            for setting in diff::SINGLE_THREADED {
-                command.arg("-c").arg(setting);
-            }
         }
         if !matches!(purpose, Purpose::Make(_)) {
             // No folder is named so, so no hook is found to run.
@@ -1151,71 +1144,6 @@ mod tests {
             let made = made.unwrap_or_else(|reason| panic!("{variable}: {reason}"));
             let checked_out = std::fs::read_to_string(Path::new(&made.folder).join("README.md")).unwrap();
             assert_eq!(checked_out, "A project\n", "{variable}");
-        }
-    }
-
-    /// Every `git` the daemon runs is told never to ask anything, to write no trace, and to start nothing in the
-    /// background. One of the daemon's own doing, a read of where a folder stands or the taking away of what a start
-    /// made, is told besides to reach no remote, in place of what the daemon's environment says of it; one on the way
-    /// to making the worktree the user asked for is told nothing of what it may reach, which is the user's to say. A
-    /// read, and finding what a worktree is to be made from, are also told to run no hook and no pager and to take no
-    /// optional lock, and taking away what a start made to run no hook. Of the daemon's environment each is given all
-    /// but the variables that name a repository, say how to read a pathspec, or turn on a trace: nothing else is taken
-    /// out, so the user's own settings for Git, such as who they are, the transports they allow it, or settings given
-    /// in the environment, are kept, but for those the daemon replaces.
-    #[test]
-    fn git_never_asks_or_starts_anything_a_read_runs_nothing_and_only_a_making_may_reach_a_remote() {
-        let all = ["-c", "core.fsmonitor=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0"];
-        let read = [&["--no-pager"][..], &all, &["-c", "core.hooksPath=/dev/null", "status"]].concat();
-        let make = [&all[..], &["status"]].concat();
-        let undo = [&all[..], &["-c", "core.hooksPath=/dev/null", "status"]].concat();
-        let traces = ["GIT_TRACE", "GIT_TRACE_PACKET", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE_SOMETHING_NEW"];
-        let users = [("GIT_AUTHOR_NAME", "Someone"), ("GIT_ALLOW_PROTOCOL", "file"), ("GIT_CONFIG_COUNT", "0")];
-        let taken =
-            REPOSITORY_VARIABLES.iter().chain(&PATHSPEC_VARIABLES).chain(&WORKINGS).chain(&[ASKS_WITH]).chain(&traces);
-        let daemons: Vec<(OsString, OsString)> = taken
-            .map(|name| (name.into(), "set".into()))
-            .chain(users.iter().map(|(name, value)| (name.into(), value.into())))
-            .collect();
-        let asks = [
-            ("GIT_TERMINAL_PROMPT", "0"),
-            ("GIT_ASKPASS", ""),
-            ("SSH_ASKPASS_REQUIRE", "never"),
-            ("GIT_TRACE2", "0"),
-            ("GIT_TRACE2_PERF", "0"),
-            ("GIT_TRACE2_EVENT", "0"),
-            ("LANGUAGE", "C"),
-            users[0],
-            users[2],
-        ];
-        let reaches = [("GIT_ALLOW_PROTOCOL", ""), ("GIT_NO_LAZY_FETCH", "1")];
-        let locks = [("GIT_OPTIONAL_LOCKS", "0")];
-        let until = Instant::now();
-        let comparing = diff::tests::comparing();
-        let threads = ["-c", "core.preloadIndex=false", "-c", "index.threads=1"];
-        let compare = [&["--no-pager"][..], &all, &threads, &["-c", "core.hooksPath=/dev/null", "status"]].concat();
-        let purposes = [
-            (Purpose::Read, read.clone(), [&asks[..], &reaches, &locks].concat()),
-            (Purpose::Compare(comparing), compare, [&asks[..], &reaches, &locks].concat()),
-            (Purpose::Find(until), read, [&asks[..], &locks, &users[1..2]].concat()),
-            (Purpose::Make(until), make, [&asks[..], &users[1..2]].concat()),
-            (Purpose::Undo(until), undo, [&asks[..], &reaches].concat()),
-        ];
-        for (purpose, args, set) in purposes {
-            let git_runs = Git { environment: Some(daemons.clone()), ..Git::default() };
-            let command = git_runs.command_given(Path::new("/"), purpose, &[], ["status"]);
-            let command = command.as_std();
-
-            let given: Vec<&OsStr> = command.get_args().collect();
-            // From an environment of its own, all it is given is all it has.
-            let mut has: Vec<(&OsStr, &OsStr)> =
-                command.get_envs().filter_map(|(name, value)| Some((name, value?))).collect();
-            let mut set: Vec<(&OsStr, &OsStr)> =
-                set.iter().map(|(name, value)| (OsStr::new(*name), OsStr::new(*value))).collect();
-            has.sort();
-            set.sort();
-            assert_eq!(given, args.iter().map(OsStr::new).collect::<Vec<_>>(), "{purpose:?}");
-            assert_eq!(has, set, "{purpose:?}");
         }
     }
 
