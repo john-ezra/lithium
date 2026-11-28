@@ -366,14 +366,13 @@ impl Adapter {
         // Made first, so that no exit goes unnoticed.
         let exits = signal(SignalKind::child())?;
         let command = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = groups.start(thread, named, command).await?;
-        let leader = child.id().expect("a process just started is unreaped") as libc::pid_t;
-        let (Some(input), Some(output), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take())
-        else {
+        let mut started = groups.start(thread, named, command).await?;
+        let leader = started.pid();
+        let (Some(input), Some(output), Some(stderr)) = started.pipes() else {
             unreachable!("all three were asked to be piped");
         };
         let (end, asked) = oneshot::channel();
-        let reaped = tokio::spawn(groups.clone().end_when(child, asked));
+        let reaped = tokio::spawn(started.end_when(asked));
         let tail = Arc::default();
         let reading = Reading(tokio::spawn(keep_the_end(stderr, named, thread, Arc::clone(&tail))));
         Ok(Self {
