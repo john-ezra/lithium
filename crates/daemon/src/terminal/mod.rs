@@ -152,7 +152,7 @@ impl Terminals {
             .stdin(Stdio::from(pty.terminal.try_clone()?))
             .stdout(Stdio::from(pty.terminal.try_clone()?))
             .stderr(Stdio::from(pty.terminal.try_clone()?));
-        let child = self.groups.start_terminal(thread, "a terminal's shell", &mut command)?;
+        let shell = self.groups.start_terminal(thread, "a terminal's shell", &mut command)?;
         // Only the shell holds the terminal now, and what it starts, so the terminal closes once they have all gone.
         drop(pty.terminal);
         let (ends, asked) = oneshot::channel::<()>();
@@ -171,9 +171,9 @@ impl Terminals {
             outlived: false,
         };
         let shared = Arc::new(Shared { id, state: Mutex::new(state), closed: Condvar::new() });
-        let (groups, ending) = (self.groups.clone(), shared.clone());
+        let ending = shared.clone();
         // How the shell exited is the user's to see, in the terminal, and no one else's.
-        tokio::spawn(async move { ending.close(!groups.session_ended_when(child, asked).await) });
+        tokio::spawn(async move { ending.close(!shell.session_ended_when(asked).await) });
         let relaying = shared.clone();
         let (returned, returns) = oneshot::channel::<()>();
         {
