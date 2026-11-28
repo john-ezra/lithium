@@ -49,7 +49,11 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     ];
     let replies = vec![Reply::Wrote(text.clone()), Reply::Chose(vec![0, 1])];
     let send_id = SendId::new().unwrap();
-    let settings = Settings { model: Setting::new(text.clone()), mode: Setting::new(text.clone()) };
+    let settings = Settings {
+        model: Setting::new(text.clone()),
+        mode: Setting::new(text.clone()),
+        runtime_mode: Some(RuntimeMode::AutoAcceptEdits),
+    };
     let window = |minutes, models| Window { minutes: NonZeroU32::new(minutes).unwrap(), models };
     let heard = |window, used: Option<u8>, resets| Heard {
         limit: Limit::new(window, used.map(|used| Used::try_from(used).unwrap()), resets).unwrap(),
@@ -541,8 +545,14 @@ fn a_limit_is_read_only_when_it_says_a_use_or_a_reset_and_only_by_a_window_of_nu
 fn a_blank_setting_is_read_as_one_not_said() {
     let read = |line: &str| decode::<Settings>(line).unwrap();
 
-    assert_eq!(read(r#"{"model":" \n\t","mode":"plan"}"#), Settings { model: None, mode: Setting::new("plan") });
-    assert_eq!(read(r#"{"model":"model one","mode":""}"#), Settings { model: Setting::new("model one"), mode: None });
+    assert_eq!(
+        read(r#"{"model":" \n\t","mode":"plan"}"#),
+        Settings { mode: Setting::new("plan"), ..Settings::default() }
+    );
+    assert_eq!(
+        read(r#"{"model":"model one","mode":""}"#),
+        Settings { model: Setting::new("model one"), ..Settings::default() }
+    );
 }
 
 #[test]

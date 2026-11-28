@@ -296,11 +296,13 @@ pub fn build(
                     screen.list_changed(app);
                 }
                 DaemonMessage::ProjectUnlisted { project } => {
+                    screen.project_gone(app, *project);
                     screen.list.remove_project(*project);
                     screen.list_changed(app);
                 }
                 DaemonMessage::Project { project } => screen.project_answered(app, project.clone()),
                 DaemonMessage::ProjectRemoved { project } => {
+                    screen.project_gone(app, *project);
                     match screen.opening.pop_front() {
                         Some(Opening::RemoveProject(asked)) if asked == *project => screen.list.removed(app, asked),
                         Some(Opening::RemoveProject(asked)) => screen.list.not_removed(asked),
@@ -353,11 +355,9 @@ pub fn build(
                 DaemonMessage::Deleted { thread, not_removed } => {
                     match screen.opening.pop_front() {
                         Some(Opening::Delete(asked)) if asked == *thread => {
-                            if let Some(started_by) = screen.list.summary(asked).and_then(|summary| summary.started_by)
-                            {
+                            if let Some(started_by) = screen.list.deleted(app, asked, not_removed.as_deref()) {
                                 screen.kept_drafts.forget(started_by);
                             }
-                            screen.list.deleted(app, asked, not_removed.as_deref());
                         }
                         Some(Opening::Delete(asked)) => screen.list.not_deleted(asked),
                         _ => {}
@@ -1076,6 +1076,13 @@ impl Screen {
             }
             Shown::New(_) => return false,
         };
+        // As T3 Code refuses words for a request while files are attached to them, which stay in the box.
+        let words = key.matches("enter") && !self.message.text().trim().is_empty();
+        if words && !self.attached.is_empty() && conversation.borrow().takes_words() {
+            self.note("Send approval feedback without attachments or added context.".to_owned());
+            self.refresh(app);
+            return true;
+        }
         let did = conversation.borrow_mut().key(app, key);
         let direction = match () {
             () if key.matches("up") => Some(Direction::Back),
@@ -1312,6 +1319,9 @@ impl Screen {
             (!self.kept.is_empty()).then_some("ctrl+r kept"),
             (reachable && !naming).then_some(if editing { "enter save" } else { "enter send" }),
             (reachable && editing).then_some("ctrl+x remove"),
+            // While a turn runs, the ways to send into it matter more than the help that gives way after them.
+            (queue && turn).then_some("ctrl+enter queue"),
+            (reachable && turn && (editing || waits)).then_some("ctrl+shift+enter send now"),
             (queue && waits).then_some("ctrl+q edit"),
             away.then_some("ctrl+end latest"),
             self.unattaches().then_some("backspace unattach"),
@@ -1328,8 +1338,6 @@ impl Screen {
             (!naming && !editing).then_some("ctrl+v image"),
             (!naming).then_some("shift+enter new line"),
             scrolls.then_some("pgup pgdn scroll"),
-            (reachable && turn && (editing || waits)).then_some("ctrl+shift+enter send now"),
-            (queue && turn).then_some("ctrl+enter queue"),
             self.shown_id().is_some().then_some("ctrl+f find"),
             self.disconnected.is_none().then_some("ctrl+k search"),
         ];
@@ -1407,7 +1415,17 @@ impl Screen {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
                 let (model, mode) = match self.selection() {
-                    Some(selection) => chosen(selection, thread.settings.model.as_deref()),
+                    Some(mut selection) => {
+                        // A message sent in the mode the thread runs in goes to the program's session as it is, which
+                        // the program may have moved into another mode by itself.
+                        let held = thread.selection.as_ref().map(|held| (held.mode, held.plan));
+                        if let Some(mode) = thread.settings.runtime_mode
+                            && held == Some((selection.mode, selection.plan))
+                        {
+                            (selection.mode, selection.plan) = (mode, false);
+                        }
+                        chosen(selection, thread.settings.model.as_deref())
+                    }
                     None => {
                         let (model, mode) = (thread.settings.model.as_deref(), thread.settings.mode.as_deref());
                         (shown(model).unwrap_or_default(), shown(mode).unwrap_or_default())
@@ -2328,10 +2346,28 @@ impl Screen {
                 None => {
                     let (_, agent, _) = self.here();
                     self.show_page(app, Shown::New(New::typing(agent, folder)));
+                    self.list.choose_project(id);
                 }
             }
         }
         self.list_changed(app);
+    }
+
+    /// Takes it that the project `id` is gone, before the list forgets it. A new thread shown in it gives way to where
+    /// T3 Code goes once the project of the draft shown is removed, its home: a new thread in the project first in the
+    /// list, or else, with none left, the list with no page behind it. The list stays, if it shows.
+    fn project_gone(&mut self, app: &App, id: ProjectId) {
+        let Shown::New(New { agent, folder, .. }) = &self.shown else { return };
+        if self.list.project_in(folder).is_none_or(|project| project.id != id) {
+            return;
+        }
+        let (agent, home) = (agent.clone(), self.list.home(id).map(|project| project.folder.clone()));
+        let listed = self.over == Some(Over::List);
+        self.show_page(app, Shown::New(New::typing(agent, home.clone().unwrap_or_default())));
+        self.nowhere = home.is_none();
+        if listed || self.nowhere {
+            self.show_list(app);
+        }
     }
 
     /// Says why the daemon would not open or start what the screen `asked` for, where the user waits for it: on the
@@ -2534,6 +2570,11 @@ impl Screen {
         if key.matches("ctrl+q") {
             let text = conversation.borrow_mut().edit_next(app, self.message.text());
             into_box(self, text);
+            true
+        } else if key.matches("enter") && editing {
+            // As T3 Code saves an edit of a waiting message before the box's words can answer a request.
+            let text = self.message.text();
+            self.send_typed(app, &text, false);
             true
         } else if key.matches("escape") && editing {
             self.end_edit(app, Edited::Cancelled);
@@ -4549,7 +4590,7 @@ mod tests {
     }
 
     fn claude_settings() -> Settings {
-        Settings { model: Setting::new("claude-fable-5-2"), mode: Setting::new("accept edits") }
+        Settings { model: Setting::new("claude-fable-5-2"), mode: Setting::new("accept edits"), runtime_mode: None }
     }
 
     const WEEK: u32 = 7 * 24 * 60;
@@ -4602,6 +4643,40 @@ mod tests {
         assert_eq!(shown, expected);
         let narrowest = session_rows(&thread, &[7]).remove(0);
         assert!(narrowest.starts_with('┃'), "a row with no room for the least of it: {narrowest:?}");
+    }
+
+    /// Where the program moves its session into another mode by itself, as Claude does on a request allowed for the
+    /// session, the row says the mode the next message would run in, which is the session's; one sent in another mode
+    /// opens another session, so the row says that mode once a message waits to run in it.
+    #[test]
+    fn the_row_says_the_mode_the_session_moved_itself_into_until_a_message_waits_in_another() {
+        let said = |words: &str, mode: RuntimeMode| Settings {
+            model: Setting::new("claude-fable-5-2"),
+            mode: Setting::new(words),
+            runtime_mode: Some(mode),
+        };
+        let supervised = Selection { mode: RuntimeMode::ApprovalRequired, ..Selection::default() };
+        let thread = in_session(said("default", RuntimeMode::ApprovalRequired), Limits::NotYetKnown);
+        let (app, _) = showing(100, 20, Thread { selection: Some(supervised), ..thread });
+        let before = rows(&settled(&app))[1].clone();
+
+        let moved = said("accept edits", RuntimeMode::AutoAcceptEdits);
+        app.proxy().send(event(ThreadEvent::SettingsChanged { settings: moved })).unwrap();
+        let moved = rows(&settled(&app))[1].clone();
+        let full_access = Selection { mode: RuntimeMode::FullAccess, ..Selection::default() };
+        let waiting = ThreadEvent::MessageWaiting {
+            item: ItemId(1),
+            text: "Then run the tests".to_owned(),
+            send_id: None,
+            selection: Some(full_access),
+            attachments: Vec::new(),
+        };
+        app.proxy().send(event(waiting)).unwrap();
+        let chosen = rows(&settled(&app))[1].clone();
+
+        assert!(before.contains("Supervised"), "{before}");
+        assert!(moved.contains("Auto-accept edits") && !moved.contains("Supervised"), "{moved}");
+        assert!(chosen.contains("Full access"), "{chosen}");
     }
 
     /// A limit says how old it is once that matters, and when its window resets, as time passes; once a window has
