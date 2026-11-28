@@ -612,6 +612,8 @@ mod tests {
                 send_id: Some(send_id),
                 selection,
                 attachments: Vec::new(),
+                held: false,
+                unattended: false,
             },
             ThreadEvent::TurnStarted { message: item },
             ThreadEvent::Selected { selection: supervised.clone() },

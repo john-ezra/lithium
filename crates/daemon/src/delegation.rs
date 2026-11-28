@@ -150,9 +150,13 @@ async fn launch(daemon: Arc<Daemon>, parent: Arc<Thread>, task: Task, worktree: 
     }
 }
 
-/// Stops `thread`, as the user's stop does: each task it delegated that has yet to end is stopped as [`cancel`] stops
-/// it, down the tree, and the turn that runs, if one does, is interrupted.
+/// Stops `thread`, as the user's stop does, and T3 Code's: the messages that wait are held, its pull request watches
+/// end, each task it delegated that has yet to end is stopped as [`cancel`] stops it, down the tree, and the turn that
+/// runs, if one does, is interrupted.
 pub(crate) fn stop(daemon: &Daemon, thread: &Thread) {
+    // Before the turn is interrupted, so that the next message is not given to its agent as the turn ends.
+    thread.hold_waiting();
+    thread.end_watches();
     for task in thread.unended_tasks() {
         cancel(daemon, thread, &task);
     }

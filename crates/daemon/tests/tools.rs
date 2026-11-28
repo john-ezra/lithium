@@ -654,6 +654,7 @@ async fn queued_messages_an_agent_reorders_are_sent_in_their_new_order() {
         assert_eq!(answer["result"]["isError"], false, "{answer}");
     }
     interrupt(&mut client, &mut thread).await;
+    client.send(ClientMessage::Resume { thread: thread.id }).await;
     client.follow_until(&mut thread, |thread| thread.waiting.is_empty() && thread.running_turn.is_none()).await;
 
     let sent = thread.items.iter().filter(|item| item.kind == ItemKind::UserMessage).map(|item| item.text.as_str());

@@ -53,7 +53,8 @@ fn send(caller: Caller, arguments: Map<String, Value>) -> Calling {
             message: format!("Null Code could not keep the message: {why}"),
         };
         let send_id = SendId::new().map_err(|error| not_kept(error.to_string()))?;
-        let sent = Sent { text: message, send_id, selection: None, steer: None, attachments: Vec::new() };
+        let sent =
+            Sent { text: message, send_id, selection: None, steer: None, attachments: Vec::new(), unattended: true };
         let task = delegation::send(&caller.daemon, &thread, sent, Some(caller.thread)).map_err(not_kept)?.flatten();
         let mut said = json!({"threadId": id.0, "taskId": task});
         if task.is_some() {

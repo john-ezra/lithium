@@ -129,8 +129,9 @@ pub(super) const INTERRUPT: Tool = Tool {
     name: "thread_interrupt",
     title: "Interrupt a thread",
     description: "Interrupts a top-level thread's running turn. No `runId`: newest running turn. A queued `runId` is \
-                  taken out of the queue. No effect when idle. `stop`: stop the thread as the user's stop does, its \
-                  turn and every task it delegated. For a delegate, use `task_cancel`.",
+                  taken out of the queue. No effect when idle. `stop`: stop the thread as the user's stop does: hold \
+                  its queue until the user resumes it, end its pull request watches, and stop its turn and every \
+                  task it delegated. For a delegate, use `task_cancel`.",
     input: || {
         json!({
             "type": "object",
@@ -465,9 +466,9 @@ fn interrupt(caller: Caller, arguments: Map<String, Value>) -> Calling {
         let active = runs.iter().find(|run| matches!(run.status, RunStatus::Running | RunStatus::Waiting));
         let requested = |run: ItemId| json!({"threadId": id.0, "runId": run.0, "status": "interrupt_requested"});
         let no_active = json!({"threadId": id.0, "runId": null, "status": "no_active_run"});
-        // A message being handed to its agent still waits, first, while its turn already runs.
-        let handed =
-            || target.turn_running().then(|| runs.iter().find(|run| run.status == RunStatus::Queued)).flatten();
+        // A message being handed to its agent still waits, the next answered, while its turn already runs.
+        let next = target.read(|thread| thread.next_waiting().map(|message| message.id)).flatten();
+        let handed = || target.turn_running().then(|| runs.iter().find(|run| Some(run.id) == next)).flatten();
         if stop {
             let running = active.or_else(handed).map(|run| run.id);
             delegation::stop(&caller.daemon, &target);
