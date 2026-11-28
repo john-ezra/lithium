@@ -4797,8 +4797,9 @@ mod tests {
         assert!(after_going_back.starts_with(" Threads"), "{after_going_back}");
     }
 
-    /// N in the list shows a new thread in the folder and on the agent of the thread chosen; escape goes back to the
-    /// thread shown before; and keys typed in the list type nothing, but ctrl+c, which quits there too.
+    /// N in the list shows a new thread in the folder of the thread chosen, on the agent of the thread shown, not the
+    /// one chosen; escape goes back to the thread shown before; and keys typed in the list type nothing, but ctrl+c,
+    /// which quits there too.
     #[test]
     fn n_in_the_list_shows_a_new_thread_where_the_thread_chosen_works_and_escape_goes_back() {
         let mut threads = threads();
@@ -4821,9 +4822,9 @@ mod tests {
 
         assert_eq!(rows(&back)[0], "Earlier question · ~/project · test idle", "{back}");
         assert!(!back.contains("│ x"), "a key typed in the list reached the message box:\n{back}");
-        assert_eq!(rows(&new)[0], "new thread · /srv/site · claude idle", "{new}");
+        assert_eq!(rows(&new)[0], "new thread · /srv/site · test idle", "{new}");
         assert!(new.contains("│ Message the agent"), "the key that chose the new thread typed in its box:\n{new}");
-        assert_eq!(unnamed(&sent.borrow()), [start(Some("claude"), "/srv/site")]);
+        assert_eq!(unnamed(&sent.borrow()), [start(Some("test"), "/srv/site")]);
         assert!(app.is_quitting(), "ctrl+c in the list did not quit");
     }
 
