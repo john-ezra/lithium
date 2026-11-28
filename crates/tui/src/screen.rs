@@ -360,6 +360,9 @@ pub fn build(
                 }
                 DaemonMessage::Gone { thread } => screen.gone(app, *thread),
                 DaemonMessage::NotKept { thread, send_id, reason } => screen.not_kept(app, *thread, *send_id, reason),
+                DaemonMessage::NotChanged { thread, text, reason, .. } => {
+                    screen.not_changed(app, *thread, text.as_deref(), reason);
+                }
                 DaemonMessage::Terminal { thread, following, event } if screen.terminal.thread() == Some(*thread) => {
                     screen.terminal.take(app, *following, event);
                     screen.draw_over(app);
@@ -2344,6 +2347,20 @@ impl Screen {
             id,
             &format!("Not taken, as the daemon could not keep it: {}. It is in the box.", shown_reason(app, reason)),
         );
+        self.refresh(app);
+    }
+
+    /// Says that the daemon did not change a waiting message of the thread `id` as asked, as it had left the queue,
+    /// for `reason`, and puts the edit refused, `text`, back in the thread's box, so that what was typed is not lost.
+    fn not_changed(&mut self, app: &App, id: ThreadId, text: Option<&str>, reason: &str) {
+        let reason = shown_reason(app, reason);
+        match text {
+            Some(text) => {
+                self.put_in_box(Some(id), vec![text.to_owned()], Vec::new());
+                self.tell(id, &format!("Not edited: {reason}. The edit is in the box."));
+            }
+            None => self.tell(id, &format!("Not removed: {reason}.")),
+        }
         self.refresh(app);
     }
 

@@ -427,6 +427,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&DaemonMessage::Unlisted { thread });
     round_trip(&DaemonMessage::Gone { thread });
     round_trip(&DaemonMessage::NotKept { thread, send_id, reason: text.clone() });
+    round_trip(&DaemonMessage::NotChanged { thread, item, text: Some(text.clone()), reason: text.clone() });
     round_trip(&DaemonMessage::Snapshot { thread: Thread { started_by: None, ..snapshot.clone() } });
     round_trip(&DaemonMessage::Snapshot { thread: Thread { selection: None, ..snapshot.clone() } });
     round_trip(&DaemonMessage::Snapshot { thread: snapshot });

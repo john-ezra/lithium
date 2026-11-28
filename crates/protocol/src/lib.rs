@@ -165,7 +165,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 37;
+pub const PROTOCOL_VERSION: u32 = 38;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,10 +240,12 @@ pub enum ClientMessage {
     /// as `/compact` is, which would replace the turn's task, leave the message waiting for a turn of its own.
     SendNow { thread: ThreadId, item: ItemId, turn: ItemId },
     /// Puts `text` in place of the text of the user's message `item`, which waits in `thread`, if it still waits and
-    /// its agent has yet to be given it, as [`ThreadEvent::WaitingEdited`].
+    /// its agent has yet to be given it, as [`ThreadEvent::WaitingEdited`], and else answers
+    /// [`DaemonMessage::NotChanged`].
     EditWaiting { thread: ThreadId, item: ItemId, text: String },
     /// Takes the user's message `item` out of those that wait in `thread`, if it still waits and its agent has yet to
-    /// be given it, as [`ThreadEvent::WaitingRemoved`]: it is never sent, and leaves no trace in the conversation.
+    /// be given it, as [`ThreadEvent::WaitingRemoved`]: it is never sent, and leaves no trace in the conversation. Else
+    /// it answers [`DaemonMessage::NotChanged`].
     RemoveWaiting { thread: ThreadId, item: ItemId },
     /// Interrupts the turn that the item `turn` opened, the message it answers or the agent's [`ItemKind::Wake`], if
     /// that turn is running when the daemon receives the interrupt: its agent is asked to stop, the permission
@@ -641,6 +643,16 @@ pub enum DaemonMessage {
     NotKept {
         thread: ThreadId,
         send_id: SendId,
+        reason: String,
+    },
+    /// The change this connection asked of the user's message `item` of `thread`, by [`ClientMessage::EditWaiting`],
+    /// whose `text` it carries, or by [`ClientMessage::RemoveWaiting`], that the daemon did not make, as the message no
+    /// longer waits to be given to the agent, or the thread's file could not take the change. `reason` says why, in
+    /// words for the user.
+    NotChanged {
+        thread: ThreadId,
+        item: ItemId,
+        text: Option<String>,
         reason: String,
     },
 }
