@@ -332,8 +332,12 @@ async fn a_recorded_turn_replays_as_the_users_message_and_codexs_reply() {
 async fn a_thread_runs_on_what_codex_confirms_for_its_turn() {
     let (thread, _) = Recording::read("t3code/simple/codex_transcript.ndjson").replay().await;
 
-    let confirmed =
-        Settings { model: Setting::new("gpt-6-luna"), mode: Setting::new("never, full access"), runtime_mode: None };
+    let confirmed = Settings {
+        model: Setting::new("gpt-6-luna"),
+        mode: Setting::new("never, full access"),
+        runtime_mode: None,
+        plan: false,
+    };
     assert_eq!(thread.settings, confirmed);
 }
 
@@ -1431,8 +1435,12 @@ fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_th
             (AssistantText, "note.txt", false),
         ]
     );
-    let settings =
-        Settings { model: Setting::new("gpt-6.2-sol"), mode: Setting::new("untrusted, read-only"), runtime_mode: None };
+    let settings = Settings {
+        model: Setting::new("gpt-6.2-sol"),
+        mode: Setting::new("untrusted, read-only"),
+        runtime_mode: None,
+        plan: false,
+    };
     assert_eq!((&before.settings, &after.settings), (&settings, &settings));
     let week = Window { minutes: NonZeroU32::new(7 * 24 * 60).unwrap(), models: None };
     let weekly = Limit::new(week, Used::of_percent(0.0), Some(1_767_830_400)).unwrap();

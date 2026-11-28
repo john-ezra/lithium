@@ -26,6 +26,9 @@ pub enum Step {
     },
     /// The size of each model's context window, in tokens, by the model's name.
     Windows(Vec<(String, u64)>),
+    /// Claude Code compacted the conversation, which now fills `used` tokens of the context window of the model
+    /// Claude last ran on.
+    UsedAfterCompaction(u64),
     Start {
         key: Key,
         kind: ItemKind,
@@ -674,7 +677,7 @@ impl Translator {
 
     /// What `message` says of how full the context window is, as T3 Code reads it: a reply of Claude's own, not a
     /// subagent's nor one Claude Code makes up, used what its request read and wrote, and a result says the size of
-    /// each model's window.
+    /// each model's window. What a compaction kept is heard with the compaction.
     fn measure(&self, message: &Message, steps: &mut Vec<Step>) {
         match message {
             Message::Assistant {
@@ -747,16 +750,18 @@ impl Translator {
                     model: model.and_then(Setting::new),
                     mode: permission_mode.clone().map(mode_words).and_then(Setting::new),
                     runtime_mode: permission_mode.as_deref().and_then(super::runtime_mode),
+                    plan: permission_mode.as_deref() == Some(super::PLAN),
                 };
                 if said != Settings::default() {
                     let mode = said.mode.as_ref().and(permission_mode);
                     steps.push(Step::Settings { said, mode });
                 }
             }
-            // As when Claude leaves plan mode in the middle of a turn.
+            // As when Claude enters or leaves plan mode in the middle of a turn.
             Message::System { subtype, permission_mode: Some(mode), .. } if subtype == "status" => {
                 if let Some(words) = Setting::new(mode_words(mode.clone())) {
-                    let said = Settings { model: None, mode: Some(words), runtime_mode: super::runtime_mode(&mode) };
+                    let (runtime_mode, plan) = (super::runtime_mode(&mode), mode == super::PLAN);
+                    let said = Settings { model: None, mode: Some(words), runtime_mode, plan };
                     steps.push(Step::Settings { said, mode: Some(mode) });
                 }
             }
@@ -878,7 +883,8 @@ impl Translator {
 
     /// Shows how a compaction of the context ended, as `message` says, as T3 Code shows it: done at the boundary
     /// Claude Code marks, with how many tokens the context held before and after where it says both, or, where a
-    /// status after the compaction began says it failed, failed, or stopped if the user interrupted the turn.
+    /// status after the compaction began says it failed, failed, or stopped if the user interrupted the turn. The
+    /// tokens the context holds after it are how full the context window is, as T3 Code publishes them.
     fn hear_compaction(&mut self, message: &Message, steps: &mut Vec<Step>) {
         let Message::System { subtype, status, compact_result, compact_error, compact_metadata, .. } = message else {
             return;
@@ -891,7 +897,11 @@ impl Translator {
             ("compact_boundary", ..) => {
                 let (before, after) =
                     compact_metadata.as_ref().map_or((None, None), |said| (said.pre_tokens, said.post_tokens));
-                Compacted::Done(before.zip(after.filter(|after| after.is_finite() && *after > 0.0)))
+                let after = after.filter(|after| after.is_finite() && *after > 0.0);
+                if let Some(after) = after {
+                    steps.push(Step::UsedAfterCompaction(after.round() as u64));
+                }
+                Compacted::Done(before.zip(after))
             }
             ("status", _, Some("failed")) if self.compacting && self.interrupted => Compacted::Stopped,
             ("status", _, Some("failed")) if self.compacting => Compacted::Failed(compact_error.clone()),
@@ -1864,6 +1874,7 @@ mod tests {
                 Some("bypass permissions") => Some(RuntimeMode::FullAccess),
                 _ => None,
             },
+            plan: mode == Some("plan"),
         };
         let steps: Vec<_> = steps
             .into_iter()

@@ -8,7 +8,9 @@
 //! alone, `{"code":...,"message":...}`. A call of a tool that acts is refused so, with [`NOT_ACTIVE`], unless its
 //! thread runs a turn as it starts; a tool that only reads may be called at any time.
 
-use super::{Caller, capabilities, delegate, issues, launch, links, pull_requests, queue, send, threads, watching};
+use super::{
+    Caller, capabilities, delegate, issues, launch, links, pull_requests, queue, schedule, send, threads, watching,
+};
 use crate::jsonrpc::{self, Message};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -99,6 +101,10 @@ const TOOLS: &[Tool] = &[
     issues::LINK,
     issues::UNLINK,
     issues::LIST_THREAD,
+    schedule::SCHEDULE,
+    schedule::LIST,
+    schedule::DELETE,
+    schedule::RUN_NOW,
 ];
 
 /// The tools served to a thread that was not delegated, after the others, as a child's parent owns its pull requests.

@@ -54,6 +54,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         model: Setting::new(text.clone()),
         mode: Setting::new(text.clone()),
         runtime_mode: Some(RuntimeMode::AutoAcceptEdits),
+        plan: true,
     };
     let window = |minutes, models| Window { minutes: NonZeroU32::new(minutes).unwrap(), models };
     let heard = |window, used: Option<u8>, resets| Heard {

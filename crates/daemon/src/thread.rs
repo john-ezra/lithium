@@ -326,9 +326,9 @@ impl Thread {
     }
 
     /// The command lines the agent ran in a shell by the tool calls that completed after the item `since`, or in the
-    /// whole conversation without one: each whole where it is kept in the conversation, and else its opening, or the
-    /// call's line for a call kept before calls' inputs were.
-    pub(crate) fn commands_since(&self, since: Option<ItemId>) -> Vec<String> {
+    /// whole conversation without one, each with its call's item: each whole where it is kept in the conversation, and
+    /// else its opening, or the call's line for a call kept before calls' inputs were.
+    pub(crate) fn commands_since(&self, since: Option<ItemId>) -> Vec<(ItemId, String)> {
         let state = self.record.lock();
         let items = &state.thread.items;
         let from = since.and_then(|since| items.iter().position(|item| item.id == since)).map_or(0, |at| at + 1);
@@ -341,7 +341,7 @@ impl Thread {
             Some(Input::Command { .. }) | None => Some(item.text.clone()),
             Some(Input::Edit { .. } | Input::Tool { .. }) => None,
         };
-        items[from..].iter().filter(completed).filter_map(command).collect()
+        items[from..].iter().filter(completed).filter_map(|item| Some((item.id, command(item)?))).collect()
     }
 
     /// Begins `watch`, of the pull request `link` names, read as `snapshot` if it was read, linking it first unless it
@@ -1287,11 +1287,11 @@ impl Record {
     pub(crate) fn settle(&self, said: Settings) {
         let mut state = self.lock();
         let held = &state.thread.settings;
-        let (mode, runtime_mode) = match said.mode {
-            Some(mode) => (Some(mode), said.runtime_mode),
-            None => (held.mode.clone(), held.runtime_mode),
+        let (mode, runtime_mode, plan) = match said.mode {
+            Some(mode) => (Some(mode), said.runtime_mode, said.plan),
+            None => (held.mode.clone(), held.runtime_mode, held.plan),
         };
-        let settings = Settings { model: said.model.or_else(|| held.model.clone()), mode, runtime_mode };
+        let settings = Settings { model: said.model.or_else(|| held.model.clone()), mode, runtime_mode, plan };
         if settings != *held {
             Self::publish_locked(&mut state, ThreadEvent::SettingsChanged { settings });
         }
@@ -2822,7 +2822,7 @@ mod tests {
     }
 
     fn settings(model: &str, mode: &str) -> Settings {
-        Settings { model: Setting::new(model), mode: Setting::new(mode), runtime_mode: None }
+        Settings { model: Setting::new(model), mode: Setting::new(mode), runtime_mode: None, plan: false }
     }
 
     fn window(minutes: u32) -> Window {
