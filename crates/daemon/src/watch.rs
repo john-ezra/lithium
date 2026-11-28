@@ -583,21 +583,49 @@ fn unanswered(closing: &[ItemId], answered: &[ItemId]) -> bool {
 /// naming it or naming none, as on the thread's own branch, as T3 Code reads such a command.
 fn closes(call: &str, number: u64) -> bool {
     call.split(['\n', ';', '&', '|']).any(|command| {
-        let words: Vec<&str> = command.split_whitespace().map(|word| word.trim_matches(['"', '\''])).collect();
+        // Found among the words between spaces, so that a command a shell is handed whole, as in
+        // `zsh -lc "gh pr merge 7"`, is found too.
         let gh = |word: &str| word == "gh" || word.ends_with("/gh");
-        let Some(at) = words
-            .windows(3)
-            .position(|three| gh(three[0]) && matches!(three[1..], ["pr", "merge" | "close"] | ["stack", "merge"]))
-        else {
-            return false;
-        };
-        let args = &words[at + 3..];
+        let (mut after, mut last) = (0, ["", "", ""]);
+        let found = command.split_inclusive(char::is_whitespace).any(|piece| {
+            after += piece.len();
+            let word = piece.trim().trim_matches(['"', '\'']);
+            last = if word.is_empty() { last } else { [last[1], last[2], word] };
+            gh(last[0]) && matches!(last[1..], ["pr", "merge" | "close"] | ["stack", "merge"])
+        });
         // A comment ends the command, and the first pull request it names is the one it merges or closes.
-        let named = (args.iter())
-            .take_while(|word| !word.strip_prefix('#').is_some_and(|rest| rest.parse::<u64>().is_err()))
-            .find_map(|word| named_number(word));
-        named.is_none_or(|named| named == number)
+        let comment = |(bare, word): &(bool, &str)| {
+            *bare && word.strip_prefix('#').is_some_and(|rest| rest.parse::<u64>().is_err())
+        };
+        let named = shell_words(&command[after..])
+            .into_iter()
+            .take_while(|word| !comment(word))
+            .find_map(|(_, word)| named_number(word));
+        found && named.is_none_or(|named| named == number)
     })
+}
+
+/// The words of `text` as T3 Code reads a command's, so that a number inside a quoted subject is no word of its own:
+/// each run in double quotes, in which a backslash keeps the character after it, or in single quotes, either running
+/// to the end if it is not closed, or else of other characters than spaces and quotes, a backslash keeping the one
+/// after it; each with whether it is that last, bare kind.
+fn shell_words(text: &str) -> Vec<(bool, &str)> {
+    let (mut words, mut rest) = (Vec::new(), text.trim_start());
+    while let Some(first) = rest.chars().next() {
+        let quoted = matches!(first, '"' | '\'');
+        let body = if quoted { &rest[1..] } else { rest };
+        let mut escaped = false;
+        let end = body.char_indices().find(|&(_, char)| {
+            let ends =
+                !escaped && if quoted { char == first } else { char.is_whitespace() || matches!(char, '"' | '\'') };
+            escaped = char == '\\' && !escaped && first != '\'';
+            ends
+        });
+        let end = end.map_or(body.len(), |(at, _)| at);
+        words.push((!quoted, &body[..end]));
+        rest = body[end + usize::from(quoted && end < body.len())..].trim_start();
+    }
+    words
 }
 
 /// The pull request a word of a command names, as `7`, `#7`, `--number=7`, or an address ending `/pull/7`.
@@ -637,8 +665,8 @@ struct Kept {
     /// When it was last read, or none where it is to be read on the next look.
     read_at: Option<u64>,
     /// The watches it was last read for, by when each began, each with the agent's commands to merge or close it that
-    /// had completed by that read, which found it open: as T3 Code counts such a command only until the read at its
-    /// end, they merged or closed nothing, as a merge left to GitHub or a merge queue does.
+    /// had completed by that read, which found it open or failed: as T3 Code counts such a command only until the read
+    /// at its end, whether or not that read succeeds, they are not taken for what merged or closed it.
     watches: HashMap<u64, Vec<ItemId>>,
     failures: u32,
 }
@@ -715,9 +743,13 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
         if !changed && !due {
             continue;
         }
+        let answered: HashMap<u64, Vec<ItemId>> =
+            members.iter().map(|member| member.watch.started).zip(closing).collect();
         let read = match read(git, &folder, &target).await {
             Ok(read) => read,
             Err(why) => {
+                // As in T3 Code, a command counts only until the read at its end, which failing does not change.
+                kept.watches = answered;
                 // The validators may already have taken the change this read was to see, so the next look reads.
                 kept.read_at = None;
                 kept.failures = if out_of_reach(&why) { 0 } else { kept.failures + 1 };
@@ -731,7 +763,6 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
                 continue;
             }
         };
-        let answered = members.iter().map(|member| member.watch.started).zip(closing).collect();
         let answered_before = std::mem::replace(&mut kept.watches, answered);
         (kept.read_at, kept.failures) = (Some(now), 0);
         let snapshot = read.snapshot();

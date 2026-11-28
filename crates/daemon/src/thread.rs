@@ -638,9 +638,10 @@ impl Thread {
 
     /// Rewinds the conversation to before the turn the user's message `message` opened, as T3 Code's "Edit from here"
     /// does, once the turn that runs, if one does, has ended: the agent's provider takes its conversation back, and the
-    /// message and all after it leave the thread, whose waiting messages still wait. With `files`, the folder is first
-    /// put back as its checkpoint before that turn holds it, and as it was again should the provider fail. The error
-    /// says, for the user, why it was not done, when nothing was changed.
+    /// message and all after it leave the thread, whose waiting messages still wait. With `files`, the folder is then
+    /// put back as its checkpoint before that turn holds it, as T3 Code puts it back once its provider has rolled back.
+    /// The error says, for the user, why it was not done, when the thread is as it was, and so are the folder and the
+    /// provider's conversation, unless it says otherwise.
     pub async fn rewind(&self, message: ItemId, files: bool) -> Result<(), String> {
         if self.turn_running() {
             return Err(INTERRUPT_FIRST.to_owned());
@@ -683,7 +684,8 @@ async fn answer(
             // that turn.
             biased;
             Some(Rewinding { message, files, said }) = rewinds.recv() => {
-                let rewound = rewind(&record, agent.as_mut(), checkpoints.as_ref(), Path::new(&folder), message, files);
+                let (checkpoints, folder) = (checkpoints.as_ref(), Path::new(&folder));
+                let rewound = rewind(&record, &account, agent.as_mut(), checkpoints, folder, message, files);
                 let _ = said.send(rewound.await);
                 continue;
             }
@@ -728,9 +730,11 @@ async fn answer(
 }
 
 /// Rewinds the conversation `record` holds to before the turn the user's message `message` opened, as
-/// [`Thread::rewind`] says, with `agent` and, for `files`, the thread's `checkpoints` of `folder`.
+/// [`Thread::rewind`] says, with `agent`, which runs under `account`, and, for `files`, the thread's `checkpoints` of
+/// `folder`.
 async fn rewind(
     record: &Record,
+    account: &Account,
     agent: &mut dyn Agent,
     checkpoints: Option<&Checkpoints>,
     folder: &Path,
@@ -746,27 +750,36 @@ async fn rewind(
         _ if files => return Err(NO_CHECKPOINT.to_owned()),
         _ => None,
     };
-    if let Some(checkpoints) = restoring {
-        checkpoints.restore(folder, kept).await.map_err(|why| format!("The files could not be reverted: {why}."))?;
-    }
+    // As in T3 Code, the provider goes first, so that one that refuses leaves the folder and its index as they are.
     if let Err(why) = agent::rewind(agent, message, kept).await {
-        if let Some(checkpoints) = restoring {
-            checkpoints.undo_restore(folder).await;
-        }
-        let why = why.trim_end_matches('.');
+        let why = account.hidden(why.trim_end_matches('.'));
         return Err(format!(
             "The provider could not roll back this conversation: {why}. Try again; if it keeps failing, check the \
              provider."
         ));
     }
+    if let Some(checkpoints) = restoring
+        && let Err(why) = checkpoints.restore(folder, kept).await
+    {
+        let why = why.trim_end_matches('.');
+        return Err(format!(
+            "The provider rolled back this conversation, but its files could not be reverted, so the thread was not \
+             rewound: {why}."
+        ));
+    }
     if !record.rewound(message) {
-        if let Some(checkpoints) = restoring {
-            checkpoints.undo_restore(folder).await;
-        }
-        return Err("This conversation cannot be saved now, so it was not rewound.".to_owned());
+        let undone = match restoring {
+            Some(checkpoints) => checkpoints.undo_restore(folder).await,
+            None => Ok(()),
+        };
+        let unsaved = "This conversation cannot be saved now, so it was not rewound";
+        return Err(match undone {
+            Ok(()) => format!("{unsaved}."),
+            Err(why) => format!("{unsaved}, and {why}."),
+        });
     }
     if let Some(checkpoints) = checkpoints {
-        checkpoints.rewound(folder, kept, turns).await;
+        checkpoints.rewound(folder, kept, turns, restoring.is_some()).await;
     }
     Ok(())
 }
