@@ -318,6 +318,18 @@ impl Thread {
         }
     }
 
+    /// Records that the pull request `number` of `repository` on `host` was read as `snapshot`, if the thread links it
+    /// and its link does not read so already. A thread's file that cannot take it loses only the read.
+    pub(crate) fn pull_request_read(&self, host: &str, repository: &str, number: u64, snapshot: &PullRequestSnapshot) {
+        let mut state = self.record.lock();
+        let link = state.thread.pull_requests.iter().find(|link| link.names(host, repository, number));
+        if link.is_none_or(|link| link.snapshot.as_ref() == Some(snapshot)) {
+            return;
+        }
+        let (host, repository, snapshot) = (host.to_owned(), repository.to_owned(), snapshot.clone());
+        Record::publish_locked(&mut state, ThreadEvent::PullRequestSynced { host, repository, number, snapshot });
+    }
+
     /// The thread's latest item, if it has any.
     pub(crate) fn latest_item(&self) -> Option<ItemId> {
         self.record.lock().thread.items.last().map(|item| item.id)

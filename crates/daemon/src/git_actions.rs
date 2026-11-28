@@ -6,12 +6,13 @@
 mod writer;
 
 use crate::git::Git;
-use crate::git::actions::{Pushed, Scratch};
-use crate::github;
+use crate::git::actions::{DEFAULT_BRANCHES, Pushed, Scratch};
+use crate::github::{self, pulls};
 use crate::head::Heads;
 use crate::thread::Thread;
 use nullcode_protocol::{
-    GitAct, GitAction, GitDone, ItemKind, LinkSource, ModelList, PullRequestLink, Thread as Snapshot,
+    GitAct, GitAction, GitDone, GitStatus, ItemKind, LinkSource, ModelList, PullRequestLink, PullRequestState,
+    Thread as Snapshot,
 };
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -56,6 +57,39 @@ pub(crate) async fn act(acting: Acting, act: GitAct, progress: impl Fn(&str)) ->
     };
     heads.read();
     done
+}
+
+/// Where `folder` stands for its Git actions, as [`Git::action_status`] reads it, with how its branch's pull request
+/// stands, as T3 Code reads that of GitHub: none for a branch the primary remote does not have, and only an open one
+/// for the default branch. A branch whose commit is the head of a pull request merged into the default branch counts
+/// nothing ahead of it, as a squash or a rebase merge never makes the commit part of the default branch. The error
+/// says, for the user, why Git cannot say where the folder stands; GitHub not saying leaves the pull request unknown.
+pub(crate) async fn status(git: &Git, folder: &Path) -> Result<GitStatus, String> {
+    let mut status = git.action_status(folder).await?;
+    let (Some(branch), Some(remote)) = (status.branch.clone(), git.primary_remote(folder).await) else {
+        return Ok(status);
+    };
+    if status.upstream.is_none() && !git.has(folder, &format!("refs/remotes/{remote}/{branch}")).await {
+        return Ok(status);
+    }
+    let Ok(Some(found)) = github::branch_pull_request(git, folder, &branch).await else { return Ok(status) };
+    if status.default_branch && found.state != PullRequestState::Open {
+        return Ok(status);
+    }
+    if found.state == PullRequestState::Merged && found.head.is_some() && found.head == git.commit(folder).await {
+        let merged_into_default = match git.default_branch(folder, &remote).await {
+            Some(default) => found.base == default,
+            None => DEFAULT_BRANCHES.contains(&found.base.as_str()),
+        };
+        if merged_into_default {
+            status.ahead_of_default = Some(0);
+            if status.upstream.is_none() {
+                status.ahead = 0;
+            }
+        }
+    }
+    status.pull_request = Some(found.state);
+    Ok(status)
 }
 
 /// What a client asked to be run.
@@ -262,9 +296,18 @@ impl Action<'_> {
     ) -> Result<Opened, String> {
         let opened = self.find_or_open(progress, given).await?;
         if let Some(link) = opened.url.as_deref().and_then(|url| link_to(url, LinkSource::Created)) {
+            let (host, repository, number) = (link.host.clone(), link.repository.clone(), link.number);
+            let target = github::Target::parse(&link.url);
             // The pull request is open whatever the thread's file can take, so a link the daemon could not keep loses
             // only the link.
             let _ = self.thread.link_pull_request(link);
+            // The link reads as GitHub has the pull request, as T3 Code reads a link once it is made; a failed read
+            // leaves it unread.
+            if let Some(target) = target
+                && let Ok((_, snapshot)) = pulls::head_and_snapshot(self.git, self.folder, &target).await
+            {
+                self.thread.pull_request_read(&host, &repository, number, &snapshot);
+            }
         }
         Ok(opened)
     }

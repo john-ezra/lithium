@@ -345,6 +345,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ahead_of_default: Some(0),
         primary_remote: true,
         files: vec![ChangedFile { path: text.clone(), insertions: 1, deletions: 0 }],
+        pull_request: Some(PullRequestState::Merged),
     };
     round_trip(&ClientMessage::GitStatus { thread, request: 2 });
     round_trip(&DaemonMessage::GitStatus { thread, request: 2, status });

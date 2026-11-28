@@ -1,5 +1,5 @@
 //! GitHub, reached through the user's own `gh`, signed in as he signed it in, which the daemon holds no token for. It
-//! is asked what a Git action needs, the open pull request of a branch, the repository's default branch, and to open a
+//! is asked what a Git action needs, the pull request of a branch, the repository's default branch, and to open a
 //! pull request, what the agents' pull request tools in [`pulls`] ask of a pull request, and what a pull request's
 //! watch asks of one, in [`watch`]. Its prompts, its update
 //! checks, and its telemetry are turned off, so that it asks nothing of the user and sends GitHub nothing but what it
@@ -11,6 +11,7 @@ pub(crate) mod watch;
 use crate::child::group::Written;
 use crate::git::Git;
 use crate::git::actions::Scratch;
+use nullcode_protocol::PullRequestState;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
@@ -157,6 +158,20 @@ pub(crate) async fn rest(
     gh_given(git, folder, &args, body.as_deref(), kept).await
 }
 
+/// Asks GitHub's REST API on `host` for the log at `path`, of which the first `kept` bytes are read. A job's log holds
+/// the colour codes its job wrote, which `gh` refuses to print unless told to, and an older `gh`, which prints them
+/// untold, does not know the flag that tells it.
+pub(crate) async fn log(git: &Git, folder: &Path, host: &str, path: &str, kept: usize) -> Result<Printed, String> {
+    const FLAG: &str = "--allow-escape-sequences";
+    let told = ["api", "--hostname", host, "--method", "GET", FLAG, path];
+    match gh_given(git, folder, &told, None, kept).await {
+        Err(why) if why.contains(&format!("unknown flag: {FLAG}")) => {
+            gh_given(git, folder, &["api", "--hostname", host, "--method", "GET", path], None, kept).await
+        }
+        printed => printed,
+    }
+}
+
 /// What a conditional read of a REST resource came to.
 pub(crate) enum Revalidated {
     /// It is as it was when it had the validator sent, which GitHub answers without counting against the user's
@@ -215,6 +230,34 @@ pub(crate) async fn open_pull_request(git: &Git, folder: &Path, head: &str) -> R
     let listed: Vec<PullRequest> = serde_json::from_str(&gh(git, folder, &asked).await?)
         .map_err(|_| "GitHub CLI returned invalid PR list JSON.".to_owned())?;
     Ok(listed.into_iter().find(|pull_request| pull_request.head_ref_name == head))
+}
+
+/// A pull request of a branch, as a listing of the branch's tells of one.
+pub(crate) struct OfBranch {
+    pub(crate) url: String,
+    pub(crate) state: PullRequestState,
+    pub(crate) head: Option<String>,
+    pub(crate) base: String,
+}
+
+/// The pull request whose head is the branch `head`, as T3 Code takes a branch's: its open one, and else the one
+/// updated last, if it has any.
+pub(crate) async fn branch_pull_request(git: &Git, folder: &Path, head: &str) -> Result<Option<OfBranch>, String> {
+    let fields = "url,headRefName,state,headRefOid,baseRefName,updatedAt";
+    let asked = ["pr", "list", "--head", head, "--state", "all", "--limit", "20", "--json", fields];
+    let listed: Vec<Value> = serde_json::from_str(&gh(git, folder, &asked).await?)
+        .map_err(|_| "GitHub CLI returned invalid PR list JSON.".to_owned())?;
+    let mut listed: Vec<&Value> = listed.iter().filter(|pull| pull["headRefName"] == head).collect();
+    // GitHub writes its times alike, to the second in UTC, so they sort as text.
+    listed.sort_by(|left, right| right["updatedAt"].as_str().cmp(&left["updatedAt"].as_str()));
+    let chosen = listed.iter().find(|pull| pull["state"] == "OPEN").or(listed.first());
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    Ok(chosen.map(|pull| OfBranch {
+        url: text(&pull["url"]),
+        state: pulls::state_of(&pull["state"]),
+        head: pull["headRefOid"].as_str().map(str::to_owned),
+        base: text(&pull["baseRefName"]),
+    }))
 }
 
 /// The repository's default branch, as GitHub has it, or `None` where it cannot say.

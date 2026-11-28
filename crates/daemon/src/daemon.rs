@@ -712,15 +712,15 @@ impl Daemon {
         async move { thread?.rewind(message, files).await }
     }
 
-    /// What reads where the folder of the thread `id` stands for its Git actions, if there is such a thread. The error
-    /// says, for the user, why Git cannot say.
+    /// What reads where the folder of the thread `id` stands for its Git actions, as [`crate::git_actions::status`]
+    /// reads it, if there is such a thread. The error says, for the user, why Git cannot say.
     pub(crate) fn git_status(
         &self,
         id: ThreadId,
     ) -> Option<impl Future<Output = Result<GitStatus, String>> + Send + 'static> {
         let folder = self.lock().get(&id)?.thread.folder();
         let git = self.git.clone();
-        Some(async move { git.action_status(Path::new(&folder)).await })
+        Some(async move { crate::git_actions::status(&git, Path::new(&folder)).await })
     }
 
     /// The `git` the daemon runs, which runs the user's own programs for a thread too, as `gh`.

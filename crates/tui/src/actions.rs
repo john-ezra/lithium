@@ -6,11 +6,11 @@
 //! or on a new branch.
 //!
 //! The daemon runs each action, and tells the view each step as it begins and what the action came to, which the view
-//! shows until another is run. What the daemon sends is from outside, so each path and each reason is made one line
-//! before it shows.
+//! shows until another is run or the view is closed. What the daemon sends is from outside, so each path and each
+//! reason is made one line before it shows.
 
 use crate::fit::{columns, cut_end, cut_start, fitted, one_line, shown_reason};
-use nullcode_protocol::{GitAct, GitAction, GitDone, GitStatus, ThreadId};
+use nullcode_protocol::{GitAct, GitAction, GitDone, GitStatus, PullRequestState, ThreadId};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -163,10 +163,15 @@ impl Actions {
         self.reading()
     }
 
+    /// Hides the view, which forgets what the last action came to, as T3 Code's notice of it goes, unless an action
+    /// runs, whose end then shows when the view is next opened.
     pub fn hide(&mut self) {
         self.view.visible(false);
         self.message_box.visible(false);
         self.stage = Stage::Menu;
+        if self.running.is_none() {
+            self.said = None;
+        }
     }
 
     pub fn thread(&self) -> Option<ThreadId> {
@@ -625,8 +630,7 @@ fn files_lines(
     lines
 }
 
-/// The one action that fits where the folder stands, `status`, while an action runs if `busy`, as T3 Code picks it,
-/// knowing of no pull request open.
+/// The one action that fits where the folder stands, `status`, while an action runs if `busy`, as T3 Code picks it.
 fn quick(status: Option<&GitStatus>, busy: bool) -> Quick {
     let hint = |label, hint| Quick { label, act: None, hint };
     let run = |label, action| Quick { label, act: Some(QuickAct::Run(action)), hint: "" };
@@ -639,33 +643,42 @@ fn quick(status: Option<&GitStatus>, busy: bool) -> Quick {
     }
     let (ahead, behind) = (status.ahead > 0, status.behind > 0);
     let ahead_of_default = status.ahead_of_default.unwrap_or(status.ahead) > 0;
+    // A branch whose pull request is open goes no further than a push, as the push reaches the pull request.
+    let pushes_only = open_pull_request(status) || status.default_branch;
     if status.has_changes() {
         return match () {
             () if behind || (status.upstream.is_none() && !status.primary_remote) => run("Commit", GitAction::Commit),
-            () if status.default_branch => run("Commit & push", GitAction::CommitPush),
+            () if pushes_only => run("Commit & push", GitAction::CommitPush),
             () => run("Commit, push & PR", GitAction::CommitPushPr),
         };
     }
     if status.upstream.is_none() {
         return match () {
             () if !status.primary_remote => hint("Publish repository", ""),
+            () if !ahead && open_pull_request(status) => hint("Commit", UP_TO_DATE),
             () if !ahead => hint("Push", "No local commits to push."),
-            () if status.default_branch => run("Push", GitAction::Push),
+            () if pushes_only => run("Push", GitAction::Push),
             () => run("Push & create PR", GitAction::CreatePr),
         };
     }
     match () {
         () if ahead && behind => hint("Sync ref", "Branch has diverged from upstream. Rebase/merge first."),
         () if behind => Quick { label: "Pull", act: Some(QuickAct::Pull), hint: "" },
-        () if ahead && status.default_branch => run("Push", GitAction::Push),
+        () if ahead && pushes_only => run("Push", GitAction::Push),
         () if ahead => run("Push & create PR", GitAction::CreatePr),
+        () if open_pull_request(status) => hint("Commit", UP_TO_DATE),
         () if ahead_of_default && !status.default_branch => run("Create PR", GitAction::CreatePr),
         () => hint("Commit", UP_TO_DATE),
     }
 }
 
+/// Whether the branch's pull request is open.
+fn open_pull_request(status: &GitStatus) -> bool {
+    status.pull_request == Some(PullRequestState::Open)
+}
+
 /// The commit, the push, and the pull request, each with why it cannot be run now, if it cannot, as T3 Code has them;
-/// the commit alone for a repository with no remote.
+/// no pull request where the branch's is open, and the commit alone for a repository with no remote.
 fn menu(status: &GitStatus) -> Vec<(&'static str, Option<&'static str>)> {
     let (branch, behind) = (status.branch.is_some(), status.behind > 0);
     let pushes_somewhere = status.upstream.is_some() || status.primary_remote;
@@ -680,6 +693,9 @@ fn menu(status: &GitStatus) -> Vec<(&'static str, Option<&'static str>)> {
         () if status.ahead == 0 => Some("No local commits to push."),
         () => None,
     };
+    if open_pull_request(status) {
+        return vec![commit, ("Push", push)];
+    }
     let pull_request = match () {
         () if !branch => Some("Detached HEAD: check out a branch before creating a pull request."),
         () if !pushes_somewhere => Some("Add an \"origin\" remote before creating a pull request."),

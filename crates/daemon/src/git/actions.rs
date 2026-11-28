@@ -21,6 +21,10 @@ const PATCH_PRINTED: usize = 1024 * 1024;
 /// The most the daemon reads of what a program a Git action asks of prints, which is a list or a few lines.
 const PROGRAM_PRINTED: usize = 1024 * 1024;
 
+/// The names a repository's default branch is taken to have, the first that is there, where its primary remote records
+/// none, as a repository made with `git init` and pushed, never cloned, does not.
+pub(crate) const DEFAULT_BRANCHES: [&str; 2] = ["main", "master"];
+
 /// What a draft of a commit holds: its files with the lines each gains and loses, Git's list of them with how each
 /// changes, and its patch, which is read only when asked for.
 pub(crate) struct Staged {
@@ -86,7 +90,7 @@ impl Git {
         };
         read.default_branch = match &default {
             Some(default) => branch == *default,
-            None => branch == "main" || branch == "master",
+            None => DEFAULT_BRANCHES.contains(&branch.as_str()),
         };
         let against_base = match self.comparison_base(folder, &branch, remote.as_deref(), default.as_deref()).await {
             Some(base) => {
@@ -106,8 +110,10 @@ impl Git {
         Ok(read)
     }
 
-    /// What the branch `branch` is measured against: the base recorded for it, as the primary remote last had it where
-    /// it has it, and else the primary remote's default branch, as last fetched; or `None` for neither.
+    /// What the branch `branch` is measured against, as T3 Code finds it: the first of the base recorded for it, the
+    /// primary remote's default branch, as last fetched, and [`DEFAULT_BRANCHES`], that is another branch than
+    /// `branch`, as the primary remote last had it where it has it and else as the repository has it; or `None` for
+    /// none.
     async fn comparison_base(
         &self,
         folder: &Path,
@@ -115,19 +121,20 @@ impl Git {
         remote: Option<&str>,
         default: Option<&str>,
     ) -> Option<String> {
+        let mut recorded = Vec::new();
         for key in ["t3-merge-base", "gh-merge-base"] {
-            let Some(base) = self.setting(folder, &format!("branch.{branch}.{key}")).await else { continue };
-            if let Some(remote) = remote
-                && self.has(folder, &format!("refs/remotes/{remote}/{base}")).await
-            {
-                return Some(format!("refs/remotes/{remote}/{base}"));
-            }
-            if self.has(folder, &format!("refs/heads/{base}")).await {
-                return Some(format!("refs/heads/{base}"));
+            recorded.extend(self.setting(folder, &format!("branch.{branch}.{key}")).await);
+        }
+        let candidates = recorded.iter().map(String::as_str).chain(default).chain(DEFAULT_BRANCHES);
+        for candidate in candidates.filter(|candidate| *candidate != branch) {
+            let tracking = remote.map(|remote| format!("refs/remotes/{remote}/{candidate}"));
+            for reference in tracking.into_iter().chain([format!("refs/heads/{candidate}")]) {
+                if self.has(folder, &reference).await {
+                    return Some(reference);
+                }
             }
         }
-        let (remote, default) = (remote?, default?);
-        Some(format!("refs/remotes/{remote}/{default}"))
+        None
     }
 
     /// What a commit of `files`, or of everything, would hold now, staged in an index and object store of the daemon's
@@ -608,5 +615,34 @@ mod tests {
         assert!(committed.is_err(), "{committed:?}");
         assert_eq!(git(&folder, &["rev-parse", "HEAD"]), before);
         assert_eq!(git(&folder, &["diff", "--name-only", "--diff-filter=U"]), "notes.txt");
+    }
+
+    /// A pushed branch a commit ahead of `main` has that commit to put in a pull request in a repository made with
+    /// `git init` and pushed, whose remote records no default branch, as T3 Code counts it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pushed_branch_counts_its_commits_ahead_of_main_where_the_remote_names_no_default_branch() {
+        let directory = TestDirectory::new();
+        let root = directory.beside("pushed");
+        std::fs::create_dir_all(root.join("folder")).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let (remote, folder) = (root.join("remote.git"), root.join("folder"));
+        git(&root, &["init", "--quiet", "--bare", "--initial-branch=main", remote.to_str().unwrap()]);
+        git(&folder, &["init", "--quiet", "--initial-branch=main"]);
+        git(&folder, &["config", "user.name", "Test"]);
+        git(&folder, &["config", "user.email", "test@example.com"]);
+        std::fs::write(folder.join("README.md"), "A project\n").unwrap();
+        git(&folder, &["add", "README.md"]);
+        git(&folder, &["commit", "--quiet", "-m", "First"]);
+        git(&folder, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        git(&folder, &["push", "--quiet", "-u", "origin", "main"]);
+        git(&folder, &["switch", "--quiet", "-c", "feature"]);
+        std::fs::write(folder.join("a.txt"), "Hello\n").unwrap();
+        git(&folder, &["add", "a.txt"]);
+        git(&folder, &["commit", "--quiet", "-m", "Greet"]);
+        git(&folder, &["push", "--quiet", "-u", "origin", "feature"]);
+
+        let status = Git::with_settings("/dev/null").branch_state(&folder).await.unwrap();
+
+        assert_eq!((status.default_branch, status.ahead, status.ahead_of_default), (false, 0, Some(1)));
     }
 }
