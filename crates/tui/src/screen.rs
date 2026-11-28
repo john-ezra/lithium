@@ -252,8 +252,8 @@ pub fn build(
                     screen.first_agent = agents.first().cloned();
                     screen.choosing.clone_from(choosing);
                     screen.remembered.clone_from(remembered);
-                    let (shown, (folder, ..)) = (screen.shown_id(), screen.here());
-                    screen.list.replace(projects.clone(), threads.clone(), shown, &folder);
+                    let shown = screen.shown_id();
+                    screen.list.replace(projects.clone(), threads.clone(), shown);
                     screen.list_changed(app);
                 }
                 DaemonMessage::ProjectListed { project } => {
@@ -1499,8 +1499,8 @@ impl Screen {
         app.blur();
         match over {
             Over::List => {
-                let (down, (folder, ..)) = (self.disconnected.as_ref().map(down_word), self.here());
-                self.list.show(app, !self.nowhere, self.shown_id(), &folder, down);
+                let down = self.disconnected.as_ref().map(down_word);
+                self.list.show(app, !self.nowhere, self.shown_id(), down);
             }
             Over::Changes => {
                 self.changes.view.visible(true);
@@ -2069,6 +2069,7 @@ impl Screen {
                 None => {
                     let (_, agent, _) = self.here();
                     self.show_page(app, Shown::New(New::typing(agent, folder)));
+                    self.list.choose_project(id);
                 }
             }
         }
