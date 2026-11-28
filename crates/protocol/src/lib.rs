@@ -649,7 +649,8 @@ pub enum Stands {
     /// The agent's program took it, and has said what it runs on since.
     Taken,
     /// The agent's program refused it, for this reason, in Null Code's words, which pass on nothing the program said
-    /// of why: what the thread runs on is as it was.
+    /// of why: what the thread runs on is as it was. So too where the program named another choice it put in force in
+    /// its place, which the thread then runs on, and which, never having been in force, never lapses.
     Refused { reason: String },
     /// It [skips permission checks](Offered::skips_checks), and the program that took it, or would have, has
     /// stopped, or the daemon has, so it holds no more: the next program starts on what the thread ran on before it.

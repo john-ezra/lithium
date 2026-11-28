@@ -62,6 +62,9 @@ const MARK: &str = "MARK-7Q";
 /// What the thread says of a change Claude refused, which is Null Code's and never Claude's.
 const CHANGE_REFUSED: &str = "Claude Code refused the change, so what Claude runs on is as it was.";
 
+/// Why a choice did not take where Claude says another mode is in force, in Null Code's words.
+const ANOTHER_IN_FORCE: &str = "The agent put another in force in its place, which the thread now runs on.";
+
 /// How a stand-in behaves, and what each of its adapters was sent, in order, as they were sent.
 #[derive(Clone, Default)]
 struct Stand {
@@ -69,7 +72,7 @@ struct Stand {
     refuses: Vec<&'static str>,
     /// The models it refuses the first time each is asked for, once [`Stand::gate`] is notified.
     refuses_once: Arc<Mutex<Vec<&'static str>>>,
-    /// The mode it says is in force whatever mode is asked, if any.
+    /// The mode it says is in force whatever mode is asked, or started in, if any.
     in_force: Option<&'static str>,
     /// Whether it writes, beside each model, what it says of the account it is signed in to.
     marked: bool,
@@ -141,7 +144,7 @@ impl Stand {
                     if let Some(chosen) = line["model"].as_str() {
                         model = resolve(chosen);
                     }
-                    mode = line["permissionMode"].as_str().unwrap().to_owned();
+                    mode = self.in_force.unwrap_or(line["permissionMode"].as_str().unwrap()).to_owned();
                     skipping = line["allowDangerouslySkipPermissions"] == true;
                     vec![]
                 }
@@ -405,7 +408,8 @@ async fn a_model_chosen_between_turns_is_set_on_the_running_claude_and_the_next_
 }
 
 /// What the thread says of the mode is what Claude says is in force, which may not be what was asked: the mode
-/// Claude answers with replaces the one the thread held, and the choice is taken, as asked or not.
+/// Claude answers with replaces the one the thread held, and a choice Claude answers with another did not take, so it
+/// is refused, in Null Code's words.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_mode_in_force_is_the_one_claude_says_even_where_it_is_not_the_one_asked() {
     let (path, stand) = (SocketPath::new(), Stand { in_force: Some("default"), ..Stand::default() });
@@ -413,12 +417,36 @@ async fn the_mode_in_force_is_the_one_claude_says_even_where_it_is_not_the_one_a
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
     offered(&mut client, &mut thread).await;
 
-    choose(&mut client, &mut thread, Part::Mode, "acceptEdits", |stands| *stands == Stands::Taken).await;
+    let refused = Stands::Refused { reason: ANOTHER_IN_FORCE.to_owned() };
+    choose(&mut client, &mut thread, Part::Mode, "acceptEdits", |stands| *stands == refused).await;
 
     assert_eq!(mode(&thread), Some("default"));
     assert_eq!(stand.calls("set_permission_mode")[0]["mode"], "acceptEdits");
     exchange(&mut client, &mut thread, "Then").await;
     assert_eq!(mode(&thread), Some("default"), "the mode asked was shown as in force");
+}
+
+/// Bypassing permissions that a Claude started in it says is not in force, as where a setting of Claude Code's own
+/// forbids it, never came into force: the pick is refused in Null Code's words, the thread says the mode Claude said,
+/// nothing says the bypassing ended, and the next Claude starts in that mode without leave to skip the checks.
+#[tokio::test(flavor = "multi_thread")]
+async fn bypassing_permissions_that_claude_starts_without_is_refused_and_never_said_to_have_ended() {
+    let (path, stand) = (SocketPath::new(), Stand { in_force: Some("default"), ..Stand::default() });
+    client::start_daemon(&path, stand.agents());
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    offered(&mut client, &mut thread).await;
+    choose(&mut client, &mut thread, Part::Mode, "bypassPermissions", |stands| *stands == Stands::Waiting).await;
+
+    exchange(&mut client, &mut thread, "First").await;
+    let after_first = (mode(&thread).map(str::to_owned), stands(&thread, Part::Mode).cloned());
+    exchange(&mut client, &mut thread, "Second").await;
+
+    let refused = Stands::Refused { reason: ANOTHER_IN_FORCE.to_owned() };
+    assert_eq!(after_first, (Some("default".to_owned()), Some(refused.clone())));
+    assert_eq!(stands(&thread, Part::Mode), Some(&refused), "the refusal became something else");
+    let started = started_in(&stand);
+    assert_eq!(started[1], (json!("bypassPermissions"), json!(true)));
+    assert_eq!(started.last().unwrap(), &(json!("default"), Value::Null));
 }
 
 /// A change Claude refuses is said in Null Code's words, which say what is still in force, and changes nothing; what

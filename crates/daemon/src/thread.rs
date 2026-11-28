@@ -451,6 +451,9 @@ fn slot(part: Part) -> usize {
 
 const PARTS: [Part; 2] = [Part::Model, Part::Mode];
 
+/// Why a choice did not take, where the program it was handed to, or started on it, names another it put in force.
+const ANOTHER_IN_FORCE: &str = "The agent put another in force in its place, which the thread now runs on.";
+
 /// A running turn, as the record hands it what the user does. What the record takes in, it hands over under the same
 /// lock, so the agent hears in the record's order, and hears nothing the record refused.
 struct Running {
@@ -847,7 +850,8 @@ impl Record {
 
     /// Records that the program `program` says it runs as `said` says, and, where the agent knows it, on the choices
     /// `on` holds, if it is the program the thread follows: each setting said in place of what the thread held; a pick
-    /// the program was handed and has yet to say it took, of a part said, taken; and what the program runs on of each
+    /// the program was handed and has yet to say it took, of a part said, taken, or refused where the program names
+    /// another choice it put in force, so that one never in force never lapses; and what the program runs on of each
     /// part said, unless it skips permission checks, what the thread runs on after it too.
     pub(crate) fn program_said(&self, program: u64, said: Settings, on: RunsOn) {
         let mut state = self.lock();
@@ -855,7 +859,7 @@ impl Record {
             return;
         }
         let mut settings = state.thread.settings.clone();
-        let mut taken = Vec::new();
+        let mut stood = Vec::new();
         for part in PARTS {
             let Some(words) = setting(&mut said.clone(), part).clone() else { continue };
             *setting(&mut settings, part) = Some(words.clone());
@@ -873,14 +877,19 @@ impl Record {
                 ran.said_as = Some(words.to_string());
                 Self::run_on(&mut state, part, ran);
             }
-            if picked.is_some() {
-                state.handing[slot(part)] = Some(Handing::Took { program });
-                taken.push(part);
+            if let Some(picked) = picked {
+                let took = on.of(part).is_none_or(|choice| choice.id == picked.id);
+                state.handing[slot(part)] = took.then_some(Handing::Took { program });
+                let stands = match took {
+                    true => Stands::Taken,
+                    false => Stands::Refused { reason: ANOTHER_IN_FORCE.to_owned() },
+                };
+                stood.push((part, stands));
             }
         }
         Self::show_settings(&mut state, settings);
-        for part in taken {
-            Self::restand(&mut state, part, |stands| *stands == Stands::Waiting, Stands::Taken);
+        for (part, stands) in stood {
+            Self::restand(&mut state, part, |stands| *stands == Stands::Waiting, stands);
         }
     }
 
@@ -2513,8 +2522,9 @@ mod tests {
         gate: Arc<tokio::sync::Notify>,
         stops: Arc<tokio::sync::Notify>,
         refuses: Option<&'static str>,
-        /// The mode it says it runs in once any mode is chosen, if it says another than the one chosen.
-        in_force: Option<&'static str>,
+        /// The choice of a part it says it runs on, by its id, once any of that part is chosen or started on, where it
+        /// says another than the one chosen.
+        in_force: Option<(Part, &'static str)>,
         turns: u32,
         program: Option<crate::agent::Program>,
     }
@@ -2543,9 +2553,12 @@ mod tests {
         /// Starts its program, if none runs, through `start`, and notes what it started on.
         fn started(&mut self, start: impl FnOnce() -> (crate::agent::Program, RunsOn)) {
             if self.program.is_none() {
-                let (program, on) = start();
+                let (program, mut on) = start();
                 let ids = |part| on.of(part).map_or("none".to_owned(), |choice: &Choosable| choice.id.clone());
                 self.log.lock().unwrap().push(format!("start {} {}", ids(Part::Model), ids(Part::Mode)));
+                if let Some((part, id)) = self.in_force.filter(|&(part, _)| on.of(part).is_some()) {
+                    on.set(part, Some(choosable(id)));
+                }
                 program.said(said(&on), on);
                 self.program = Some(program);
             }
@@ -2598,7 +2611,7 @@ mod tests {
                 Some(why) => between.refuse(why.to_owned()),
                 None => {
                     let mut on = RunsOn::default();
-                    let in_force = self.in_force.filter(|_| part == Part::Mode).map(choosable);
+                    let in_force = self.in_force.filter(|&(of, _)| of == part).map(|(_, id)| choosable(id));
                     on.set(part, Some(in_force.unwrap_or_else(|| choice.clone())));
                     if let Some(program) = &self.program {
                         program.said(said(&on), on);
@@ -2950,20 +2963,21 @@ mod tests {
         assert_eq!(log.lock().unwrap().iter().rfind(|done| done.starts_with("start")).unwrap(), "start none none");
     }
 
-    /// What a program says it runs on wins over what it was asked to run on: a mode taken, which the program says it
-    /// took as another, is that other to the thread, which a later report that names no choice keeps it on, and the
-    /// next program starts on it.
+    /// What a program says it runs on wins over what it was asked to run on: a mode the program answers with another
+    /// is that other to the thread, which a later report that names no choice keeps it on, and the next program starts
+    /// on it.
     #[tokio::test]
     async fn a_program_that_answers_a_choice_with_another_runs_on_the_one_it_said() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let agent = Choosing { in_force: Some("default"), ..choosing_agent(&Log::default(), None) };
+        let agent = Choosing { in_force: Some((Part::Mode, "default")), ..choosing_agent(&Log::default(), None) };
         let (thread, gate, stops, log) =
             choosing_on(&store, store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(), agent);
         let mut events = thread.events().unwrap();
         offered(&thread, &mut events).await;
         thread.choose(Part::Mode, "asks", false);
-        while next_choosing(&mut events).await != picked(Part::Mode, choosable("asks"), Stands::Taken) {}
+        let refused = Stands::Refused { reason: ANOTHER_IN_FORCE.to_owned() };
+        while next_choosing(&mut events).await != picked(Part::Mode, choosable("asks"), refused.clone()) {}
         gate.notify_one();
         thread.send("Go".to_owned(), SendId::new().unwrap()).unwrap();
         turns_ended(&mut events, 1).await;
@@ -2978,6 +2992,40 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), started).await.expect("no program started again");
 
         assert_eq!(log.lock().unwrap().iter().rfind(|done| done.starts_with("start")).unwrap(), "start none default");
+    }
+
+    /// A choice the program answers by naming another it put in force did not take: the pick is refused, in Null
+    /// Code's words, of either part, and the thread says what the program put in force. One that skips the checks and
+    /// never came into force never lapses with its program, so nothing says it ended.
+    #[tokio::test]
+    async fn a_choice_the_program_answers_with_another_is_refused_and_never_said_to_have_ended() {
+        for (part, chosen, in_force) in [(Part::Model, "two", "one"), (Part::Mode, "skips", "asks")] {
+            let directory = TestDirectory::new();
+            let store = Store::open(&directory.0).unwrap();
+            let agent = Choosing { in_force: Some((part, in_force)), ..choosing_agent(&Log::default(), None) };
+            let created = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
+            let (thread, _gate, stops, _log) = choosing_on(&store, created, agent);
+            let mut events = thread.events().unwrap();
+            offered(&thread, &mut events).await;
+
+            thread.choose(part, chosen, true);
+            assert_eq!(next_choosing(&mut events).await, picked(part, choosable(chosen), Stands::Waiting));
+            let answered = next_choosing(&mut events).await;
+            stops.notify_one();
+            let program_ended = async {
+                while thread.record.lock().program.is_some() {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), program_ended).await.expect("the program never ended");
+            let snapshot = thread.subscribe().unwrap().0;
+
+            let refused = Stands::Refused { reason: ANOTHER_IN_FORCE.to_owned() };
+            assert_eq!(answered, picked(part, choosable(chosen), refused.clone()), "of the {part:?}");
+            assert_eq!(snapshot.chosen.of(part).map(|pick| &pick.stands), Some(&refused), "of the {part:?}");
+            let setting = |settings: &Settings| setting(&mut settings.clone(), part).as_deref().map(str::to_owned);
+            assert_eq!(setting(&snapshot.settings), Some(format!("{in_force} said")), "of the {part:?}");
+        }
     }
 
     /// An agent that offers nothing to choose says so, as Codex and Antigravity do for now.
