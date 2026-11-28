@@ -2,7 +2,7 @@
 //! changes to a turn they stand for. It depends on nothing but the lines, so a recorded session replays exactly.
 
 use nullcode_protocol::{
-    Choice, DecodeError, ItemKind, Limit, Model, Models, Question, Reply, Setting, Settings, Used, Window, decode,
+    Choice, DecodeError, ItemKind, Limit, Models, Question, Reply, Setting, Settings, Used, Window, decode,
 };
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
@@ -525,34 +525,6 @@ pub fn answer(line: &str, id: u64) -> Option<Answered> {
         Answer::CallError { id: answered } if answered == id => Some(Answered::Refused),
         _ => None,
     }
-}
-
-/// The fields of each model the SDK lists that the daemon reads, which are all the adapter passes on: what the SDK
-/// lists beside them may be the account's.
-pub const MODEL_FIELDS: [&str; 3] = ["value", "displayName", "description"];
-
-/// The models the SDK listed, as `listed`, the adapter's answer, holds them, under their names, each to be chosen by
-/// the name the SDK sets it by, or `None` if it holds no list. One with no such name is passed over, and so is
-/// Claude Code's `default`, which names no model but whichever Claude Code runs on unless told otherwise.
-pub fn models(listed: serde_json::Value) -> Option<Vec<Model>> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Listed {
-        #[serde(default, deserialize_with = "lenient")]
-        value: Option<String>,
-        #[serde(default, deserialize_with = "lenient")]
-        display_name: Option<String>,
-        #[serde(default, deserialize_with = "lenient")]
-        description: Option<String>,
-    }
-    let listed: Vec<Listed> = serde_json::from_value(listed).ok()?;
-    let model = |model: Listed| {
-        let id = model.value.filter(|value| !value.trim().is_empty() && value != "default")?;
-        let name = model.display_name.filter(|name| !name.trim().is_empty());
-        let description = model.description.unwrap_or_default();
-        Some(Model { name: name.unwrap_or_else(|| id.clone()), description, id })
-    };
-    Some(listed.into_iter().filter_map(model).collect())
 }
 
 /// Whether `line` is the adapter's report of its own failure, whatever turn it falls in.
@@ -1147,7 +1119,7 @@ fn mode_words(mode: String) -> String {
 }
 
 /// A value of the shape `T`, or else `None`, as for a value that is missing.
-fn lenient<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+pub(super) fn lenient<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
     Ok(match Option::<Maybe<T>>::deserialize(deserializer)? {
         Some(Maybe::Expected(value)) => Some(value),
         Some(Maybe::Unexpected(_)) | None => None,

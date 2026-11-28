@@ -7,6 +7,7 @@
 //! which the thread's record keeps.
 
 mod ask;
+mod options;
 mod protocol;
 mod translate;
 
@@ -17,6 +18,7 @@ use crate::tools::{self, Bridge, Issued};
 use ask::{Asked, Question};
 use nullcode_protocol::DecodeError;
 use nullcode_protocol::{Answer, Model, ModelList, RuntimeMode, Selection, Settings, ThreadId};
+use options::{EFFORT, SERVICE_TIER, model_options};
 use protocol::{
     About, AccountReadParams, AccountResponse, ApprovalsReviewer, AskForApproval, Asking, ClientInfo, ClientRequest,
     CollaborationMode, CollaborationSettings, Granular, INVALID_PARAMS, Incoming, InitializeCapabilities,
@@ -27,7 +29,7 @@ use protocol::{
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use serde_json::value::RawValue;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -179,24 +181,25 @@ impl Codex {
             return unlisted("Codex would not begin a session to say which models it offers.");
         }
         adapter.send(&protocol::initialized());
-        let (mut models, mut cursor) = (Vec::new(), None);
+        let (mut models, mut options, mut cursor) = (Vec::new(), BTreeMap::new(), None);
         for id in 1.. {
             let page = ClientRequest::ModelList(ModelListParams { cursor });
             let Ok(page) = call::<ModelListResponse>(&mut adapter, id, page).await else {
                 return unlisted("Codex did not say which models it offers.");
             };
-            let listed = page.data.into_iter();
-            models.extend(listed.map(|model| Model {
-                id: model.model,
-                name: model.display_name,
-                description: model.description,
-            }));
+            for entry in page.data {
+                let offered = model_options(&entry);
+                if !offered.is_empty() {
+                    options.insert(entry.model.clone(), offered);
+                }
+                models.push(Model { id: entry.model, name: entry.display_name, description: entry.description });
+            }
             cursor = page.next_cursor;
             if cursor.is_none() {
                 break;
             }
         }
-        ModelList::Listed { models }
+        ModelList::Listed { models, options }
     }
 
     /// An agent for a thread whose folder is `folder`, an absolute path that is valid UTF-8, resuming `conversation`,
@@ -240,13 +243,15 @@ impl Server {
     /// request's id and the answer Codex owes it.
     async fn start(&mut self, turn: &mut Turn, text: &str) -> Result<(RequestId, Owed), TurnFailed> {
         turn.handing_over()?;
-        let Selection { model, mode, plan } = turn.selection();
+        let Selection { model, mode, plan, mut options } = turn.selection();
         let model = model.map(|model| model.id);
         let (approval_policy, approvals_reviewer, sandbox_policy) = policy(mode);
-        // Sent with every turn, so that a turn after Plan leaves it.
+        let mut chosen = |option: &str| options.remove(option).map(|value| value.id);
+        let (effort, service_tier) = (chosen(EFFORT), chosen(SERVICE_TIER));
+        // Sent with every turn, so that a turn after Plan leaves it. Its effort would take over from the turn's own.
         let collaboration_mode = model.clone().or_else(|| self.model.clone()).map(|model| CollaborationMode {
             mode: if plan { ModeKind::Plan } else { ModeKind::Default },
-            settings: CollaborationSettings { model },
+            settings: CollaborationSettings { model, reasoning_effort: effort.clone() },
         });
         let params = TurnStartParams {
             thread_id: self.conversation.clone(),
@@ -255,6 +260,8 @@ impl Server {
             approval_policy,
             approvals_reviewer,
             sandbox_policy,
+            effort,
+            service_tier,
             collaboration_mode,
         };
         let id = self.next_id();

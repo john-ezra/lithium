@@ -1,12 +1,14 @@
 use nullcode_protocol::{
     Answer, Attachment, Bytes, Change, Choice, ClientMessage, ContentHash, Contents, Cut, DaemonMessage, DelegatedFrom,
     Delivery, Diff, FileDiff, Head, Heard, Hello, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, Model,
-    ModelList, Models, NewWorktree, Question, Questions, Removable, Reply, Request, RuntimeMode, Selection, SendId,
-    Setting, Settings, Since, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent,
-    ThreadId, ThreadState, ThreadSummary, Uncommitted, Used, WaitingMessage, Window, decode, encode,
+    ModelList, ModelOption, Models, NewWorktree, OptionValue, Options, Question, Questions, Remembered, Removable,
+    Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Since, Task, TaskEnd, TaskStatus, TerminalEvent,
+    TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Uncommitted, Used,
+    WaitingMessage, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::num::NonZeroU32;
 
@@ -62,8 +64,16 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let model = Model { id: text.clone(), name: text.clone(), description: text.clone() };
     let selections: Vec<_> = RuntimeMode::ALL
         .into_iter()
-        .map(|mode| Selection { model: None, mode, plan: false })
-        .chain([Selection { model: Some(model.clone()), mode: RuntimeMode::Auto, plan: true }])
+        .map(|mode| Selection { mode, ..Selection::default() })
+        .chain([Selection {
+            model: Some(model.clone()),
+            mode: RuntimeMode::Auto,
+            plan: true,
+            options: Options::from([(
+                text.clone(),
+                OptionValue { id: text.clone(), label: text.clone(), description: String::new(), default: true },
+            )]),
+        }])
         .collect();
     let task = Task {
         id: 1,
@@ -159,7 +169,10 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::Diff { thread, request: u64::MAX });
     round_trip(&ClientMessage::Models { agent: text.clone() });
     let models = vec![model, Model { id: text.clone(), name: text.clone(), description: String::new() }];
-    round_trip(&DaemonMessage::Models { agent: text.clone(), models: ModelList::Listed { models } });
+    let value = |default| OptionValue { id: text.clone(), label: text.clone(), description: text.clone(), default };
+    let option = ModelOption { id: text.clone(), label: text.clone(), values: vec![value(true), value(false)] };
+    let options = BTreeMap::from([(text.clone(), vec![option])]);
+    round_trip(&DaemonMessage::Models { agent: text.clone(), models: ModelList::Listed { models, options } });
     round_trip(&DaemonMessage::Models { agent: text.clone(), models: ModelList::Unavailable { reason: text.clone() } });
     let changes = every(Change::Added, |change| match change {
         Change::Added => Some(Change::Deleted),
@@ -231,8 +244,13 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         .map(|state| ThreadSummary { state, title: text.clone(), ..snapshot.summary() });
     let agents = vec!["claude".to_owned(), "test".to_owned()];
     let choosing = vec!["claude".to_owned()];
-    round_trip(&DaemonMessage::List { agents, choosing, threads: summaries.to_vec() });
-    round_trip(&DaemonMessage::List { agents: Vec::new(), choosing: Vec::new(), threads: Vec::new() });
+    let remembered = Remembered { model: selections.last().unwrap().model.clone(), options: BTreeMap::new() };
+    let remembered = BTreeMap::from([(text.clone(), remembered)]);
+    round_trip(&DaemonMessage::List { agents, choosing, remembered: remembered.clone(), threads: summaries.to_vec() });
+    let (agents, choosing, threads) = (Vec::new(), Vec::new(), Vec::new());
+    round_trip(&DaemonMessage::List { agents, choosing, remembered: BTreeMap::new(), threads });
+    let remembered = Remembered { options: BTreeMap::from([(text.clone(), Options::new())]), ..Remembered::default() };
+    round_trip(&DaemonMessage::Remembered { agent: text.clone(), remembered });
     round_trip(&DaemonMessage::Listed { thread: summaries[2].clone() });
     round_trip(&ClientMessage::Delete { thread, remove_worktree: false });
     round_trip(&ClientMessage::Delete { thread, remove_worktree: true });

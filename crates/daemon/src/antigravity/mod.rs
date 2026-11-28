@@ -22,7 +22,7 @@ use nullcode_protocol::{Answer, ItemId, Model, ModelList, Selection, ThreadId};
 use rpc::{Calls, Incoming, Refusal, Unreadable};
 use serde::Serialize;
 use serde_json::value::RawValue;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -109,7 +109,7 @@ impl Antigravity {
             let models = models.lock().expect("the models are consistent").clone();
             let listed = match models.is_empty() {
                 true => ModelList::Unavailable { reason: NOT_YET_LISTED.to_owned() },
-                false => ModelList::Listed { models },
+                false => ModelList::Listed { models, options: BTreeMap::new() },
             };
             Box::pin(std::future::ready(listed))
         })

@@ -9,6 +9,7 @@
 //!                        each Git worktree the daemon made for a thread, by its repository's name and its branch's,
 //!                        each made a folder's own name
 //! machines/              this machine's key and its pairings with others, which the daemon's pairing keeps
+//! remembered             what the user last sent on each agent, which new threads start on, as JSON, replaced whole
 //! ```
 //!
 //! A thread's file is its only copy. Loading a thread replays its changes, and every later change is appended,
@@ -81,6 +82,7 @@ struct Inner {
     threads: PathBuf,
     worktrees: PathBuf,
     machines: PathBuf,
+    remembered: PathBuf,
     content: Content,
     next_thread: AtomicU64,
     /// Where the highest id given is written, and the highest written there, held while it is written.
@@ -256,9 +258,10 @@ impl Store {
         let content = private_directory(directory, "content")?;
         let worktrees = private_directory(directory, "worktrees")?;
         let machines = private_directory(directory, "machines")?;
-        let last_thread = directory.join("last-thread");
-        // What a daemon that died as it wrote `last-thread` left.
+        let (last_thread, remembered) = (directory.join("last-thread"), directory.join("remembered"));
+        // What a daemon that died as it wrote either left.
         let _ = std::fs::remove_file(incoming(&last_thread));
+        let _ = std::fs::remove_file(incoming(&remembered));
         let written = read_last_thread(&last_thread)?;
         let highest = thread_ids(&threads)?.into_iter().rev().find(|id| id.0 <= MAX_ID).map_or(0, |id| id.0);
         let next_thread = highest.max(written) + 1;
@@ -267,6 +270,7 @@ impl Store {
             threads,
             worktrees,
             machines,
+            remembered,
             content,
             next_thread: AtomicU64::new(next_thread),
             last_thread: (last_thread, Mutex::new(written)),
@@ -319,6 +323,11 @@ impl Store {
     /// Where the daemon keeps this machine's key and its pairings.
     pub(crate) fn machines(&self) -> &Path {
         &self.0.machines
+    }
+
+    /// Where the daemon keeps what it remembers of the user's choices for new threads.
+    pub(crate) fn remembered(&self) -> &Path {
+        &self.0.remembered
     }
 
     /// Where the daemon makes the worktrees it makes for threads.

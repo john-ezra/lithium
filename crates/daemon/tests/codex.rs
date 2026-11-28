@@ -7,8 +7,8 @@ mod client;
 use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Thinking, ToolCall, UserMessage};
 use client::{Client, Run, SocketPath, supervised, temp_folder};
 use nullcode_protocol::{
-    Answer, Attachment, ClientMessage, Heard, ItemId, ItemKind, ItemState, Limit, Limits, Model, Request, RuntimeMode,
-    Selection, SendId, Setting, Settings, Thread, Used, Window,
+    Answer, Attachment, ClientMessage, Heard, ItemId, ItemKind, ItemState, Limit, Limits, Model, OptionValue, Request,
+    RuntimeMode, Selection, SendId, Setting, Settings, Thread, Used, Window,
 };
 use nullcoded::{Adapter, Agents, Codex};
 use serde::Deserialize;
@@ -786,9 +786,10 @@ fn tool_server_asks(id: i64, form: Value) -> Value {
     })
 }
 
-/// The model and mode a message is sent on reach Codex with its turn, as T3 Code tells Codex of them.
+/// The model, mode, reasoning effort, and service tier a message is sent on reach Codex with its turn, as T3 Code tells
+/// Codex of them.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_model_and_mode_a_message_is_sent_on_reach_codex_with_its_turn() {
+async fn the_model_mode_and_options_a_message_is_sent_on_reach_codex_with_its_turn() {
     let exchanges = vec![exchange(json!({"id": 3, "method": "turn/start"}), {
         let [replied, completed] = reply("turn", "Planned.");
         [turn_started(3, "turn"), replied, completed]
@@ -799,7 +800,11 @@ async fn the_model_and_mode_a_message_is_sent_on_reach_codex_with_its_turn() {
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
     let model = Model { id: "gpt-6.2-sol".to_owned(), name: "GPT-6.2 Sol".to_owned(), description: String::new() };
-    let selection = Selection { model: Some(model), mode: RuntimeMode::Auto, plan: true };
+    let value =
+        |id: &str| OptionValue { id: id.to_owned(), label: id.to_owned(), description: String::new(), default: false };
+    let options =
+        [("reasoningEffort", "high"), ("serviceTier", "fast")].map(|(id, chosen)| (id.to_owned(), value(chosen)));
+    let selection = Selection { model: Some(model), mode: RuntimeMode::Auto, plan: true, options: options.into() };
     client.exchange_on(&mut thread, "Plan it", Some(selection)).await;
 
     let params = &played(&given).await[0][4]["params"];
@@ -807,7 +812,9 @@ async fn the_model_and_mode_a_message_is_sent_on_reach_codex_with_its_turn() {
         (&params["model"], &params["approvalPolicy"], &params["approvalsReviewer"], &params["sandboxPolicy"]),
         (&json!("gpt-6.2-sol"), &json!("on-request"), &json!("auto_review"), &json!({"type": "workspaceWrite"}))
     );
-    assert_eq!(params["collaborationMode"], json!({"mode": "plan", "settings": {"model": "gpt-6.2-sol"}}));
+    assert_eq!((&params["effort"], &params["serviceTier"]), (&json!("high"), &json!("fast")));
+    let settings = json!({"model": "gpt-6.2-sol", "reasoning_effort": "high"});
+    assert_eq!(params["collaborationMode"], json!({"mode": "plan", "settings": settings}));
 }
 
 /// In Full access, where a new thread starts, a command Codex asks to run and a tool server's request are allowed
