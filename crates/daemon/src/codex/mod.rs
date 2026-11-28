@@ -1205,6 +1205,7 @@ impl Following<'_> {
                 }
             }
             Step::Settled(settings) => self.turn.settings(settings),
+            Step::Context(context) => self.turn.context(context),
             Step::Ended(outcome) => {
                 // Codex has resolved every request of the turn by now; any still open is answered all the same, so
                 // that nothing of Codex's could wait on it.

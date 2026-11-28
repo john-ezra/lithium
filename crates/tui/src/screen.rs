@@ -923,9 +923,9 @@ const AGES_EVERY: Duration = Duration::from_secs(30);
 const SETTING_MOST: usize = 24;
 
 /// What the session row says, in `room` columns: on its left the `model` and the `mode`, and on its right the context
-/// and the limits, as much as fits of what `said` says of them, in one order at every width, so that a narrower row never shows what a
-/// wider one did not: first the limits `said` has give way before the model, down to the first of those it keeps;
-/// then the model; then the mode; and then the rest of those kept, one by one.
+/// and the limits, as much as fits of what `said` says of them, in one order at every width, so that a narrower row
+/// never shows what a wider one did not: first those `said` has give way before the model, down to the first of those
+/// it keeps; then the model; then the mode; and then the rest of those kept, one by one.
 fn session<'a>(app: &App, model: &str, mode: &str, said: &'a Said, room: usize) -> (String, Option<&'a Form>) {
     let both = [model, mode].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
     let lefts = [both.as_str(), mode, ""];

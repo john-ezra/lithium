@@ -50,7 +50,10 @@
 //! moment that message is handed to the agent. A [`ClientMessage::Models`] asks which models an agent offers, with the
 //! [`ModelOption`]s of each, which the daemon asks the agent's provider once and then holds, and answers with a
 //! [`DaemonMessage::Models`]. The daemon remembers, for each agent, the model and options of the last message the user
-//! sent on it, which a new thread of it starts on, as [`Remembered`] says, and tells the list of it.
+//! sent on it, which a new thread of it starts on, as [`Remembered`] says, and the agent last sent on, and tells the
+//! list of it. A new thread starts in the permission mode [`DaemonMessage::NewThreads`] names, which a
+//! [`ClientMessage::SetDefaultMode`] sets, unless its project's own [`Defaults`] say otherwise. A thread holds how full
+//! its model's context window is, as its provider last said, as [`Thread::context`], which is not kept on disk.
 //!
 //! An agent may delegate a task to a child thread through the daemon's tools. The parent holds each task it delegated
 //! as a [`Task`], from [`ThreadEvent::TaskStarted`] to [`ThreadEvent::TaskEnded`], which carries the result; the child
@@ -84,7 +87,8 @@
 //! has, under a title of the user's. Every thread belongs to one, [`Thread::project`], the project of the folder it
 //! was started in, or, for one an agent delegated a task to, its parent's. A [`ClientMessage::AddProject`] adds a
 //! folder as a project, or finds the project that has it, and a [`ClientMessage::RenameProject`] and a
-//! [`ClientMessage::RemoveProject`] rename and remove one; removing a project deletes its threads, as
+//! [`ClientMessage::RemoveProject`] rename and remove one, and a [`ClientMessage::SetProjectDefaults`] sets what its
+//! new threads start on; removing a project deletes its threads, as
 //! [`ClientMessage::Delete`] does each, and leaves its folder and every worktree as they are. The list of threads holds
 //! the projects too, a project with no threads among them, and tells of each that is added, renamed, or removed.
 //!
