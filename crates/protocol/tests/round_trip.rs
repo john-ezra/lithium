@@ -154,6 +154,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     }
     round_trip(&ClientMessage::Open { thread });
     round_trip(&ClientMessage::Interrupt { thread, turn: item });
+    round_trip(&ClientMessage::Stop { thread });
     round_trip(&ClientMessage::Answer { thread, item, answer: Answer::Allow });
     round_trip(&ClientMessage::Answer { thread, item, answer: Answer::Deny });
     round_trip(&ClientMessage::Reply { thread, item, question: 1, reply: replies[0].clone() });

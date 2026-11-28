@@ -294,7 +294,7 @@ async fn a_program_reaches_the_daemons_tools_through_the_bridge_and_is_told_what
     assert!(opened["result"]["capabilities"]["tools"].is_object(), "{opened}");
     let listed = bridge.ask("tools/list", json!({})).await;
     let names: Vec<_> = listed["result"]["tools"].as_array().unwrap().iter().map(|tool| &tool["name"]).collect();
-    assert_eq!(names, ["orchestrator_capabilities", "delegate_task", "task_status"], "{listed}");
+    assert_eq!(names, ["orchestrator_capabilities", "delegate_task", "task_status", "task_cancel"], "{listed}");
     let answer = bridge.ask("tools/call", json!({"name": "orchestrator_capabilities", "arguments": {}})).await;
 
     let result = &answer["result"];
@@ -571,4 +571,69 @@ fn a_daemon_stopped_while_a_child_runs_comes_back_with_the_task_failed_and_the_p
     assert!(text.starts_with("The daemon stopped during this turn"), "{text}");
     let woken = told(&thread, 1).unwrap();
     assert!(woken.starts_with(&format!("Delegated task 1 (Say hello.) in child thread {} [failed]:", child.0)));
+}
+
+/// The stand-in thread a delegation of [`HOLD`] to Claude started from the bridge `bridge`, whose turn holds, with
+/// the bridge its own program was given and a client that follows it.
+async fn holding_child(path: &SocketPath, bridge: &mut Bridged) -> (ThreadId, Bridged, Client, Thread) {
+    std::fs::remove_file(options_file(path)).unwrap();
+    let (_, child) =
+        started(&bridge.delegate(json!({"task": HOLD, "title": "Child", "target": {"agent": "claude"}})).await);
+    let mut client = Client::join(&path.0).await;
+    let mut thread = client.open(child).await;
+    // Until the stand-in has taken the task up, an interrupt would only take it back.
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_some() && !thread.items.is_empty()).await;
+    let mut bridge = Bridged::start(&server(path).await);
+    bridge.initialize().await;
+    (child, bridge, client, thread)
+}
+
+/// The user's stop of a thread stops the tree it delegated to, three deep: every turn in it ends interrupted, each
+/// task ends with that, and nothing wakes the thread stopped, nor the child between.
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_a_thread_stops_the_tasks_it_delegated_down_the_tree_and_wakes_none() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let (_, mut child_bridge, mut child_client, mut child) = holding_child(&path, &mut bridge).await;
+    let (_, _grandchild_bridge, mut grandchild_client, mut grandchild) = holding_child(&path, &mut child_bridge).await;
+
+    client.send(ClientMessage::Stop { thread: thread.id }).await;
+    let ended = |thread: &Thread| {
+        let interrupted = thread.items.last().is_some_and(|item| item.kind == ItemKind::Interruption);
+        interrupted && thread.running_turn.is_none() && thread.tasks.iter().all(|task| task.ended.is_some())
+    };
+    grandchild_client.follow_until(&mut grandchild, ended).await;
+    child_client.follow_until(&mut child, ended).await;
+    client.follow_until(&mut thread, ended).await;
+
+    assert!(grandchild.tasks.is_empty());
+    for thread in [&thread, &child] {
+        let task = thread.task(1).unwrap();
+        assert_eq!(task.ended.as_ref().map(|ended| ended.status), Some(TaskStatus::Interrupted));
+        assert_eq!(task.delivered, Some(Delivery::Read), "the stopped thread is to be woken: {task:?}");
+        assert!(thread.waiting.is_empty(), "{:?}", thread.waiting);
+    }
+}
+
+/// A child deleted before its task ends ends the task as stopped, and the parent, idle, is woken with that.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_child_ends_its_task_as_stopped_and_wakes_the_parent() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let (child, _child_bridge, _child_client, _) = holding_child(&path, &mut bridge).await;
+    interrupt(&mut client, &mut thread).await;
+
+    let mut deleting = Client::join(&path.0).await;
+    deleting.send(ClientMessage::Delete { thread: child, remove_worktree: false }).await;
+    client.follow_until(&mut thread, |thread| told(thread, 1).is_some()).await;
+
+    let ended = thread.task(1).unwrap().ended.clone().unwrap();
+    assert_eq!(ended.status, TaskStatus::Cancelled);
+    assert!(told(&thread, 1).unwrap().starts_with(&format!("Delegated task 1 (Child) in child thread {}", child.0)));
 }

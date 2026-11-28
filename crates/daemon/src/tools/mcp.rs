@@ -53,7 +53,7 @@ pub(super) struct Failure {
 }
 
 /// Every tool the daemon serves, in the order they are listed.
-const TOOLS: &[Tool] = &[capabilities::TOOL, delegate::DELEGATE, delegate::STATUS];
+const TOOLS: &[Tool] = &[capabilities::TOOL, delegate::DELEGATE, delegate::STATUS, delegate::CANCEL];
 
 /// A request's id, as the protocol has them: a number or a string, never `null`.
 #[derive(Serialize, Deserialize)]

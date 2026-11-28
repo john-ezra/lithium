@@ -151,6 +151,12 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         }
                         continue;
                     }
+                    ClientMessage::Stop { thread: id } => {
+                        if let Some(thread) = daemon.thread(id) {
+                            crate::delegation::stop(daemon, &thread);
+                        }
+                        continue;
+                    }
                     ClientMessage::Answer { thread: id, item, answer } => {
                         if let Some(thread) = daemon.thread(id) {
                             thread.answer(item, answer);

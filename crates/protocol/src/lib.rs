@@ -123,7 +123,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 20;
+pub const PROTOCOL_VERSION: u32 = 21;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +193,11 @@ pub enum ClientMessage {
     /// interrupt of a turn that is not running then, one that has ended or has yet to start, changes nothing, then or
     /// later.
     Interrupt { thread: ThreadId, turn: ItemId },
+    /// Stops `thread`, as the user's stop does: each task it delegated that has yet to end is stopped, its child
+    /// stopped so in turn, down the tree, and none of them wakes the thread; and its turn, whichever runs, if one does,
+    /// is interrupted as by [`ClientMessage::Interrupt`]. An interrupt stops only the turn, and a child stopped so
+    /// still wakes its parent.
+    Stop { thread: ThreadId },
     /// Answers the agent's [`ItemKind::PermissionRequest`] `item`, if it is still open when the daemon receives the
     /// answer: the answer reaches the agent and every client, as [`ThreadEvent::Answered`]. An answer to a request
     /// that has ended, or whose turn the user has interrupted, changes nothing.
@@ -542,7 +547,8 @@ pub enum ThreadEvent {
         status: TaskStatus,
         result: Attachment,
     },
-    /// The agent read what the task numbered `task` came to, which is then not woken for.
+    /// The agent read what the task numbered `task` came to, or is not to be told of it, as once the thread is stopped
+    /// or its agent cancels the task, which is then not woken for, whether or not it has ended yet.
     TaskDelivered {
         task: u32,
     },
@@ -606,7 +612,7 @@ pub enum TaskStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Delivery {
-    /// The agent read it.
+    /// The agent read it, or is not to be told of it.
     Read,
     /// The daemon told it, in the message of this id, a [`ThreadEvent::WakeWaiting`].
     Wake(ItemId),

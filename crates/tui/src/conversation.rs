@@ -7,7 +7,7 @@ use crate::fit::{columns, cut_end, least, one_line, printable, wrapped, wrapped_
 use crate::page;
 use nullcode_protocol::{
     Answer, Attachment, ClientMessage, Item, ItemId, ItemKind, ItemState, Question, Reply, Task, TaskStatus, Thread,
-    ThreadEvent,
+    ThreadEvent, ThreadId,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -46,6 +46,9 @@ pub struct Conversation {
     width: u16,
     /// The request or the questions that ask, as the panel shows them.
     asking: Option<Asking>,
+    /// What asks in each thread under this one, the tasks it delegated and theirs, which asks in the panel after the
+    /// thread's own.
+    delegated: Vec<Delegated>,
     /// What the message box holds, which the questions that ask may be replied to in.
     typed: String,
     /// Counts each start of the answer keys' moment, so that only the timer of the latest has them act.
@@ -95,6 +98,7 @@ impl Conversation {
                 given: page::Rows::default(),
                 width: app.size().0,
                 asking: None,
+                delegated: Vec::new(),
                 typed: String::new(),
                 arming: 0,
                 theme: app.theme(),
@@ -168,7 +172,7 @@ impl Conversation {
                 (question_line(question, at, count), 0, vec![QUESTION_HINTS], choice_rows(question).len())
             }
         };
-        let line = wrapped(app, &line, room).len().min(LINE_ROWS);
+        let line = wrapped(app, &self.led(app, asking, line), room).len().min(LINE_ROWS);
         let whole = named.iter().flat_map(|hints| hints.iter()).all(|hint| hint.chars().count() <= room);
         let keys = match self.reachable && whole {
             true => choices + named.iter().map(|hints| hint_rows(hints, room).len()).max().unwrap_or(0),
@@ -353,6 +357,12 @@ impl Conversation {
                 Body::Wake(words)
             }
             ItemKind::UserMessage => {
+                // A child thread's first message is the task its parent's agent gave it.
+                if self.thread.delegated_from.is_some()
+                    && self.thread.items.first().map(|first| first.id) == Some(item.id)
+                {
+                    column.add(&Text::new(app, "Task from its parent").fg(theme.muted).italic());
+                }
                 let typed = Text::new(app, "");
                 column.add(&quote(app, theme.accent, &typed));
                 Body::Plain(typed)
@@ -468,25 +478,36 @@ impl Conversation {
             let replied = item.questions.as_ref().map_or(0, |questions| questions.replies.len());
             (item.text.clone(), item.attachments.len(), replied)
         };
-        let now = asking(&self.thread).map(|item| (item.id, shown(item)));
-        let before = self.asking.as_ref().map(|asking| asking.item);
+        let own = asking(&self.thread).map(|item| (self.thread.id, item));
+        let delegated = self.delegated.iter().map(|delegated| (delegated.thread, &delegated.item));
+        let now = own.or(delegated.into_iter().next()).map(|(thread, item)| (thread, item.id, item.kind, shown(item)));
+        let before = self.asking.as_ref().map(|asking| (asking.thread, asking.item));
         let unchanged = match (&self.asking, &now) {
-            (Some(asking), Some((item, shown))) => asking.item == *item && asking.shown == *shown,
+            (Some(asking), Some((thread, item, _, shown))) => {
+                (asking.thread, asking.item) == (*thread, *item) && asking.shown == *shown
+            }
             (None, None) => true,
             _ => false,
         };
         if !unchanged {
-            let after = now.as_ref().map(|(item, _)| *item);
-            let answering = |item| match self::item(&self.thread, item).map(|item| item.kind) {
-                Some(ItemKind::Question) => Answering::Question(Choosing::default()),
+            let after = now.as_ref().map(|(thread, item, ..)| (*thread, *item));
+            let answering = |kind| match kind {
+                ItemKind::Question => Answering::Question(Choosing::default()),
                 _ => Answering::Request { ready: false },
             };
-            self.asking = now.map(|(item, shown)| Asking { item, shown, armed: false, answering: answering(item) });
+            self.asking = now.map(|(thread, item, kind, shown)| Asking {
+                thread,
+                item,
+                shown,
+                armed: false,
+                answering: answering(kind),
+            });
             if self.asking.is_some() {
                 self.arm(app);
             }
             if after != before {
-                for item in before.into_iter().chain(after) {
+                let own = self.thread.id;
+                for (_, item) in before.into_iter().chain(after).filter(|(thread, _)| *thread == own) {
                     self.draw(app, item);
                 }
             }
@@ -520,7 +541,30 @@ impl Conversation {
 
     /// What asks, and where its keys stand.
     fn asking_item(&self) -> Option<(&Asking, &Item)> {
-        self.asking.as_ref().and_then(|asking| Some((asking, item(&self.thread, asking.item)?)))
+        let asking = self.asking.as_ref()?;
+        Some((asking, asked_in(&self.thread, &self.delegated, asking.thread, asking.item)?))
+    }
+
+    /// Takes `delegated` as what asks in the threads under this one, each the first that asks in its thread, which
+    /// ask in the panel in that order once nothing of the thread's own does.
+    /// Says whether that changed anything.
+    pub fn set_delegated(&mut self, app: &App, delegated: Vec<Delegated>) -> bool {
+        let changed = self.delegated != delegated;
+        if changed {
+            self.delegated = delegated;
+            self.follow_asking(app);
+        }
+        changed
+    }
+
+    /// The panel's line for `line`, the line of what asks, led by the title of the thread it is of, if that is one
+    /// under this thread.
+    fn led(&self, app: &App, asking: &Asking, line: String) -> String {
+        let delegated = self.delegated.iter().find(|delegated| delegated.thread == asking.thread);
+        match (delegated, line.strip_prefix("? ")) {
+            (Some(delegated), Some(rest)) => format!("? {}: {rest}", one_line(app, &delegated.title)),
+            _ => line,
+        }
     }
 
     /// Shows what asks in the panel, each part in the rows given it, or else hides the panel: a request's line, a
@@ -554,6 +598,7 @@ impl Conversation {
                 (question_line(question, at, count), &[][..], keys)
             }
         };
+        let line = self.led(app, asking, line);
         let line = wrapped_within(app, &line, room, usize::from(rows.line)).join("\n");
         let rest = line.strip_prefix('?').unwrap_or(&line).to_owned();
         panel.lines.line.set_text(vec!["?".fg(theme.warning).bold(), rest.into()]).height(rows.line);
@@ -567,6 +612,10 @@ impl Conversation {
     /// text, so the message box keeps every other key; enter allows a request ctrl+y was pressed for, and any other
     /// key cancels that.
     pub fn key(&mut self, app: &App, key: &KeyEvent) -> Key {
+        if key.matches("escape") && self.reachable && self.delegates() {
+            self.cancel(app);
+            return Key::Sends(ClientMessage::Stop { thread: self.thread.id });
+        }
         if key.matches("escape")
             && let Some(turn) = self.interruptible()
         {
@@ -585,11 +634,11 @@ impl Conversation {
     /// to, and ctrl+n denies it.
     fn request_key(&mut self, app: &App, key: &KeyEvent) -> Key {
         let (allow, deny) = (key.matches("ctrl+y"), key.matches("ctrl+n"));
-        let Some(&Asking { item: request, armed, answering: Answering::Request { ready }, .. }) = self.asking.as_ref()
+        let Some(&Asking { thread, item: request, armed, answering: Answering::Request { ready }, .. }) =
+            self.asking.as_ref()
         else {
             return Key::Passed;
         };
-        let thread = self.thread.id;
         let answer = |answer| Key::Sends(ClientMessage::Answer { thread, item: request, answer });
         if ready && key.matches("enter") {
             return answer(Answer::Allow);
@@ -608,8 +657,9 @@ impl Conversation {
         if key.kind == KeyEventKind::Repeat {
             return Key::Taken;
         }
-        let deliberate =
-            item(&self.thread, request).and_then(|item| item.request).is_some_and(|asked| asked.deliberate);
+        let deliberate = asked_in(&self.thread, &self.delegated, thread, request)
+            .and_then(|item| item.request)
+            .is_some_and(|asked| asked.deliberate);
         match (deny, deliberate) {
             (true, _) => answer(Answer::Deny),
             (false, false) => answer(Answer::Allow),
@@ -642,9 +692,10 @@ impl Conversation {
         if key.kind == KeyEventKind::Repeat {
             return Key::Taken;
         }
-        let Self { thread, asking: Some(asking), typed, .. } = self else { return Key::Taken };
+        let Self { thread, delegated, asking: Some(asking), typed, .. } = self else { return Key::Taken };
         let Answering::Question(choosing) = &mut asking.answering else { return Key::Taken };
-        let Some((at, question, _)) = item(thread, asking.item).and_then(shown_question) else { return Key::Taken };
+        let item = asked_in(thread, delegated, asking.thread, asking.item);
+        let Some((at, question, _)) = item.and_then(shown_question) else { return Key::Taken };
         let rows = choice_rows(question);
         let Choosing { mark, picked } = choosing;
         let reply = match rows[*mark] {
@@ -669,7 +720,7 @@ impl Conversation {
             self.draw_panel(app);
             return Key::Taken;
         };
-        Key::Sends(ClientMessage::Reply { thread: thread.id, item: asking.item, question: at, reply })
+        Key::Sends(ClientMessage::Reply { thread: asking.thread, item: asking.item, question: at, reply })
     }
 
     /// Cancels an allow begun, if one was.
@@ -692,6 +743,11 @@ impl Conversation {
     /// Whether escape interrupts a turn now.
     pub fn interrupts(&self) -> bool {
         self.interruptible().is_some()
+    }
+
+    /// Whether a task the thread delegated has yet to end, which escape then stops, down the tree, with the turn.
+    pub fn delegates(&self) -> bool {
+        self.thread.tasks.iter().any(|task| task.ended.is_none())
     }
 }
 
@@ -734,8 +790,31 @@ fn draw_rows(
     }
 }
 
+/// What asks in a thread under the one shown, which a task of it or of a thread under it was delegated to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Delegated {
+    pub thread: ThreadId,
+    /// The thread's title, which leads what it asks in the panel.
+    pub title: String,
+    /// Its permission request or questions that ask, the first that asks in it.
+    pub item: Item,
+}
+
+/// The item `id` of the thread `of`: the thread's own, or what asks in one under it among `delegated`.
+fn asked_in<'a>(thread: &'a Thread, delegated: &'a [Delegated], of: ThreadId, id: ItemId) -> Option<&'a Item> {
+    if of == thread.id {
+        return item(thread, id);
+    }
+    delegated
+        .iter()
+        .find(|delegated| delegated.thread == of && delegated.item.id == id)
+        .map(|delegated| &delegated.item)
+}
+
 /// The permission request or the questions that ask, and where the keys that answer them stand.
 struct Asking {
+    /// The thread it asks in: the one shown, or one under it.
+    thread: ThreadId,
     item: ItemId,
     /// The item's text, how many attachments it has, and how many of its questions have replies, as the panel shows
     /// them. A change to any starts the answer keys' moment over.
@@ -1043,7 +1122,7 @@ struct Card {
 const RESULT_LINES: usize = 3;
 
 /// How a task that ended as `status` is said to have ended.
-fn outcome(status: TaskStatus) -> &'static str {
+pub(crate) fn outcome(status: TaskStatus) -> &'static str {
     match status {
         TaskStatus::Completed => "finished",
         TaskStatus::Failed => "failed",
@@ -1240,7 +1319,7 @@ fn item(thread: &Thread, id: ItemId) -> Option<&Item> {
 
 /// The permission request or the questions of `thread` that ask: the oldest of them still open, which the keys
 /// answer. The others that are open wait their turn.
-fn asking(thread: &Thread) -> Option<&Item> {
+pub(crate) fn asking(thread: &Thread) -> Option<&Item> {
     thread.items.iter().find(|item| item.kind.asks_the_user() && item.state == ItemState::Open)
 }
 

@@ -1,3 +1,4 @@
+mod agents;
 mod catch_up;
 mod changes;
 mod chooser;

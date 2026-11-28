@@ -10,6 +10,10 @@
 //! A child's mode is never broader than its parent's: the four runtime modes are ranked as they are ordered, and
 //! planning is narrower than not planning.
 //!
+//! The user's stop of a thread stops every task under it, down the tree, and none of them wakes the thread stopped;
+//! a child stopped by itself, from its own page, still wakes its parent with what it came to, as does an interrupt,
+//! which stops only the turn.
+//!
 //! A daemon that stops while a child runs comes back with the child's turn failed, as every such turn is, which
 //! settles it and so ends its task; and with every ended task its parent's agent was not told of woken for.
 
@@ -127,6 +131,26 @@ pub(crate) async fn delegate(daemon: &Daemon, parent: ThreadId, asked: Asked) ->
         }
     }
     Ok(parent.task(task.id).unwrap_or(task))
+}
+
+/// Stops `thread`, as the user's stop does: each task it delegated that has yet to end is stopped as [`cancel`] stops
+/// it, down the tree, and the turn that runs, if one does, is interrupted.
+pub(crate) fn stop(daemon: &Daemon, thread: &Thread) {
+    for task in thread.unended_tasks() {
+        cancel(daemon, thread, &task);
+    }
+    thread.interrupt_running();
+}
+
+/// Cancels `task` of `parent`: its end wakes nothing, and its child, if it has yet to end, is stopped as [`stop`]
+/// says, so that its own children are too. A task that has ended keeps what it came to.
+pub(crate) fn cancel(daemon: &Daemon, parent: &Thread, task: &Task) {
+    parent.dispose(task.id);
+    if task.ended.is_none()
+        && let Some(child) = daemon.thread(task.child)
+    {
+        stop(daemon, &child);
+    }
 }
 
 /// Follows each task of each thread among `threads` that has not ended, as a daemon that comes back does: one whose

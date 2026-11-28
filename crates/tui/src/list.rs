@@ -254,10 +254,45 @@ impl List {
         self.threads.remove(&id);
     }
 
-    /// How many threads but `besides` ask the user's permission.
+    /// How many of the list's rows but `besides` ask the user's permission, a thread or one under it, but for
+    /// `besides` itself.
     pub fn asking_besides(&self, besides: Option<ThreadId>) -> usize {
-        let asks = |thread: &&ThreadSummary| thread.state == ThreadState::Asking && Some(thread.id) != besides;
-        self.threads.values().filter(asks).count()
+        let rows = rows(&self.threads);
+        let asks = |row: &&Row| matches!(row, Row::Thread(thread) if Some(thread.id) != besides && self.asks(thread.id, besides));
+        rows.iter().filter(asks).count()
+    }
+
+    /// The summary of the thread `id`, row or not, as the daemon last told it.
+    pub fn summary(&self, id: ThreadId) -> Option<&ThreadSummary> {
+        self.threads.get(&id)
+    }
+
+    /// The threads a task of `id` was delegated to.
+    fn children(&self, id: ThreadId) -> impl Iterator<Item = &ThreadSummary> {
+        self.threads.values().filter(move |thread| thread.parent == Some(id))
+    }
+
+    /// Whether the thread `id`, unless it is `besides`, or one under it, a task of it or of one under it was
+    /// delegated to, asks the user's permission, so that its row asks for them.
+    fn asks(&self, id: ThreadId, besides: Option<ThreadId>) -> bool {
+        let own =
+            Some(id) != besides && self.threads.get(&id).is_some_and(|thread| thread.state == ThreadState::Asking);
+        own || self.children(id).any(|child| self.asks(child.id, besides))
+    }
+
+    /// How many threads a task of `id` was delegated to still run.
+    fn running_children(&self, id: ThreadId) -> usize {
+        let runs = |child: &&ThreadSummary| matches!(child.state, ThreadState::Working | ThreadState::Asking);
+        self.children(id).filter(runs).count()
+    }
+
+    /// The row the thread `id` shows in: its own, or, for one a task was delegated to, its parent's.
+    fn row_of(&self, id: ThreadId) -> ThreadId {
+        match self.threads.get(&id).and_then(|thread| thread.parent).filter(|parent| self.threads.contains_key(parent))
+        {
+            Some(parent) => self.row_of(parent),
+            None => id,
+        }
     }
 
     /// Shows the list in place of whatever shows, choosing the first thread that asks, but `shown`, the thread the
@@ -325,8 +360,9 @@ impl List {
             Row::Thread(thread) => Some(*thread),
             Row::Folder(_) => None,
         });
-        let asking = threads.clone().find(|thread| thread.state == ThreadState::Asking && Some(thread.id) != shown);
-        let chosen = asking.map(|thread| thread.id).or(shown.filter(|shown| self.threads.contains_key(shown)));
+        let shown = shown.filter(|shown| self.threads.contains_key(shown)).map(|shown| self.row_of(shown));
+        let asking = threads.clone().find(|thread| Some(thread.id) != shown && self.asks(thread.id, None));
+        let chosen = asking.map(|thread| thread.id).or(shown);
         let chosen = chosen.or(self.cursor.filter(|cursor| self.threads.contains_key(cursor)));
         self.cursor = chosen.or(threads.map(|thread| thread.id).next());
     }
@@ -491,6 +527,16 @@ impl List {
             return None;
         }
         let mut lines = [vec![naming], wrapped(app, DELETES, inside)].concat();
+        let running = match self.running_children(confirming.thread) {
+            0 => None,
+            1 => Some(
+                "Its running delegated task runs on, as a thread of its own, and its result is dropped.".to_owned(),
+            ),
+            count => Some(format!(
+                "Its {count} running delegated tasks run on, as threads of their own, and their results are dropped."
+            )),
+        };
+        lines.extend(running.iter().flat_map(|running| wrapped(app, running, inside)));
         if let Offer::Worktree(Removable { folder, uncommitted }) = &confirming.offer {
             // Named as T3 Code names it, by its last folder, which is its branch's name unless that was taken.
             let name = one_line(app, folder.rsplit('/').next().unwrap_or(folder));
@@ -564,6 +610,7 @@ impl List {
                     }
                     let (word, color) = match self.deleting.contains_key(&thread.id) {
                         true => ("deleting", theme.muted),
+                        false if self.asks(thread.id, None) => state_word(ThreadState::Asking, theme),
                         false => state_word(thread.state, theme),
                     };
                     let mut room = inside.saturating_sub(2 + STATE_COLUMNS);
@@ -578,6 +625,11 @@ impl List {
                         }
                         shows
                     };
+                    let running = match self.running_children(thread.id) {
+                        0 => String::new(),
+                        count => format!("{count} running"),
+                    };
+                    let shows_running = !running.is_empty() && shows(&running);
                     let branch = branch_shown(app, thread.head.as_ref(), thread.worktree);
                     let shows_branch = branch.is_empty() || shows(&branch);
                     let shows_agent = shows_branch && shows(&agent_name);
@@ -590,6 +642,9 @@ impl List {
                     view.add(&mark);
                     view.add(&Text::new(app, word).fg(color).width(STATE_COLUMNS as u16).wrap(WrapMode::None));
                     view.add(&Text::new(app, vec![title]).grow(1.0).wrap(WrapMode::None));
+                    if shows_running {
+                        view.add(&Text::new(app, format!("  {running}")).fg(theme.muted).wrap(WrapMode::None));
+                    }
                     if shows_branch && !branch.is_empty() {
                         view.add(&Text::new(app, format!("  {branch}")).fg(theme.muted).wrap(WrapMode::None));
                     }

@@ -135,6 +135,11 @@ impl Thread {
         self.record.lock().thread.task(id).cloned()
     }
 
+    /// The tasks the thread's agent delegated that have yet to end.
+    pub(crate) fn unended_tasks(&self) -> Vec<Task> {
+        self.record.lock().thread.tasks.iter().filter(|task| task.ended.is_none()).cloned().collect()
+    }
+
     /// Records that the thread's agent delegated a task, made by `task` of its number and of the thread's latest item,
     /// as [`Record::start_task`] says.
     pub(crate) fn start_task(
@@ -157,6 +162,12 @@ impl Thread {
     /// Records that the agent read what the task `task` came to, if it has ended and was not delivered before.
     pub(crate) fn deliver(&self, task: u32) {
         self.record.deliver(task);
+    }
+
+    /// Records that the agent is not to be told what the task `task` comes to, unless it was told already, so that
+    /// its end wakes nothing, as once the thread is stopped or the agent cancels the task.
+    pub(crate) fn dispose(&self, task: u32) {
+        self.record.dispose(task);
     }
 
     /// Whether a turn runs: one the agent began by itself, or one that answers a message, from when the message is
@@ -215,7 +226,12 @@ impl Thread {
     /// agent and has yet to be taken up: an interrupt of a turn that has ended, or has yet to start, changes nothing,
     /// then or later.
     pub fn interrupt(&self, turn: ItemId) {
-        self.record.interrupt(turn);
+        self.record.interrupt(Some(turn));
+    }
+
+    /// Interrupts the turn that runs now, whichever it is, as [`Self::interrupt`] does that turn.
+    pub fn interrupt_running(&self) {
+        self.record.interrupt(None);
     }
 
     /// Answers the permission request `item`, if it is open now and its turn has not been interrupted.
@@ -578,6 +594,14 @@ impl Record {
         }
     }
 
+    /// Records that the agent is not to be told what the task `task` comes to, if it was not told already.
+    fn dispose(&self, task: u32) {
+        let mut state = self.lock();
+        if state.thread.task(task).is_some_and(|task| task.delivered.is_none()) {
+            Self::publish_locked(&mut state, ThreadEvent::TaskDelivered { task });
+        }
+    }
+
     /// Queues a wake, if no turn runs, as [`Self::wake_locked`] says, and says whether it did.
     pub(crate) fn wake(&self) -> bool {
         let mut state = self.lock();
@@ -638,13 +662,13 @@ impl Record {
         state.thread.items.iter().rev().find(open).filter(|_| !Self::interrupted(state))
     }
 
-    /// Records that the user interrupted the turn that the item `turn` opened, if that turn is running, taken up or
-    /// not, and has not been interrupted already, and tells its agent. The requests and questions still open end
+    /// Records that the user interrupted the turn that the item `turn` opened, or with `None` the turn that runs, if
+    /// that turn is running, taken up or not, and has not been interrupted already, and tells its agent. The requests and questions still open end
     /// unanswered then.
-    fn interrupt(&self, turn: ItemId) {
+    fn interrupt(&self, turn: Option<ItemId>) {
         let mut state = self.lock();
         let pending = state.turn.as_ref().and_then(|running| running.pending);
-        if state.thread.running_turn != Some(turn) && pending != Some(turn) {
+        if turn.is_some_and(|turn| state.thread.running_turn != Some(turn) && pending != Some(turn)) {
             return;
         }
         let Some(interrupt) = state.turn.as_mut().and_then(|running| running.interrupt.take()) else {

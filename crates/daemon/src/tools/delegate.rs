@@ -1,4 +1,5 @@
-//! `delegate_task` and `task_status`: an agent hands a task to a child thread, and reads what it came to.
+//! `delegate_task`, `task_status`, and `task_cancel`: an agent hands a task to a child thread, reads what it came to,
+//! and stops it.
 
 use super::Caller;
 use super::mcp::{Calling, Failure, NOT_ACTIVE, Tool};
@@ -52,6 +53,30 @@ pub(super) const STATUS: Tool = Tool {
     read_only: true,
     call: status,
 };
+
+pub(super) const CANCEL: Tool = Tool {
+    name: "task_cancel",
+    title: "Cancel a delegated task",
+    description: "Stops a task this thread delegated: its child's turn, and every task the child delegated, down the \
+                  tree. This thread is then not woken for it. A task that has ended keeps its result.",
+    input: || {
+        json!({
+            "type": "object",
+            "properties": {
+                "taskId": {"type": "integer", "minimum": 1},
+                "reason": {"type": "string", "maxLength": REASON_LIMIT},
+                "clientRequestId": {"type": "string", "maxLength": REQUEST_LIMIT},
+            },
+            "required": ["taskId"],
+            "additionalProperties": false,
+        })
+    },
+    read_only: false,
+    call: cancel,
+};
+
+/// The longest reason a cancel may give, in characters.
+const REASON_LIMIT: usize = 2_000;
 
 fn delegate_input() -> Value {
     let modes: Vec<&str> = std::iter::once("inherit").chain(RuntimeMode::ALL.map(mode_name)).collect();
@@ -173,11 +198,29 @@ async fn wait(caller: &Caller, task: &Task, timeout: Duration) -> bool {
 }
 
 fn status(caller: Caller, arguments: Map<String, Value>) -> Calling {
+    Box::pin(async move { read(&caller, task_id(&arguments)?, false).await })
+}
+
+/// A call's `taskId`.
+fn task_id(arguments: &Map<String, Value>) -> Result<u32, Failure> {
+    let id = arguments.get("taskId").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok());
+    id.ok_or_else(|| invalid("`taskId` must be the number of a task this thread delegated.".to_owned()))
+}
+
+fn cancel(caller: Caller, arguments: Map<String, Value>) -> Calling {
     Box::pin(async move {
-        let id = arguments.get("taskId").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok());
-        let id =
-            id.ok_or_else(|| invalid("`taskId` must be the number of a task this thread delegated.".to_owned()))?;
-        read(&caller, id, false).await
+        let id = task_id(&arguments)?;
+        // Read only to refuse one too long, as nothing keeps either.
+        text(&arguments, "reason", REASON_LIMIT)?;
+        text(&arguments, "clientRequestId", REQUEST_LIMIT)?;
+        let gone = || Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() };
+        let parent = caller.daemon.thread(caller.thread).ok_or_else(gone)?;
+        let Some(task) = parent.task(id) else {
+            return Err(Failure { code: "task_not_found", message: format!("This thread delegated no task {id}.") });
+        };
+        delegation::cancel(&caller.daemon, &parent, &task);
+        let status = task.ended.as_ref().map_or("cancel_requested", |ended| status_name(ended.status));
+        Ok(json!({"taskId": id, "status": status}))
     })
 }
 

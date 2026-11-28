@@ -1,16 +1,21 @@
 //! The screen: a thread, or a view that takes its place, as the list of the daemon's threads does, which ctrl+t
 //! shows, what has changed in the thread's folder, which ctrl+o shows, the thread's terminal, which ctrl+] shows, and
-//! the chooser of what the thread runs on, which ctrl+p shows.
+//! the chooser of what the thread runs on, which ctrl+p shows, and the agents of the thread, which ctrl+a shows: the
+//! thread it was delegated from and the tasks it delegated.
+//!
+//! The screen follows the threads under the one shown, the tasks it delegated that have yet to end and theirs, so
+//! that what they ask the user asks on its page too.
 //!
 //! A thread shows as a bar, a row under it of what its agent runs on and its limits, its conversation, and a message
 //! box. The screen decides which shows, and keeps what the connection follows: a thread opened once stays followed, so
 //! going back to it shows it at once, as it stands, and each new connection the link brings after one drops is asked
 //! again for every thread followed.
 
+use crate::agents::{self, Agent, Agents};
 use crate::catch_up::same;
 use crate::changes::{Asked, Changes};
 use crate::chooser::{self, Chooser, Chose};
-use crate::conversation::{Conversation, Key};
+use crate::conversation::{self, Conversation, Delegated, Key};
 use crate::fit::{
     columns, cut_end, cut_start, fitted, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
 };
@@ -21,7 +26,7 @@ use crate::page;
 use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
 use nullcode_protocol::{
-    ClientMessage, DaemonMessage, NewWorktree, Reply, Selection, SendId, Thread, ThreadEvent, ThreadId,
+    ClientMessage, DaemonMessage, NewWorktree, Reply, Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadState,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -102,7 +107,8 @@ pub fn build(
     let changes = Changes::new(app);
     let terminal = TerminalPage::new(app);
     let chooser = Chooser::new(app);
-    app.root().add(&page).add(&list.view).add(&changes.view).add(&terminal.view).add(&chooser.view);
+    let agents = Agents::new(app);
+    app.root().add(&page).add(&list.view).add(&changes.view).add(&terminal.view).add(&chooser.view).add(&agents.view);
     let mut following = HashSet::new();
     let shown = match start {
         Start::Thread(thread) => {
@@ -132,6 +138,7 @@ pub fn build(
         changes,
         terminal,
         chooser,
+        agents,
         home,
         machine,
         disconnected: None,
@@ -244,6 +251,9 @@ pub fn build(
                     }
                 }
             }
+            if !matches!(message, DaemonMessage::Terminal { .. } | DaemonMessage::Diff { .. }) {
+                screen.follow_delegated(app);
+            }
         }
     });
     app.on_message({
@@ -346,6 +356,8 @@ enum Over {
     Terminal,
     /// What the thread shown is to run on.
     Chooser,
+    /// The thread the thread shown was delegated from, and the tasks it delegated.
+    Agents,
 }
 
 impl Over {
@@ -353,7 +365,7 @@ impl Over {
     fn is_about_the_thread(self) -> bool {
         match self {
             Self::List => false,
-            Self::Changes | Self::Terminal | Self::Chooser => true,
+            Self::Changes | Self::Terminal | Self::Chooser | Self::Agents => true,
         }
     }
 }
@@ -499,6 +511,7 @@ struct Screen {
     changes: Changes,
     terminal: TerminalPage,
     chooser: Chooser,
+    agents: Agents,
     /// The home directory, which folders show from as `~`.
     home: Option<String>,
     /// The other machine the daemon runs on, by the name this one knows it by, if it runs on one.
@@ -663,7 +676,14 @@ impl Screen {
                 Over::Changes => self.changes_key(app, key) && !key.matches("ctrl+c"),
                 Over::Terminal => self.terminal_key(app, key),
                 Over::Chooser => self.chooser_key(app, key) && !key.matches("ctrl+c"),
+                Over::Agents => self.agents_key(app, key) && !key.matches("ctrl+c"),
             };
+        }
+        if key.matches("ctrl+a") {
+            if self.shown_id().is_some() {
+                self.cover(app, Over::Agents);
+            }
+            return true;
         }
         if key.matches("ctrl+t") {
             if !self.starting() {
@@ -726,20 +746,20 @@ impl Screen {
             conversation.borrow_mut().set_typed(app, self.message.text());
         }
         let width = usize::from(app.size().0);
-        let (title, folder, branch, agent, state, running, enter_allows) = match &self.shown {
+        let (title, folder, branch, agent, state, (running, delegates), enter_allows) = match &self.shown {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
                 let state = state_word(thread.state(), &self.theme).0;
                 let (folder, agent) = (thread.folder.clone(), thread.agent.clone());
-                let (title, branch) =
-                    (thread.title().into_owned(), branch_shown(app, thread.head.as_ref(), thread.worktree));
-                (title, folder, branch, agent, state, conversation.interrupts(), conversation.enter_allows())
+                let (title, branch) = (self.titled(thread), branch_shown(app, thread.head.as_ref(), thread.worktree));
+                let stops = (conversation.interrupts(), conversation.delegates());
+                (title, folder, branch, agent, state, stops, conversation.enter_allows())
             }
             Shown::New(New { agent, folder, stage, .. }) => {
                 let state = if matches!(stage, Stage::Starting(_)) { "starting" } else { "idle" };
                 let agent = agent.as_ref().or(self.first_agent.as_ref()).cloned().unwrap_or_default();
-                (String::new(), folder.clone(), String::new(), agent, state, false, false)
+                (String::new(), folder.clone(), String::new(), agent, state, (false, false), false)
             }
         };
         let terminal = matches!(&self.shown, Shown::Thread(conversation) if conversation.borrow().thread().terminal);
@@ -772,12 +792,14 @@ impl Screen {
         // The views of a thread the daemon has, which it is asked for.
         let views = reachable && self.shown_id().is_some();
         let hints = [
-            (reachable && running).then_some("esc interrupt"),
+            (reachable && delegates).then_some("esc stop"),
+            (reachable && running && !delegates).then_some("esc interrupt"),
             Some("ctrl+t threads"),
             (!self.kept.is_empty()).then_some("ctrl+r kept"),
             // Enter allows the request ctrl+y was pressed for.
             (reachable && !enter_allows && !naming).then_some("enter send"),
             views.then_some("ctrl+o changes"),
+            (views && self.has_agents()).then_some("ctrl+a agents"),
             (reachable && !self.starting() && self.selection().is_some()).then_some("ctrl+p settings"),
             naming.then_some("tab message"),
             (worktree && !naming).then_some("tab branch"),
@@ -1017,6 +1039,7 @@ impl Screen {
         self.message.set_text(text);
         self.notes = notes;
         self.reveal(app);
+        self.follow_delegated(app);
     }
 
     /// Shows the list in place of the thread, choosing the first thread that asks the user's permission, if another
@@ -1046,6 +1069,10 @@ impl Screen {
                 self.draw_over(app);
             }
             Over::Chooser => self.chooser.show(app, self.selection().unwrap_or_default()),
+            Over::Agents => {
+                let (title, agents) = self.agents_of().unwrap_or_default();
+                self.agents.show(app, &title, agents);
+            }
         }
     }
 
@@ -1106,6 +1133,102 @@ impl Screen {
         }
     }
 
+    /// Acts on `key` while the agents of the thread shown show, and says whether it did, as it does every key: enter
+    /// opens the thread chosen, x stops it, if it runs and the daemon can be told, and escape goes back.
+    fn agents_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        match self.agents.key(key) {
+            Some(agents::Chosen::Open(id)) => self.open(app, id),
+            Some(agents::Chosen::Stop(thread)) if self.disconnected.is_none() => {
+                (self.send)(ClientMessage::Stop { thread });
+            }
+            Some(agents::Chosen::Back) => self.reveal(app),
+            _ => self.draw_over(app),
+        }
+        true
+    }
+
+    /// The title of the thread shown, and its agents, for the agents' view: the thread it was delegated from, while
+    /// the daemon has it, and then the tasks it delegated, newest first.
+    fn agents_of(&self) -> Option<(String, Vec<Agent>)> {
+        let Shown::Thread(conversation) = &self.shown else { return None };
+        let conversation = conversation.borrow();
+        let thread = conversation.thread();
+        let parent = thread.delegated_from.as_ref().and_then(|from| {
+            let summary = self.list.summary(from.thread)?;
+            let (title, runs_on) = (summary.title.clone(), summary.agent.clone());
+            Some(Agent { thread: from.thread, state: "parent", runs: false, title, runs_on })
+        });
+        let tasks = thread.tasks.iter().rev().map(|task| {
+            let (state, runs) = match (&task.ended, self.list.summary(task.child).map(|child| child.state)) {
+                (Some(ended), _) => (conversation::outcome(ended.status), false),
+                (None, Some(ThreadState::Asking)) => ("asking", true),
+                (None, Some(_)) => ("running", true),
+                (None, None) => ("starting", true),
+            };
+            let model = task.selection.as_ref().and_then(|selection| selection.model.as_ref());
+            let runs_on = format!("{} · {}", task.agent, model.map_or("default", |model| model.name.as_str()));
+            Agent { thread: task.child, state, runs, title: task.title.clone(), runs_on }
+        });
+        Some((thread.title().into_owned(), parent.into_iter().chain(tasks).collect()))
+    }
+
+    /// Whether the thread shown was delegated from another, or has delegated a task, so that its agents' view has
+    /// something to show.
+    fn has_agents(&self) -> bool {
+        let Shown::Thread(conversation) = &self.shown else { return false };
+        let conversation = conversation.borrow();
+        let thread = conversation.thread();
+        thread.delegated_from.is_some() || !thread.tasks.is_empty()
+    }
+
+    /// The title `thread` shows by in its bar: its own, and for a child thread, after it, the thread it was delegated
+    /// from, while the daemon has it.
+    fn titled(&self, thread: &Thread) -> String {
+        let parent = thread.delegated_from.as_ref().and_then(|from| self.list.summary(from.thread));
+        match parent {
+            Some(parent) if !parent.title.is_empty() => format!("{} · for {}", thread.title(), parent.title),
+            _ => thread.title().into_owned(),
+        }
+    }
+
+    /// Follows each thread under the one shown, the child of each task it delegated that has yet to end, and theirs,
+    /// asking the daemon to open each the connection does not follow yet; and has the thread's page ask what each
+    /// asks, in the order of the tasks, the nearest first.
+    fn follow_delegated(&mut self, app: &App) {
+        let Shown::Thread(conversation) = &self.shown else { return };
+        let conversation = conversation.clone();
+        let unended = |thread: &Thread| -> Vec<ThreadId> {
+            thread.tasks.iter().filter(|task| task.ended.is_none()).map(|task| task.child).collect()
+        };
+        let mut under: VecDeque<ThreadId> = unended(conversation.borrow().thread()).into();
+        let (mut delegated, mut unopened) = (Vec::new(), Vec::new());
+        while let Some(id) = under.pop_front() {
+            match self.followed.get(&id) {
+                Some(child) => {
+                    if let Some(item) = conversation::asking(child) {
+                        let title = child.title().into_owned();
+                        delegated.push(Delegated { thread: id, title, item: item.clone() });
+                    }
+                    under.extend(unended(child));
+                }
+                None if !self.following.contains(&id) => unopened.push(id),
+                None => {}
+            }
+        }
+        for id in unopened {
+            let asked = self.opening.iter().any(|opening| matches!(opening, Opening::Thread(asked) if *asked == id));
+            if !asked && self.disconnected.is_none() && (self.send)(ClientMessage::Open { thread: id }) {
+                self.opening.push_back(Opening::Thread(id));
+            }
+        }
+        if conversation.borrow_mut().set_delegated(app, delegated) {
+            self.refresh(app);
+        }
+        if self.over == Some(Over::Agents) {
+            self.draw_over(app);
+        }
+    }
+
     /// Shows the terminal of the thread shown in the page's place, or in the place of the view that shows there,
     /// asking the daemon for it, if the thread is one the daemon has and the daemon can be asked.
     fn show_terminal(&mut self, app: &App) {
@@ -1141,6 +1264,7 @@ impl Screen {
                 }
             }
             Over::Chooser => self.chooser.hide(),
+            Over::Agents => self.agents.hide(),
         }
     }
 
@@ -1160,6 +1284,10 @@ impl Screen {
                 self.draw_terminal(app);
             }
             Some(Over::Chooser) => self.chooser.draw(app),
+            Some(Over::Agents) => {
+                let (title, agents) = self.agents_of().unwrap_or_default();
+                self.agents.draw(app, &title, agents);
+            }
             None => {}
         }
     }
@@ -3262,5 +3390,54 @@ mod tests {
         );
         assert!(asked.contains("Delete “Another store's thread”?"), "{asked}");
         assert_eq!(sent.borrow().last(), Some(&ClientMessage::Delete { thread: ThreadId(4), remove_worktree: false }));
+    }
+
+    /// A thread that delegated the task "Write the notes" to the thread 5, which asks permission to write notes.txt,
+    /// and that child, as the daemon has them, with the list that names both.
+    fn delegating() -> (Thread, Thread, DaemonMessage) {
+        let mut parent = earlier();
+        parent.tasks.push(nullcode_protocol::Task {
+            id: 1,
+            child: ThreadId(5),
+            title: "Write the notes".to_owned(),
+            agent: "test".to_owned(),
+            selection: None,
+            request: None,
+            after: Some(ItemId(1)),
+            ended: None,
+            delivered: None,
+        });
+        let mut child = notes(5);
+        child.delegated_from =
+            Some(nullcode_protocol::DelegatedFrom { thread: THREAD, task: 1, title: "Write the notes".to_owned() });
+        let mut listed = summary(5, PROJECT, "Write the notes", ThreadState::Asking);
+        listed.parent = Some(THREAD);
+        let threads = vec![summary(THREAD.0, PROJECT, "Earlier question", ThreadState::Working), listed];
+        (parent, child, DaemonMessage::List { agents: vec!["test".to_owned()], threads, choosing: Vec::new() })
+    }
+
+    /// A child's permission request asks on its parent's page too, led by the child's title, and the answer keys
+    /// there answer it in the child; once the child holds an answer, from any page, it asks there no more.
+    #[test]
+    fn a_childs_request_asks_on_its_parents_page_and_is_answered_in_the_child() {
+        let (parent, child, list) = delegating();
+        let (app, sent) = showing(80, 24, parent);
+        app.proxy().send(list).unwrap();
+        settled(&app);
+        let asked_open = unnamed(&sent.borrow());
+        app.proxy().send(DaemonMessage::Opened { thread: child }).unwrap();
+        app.advance(ARM_AFTER);
+        let asking = settled(&app);
+        app.press("ctrl+y");
+        let answered = unnamed(&sent.borrow());
+        let answer = ThreadEvent::Answered { item: ItemId(2), answer: Answer::Allow };
+        app.proxy().send(DaemonMessage::Event { thread: ThreadId(5), event: answer }).unwrap();
+        let after = settled(&app);
+
+        assert_eq!(asked_open, [ClientMessage::Open { thread: ThreadId(5) }]);
+        assert!(asking.contains("? Write the notes: Write notes.txt"), "{asking}");
+        let allow = ClientMessage::Answer { thread: ThreadId(5), item: ItemId(2), answer: Answer::Allow };
+        assert_eq!(answered.last(), Some(&allow), "{answered:?}");
+        assert!(!after.contains("Write notes.txt"), "{after}");
     }
 }
