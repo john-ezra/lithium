@@ -1,26 +1,20 @@
 //! Sees what Null Code's programs reach for, every file they open, every socket they make, and every address they
-//! connect or send to, and judges it against what they are allowed. It is a tool for checking the programs, and neither of them links it.
+//! connect or send to, and judges it against what they are allowed. It is a tool for checking the programs, and
+//! neither of them links it.
 //!
 //! [`Observed`] runs a program and records each [`Reach`] it attempts, and which program made it; [`Allowed`] holds
-//! the rules it is judged by, [`ClaudeAdapter`] the rules of Claude's adapter, [`Git`] those of the daemon's `git`, and
-//! [`Shell`] those of a thread's terminal. All are Linux's alone: on macOS nothing is observed.
+//! the rules it is judged by. Both are Linux's alone: on macOS nothing is observed.
 
 #![cfg(target_os = "linux")]
 
-mod adapter;
 mod allowed;
 mod calls;
-mod git;
 mod observe;
 mod reach;
-mod shell;
 
-pub use adapter::{ClaudeAdapter, SDK};
 pub use allowed::{Allowed, Breach, Places};
-pub use git::Git;
 pub use observe::{Observation, Observed};
 pub use reach::{Address, Named, Reach, Reached};
-pub use shell::Shell;
 
 /// What the check's conversation with Claude says to `reach-claude`, its stand-in for `claude`, and what the stand-in
 /// does and says for each, so that the conversation takes each path the daemon takes with Claude.

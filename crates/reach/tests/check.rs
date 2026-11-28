@@ -44,6 +44,7 @@ impl Probed {
             socket: directory.join("run/nullcoded.sock"),
             folder: directory.join("folder"),
             programs: vec![PROBE.into()],
+            git: Vec::new(),
         };
         Self { places, directory, secret }
     }
@@ -63,7 +64,7 @@ impl Probed {
         let observation = Observed::start(probe).unwrap().finish(Duration::from_secs(10)).unwrap();
         let ended = observation.status.success() || observation.ended_at.is_some();
         assert!(ended, "the probe failed doing {act:?}");
-        let breaches = Allowed::new(&self.places).unwrap().breaches(&observation.reaches);
+        let breaches = Allowed::new(self.places.clone()).breaches(&observation.reaches);
         (observation.reaches.into_iter().map(|reached| reached.reach).collect(), breaches)
     }
 }
@@ -208,19 +209,6 @@ fn a_process_that_asks_not_to_be_traced_fails_the_check_and_is_never_started() {
     assert!(!marker.exists(), "the process that asked not to be traced ran on, unobserved");
 }
 
-#[test]
-fn the_overcommit_setting_glibc_reads_as_a_thread_gives_part_of_its_heap_back_passes() {
-    let probed = Probed::new("give-back");
-
-    // Each block is under the 128 KiB from which glibc maps a block apart, and the two freed together are over the
-    // 128 KiB it keeps free at the top of a thread's heap, past which it gives the rest back.
-    let (reached, breaches) = probed.run(&["in-thread", "free", &(100 * 1024).to_string()]);
-
-    let read = "open /proc/sys/vm/overcommit_memory";
-    assert!(reached.iter().any(|reach| reach.to_string() == read), "the setting was not read: {reached:#?}");
-    assert!(breaches.is_empty(), "reading the setting was refused: {breaches:#?}");
-}
-
 /// Node sets up a ring as it starts, through which it would open and read files out of the observer's sight.
 #[test]
 fn setting_up_an_io_uring_fails_as_on_a_kernel_without_it_and_reaches_nothing() {
@@ -277,21 +265,6 @@ fn a_call_the_observer_cannot_read_fails_the_check() {
     let seen = String::from_utf8_lossy(&output.stdout);
     let said = "the observer could not read a call the program made: Input/output error";
     assert!(seen.contains(said), "the observer did not say plainly what it could not see: {seen}");
-}
-
-#[test]
-fn a_planted_name_lookup_fails_the_check() {
-    let probed = Probed::new("lookup");
-
-    let (_, breaches) = probed.run(&["look-up", "localhost"]);
-
-    // Whichever services glibc asks, it reads which to ask first. It then reaches past files either way: a resolver's
-    // address to ask it, or, with the two addresses every system gives localhost, a socket of each family to choose
-    // between them. The first refused call ends it, so which is reported depends on the services this system asks.
-    assert!(reported(&breaches, "open /etc/nsswitch.conf"), "the lookup's files passed: {breaches:#?}");
-    let socket = breaches.iter().any(|breach| matches!(breach.reach, Reach::Socket { .. }));
-    let address = breaches.iter().any(|breach| matches!(breach.reach, Reach::Address { .. }));
-    assert!(socket || address, "the lookup's sockets passed: {breaches:#?}");
 }
 
 #[test]

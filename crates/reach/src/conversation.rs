@@ -2,13 +2,13 @@
 //! new worktree of a repository, whose terminal is opened, with a stand-in for the user's shell, and come back to, and
 //! whose changes it then shows; and, where the Agent SDK is installed, another with Claude, through its adapter and
 //! the SDK, with a stand-in for `claude`; every program in them observed, the `git` the daemon runs among them, and
-//! everything they reached judged, each conversation's by the rules of what it runs.
+//! everything they reached judged.
 
 use crate::terminal::Terminal;
 use nullcode_protocol::{Answer, Hello, ItemKind, ItemState, Thread, ThreadId, decode, temporary_path_for_sockets};
 use nullcode_reach::shell_stand_in::{EXIT, HEARD, PROMPT};
 use nullcode_reach::stand_in::{CALL_A_TOOL, RAN, REFUSED, RESUMED, STOPPED, WAIT as WAIT_TO_BE_INTERRUPTED, WAITING};
-use nullcode_reach::{Address, Allowed, ClaudeAdapter, Git, Observation, Observed, Places, Reach, Reached, SDK, Shell};
+use nullcode_reach::{Address, Allowed, Observation, Observed, Places, Reach, Reached};
 use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -83,52 +83,41 @@ pub fn check(daemon: &Path, interface: &Path, stand_in: &Path, shell: &Path) -> 
         Ok(daemon_runs) => daemon_runs,
         Err(error) => return failed(error),
     };
-    let claude = match Claude::installed(&daemon_runs, &places, stand_in) {
+    let claude = match Claude::installed(&daemon_runs, stand_in) {
         Ok(claude) => claude,
         Err(error) => return failed(error),
     };
-    let with_the_test_agent = match allowed(&places, &daemon_runs, None) {
-        Ok(allowed) => allowed,
-        Err(error) => return failed(error),
-    };
-    let with_claude = match claude.as_ref().map(|claude| allowed(&places, &daemon_runs, Some(claude))).transpose() {
+    let allowed = match allowed(&places, &daemon_runs, claude.as_ref()) {
         Ok(allowed) => allowed,
         Err(error) => return failed(error),
     };
     let log = scratch.0.join("daemon.log");
     let runs = RefCell::new(Vec::new());
     let mut conversation = converse_with_the_test_agent(&places, &daemon_runs, &log, &runs);
-    let mut conversations = vec![(&with_the_test_agent, runs.into_inner())];
-    if let (Ok(others), Some(claude), Some(with_claude)) = (&conversation, &claude, &with_claude) {
-        let runs = RefCell::new(Vec::new());
+    if let (Ok(others), Some(claude)) = (&conversation, &claude) {
         conversation =
             converse_with_claude(&places, &daemon_runs, claude, others, &log, &runs).map(|()| others.clone());
-        conversations.push((with_claude, runs.into_inner()));
     }
 
     println!("nullcode-reach: what each program reached in the conversations, in the order first reached:");
     let mut breaches = Vec::new();
     let mut unseen = Vec::new();
-    for (allowed, runs) in &conversations {
-        for run in runs {
-            println!("  {}", run.name);
-            if let Some(Reached { by, reach }) = &run.observation.ended_at {
-                println!(
-                    "    ended by the observer, before the kernel ran it, at: {}: {reach}",
-                    program(by.as_deref())
-                );
+    let runs = runs.into_inner();
+    for run in &runs {
+        println!("  {}", run.name);
+        if let Some(Reached { by, reach }) = &run.observation.ended_at {
+            println!("    ended by the observer, before the kernel ran it, at: {}: {reach}", program(by.as_deref()));
+        }
+        for (by, reaches) in by_program(&run.observation.reaches) {
+            println!("    {}", program(by));
+            for reach in reaches {
+                println!("      {reach}");
             }
-            for (by, reaches) in by_program(&run.observation.reaches) {
-                println!("    {}", program(by));
-                for reach in reaches {
-                    println!("      {reach}");
-                }
-            }
-            breaches.extend(allowed.breaches(&run.observation.reaches).into_iter().map(|breach| (run.name, breach)));
-            // What a conversation that did not happen did not do proves nothing.
-            if conversation.is_ok() {
-                unseen.extend(missing(run).into_iter().map(|expected| (run.name, expected)));
-            }
+        }
+        breaches.extend(allowed.breaches(&run.observation.reaches).into_iter().map(|breach| (run.name, breach)));
+        // What a conversation that did not happen did not do proves nothing.
+        if conversation.is_ok() {
+            unseen.extend(missing(run).into_iter().map(|expected| (run.name, expected)));
         }
     }
     if let Err(error) = &conversation {
@@ -158,27 +147,22 @@ pub fn check(daemon: &Path, interface: &Path, stand_in: &Path, shell: &Path) -> 
         for (name, breach) in breaches {
             eprintln!("  {name}: {}: {breach}", program(breach.by.as_deref()));
         }
-        eprintln!(
-            "The rules are in crates/reach/src/allowed.rs, those of Claude's adapter in crates/reach/src/adapter.rs, \
-             those of the daemon's git in crates/reach/src/git.rs, and those of a thread's terminal in \
-             crates/reach/src/shell.rs."
-        );
+        eprintln!("The rules are in crates/reach/src/allowed.rs.");
     }
     ExitCode::FAILURE
 }
 
-/// What the programs of a conversation may reach: every program's rules, and the rules of each program the
-/// conversation runs besides the daemon and the interface, and of what the daemon does to run it: the daemon's `git`,
-/// in both, since both threads work in the repository; the shell of a thread's terminal, in the conversation with the
-/// test agent, the one that opens it; and Claude's adapter, in the conversation with `claude`. Neither conversation
-/// is judged by rules only the other needs.
+/// What the programs may reach, run where `places` says: the rules, with every program the conversations run besides
+/// the daemon and the interface, as the daemon finds each, and the daemon's `git`, which they do not fence.
 fn allowed(places: &Places, daemon_runs: &DaemonRuns, claude: Option<&Claude>) -> Result<Allowed, String> {
-    let allowed = Allowed::new(places).and_then(|allowed| allowed.with_git(&daemon_runs.git));
-    let allowed = match claude {
-        Some(claude) => allowed.and_then(|allowed| allowed.with_adapter(&claude.adapter)),
-        None => allowed.and_then(|allowed| allowed.with_shell(&daemon_runs.shell)),
-    };
-    allowed.map_err(|error| format!("cannot work out what the programs are allowed: {error}"))
+    let canonical = |path: &Path| std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()));
+    let mut programs = places.programs.clone();
+    programs.push(canonical(&daemon_runs.shell)?);
+    if let Some(claude) = claude {
+        programs.extend([canonical(&claude.node)?, canonical(&claude.claude)?, adapter_directory()]);
+    }
+    let git = vec![canonical(&daemon_runs.git)?, daemon_runs.git_programs.clone()];
+    Ok(Allowed::new(Places { programs, git, ..places.clone() }))
 }
 
 /// Each program that made any of `reaches`, and what it reached, each once, in the order first reached.
@@ -226,13 +210,14 @@ fn places(scratch: &Scratch, daemon: &Path, interface: &Path) -> Result<Places, 
         socket,
         folder,
         programs: vec![canonical(daemon)?, canonical(interface)?],
+        git: Vec::new(),
     })
 }
 
 /// Holds the conversation with the daemon's built-in test agent, recording each program's run in `runs` as it ends, or,
-/// if the conversation fails, once it has been ended, so that what each reached is judged either way. It starts a thread in a new worktree of the folder's repository, on the branch the daemon names,
-/// sends a message, and waits for the turn that answers it to end; opens the thread's terminal, types a line into its
-/// shell, and goes back to the thread, leaving the shell running as the interface quits; starts the interface again,
+/// if the conversation fails, once it has been ended, so that what each reached is judged either way. It starts a
+/// thread in a new worktree of the folder's repository, on the branch the daemon names, sends a message, and waits for
+/// the turn that answers it to end; opens the thread's terminal, types a line into its shell, and goes back to the thread, leaving the shell running as the interface quits; starts the interface again,
 /// comes back to the terminal, which shows the line the shell heard, and ends the shell. Then it changes a file of the
 /// worktree and adds two Git does not track, a file and a link, starts the daemon again, opens the thread, which the
 /// daemon reads back, shows what changed in its folder, which the daemon reads with `git` and by reading the files Git
@@ -292,8 +277,8 @@ fn converse_with_the_test_agent(
     coming_back.finish(connects())?;
     first.signal(libc::SIGTERM)?;
     // Each run starts `git`: the first to make the worktree, and each to read where the thread's folder stands.
-    let keeps = || vec![Expected::Open(kept.clone()), Expected::Start(daemon_runs.git.git.clone())];
-    let terminal_runs = [Expected::Open("/dev/ptmx".into()), Expected::Start(daemon_runs.shell.shell.clone())];
+    let keeps = || vec![Expected::Open(kept.clone()), Expected::Start(daemon_runs.git.clone())];
+    let terminal_runs = [Expected::Open("/dev/ptmx".into()), Expected::Start(daemon_runs.shell.clone())];
     first.finish(keeps().into_iter().chain(terminal_runs).collect())?;
     let exchange = [Turn { message: MESSAGE, items: vec![said(nullcoded::REPLY)] }];
     file.holds(&exchange)?;
@@ -385,9 +370,9 @@ fn converse_with_claude(
     let (thread, kept) = file.found()?;
     let adapter = || {
         vec![
-            Expected::Start(claude.adapter.node.clone()),
+            Expected::Start(claude.node.clone()),
             Expected::Open(claude.sdk.clone()),
-            Expected::Start(claude.adapter.claude.clone()),
+            Expected::Start(claude.claude.clone()),
             Expected::Open(kept.clone()),
         ]
     };
@@ -475,8 +460,14 @@ struct DaemonRuns {
     /// The directory first on the daemon's `PATH`, where the check puts the programs the daemon starts.
     bin: PathBuf,
     path: OsString,
-    git: Git,
-    shell: Shell,
+    /// `git`, by the name the daemon starts it by, the first on its `PATH`.
+    git: PathBuf,
+    /// Where `git` keeps the programs it starts itself.
+    git_programs: PathBuf,
+    /// The directory of the settings `git` is given in place of the user's, and of the files they name.
+    settings: PathBuf,
+    /// The stand-in for the user's shell, as the daemon's `SHELL` names it.
+    shell: PathBuf,
 }
 
 impl DaemonRuns {
@@ -507,14 +498,9 @@ impl DaemonRuns {
         });
         made.map_err(|error| format!("cannot write the settings for git: {error}"))?;
         let shell = std::fs::canonicalize(shell).map_err(|error| format!("{}: {error}", shell.display()))?;
-        let mut runs = Self {
-            bin,
-            path,
-            git: Git { daemon: places.programs[0].clone(), git: PathBuf::new(), programs: PathBuf::new(), settings },
-            shell: Shell { daemon: places.programs[0].clone(), shell },
-        };
-        runs.git.git = runs.put(&found, "git")?;
-        runs.git.programs = PathBuf::from(runs.git_says(&places.folder, &["--exec-path"])?.trim_end());
+        let mut runs = Self { bin, path, git: PathBuf::new(), git_programs: PathBuf::new(), settings, shell };
+        runs.git = runs.put(&found, "git")?;
+        runs.git_programs = PathBuf::from(runs.git_says(&places.folder, &["--exec-path"])?.trim_end());
         repository(&runs, &places.folder)?;
         Ok(runs)
     }
@@ -529,7 +515,7 @@ impl DaemonRuns {
     /// The environment that gives `git` the check's own settings in place of the user's and the system's.
     fn git_settings(&self) -> [(&'static str, OsString); 3] {
         [
-            ("GIT_CONFIG_GLOBAL", self.git.settings.join("config").into_os_string()),
+            ("GIT_CONFIG_GLOBAL", self.settings.join("config").into_os_string()),
             ("GIT_CONFIG_NOSYSTEM", "1".into()),
             ("GIT_ATTR_NOSYSTEM", "1".into()),
         ]
@@ -538,7 +524,7 @@ impl DaemonRuns {
     /// What `git` prints, run unobserved in `folder` with `args`, with the check's settings and nothing else of the
     /// check's environment but its `PATH`; it must succeed.
     fn git_says(&self, folder: &Path, args: &[&str]) -> Result<String, String> {
-        let mut git = Command::new(&self.git.git);
+        let mut git = Command::new(&self.git);
         git.env_clear().envs(std::env::var_os("PATH").map(|path| ("PATH", path))).envs(self.git_settings());
         git.arg("-C").arg(folder).args(args).stdin(Stdio::null()).stderr(Stdio::null());
         let output = git.output().map_err(|error| format!("cannot run git: {error}"))?;
@@ -560,10 +546,16 @@ fn repository(runs: &DaemonRuns, folder: &Path) -> Result<(), String> {
 
 /// The conversation with Claude, where the Agent SDK is installed at the version its lockfile pins.
 struct Claude {
-    adapter: ClaudeAdapter,
+    /// Node, by the name the daemon starts it by, the first `node` on its `PATH`.
+    node: PathBuf,
+    /// The stand-in for `claude`, by the name the daemon finds it by, the first on its `PATH`.
+    claude: PathBuf,
     /// The SDK's entry, which Node must be seen to open.
     sdk: PathBuf,
 }
+
+/// The Agent SDK's package, in the adapter's directory.
+const SDK: &str = "node_modules/@anthropic-ai/claude-agent-sdk";
 
 /// The directory of the daemon's adapter, without the `..` the daemon names it by where it can be followed.
 fn adapter_directory() -> PathBuf {
@@ -575,7 +567,7 @@ impl Claude {
     /// The conversation with Claude, with `stand_in` for `claude` and the first `node` on `PATH`, put first on the
     /// `PATH` the daemon `runs` with, or `None` where the SDK is not installed. Installed at another version than its
     /// lockfile pins, it is not the SDK to observe.
-    fn installed(runs: &DaemonRuns, places: &Places, stand_in: &Path) -> Result<Option<Self>, String> {
+    fn installed(runs: &DaemonRuns, stand_in: &Path) -> Result<Option<Self>, String> {
         let directory = adapter_directory();
         if pinned_sdk(&directory)?.is_none() {
             return Ok(None);
@@ -586,15 +578,7 @@ impl Claude {
         let canonical =
             |path: &Path| std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()));
         let (node, claude) = (runs.put(&node, "node")?, runs.put(&canonical(stand_in)?, "claude")?);
-        Ok(Some(Self {
-            adapter: ClaudeAdapter {
-                daemon: places.programs[0].clone(),
-                node,
-                program: nullcoded::CLAUDE_ADAPTER.into(),
-                claude,
-            },
-            sdk: canonical(&directory.join(SDK))?.join("sdk.mjs"),
-        }))
+        Ok(Some(Self { node, claude, sdk: canonical(&directory.join(SDK))?.join("sdk.mjs") }))
     }
 }
 
@@ -901,7 +885,7 @@ fn command(places: &Places, program: &Path, path: Option<&OsStr>) -> Command {
 fn start_daemon(places: &Places, program: &Path, runs: &DaemonRuns, log: &Path) -> Result<Observed, String> {
     let log = File::options().create(true).append(true).open(log).map_err(|error| format!("cannot log: {error}"))?;
     let mut daemon = command(places, program, Some(&runs.path));
-    daemon.envs(runs.git_settings()).env("SHELL", &runs.shell.shell);
+    daemon.envs(runs.git_settings()).env("SHELL", &runs.shell);
     daemon.stdin(Stdio::null()).stdout(log.try_clone().map_err(|error| error.to_string())?).stderr(log);
     Observed::start(daemon).map_err(|error| format!("cannot start the daemon: {error}"))
 }

@@ -470,17 +470,17 @@ fn name(thread: pid_t, call: &str, directory: c_int, path: Vec<u8>) -> Result<Na
     };
     let leads_to =
         walk(thread, &path).map_err(|part| unlooked(&part, format_args!("on the way along the path {call} names")))?;
-    Ok(Named { written: as_seen_by(thread, &path), leads_to: as_seen_by(thread, &leads_to) })
+    Ok(Named { written: by_name(&path), leads_to })
 }
 
 /// A part of a path the walk could not look at on the way along it, or a link there it could not read, so that where
 /// the path leads is unknown.
 #[derive(Debug)]
-pub(crate) struct Unlooked {
-    pub at: PathBuf,
+struct Unlooked {
+    at: PathBuf,
     /// "part", or "link".
-    pub what: &'static str,
-    pub error: io::Error,
+    what: &'static str,
+    error: io::Error,
 }
 
 /// That the observer could not look at the `part`, `place`.
@@ -497,7 +497,7 @@ const MOST_LINKS: usize = 40;
 /// too many, or one in a process's entry in `/proc` that names no path, as one to a socket does. A part it cannot look
 /// at for any other reason, or a link it cannot read, leaves where the path leads unknown, and is what it returns
 /// instead.
-pub(crate) fn walk(thread: pid_t, path: &Path) -> Result<PathBuf, Unlooked> {
+fn walk(thread: pid_t, path: &Path) -> Result<PathBuf, Unlooked> {
     let mut at = PathBuf::from("/");
     let mut links = 0;
     let mut rest: Vec<OsString> = parts(path);
@@ -583,26 +583,6 @@ fn by_name(path: &Path) -> PathBuf {
         }
     }
     normal
-}
-
-/// `path` with `.` and `..` worked out by name, and a path into `thread`'s own entry in `/proc`, whichever way it was
-/// named, as `/proc/self`.
-fn as_seen_by(thread: pid_t, path: &Path) -> PathBuf {
-    let normal = by_name(path);
-    let Ok(within) = normal.strip_prefix("/proc") else { return normal };
-    let mut parts = within.components();
-    let entry = parts.next().and_then(|entry| entry.as_os_str().to_str()).unwrap_or_default();
-    let own = process_of(thread);
-    let task = match entry {
-        "thread-self" => Some(thread),
-        _ => entry.parse().ok().filter(|&id| own.is_some() && process_of(id) == own),
-    };
-    let base = match task {
-        Some(task) if Some(task) == own => PathBuf::from("/proc/self"),
-        Some(task) => PathBuf::from(format!("/proc/self/task/{task}")),
-        None => return normal,
-    };
-    base.join(parts.as_path())
 }
 
 /// The process the thread `thread` belongs to.
