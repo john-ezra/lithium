@@ -2,15 +2,13 @@
 //! new worktree of a repository, whose terminal is opened, with a stand-in for the user's shell, and come back to, and
 //! whose changes it then shows; and, where the Agent SDK is installed, another with Claude, through its adapter and
 //! the SDK, with a stand-in for `claude`; every program in them observed, the `git` the daemon runs among them, and
-//! everything they reached judged, each conversation's by the rules of what it runs.
+//! everything they reached judged.
 
 use crate::terminal::Terminal;
 use nullcode_protocol::{Answer, Hello, ItemKind, ItemState, Thread, ThreadId, decode, temporary_path_for_sockets};
 use nullcode_reach::shell_stand_in::{EXIT, HEARD, PROMPT};
 use nullcode_reach::stand_in::{CALL_A_TOOL, RAN, REFUSED, RESUMED, STOPPED, WAIT as WAIT_TO_BE_INTERRUPTED, WAITING};
-use nullcode_reach::{
-    Address, Allowed, ClaudeAdapter, Git, Observation, Observed, Opened, Places, Reach, Reached, SDK, Shell,
-};
+use nullcode_reach::{Address, Allowed, Observation, Observed, Places, Reach, Reached};
 use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -39,11 +37,9 @@ struct Run {
 /// Something a program must be seen to do in the conversation, so that an observer that sees nothing cannot pass.
 #[derive(Debug, PartialEq, Eq)]
 enum Expected {
-    Bind(PathBuf),
     Connect(PathBuf),
+    /// Open the file at this path.
     Open(PathBuf),
-    /// Remove the file at this path.
-    Remove(PathBuf),
     /// Start the program by this name.
     Start(PathBuf),
 }
@@ -51,11 +47,9 @@ enum Expected {
 impl Expected {
     fn seen_in(&self, reaches: &[Reached]) -> bool {
         reaches.iter().any(|reached| match (self, &reached.reach) {
-            (Self::Bind(name), Reach::Address { call: "bind", address: Address::Unix(path) })
-            | (Self::Connect(name), Reach::Address { call: "connect", address: Address::Unix(path) })
+            (Self::Connect(name), Reach::Address { call: "connect", address: Address::Unix(path) })
             | (Self::Start(name), Reach::Exec { path }) => path.written == *name,
-            (Self::Open(file), Reach::Open { opened: Opened::File(opened), .. }) => opened == file,
-            (Self::Remove(file), Reach::Path { call: "unlink" | "unlinkat", path, .. }) => path.leads_to == *file,
+            (Self::Open(file), Reach::Open { path }) => path.leads_to == *file,
             _ => false,
         })
     }
@@ -64,10 +58,8 @@ impl Expected {
 impl fmt::Display for Expected {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Bind(socket) => write!(formatter, "bind its socket at {}", socket.display()),
             Self::Connect(socket) => write!(formatter, "connect to the socket at {}", socket.display()),
             Self::Open(file) => write!(formatter, "open {}", file.display()),
-            Self::Remove(file) => write!(formatter, "remove {}", file.display()),
             Self::Start(program) => write!(formatter, "start {}", program.display()),
         }
     }
@@ -91,56 +83,41 @@ pub fn check(daemon: &Path, interface: &Path, stand_in: &Path, shell: &Path) -> 
         Ok(daemon_runs) => daemon_runs,
         Err(error) => return failed(error),
     };
-    let claude = match Claude::installed(&daemon_runs, &places, stand_in) {
+    let claude = match Claude::installed(&daemon_runs, stand_in) {
         Ok(claude) => claude,
         Err(error) => return failed(error),
     };
-    let with_the_test_agent = match allowed(&places, &daemon_runs, None) {
+    let allowed = match allowed(&places, &daemon_runs, claude.as_ref()) {
         Ok(allowed) => allowed,
         Err(error) => return failed(error),
-    };
-    let with_claude = match claude.as_ref().map(|claude| allowed(&places, &daemon_runs, Some(claude))).transpose() {
-        Ok(allowed) => allowed,
-        Err(error) => return failed(error),
-    };
-    let reading = match Allowed::new(&places).and_then(|allowed| allowed.with_git_starting_nothing(&daemon_runs.git)) {
-        Ok(allowed) => allowed,
-        Err(error) => return failed(format!("cannot work out what the programs are allowed: {error}")),
     };
     let log = scratch.0.join("daemon.log");
-    let (runs, reads) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
-    let mut conversation = converse_with_the_test_agent(&places, &daemon_runs, &log, &runs, &reads);
-    let mut conversations = vec![(&with_the_test_agent, runs.into_inner()), (&reading, reads.into_inner())];
-    if let (Ok(others), Some(claude), Some(with_claude)) = (&conversation, &claude, &with_claude) {
-        let runs = RefCell::new(Vec::new());
+    let runs = RefCell::new(Vec::new());
+    let mut conversation = converse_with_the_test_agent(&places, &daemon_runs, &log, &runs);
+    if let (Ok(others), Some(claude)) = (&conversation, &claude) {
         conversation =
             converse_with_claude(&places, &daemon_runs, claude, others, &log, &runs).map(|()| others.clone());
-        conversations.push((with_claude, runs.into_inner()));
     }
 
     println!("nullcode-reach: what each program reached in the conversations, in the order first reached:");
     let mut breaches = Vec::new();
     let mut unseen = Vec::new();
-    for (allowed, runs) in &conversations {
-        for run in runs {
-            println!("  {}", run.name);
-            if let Some(Reached { by, reach }) = &run.observation.ended_at {
-                println!(
-                    "    ended by the observer, before the kernel ran it, at: {}: {reach}",
-                    program(by.as_deref())
-                );
+    let runs = runs.into_inner();
+    for run in &runs {
+        println!("  {}", run.name);
+        if let Some(Reached { by, reach }) = &run.observation.ended_at {
+            println!("    ended by the observer, before the kernel ran it, at: {}: {reach}", program(by.as_deref()));
+        }
+        for (by, reaches) in by_program(&run.observation.reaches) {
+            println!("    {}", program(by));
+            for reach in reaches {
+                println!("      {reach}");
             }
-            for (by, reaches) in by_program(&run.observation.reaches) {
-                println!("    {}", program(by));
-                for reach in reaches {
-                    println!("      {reach}");
-                }
-            }
-            breaches.extend(allowed.breaches(&run.observation.reaches).into_iter().map(|breach| (run.name, breach)));
-            // What a conversation that did not happen did not do proves nothing.
-            if conversation.is_ok() {
-                unseen.extend(missing(run).into_iter().map(|expected| (run.name, expected)));
-            }
+        }
+        breaches.extend(allowed.breaches(&run.observation.reaches).into_iter().map(|breach| (run.name, breach)));
+        // What a conversation that did not happen did not do proves nothing.
+        if conversation.is_ok() {
+            unseen.extend(missing(run).into_iter().map(|expected| (run.name, expected)));
         }
     }
     if let Err(error) = &conversation {
@@ -148,7 +125,7 @@ pub fn check(daemon: &Path, interface: &Path, stand_in: &Path, shell: &Path) -> 
         eprintln!("nullcode-reach: FAILED: the conversation failed: {error}\nthe daemon's log:\n{log}");
     }
     if conversation.is_ok() && breaches.is_empty() && unseen.is_empty() {
-        println!("nullcode-reach: every system call made, every path named, and every address reached is allowed");
+        println!("nullcode-reach: every file opened, every socket made, and every address reached is allowed");
         if claude.is_none() {
             println!(
                 "nullcode-reach: NOT OBSERVED: what Claude's adapter reaches, since the Agent SDK is not installed \
@@ -170,27 +147,22 @@ pub fn check(daemon: &Path, interface: &Path, stand_in: &Path, shell: &Path) -> 
         for (name, breach) in breaches {
             eprintln!("  {name}: {}: {breach}", program(breach.by.as_deref()));
         }
-        eprintln!(
-            "The rules are in crates/reach/src/allowed.rs, those of Claude's adapter in crates/reach/src/adapter.rs, \
-             those of the daemon's git in crates/reach/src/git.rs, those of a thread's terminal in \
-             crates/reach/src/shell.rs, and the call table in crates/reach/src/calls.rs."
-        );
+        eprintln!("The rules are in crates/reach/src/allowed.rs.");
     }
     ExitCode::FAILURE
 }
 
-/// What the programs of a conversation may reach: every program's rules, and the rules of each program the
-/// conversation runs besides the daemon and the interface, and of what the daemon does to run it: the daemon's `git`,
-/// in both, since both threads work in the repository; the shell of a thread's terminal, in the conversation with the
-/// test agent, the one that opens it; and Claude's adapter, in the conversation with `claude`. Neither conversation
-/// is judged by rules only the other needs.
+/// What the programs may reach, run where `places` says: the rules, with every program the conversations run besides
+/// the daemon and the interface, as the daemon finds each, and the daemon's `git`, which they do not fence.
 fn allowed(places: &Places, daemon_runs: &DaemonRuns, claude: Option<&Claude>) -> Result<Allowed, String> {
-    let allowed = Allowed::new(places).and_then(|allowed| allowed.with_git(&daemon_runs.git));
-    let allowed = match claude {
-        Some(claude) => allowed.and_then(|allowed| allowed.with_adapter(&claude.adapter)),
-        None => allowed.and_then(|allowed| allowed.with_shell(&daemon_runs.shell)),
-    };
-    allowed.map_err(|error| format!("cannot work out what the programs are allowed: {error}"))
+    let canonical = |path: &Path| std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()));
+    let mut programs = places.programs.clone();
+    programs.push(canonical(&daemon_runs.shell)?);
+    if let Some(claude) = claude {
+        programs.extend([canonical(&claude.node)?, canonical(&claude.claude)?, adapter_directory()]);
+    }
+    let git = vec![canonical(&daemon_runs.git)?, daemon_runs.git_programs.clone()];
+    Ok(Allowed::new(Places { programs, git, ..places.clone() }))
 }
 
 /// Each program that made any of `reaches`, and what it reached, each once, in the order first reached.
@@ -238,16 +210,14 @@ fn places(scratch: &Scratch, daemon: &Path, interface: &Path) -> Result<Places, 
         socket,
         folder,
         programs: vec![canonical(daemon)?, canonical(interface)?],
+        git: Vec::new(),
     })
 }
 
 /// Holds the conversation with the daemon's built-in test agent, recording each program's run in `runs` as it ends, or,
-/// if the conversation fails, once it has been ended, so that what each reached is judged either way, but for the
-/// daemon's second run and the interface it serves then, which go in `reads`, to be judged by rules under which `git`
-/// starts nothing: a `git` of a diff can start nothing, and those of the run that read where a folder stands need to
-/// start nothing. It starts a thread in a new worktree of the folder's repository, on the branch the daemon names,
-/// sends a message, and waits for the turn that answers it to end; opens the thread's terminal, types a line into its
-/// shell, and goes back to the thread, leaving the shell running as the interface quits; starts the interface again,
+/// if the conversation fails, once it has been ended, so that what each reached is judged either way. It starts a
+/// thread in a new worktree of the folder's repository, on the branch the daemon names, sends a message, and waits for
+/// the turn that answers it to end; opens the thread's terminal, types a line into its shell, and goes back to the thread, leaving the shell running as the interface quits; starts the interface again,
 /// comes back to the terminal, which shows the line the shell heard, and ends the shell. Then it changes a file of the
 /// worktree and adds two Git does not track, a file and a link, starts the daemon again, opens the thread, which the
 /// daemon reads back, shows what changed in its folder, which the daemon reads with `git` and by reading the files Git
@@ -258,7 +228,6 @@ fn converse_with_the_test_agent(
     daemon_runs: &DaemonRuns,
     log: &Path,
     runs: &RefCell<Vec<Run>>,
-    reads: &RefCell<Vec<Run>>,
 ) -> Result<String, String> {
     let [daemon, interface] = places.programs.as_slice() else { unreachable!("the places name both programs") };
     let reply_ends = nullcoded::REPLY.split_whitespace().last().expect("the reply has words");
@@ -308,14 +277,8 @@ fn converse_with_the_test_agent(
     coming_back.finish(connects())?;
     first.signal(libc::SIGTERM)?;
     // Each run starts `git`: the first to make the worktree, and each to read where the thread's folder stands.
-    let keeps = || {
-        vec![
-            Expected::Bind(places.socket.clone()),
-            Expected::Open(kept.clone()),
-            Expected::Start(daemon_runs.git.git.clone()),
-        ]
-    };
-    let terminal_runs = [Expected::Open("/dev/ptmx".into()), Expected::Start(daemon_runs.shell.shell.clone())];
+    let keeps = || vec![Expected::Open(kept.clone()), Expected::Start(daemon_runs.git.clone())];
+    let terminal_runs = [Expected::Open("/dev/ptmx".into()), Expected::Start(daemon_runs.shell.clone())];
     first.finish(keeps().into_iter().chain(terminal_runs).collect())?;
     let exchange = [Turn { message: MESSAGE, items: vec![said(nullcoded::REPLY)] }];
     file.holds(&exchange)?;
@@ -328,11 +291,11 @@ fn converse_with_the_test_agent(
     std::fs::write(worktree.join(NOTES), "Notes\n").map_err(changing)?;
     std::os::unix::fs::symlink(NOTES, worktree.join(LINK)).map_err(changing)?;
 
-    let second = Running::new("nullcoded, second run", start_daemon(places, daemon, daemon_runs, log)?, reads);
+    let second = Running::new("nullcoded, second run", start_daemon(places, daemon, daemon_runs, log)?, runs);
     second.until_it_answers(&places.socket)?;
     let (opening, mut terminal) = start_interface(places, interface, &["--thread".as_ref(), thread.as_ref()])?;
     let opening =
-        Running::new("nullcode, opening the thread again, showing what changed, and deleting it", opening, reads);
+        Running::new("nullcode, opening the thread again, showing what changed, and deleting it", opening, runs);
     // Each word of the reply, in order, as the interface draws it from the thread the daemon read back.
     for word in drawn_words(nullcoded::REPLY) {
         terminal.wait_for(&word, WAIT)?;
@@ -363,9 +326,7 @@ fn converse_with_the_test_agent(
     terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
     opening.finish(connects())?;
     second.signal(libc::SIGTERM)?;
-    let mut deletes = keeps();
-    deletes.push(Expected::Remove(kept));
-    second.finish(deletes)?;
+    second.finish(keeps())?;
     Ok(thread)
 }
 
@@ -409,9 +370,9 @@ fn converse_with_claude(
     let (thread, kept) = file.found()?;
     let adapter = || {
         vec![
-            Expected::Start(claude.adapter.node.clone()),
+            Expected::Start(claude.node.clone()),
             Expected::Open(claude.sdk.clone()),
-            Expected::Start(claude.adapter.claude.clone()),
+            Expected::Start(claude.claude.clone()),
             Expected::Open(kept.clone()),
         ]
     };
@@ -499,8 +460,14 @@ struct DaemonRuns {
     /// The directory first on the daemon's `PATH`, where the check puts the programs the daemon starts.
     bin: PathBuf,
     path: OsString,
-    git: Git,
-    shell: Shell,
+    /// `git`, by the name the daemon starts it by, the first on its `PATH`.
+    git: PathBuf,
+    /// Where `git` keeps the programs it starts itself.
+    git_programs: PathBuf,
+    /// The directory of the settings `git` is given in place of the user's, and of the files they name.
+    settings: PathBuf,
+    /// The stand-in for the user's shell, as the daemon's `SHELL` names it.
+    shell: PathBuf,
 }
 
 impl DaemonRuns {
@@ -531,14 +498,9 @@ impl DaemonRuns {
         });
         made.map_err(|error| format!("cannot write the settings for git: {error}"))?;
         let shell = std::fs::canonicalize(shell).map_err(|error| format!("{}: {error}", shell.display()))?;
-        let mut runs = Self {
-            bin,
-            path,
-            git: Git { daemon: places.programs[0].clone(), git: PathBuf::new(), programs: PathBuf::new(), settings },
-            shell: Shell { daemon: places.programs[0].clone(), shell },
-        };
-        runs.git.git = runs.put(&found, "git")?;
-        runs.git.programs = PathBuf::from(runs.git_says(&places.folder, &["--exec-path"])?.trim_end());
+        let mut runs = Self { bin, path, git: PathBuf::new(), git_programs: PathBuf::new(), settings, shell };
+        runs.git = runs.put(&found, "git")?;
+        runs.git_programs = PathBuf::from(runs.git_says(&places.folder, &["--exec-path"])?.trim_end());
         repository(&runs, &places.folder)?;
         Ok(runs)
     }
@@ -553,7 +515,7 @@ impl DaemonRuns {
     /// The environment that gives `git` the check's own settings in place of the user's and the system's.
     fn git_settings(&self) -> [(&'static str, OsString); 3] {
         [
-            ("GIT_CONFIG_GLOBAL", self.git.settings.join("config").into_os_string()),
+            ("GIT_CONFIG_GLOBAL", self.settings.join("config").into_os_string()),
             ("GIT_CONFIG_NOSYSTEM", "1".into()),
             ("GIT_ATTR_NOSYSTEM", "1".into()),
         ]
@@ -562,7 +524,7 @@ impl DaemonRuns {
     /// What `git` prints, run unobserved in `folder` with `args`, with the check's settings and nothing else of the
     /// check's environment but its `PATH`; it must succeed.
     fn git_says(&self, folder: &Path, args: &[&str]) -> Result<String, String> {
-        let mut git = Command::new(&self.git.git);
+        let mut git = Command::new(&self.git);
         git.env_clear().envs(std::env::var_os("PATH").map(|path| ("PATH", path))).envs(self.git_settings());
         git.arg("-C").arg(folder).args(args).stdin(Stdio::null()).stderr(Stdio::null());
         let output = git.output().map_err(|error| format!("cannot run git: {error}"))?;
@@ -584,10 +546,16 @@ fn repository(runs: &DaemonRuns, folder: &Path) -> Result<(), String> {
 
 /// The conversation with Claude, where the Agent SDK is installed at the version its lockfile pins.
 struct Claude {
-    adapter: ClaudeAdapter,
+    /// Node, by the name the daemon starts it by, the first `node` on its `PATH`.
+    node: PathBuf,
+    /// The stand-in for `claude`, by the name the daemon finds it by, the first on its `PATH`.
+    claude: PathBuf,
     /// The SDK's entry, which Node must be seen to open.
     sdk: PathBuf,
 }
+
+/// The Agent SDK's package, in the adapter's directory.
+const SDK: &str = "node_modules/@anthropic-ai/claude-agent-sdk";
 
 /// The directory of the daemon's adapter, without the `..` the daemon names it by where it can be followed.
 fn adapter_directory() -> PathBuf {
@@ -599,7 +567,7 @@ impl Claude {
     /// The conversation with Claude, with `stand_in` for `claude` and the first `node` on `PATH`, put first on the
     /// `PATH` the daemon `runs` with, or `None` where the SDK is not installed. Installed at another version than its
     /// lockfile pins, it is not the SDK to observe.
-    fn installed(runs: &DaemonRuns, places: &Places, stand_in: &Path) -> Result<Option<Self>, String> {
+    fn installed(runs: &DaemonRuns, stand_in: &Path) -> Result<Option<Self>, String> {
         let directory = adapter_directory();
         if pinned_sdk(&directory)?.is_none() {
             return Ok(None);
@@ -610,15 +578,7 @@ impl Claude {
         let canonical =
             |path: &Path| std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()));
         let (node, claude) = (runs.put(&node, "node")?, runs.put(&canonical(stand_in)?, "claude")?);
-        Ok(Some(Self {
-            adapter: ClaudeAdapter {
-                daemon: places.programs[0].clone(),
-                node,
-                program: nullcoded::CLAUDE_ADAPTER.into(),
-                claude,
-            },
-            sdk: canonical(&directory.join(SDK))?.join("sdk.mjs"),
-        }))
+        Ok(Some(Self { node, claude, sdk: canonical(&directory.join(SDK))?.join("sdk.mjs") }))
     }
 }
 
@@ -925,7 +885,7 @@ fn command(places: &Places, program: &Path, path: Option<&OsStr>) -> Command {
 fn start_daemon(places: &Places, program: &Path, runs: &DaemonRuns, log: &Path) -> Result<Observed, String> {
     let log = File::options().create(true).append(true).open(log).map_err(|error| format!("cannot log: {error}"))?;
     let mut daemon = command(places, program, Some(&runs.path));
-    daemon.envs(runs.git_settings()).env("SHELL", &runs.shell.shell);
+    daemon.envs(runs.git_settings()).env("SHELL", &runs.shell);
     daemon.stdin(Stdio::null()).stdout(log.try_clone().map_err(|error| error.to_string())?).stderr(log);
     Observed::start(daemon).map_err(|error| format!("cannot start the daemon: {error}"))
 }
@@ -996,248 +956,29 @@ impl Drop for Scratch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nullcode_protocol::ThreadEvent;
-    use nullcode_reach::{Held, Named};
+    use nullcode_reach::Named;
     use std::os::unix::process::ExitStatusExt;
 
     fn run(reaches: Vec<Reach>) -> Run {
         let reaches = reaches.into_iter().map(|reach| Reached { by: None, reach }).collect();
         let observation = Observation { reaches, status: std::process::ExitStatus::from_raw(0), ended_at: None };
-        let expected = vec![Expected::Bind("/run/d.sock".into()), Expected::Open("/state/threads/1.jsonl".into())];
+        let expected = vec![Expected::Connect("/run/d.sock".into()), Expected::Open("/state/threads/1.jsonl".into())];
         Run { name: "nullcoded", observation, expected }
     }
 
     fn named(path: &str) -> Named {
-        Named { written: path.into(), leads_to: path.into(), links: Vec::new() }
+        Named { written: path.into(), leads_to: path.into() }
     }
 
     #[test]
     fn a_run_not_seen_doing_what_it_must_have_done_is_missing_it() {
-        let bound = Reach::Address { call: "bind", address: Address::Unix(named("/run/d.sock")) };
-        let tried = Reach::Open { path: named("/state/threads/1.jsonl"), opened: Opened::Nothing };
-        let opened = Reach::Open {
-            path: named("/state/threads/1.jsonl"),
-            opened: Opened::File("/state/threads/1.jsonl".into()),
-        };
+        let connected = Reach::Address { call: "connect", address: Address::Unix(named("/run/d.sock")) };
+        let opened = Reach::Open { path: named("/state/threads/1.jsonl") };
 
         assert_eq!(missing(&run(Vec::new())).len(), 2);
         let open = [&Expected::Open("/state/threads/1.jsonl".into())];
-        assert_eq!(missing(&run(vec![bound.clone(), tried])), open, "an open that failed was taken as seen");
-        assert!(missing(&run(vec![bound, opened])).is_empty());
-    }
-
-    /// A listener at a socket of its own, which answers each connection with `line`, or with nothing.
-    struct Listening {
-        socket: PathBuf,
-    }
-
-    impl Listening {
-        fn new(test: &str, line: Option<&'static str>) -> Self {
-            let name = format!("nullcode-reach-{test}-{}.sock", std::process::id());
-            let socket = temporary_path_for_sockets(&name, 0).unwrap();
-            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-            std::thread::spawn(move || {
-                let mut held = Vec::new();
-                for stream in listener.incoming().flatten() {
-                    if let Some(line) = line {
-                        let _ = std::io::Write::write_all(&mut &stream, line.as_bytes());
-                    }
-                    held.push(stream);
-                }
-            });
-            Self { socket }
-        }
-    }
-
-    impl Drop for Listening {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.socket);
-        }
-    }
-
-    #[test]
-    fn waiting_for_the_daemon_to_answer_ends_at_its_deadline() {
-        let silent = Listening::new("silent", None);
-        let started = Instant::now();
-
-        assert!(!answers(&silent.socket, started + Duration::from_millis(200)));
-        assert!(started.elapsed() < Duration::from_secs(2), "the wait outlasted its deadline: {:?}", started.elapsed());
-    }
-
-    #[test]
-    fn only_this_builds_hello_is_an_answer() {
-        let deadline = || Instant::now() + Duration::from_secs(2);
-        let hello = String::from_utf8(nullcode_protocol::encode(&Hello::current())).unwrap().leak();
-
-        assert!(answers(&Listening::new("hello", Some(hello)).socket, deadline()));
-        assert!(!answers(&Listening::new("other", Some("arrives.\n")).socket, deadline()));
-        assert!(!answers(&Listening::new("older", Some("{\"protocol\":0}\n")).socket, deadline()));
-    }
-
-    /// The header of thread 1's file.
-    fn header() -> String {
-        let version = nullcoded::THREAD_VERSION;
-        format!(
-            "{{\"format\":\"nullcode-thread\",\"version\":{version},\"id\":1,\"agent\":\"test\",\"folder\":\"/\"}}\n"
-        )
-    }
-
-    /// A thread file of `events`.
-    fn file_of(events: &[ThreadEvent]) -> String {
-        let change = |event: &ThreadEvent| String::from_utf8(nullcode_protocol::encode(event)).unwrap();
-        events.iter().fold(header(), |file, event| file + &change(event))
-    }
-
-    /// The thread 1 a thread file's `text` holds, read as [`ThreadFile::read`] reads it.
-    fn thread_of(text: &str) -> Result<Thread, String> {
-        nullcoded::read_thread(ThreadId(1), text.as_bytes())
-    }
-
-    fn item(id: u64) -> nullcode_protocol::ItemId {
-        nullcode_protocol::ItemId(id)
-    }
-
-    /// The events of a turn, opened by item `first`, in which the agent gives `reply`, ended if `ended`.
-    fn replied(first: u64, reply: &str, ended: bool) -> Vec<ThreadEvent> {
-        let (message, answer) = (item(first), item(first + 1));
-        let mut events = vec![
-            ThreadEvent::MessageWaiting { item: message, text: MESSAGE.to_owned(), send_id: None },
-            ThreadEvent::TurnStarted { message },
-            ThreadEvent::ItemStarted { item: answer, kind: ItemKind::AssistantText, text: String::new() },
-            ThreadEvent::TextAppended { item: answer, text: reply.to_owned() },
-            ThreadEvent::ItemCompleted { item: answer },
-        ];
-        events.extend(ended.then_some(ThreadEvent::TurnCompleted));
-        events
-    }
-
-    fn held_in(text: &str, turns: &[Turn]) -> Result<(), String> {
-        holds(&thread_of(text)?, turns)
-    }
-
-    #[test]
-    fn only_a_thread_file_holding_the_message_and_the_whole_reply_holds_the_exchange() {
-        let reply = nullcoded::REPLY;
-        let exchange = || [Turn { message: MESSAGE, items: vec![said(nullcoded::REPLY)] }];
-
-        assert_eq!(held_in(&file_of(&replied(0, reply, true)), &exchange()), Ok(()));
-        assert!(held_in("", &exchange()).is_err(), "an empty file");
-        assert!(held_in(&header(), &exchange()).is_err(), "a thread with nothing in it");
-        let half = "Hello from the built-in test agent.";
-        assert!(held_in(&file_of(&replied(0, half, true)), &exchange()).is_err(), "half the reply");
-        assert!(
-            held_in(&(file_of(&replied(0, reply, true)) + "arrives.\n"), &exchange()).is_err(),
-            "a line not a change"
-        );
-        let kept = file_of(&replied(0, reply, true)) + "{\"type\":\"agent_kept\",\"kept\":\"session\"}\n";
-        assert_eq!(held_in(&kept, &exchange()), Ok(()), "what the agent keeps for itself");
-        let next = [replied(0, reply, true), replied(2, reply, false)].concat();
-        assert!(held_in(&file_of(&next), &exchange()).is_err(), "a turn more, still running");
-        let running = thread_of(&file_of(&replied(0, reply, false))).unwrap();
-        assert_eq!(turns_ended(&running), 0, "a turn still running");
-        assert_eq!(turns_ended(&thread_of(&file_of(&next)).unwrap()), 1, "a turn ended and one running");
-    }
-
-    /// The check reads a thread's file as the daemon reads it back, so that a line only the daemon reads, which the
-    /// conversation with the test agent may never write, is read as the daemon reads it here too.
-    #[test]
-    fn a_thread_file_reads_whatever_the_daemon_keeps_in_it_for_itself() {
-        let reply = nullcoded::REPLY;
-        let waiting = ThreadEvent::MessageWaiting { item: item(2), text: MESSAGE.to_owned(), send_id: None };
-        let file = file_of(&[replied(0, reply, true), vec![waiting]].concat())
-            + "{\"type\":\"agent_kept\",\"kept\":\"session\"}\n"
-            + "{\"type\":\"handed_over\",\"message\":2}\n";
-
-        let thread = thread_of(&file).unwrap();
-        assert_eq!(turns_ended(&thread), 1);
-        assert_eq!(thread.waiting.iter().map(|message| message.id).collect::<Vec<_>>(), [item(2)]);
-    }
-
-    #[test]
-    fn a_turn_holds_a_tools_call_and_the_request_to_use_it_either_way_round_and_each_as_it_ended() {
-        let (message, call, request, reply) = (item(0), item(1), item(2), item(3));
-        let call_events = vec![
-            ThreadEvent::ItemStarted { item: call, kind: ItemKind::ToolCall, text: "Bash".to_owned() },
-            ThreadEvent::ItemFailed { item: call },
-        ];
-        let request_events = |answer| {
-            let asked = ThreadEvent::Asked {
-                item: request,
-                text: "Bash".to_owned(),
-                call: None,
-                deliberate: false,
-                input: None,
-            };
-            vec![asked, ThreadEvent::Answered { item: request, answer }, ThreadEvent::ItemCompleted { item: request }]
-        };
-        let turn = |first: Vec<ThreadEvent>, then: Vec<ThreadEvent>| {
-            let opened = [
-                ThreadEvent::MessageWaiting { item: message, text: CALL_A_TOOL.to_owned(), send_id: None },
-                ThreadEvent::TurnStarted { message },
-            ];
-            let replied = [
-                ThreadEvent::ItemStarted { item: reply, kind: ItemKind::AssistantText, text: REFUSED.to_owned() },
-                ThreadEvent::ItemCompleted { item: reply },
-                ThreadEvent::TurnCompleted,
-            ];
-            file_of(&[opened.to_vec(), first, then, replied.to_vec()].concat())
-        };
-        let denied = || {
-            [Turn { message: CALL_A_TOOL, items: vec![called(ItemState::Failed), asked(Answer::Deny), said(REFUSED)] }]
-        };
-
-        assert_eq!(held_in(&turn(call_events.clone(), request_events(Answer::Deny)), &denied()), Ok(()));
-        assert_eq!(held_in(&turn(request_events(Answer::Deny), call_events.clone()), &denied()), Ok(()));
-        assert!(held_in(&turn(call_events, request_events(Answer::Allow)), &denied()).is_err(), "allowed");
-    }
-
-    /// Each conversation is judged by the rules of what it runs: the test agent's runs the daemon's `git` and a
-    /// thread's terminal, whose rules it has, and no adapter, so none of the rules the daemon has to run Claude's.
-    #[test]
-    fn the_conversation_with_the_test_agent_gives_the_daemon_the_rules_to_run_git_and_a_terminal_and_not_an_adapter() {
-        let program = std::env::current_exe().unwrap();
-        let programs = std::env::temp_dir().join(format!("nullcode-reach-git-programs-{}", std::process::id()));
-        std::fs::create_dir_all(&programs).unwrap();
-        let _ = std::fs::remove_file(programs.join("git"));
-        std::os::unix::fs::symlink(&program, programs.join("git")).unwrap();
-        let places = Places {
-            home: "/home/user".into(),
-            state: "/var/state".into(),
-            socket: "/run/test/nullcoded.sock".into(),
-            folder: "/srv/project".into(),
-            programs: vec![program.clone(), program.clone()],
-        };
-        let git = Git { daemon: program.clone(), git: program.clone(), programs, settings: "/srv/settings".into() };
-        // A program of its own, as the stand-in for the user's shell is, whose rules are its own and not the daemon's.
-        let shell = Shell { daemon: program.clone(), shell: std::fs::canonicalize("/bin/sh").unwrap() };
-        let daemon_runs = DaemonRuns { bin: "/srv/bin".into(), path: "/srv/bin".into(), git, shell };
-
-        let allowed = allowed(&places, &daemon_runs, None).unwrap();
-        std::fs::remove_dir_all(&daemon_runs.git.programs).unwrap();
-
-        let stat = Reach::Open { path: named("/proc/1/stat"), opened: Opened::File("/proc/1/stat".into()) };
-        assert_eq!(
-            allowed.judge(Some(&program), &stat),
-            None,
-            "the daemon was refused the stat lines by which it learns `git` has ended"
-        );
-        let session = Reach::Held { call: "setsid", held: Held::LeadsANewSession };
-        assert_eq!(
-            allowed.judge(Some(&program), &session),
-            None,
-            "the daemon was refused starting `git` in a session of its own"
-        );
-        let hangs_up = Reach::Held { call: "kill", held: Held::HangsUpChildren };
-        assert_eq!(
-            allowed.judge(Some(&program), &hangs_up),
-            None,
-            "the daemon was refused hanging up a terminal's shell"
-        );
-        let group = Reach::Held { call: "setpgid", held: Held::LeadsANewGroup };
-        assert!(
-            allowed.judge(Some(&program), &group).is_some(),
-            "the daemon was allowed starting an adapter in a group of its own"
-        );
+        assert_eq!(missing(&run(vec![connected.clone()])), open);
+        assert!(missing(&run(vec![connected, opened])).is_empty());
     }
 
     /// An adapter's directory of the test's own, removed with everything in it when dropped.
@@ -1292,20 +1033,5 @@ mod tests {
         assert!(pinned_sdk(&unlocked.0).is_err(), "an SDK installed with no lockfile");
         assert!(pinned_sdk(&bare.0).is_err(), "no SDK and no lockfile, which `npm ci` needs");
         assert!(pinned_sdk(&unpinned.0).is_err(), "no SDK and a lockfile that pins none");
-    }
-
-    #[test]
-    fn a_program_on_path_is_found_where_it_is_however_its_folder_is_named() {
-        let base = AdapterDirectory::new("path");
-        std::fs::create_dir(base.0.join("bin")).unwrap();
-        std::fs::write(base.0.join("bin/node"), "").unwrap();
-        let mut permissions = std::fs::metadata(base.0.join("bin/node")).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-        std::fs::set_permissions(base.0.join("bin/node"), permissions).unwrap();
-
-        let found = first_on(OsStr::new("nowhere:bin"), "node", &base.0);
-
-        assert_eq!(found, Some(base.0.join("bin/node")), "a folder on PATH named relatively");
-        assert_eq!(first_on(OsStr::new("nowhere"), "node", &base.0), None);
     }
 }

@@ -213,12 +213,18 @@ pub fn build(
                     screen.list.remove(*thread);
                     screen.list_changed(app);
                 }
-                DaemonMessage::Deleted { thread, ended } => {
+                DaemonMessage::Deleted { thread, not_removed } => {
                     match screen.opening.pop_front() {
-                        Some(Opening::Delete(asked)) if asked == *thread => screen.list.deleted(app, asked, *ended),
+                        Some(Opening::Delete(asked)) if asked == *thread => {
+                            screen.list.deleted(app, asked, not_removed.as_deref());
+                        }
                         Some(Opening::Delete(asked)) => screen.list.not_deleted(asked),
                         _ => {}
                     }
+                    screen.list_changed(app);
+                }
+                DaemonMessage::Worktree { thread, removable } => {
+                    screen.list.offered(*thread, removable.clone());
                     screen.list_changed(app);
                 }
                 DaemonMessage::Gone { thread } => screen.gone(app, *thread),
@@ -1272,10 +1278,15 @@ impl Screen {
                 self.show_page(app, Shown::New(New { agent, folder, stage: Stage::Typing }));
             }
             Some(Chosen::Back) => self.reveal(app),
-            Some(Chosen::Delete(id)) => {
-                if (self.send)(ClientMessage::Delete { thread: id }) {
+            Some(Chosen::Ask(id)) => {
+                if !(self.send)(ClientMessage::Worktree { thread: id }) {
+                    self.list.unasked();
+                }
+            }
+            Some(Chosen::Delete { thread: id, remove_worktree }) => {
+                if (self.send)(ClientMessage::Delete { thread: id, remove_worktree }) {
                     self.opening.push_back(Opening::Delete(id));
-                    self.list.deleting(id);
+                    self.list.deleting(id, remove_worktree);
                 } else {
                     self.list.tell("Not deleted, as the daemon could not be reached.".to_owned());
                 }
@@ -1761,7 +1772,7 @@ impl Screen {
             match message {
                 ClientMessage::Send { send_id, .. } => sends_unsent.push(send_id),
                 ClientMessage::Start { .. } => start_unsent = true,
-                ClientMessage::Delete { thread } => deletes_unsent.push(thread),
+                ClientMessage::Delete { thread, .. } => deletes_unsent.push(thread),
                 _ => {}
             }
         }
@@ -4416,12 +4427,14 @@ mod tests {
         app.press("down");
         app.press("enter");
         app.proxy().send(DaemonMessage::Unlisted { thread: ThreadId(4) }).unwrap();
-        app.proxy().send(DaemonMessage::Deleted { thread: ThreadId(4), ended: true }).unwrap();
+        app.proxy().send(DaemonMessage::Deleted { thread: ThreadId(4), not_removed: None }).unwrap();
         app.proxy().send(DaemonMessage::Refused { reason: "this daemon has no thread 2".to_owned() }).unwrap();
         let refused = settled(&app);
 
-        let (delete, open) =
-            (ClientMessage::Delete { thread: ThreadId(4) }, ClientMessage::Open { thread: ThreadId(2) });
+        let (delete, open) = (
+            ClientMessage::Delete { thread: ThreadId(4), remove_worktree: false },
+            ClientMessage::Open { thread: ThreadId(2) },
+        );
         assert_eq!(unnamed(&sent.borrow()), [delete, open]);
         assert!(refused.contains("Cannot open it: this daemon has no thread 2"), "{refused}");
         assert!(!refused.contains("Write the notes"), "{refused}");
@@ -4439,7 +4452,7 @@ mod tests {
             app.advance(ARM_AFTER);
             (app, sent)
         };
-        let delete = || ClientMessage::Delete { thread: ThreadId(4) };
+        let delete = || ClientMessage::Delete { thread: ThreadId(4), remove_worktree: false };
         let mut said = Vec::new();
         let (app, _) = confirmed();
         link_takes(false);
@@ -4512,7 +4525,10 @@ mod tests {
             answered.push(settled(&app));
         }
         let app = asked();
-        let unsent = Disconnected { unsent: vec![ClientMessage::Delete { thread: ThreadId(4) }], ..dropped() };
+        let unsent = Disconnected {
+            unsent: vec![ClientMessage::Delete { thread: ThreadId(4), remove_worktree: false }],
+            ..dropped()
+        };
         app.proxy().send(unsent).unwrap();
         app.proxy().send(given_up()).unwrap();
         let unsent_ended = settled(&app);
@@ -4559,8 +4575,11 @@ mod tests {
         app.press("ctrl+y");
 
         assert!(waiting.contains("Not deleted, as the daemon had yet to list its threads again."), "{waiting}");
-        assert!(!sent_before.contains(&ClientMessage::Delete { thread: ThreadId(4) }), "{sent_before:?}");
+        assert!(
+            !sent_before.contains(&ClientMessage::Delete { thread: ThreadId(4), remove_worktree: false }),
+            "{sent_before:?}"
+        );
         assert!(asked.contains("Delete “Another store's thread”?"), "{asked}");
-        assert_eq!(sent.borrow().last(), Some(&ClientMessage::Delete { thread: ThreadId(4) }));
+        assert_eq!(sent.borrow().last(), Some(&ClientMessage::Delete { thread: ThreadId(4), remove_worktree: false }));
     }
 }
