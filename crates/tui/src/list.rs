@@ -79,9 +79,6 @@ struct Deletion {
     title: String,
     /// Whether it removes the thread's worktree.
     remove_worktree: bool,
-    /// Whether the connection it was sent on has ended, so that only a list on a later one can show whether it was
-    /// carried out.
-    dropped: bool,
 }
 
 /// What the list says under its threads, and how.
@@ -125,6 +122,11 @@ const DELETES: &str = "Null Code removes its record from disk, for good. The pro
 /// What the list says where the question of a deletion cannot show whole at the terminal's size, short so that it
 /// fits a narrow one as well as it can, and of the past, so that it stays true once the terminal grows.
 const TOO_SMALL: &str = "Not deleted, as the terminal was too small to ask.";
+
+/// What the list says of a deletion the link dropped before the daemon answered it, which the daemon may have carried
+/// out.
+const DELETE_DROPPED: &str = "The link to the daemon dropped before it answered the deletion, which it may have carried \
+                              out: the list shows whether the thread is still there once the link is back.";
 
 /// The keys while a deletion asks to be confirmed, once the confirming keys act, but for the last, which acts at once;
 /// and the same where the confirmation offers the thread's worktree.
@@ -215,43 +217,23 @@ impl List {
     }
 
     /// Replaces every summary with `threads`, as the daemon lists them on the connection the link is on. A
-    /// confirmation asked of the list as it stood before ends unconfirmed. Each deletion sent on a connection that
-    /// has ended is answered as far as it can be: the list shows whether the daemon still has the thread, and says
-    /// so.
-    pub fn replace(&mut self, app: &App, threads: Vec<ThreadSummary>) {
+    /// confirmation asked of the list as it stood before ends unconfirmed.
+    pub fn replace(&mut self, threads: Vec<ThreadSummary>) {
         self.threads = threads.into_iter().map(|thread| (thread.id, thread)).collect();
         self.listed = true;
         if self.confirming.take().is_some() {
             self.tell("Not deleted, as the daemon listed its threads again as it was asked: d asks again.".to_owned());
         }
-        let dropped: Vec<ThreadId> =
-            self.deleting.iter().filter(|(_, deletion)| deletion.dropped).map(|(thread, _)| *thread).collect();
-        let settled: Vec<(ThreadId, Deletion)> =
-            dropped.into_iter().filter_map(|thread| Some((thread, self.deleting.remove(&thread)?))).collect();
-        let said = match settled.as_slice() {
-            [] => return,
-            [(thread, Deletion { title, .. })] => {
-                let named = named(app, title);
-                let lists = if self.threads.contains_key(thread) { "still lists" } else { "no longer lists" };
-                format!(
-                    "The link to the daemon dropped before it answered the deletion of {named}, which the daemon {lists}."
-                )
-            }
-            several => format!(
-                "The link to the daemon dropped before it answered {} deletions: the list shows which of those threads \
-                 the daemon still has.",
-                several.len()
-            ),
-        };
-        self.said = Some(Said { text: said, refusing: false });
     }
 
     /// Takes it that the connection the threads were listed on has ended, so that until the next lists them their
-    /// numbers may name other conversations, and no deletion sent on it will be answered.
+    /// numbers may name other conversations, and no deletion sent on it will be answered: the list says so, and the
+    /// next list shows whether each was carried out.
     pub fn unlist(&mut self) {
         self.listed = false;
-        for deletion in self.deleting.values_mut() {
-            deletion.dropped = true;
+        if !self.deleting.is_empty() {
+            self.deleting.clear();
+            self.tell(DELETE_DROPPED.to_owned());
         }
     }
 
@@ -306,7 +288,7 @@ impl List {
     /// which has yet to answer it.
     pub fn deleting(&mut self, thread: ThreadId, remove_worktree: bool) {
         let title = self.threads.get(&thread).map(|thread| thread.title.clone()).unwrap_or_default();
-        self.deleting.insert(thread, Deletion { title, remove_worktree, dropped: false });
+        self.deleting.insert(thread, Deletion { title, remove_worktree });
     }
 
     /// Takes it that the daemon has carried out the deletion of `thread`, which the list then says, taking the
@@ -333,16 +315,6 @@ impl List {
     /// Takes it that the deletion of `thread` was not carried out, and that whatever stopped it says why.
     pub fn not_deleted(&mut self, thread: ThreadId) {
         self.deleting.remove(&thread);
-    }
-
-    /// Whether a deletion the daemon has yet to answer awaits it.
-    pub fn awaits_answers(&self) -> bool {
-        !self.deleting.is_empty()
-    }
-
-    /// Stops waiting for an answer to any deletion, as once the link says no connection will come to give one.
-    pub fn unanswered(&mut self) {
-        self.deleting.clear();
     }
 
     /// Chooses the first thread that asks, but `shown`, the thread the screen shows; else `shown`; else the thread
@@ -1202,8 +1174,7 @@ mod tests {
         let again = settled(&app);
         app.advance(ARM_AFTER);
         app.press("ctrl+y");
-        let unsent: Vec<ClientMessage> = sent.borrow()[1..].to_vec();
-        app.proxy().send(crate::link::Disconnected { unsent, ..dropped() }).unwrap();
+        app.proxy().send(dropped()).unwrap();
         let dropped = rows(&settled(&app)).join(" ");
 
         assert!(awaiting.contains("› deleting Write the notes"), "{awaiting}");

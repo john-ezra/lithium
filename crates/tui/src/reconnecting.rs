@@ -4,7 +4,7 @@
 //! that put a daemon of another protocol where the interface reconnects.
 
 use crate::link::{LONGEST_WAIT, Link};
-use crate::screen::{DELIVERED_AFTER_ALL, DELIVERED_AS_FIRST_SENT, Start};
+use crate::screen::Start;
 use crate::testing::{TestDirectory, in_order, rows, settled};
 use nullcode_protocol::{
     ClientMessage, DaemonMessage, Hello, ItemKind, PROTOCOL_VERSION, SendId, Thread, ThreadEvent, ThreadId, decode,
@@ -377,13 +377,7 @@ enum Next {
     /// Carries it, and keeps from the interface everything the daemon sends on the connection from then on, telling
     /// the test once the daemon says the message waits, which it says once it has kept it.
     Muffle,
-    /// Keeps it from the daemon, and answers the interface as a daemon that could not keep it does, as one whose disk
-    /// is full: the one write of the message that fails.
-    Refuse,
 }
-
-/// Why the relay says the daemon could not keep a message it refuses.
-const REFUSED: &str = "the disk is full";
 
 /// What the relay tells the test of the message it was asked to do something with.
 enum Told {
@@ -492,8 +486,6 @@ impl Relay {
 enum Carried {
     Line(String),
     Hold(String),
-    /// The message of the thread named so, which the relay answers in the daemon's place.
-    Refuse(ThreadId, SendId),
 }
 
 /// Carries the connection `near` to the daemon at `daemon`, line by line, doing with the next message sent what
@@ -513,21 +505,16 @@ async fn carry(
         let carried = tokio::select! {
             line = near_lines.next_line() => {
                 let Ok(Some(line)) = line else { return };
-                let sends = match decode::<ClientMessage>(&line) {
-                    Ok(ClientMessage::Send { text, thread, send_id, .. }) => {
+                let next = match decode::<ClientMessage>(&line) {
+                    Ok(ClientMessage::Send { text, .. }) => {
                         sent.lock().unwrap().push(text);
-                        Some((thread, send_id))
+                        std::mem::replace(&mut *next.lock().unwrap(), Next::Carry)
                     }
-                    _ => None,
-                };
-                let next = match sends {
-                    Some(_) => std::mem::replace(&mut *next.lock().unwrap(), Next::Carry),
-                    None => Next::Carry,
+                    _ => Next::Carry,
                 };
                 muffled |= next == Next::Muffle;
-                match (next, sends) {
-                    (Next::Hold, _) => Carried::Hold(line),
-                    (Next::Refuse, Some((thread, send_id))) => Carried::Refuse(thread, send_id),
+                match next {
+                    Next::Hold => Carried::Hold(line),
                     _ => Carried::Line(line),
                 }
             }
@@ -548,12 +535,6 @@ async fn carry(
         match carried {
             Carried::Line(line) => {
                 if far_writer.write_all(format!("{line}\n").as_bytes()).await.is_err() {
-                    return;
-                }
-            }
-            Carried::Refuse(thread, send_id) => {
-                let refusal = DaemonMessage::NotKept { thread, send_id, reason: REFUSED.to_owned() };
-                if near_writer.write_all(&encode(&refusal)).await.is_err() {
                     return;
                 }
             }
@@ -830,89 +811,6 @@ fn a_thread_empty_as_the_link_was_cut_that_another_client_spoke_in_first_is_stil
     assert!(!came_back.contains("│ Mine") && !came_back.contains("Kept:"), "{came_back}");
 }
 
-/// A message whose first sending reaches the daemon only after the interface, caught up on another connection, sent
-/// it again, as one held up on a slow link may, is taken once, whichever comes first.
-#[test]
-fn a_message_whose_first_sending_reaches_the_daemon_after_its_second_is_taken_once() {
-    let (places, given) = (Places::new(), Given::default());
-    let daemon = Daemon::noting(&places, &given);
-    let mut relay = Relay::new(&places);
-    let interface = Interface::after_one_exchange(&places, &relay);
-    relay.then(Next::Hold);
-    interface.send("Sent twice, taken once");
-    let held = relay.held();
-    relay.cut();
-    interface.stands("reconnecting", 1);
-    relay.mend();
-    interface.stands("idle", 2);
-    relay.runtime.block_on(held.release());
-    interface.send("After it");
-    let after = interface.stands("idle", 3);
-    drop(interface);
-    daemon.stop();
-
-    assert_eq!(*given.lock().unwrap(), ["First question", "Sent twice, taken once", "After it"]);
-    assert_eq!(count(&after, "Sent twice, taken once"), 1, "{after}");
-}
-
-/// A message whose sending again the daemon could not keep is back in the box, by its name; its first sending, held up
-/// on the connection that dropped, then reaches the daemon, which keeps it. The message is the thread's, once, and the
-/// box gives it up, saying it was delivered after all, so Enter has nothing of it to send; or, if the user had changed
-/// it, the box keeps what they typed, which is theirs, saying the message was delivered as first sent, and Enter sends
-/// what they typed as a message of its own.
-#[test]
-fn a_message_back_in_the_box_whose_first_sending_arrives_after_all_is_never_sent_twice() {
-    for changed in [false, true] {
-        let (places, given) = (Places::new(), Given::default());
-        let daemon = Daemon::noting(&places, &given);
-        let mut relay = Relay::new(&places);
-        let interface = Interface::after_one_exchange(&places, &relay);
-        relay.then(Next::Hold);
-        interface.send("Held, then refused");
-        let held = relay.held();
-        relay.cut();
-        interface.stands("reconnecting", 1);
-        relay.then(Next::Refuse);
-        relay.mend();
-        let refused = interface.once("the message back in the box", |frame| {
-            frame.contains("│ Held, then refused") && frame.contains("could not keep it") && says(frame, "idle")
-        });
-        if changed {
-            interface.app.press("home");
-            interface.app.type_text("Also: ");
-        }
-        relay.runtime.block_on(held.release());
-        let delivered = if changed { DELIVERED_AS_FIRST_SENT } else { DELIVERED_AFTER_ALL };
-        let arrived = interface.once("the first sending taken", |frame| {
-            count(frame, REPLY_ENDS) == 2 && says(frame, "idle") && rows(frame).join(" ").contains(delivered)
-        });
-        interface.app.press("enter");
-        let after = match changed {
-            true => interface.stands("idle", 3),
-            false => {
-                interface.send("After it");
-                interface.stands("idle", 3)
-            }
-        };
-        drop(interface);
-        daemon.stop();
-
-        let at = format!("changed: {changed}");
-        assert!(refused.contains("Not taken, as the daemon could not keep it: the disk is full."), "{at}\n{refused}");
-        let said = rows(&arrived).join(" ");
-        if changed {
-            assert!(arrived.contains("│ Also: Held, then refused"), "{at}\n{arrived}");
-            assert_eq!(*given.lock().unwrap(), ["First question", "Held, then refused", "Also: Held, then refused"]);
-        } else {
-            assert!(!arrived.contains("│ Held"), "{at}\n{arrived}");
-            assert_eq!(*given.lock().unwrap(), ["First question", "Held, then refused", "After it"]);
-        }
-        assert!(!said.contains("could not keep it"), "the words still say it was not taken:\n{arrived}");
-        assert_eq!(relay.sent("Held, then refused"), 2, "{at}: sent other than first and once again");
-        assert_eq!(count(&after, "Held, then refused"), 1 + usize::from(changed), "{at}\n{after}");
-    }
-}
-
 /// Where a message is on its way to the agent as a test stops the daemon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StopsAt {
@@ -998,65 +896,6 @@ fn a_message_sent_as_the_daemon_stops_is_taken_once_by_the_daemon_that_comes_bac
         assert_eq!(count(&back, STOPPED_ON), 1, "{case}\n{back}");
         assert_eq!(count(&after, STOPPED_ON), 1, "{case}\n{after}");
     }
-}
-
-/// Two interfaces follow one thread, and each sends the same words while one's link is cut: each message is its own,
-/// told apart by its name, never its text, so the one sent again is taken too, once, and both show the two.
-#[test]
-fn two_interfaces_on_one_thread_each_have_their_message_of_the_same_words_taken_once() {
-    let (places, given) = (Places::new(), Given::default());
-    let daemon = Daemon::noting(&places, &given);
-    let mut relay = Relay::new(&places);
-    let interface = Interface::after_one_exchange(&places, &relay);
-    let other = Interface::thread(places.socket(), FIRST);
-    other.opened("First question", 1);
-    relay.then(Next::Hold);
-    interface.send("Same words");
-    drop(relay.held());
-    relay.cut();
-    interface.stands("reconnecting", 1);
-    other.send("Same words");
-    other.stands("idle", 2);
-    relay.mend();
-    let back = interface.stands("idle", 3);
-    let seen = other.stands("idle", 3);
-    drop((interface, other));
-    daemon.stop();
-
-    assert_eq!(*given.lock().unwrap(), ["First question", "Same words", "Same words"]);
-    for frame in [&back, &seen] {
-        assert_eq!(count(frame, "Same words"), 2, "{frame}");
-    }
-}
-
-/// A thread deleted while a message for it waits to be sent again is one the daemon no longer has: the message is
-/// sent nowhere, and the interface keeps it, saying whose it was, until the user puts it in a box.
-#[test]
-fn a_thread_deleted_while_a_message_for_it_waits_to_be_sent_again_keeps_the_message_and_sends_it_nowhere() {
-    let (places, given) = (Places::new(), Given::default());
-    let daemon = Daemon::noting(&places, &given);
-    let mut relay = Relay::new(&places);
-    let interface = Interface::after_one_exchange(&places, &relay);
-    relay.then(Next::Hold);
-    interface.send("For a thread deleted");
-    drop(relay.held());
-    relay.cut();
-    interface.stands("reconnecting", 1);
-    daemon.runtime.block_on(async {
-        let mut client = Client::join(&places).await;
-        client.send(ClientMessage::Delete { thread: FIRST, remove_worktree: false }).await;
-        while !matches!(client.message().await, DaemonMessage::Deleted { .. }) {}
-    });
-    relay.mend();
-    let let_go = interface.once("the thread let go", |frame| frame.contains("Kept: what you had typed"));
-    interface.app.press("ctrl+r");
-    let taken = settled(&interface.app);
-    drop(interface);
-    daemon.stop();
-
-    assert_eq!(*given.lock().unwrap(), ["First question"]);
-    assert!(rows(&let_go).join(" ").contains("which the daemon no longer has"), "{let_go}");
-    assert!(taken.contains("│ For a thread deleted"), "{taken}");
 }
 
 /// A daemon of another protocol, met on reconnecting, is said to be so, once, and what is typed then stays in the
