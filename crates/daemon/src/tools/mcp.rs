@@ -8,7 +8,7 @@
 //! alone, `{"code":...,"message":...}`. A call of a tool that acts is refused so, with [`NOT_ACTIVE`], unless its
 //! thread runs a turn as it starts; a tool that only reads may be called at any time.
 
-use super::{Caller, capabilities, delegate, launch, send, threads};
+use super::{Caller, capabilities, delegate, launch, queue, send, threads};
 use crate::jsonrpc::{self, Message};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -46,6 +46,9 @@ pub(super) enum Access {
     /// It changes nothing, so that a program may call it as freely as it reads, and at any time.
     Reads,
     Acts,
+    /// It acts for the calls of which this says so, and else only reads, as T3 Code's tools whose actions read or
+    /// write are taken.
+    ActsWhen(fn(&Map<String, Value>) -> bool),
 }
 
 /// What a call comes to: what the tool says, or how it failed.
@@ -70,6 +73,8 @@ const TOOLS: &[Tool] = &[
     threads::READ,
     threads::WAIT_TOOL,
     threads::INTERRUPT,
+    queue::QUEUE,
+    queue::PENDING_REQUEST,
 ];
 
 /// Whether the daemon serves a tool named `name`.
@@ -171,6 +176,7 @@ pub(super) async fn call(caller: Caller, id: Id, tool: &'static Tool, arguments:
     let acts = match tool.access {
         Access::Reads => false,
         Access::Acts => true,
+        Access::ActsWhen(acts) => acts(&arguments),
     };
     let active = !acts || caller.daemon.thread(caller.thread).is_some_and(|thread| thread.turn_running());
     let outcome = match active {

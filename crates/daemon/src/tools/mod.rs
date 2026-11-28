@@ -21,6 +21,7 @@ mod capabilities;
 mod delegate;
 mod launch;
 mod mcp;
+mod queue;
 mod send;
 mod threads;
 
