@@ -86,6 +86,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let task = Task {
         id: 1,
         child: ThreadId(9),
+        machine: None,
         title: text.clone(),
         agent: text.clone(),
         selection: selections.last().cloned(),

@@ -3,7 +3,7 @@
 //! the one chosen, and x stops one that runs, as escape on its own page would.
 
 use crate::fit::{columns, cut_end, fitted, one_line};
-use nullcode_protocol::ThreadId;
+use crate::machine::ThreadAt;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -11,7 +11,8 @@ use opentui::prelude::*;
 /// A row of the view: a thread, and what it says of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Agent {
-    pub thread: ThreadId,
+    /// The thread, on the machine whose daemon has it; none for one on a machine this interface does not reach.
+    pub thread: Option<ThreadAt>,
     /// The task the row is of, by its id, which tells apart two tasks of one child; none for the parent's row.
     pub task: Option<u32>,
     /// Where it stands: "parent" for the thread delegated from, and else how its task stands.
@@ -26,8 +27,8 @@ pub struct Agent {
 /// What the user chose in the view.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Chosen {
-    Open(ThreadId),
-    Stop(ThreadId),
+    Open(ThreadAt),
+    Stop(ThreadAt),
     Back,
 }
 
@@ -80,10 +81,12 @@ impl Agents {
             () if key.matches("up") => self.cursor = self.cursor.saturating_sub(1),
             () if key.matches("down") => self.cursor = (self.cursor + 1).min(last),
             () if key.matches("escape") || key.matches("ctrl+a") => return Some(Chosen::Back),
-            () if key.matches("enter") => return self.shown.get(self.cursor).map(|agent| Chosen::Open(agent.thread)),
+            () if key.matches("enter") => {
+                return self.shown.get(self.cursor).and_then(|agent| agent.thread).map(Chosen::Open);
+            }
             () if key.matches("x") => {
                 let chosen = self.shown.get(self.cursor).filter(|agent| agent.runs);
-                return chosen.map(|agent| Chosen::Stop(agent.thread));
+                return chosen.and_then(|agent| agent.thread).map(Chosen::Stop);
             }
             () => {}
         }

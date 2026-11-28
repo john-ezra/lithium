@@ -315,6 +315,13 @@ impl Git {
         primary.map(str::to_owned)
     }
 
+    /// The repository the folder is a clone of, as [`nullcode_protocol::ProjectRepository`] names it, from the address
+    /// of its primary remote, if it has one that is not a path on this machine.
+    pub(crate) async fn repository(&self, folder: &Path) -> Option<String> {
+        let remote = self.primary_remote(folder).await?;
+        repository_of(&self.setting(folder, &format!("remote.{remote}.url")).await?)
+    }
+
     /// The default branch of `remote`, as its `HEAD` was last fetched, if Git knows it.
     pub(crate) async fn default_branch(&self, folder: &Path, remote: &str) -> Option<String> {
         let head = format!("refs/remotes/{remote}/HEAD");
@@ -532,6 +539,26 @@ fn numstat(listed: &str) -> Vec<ChangedFile> {
             })
         })
         .collect()
+}
+
+/// The repository a remote's address `url` names, as `host/path` in lowercase: from `scheme://user@host/path`, or
+/// Git's `user@host:path`, without the user, a trailing `.git`, or slashes at either end. An address that is a path on
+/// this machine names none, as one such path names unrelated repositories on two machines.
+fn repository_of(url: &str) -> Option<String> {
+    let url = url.trim();
+    let (host, path) = match url.split_once("://") {
+        Some((scheme, _)) if scheme.eq_ignore_ascii_case("file") => return None,
+        Some((_, rest)) => rest.split_once('/')?,
+        // Git takes `host:path` as a remote only where the colon comes before any slash.
+        None => match (url.find(':'), url.find('/')) {
+            (Some(colon), slash) if slash.is_none_or(|slash| colon < slash) => (&url[..colon], &url[colon + 1..]),
+            _ => return None,
+        },
+    };
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path).trim_end_matches('/');
+    (!host.is_empty() && !path.is_empty()).then(|| format!("{host}/{path}").to_lowercase())
 }
 
 /// A finished `git`, read as [`Git::run`] reads one, though it printed more than was kept.

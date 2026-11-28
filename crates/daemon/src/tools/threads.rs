@@ -75,7 +75,8 @@ pub(super) const LIST: Tool = Tool {
 pub(super) const READ: Tool = Tool {
     name: "thread_read",
     title: "Read a thread",
-    description: "Reads any thread by id. View `messages` (default) or `activity` (all items). Newest first; older: \
+    description: "Reads any thread by id, of this machine or of the one `environmentId` names. View `messages` \
+                  (default) or `activity` (all items). Newest first; older: \
                   `beforePosition=earlierPosition`; from the start: `afterPosition=-1`, then `nextPosition`. Cut-off \
                   text: `itemId`, `textOffset=nextTextOffset`. Reading a child's final result marks it delivered.",
     input: || {
@@ -83,6 +84,8 @@ pub(super) const READ: Tool = Tool {
             "type": "object",
             "properties": {
                 "threadId": {"type": "integer", "minimum": 0},
+                "environmentId": {"type": "string", "description": "A machine `environment_links` lists, whose \
+                    thread this is, as a task delegated there names it."},
                 "itemId": {"type": "integer", "minimum": 0},
                 "textOffset": {"type": "integer", "minimum": 0},
                 "view": {"type": "string", "enum": ["messages", "activity"]},
@@ -233,13 +236,26 @@ fn read(caller: Caller, arguments: Map<String, Value>) -> Calling {
             runs: count(&arguments, "runLimit", RUN_LIMIT.0, RUN_LIMIT.1)?,
             chars: count(&arguments, "maxCharsPerItem", ITEM_CHARS.0, ITEM_CHARS.1)?,
         };
-        let target = caller.thread(id)?;
-        let gone = || Failure { code: "thread_not_found", message: format!("Thread {} is no longer available.", id.0) };
-        let (said, result) = target.read(|thread| read_page(thread, &page)).ok_or_else(gone)??;
+        let machine = text(&arguments, "environmentId", usize::MAX)?;
+        let (said, result) = match &machine {
+            Some(machine) => {
+                let refused = |refusal: delegation::Refusal| Failure { code: refusal.code, message: refusal.message };
+                let thread = delegation::remote::read(&caller.daemon.machines, machine, id).await.map_err(refused)?;
+                read_page(&thread, &page)?
+            }
+            None => {
+                let target = caller.thread(id)?;
+                let gone = || Failure {
+                    code: "thread_not_found",
+                    message: format!("Thread {} is no longer available.", id.0),
+                };
+                target.read(|thread| read_page(thread, &page)).ok_or_else(gone)??
+            }
+        };
         // Reading a child's final result tells its parent of it, as task_status does.
         if let Some(result) = result
             && let Some(parent) = caller.daemon.thread(caller.thread)
-            && let Some(task) = delivered_by(&parent, id)
+            && let Some(task) = delivered_by(&parent, machine.as_deref(), id)
             && said["items"].as_array().is_some_and(|items| items.iter().any(|item| item["itemId"] == result.0))
         {
             parent.deliver(task.id);
@@ -248,10 +264,14 @@ fn read(caller: Caller, arguments: Map<String, Value>) -> Calling {
     })
 }
 
-/// The task of `parent`'s whose child is `child`, ended and not yet told of, if there is one.
-fn delivered_by(parent: &Thread, child: ThreadId) -> Option<Task> {
+/// The task of `parent`'s whose child is `child`, of `machine` or of this daemon, ended and not yet told of, if there
+/// is one.
+fn delivered_by(parent: &Thread, machine: Option<&str>, child: ThreadId) -> Option<Task> {
     let tasks = parent.read(|thread| thread.tasks.clone())?;
-    tasks.into_iter().rev().find(|task| task.child == child && task.ended.is_some() && task.delivered.is_none())
+    let told = |task: &Task| {
+        task.machine.as_deref() == machine && task.child == child && task.ended.is_some() && task.delivered.is_none()
+    };
+    tasks.into_iter().rev().find(told)
 }
 
 /// The read of `thread` that `page` asks for, and the item its final result is, the last reply with words in it.

@@ -22,11 +22,13 @@
 //! settles it and so ends its task; and with every ended task its parent's agent was not told of woken for.
 
 mod followup;
+pub(crate) mod remote;
 
 pub(crate) use followup::send;
 
 use crate::child;
 use crate::daemon::Daemon;
+use crate::machines::Machines;
 use crate::store::Store;
 use crate::thread::{Begun, Thread};
 use nullcode_protocol::{
@@ -107,6 +109,7 @@ pub(crate) async fn delegate(daemon: &Arc<Daemon>, parent: ThreadId, asked: Aske
         .start_task(asked.request.as_deref(), |id, after| Task {
             id,
             child,
+            machine: None,
             title,
             agent,
             selection,
@@ -167,6 +170,12 @@ pub(crate) fn stop(daemon: &Daemon, thread: &Thread) {
 /// still being made, or else has what waits in it withdrawn and is stopped as [`stop`] says, so that its own children
 /// are too. A task that has ended keeps what it came to.
 pub(crate) fn cancel(daemon: &Daemon, parent: &Thread, task: &Task) {
+    if task.machine.is_some() {
+        if let Some(parent) = daemon.thread(parent.id()) {
+            remote::cancel(daemon.machines.clone(), parent, task, None);
+        }
+        return;
+    }
     parent.dispose(task.id);
     if task.ended.is_none()
         && let Some(child) = daemon.thread(task.child)
@@ -192,11 +201,16 @@ pub(crate) fn within(held: &Selection, mode: RuntimeMode, plan: bool) -> Result<
 }
 
 /// Follows each task of each thread among `threads` that has not ended, as a daemon that comes back does: one whose
-/// child is there is followed until the child settles, and one whose child was never made ends failed.
-pub(crate) fn resume(store: &Store, threads: &[Arc<Thread>]) {
+/// child is there, or on another machine, is followed until the child settles, and one whose child was never made
+/// ends failed.
+pub(crate) fn resume(store: &Store, machines: &Arc<Machines>, threads: &[Arc<Thread>]) {
     for parent in threads {
         let Some((snapshot, _)) = parent.subscribe() else { continue };
         for task in snapshot.tasks.iter().filter(|task| task.ended.is_none()) {
+            if task.machine.is_some() {
+                tokio::spawn(remote::follow(machines.clone(), store.clone(), parent.clone(), task.id, None));
+                continue;
+            }
             match threads.iter().find(|thread| thread.id() == task.child) {
                 Some(child) => {
                     tokio::spawn(follow(store.clone(), parent.clone(), child.clone(), task.id));
@@ -321,8 +335,11 @@ pub(crate) fn wake_text(tasks: &[&Task]) -> String {
         .iter()
         .map(|task| {
             let status = task.ended.as_ref().map_or("ended", |ended| status_name(ended.status));
-            let label =
-                format!("Delegated task {} ({}) in child thread {} [{status}]", task.id, task.title, task.child.0);
+            let place = match &task.machine {
+                Some(machine) => format!("thread {} on {machine}", task.child.0),
+                None => format!("child thread {}", task.child.0),
+            };
+            let label = format!("Delegated task {} ({}) in {place} [{status}]", task.id, task.title);
             if let Some(Attachment::Inline { text, .. }) = task.ended.as_ref().map(|ended| &ended.result) {
                 let whole = format!("{label}:\n{text}");
                 if whole.len() <= left {

@@ -454,6 +454,11 @@ pub enum ClientMessage {
     /// [`DaemonMessage::ScheduleActed`] naming `request`, the client's number for it, which may come after the answers
     /// to what was sent after it.
     Schedule { request: u64, act: ScheduleAct },
+    /// Asks which repository the folder of each of the daemon's projects is a clone of, as another machine's daemon
+    /// asks to find the project there of the repository a task it delegates works in. The daemon reads it from Git
+    /// now, asking no remote, and answers with a [`DaemonMessage::Repositories`] naming `request`, which may come after
+    /// the answers to what was sent after it.
+    Repositories { request: u64 },
 }
 
 /// What a [`ClientMessage::RegenerateTitle`] came to.
@@ -805,6 +810,22 @@ pub enum DaemonMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refused: Option<String>,
     },
+    /// The repository of each project, as the [`ClientMessage::Repositories`] numbered `request` asked, in increasing
+    /// order of the project's id.
+    Repositories {
+        request: u64,
+        projects: Vec<ProjectRepository>,
+    },
+}
+
+/// The repository a project's folder is a clone of, as its primary remote names it: `host/path`, in lowercase, without
+/// a scheme, a user, or a trailing `.git`, so that two clones of one repository name it alike on any machine; none for
+/// a folder in no repository, or whose remote is a path on its machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectRepository {
+    pub project: ProjectId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
 }
 
 /// A worktree the daemon made for a thread, which no other thread works in, and which deleting the thread may remove.
@@ -1218,7 +1239,13 @@ pub enum ThreadEvent {
 pub struct Task {
     /// Its number among the thread's tasks, counting from 1.
     pub id: u32,
+    /// The child, a thread of this daemon's, or of the daemon of `machine`.
     pub child: ThreadId,
+    /// The machine the child runs on, by the name this daemon's machine paired with it under, for a task delegated to
+    /// another machine, whose daemon keeps the child as an ordinary thread of its own; none for a child of this
+    /// daemon's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
     /// What it is, in a line.
     pub title: String,
     /// The name the daemon knows the child's agent by.

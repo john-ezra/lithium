@@ -240,7 +240,8 @@ impl Thread {
     /// The number of the task delegated to the thread `child` that has yet to end, if one has.
     pub(crate) fn open_task_of(&self, child: ThreadId) -> Option<u32> {
         let state = self.record.lock();
-        state.thread.tasks.iter().find(|task| task.child == child && task.ended.is_none()).map(|task| task.id)
+        let open = |task: &&Task| task.machine.is_none() && task.child == child && task.ended.is_none();
+        state.thread.tasks.iter().find(open).map(|task| task.id)
     }
 
     /// Records that the thread's agent delegated a task, made by `task` of its number and of the thread's latest item,

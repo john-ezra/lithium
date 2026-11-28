@@ -43,7 +43,7 @@ use crate::worktree::Choice;
 use crate::writer::{WriterPage, Wrote};
 use nullcode_protocol::{
     Account, Answer, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, ItemId, NewWorktree, Organize,
-    Project, ProjectId, Remembered, Reply, RuntimeMode, ScheduleAct, ScheduledTask, Selection, SendId, Thread,
+    Project, ProjectId, Remembered, Reply, RuntimeMode, ScheduleAct, ScheduledTask, Selection, SendId, Task, Thread,
     ThreadEvent, ThreadId, ThreadState, Upload,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
@@ -1180,6 +1180,8 @@ impl Screen {
                     self.draw_over(app);
                 }
             }
+            // Asked only by another machine's daemon, as it delegates a task.
+            DaemonMessage::Repositories { .. } => {}
         }
         if !matches!(message, DaemonMessage::Terminal { .. } | DaemonMessage::Diff { .. }) {
             self.follow_delegated(app);
@@ -2336,9 +2338,9 @@ impl Screen {
 
     fn agents_key(&mut self, app: &App, key: &KeyEvent) -> bool {
         match self.agents.key(key) {
-            Some(agents::Chosen::Open(id)) => self.open(app, At::new(self.on, id)),
-            Some(agents::Chosen::Stop(thread)) if self.up(self.on) => {
-                (self.send)(self.on, ClientMessage::Stop { thread });
+            Some(agents::Chosen::Open(thread)) => self.open(app, thread),
+            Some(agents::Chosen::Stop(thread)) if self.up(thread.machine) => {
+                (self.send)(thread.machine, ClientMessage::Stop { thread: thread.id });
             }
             Some(agents::Chosen::Back) => self.reveal(app),
             _ => self.draw_over(app),
@@ -2460,10 +2462,12 @@ impl Screen {
         let parent = thread.delegated_from.as_ref().and_then(|from| {
             let summary = self.list.summary(At::new(self.on, from.thread))?;
             let (title, runs_on) = (summary.title.clone(), summary.agent.clone());
-            Some(Agent { thread: from.thread, task: None, state: "parent", runs: false, title, runs_on })
+            let thread = Some(At::new(self.on, from.thread));
+            Some(Agent { thread, task: None, state: "parent", runs: false, title, runs_on })
         });
         let tasks = thread.tasks.iter().rev().map(|task| {
-            let child = self.list.summary(At::new(self.on, task.child)).map(|child| child.state);
+            let at = self.child_of(task);
+            let child = at.and_then(|at| self.list.summary(at)).map(|child| child.state);
             let (state, runs) = match (&task.ended, child) {
                 (Some(ended), _) => (conversation::outcome(ended.status), false),
                 (None, Some(ThreadState::Asking)) => ("asking", true),
@@ -2471,10 +2475,26 @@ impl Screen {
                 (None, None) => ("starting", true),
             };
             let model = task.selection.as_ref().and_then(|selection| selection.model.as_ref());
-            let runs_on = format!("{} · {}", task.agent, model.map_or("default", |model| model.name.as_str()));
-            Agent { thread: task.child, task: Some(task.id), state, runs, title: task.title.clone(), runs_on }
+            let mut runs_on = format!("{} · {}", task.agent, model.map_or("default", |model| model.name.as_str()));
+            if let Some(machine) = &task.machine {
+                runs_on = format!("{runs_on} · on {machine}");
+            }
+            Agent { thread: at, task: Some(task.id), state, runs, title: task.title.clone(), runs_on }
         });
         Some((thread.title().into_owned(), parent.into_iter().chain(tasks).collect()))
+    }
+
+    /// The child of `task`, a task of a thread of the machine of the page shown: a thread of that machine, or, for a task
+    /// delegated to another machine, of that machine as its daemon named it, which is known here only where that daemon
+    /// is this machine's.
+    fn child_of(&self, task: &Task) -> Option<ThreadAt> {
+        match &task.machine {
+            None => Some(At::new(self.on, task.child)),
+            Some(name) if self.on == Machine::HERE => {
+                self.machines.named(name).map(|machine| At::new(machine, task.child))
+            }
+            Some(_) => None,
+        }
     }
 
     /// Whether the thread shown was delegated from another, or has delegated a task, so that its agents' view has
@@ -2503,7 +2523,9 @@ impl Screen {
         let Shown::Thread(conversation) = &self.shown else { return };
         let conversation = conversation.clone();
         let unended = |thread: &Thread| -> Vec<ThreadId> {
-            thread.tasks.iter().filter(|task| task.ended.is_none()).map(|task| task.child).collect()
+            // A child on another machine asks there, where its machine's threads show.
+            let here = |task: &&Task| task.ended.is_none() && task.machine.is_none();
+            thread.tasks.iter().filter(here).map(|task| task.child).collect()
         };
         let mut under: VecDeque<ThreadId> = unended(conversation.borrow().thread()).into();
         let (mut delegated, mut unopened) = (Vec::new(), Vec::new());
@@ -5707,6 +5729,7 @@ mod tests {
         parent.tasks.push(nullcode_protocol::Task {
             id: 1,
             child: ThreadId(5),
+            machine: None,
             title: "Write the notes".to_owned(),
             agent: "test".to_owned(),
             selection: None,

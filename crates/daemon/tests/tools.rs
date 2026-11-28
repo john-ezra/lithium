@@ -7,6 +7,7 @@ mod client;
 mod repository;
 
 use client::{Client, HUNG, Run, SocketPath, temp_folder};
+use nullcode_protocol::machines::{MachinesAnswer, MachinesRequest};
 use nullcode_protocol::tools::ToolsToken;
 use nullcode_protocol::{
     Attachment, ClientMessage, DaemonMessage, Delivery, ItemKind, LinearAnswer, LinearAsk, ModelList, RuntimeMode,
@@ -528,6 +529,50 @@ async fn a_delegated_tasks_result_reaches_the_parents_record_and_wakes_it() {
         child.items.first().map(|item| (item.kind, item.text.as_str())),
         Some((ItemKind::UserMessage, "Say hello."))
     );
+}
+
+/// A task delegated to a paired machine runs there as an ordinary thread of that machine's daemon, on its agent and
+/// in its project, and nothing of it is kept here but the task; once it has replied, its reply ends the task in the
+/// parent's record and wakes the parent, as a child of its own would.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_delegated_to_a_paired_machine_runs_there_and_its_result_wakes_the_parent() {
+    let (path, far) = (SocketPath::new(), SocketPath::new());
+    let _claude = start_daemon(&path);
+    client::start_daemon_listening(&far, agents(&far, Duration::from_millis(5)).0, "127.0.0.1:0".parse().unwrap());
+    let allow = MachinesRequest::Allow { name: "Framework".to_owned() };
+    let (code, address) =
+        until("listened for other machines", async || match Client::ask_machines(&far.0, &allow).await {
+            MachinesAnswer::Code { code, listening, .. } => listening.first().map(|address| (code, *address)),
+            other => panic!("no code: {other:?}"),
+        })
+        .await;
+    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, code };
+    assert_eq!(Client::ask_machines(&path.0, &pair).await, MachinesAnswer::Done);
+    let mut there = Client::join(&far.0).await;
+    there.send(ClientMessage::AddProject { folder: temp_folder() }).await;
+    let Some(DaemonMessage::Project { project }) = there.message().await else { panic!("no project there") };
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+
+    let target = json!({"environmentId": "Mac mini", "projectId": project.id.0, "agent": "test"});
+    let answer = bridge.delegate(json!({"task": "Say hello.", "target": target})).await;
+    assert_eq!(answer["isError"], false, "{answer}");
+    let child = ThreadId(answer["structuredContent"]["remoteChild"]["threadId"].as_u64().unwrap());
+    interrupt(&mut client, &mut thread).await;
+    client.follow_until(&mut thread, |thread| told(thread, 1).is_some()).await;
+
+    let task = thread.task(1).unwrap();
+    assert_eq!((task.machine.as_deref(), task.child), (Some("Mac mini"), child));
+    let ended = task.ended.clone().expect("the task did not end");
+    assert_eq!(ended.status, TaskStatus::Completed);
+    assert_eq!(ended.result, Attachment::Inline { media_type: "text/markdown".to_owned(), text: REPLY.to_owned() });
+    let child = there.open(child).await;
+    assert_eq!((child.agent.as_str(), child.project), ("test", project.id));
+    let first = child.items.first().map(|item| (item.kind, item.text.as_str()));
+    assert_eq!(first, Some((ItemKind::UserMessage, "Say hello.")));
+    let here = Client::join(&path.0).await.list().await;
+    assert!(here.iter().all(|listed| listed.id == thread.id), "a thread of the task is kept here");
 }
 
 /// A message to a child whose task has ended, from the user and then from its parent through `thread_send`, is each

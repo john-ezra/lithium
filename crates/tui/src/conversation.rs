@@ -397,11 +397,11 @@ impl Conversation {
             Some(selection) => selection.model.as_ref().map_or("its default model", |model| model.name.as_str()),
             None => "its own defaults",
         };
-        let lines = [
-            format!("Delegated task · {state}"),
-            one_line(app, &task.title),
-            format!("{} · {}", one_line(app, &task.agent), one_line(app, on)),
-        ];
+        let mut runs_on = format!("{} · {}", one_line(app, &task.agent), one_line(app, on));
+        if let Some(machine) = &task.machine {
+            runs_on = format!("{runs_on} · on {}", one_line(app, machine));
+        }
+        let lines = [format!("Delegated task · {state}"), one_line(app, &task.title), runs_on];
         card.heading.set_text(lines.join("\n"));
         let result = task.ended.as_ref().map(|ended| match &ended.result {
             Attachment::Inline { text, .. } => printable(text),
@@ -2284,6 +2284,7 @@ mod tests {
         let task = nullcode_protocol::Task {
             id: 1,
             child: nullcode_protocol::ThreadId(7),
+            machine: None,
             title: "Review the diff".to_owned(),
             agent: "test".to_owned(),
             selection: None,

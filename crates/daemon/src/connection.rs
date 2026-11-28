@@ -388,6 +388,14 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         }
                         continue;
                     }
+                    ClientMessage::Repositories { request } => {
+                        let (repositories, outbox) = (daemon.repositories(), outbox.clone());
+                        reading.spawn(async move {
+                            let projects = repositories.await;
+                            let _ = outbox.send(DaemonMessage::Repositories { request, projects }).await;
+                        });
+                        continue;
+                    }
                     ClientMessage::Models { agent } => {
                         let (models, outbox) = (daemon.models(agent.clone()), outbox.clone());
                         reading.spawn(async move {
@@ -546,6 +554,10 @@ pub(crate) struct Writer<W> {
 }
 
 impl<W: AsyncWrite + Unpin> Writer<W> {
+    pub(crate) fn new(half: W) -> Self {
+        Self { half }
+    }
+
     /// Writes `message` to the client as a line.
     pub(crate) async fn send(&mut self, message: &impl Serialize) -> io::Result<()> {
         self.half.write_all(&encode(message)).await
