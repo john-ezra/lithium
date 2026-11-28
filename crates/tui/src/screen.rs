@@ -942,6 +942,13 @@ impl Screen {
             }
             Shown::New(_) => return false,
         };
+        // As T3 Code refuses words for a request while files are attached to them, which stay in the box.
+        let words = key.matches("enter") && !self.message.text().trim().is_empty();
+        if words && !self.attached.is_empty() && conversation.borrow().takes_words() {
+            self.note("Send approval feedback without attachments or added context.".to_owned());
+            self.refresh(app);
+            return true;
+        }
         let did = conversation.borrow_mut().key(app, key);
         let direction = match () {
             () if key.matches("up") => Some(Direction::Back),
