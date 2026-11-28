@@ -223,9 +223,9 @@ enum Purpose {
     /// daemon stops, until every start it cut off has, and is begun only before, and ended at, the instant the taking
     /// away's deadline is.
     Undo(Instant),
-    /// To tell what changed in a folder, of the user's asking, which is a read as [`Self::Read`] is, but starts as
-    /// [`diff::Comparing`] says, and is ended at its deadline.
-    Compare(diff::Comparing),
+    /// To tell what changed in a folder, of the user's asking, which is a read as [`Self::Read`] is, but is ended at
+    /// the diff's deadline.
+    Compare(diff::Deadline),
 }
 
 impl Purpose {
@@ -702,11 +702,8 @@ impl Git {
             Purpose::Read => {
                 format!("Git did not answer within {} seconds, so the daemon ended it", self.read_limit.as_secs())
             }
-            Purpose::Compare(comparing) => {
-                format!(
-                    "Git did not answer within {} seconds, so the daemon ended it",
-                    comparing.deadline.limit.as_secs()
-                )
+            Purpose::Compare(deadline) => {
+                format!("Git did not answer within {} seconds, so the daemon ended it", deadline.limit.as_secs())
             }
             Purpose::Undo(_) => {
                 format!("Git had not taken away what the start made after {} seconds", self.undo_limit.as_secs())
@@ -720,14 +717,14 @@ impl Git {
         let deadline = match purpose {
             Purpose::Read => Instant::now() + self.read_limit,
             Purpose::Find(until) | Purpose::Make(until) | Purpose::Undo(until) => until,
-            Purpose::Compare(comparing) => comparing.deadline.at,
+            Purpose::Compare(deadline) => deadline.at,
         };
         if deadline <= Instant::now() {
             return Err(match purpose {
                 // No `git` was begun, so none was ended.
-                Purpose::Compare(comparing) => format!(
+                Purpose::Compare(deadline) => format!(
                     "the {} seconds a diff is given ran out before the daemon could run Git for it",
-                    comparing.deadline.limit.as_secs()
+                    deadline.limit.as_secs()
                 ),
                 _ => overran(),
             });
@@ -755,19 +752,8 @@ impl Git {
         if let Some(environment) = &self.environment {
             command.env_clear().envs(environment.iter().map(|(name, value)| (name, value)));
         }
-        let mut held = false;
-        if let Purpose::Compare(comparing) = purpose {
-            // SAFETY: the closure runs in the forked child, where it makes system calls alone, as `Comparing::set_up`
-            // says.
-            unsafe {
-                command.pre_exec(move || comparing.set_up());
-            }
-            held = comparing.within.is_some();
-        }
-        if !held {
-            // Started in the folder, rather than told of it, as Git also looks at the folder it was started in.
-            command.current_dir(folder);
-        }
+        // Started in the folder, rather than told of it, as Git also looks at the folder it was started in.
+        command.current_dir(folder);
         if reads {
             command.arg("--no-pager");
         }
@@ -785,9 +771,6 @@ impl Git {
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         for variable in REPOSITORY_VARIABLES.iter().chain(&PATHSPEC_VARIABLES).chain(&WORKINGS).chain(&[ASKS_WITH]) {
             command.env_remove(variable);
-        }
-        if held {
-            command.envs(diff::HELD_REPOSITORY);
         }
         let inherited: Vec<OsString> = match &self.environment {
             Some(environment) => environment.iter().map(|(name, _)| name.clone()).collect(),
