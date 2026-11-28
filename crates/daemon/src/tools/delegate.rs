@@ -121,7 +121,7 @@ fn delegate_input() -> Value {
 }
 
 /// A call's argument `name` as a string, if given, no longer than `limit` characters.
-fn text(arguments: &Map<String, Value>, name: &str, limit: usize) -> Result<Option<String>, Failure> {
+pub(super) fn text(arguments: &Map<String, Value>, name: &str, limit: usize) -> Result<Option<String>, Failure> {
     match arguments.get(name) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) if text.chars().count() <= limit => Ok(Some(text.clone())),
@@ -141,7 +141,7 @@ fn one_of<'a>(arguments: &Map<String, Value>, name: &str, allowed: &[&'a str]) -
     }
 }
 
-fn invalid(message: String) -> Failure {
+pub(super) fn invalid(message: String) -> Failure {
     Failure { code: "invalid_request", message }
 }
 

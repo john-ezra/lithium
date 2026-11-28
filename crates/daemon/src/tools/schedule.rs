@@ -1,0 +1,399 @@
+//! `schedule_task`, `list_scheduled_tasks`, `delete_scheduled_task`, and `run_scheduled_task_now`: an agent makes,
+//! changes, reads, deletes, and runs the daemon's scheduled tasks, as T3 Code's tools of those names do.
+
+use super::Caller;
+use super::delegate::{invalid, text};
+use super::mcp::{Calling, Failure, NOT_ACTIVE, Tool};
+use crate::delegation::within;
+use crate::schedules::{self, Asked, Trigger, time};
+use crate::thread::Thread;
+use nullcode_protocol::{ProjectId, RunStatus, RuntimeMode, Schedule, ScheduleId, ScheduledTask, ThreadId, ThreadMode};
+use serde_json::{Map, Value, json};
+use std::sync::Arc;
+
+/// The longest prompt and title an agent may give, and key it may name a call by, in characters.
+const PROMPT_LIMIT: usize = 120_000;
+const TITLE_LIMIT: usize = 512;
+const REQUEST_LIMIT: usize = 256;
+
+/// What a schedule may be, for an agent.
+const SCHEDULES: &str =
+    "Trigger: {type:'interval',everyMs}, {type:'fixed_time',timeOfDay,weekdays?}, or {type:'once',runAt}.";
+
+pub(super) const SCHEDULE: Tool = Tool {
+    name: "schedule_task",
+    title: "Schedule a task",
+    description: "Create scheduled work that runs with no turn active, from `prompt` and object `schedule`. \
+                  `scheduledTaskId` updates only given fields; `enabled=false` pauses. Report next run time.",
+    input: || {
+        json!({
+            "type": "object",
+            "properties": {
+                "projectId": {"type": "integer", "minimum": 0, "description": "Default: this thread's project."},
+                "prompt": {"type": "string", "minLength": 1, "maxLength": PROMPT_LIMIT},
+                "schedule": {
+                    "description": SCHEDULES,
+                    "anyOf": [
+                        {"type": "object", "properties": {
+                            "type": {"const": "interval"},
+                            "everyMs": {"type": "integer", "minimum": 1},
+                        }, "required": ["type", "everyMs"]},
+                        {"type": "object", "properties": {
+                            "type": {"const": "fixed_time"},
+                            "timeOfDay": {"type": "string", "description": "Local time as HH:MM, such as 09:30."},
+                            "weekdays": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 6,
+                                "description": "Weekday. 0 is Sunday, 6 is Saturday."}, "description": "Default: every day."},
+                        }, "required": ["type", "timeOfDay"]},
+                        {"type": "object", "properties": {
+                            "type": {"const": "once"},
+                            "runAt": {"type": "string", "description": "An ISO date and time with an offset."},
+                        }, "required": ["type", "runAt"]},
+                        {"type": "string", "description": "JSON-text schedule. Prefer the object form."},
+                    ],
+                },
+                "title": {"type": "string", "maxLength": TITLE_LIMIT},
+                "enabled": {"type": "boolean", "description": "Default true."},
+                "bindToCurrentThread": {"type": "boolean", "description": "Post here, else new thread per run. \
+                    Unset: true in own project, else false; updates keep it."},
+                "clientRequestId": {"type": "string", "maxLength": REQUEST_LIMIT,
+                    "description": "Reuse it to retry the same call. A new call gets a new key."},
+                "scheduledTaskId": {"type": "integer", "minimum": 1},
+            },
+            "additionalProperties": false,
+        })
+    },
+    read_only: false,
+    call: schedule,
+};
+
+pub(super) const LIST: Tool = Tool {
+    name: "list_scheduled_tasks",
+    title: "List scheduled tasks",
+    description: "List scheduled tasks. Omit `projectId` for this thread's project. Pass a `scheduledTaskId` to \
+                  `schedule_task` or `delete_scheduled_task`. In a scheduled run, do not call this to find your task. \
+                  Do the prompt.",
+    input: || {
+        json!({
+            "type": "object",
+            "properties": {
+                "projectId": {"type": "integer", "minimum": 0, "description": "Default: your thread's project."},
+                "scheduledTaskId": {"type": "integer", "minimum": 1},
+            },
+            "additionalProperties": false,
+        })
+    },
+    read_only: true,
+    call: list,
+};
+
+pub(super) const DELETE: Tool = Tool {
+    name: "delete_scheduled_task",
+    title: "Delete a scheduled task",
+    description: "Delete one scheduled task by `scheduledTaskId`. It stops at once. To pause instead, use \
+                  `schedule_task` with `enabled=false`.",
+    input: || {
+        json!({
+            "type": "object",
+            "properties": {"scheduledTaskId": {"type": "integer", "minimum": 1}},
+            "required": ["scheduledTaskId"],
+            "additionalProperties": false,
+        })
+    },
+    read_only: false,
+    call: delete,
+};
+
+pub(super) const RUN_NOW: Tool = Tool {
+    name: "run_scheduled_task_now",
+    title: "Run a scheduled task now",
+    description: "Run one scheduled task now. Needs a full-access or default caller. Returns its thread, or null if \
+                  not started. Success means started, not finished.",
+    input: || {
+        json!({
+            "type": "object",
+            "properties": {"taskId": {"type": "integer", "minimum": 1}},
+            "required": ["taskId"],
+            "additionalProperties": false,
+        })
+    },
+    read_only: false,
+    call: run_now,
+};
+
+fn schedule(caller: Caller, arguments: Map<String, Value>) -> Calling {
+    Box::pin(async move {
+        let parent = calling(&caller)?;
+        let prompt = text(&arguments, "prompt", PROMPT_LIMIT)?.filter(|prompt| !prompt.trim().is_empty());
+        let schedule = arguments.get("schedule").filter(|given| !given.is_null()).map(schedule_of).transpose()?;
+        let title = text(&arguments, "title", TITLE_LIMIT)?.filter(|title| !title.trim().is_empty());
+        let enabled = boolean(&arguments, "enabled")?;
+        let bind = boolean(&arguments, "bindToCurrentThread")?;
+        let project = match arguments.get("projectId") {
+            None | Some(Value::Null) => parent.project(),
+            Some(given) => {
+                ProjectId(given.as_u64().ok_or_else(|| invalid("`projectId` must be a number.".to_owned()))?)
+            }
+        };
+        if let Some(id) = task_id(&arguments, "scheduledTaskId")? {
+            let changes = Changes { prompt, schedule, title, enabled, bind };
+            return update(&caller, &parent, id, changes).map(|task| summary(&task));
+        }
+        let (Some(prompt), Some(schedule)) = (prompt, schedule) else {
+            return Err(invalid("A new scheduled task needs `prompt` and `schedule`.".to_owned()));
+        };
+        let bind = bind.unwrap_or(project == parent.project());
+        if bind && project != parent.project() {
+            let message = "bindToCurrentThread binds to this thread, which belongs to a different project.";
+            return Err(invalid(message.to_owned()));
+        }
+        let asked = Asked {
+            title,
+            prompt,
+            schedule,
+            enabled: enabled.unwrap_or(true),
+            project,
+            thread_mode: if bind { ThreadMode::Continue } else { ThreadMode::NewThread },
+            thread: bind.then(|| parent.id()),
+            worktree: !bind,
+            agent: parent.runs_on().0,
+            selection: parent.selection(),
+            request: text(&arguments, "clientRequestId", REQUEST_LIMIT)?
+                .map(|request| format!("{}:{request}", parent.id().0)),
+        };
+        let failed =
+            |error| Failure { code: "orchestration_error", message: format!("Could not schedule task: {error}") };
+        let task = schedules::add(&caller.daemon, asked).await.map_err(failed)?;
+        Ok(summary(&task))
+    })
+}
+
+/// What a call of `schedule_task` with a `scheduledTaskId` changes of the task: only what it gives.
+struct Changes {
+    prompt: Option<String>,
+    schedule: Option<Schedule>,
+    title: Option<String>,
+    enabled: Option<bool>,
+    bind: Option<bool>,
+}
+
+/// Changes the task `id` as `changes` say, for an agent in `parent`, as T3 Code's `updateScheduledTask` does: a task
+/// moved onto or off a thread starts its threads afresh in its project's folder or in a worktree of it, and its next
+/// run is reckoned again only if its schedule or whether it is enabled changed.
+fn update(caller: &Caller, parent: &Thread, id: ScheduleId, changes: Changes) -> Result<ScheduledTask, Failure> {
+    let existing = permitted(caller, parent, id)?;
+    if changes.bind == Some(true) && existing.project != parent.project() {
+        let message = "bindToCurrentThread binds to this thread, which belongs to a different project.";
+        return Err(invalid(message.to_owned()));
+    }
+    let now = time::now();
+    let updated = caller.daemon.schedules().update(id, |task| {
+        if let Some(schedule) = &changes.schedule {
+            schedules::check(schedule)?;
+        }
+        let rescheduled = changes.schedule.as_ref().is_some_and(|schedule| !time::same(schedule, &task.schedule))
+            || changes.enabled.is_some_and(|enabled| enabled != task.enabled);
+        task.prompt = changes.prompt.as_deref().map_or(task.prompt.clone(), |prompt| prompt.trim().to_owned());
+        task.title = changes.title.as_deref().map_or(task.title.clone(), |title| title.trim().to_owned());
+        task.schedule = changes.schedule.clone().unwrap_or_else(|| task.schedule.clone());
+        task.enabled = changes.enabled.unwrap_or(task.enabled);
+        if let Some(bind) = changes.bind {
+            let was_bound = task.thread.is_some();
+            task.thread = bind.then(|| parent.id());
+            task.thread_mode = if bind { ThreadMode::Continue } else { ThreadMode::NewThread };
+            if was_bound != bind {
+                task.worktree = !bind;
+            }
+        }
+        if rescheduled {
+            schedules::future_once(task, now)?;
+            task.next_run_at = time::next_run(task, now);
+        }
+        task.updated_at = now;
+        Ok(())
+    });
+    updated.map_err(|error| Failure {
+        code: "orchestration_error",
+        message: format!("Could not update scheduled task: {error}"),
+    })
+}
+
+fn list(caller: Caller, arguments: Map<String, Value>) -> Calling {
+    Box::pin(async move {
+        let project = match arguments.get("projectId") {
+            None | Some(Value::Null) => caller.daemon.thread(caller.thread).map(|thread| thread.project()),
+            Some(given) => {
+                Some(ProjectId(given.as_u64().ok_or_else(|| invalid("`projectId` must be a number.".to_owned()))?))
+            }
+        };
+        let only = task_id(&arguments, "scheduledTaskId")?;
+        let tasks: Vec<Value> = caller
+            .daemon
+            .schedules()
+            .list()
+            .iter()
+            .filter(|task| project.is_none_or(|project| task.project == project) && only.is_none_or(|id| task.id == id))
+            .map(summary)
+            .collect();
+        Ok(json!({"tasks": tasks}))
+    })
+}
+
+fn delete(caller: Caller, arguments: Map<String, Value>) -> Calling {
+    Box::pin(async move {
+        let parent = calling(&caller)?;
+        let id = task_id(&arguments, "scheduledTaskId")?
+            .ok_or_else(|| invalid("`scheduledTaskId` must be given.".to_owned()))?;
+        permitted(&caller, &parent, id)?;
+        caller.daemon.schedules().delete(id).map_err(|error| Failure {
+            code: "orchestration_error",
+            message: format!("Could not delete scheduled task: {error}"),
+        })?;
+        Ok(json!({"scheduledTaskId": id.0, "deleted": true}))
+    })
+}
+
+fn run_now(caller: Caller, arguments: Map<String, Value>) -> Calling {
+    Box::pin(async move {
+        let parent = calling(&caller)?;
+        let held = parent.selection().unwrap_or_default();
+        if held.mode != RuntimeMode::FullAccess || held.plan {
+            let message = "Changing projects or environment settings needs a live full-access/default calling thread \
+                           or a full-access client.";
+            return Err(Failure { code: "capability_denied", message: message.to_owned() });
+        }
+        let not_found = || invalid("The scheduled task was not found.".to_owned());
+        let id = task_id(&arguments, "taskId")?.ok_or_else(not_found)?;
+        let task = caller.daemon.schedules().get(id).ok_or_else(not_found)?;
+        let ran = schedules::run(&caller.daemon, task, Trigger::Manual)
+            .await
+            .map_err(|message| Failure { code: "orchestration_error", message })?;
+        let task = ran.task;
+        Ok(json!({
+            "taskId": task.id.0,
+            "threadId": ran.thread.map(|thread| thread.0),
+            "lastRunStatus": status_name(task.last_run_status),
+            "lastRunError": task.last_run_error,
+            "runCount": task.run_count,
+            "nextRunAt": task.next_run_at.map(time::iso),
+        }))
+    })
+}
+
+/// The thread the call comes from, while there is one.
+fn calling(caller: &Caller) -> Result<Arc<Thread>, Failure> {
+    let gone = || Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() };
+    caller.daemon.thread(caller.thread).ok_or_else(gone)
+}
+
+/// The task `id`, if the agent in `parent` may change it: one whose runs, and the thread it is bound to, run in modes
+/// no broader than the caller's, so that a change to its prompt runs no work beyond what the caller may do.
+fn permitted(caller: &Caller, parent: &Thread, id: ScheduleId) -> Result<ScheduledTask, Failure> {
+    let not_found = || Failure { code: "task_not_found", message: format!("Scheduled task {} was not found.", id.0) };
+    let task = caller.daemon.schedules().get(id).ok_or_else(not_found)?;
+    let held = parent.selection().unwrap_or_default();
+    let bound = task.thread.and_then(|thread| caller.daemon.thread(thread)).and_then(|thread| thread.selection());
+    for runs_on in [Some(task.selection.clone().unwrap_or_default()), bound].into_iter().flatten() {
+        within(&held, runs_on.mode, runs_on.plan)
+            .map_err(|refusal| Failure { code: refusal.code, message: refusal.message })?;
+    }
+    Ok(task)
+}
+
+/// A call's argument `name` as a task's number, if given.
+fn task_id(arguments: &Map<String, Value>, name: &str) -> Result<Option<ScheduleId>, Failure> {
+    match arguments.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(given) => match given.as_u64() {
+            Some(id) => Ok(Some(ScheduleId(id))),
+            None => Err(invalid(format!("`{name}` must be the number of a scheduled task."))),
+        },
+    }
+}
+
+/// A call's argument `name` as a boolean, if given.
+fn boolean(arguments: &Map<String, Value>, name: &str) -> Result<Option<bool>, Failure> {
+    match arguments.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(given)) => Ok(Some(*given)),
+        Some(_) => Err(invalid(format!("`{name}` must be true or false."))),
+    }
+}
+
+/// The schedule `given` describes, as an object or, as some programs send one, its JSON text.
+fn schedule_of(given: &Value) -> Result<Schedule, Failure> {
+    let unreadable = || invalid(format!("`schedule` must be one of these. {SCHEDULES}"));
+    let object = match given {
+        Value::Object(object) => object.clone(),
+        Value::String(text) => serde_json::from_str(text).map_err(|_| unreadable())?,
+        _ => return Err(unreadable()),
+    };
+    let schedule = match object.get("type").and_then(Value::as_str) {
+        Some("interval") => {
+            let every_ms = object.get("everyMs").and_then(Value::as_u64).filter(|every| *every > 0);
+            Schedule::Interval {
+                every_ms: every_ms.ok_or_else(|| {
+                    invalid("`everyMs` must be a whole number of milliseconds, more than 0.".to_owned())
+                })?,
+            }
+        }
+        Some("fixed_time") => {
+            let time_of_day = object.get("timeOfDay").and_then(Value::as_str).unwrap_or_default().trim().to_owned();
+            let weekdays = match object.get("weekdays") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(days)) => days
+                    .iter()
+                    .map(|day| day.as_u64().filter(|day| *day <= 6).and_then(|day| u8::try_from(day).ok()))
+                    .collect::<Option<Vec<u8>>>()
+                    .ok_or_else(|| invalid("Each weekday must be from 0, Sunday, to 6, Saturday.".to_owned()))?,
+                Some(_) => return Err(invalid("`weekdays` must be a list of weekdays.".to_owned())),
+            };
+            Schedule::FixedTime { time_of_day, weekdays }
+        }
+        Some("once") => {
+            let run_at = object.get("runAt").and_then(Value::as_str).and_then(time::from_iso);
+            Schedule::Once {
+                run_at: run_at
+                    .ok_or_else(|| invalid("`runAt`: Expected an ISO date and time with an offset.".to_owned()))?,
+            }
+        }
+        _ => return Err(unreadable()),
+    };
+    schedules::check(&schedule).map_err(invalid)?;
+    Ok(schedule)
+}
+
+/// `task` as the tools tell of it.
+fn summary(task: &ScheduledTask) -> Value {
+    let schedule = match &task.schedule {
+        Schedule::Interval { every_ms } => json!({"type": "interval", "everyMs": every_ms}),
+        Schedule::FixedTime { time_of_day, weekdays } if weekdays.is_empty() => {
+            json!({"type": "fixed_time", "timeOfDay": time_of_day})
+        }
+        Schedule::FixedTime { time_of_day, weekdays } => {
+            json!({"type": "fixed_time", "timeOfDay": time_of_day, "weekdays": weekdays})
+        }
+        Schedule::Once { run_at } => json!({"type": "once", "runAt": time::iso(*run_at)}),
+    };
+    json!({
+        "scheduledTaskId": task.id.0,
+        "title": task.title,
+        "prompt": task.prompt,
+        "enabled": task.enabled,
+        "projectId": task.project.0,
+        "boundThreadId": task.thread.map(|thread: ThreadId| thread.0),
+        "freshSession": false,
+        "schedule": schedule,
+        "nextRunAt": task.next_run_at.map(time::iso),
+        "lastRunStatus": status_name(task.last_run_status),
+    })
+}
+
+/// How a task's last run went, as the tools name it.
+fn status_name(status: RunStatus) -> &'static str {
+    match status {
+        RunStatus::Never => "never",
+        RunStatus::Running => "running",
+        RunStatus::Succeeded => "succeeded",
+        RunStatus::Failed => "failed",
+    }
+}

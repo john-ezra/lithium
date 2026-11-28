@@ -53,6 +53,8 @@ pub enum Chosen {
     },
     /// The project to remove, with its threads, as the user has confirmed.
     Remove(ProjectId),
+    /// The daemon's scheduled tasks.
+    Schedules,
 }
 
 /// A row the cursor may be on: a project's, or a thread's.
@@ -203,11 +205,27 @@ const STATE_COLUMNS: usize = 9;
 const TITLE_LEAST: usize = 12;
 
 /// The keys that work in the list on a thread, the most important first; on a project; and with no project.
-const KEYS: &[&str] =
-    &["enter open", "n new thread", "esc back", "d delete", "a add project", "↑↓ choose", "ctrl+c quit"];
-const PROJECT_KEYS: &[&str] =
-    &["enter new thread", "esc back", "a add project", "r rename", "d remove", "↑↓ choose", "ctrl+c quit"];
-const NO_PROJECT_KEYS: &[&str] = &["a add project", "esc back", "ctrl+c quit"];
+const KEYS: &[&str] = &[
+    "enter open",
+    "n new thread",
+    "esc back",
+    "d delete",
+    "a add project",
+    "s scheduled tasks",
+    "↑↓ choose",
+    "ctrl+c quit",
+];
+const PROJECT_KEYS: &[&str] = &[
+    "enter new thread",
+    "esc back",
+    "a add project",
+    "r rename",
+    "d remove",
+    "s scheduled tasks",
+    "↑↓ choose",
+    "ctrl+c quit",
+];
+const NO_PROJECT_KEYS: &[&str] = &["a add project", "esc back", "s scheduled tasks", "ctrl+c quit"];
 const ADD_KEYS: &[&str] = &["enter add", "esc cancel"];
 const RENAME_KEYS: &[&str] = &["enter rename", "esc cancel"];
 
@@ -376,6 +394,11 @@ impl List {
     }
 
     /// The summary of the thread `id`, row or not, as the daemon last told it.
+    /// Every project, in the order the list shows them.
+    pub fn projects(&self) -> Vec<Project> {
+        projects_in_order(self.projects.values()).into_iter().cloned().collect()
+    }
+
     pub fn summary(&self, id: ThreadId) -> Option<&ThreadSummary> {
         self.threads.get(&id)
     }
@@ -576,6 +599,9 @@ impl List {
         if key.matches("a") {
             self.ask(Asking::Folder, ADD_FROM);
             return None;
+        }
+        if key.matches("s") {
+            return Some(Chosen::Schedules);
         }
         // Where no row fits none is drawn, so none is chosen.
         let chosen = self.cursor.filter(|_| room > 0);

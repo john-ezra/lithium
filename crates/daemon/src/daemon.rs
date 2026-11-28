@@ -7,6 +7,7 @@ use crate::head::Heads;
 use crate::machines::Machines;
 use crate::projects::{Projects, home_of, no_such_project};
 use crate::remembered::Remembering;
+use crate::schedules::Schedules;
 use crate::store::{Origin, Store, StoredThread, Worktree};
 use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
@@ -113,6 +114,7 @@ pub(crate) struct Daemon {
     /// beside each: one list for the agent, held while the daemon runs.
     models: Arc<Mutex<HashMap<String, Listed>>>,
     remembering: Remembering,
+    schedules: Schedules,
 }
 
 /// The models an agent's provider listed, with the options it offers beside each, by the model's id.
@@ -224,6 +226,7 @@ impl Daemon {
         let (list, _) = broadcast::channel(LIST_BACKLOG);
         let accounts = Accounts::default();
         let projects = Arc::new(Projects::open(store.projects().to_owned(), list.clone())?);
+        let schedules = Schedules::open(store.schedules().to_owned())?;
         let mut stored = Vec::new();
         store.load_threads(|loaded| {
             let loaded = match loaded {
@@ -267,6 +270,7 @@ impl Daemon {
             projects,
             accounts,
             models: Arc::default(),
+            schedules,
         })
     }
 
@@ -514,6 +518,21 @@ impl Daemon {
         removed.unwrap_or_else(|_| Err("the daemon failed in removing the project".to_owned()))
     }
 
+    /// The project `id`, if there is one.
+    pub(crate) fn project(&self, id: ProjectId) -> Option<Project> {
+        self.projects.get(id)
+    }
+
+    /// The daemon's scheduled tasks.
+    pub(crate) fn schedules(&self) -> &Schedules {
+        &self.schedules
+    }
+
+    /// Whether `folder` is in a Git repository the daemon could make a worktree of, one with a commit.
+    pub(crate) async fn in_repository(&self, folder: &str) -> bool {
+        self.git.commit(Path::new(folder)).await.is_some()
+    }
+
     pub(crate) fn thread(&self, id: ThreadId) -> Option<Arc<Thread>> {
         self.lock().get(&id).map(|served| served.thread.clone())
     }
@@ -702,6 +721,7 @@ impl Daemon {
         let thread = self.thread(id).ok_or_else(|| no_such_thread(id))?;
         thread.delete(self.store.clone()).await.map_err(|error| error.to_string())?;
         let served = self.lock().remove(&id);
+        self.schedules.forget_thread(id);
         let worktree = served.as_ref().and_then(|served| served.origin.worktree.clone()).filter(|_| remove_worktree);
         // Its terminal, if one runs, begins to end as it is dropped, as every follower of it is told.
         drop(served);

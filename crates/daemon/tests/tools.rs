@@ -313,7 +313,17 @@ async fn a_program_reaches_the_daemons_tools_through_the_bridge_and_is_told_what
     let names: Vec<_> = listed["result"]["tools"].as_array().unwrap().iter().map(|tool| &tool["name"]).collect();
     assert_eq!(
         names,
-        ["orchestrator_capabilities", "delegate_task", "task_status", "task_cancel", "thread_send"],
+        [
+            "orchestrator_capabilities",
+            "delegate_task",
+            "task_status",
+            "task_cancel",
+            "thread_send",
+            "schedule_task",
+            "list_scheduled_tasks",
+            "delete_scheduled_task",
+            "run_scheduled_task_now",
+        ],
         "{listed}"
     );
     let answer = bridge.ask("tools/call", json!({"name": "orchestrator_capabilities", "arguments": {}})).await;

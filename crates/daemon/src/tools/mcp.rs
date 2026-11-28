@@ -8,7 +8,7 @@
 //! alone, `{"code":...,"message":...}`. A call of a tool that acts is refused so, with [`NOT_ACTIVE`], unless its
 //! thread runs a turn as it starts; a tool that only reads may be called at any time.
 
-use super::{Caller, capabilities, delegate, send};
+use super::{Caller, capabilities, delegate, schedule, send};
 use crate::jsonrpc::{self, Message};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -53,7 +53,17 @@ pub(super) struct Failure {
 }
 
 /// Every tool the daemon serves, in the order they are listed.
-const TOOLS: &[Tool] = &[capabilities::TOOL, delegate::DELEGATE, delegate::STATUS, delegate::CANCEL, send::TOOL];
+const TOOLS: &[Tool] = &[
+    capabilities::TOOL,
+    delegate::DELEGATE,
+    delegate::STATUS,
+    delegate::CANCEL,
+    send::TOOL,
+    schedule::SCHEDULE,
+    schedule::LIST,
+    schedule::DELETE,
+    schedule::RUN_NOW,
+];
 
 /// Whether the daemon serves a tool named `name`.
 pub(crate) fn serves(name: &str) -> bool {

@@ -27,6 +27,7 @@ mod jsonrpc;
 mod machines;
 mod projects;
 mod remembered;
+mod schedules;
 mod socket;
 mod store;
 mod terminal;
@@ -75,6 +76,9 @@ pub async fn serve(
     listen: Vec<SocketAddr>,
 ) -> io::Result<Infallible> {
     let daemon = Arc::new(Daemon::open(store, agents, git, terminals)?);
+    // Dropped with the future, which stops the scheduled tasks from running.
+    let mut scheduling = tokio::task::JoinSet::new();
+    scheduling.spawn(schedules::keep(daemon.clone()));
     // Dropped with the future, which stops the listening.
     let mut listening = tokio::task::JoinSet::new();
     // Held here, so that waiting for a link never ends for want of a listener.

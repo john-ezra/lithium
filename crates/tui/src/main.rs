@@ -16,6 +16,7 @@ mod page;
 mod recall;
 #[cfg(test)]
 mod reconnecting;
+mod schedules;
 mod screen;
 mod terminal;
 #[cfg(test)]

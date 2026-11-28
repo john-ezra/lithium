@@ -126,6 +126,7 @@ mod hex;
 mod local;
 mod log;
 pub mod machines;
+mod schedule;
 mod send_id;
 mod terminal;
 pub mod tools;
@@ -137,6 +138,9 @@ pub use frame::{DecodeError, decode, encode};
 pub use git::{ChangedFile, GitAct, GitAction, GitDone, GitStatus};
 pub use local::{LONGEST_SOCKET_PATH, LocalUser, local_socket_path, state_directory, temporary_path_for_sockets};
 pub use log::log_panics_by_place_only;
+pub use schedule::{
+    NewSchedule, RunStatus, SHORTEST_INTERVAL, Schedule, ScheduleAct, ScheduleId, ScheduledTask, ThreadMode,
+};
 pub use send_id::SendId;
 pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalSize};
 
@@ -341,6 +345,13 @@ pub enum ClientMessage {
     /// The daemon answers with [`DaemonMessage::ProjectRemoved`] once it is gone, or with [`DaemonMessage::Refused`],
     /// when the threads deleted until then stay deleted.
     RemoveProject { project: ProjectId },
+    /// Follows the daemon's scheduled tasks: the daemon answers with [`DaemonMessage::Schedules`], and sends it again
+    /// at each change to them. A connection follows them once: asking again changes nothing.
+    Schedules,
+    /// Carries out `act` on the daemon's scheduled tasks, as the user asked. The daemon answers with a
+    /// [`DaemonMessage::ScheduleActed`] naming `request`, the client's number for it, which may come after the answers
+    /// to what was sent after it.
+    Schedule { request: u64, act: ScheduleAct },
 }
 
 /// A new Git worktree for a thread to start in, on a new branch from the commit the folder's repository is at.
@@ -576,6 +587,18 @@ pub enum DaemonMessage {
         thread: ThreadId,
         send_id: SendId,
         reason: String,
+    },
+    /// Every scheduled task the daemon has, the newest first, and the name of the time zone its machine's clock keeps,
+    /// as the IANA names it, which a task's time of day is in. It replaces what the client was told before.
+    Schedules {
+        tasks: Vec<ScheduledTask>,
+        time_zone: String,
+    },
+    /// What the [`ClientMessage::Schedule`] numbered `request` came to: done, or why not, in words for the user.
+    ScheduleActed {
+        request: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refused: Option<String>,
     },
 }
 

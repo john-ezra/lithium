@@ -11,6 +11,7 @@
 //! machines/              this machine's key and its pairings with others, which the daemon's pairing keeps
 //! projects.json          the projects, the folders the user added, which the daemon's projects keep
 //! remembered             what the user last sent on each agent, which new threads start on, as JSON, replaced whole
+//! schedules.json         the scheduled tasks, which the daemon's schedules keep, replaced whole at each change
 //! ```
 //!
 //! A thread's file is its only copy. Loading a thread replays its changes, and every later change is appended,
@@ -61,6 +62,7 @@ struct Inner {
     machines: PathBuf,
     projects: PathBuf,
     remembered: PathBuf,
+    schedules: PathBuf,
     content: Content,
     next_thread: AtomicU64,
     /// Where the highest id given is written, and the highest written there, held while it is written.
@@ -243,8 +245,10 @@ impl Store {
         let machines = private_directory(directory, "machines")?;
         let projects = directory.join("projects.json");
         let (last_thread, remembered) = (directory.join("last-thread"), directory.join("remembered"));
+        let schedules = directory.join("schedules.json");
         // What a daemon that died as it wrote any of them left.
         let _ = std::fs::remove_file(incoming(&projects));
+        let _ = std::fs::remove_file(incoming(&schedules));
         let _ = std::fs::remove_file(incoming(&last_thread));
         let _ = std::fs::remove_file(incoming(&remembered));
         let written = read_last_thread(&last_thread)?;
@@ -257,6 +261,7 @@ impl Store {
             machines,
             projects,
             remembered,
+            schedules,
             content,
             next_thread: AtomicU64::new(next_thread),
             last_thread: (last_thread, Mutex::new(written)),
@@ -319,6 +324,11 @@ impl Store {
     /// Where the daemon keeps what it remembers of the user's choices for new threads.
     pub(crate) fn remembered(&self) -> &Path {
         &self.0.remembered
+    }
+
+    /// Where the daemon keeps its scheduled tasks.
+    pub(crate) fn schedules(&self) -> &Path {
+        &self.0.schedules
     }
 
     /// Where the daemon makes the worktrees it makes for threads.
