@@ -176,14 +176,17 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         continue;
                     }
                     ClientMessage::EditWaiting { thread: id, item, text } => {
-                        if let Some(thread) = daemon.thread(id) {
-                            thread.edit_waiting(item, text);
+                        let Some(thread) = daemon.thread(id) else { continue };
+                        if let Err(reason) = thread.edit_waiting(item, text.clone()) {
+                            let text = Some(text);
+                            writer.send(&DaemonMessage::NotChanged { thread: id, item, text, reason }).await?;
                         }
                         continue;
                     }
                     ClientMessage::RemoveWaiting { thread: id, item } => {
-                        if let Some(thread) = daemon.thread(id) {
-                            thread.remove_waiting(item);
+                        let Some(thread) = daemon.thread(id) else { continue };
+                        if let Err(reason) = thread.remove_waiting(item) {
+                            writer.send(&DaemonMessage::NotChanged { thread: id, item, text: None, reason }).await?;
                         }
                         continue;
                     }
@@ -195,6 +198,8 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                     }
                     ClientMessage::Stop { thread: id } => {
                         if let Some(thread) = daemon.thread(id) {
+                            // As T3 Code's stop does, it ends the thread's pull request watches too.
+                            thread.end_watches();
                             crate::delegation::stop(daemon, &thread);
                         }
                         continue;
@@ -202,6 +207,18 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                     ClientMessage::Answer { thread: id, item, answer } => {
                         if let Some(thread) = daemon.thread(id) {
                             thread.answer(item, answer);
+                        }
+                        continue;
+                    }
+                    ClientMessage::Seen { thread: id, turn } => {
+                        if let Some(thread) = daemon.thread(id) {
+                            thread.seen(turn);
+                        }
+                        continue;
+                    }
+                    ClientMessage::MarkUnread { thread: id } => {
+                        if let Some(thread) = daemon.thread(id) {
+                            thread.mark_unread();
                         }
                         continue;
                     }
@@ -386,6 +403,15 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         reading.spawn(async move {
                             let (entries, truncated) = found.await;
                             let _ = outbox.send(DaemonMessage::Files { request, entries, truncated }).await;
+                        });
+                        continue;
+                    }
+                    ClientMessage::Search { query, request } => {
+                        let (found, outbox) = (daemon.search(query), outbox.clone());
+                        reading.spawn(async move {
+                            let found = found.await;
+                            let (threads, messages) = (found.threads, found.messages);
+                            let _ = outbox.send(DaemonMessage::Found { request, threads, messages }).await;
                         });
                         continue;
                     }

@@ -6,6 +6,7 @@
 //! daemon adds to a project's record, a reader of this version passes over, and a member this one lacks it reads as
 //! not said.
 
+use crate::git::Git;
 use crate::store::{Worktree, replace};
 use crate::thread::{ListChange, Listing};
 use nullcode_protocol::{Project, ProjectId};
@@ -187,12 +188,16 @@ fn title_of(folder: &str) -> String {
 
 /// The folder whose project a thread kept before projects were belongs to, which worked in `folder`, in `worktree` if
 /// the daemon made one for it: the folder itself, or, in a worktree, the same folder of the repository it was made
-/// from, whose top holds the repository's Git directory, `.git`. A repository whose Git directory is elsewhere does not
-/// say where its top is, and the thread's own folder is taken.
-pub(crate) fn home_of(folder: &str, worktree: Option<&Worktree>) -> String {
+/// from, whose top holds the repository's Git directory, `.git`, or, for one kept elsewhere, as a submodule's is, is
+/// the folder `git`'s records of it name. A repository whose records name no top, as a bare one's, does not say where
+/// its top is, and the thread's own folder is taken.
+pub(crate) fn home_of(folder: &str, worktree: Option<&Worktree>, git: &Git) -> String {
     let Some(worktree) = worktree else { return folder.to_owned() };
     let repository = Path::new(&worktree.repository);
-    let top = repository.parent().filter(|_| repository.file_name().is_some_and(|name| name == ".git"));
+    let top = match repository.parent() {
+        Some(top) if repository.file_name().is_some_and(|name| name == ".git") => Some(top.to_owned()),
+        _ => git.recorded_top(repository),
+    };
     let below = Path::new(folder).strip_prefix(&worktree.path).ok();
     let Some(home) = top.zip(below).map(|(top, below)| top.join(below)) else { return folder.to_owned() };
     let home = std::fs::canonicalize(&home).unwrap_or(home);

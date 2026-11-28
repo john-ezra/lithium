@@ -1891,7 +1891,11 @@ async fn a_recorded_turn_says_what_claude_runs_on_and_how_much_of_the_plan_is_us
 
     client.exchange(&mut thread, &prompt).await;
 
-    let settings = Settings { model: Setting::new("claude-fable-5-2"), mode: Setting::new("default") };
+    let settings = Settings {
+        model: Setting::new("claude-fable-5-2"),
+        mode: Setting::new("default"),
+        runtime_mode: Some(RuntimeMode::ApprovalRequired),
+    };
     assert_eq!(thread.settings, settings);
     let Limits::Heard { windows } = &thread.limits else { panic!("no limits heard: {:?}", thread.limits) };
     let week = Window { minutes: std::num::NonZeroU32::new(7 * 24 * 60).unwrap(), models: None };

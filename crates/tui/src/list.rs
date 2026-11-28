@@ -21,7 +21,7 @@ use crate::fit::{
 };
 use crate::limits::duration;
 use nullcode_protocol::{
-    Head, Organize, Project, ProjectId, Removable, ThreadId, ThreadState, ThreadSummary, Uncommitted,
+    Head, Organize, Project, ProjectId, Removable, SendId, ThreadId, ThreadState, ThreadSummary, Uncommitted,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -59,6 +59,10 @@ pub enum Chosen {
     },
     /// The project to remove, with its threads, as the user has confirmed.
     Remove(ProjectId),
+    /// The thread to mark unread.
+    MarkUnread(ThreadId),
+    /// The next way of telling the user that a thread wants them.
+    Notify,
     /// The thread to rename, pin, settle, or archive, or undo one of those for, as `change` says.
     Organize {
         thread: ThreadId,
@@ -124,6 +128,8 @@ pub struct List {
     home: Option<String>,
     /// The other machine the daemon runs on, if it runs on one.
     machine: Option<String>,
+    /// The key that chooses how the user is told that a thread wants them, which names how now.
+    notifying: &'static str,
     theme: Theme,
 }
 
@@ -133,6 +139,8 @@ struct Deletion {
     title: String,
     /// Whether it removes the thread's worktree.
     remove_worktree: bool,
+    /// The start that made the thread, which names its draft, kept since the daemon may unlist the thread first.
+    started_by: Option<SendId>,
 }
 
 /// What the list says under its threads, and how.
@@ -245,9 +253,14 @@ const PROJECT_KEYS: &[&str] = &[
     "r rename",
     "d remove",
     "v archived",
+    NOTIFY,
     "↑↓ choose",
     "ctrl+c quit",
 ];
+/// The key that marks a thread unread, named only on a thread that does not run, and the key that chooses how the
+/// user is told that a thread wants them, named by how they are told now.
+const MARK_UNREAD: &str = "u mark unread";
+const NOTIFY: &str = "b notify";
 const NO_PROJECT_KEYS: &[&str] = &["a add project", "esc back", "ctrl+c quit"];
 const SHUT_KEYS: &[&str] =
     &["enter show settled", "esc back", "a add project", "v archived", "↑↓ choose", "ctrl+c quit"];
@@ -267,6 +280,16 @@ pub struct Here<'a> {
     pub folder: &'a str,
     pub agent: Option<&'a str>,
     pub project: Option<ProjectId>,
+}
+
+/// The word for `thread`'s state, as its row shows it, and its color: done once it has finished unseen, and failed
+/// only until its failure is seen, as T3 Code's rows show them.
+fn row_word(thread: &ThreadSummary, theme: &Theme) -> (&'static str, Color) {
+    match thread.state {
+        ThreadState::Idle if thread.unseen => ("done", theme.success),
+        ThreadState::Failed if !thread.unseen => state_word(ThreadState::Idle, theme),
+        state => state_word(state, theme),
+    }
 }
 
 /// The word for `state`, as the list and a thread's bar both show it, and its color.
@@ -346,6 +369,7 @@ impl List {
             top: 0,
             home,
             machine,
+            notifying: NOTIFY,
             theme,
         }
     }
@@ -444,9 +468,30 @@ impl List {
         self.threads.get(&id)
     }
 
+    /// The project `id`, as the daemon last told it.
+    pub fn project(&self, id: ProjectId) -> Option<&Project> {
+        self.projects.get(&id)
+    }
+
+    /// The summary of each thread that shows in a row of its own and is not archived, as the daemon last told it, in
+    /// no order.
+    pub fn listed(&self) -> impl Iterator<Item = &ThreadSummary> {
+        self.threads.values().filter(|thread| !self.under_parent(thread) && thread.place.archived.is_none())
+    }
+
     /// The project whose folder is `folder`, if one is.
     pub fn project_in(&self, folder: &str) -> Option<&Project> {
         self.projects.values().find(|project| project.folder == folder)
+    }
+
+    /// Chooses the row of the project `id`, whose new thread the screen shows.
+    pub fn choose_project(&mut self, id: ProjectId) {
+        self.cursor = Some(Spot::Project(id));
+    }
+
+    /// The project first in the list but `besides`, in which T3 Code's home starts a new thread.
+    pub fn home(&self, besides: ProjectId) -> Option<&Project> {
+        projects_in_order(self.projects.values().filter(|project| project.id != besides)).first().copied()
     }
 
     /// The newest thread of the project `id` that shows in a row of its own and is not archived, as T3 Code finds a
@@ -519,15 +564,17 @@ impl List {
     /// Takes it that the deletion of `thread`, with its worktree if `remove_worktree`, has been sent to the daemon,
     /// which has yet to answer it.
     pub fn deleting(&mut self, thread: ThreadId, remove_worktree: bool) {
-        let title = self.threads.get(&thread).map(|thread| thread.title.clone()).unwrap_or_default();
-        self.deleting.insert(thread, Deletion { title, remove_worktree });
+        let summary = self.threads.get(&thread);
+        let title = summary.map(|thread| thread.title.clone()).unwrap_or_default();
+        let started_by = summary.and_then(|thread| thread.started_by);
+        self.deleting.insert(thread, Deletion { title, remove_worktree, started_by });
     }
 
     /// Takes it that the daemon has carried out the deletion of `thread`, which the list then says, taking the
     /// thread out if it has yet to, and, of a deletion with its worktree, whether the worktree went, which
-    /// `not_removed` says why not.
-    pub fn deleted(&mut self, app: &App, thread: ThreadId, not_removed: Option<&str>) {
-        let Some(Deletion { title, remove_worktree, .. }) = self.deleting.remove(&thread) else { return };
+    /// `not_removed` says why not; and gives the start that made the thread, which names its draft.
+    pub fn deleted(&mut self, app: &App, thread: ThreadId, not_removed: Option<&str>) -> Option<SendId> {
+        let Deletion { title, remove_worktree, started_by } = self.deleting.remove(&thread)?;
         self.remove(thread);
         let named = named(app, &title);
         let what = if remove_worktree && not_removed.is_none() { format!("{named} and its worktree") } else { named };
@@ -536,6 +583,7 @@ impl List {
             said += &format!(" Its worktree was not removed: {}.", shown_reason(app, why));
         }
         self.said = Some(Said { text: said, refusing: not_removed.is_some() });
+        started_by
     }
 
     /// Ends the confirmation asked, as one whose question could not reach the daemon.
@@ -628,6 +676,23 @@ impl List {
         self.said = Some(Said { text: said, refusing: true });
     }
 
+    /// Says `said`, what was done, under the threads, until the next key.
+    pub fn say(&mut self, said: String) {
+        self.said = Some(Said { text: said, refusing: false });
+    }
+
+    /// Names the key that chooses how the user is told that a thread wants them as `key`.
+    pub fn set_notifying(&mut self, key: &'static str) {
+        self.notifying = key;
+    }
+
+    /// Each thread in a row of its own but those archived, as T3 Code tells nothing of an archived thread, with
+    /// whether it, or one under it, asks the user.
+    pub fn row_threads(&self) -> impl Iterator<Item = (&ThreadSummary, bool)> {
+        let own = self.threads.values().filter(|thread| !self.under_parent(thread) && thread.place.archived.is_none());
+        own.map(|thread| (thread, self.asks(thread.id, None)))
+    }
+
     /// Whether `key` goes on to what the user is asked to type, rather than to the list, which takes only enter and
     /// escape then.
     pub fn passes(&self, key: &KeyEvent) -> bool {
@@ -674,6 +739,9 @@ impl List {
             self.ask(Asking::Folder, ADD_FROM);
             return None;
         }
+        if key.matches("b") {
+            return Some(Chosen::Notify);
+        }
         if key.matches("v") {
             self.archive = true;
             self.cursor = None;
@@ -686,6 +754,10 @@ impl List {
         };
         match chosen {
             Some(Spot::Thread(id)) if key.matches("enter") => Some(Chosen::Open(id)),
+            // As T3 Code offers to mark unread only a thread that does not run.
+            Some(Spot::Thread(id)) if key.matches("u") && !runs(self.threads.get(&id)?.state) => {
+                Some(Chosen::MarkUnread(id))
+            }
             Some(Spot::Thread(id)) if key.matches("n") => {
                 let thread = self.threads.get(&id)?;
                 let folder = self.projects.get(&thread.project).map_or(&thread.folder, |project| &project.folder);
@@ -1067,7 +1139,7 @@ impl List {
                     let (word, color) = match self.deleting.contains_key(&thread.id) {
                         true => ("deleting", theme.muted),
                         false if self.asks(thread.id, None) => state_word(ThreadState::Asking, theme),
-                        false => state_word(thread.state, theme),
+                        false => row_word(thread, theme),
                     };
                     let mut room = inside.saturating_sub(2 + STATE_COLUMNS);
                     let (title, agent_name) = (one_line(app, &thread.title), one_line(app, &thread.agent));
@@ -1141,13 +1213,15 @@ impl List {
                 let place = thread.map(|thread| thread.place).unwrap_or_default();
                 let pin = if place.pinned.is_some() { "p unpin" } else { "p pin" };
                 let settle = if place.settled.is_some() { "s un-settle" } else { "s settle" };
-                let archive = thread.is_some_and(|thread| !runs(thread.state)).then_some("e archive");
+                let still = thread.is_some_and(|thread| !runs(thread.state));
+                let (archive, unread) = (still.then_some("e archive"), still.then_some(MARK_UNREAD));
                 let keys = ["enter open", "n new thread", "esc back", "d delete", "r rename", pin, settle];
-                let rest = ["a add project", "v archived", "↑↓ choose", "ctrl+c quit"];
-                keys.into_iter().chain(archive).chain(rest).collect()
+                let rest = ["a add project", NOTIFY, "v archived", "↑↓ choose", "ctrl+c quit"];
+                keys.into_iter().chain(archive).chain(unread).chain(rest).collect()
             }
         };
-        keys.into_iter().filter(|key| self.behind || *key != "esc back").collect()
+        let keys = keys.into_iter().filter(|key| self.behind || *key != "esc back");
+        keys.map(|key| if key == NOTIFY { self.notifying } else { key }).collect()
     }
 
     /// Draws the notice, what the list says or the confirmation of a deletion, and the keys under it. A confirmation
