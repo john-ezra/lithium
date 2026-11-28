@@ -17,6 +17,7 @@ mod claude;
 mod codex;
 mod connection;
 mod daemon;
+mod delegation;
 mod git;
 mod head;
 mod jsonrpc;

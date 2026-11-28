@@ -1,6 +1,6 @@
 use crate::account::Account;
 use crate::agent::{Agent, Constructor, Lister};
-use crate::git::Git;
+use crate::git::{Git, Made};
 use crate::head::Heads;
 use crate::machines::Machines;
 use crate::store::{Origin, Store, StoredThread, Worktree};
@@ -8,7 +8,8 @@ use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
 use crate::tools::Tools;
 use nullcode_protocol::{
-    Diff, Model, ModelList, NewWorktree, Removable, SendId, TerminalId, TerminalSize, ThreadId, ThreadSummary,
+    DelegatedFrom, Diff, ItemId, Model, ModelList, NewWorktree, Removable, SendId, Task, TerminalId, TerminalSize,
+    ThreadEvent, ThreadId, ThreadSummary,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -223,6 +224,8 @@ impl Daemon {
             let chooses = agents.listers.contains_key(&stored.thread.agent);
             threads.insert(id, Served::taken_up(stored, agent, chooses, &store, &list, &accounts, &git));
         })?;
+        let loaded: Vec<Arc<Thread>> = threads.values().map(|served: &Served| served.thread.clone()).collect();
+        crate::delegation::resume(&store, &loaded);
         Ok(Self {
             agents,
             machines: Arc::new(Machines::new(store.machines().to_owned())),
@@ -308,33 +311,15 @@ impl Daemon {
             return Err(format!("this daemon has no agent named \"{agent}\"; it has {}", known.join(", ")));
         };
         let chooses = self.agents.listers.contains_key(agent);
-        let folder = resolve_folder(folder)?;
-        let made = match worktree {
-            Some(NewWorktree { branch }) => {
-                Some(self.git.make_worktree(Path::new(&folder), branch.as_deref(), self.store.worktrees()).await?)
-            }
-            None => None,
-        };
+        let (path, origin, made) = self.place(resolve_folder(folder)?, worktree).await?;
         let (store, name) = (self.store.clone(), agent.to_owned());
-        let (path, origin) = match &made {
-            Some(made) => {
-                let started_at = Some(made.commit().to_owned());
-                (made.folder.clone(), Origin { worktree: Some(made.worktree.clone()), started_at })
-            }
-            None => (folder.clone(), Origin { worktree: None, started_at: self.git.commit(Path::new(&folder)).await }),
-        };
         // Made before the thread's file is, so that a making that fails in the agent's own code leaves no thread.
         let agent = constructor(Path::new(&path), None);
-        let kept = path.clone();
-        let created = tokio::task::spawn_blocking(move || store.create(&name, &kept, &origin, send_id)).await;
+        let created = tokio::task::spawn_blocking(move || store.create(&name, &path, &origin, send_id)).await;
         let stored = match created.map_err(io::Error::other).flatten() {
             Ok(stored) => stored,
             Err(error) => {
-                let why = format!("the daemon cannot keep a new thread: {error}");
-                return Err(match &made {
-                    Some(made) => self.git.undone(made, why).await,
-                    None => why,
-                });
+                return Err(self.unplaced(made, format!("the daemon cannot keep a new thread: {error}")).await);
             }
         };
         let id = stored.thread.id;
@@ -346,6 +331,75 @@ impl Daemon {
         threads.insert(id, served);
         forget(&mut starting, send_id, under_way);
         Ok(thread)
+    }
+
+    /// Starts the child thread of `task`, which `parent` delegated, on the task's agent, in the parent's folder, or
+    /// with `worktree` in a new worktree of the repository it is in, waiting on `prompt`, its first message, as the
+    /// task's selection says. The error says, for the agent, why there is none, in Git's words where Git refused.
+    pub(crate) async fn start_child(
+        &self,
+        parent: &Thread,
+        task: &Task,
+        worktree: Option<&NewWorktree>,
+        prompt: String,
+    ) -> Result<Arc<Thread>, String> {
+        let Some(constructor) = self.agents.constructors.get(&task.agent) else {
+            return Err(format!("this daemon has no agent named \"{}\"", task.agent));
+        };
+        let chooses = self.agents.listers.contains_key(&task.agent);
+        let ids = SendId::new().and_then(|start| Ok((start, SendId::new()?)));
+        let (start, message) = ids.map_err(|error| format!("the daemon cannot name the child's start: {error}"))?;
+        let (folder, origin, made) = self.place(parent.folder(), worktree).await?;
+        let agent = constructor(Path::new(&folder), None);
+        let first = ThreadEvent::MessageWaiting {
+            item: ItemId(0),
+            text: prompt,
+            send_id: Some(message),
+            selection: task.selection.clone(),
+        };
+        let from = DelegatedFrom { thread: parent.id(), task: task.id, title: task.title.clone() };
+        let (store, id, name) = (self.store.clone(), task.child, task.agent.clone());
+        let created =
+            tokio::task::spawn_blocking(move || store.create_child(id, &name, &folder, &origin, start, from, &first))
+                .await;
+        let stored = match created.map_err(io::Error::other).flatten() {
+            Ok(stored) => stored,
+            Err(error) => {
+                return Err(self.unplaced(made, format!("the daemon cannot keep a new thread: {error}")).await);
+            }
+        };
+        let mut threads = self.lock();
+        let served = Served::taken_up(stored, agent, chooses, &self.store, &self.list, &self.accounts, &self.git);
+        served.head.read();
+        let thread = served.thread.clone();
+        threads.insert(id, served);
+        Ok(thread)
+    }
+
+    /// Where a thread starting in `folder` works, or with `worktree`, in a new worktree of the repository `folder` is
+    /// in, and how it began, as its file is to record it, with the worktree made for it, held until the thread is
+    /// served or [`Self::unplaced`]. The error says, for the user, why there is no such place, in Git's words where
+    /// Git refused, and then nothing is made.
+    async fn place(
+        &self,
+        folder: String,
+        worktree: Option<&NewWorktree>,
+    ) -> Result<(String, Origin, Option<Made>), String> {
+        let Some(NewWorktree { branch }) = worktree else {
+            let started_at = self.git.commit(Path::new(&folder)).await;
+            return Ok((folder, Origin { worktree: None, started_at }, None));
+        };
+        let made = self.git.make_worktree(Path::new(&folder), branch.as_deref(), self.store.worktrees()).await?;
+        let origin = Origin { worktree: Some(made.worktree.clone()), started_at: Some(made.commit().to_owned()) };
+        Ok((made.folder.clone(), origin, Some(made)))
+    }
+
+    /// `why` a start failed, once the worktree [`Self::place`] `made` for it, if any, is taken away.
+    async fn unplaced(&self, made: Option<Made>, why: String) -> String {
+        match made {
+            Some(made) => self.git.undone(&made, why).await,
+            None => why,
+        }
     }
 
     pub(crate) fn thread(&self, id: ThreadId) -> Option<Arc<Thread>> {
@@ -488,6 +542,26 @@ impl Daemon {
     /// The names of the agents threads start on, the first being the one a start that names none is on.
     pub(crate) fn agents(&self) -> Vec<String> {
         self.agents.names()
+    }
+
+    /// Whether the agent named `agent` takes the user's choice of what it runs on.
+    pub(crate) fn chooses(&self, agent: &str) -> bool {
+        self.agents.listers.contains_key(agent)
+    }
+
+    /// The models the agent named `agent` offers, if its provider has listed them while the daemon runs.
+    pub(crate) fn held_models(&self, agent: &str) -> Option<Vec<Model>> {
+        self.models.lock().expect("the models are consistent").get(agent).cloned()
+    }
+
+    /// The model the agent named `agent` names `id`, as its provider listed it, or by its id alone.
+    pub(crate) fn model_named(&self, agent: &str, id: String) -> Model {
+        crate::delegation::model(self.held_models(agent), id)
+    }
+
+    /// The daemon's state.
+    pub(crate) fn store(&self) -> &Store {
+        &self.store
     }
 
     /// The names of the agents that take the user's choice of what they run on.

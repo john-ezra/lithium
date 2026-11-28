@@ -96,6 +96,11 @@ impl Content {
         Ok(Attachment::Stored { media_type, sha256, size: bytes.len() as u64, preview })
     }
 
+    /// The content kept as `hash`, whole. Blocks on the disk.
+    pub(super) fn read(&self, hash: &ContentHash) -> io::Result<Vec<u8>> {
+        std::fs::read(self.directory.join(hash.to_string()))
+    }
+
     /// Forgets `thread`, which keeps nothing more, and removes each content file it referred to that no other thread
     /// does. Blocks on the disk.
     pub(super) fn forget(&self, thread: ThreadId) {

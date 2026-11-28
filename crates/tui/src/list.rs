@@ -691,7 +691,9 @@ fn inside(width: u16) -> usize {
 
 /// The rows of a list of `threads`: each folder, in the order of its path, above its threads, newest first.
 fn rows(threads: &HashMap<ThreadId, ThreadSummary>) -> Vec<Row<'_>> {
-    let mut threads: Vec<&ThreadSummary> = threads.values().collect();
+    // A child thread shows under its parent, not in a row of its own, while its parent is there.
+    let shown = |thread: &&ThreadSummary| !thread.parent.is_some_and(|parent| threads.contains_key(&parent));
+    let mut threads: Vec<&ThreadSummary> = threads.values().filter(shown).collect();
     threads.sort_unstable_by(|one, other| one.folder.cmp(&other.folder).then(other.id.0.cmp(&one.id.0)));
     let mut rows = Vec::with_capacity(threads.len() * 2);
     let mut folder = None;

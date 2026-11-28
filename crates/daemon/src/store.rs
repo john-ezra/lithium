@@ -23,7 +23,9 @@ pub(crate) use journal::{Journal, Unrecorded};
 
 use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
-use nullcode_protocol::{Attachment, ItemId, SendId, Thread, ThreadEvent, ThreadId, decode, encode};
+use nullcode_protocol::{
+    Attachment, ContentHash, DelegatedFrom, ItemId, SendId, Thread, ThreadEvent, ThreadId, decode, encode,
+};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
@@ -190,6 +192,9 @@ struct Header {
     /// What the start that made the thread was named by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     send_id: Option<SendId>,
+    /// The task the thread was started for, if it is a child thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delegated_from: Option<DelegatedFrom>,
 }
 
 /// The part of a header every version shares, read first so that a file of another version is named as one.
@@ -333,55 +338,104 @@ impl Store {
     ) -> io::Result<StoredThread> {
         let open = self.writing()?;
         loop {
-            let given = self
-                .0
-                .next_thread
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| (next <= MAX_ID).then_some(next + 1));
-            let id = ThreadId(given.map_err(|_| io::Error::other(format!("every thread id up to {MAX_ID} is taken")))?);
-            let path = self.thread_path(id);
-            let file = match OpenOptions::new().append(true).create_new(true).mode(0o600).open(&path) {
+            match self.make(&open, self.next_id()?, agent, folder, origin, send_id, None) {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                file => file?,
-            };
-            let header = Header {
-                format: FORMAT.to_owned(),
-                version: VERSION,
-                id,
-                agent: agent.to_owned(),
-                folder: folder.to_owned(),
-                worktree: origin.worktree.clone(),
-                started_at: origin.started_at.clone(),
-                send_id: Some(send_id),
-            };
-            let line = encode(&header);
-            if let Err(error) = (&file).write_all(&line) {
-                // Without its header whole the file is no thread, which the daemon, starting, says of it and leaves
-                // it, whether or not it goes.
-                let _ = std::fs::remove_file(&path);
-                return Err(error);
+                made => return made,
             }
-            // The thread is used only once its file is on disk, so that it is never recorded into a file that is
-            // lost.
-            if let Err(error) = file.sync_all().and_then(|()| sync_directory(&self.0.threads)) {
-                let _ = std::fs::remove_file(&path);
-                return Err(error);
-            }
-            let whole = line.len() as u64;
-            let file = ThreadFile { path, target: Arc::new(OnDisk), length: whole, whole };
-            self.0.content.begin(id);
-            return Ok(StoredThread {
-                thread: Thread {
-                    started_by: Some(send_id),
-                    worktree: origin.worktree.is_some(),
-                    ..Thread::new(id, agent, folder)
-                },
-                next_item: 0,
-                kept: None,
-                origin: origin.clone(),
-                handed: None,
-                journal: self.journal(&open, file),
-            });
         }
+    }
+
+    /// An id no thread has had, which no other thread is given, for a thread made later with [`Self::create_child`].
+    pub(crate) fn reserve(&self) -> io::Result<ThreadId> {
+        self.next_id()
+    }
+
+    /// Starts the thread `id`, which [`Self::reserve`] gave, as [`Self::create`] does, as the child thread of the task
+    /// `from` names, its first message, `first`, waiting in it as its file is first kept.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_child(
+        &self,
+        id: ThreadId,
+        agent: &str,
+        folder: &str,
+        origin: &Origin,
+        send_id: SendId,
+        from: DelegatedFrom,
+        first: &ThreadEvent,
+    ) -> io::Result<StoredThread> {
+        let open = self.writing()?;
+        self.make(&open, id, agent, folder, origin, send_id, Some((from, first)))
+    }
+
+    /// The next id to give a thread.
+    fn next_id(&self) -> io::Result<ThreadId> {
+        let given = self
+            .0
+            .next_thread
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| (next <= MAX_ID).then_some(next + 1));
+        Ok(ThreadId(given.map_err(|_| io::Error::other(format!("every thread id up to {MAX_ID} is taken")))?))
+    }
+
+    /// Makes the file of the thread `id`, as [`Self::create`] and [`Self::create_child`] say, failing with
+    /// `AlreadyExists` where a file has that id, while the store is held `open`.
+    #[allow(clippy::too_many_arguments)]
+    fn make(
+        &self,
+        open: &RwLockReadGuard<'_, bool>,
+        id: ThreadId,
+        agent: &str,
+        folder: &str,
+        origin: &Origin,
+        send_id: SendId,
+        child: Option<(DelegatedFrom, &ThreadEvent)>,
+    ) -> io::Result<StoredThread> {
+        let path = self.thread_path(id);
+        let file = OpenOptions::new().append(true).create_new(true).mode(0o600).open(&path)?;
+        let (delegated_from, first) = child.unzip();
+        let header = Header {
+            format: FORMAT.to_owned(),
+            version: VERSION,
+            id,
+            agent: agent.to_owned(),
+            folder: folder.to_owned(),
+            worktree: origin.worktree.clone(),
+            started_at: origin.started_at.clone(),
+            send_id: Some(send_id),
+            delegated_from: delegated_from.clone(),
+        };
+        let mut lines = encode(&header);
+        if let Some(first) = first {
+            lines.extend(encode(&Change::Thread(first.clone())));
+        }
+        if let Err(error) = (&file).write_all(&lines) {
+            // Without its header whole the file is no thread, which the daemon, starting, says of it and leaves
+            // it, whether or not it goes.
+            let _ = std::fs::remove_file(&path);
+            return Err(error);
+        }
+        // The thread is used only once its file is on disk, so that it is never recorded into a file that is lost.
+        if let Err(error) = file.sync_all().and_then(|()| sync_directory(&self.0.threads)) {
+            let _ = std::fs::remove_file(&path);
+            return Err(error);
+        }
+        let whole = lines.len() as u64;
+        let file = ThreadFile { path, target: Arc::new(OnDisk), length: whole, whole };
+        self.0.content.begin(id);
+        let mut thread = Thread {
+            started_by: Some(send_id),
+            worktree: origin.worktree.is_some(),
+            delegated_from,
+            ..Thread::new(id, agent, folder)
+        };
+        first.into_iter().for_each(|first| thread.apply(first));
+        Ok(StoredThread {
+            thread,
+            next_item: u64::from(first.is_some()),
+            kept: None,
+            origin: origin.clone(),
+            handed: None,
+            journal: self.journal(open, file),
+        })
     }
 
     /// Reads the thread `id` back from its file, as [`Self::load_threads`] does each, noting nothing of what it refers
@@ -437,6 +491,12 @@ impl Store {
     pub(crate) fn keep(&self, thread: ThreadId, media_type: &str, bytes: Vec<u8>) -> io::Result<Attachment> {
         let _open = self.writing()?;
         self.0.content.keep(thread, media_type, bytes)
+    }
+
+    /// The content kept as `hash`, whole. Blocks on the disk.
+    pub(crate) fn kept(&self, hash: &ContentHash) -> io::Result<Vec<u8>> {
+        let _open = self.writing()?;
+        self.0.content.read(hash)
     }
 
     /// Removes every stored content file no thread file refers to. Blocks on the disk.
@@ -609,7 +669,8 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
 
     let origin = Origin { worktree: header.worktree, started_at: header.started_at };
     let worktree = origin.worktree.is_some();
-    let mut thread = Thread { started_by: header.send_id, worktree, ..Thread::new(id, header.agent, header.folder) };
+    let (started_by, delegated_from) = (header.send_id, header.delegated_from);
+    let mut thread = Thread { started_by, worktree, delegated_from, ..Thread::new(id, header.agent, header.folder) };
     let (mut kept, mut handed) = (None, None);
     for (number, line) in (2..).zip(lines) {
         let change: Change = decode(line).map_err(|error| format!("line {number} is {error}"))?;
@@ -619,7 +680,8 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
                 | ThreadEvent::Asked { item, .. }
                 | ThreadEvent::Questioned { item, .. }
                 | ThreadEvent::Woke { item, .. }
-                | ThreadEvent::MessageWaiting { item, .. },
+                | ThreadEvent::MessageWaiting { item, .. }
+                | ThreadEvent::WakeWaiting { item, .. },
             ) if item.0 > MAX_ID => {
                 return Err(format!(
                     "line {number} starts item {}, above the largest id an item may have, {MAX_ID}",
@@ -729,6 +791,8 @@ pub(crate) mod tests {
             agent: "test".to_owned(),
             folder: "/".to_owned(),
             selection: None,
+            tasks: Vec::new(),
+            delegated_from: None,
             items: vec![
                 Item {
                     id: ItemId(0),

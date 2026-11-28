@@ -1,9 +1,9 @@
 use nullcode_protocol::{
-    Answer, Attachment, Bytes, Change, Choice, ClientMessage, ContentHash, Contents, Cut, DaemonMessage, Diff,
-    FileDiff, Head, Heard, Hello, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, Model, ModelList, Models,
-    NewWorktree, Question, Questions, Removable, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings,
-    Since, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary,
-    Uncommitted, Used, WaitingMessage, Window, decode, encode,
+    Answer, Attachment, Bytes, Change, Choice, ClientMessage, ContentHash, Contents, Cut, DaemonMessage, DelegatedFrom,
+    Delivery, Diff, FileDiff, Head, Heard, Hello, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, Model,
+    ModelList, Models, NewWorktree, Question, Questions, Removable, Reply, Request, RuntimeMode, Selection, SendId,
+    Setting, Settings, Since, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent,
+    ThreadId, ThreadState, ThreadSummary, Uncommitted, Used, WaitingMessage, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -65,6 +65,18 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         .map(|mode| Selection { model: None, mode, plan: false })
         .chain([Selection { model: Some(model.clone()), mode: RuntimeMode::Auto, plan: true }])
         .collect();
+    let task = Task {
+        id: 1,
+        child: ThreadId(9),
+        title: text.clone(),
+        agent: text.clone(),
+        selection: selections.last().cloned(),
+        request: Some(text.clone()),
+        after: Some(ItemId(2)),
+        ended: None,
+        delivered: None,
+    };
+    let ended = Some(TaskEnd { status: TaskStatus::Interrupted, result: attachments[0].clone() });
     let snapshot = Thread {
         id: thread,
         started_by: Some(SendId::new().unwrap()),
@@ -116,6 +128,11 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         settings: settings.clone(),
         limits: limits.clone(),
         selection: selections.last().cloned(),
+        tasks: vec![
+            task.clone(),
+            Task { ended: ended.clone(), delivered: Some(Delivery::Wake(ItemId(6))), ..task.clone() },
+        ],
+        delegated_from: Some(DelegatedFrom { thread: ThreadId(3), task: 2, title: text.clone() }),
     };
 
     round_trip(&Hello::current());
@@ -272,6 +289,10 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::LimitsChanged { limits: Limits::NotYetKnown },
         ThreadEvent::LimitsChanged { limits: Limits::NoSource },
         ThreadEvent::Selected { selection: selections[0].clone() },
+        ThreadEvent::TaskStarted { task: Box::new(task.clone()) },
+        ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Failed, result: attachments[0].clone() },
+        ThreadEvent::TaskDelivered { task: 1 },
+        ThreadEvent::WakeWaiting { item, text: text.clone(), tasks: vec![1, 2] },
     ] {
         round_trip(&DaemonMessage::Event { thread, event });
     }

@@ -4,14 +4,20 @@
 //! starts is a process whose group it ends.
 
 mod client;
+mod repository;
 
-use client::{Client, HUNG, SocketPath, temp_folder};
+use client::{Client, HUNG, Run, SocketPath, temp_folder};
 use nullcode_protocol::tools::ToolsToken;
-use nullcode_protocol::{ClientMessage, SendId, Thread, encode};
-use nullcoded::{Agents, Antigravity, Bridge, Claude, Codex, TestAgent};
+use nullcode_protocol::{
+    Attachment, ClientMessage, Delivery, ItemKind, ModelList, RuntimeMode, Selection, SendId, TaskStatus, Thread,
+    ThreadId, encode,
+};
+use nullcoded::{Agents, Antigravity, Bridge, Claude, Codex, REPLY, TestAgent};
+use repository::{folder_beside, git, repository, text};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -98,15 +104,17 @@ fn options_file(path: &SocketPath) -> PathBuf {
 }
 
 /// The agents of a daemon at `path` whose `claude` runs the stand-in, offered the daemon's tools through the bridge,
-/// and the test agent, with the Claude, to stop.
-fn agents(path: &SocketPath) -> (Agents, Claude) {
+/// and takes the user's choice of what it runs on, and the test agent, waiting `piece` before each piece of its reply,
+/// with the Claude, to stop.
+fn agents(path: &SocketPath, piece: Duration) -> (Agents, Claude) {
     let agents = Agents::new();
     let bridge = Bridge::new(agents.tools(), BRIDGE.into(), path.0.clone()).unwrap();
     let claude = Claude::spawning(stand_in(STAND_IN, path), [path_variable()], None).offering(bridge);
     let registered = claude.clone();
+    let listed: nullcoded::Lister = Arc::new(|| Box::pin(std::future::ready(ModelList::Listed { models: Vec::new() })));
     let agents = agents
-        .register("claude", move |folder, kept| Box::new(registered.agent(folder, kept)))
-        .register("test", |_, _| Box::new(TestAgent::default()));
+        .register_choosing("claude", move |folder, kept| Box::new(registered.agent(folder, kept)), listed)
+        .register("test", move |_, _| Box::new(TestAgent::new(piece)));
     (agents, claude)
 }
 
@@ -117,7 +125,7 @@ fn path_variable() -> (std::ffi::OsString, std::ffi::OsString) {
 
 /// Serves a daemon at `path` whose agents are [`agents`], until the test's runtime ends.
 fn start_daemon(path: &SocketPath) -> Claude {
-    let (agents, claude) = agents(path);
+    let (agents, claude) = agents(path, Duration::from_millis(5));
     client::start_daemon(path, agents);
     claude
 }
@@ -164,14 +172,12 @@ async fn sent_to(path: &Path, agent: &str, text: &str) -> (Client, Thread) {
 }
 
 async fn send(client: &mut Client, thread: &Thread, text: &str) {
-    client
-        .send(ClientMessage::Send {
-            thread: thread.id,
-            text: text.to_owned(),
-            send_id: SendId::new().unwrap(),
-            selection: None,
-        })
-        .await;
+    send_on(client, thread, text, None).await;
+}
+
+async fn send_on(client: &mut Client, thread: &Thread, text: &str, selection: Option<Selection>) {
+    let send_id = SendId::new().unwrap();
+    client.send(ClientMessage::Send { thread: thread.id, text: text.to_owned(), send_id, selection }).await;
 }
 
 /// Interrupts the turn that runs, or is to, once it opens, and waits for the turn to end.
@@ -253,6 +259,11 @@ impl Bridged {
         self.ask("tools/call", json!({"name": "orchestrator_capabilities", "arguments": {}})).await
     }
 
+    /// Calls `delegate_task` with `arguments`, in a session already open.
+    async fn delegate(&mut self, arguments: Value) -> Value {
+        self.ask("tools/call", json!({"name": "delegate_task", "arguments": arguments})).await["result"].clone()
+    }
+
     /// How the bridge ended, once it has.
     async fn ended(mut self) -> ExitStatus {
         drop(self.input);
@@ -285,17 +296,20 @@ async fn a_program_reaches_the_daemons_tools_through_the_bridge_and_is_told_what
     assert!(opened["result"]["capabilities"]["tools"].is_object(), "{opened}");
     let listed = bridge.ask("tools/list", json!({})).await;
     let names: Vec<_> = listed["result"]["tools"].as_array().unwrap().iter().map(|tool| &tool["name"]).collect();
-    assert_eq!(names, ["orchestrator_capabilities"], "{listed}");
-    let answer = until("ran on the stand-in's model", async || {
-        let answer = bridge.ask("tools/call", json!({"name": "orchestrator_capabilities", "arguments": {}})).await;
-        (answer["result"]["structuredContent"]["caller"]["model"] == "stand-in-model").then_some(answer)
-    })
-    .await;
+    assert_eq!(names, ["orchestrator_capabilities", "delegate_task", "task_status"], "{listed}");
+    let answer = bridge.ask("tools/call", json!({"name": "orchestrator_capabilities", "arguments": {}})).await;
 
     let result = &answer["result"];
     let said = &result["structuredContent"];
     assert_eq!(result["isError"], false, "{answer}");
-    assert_eq!(said["caller"], json!({"agent": "claude", "model": "stand-in-model", "mode": "default"}), "{answer}");
+    let caller = json!({
+        "thread": thread.id.0,
+        "agent": "claude",
+        "model": null,
+        "runtimeMode": "full-access",
+        "interactionMode": "default",
+    });
+    assert_eq!(said["caller"], caller, "{answer}");
     let agents = said["agents"].as_array().unwrap();
     let names: Vec<_> = agents.iter().map(|agent| &agent["agent"]).collect();
     assert_eq!(names, ["claude", "test"], "{answer}");
@@ -447,4 +461,166 @@ fn files_under(directory: &Path) -> Vec<PathBuf> {
         if path.is_dir() { files.extend(files_under(&path)) } else { files.push(path) }
     }
     files
+}
+
+/// The task a delegation started, as its call answered.
+fn started(answer: &Value) -> (u64, ThreadId) {
+    assert_eq!(answer["isError"], false, "{answer}");
+    let said = &answer["structuredContent"];
+    (said["taskId"].as_u64().unwrap(), ThreadId(said["childThreadId"].as_u64().unwrap()))
+}
+
+/// The text of the daemon's message in `thread` telling its agent of the task `task`, once one has been answered.
+fn told(thread: &Thread, task: u32) -> Option<String> {
+    let Some(Delivery::Wake(message)) = thread.task(task)?.delivered else { return None };
+    let at = thread.items.iter().position(|item| item.id == message)?;
+    let answered = thread.running_turn.is_none() && thread.items[at + 1..].iter().any(|item| item.text == "Done.");
+    answered.then(|| thread.items[at].text.clone())
+}
+
+/// A task delegated to the test agent runs as a child thread of its own, and once the child has replied, its reply
+/// is kept in the parent's own record, and the parent, idle once its turn ends, is woken with it: the daemon's
+/// message telling of it is answered by the parent's agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delegated_tasks_result_reaches_the_parents_record_and_wakes_it() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+
+    let answer = bridge.delegate(json!({"task": "Say hello.", "target": {"agent": "test"}})).await;
+    let (task, child) = started(&answer);
+    interrupt(&mut client, &mut thread).await;
+    client.follow_until(&mut thread, |thread| told(thread, 1).is_some()).await;
+
+    assert_eq!(task, 1, "{answer}");
+    assert_ne!(child, thread.id, "{answer}");
+    let ended = thread.task(1).unwrap().ended.clone().expect("the task did not end");
+    assert_eq!(ended.status, TaskStatus::Completed);
+    assert_eq!(ended.result, Attachment::Inline { media_type: "text/markdown".to_owned(), text: REPLY.to_owned() });
+    let woken = told(&thread, 1).unwrap();
+    assert!(woken.starts_with(&format!("Delegated task 1 (Say hello.) in child thread {} [completed]:", child.0)));
+    assert!(woken.ends_with(REPLY), "{woken}");
+    let child = client.open(child).await;
+    assert_eq!(child.delegated_from.as_ref().map(|from| (from.thread, from.task)), Some((thread.id, 1)));
+    assert_eq!(
+        child.items.first().map(|item| (item.kind, item.text.as_str())),
+        Some((ItemKind::UserMessage, "Say hello."))
+    );
+}
+
+/// A child asked for in a mode broader than its parent's is refused, saying why, and starts nothing; one that asks
+/// for no mode runs in its parent's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_asked_for_in_a_broader_mode_than_its_parents_is_refused() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    let supervised = Selection { model: None, mode: RuntimeMode::ApprovalRequired, plan: false };
+    send_on(&mut client, &thread, HOLD, Some(supervised)).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+
+    let broader = json!({"task": "Say hello.", "target": {"agent": "claude"}, "runtimeMode": "auto"});
+    let refused = bridge.delegate(broader).await;
+    let inherited = bridge.delegate(json!({"task": "Say hello.", "target": {"agent": "claude"}})).await;
+
+    assert_eq!(refused["isError"], true, "{refused}");
+    let why: Value = serde_json::from_str(refused["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(why["code"], "runtime_mode_escalation_denied", "{refused}");
+    assert_eq!(why["message"], "Child runtime mode auto is broader than parent mode approval-required.");
+    started(&inherited);
+    assert_eq!(inherited["structuredContent"]["runtimeMode"], "approval-required", "{inherited}");
+    client.follow_until(&mut thread, |thread| !thread.tasks.is_empty()).await;
+    assert_eq!(thread.tasks.len(), 1, "the refused child was started: {:?}", thread.tasks);
+    interrupt(&mut client, &mut thread).await;
+}
+
+/// A daemon stopped while a child runs comes back with the child's turn failed, as every such turn is, and so its
+/// task failed, with why, and the parent woken with that.
+#[test]
+fn a_daemon_stopped_while_a_child_runs_comes_back_with_the_task_failed_and_the_parent_told() {
+    let path = SocketPath::new();
+    let first = Run::start(&path, agents(&path, Duration::from_secs(1)).0);
+    let (parent, child) = first.block_on(async {
+        let (client, thread) = sent(&path.0, HOLD).await;
+        let mut bridge = Bridged::start(&server(&path).await);
+        bridge.initialize().await;
+        let (_, child) = started(&bridge.delegate(json!({"task": "Say hello.", "target": {"agent": "test"}})).await);
+        let mut watching = Client::join(&path.0).await;
+        let mut followed = watching.open(child).await;
+        watching
+            .follow_until(&mut followed, |child| child.items.iter().any(|item| item.kind == ItemKind::AssistantText))
+            .await;
+        drop((bridge, client));
+        (thread.id, child)
+    });
+    first.kill();
+
+    let second = Run::start(&path, agents(&path, Duration::from_secs(1)).0);
+    let thread = second.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        let mut thread = client.open(parent).await;
+        client.follow_until(&mut thread, |thread| told(thread, 1).is_some()).await;
+        thread
+    });
+    second.stop();
+
+    let ended = thread.task(1).unwrap().ended.clone().expect("the task did not end");
+    assert_eq!(ended.status, TaskStatus::Failed);
+    let Attachment::Inline { text, .. } = &ended.result else { panic!("the result was not kept whole: {ended:?}") };
+    assert!(text.starts_with("The daemon stopped during this turn"), "{text}");
+    let woken = told(&thread, 1).unwrap();
+    assert!(woken.starts_with(&format!("Delegated task 1 (Say hello.) in child thread {} [failed]:", child.0)));
+}
+
+/// A child delegated with `isolation` 'worktree' works in a new worktree at the commit its parent's folder is at,
+/// holding none of the edits the parent's folder has not committed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_in_a_worktree_works_at_its_parents_commit_without_its_uncommitted_edits() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let folder = repository(&path, "project");
+    std::fs::write(folder.join("README.md"), "Edited\n").unwrap();
+    std::fs::write(folder.join("notes.txt"), "Not yet added\n").unwrap();
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", text(&folder)).await;
+    send(&mut client, &thread, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+
+    let asked = json!({"task": "Say hello.", "target": {"agent": "test"}, "isolation": "worktree"});
+    let (_, child) = started(&bridge.delegate(asked).await);
+    let child = Client::join(&path.0).await.open(child).await;
+
+    let worktree = Path::new(&child.folder);
+    assert!(child.worktree, "{child:?}");
+    assert_ne!(worktree, folder);
+    assert_eq!(git(worktree, &["rev-parse", "HEAD"]), git(&folder, &["rev-parse", "HEAD"]));
+    assert_eq!(git(worktree, &["status", "--porcelain"]), "");
+    assert_eq!(std::fs::read_to_string(worktree.join("README.md")).unwrap(), "A project\n");
+    interrupt(&mut client, &mut thread).await;
+}
+
+/// A child delegated with `isolation` 'worktree' from a folder Git cannot make a worktree of is never started, and
+/// its task fails, saying why in Git's words.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worktree_git_refuses_fails_the_task_with_gits_reason() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let folder = folder_beside(&path, "plain");
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", text(&folder)).await;
+    send(&mut client, &thread, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+
+    let asked = json!({"task": "Say hello.", "target": {"agent": "test"}, "isolation": "worktree"});
+    let answer = bridge.delegate(asked).await;
+
+    started(&answer);
+    let said = &answer["structuredContent"];
+    assert_eq!(said["status"], "failed", "{answer}");
+    assert!(said["summary"].as_str().unwrap().contains("not a git repository"), "{answer}");
+    assert_eq!(Client::join(&path.0).await.list().await.len(), 1);
+    interrupt(&mut client, &mut thread).await;
 }
