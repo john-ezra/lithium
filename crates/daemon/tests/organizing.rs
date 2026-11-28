@@ -1,10 +1,13 @@
-//! Renaming, pinning, settling, and archiving threads, over the daemon's real socket, as the interface asks for them.
+//! Renaming, pinning, settling, and archiving threads, over the daemon's real socket, as the interface asks for them,
+//! and the titles the user's provider writes for them.
 
 mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
-use nullcode_protocol::{ClientMessage, DaemonMessage, Organize, SendId, ThreadId, ThreadState};
-use nullcoded::{Agents, TestAgent};
+use nullcode_protocol::{ClientMessage, DaemonMessage, Organize, SendId, ThreadId, ThreadState, Writer};
+use nullcoded::{Agents, TestAgent, Write, Writing};
+use serde_json::json;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn agents() -> Agents {
@@ -103,4 +106,33 @@ fn a_settled_thread_sent_a_message_is_active_again_and_an_archived_one_takes_non
         assert_eq!(answered.items.iter().filter(|item| item.text == "Once more").count(), 1);
         assert_eq!(answered.state(), ThreadState::Idle);
     });
+}
+
+/// A new thread is titled by the user's provider from its first message, as it is sent, the title taken as T3 Code
+/// takes it, without the quotes around it; a later message titles it no more.
+#[test]
+fn a_new_thread_is_titled_from_its_first_message_and_from_no_later_one() {
+    let path = SocketPath::new();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let asking = asked.clone();
+    let write: Write = Arc::new(move |writing: Writing| {
+        asking.lock().unwrap().push(writing.prompt);
+        Box::pin(async { Ok(json!({ "title": "\"Flaky  Test Fix\"", "needsRefinement": false })) })
+    });
+    let run = Run::start(&path, agents().writing("test", write));
+    let thread = run.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        let writer = Writer { agent: "test".to_owned(), model: None, options: Default::default() };
+        client.send(ClientMessage::SetWriter { writer }).await;
+        let mut thread = client.start("test", &temp_folder()).await;
+        client.exchange(&mut thread, "Fix the flaky test in CI").await;
+        client.follow_until(&mut thread, |thread| thread.titled.is_some() && !thread.titling).await;
+        client.exchange(&mut thread, "It fails on the Mac only").await;
+        Client::join(&path.0).await.open(thread.id).await
+    });
+
+    let asked = asked.lock().unwrap();
+    assert_eq!(thread.title(), "Flaky Test Fix");
+    assert_eq!(asked.len(), 1, "a later message was titled too");
+    assert!(asked[0].ends_with("User message:\nFix the flaky test in CI"), "{}", asked[0]);
 }

@@ -26,6 +26,7 @@ mod github;
 mod head;
 mod jsonrpc;
 mod machines;
+mod naming;
 mod projects;
 mod remembered;
 mod socket;

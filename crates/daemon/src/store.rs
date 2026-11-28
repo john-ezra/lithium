@@ -823,6 +823,8 @@ pub(crate) mod tests {
             tasks: Vec::new(),
             delegated_from: None,
             renamed: None,
+            titled: None,
+            titling: false,
             place: Default::default(),
             pull_requests: Vec::new(),
             items: vec![

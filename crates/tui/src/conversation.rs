@@ -1689,6 +1689,8 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::WaitingEdited { .. }
         | ThreadEvent::WaitingRemoved { .. }
         | ThreadEvent::Renamed { .. }
+        | ThreadEvent::Titled { .. }
+        | ThreadEvent::Titling { .. }
         | ThreadEvent::Pinned { .. }
         | ThreadEvent::Unpinned
         | ThreadEvent::Settled { .. }

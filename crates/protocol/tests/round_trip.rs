@@ -162,6 +162,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ],
         delegated_from: Some(DelegatedFrom { thread: ThreadId(3), task: 2, title: text.clone() }),
         renamed: Some(text.clone()),
+        titled: Some(text.clone()),
+        titling: true,
         place: Place { pinned: None, settled: Some(5), archived: Some(6) },
     };
 
@@ -401,6 +403,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::WaitingEdited { item, text: text.clone() },
         ThreadEvent::WaitingRemoved { item },
         ThreadEvent::Renamed { title: text.clone() },
+        ThreadEvent::Titled { title: text.clone() },
+        ThreadEvent::Titling { running: true },
         ThreadEvent::Pinned { at: 1 },
         ThreadEvent::Unpinned,
         ThreadEvent::Settled { at: u64::MAX },

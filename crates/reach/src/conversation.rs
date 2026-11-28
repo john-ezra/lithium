@@ -6,7 +6,8 @@
 
 use crate::terminal::Terminal;
 use nullcode_protocol::{
-    Answer, Delivery, Hello, ItemKind, ItemState, TaskStatus, Thread, ThreadId, decode, temporary_path_for_sockets,
+    Answer, Delivery, Hello, ItemKind, ItemState, TaskStatus, Thread, ThreadId, Writer, decode,
+    temporary_path_for_sockets,
 };
 use nullcode_reach::shell_stand_in::{EXIT, HEARD, PROMPT};
 use nullcode_reach::stand_in::{
@@ -483,7 +484,9 @@ const LINK: &str = "notes-link";
 /// How the daemon runs in both conversations: with a `PATH` on which every program it starts is found first where the
 /// check put it, `git` among them; with settings for `git` of the check's own in place of the user's and the
 /// system's, so that what `git` reaches, and so the check, is the same whatever the user's settings are; and with the
-/// check's stand-in for the user's shell as its `SHELL`, so that a thread's terminal runs none of the user's.
+/// check's stand-in for the user's shell as its `SHELL`, so that a thread's terminal runs none of the user's; and
+/// with the test agent chosen to write what the user's provider would, a thread's title and a worktree's branch's
+/// name, which it cannot, so that no provider's program runs.
 struct DaemonRuns {
     /// The directory first on the daemon's `PATH`, where the check puts the programs the daemon starts.
     bin: PathBuf,
@@ -525,6 +528,12 @@ impl DaemonRuns {
             std::fs::write(settings.join("config"), config)
         });
         made.map_err(|error| format!("cannot write the settings for git: {error}"))?;
+        let writer = Writer { agent: "test".to_owned(), model: None, options: Default::default() };
+        let chosen = std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&places.state)
+            .and_then(|()| std::fs::write(places.state.join("writer"), serde_json::to_vec(&writer)?));
+        chosen.map_err(|error| format!("cannot choose who writes for the daemon: {error}"))?;
         let shell = std::fs::canonicalize(shell).map_err(|error| format!("{}: {error}", shell.display()))?;
         let mut runs = Self { bin, path, git: PathBuf::new(), git_programs: PathBuf::new(), settings, shell };
         runs.git = runs.put(&found, "git")?;

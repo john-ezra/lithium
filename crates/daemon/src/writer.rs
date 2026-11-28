@@ -71,6 +71,8 @@ pub(crate) struct Asked {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Text,
+    /// A boolean, which the provider may leave out, when it is false.
+    Flag,
 }
 
 impl Asked {
@@ -82,6 +84,7 @@ impl Asked {
     fn schema(&self) -> Value {
         let kind = |kind: Kind| match kind {
             Kind::Text => json!({ "type": "string" }),
+            Kind::Flag => json!({ "type": "boolean" }),
         };
         let properties: serde_json::Map<String, Value> =
             self.keys.iter().map(|(key, of)| ((*key).to_owned(), kind(*of))).collect();
@@ -94,6 +97,8 @@ impl Asked {
         self.keys.iter().all(|(key, kind)| match (kind, written.get(key)) {
             (Kind::Text, Some(value)) => value.is_string(),
             (Kind::Text, None) => false,
+            (Kind::Flag, Some(value)) => value.is_boolean(),
+            (Kind::Flag, None) => true,
         })
     }
 }
@@ -103,6 +108,11 @@ impl Writer {
     /// `models`.
     pub(crate) fn new(chosen: Chosen, write: Option<Write>, models: Arc<dyn Fn() -> ListFuture + Send + Sync>) -> Self {
         Self { chosen, write, models }
+    }
+
+    /// Whether this daemon can have the provider write at all.
+    pub(crate) fn can_write(&self) -> bool {
+        self.write.is_some()
     }
 
     /// Has the provider write what `asked` asks, in `folder`, and returns the object it answered with. The error says,

@@ -595,6 +595,11 @@ impl Daemon {
         })
     }
 
+    /// The project `id`, if the daemon has it.
+    pub(crate) fn project(&self, id: ProjectId) -> Option<Project> {
+        self.projects.get(id)
+    }
+
     /// Who writes the text Null Code has written for the user, as the user chose.
     pub(crate) fn writer(&self) -> Writer {
         let chosen = self.writing.get();

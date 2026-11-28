@@ -80,6 +80,8 @@ pub(crate) fn earlier() -> Thread {
         tasks: Vec::new(),
         delegated_from: None,
         renamed: None,
+        titled: None,
+        titling: false,
         place: Default::default(),
         pull_requests: Vec::new(),
         items: vec![
@@ -347,7 +349,20 @@ pub(crate) fn summary(id: u64, folder: &str, title: &str, state: ThreadState) ->
     let project = project_of(&folder);
     let started_by = None;
     let (head, worktree, parent, place) = (None, false, None, Default::default());
-    ThreadSummary { id, project, started_by, agent, folder, title, state, head, worktree, parent, place }
+    ThreadSummary {
+        id,
+        project,
+        started_by,
+        agent,
+        folder,
+        title,
+        state,
+        head,
+        worktree,
+        parent,
+        place,
+        titling: false,
+    }
 }
 
 /// The daemon's threads: the one [`earlier`] is, and three more in two folders, one of which asks.

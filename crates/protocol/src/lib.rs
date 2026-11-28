@@ -700,6 +700,9 @@ pub struct ThreadSummary {
     /// As [`Thread::place`] gives it.
     #[serde(default, skip_serializing_if = "Place::is_active")]
     pub place: Place,
+    /// As [`Thread::titling`] gives it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub titling: bool,
 }
 
 /// Where a thread is kept among its project's, as the user organized it: pinned above the others, settled below them,
@@ -889,6 +892,17 @@ pub enum ThreadEvent {
     Renamed {
         title: String,
     },
+    /// The user's provider titled the thread `title`, as T3 Code has it title a new thread from its first message, or
+    /// title one again as the user asks, which [`Thread::title`] gives from then on, in place of any title the user
+    /// gave it before, until the user renames it.
+    Titled {
+        title: String,
+    },
+    /// The user's provider has begun to write the thread's title, if `running`, or has ended, whatever it came to.
+    /// Writing runs only while the daemon does, so this is not recorded in the thread's file.
+    Titling {
+        running: bool,
+    },
     /// The user pinned the thread at `at`, which also makes a settled one active again.
     Pinned {
         at: u64,
@@ -1044,6 +1058,13 @@ pub struct Thread {
     /// The title the user gave the thread, which [`Thread::title`] gives in place of the one its messages would.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renamed: Option<String>,
+    /// The title the user's provider wrote for the thread, which [`Thread::title`] gives unless the user renamed it
+    /// since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub titled: Option<String>,
+    /// Whether the user's provider is writing the thread's title now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub titling: bool,
     /// Where the user keeps the thread among its project's.
     #[serde(default, skip_serializing_if = "Place::is_active")]
     pub place: Place,
@@ -1553,6 +1574,8 @@ impl Thread {
             tasks: Vec::new(),
             delegated_from: None,
             renamed: None,
+            titled: None,
+            titling: false,
             place: Place::default(),
             pull_requests: Vec::new(),
         }
@@ -1578,6 +1601,8 @@ impl Thread {
             }
             ThreadEvent::WaitingRemoved { item } => self.waiting.retain(|waiting| waiting.id != *item),
             ThreadEvent::Renamed { title } => self.renamed = Some(title.clone()),
+            ThreadEvent::Titled { title } => (self.titled, self.renamed) = (Some(title.clone()), None),
+            ThreadEvent::Titling { running } => self.titling = *running,
             ThreadEvent::Pinned { at } => self.place = Place { pinned: Some(*at), settled: None, ..self.place },
             ThreadEvent::Unpinned => self.place.pinned = None,
             ThreadEvent::Settled { at } => self.place = Place { pinned: None, settled: Some(*at), ..self.place },
@@ -1772,11 +1797,11 @@ impl Thread {
         self.waiting.iter().any(|message| message.send_id == Some(send_id)) || self.items.iter().any(sent)
     }
 
-    /// What the thread is about: the title the user gave it, or a child thread's task's title, or else the first line
-    /// of its first message that holds more than spaces, without the spaces around it, and cut to [`TITLE_LIMIT`]
-    /// characters and an ellipsis if longer; empty before any message.
+    /// What the thread is about: the title the user gave it, or the one the user's provider wrote, or a child thread's
+    /// task's title, or else the first line of its first message that holds more than spaces, without the spaces
+    /// around it, and cut to [`TITLE_LIMIT`] characters and an ellipsis if longer; empty before any message.
     pub fn title(&self) -> Cow<'_, str> {
-        if let Some(renamed) = &self.renamed {
+        if let Some(renamed) = self.renamed.as_ref().or(self.titled.as_ref()) {
             return Cow::Borrowed(renamed);
         }
         if let Some(from) = &self.delegated_from {
@@ -1821,6 +1846,7 @@ impl Thread {
             worktree: self.worktree,
             parent: self.delegated_from.as_ref().map(|from| from.thread),
             place: self.place,
+            titling: self.titling,
         }
     }
 }

@@ -124,25 +124,24 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         daemon.open_thread(id).ok_or_else(|| no_such_thread(id))
                     }
                     ClientMessage::List => {
-                        let answer = if listing {
-                            DaemonMessage::Refused { reason: "this connection already follows the list".to_owned() }
-                        } else {
-                            listing = true;
-                            let (threads, changes, projects) = daemon.list();
-                            followed.spawn(follow_list(daemon.clone(), changes, outbox.clone()));
-                            daemon.read_heads();
-                            DaemonMessage::List {
-                                agents: daemon.agents(),
-                                choosing: daemon.choosing(),
-                                remembered: daemon.remembered(),
-                                projects,
-                                threads,
-                            }
-                        };
-                        writer.send(&answer).await?;
                         if listing {
-                            writer.send(&DaemonMessage::Writer { writer: daemon.writing(), writers: daemon.writers() }).await?;
+                            let reason = "this connection already follows the list".to_owned();
+                            writer.send(&DaemonMessage::Refused { reason }).await?;
+                            continue;
                         }
+                        listing = true;
+                        let (threads, changes, projects) = daemon.list();
+                        followed.spawn(follow_list(daemon.clone(), changes, outbox.clone()));
+                        daemon.read_heads();
+                        let list = DaemonMessage::List {
+                            agents: daemon.agents(),
+                            choosing: daemon.choosing(),
+                            remembered: daemon.remembered(),
+                            projects,
+                            threads,
+                        };
+                        writer.send(&list).await?;
+                        writer.send(&DaemonMessage::Writer { writer: daemon.writing(), writers: daemon.writers() }).await?;
                         continue;
                     }
                     ClientMessage::SetWriter { writer: chosen } => {
@@ -164,6 +163,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                                 // What the user writes is what T3 Code counts as a project's activity.
                                 if sent.is_ok() {
                                     daemon.touch(thread.project());
+                                    crate::naming::title_first(daemon, &thread, send_id);
                                 }
                                 sent
                             }

@@ -1,6 +1,7 @@
 use crate::account::{Account, Following};
 use crate::agent::{self, Agent, EndedFuture, Ending, FromUser, Opening, Start, Turn, TurnFailed};
 use crate::delegation;
+use crate::naming::{Titled, TitledFrom, Titling};
 use crate::store::{Journal, Store, StoredThread, Unrecorded};
 use nullcode_protocol::{
     Answer, Attachment, DelegatedFrom, Head, Item, ItemId, ItemKind, ItemState, Limits, Organize, Project, ProjectId,
@@ -330,6 +331,25 @@ impl Thread {
         self.record.change_waiting(message, ThreadEvent::WaitingRemoved { item: message });
     }
 
+    /// Has the thread's title written from the user's message `send_id` begun, and returns what it is written from,
+    /// if that is the first message of the thread, as T3 Code tells it: the first the user sent that is no command
+    /// that keeps the agent's program, to a thread neither the user nor a delegating thread titled.
+    pub(crate) fn begin_title(&self, send_id: SendId) -> Option<Titling> {
+        self.record.begin_title(send_id)
+    }
+
+    /// Whether the title numbered `request` is still the one the thread asks for.
+    pub(crate) fn is_titling(&self, request: u64) -> bool {
+        self.record.lock().titling == Some(request)
+    }
+
+    /// Ends the writing of the title numbered `request`, which came to `came_to`, and gives the thread the title it
+    /// came to, if any, unless the thread asks for another title since, or the user titled it, and says whether it
+    /// did.
+    pub(crate) fn titled(&self, request: u64, came_to: &Titled) -> bool {
+        self.record.titled(request, came_to)
+    }
+
     /// Renames, pins, settles, or archives the thread, or undoes one of those, as `change` says and T3 Code's menu of a
     /// thread does, once the thread's file holds the change; or says why not, for the user, changing nothing. A change
     /// that leaves the thread as it was, as a pin of one pinned already, is no change, and is not recorded.
@@ -487,6 +507,12 @@ async fn run(running: impl Future<Output = Result<(), TurnFailed>>, mut interrup
     }
 }
 
+/// Whether the message `text`, with `attachments`, is one of the commands that keeps the agent's program at work on
+/// its session, which T3 Code titles no thread by.
+fn keeps_the_program(text: &str, attachments: &[Attachment]) -> bool {
+    attachments.is_empty() && ["/compact", "/logout"].contains(&text.trim().to_lowercase().as_str())
+}
+
 /// Whether `text` is a command to the agent's program, such as `/compact`, which, given in the middle of a turn, would
 /// take the place of the turn's task, as T3 Code tells one.
 fn is_command(text: &str) -> bool {
@@ -539,6 +565,9 @@ struct State {
     /// The latest of the messages withdrawn, which, with every message that waited before it, is not given to the
     /// agent.
     withdrawn: Option<ItemId>,
+    /// The number of the title being written for the thread, if one is, and the number the next takes.
+    titling: Option<u64>,
+    next_title: u64,
 }
 
 /// A running turn, as the record hands it what the user does. What the record takes in, it hands over under the same
@@ -578,6 +607,8 @@ impl Record {
                 handed: None,
                 terminals: 0,
                 withdrawn: None,
+                titling: None,
+                next_title: 0,
             }),
         }
     }
@@ -1034,8 +1065,68 @@ impl Record {
             Err(Unrecorded::Closed) => return Err("the daemon is stopping".to_owned()),
             Err(Unrecorded::Failed(why)) => return Err(why),
         }
+        let renamed = matches!(event, ThreadEvent::Renamed { .. });
         Self::tell_locked(&mut state, event);
+        // A title the user gives stands over one being written.
+        if renamed {
+            Self::stop_titling(&mut state);
+        }
         Ok(())
+    }
+
+    /// Begins the title written from the user's message `send_id`, as [`Thread::begin_title`] says.
+    fn begin_title(&self, send_id: SendId) -> Option<Titling> {
+        let mut state = self.lock();
+        let thread = &state.thread;
+        if thread.renamed.is_some() || thread.delegated_from.is_some() || state.events.is_none() {
+            return None;
+        }
+        let items = thread.items.iter().filter(|item| item.kind == ItemKind::UserMessage);
+        let items = items.map(|item| (item.send_id, &item.text, &item.attachments));
+        let waiting = thread.waiting.iter().map(|message| (message.send_id, &message.text, &message.attachments));
+        let mut sent = None;
+        for (named, text, attachments) in items.chain(waiting) {
+            match named == Some(send_id) {
+                true => sent = Some((text, attachments)),
+                false if !keeps_the_program(text, attachments) => return None,
+                false => {}
+            }
+        }
+        let (text, attachments) = sent.filter(|(text, attachments)| !keeps_the_program(text, attachments))?;
+        let from = TitledFrom::First { text: text.clone(), attachments: attachments.clone() };
+        Some(Titling { request: Self::start_titling(&mut state), from })
+    }
+
+    /// Numbers a title the thread now asks for, and tells its clients one is being written.
+    fn start_titling(state: &mut State) -> u64 {
+        let request = state.next_title;
+        state.next_title += 1;
+        state.titling = Some(request);
+        if !state.thread.titling {
+            Self::tell_locked(state, ThreadEvent::Titling { running: true });
+        }
+        request
+    }
+
+    /// Has the thread ask for no title, telling its clients if one was being written.
+    fn stop_titling(state: &mut State) {
+        state.titling = None;
+        if state.thread.titling {
+            Self::tell_locked(state, ThreadEvent::Titling { running: false });
+        }
+    }
+
+    /// Ends the title numbered `request`, as [`Thread::titled`] says.
+    fn titled(&self, request: u64, came_to: &Titled) -> bool {
+        let mut state = self.lock();
+        if state.titling != Some(request) || state.events.is_none() {
+            return false;
+        }
+        if let Titled::Renamed(title) = came_to {
+            Self::publish_locked(&mut state, ThreadEvent::Titled { title: title.clone() });
+        }
+        Self::stop_titling(&mut state);
+        true
     }
 
     /// The user's waiting message `message`, if it waits and is not the agent's already: neither handed to the agent,
@@ -1132,6 +1223,7 @@ impl Record {
             || state.thread.title() != summary.title
             || state.thread.head != summary.head
             || state.thread.place != summary.place
+            || state.thread.titling != summary.titling
         {
             state.summary = state.thread.summary();
             // Before the thread's clients, any of whom may change another thread the moment they hear of this.
@@ -2576,5 +2668,25 @@ mod tests {
         let told = listed_as_the_thread_is_heard(&record, listed, || record.delete(&store).unwrap());
 
         assert_eq!(told, Ok(ListChange::Unlisted(record.id())));
+    }
+
+    /// A title the user gives while the user's provider writes one stands: what the writing comes to goes nowhere,
+    /// and the thread no longer says a title is being written.
+    #[test]
+    fn a_title_the_user_gives_while_one_is_written_stands() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let record =
+            Record::open(store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(), unlisted());
+        let sent = SendId::new().unwrap();
+        record.wait("Fix the flaky test".to_owned(), sent, None, Vec::new()).unwrap();
+
+        let titling = record.begin_title(sent).expect("the thread's first message was not titled");
+        record.organize(Organize::Rename("Flaky test".to_owned()), 0).unwrap();
+        let given = record.titled(titling.request, &Titled::Renamed("Flaky Test Fix".to_owned()));
+
+        let thread = record.subscribe().unwrap().0;
+        assert!(!given, "the title written was given");
+        assert_eq!((thread.title().as_ref(), thread.titling), ("Flaky test", false));
     }
 }
