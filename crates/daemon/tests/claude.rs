@@ -2364,47 +2364,38 @@ async fn questions_still_asking_as_their_turn_ends_fail_and_claude_is_told_to_as
     assert_eq!(launches, [vec![options(None), user("First"), refused, user("Second")]]);
 }
 
-/// Questions Null Code cannot put to the user, as ones it cannot read, or two with the same text, are refused before
-/// anything of them shows, and Claude is told why; the question tool's call then fails, and shows as any failed call
-/// does, saying why under it.
+/// Questions Null Code cannot read are refused before anything of them shows, and Claude is told why; the question
+/// tool's call then fails, and shows as any failed call does, saying why under it.
 #[tokio::test(flavor = "multi_thread")]
-async fn questions_null_code_cannot_put_to_the_user_are_refused_and_their_call_shows_why() {
-    let unreadable = "Null Code could not read these questions, so they were not put to the user. Ask them in your \
-                      reply instead.";
-    let same_text = "Two of these questions have the same text, so their answers could not be told apart, and they \
-                     were not put to the user. Ask again with a different text for each question.";
-    let asked = which_library()["questions"][0].clone();
-    let alike = json!({"questions": [asked.clone(), asked]});
-    let cases =
-        [(json!({"questions": "Which?"}), unreadable, "AskUserQuestion Which?"), (alike, same_text, "AskUserQuestion")];
-    for (input, why, line) in cases {
-        let call = json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "m", "content": [
-            {"type": "tool_use", "id": "toolu_q", "name": "AskUserQuestion", "input": input}
-        ]}});
-        let failed = json!({"type": "user", "parent_tool_use_id": null, "message": {"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": "toolu_q", "is_error": true, "content": why}
-        ]}});
-        let [begun, text, result] = <[String; 3]>::try_from(reply("Asked")).unwrap();
-        let asking = vec![begun, call.to_string(), asks_questions(1, input.clone())];
-        let given = Arc::new(Mutex::new(Vec::new()));
-        let path = SocketPath::new();
-        start_daemon(&path, scripted(vec![vec![asking, vec![failed.to_string(), text, result]]], given.clone()));
+async fn questions_null_code_cannot_read_are_refused_and_their_call_shows_why() {
+    let why = "Null Code could not read these questions, so they were not put to the user. Ask them in your reply \
+               instead.";
+    let input = json!({"questions": "Which?"});
+    let call = json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "m", "content": [
+        {"type": "tool_use", "id": "toolu_q", "name": "AskUserQuestion", "input": input}
+    ]}});
+    let failed = json!({"type": "user", "parent_tool_use_id": null, "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "toolu_q", "is_error": true, "content": why}
+    ]}});
+    let [begun, text, result] = <[String; 3]>::try_from(reply("Asked")).unwrap();
+    let asking = vec![begun, call.to_string(), asks_questions(1, input)];
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![asking, vec![failed.to_string(), text, result]]], given.clone()));
 
-        let thread = converse_in_time(&path.0, &["First"]).await;
+    let thread = converse_in_time(&path.0, &["First"]).await;
 
-        assert_eq!(
-            conversation(&thread),
-            [(UserMessage, "First", false), (ToolCall, line, true), (AssistantText, "Asked", false)],
-            "{input}"
-        );
-        assert_eq!(
-            thread.items[1].attachments,
-            [Attachment::Inline { media_type: "text/plain".to_owned(), text: why.to_owned() }]
-        );
-        let refused = json!({"type": "permission_result", "id": 1, "result": {"behavior": "deny", "message": why}});
-        let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
-        assert_eq!(launches, [vec![options(None), user("First"), refused]], "{input}");
-    }
+    assert_eq!(
+        conversation(&thread),
+        [(UserMessage, "First", false), (ToolCall, "AskUserQuestion Which?", true), (AssistantText, "Asked", false)]
+    );
+    assert_eq!(
+        thread.items[1].attachments,
+        [Attachment::Inline { media_type: "text/plain".to_owned(), text: why.to_owned() }]
+    );
+    let refused = json!({"type": "permission_result", "id": 1, "result": {"behavior": "deny", "message": why}});
+    let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
+    assert_eq!(launches, [vec![options(None), user("First"), refused]]);
 }
 
 /// A real session with Claude, recorded as the daemon has it with its adapter, in a throwaway conversation in a
