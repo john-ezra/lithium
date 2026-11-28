@@ -476,8 +476,6 @@ enum Read {
     Ended(Result<(), String>),
     /// The adapter failed, as it says.
     AdapterFailed(String),
-    /// Null Code does not follow it, for this reason.
-    Unfollowable(String),
 }
 
 /// The identifier the user's message `message` in `thread` is sent to Claude with, by which Claude says which turn
@@ -546,12 +544,12 @@ impl ClaudeAgent {
         options
     }
 
-    /// An adapter that has taken `message`, the message `turn` answers, on what the user chose, and whether it was
-    /// kept from the last turn: that one, unless it is known to have ended or reported its own failure since, or cannot
-    /// run in the mode chosen, or else a new one, which resumes the session if there is one. The message is written
-    /// once, whichever it is. The turn fails, and the adapter is kept, where Claude Code would not change to the model
+    /// An adapter that has taken `message`, the message `turn` answers, on what the user chose: the one kept from the
+    /// last turn, unless it is known to have ended or reported its own failure since, or cannot run in the mode
+    /// chosen, or else a new one, which resumes the session if there is one. The message is written once, whichever
+    /// it is. The turn fails, and the adapter is kept, where Claude Code would not change to the model
     /// chosen, or where a new adapter would end what Claude runs in the background.
-    async fn deliver(&mut self, turn: &mut Turn, message: &Value) -> Result<(Kept, bool), TurnFailed> {
+    async fn deliver(&mut self, turn: &mut Turn, message: &Value) -> Result<Kept, TurnFailed> {
         let on = On::of(turn.selection());
         if let Some(mut kept) = self.kept.take()
             && kept.adapter.written().await.is_some_and(|mut lines| !lines.any(translate::reports_failure))
@@ -574,7 +572,7 @@ impl ClaudeAgent {
                 }
                 kept.adapter.send(message);
                 if kept.adapter.write_out().await.is_ok() {
-                    return Ok((kept, true));
+                    return Ok(kept);
                 }
             }
         }
@@ -586,7 +584,7 @@ impl ClaudeAgent {
         turn.handing_over()?;
         adapter.send(message);
         match adapter.write_out().await {
-            Ok(()) => Ok((Kept::new(adapter, on), false)),
+            Ok(()) => Ok(Kept::new(adapter, on)),
             Err(_) => Err(TurnFailed(adapter.stopped(None).await)),
         }
     }
@@ -670,8 +668,6 @@ impl ClaudeAgent {
                     Read::AdapterFailed(reason) => {
                         return Err(Unfinished::stopped(kept.adapter.stopped(Some(reason)).await, &reading.translator));
                     }
-                    // Dropped, the adapter is ended.
-                    Read::Unfollowable(why) => return Err(Unfinished::Failed(TurnFailed(why))),
                 }
             }
             if ended {
@@ -768,7 +764,6 @@ impl ClaudeAgent {
                 Step::Background(works) => kept.background = works,
                 Step::TurnEnded(outcome) => return Read::Ended(outcome),
                 Step::AdapterFailed(reason) => return Read::AdapterFailed(reason),
-                Step::Unfollowable(why) => return Read::Unfollowable(why),
                 Step::Skipped(what) => eprintln!("nullcoded: skipped {what} from Claude's adapter"),
             }
         }
@@ -801,17 +796,15 @@ async fn attach(turn: &mut Turn, item: &OpenItem, media_type: &str, content: Vec
 
 /// A turn that ended before Claude ended it well.
 enum Unfinished {
-    /// Claude ended it as failed, or Null Code would not follow it, for this reason, which is the whole of it.
+    /// Claude ended it as failed, for this reason, which is the whole of it.
     Failed(TurnFailed),
-    /// Its adapter stopped first: why, as the adapter says, whether Claude had said it took the message, and what
-    /// Claude Code said of a failure of its own, in a result that names no message, before the adapter stopped.
-    Stopped { why: TurnFailed, taken: bool, nameless: Option<NamelessFailure> },
+    /// Its adapter stopped first: why, as the adapter says, and what Claude Code said of a failure of its own, in a
+    /// result that names no message, before the adapter stopped.
+    Stopped { why: TurnFailed, nameless: Option<NamelessFailure> },
 }
 
-/// How a turn fails when its adapter stopped after it was sent the message and before Claude said it took it.
-/// No one can know then whether Claude took the message, and Null Code never sends a message twice, so it says so.
-const UNANSWERED: &str = "Claude's adapter stopped before answering. This message may or may not have reached Claude; \
-                          if no answer appears, send it again.";
+/// How a turn fails when the adapter that had been handed its message stopped before Claude took it up.
+const STOPPED: &str = "Claude's adapter stopped before the turn finished.";
 
 /// How a turn fails when Claude Code refused to start, which it does before it reads a message.
 const REFUSED: &str = "Claude Code did not start, so this message did not reach Claude.";
@@ -819,29 +812,18 @@ const REFUSED: &str = "Claude Code did not start, so this message did not reach 
 impl Unfinished {
     /// A turn whose adapter stopped, as its adapter says `why`, once `translator` had read what it wrote.
     fn stopped(why: String, translator: &Translator) -> Self {
-        let (taken, nameless) = (translator.taken(), translator.nameless_failure().cloned());
-        Self::Stopped { why: TurnFailed(why), taken, nameless }
+        Self::Stopped { why: TurnFailed(why), nameless: translator.nameless_failure().cloned() }
     }
 
-    /// Why the turn, which answers the user's message, failed, in words for the user, its adapter having been `kept`
-    /// from the turn before or not. What Claude Code said of its own failure says more than how its adapter stopped.
-    fn reason(self, kept: bool) -> TurnFailed {
-        let (why, taken, nameless) = match self {
-            Self::Failed(why) => return why,
-            Self::Stopped { why, taken, nameless } => (why, taken, nameless),
-        };
-        if let Some(NamelessFailure { reason, refused }) = nameless {
-            return TurnFailed(match (refused, taken) {
-                (true, _) => format!("{REFUSED}\n\n{reason}"),
-                (false, true) => reason,
-                (false, false) => format!("{UNANSWERED}\n\n{reason}"),
-            });
-        }
-        match (taken, kept) {
-            (true, _) => why,
-            // What a kept adapter says of why it stopped may be about the turn before.
-            (false, true) => TurnFailed(UNANSWERED.to_owned()),
-            (false, false) => TurnFailed(format!("{UNANSWERED}\n\n{}", why.0)),
+    /// Why the turn, which answers the user's message, failed, in words for the user. What Claude Code said of its own
+    /// failure says more than how its adapter stopped.
+    fn reason(self) -> TurnFailed {
+        match self {
+            Self::Failed(why) | Self::Stopped { why, nameless: None } => why,
+            Self::Stopped { nameless: Some(NamelessFailure { reason, refused: true }), .. } => {
+                TurnFailed(format!("{REFUSED}\n\n{reason}"))
+            }
+            Self::Stopped { nameless: Some(NamelessFailure { reason, .. }), .. } => TurnFailed(reason),
         }
     }
 
@@ -874,12 +856,12 @@ impl Agent for ClaudeAgent {
                 return self.follow(kept, turn, None).await.map_err(Unfinished::why);
             };
             let uuid = message_uuid(turn.thread(), turn.opening());
-            let (kept, was_kept) = match self.handed.take() {
+            let kept = match self.handed.take() {
                 // Claude began a turn of its own before taking the message up, and has the message still, unless its
-                // adapter has stopped since, when no one knows whether Claude took it.
+                // adapter has stopped since.
                 Some(handed) if handed == uuid => match self.kept.take() {
-                    Some(kept) => (kept, true),
-                    None => return Err(TurnFailed(UNANSWERED.to_owned())),
+                    Some(kept) => kept,
+                    None => return Err(TurnFailed(STOPPED.to_owned())),
                 },
                 _ => {
                     let message = json!({"type": "user", "message": {"role": "user", "content": prompt},
@@ -887,7 +869,7 @@ impl Agent for ClaudeAgent {
                     self.deliver(turn, &message).await?
                 }
             };
-            self.follow(kept, turn, Some(uuid)).await.map_err(|unfinished| unfinished.reason(was_kept))
+            self.follow(kept, turn, Some(uuid)).await.map_err(Unfinished::reason)
         })
     }
 
