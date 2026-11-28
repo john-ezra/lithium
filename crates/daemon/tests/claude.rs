@@ -2532,7 +2532,7 @@ async fn a_call_that_fails_by_itself_as_the_user_interrupts_still_shows_why() {
 fn chosen(model: Option<&str>, mode: RuntimeMode, plan: bool) -> Selection {
     let model =
         model.map(|id| nullcode_protocol::Model { id: id.to_owned(), name: id.to_owned(), description: String::new() });
-    Selection { model, mode, plan }
+    Selection { model, mode, plan, ..Selection::default() }
 }
 
 /// Sends `text` to `thread` to run on what the user chose.
@@ -2542,20 +2542,35 @@ async fn exchange_on(client: &mut Client, thread: &mut Thread, selection: Select
 }
 
 /// Claude Code takes a permission mode only as its query starts, so a change of mode starts Claude again in it,
-/// resuming the session, as T3 Code does; a change of model is set on the Claude that runs, which answers it.
+/// resuming the session, as T3 Code does; a change of model, or of the effort or fast mode, is set on the Claude that
+/// runs, which answers it, and a Claude started again is started with them, and with the context window chosen.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_change_of_mode_starts_claude_again_in_it_and_a_change_of_model_is_set_on_the_claude_that_runs() {
-    let set = json!({"type": "call_result", "id": 1, "result": null}).to_string();
+async fn a_change_of_mode_starts_claude_again_in_it_and_a_change_of_model_or_its_options_is_set_on_the_claude_that_runs()
+ {
+    let set = |id: u64| json!({"type": "call_result", "id": id, "result": null}).to_string();
     let given = Arc::new(Mutex::new(Vec::new()));
     let path = SocketPath::new();
     // The first Claude would answer a third message, were it sent one.
-    let first = vec![reply("One"), vec![set], reply("Two"), reply("Unsent")];
+    let first = vec![reply("One"), vec![set(1)], vec![set(2)], reply("Two"), reply("Unsent")];
     start_daemon(&path, scripted(vec![first, vec![reply("Three")]], given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    let value = |id: &str| nullcode_protocol::OptionValue {
+        id: id.to_owned(),
+        label: id.to_owned(),
+        description: String::new(),
+        default: false,
+    };
+    let options = |chosen: &[(&str, &str)]| chosen.iter().map(|&(id, chosen)| (id.to_owned(), value(chosen))).collect();
+    let quick = Selection {
+        options: options(&[("effort", "high"), ("fastMode", "on")]),
+        ..chosen(Some("sonnet"), RuntimeMode::FullAccess, false)
+    };
+    let wide = options(&[("effort", "high"), ("fastMode", "on"), ("contextWindow", "1m")]);
+    let asking = Selection { options: wide, ..chosen(Some("sonnet"), RuntimeMode::ApprovalRequired, false) };
 
     exchange_on(&mut client, &mut thread, chosen(None, RuntimeMode::FullAccess, false), "First").await;
-    exchange_on(&mut client, &mut thread, chosen(Some("sonnet"), RuntimeMode::FullAccess, false), "Second").await;
-    exchange_on(&mut client, &mut thread, chosen(Some("sonnet"), RuntimeMode::ApprovalRequired, false), "Third").await;
+    exchange_on(&mut client, &mut thread, quick, "Second").await;
+    exchange_on(&mut client, &mut thread, asking, "Third").await;
 
     let replies: Vec<_> = conversation(&thread).into_iter().filter(|(kind, ..)| *kind == AssistantText).collect();
     assert_eq!(
@@ -2574,8 +2589,11 @@ async fn a_change_of_mode_starts_claude_again_in_it_and_a_change_of_model_is_set
         |text: &str| launches.iter().find(|launch| launch.iter().any(|line| line["message"] == user(text)["message"]));
     let first = given_to("Second").expect("the second message did not reach the Claude that ran");
     assert!(first.iter().any(|line| line["type"] == "set_model" && line["model"] == "sonnet"), "{first:#?}");
+    let flags = json!({"effortLevel": "high", "fastMode": true});
+    assert!(first.iter().any(|line| line["type"] == "apply_flag_settings" && line["settings"] == flags), "{first:#?}");
     let again = given_to("Third").expect("the third message reached no Claude");
-    assert_eq!((&again[0]["permissionMode"], &again[0]["model"]), (&json!("default"), &json!("sonnet")));
+    assert_eq!((&again[0]["permissionMode"], &again[0]["model"]), (&json!("default"), &json!("sonnet[1m]")));
+    assert_eq!((&again[0]["effort"], &again[0]["settings"]), (&json!("high"), &json!({"fastMode": true})));
 }
 
 /// A model Claude Code will not change to fails the turn before its message is sent, on the Claude that runs, which
@@ -2729,6 +2747,6 @@ async fn the_models_offered_are_claudes_own_but_its_default_and_are_asked_for_on
     }
 
     let sonnet = nullcode_protocol::Model { id: "sonnet".into(), name: "Sonnet".into(), description: "Fast".into() };
-    let models = nullcode_protocol::ModelList::Listed { models: vec![sonnet] };
+    let models = nullcode_protocol::ModelList::Listed { models: vec![sonnet], options: Default::default() };
     assert_eq!(lists, [models.clone(), models]);
 }

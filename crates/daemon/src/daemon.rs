@@ -4,13 +4,14 @@ use crate::files;
 use crate::git::{Git, Made};
 use crate::head::Heads;
 use crate::machines::Machines;
+use crate::remembered::Remembering;
 use crate::store::{Origin, Store, StoredThread, Worktree};
 use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
 use crate::tools::Tools;
 use nullcode_protocol::{
-    CommandList, ContentHash, DelegatedFrom, Diff, FileEntry, ItemId, Model, ModelList, NewWorktree, Removable, SendId,
-    Task, TerminalId, TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
+    CommandList, ContentHash, DelegatedFrom, Diff, FileEntry, ItemId, Model, ModelList, ModelOption, NewWorktree,
+    Remembered, Removable, Selection, SendId, Task, TerminalId, TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -102,10 +103,14 @@ pub(crate) struct Daemon {
     list: Listing,
     /// The account each agent's threads run under, by the agent's name, once a thread of it has started.
     accounts: Accounts,
-    /// The models each agent offers, by the agent's name, once its provider has listed them: one list for the agent,
-    /// held while the daemon runs.
-    models: Arc<Mutex<HashMap<String, Vec<Model>>>>,
+    /// The models each agent offers, by the agent's name, once its provider has listed them, with the options offered
+    /// beside each: one list for the agent, held while the daemon runs.
+    models: Arc<Mutex<HashMap<String, Listed>>>,
+    remembering: Remembering,
 }
+
+/// The models an agent's provider listed, with the options it offers beside each, by the model's id.
+type Listed = (Vec<Model>, BTreeMap<String, Vec<ModelOption>>);
 
 /// Why no models are listed for an agent that takes no choice of what it runs on.
 const NOT_CHOSEN: &str = "Null Code cannot change the model or the permission mode of this agent yet.";
@@ -238,6 +243,7 @@ impl Daemon {
         Ok(Self {
             agents,
             machines: Arc::new(Machines::new(store.machines().to_owned())),
+            remembering: Remembering::open(store.remembered().to_owned()),
             store,
             git,
             terminals,
@@ -461,12 +467,12 @@ impl Daemon {
         let models = Arc::clone(&self.models);
         async move {
             let Some(lister) = lister else { return ModelList::Unavailable { reason: NOT_CHOSEN.to_owned() } };
-            if let Some(models) = held {
-                return ModelList::Listed { models };
+            if let Some((models, options)) = held {
+                return ModelList::Listed { models, options };
             }
             let listed = lister().await;
-            if let ModelList::Listed { models: listed } = &listed {
-                models.lock().expect("the models are consistent").insert(agent, listed.clone());
+            if let ModelList::Listed { models: listed, options } = &listed {
+                models.lock().expect("the models are consistent").insert(agent, (listed.clone(), options.clone()));
             }
             listed
         }
@@ -609,7 +615,21 @@ impl Daemon {
 
     /// The models the agent named `agent` offers, if its provider has listed them while the daemon runs.
     pub(crate) fn held_models(&self, agent: &str) -> Option<Vec<Model>> {
-        self.models.lock().expect("the models are consistent").get(agent).cloned()
+        self.models.lock().expect("the models are consistent").get(agent).map(|(models, _)| models.clone())
+    }
+
+    /// What the daemon remembers of the user's choices on each agent, by the agent's name.
+    pub(crate) fn remembered(&self) -> BTreeMap<String, Remembered> {
+        self.remembering.all()
+    }
+
+    /// Takes `selection` as what the user last sent on the agent named `agent`, which new threads of the agent start
+    /// on, and tells the list if that changes what is remembered.
+    pub(crate) fn remember(&self, agent: &str, selection: &Selection) {
+        if let Some(remembered) = self.remembering.take(agent, selection) {
+            // Fails only where no one follows the list.
+            let _ = self.list.send(ListChange::Remembered(agent.to_owned(), remembered));
+        }
     }
 
     /// The model the agent named `agent` names `id`, as its provider listed it, or by its id alone.

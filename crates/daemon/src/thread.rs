@@ -3,8 +3,8 @@ use crate::agent::{self, Agent, EndedFuture, Ending, FromUser, Opening, Start, T
 use crate::delegation;
 use crate::store::{Journal, Store, StoredThread, Unrecorded};
 use nullcode_protocol::{
-    Answer, Attachment, DelegatedFrom, Head, Item, ItemId, ItemKind, ItemState, Limits, Question, Reply, Selection,
-    SendId, Settings, Takes, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary,
+    Answer, Attachment, DelegatedFrom, Head, Item, ItemId, ItemKind, ItemState, Limits, Question, Remembered, Reply,
+    Selection, SendId, Settings, Takes, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary,
     WaitingMessage,
 };
 use std::io;
@@ -29,6 +29,8 @@ pub(crate) enum ListChange {
     Listed(ThreadSummary),
     /// A thread deleted, which nothing more comes of.
     Unlisted(ThreadId),
+    /// What is now remembered of the user's choices on the agent of this name.
+    Remembered(String, Remembered),
 }
 
 /// How long an interrupted agent has to stop before the daemon ends its turn without it.

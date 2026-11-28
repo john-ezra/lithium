@@ -115,7 +115,9 @@ fn agents(path: &SocketPath, piece: Duration) -> (Agents, Claude) {
     let bridge = Bridge::new(agents.tools(), BRIDGE.into(), path.0.clone()).unwrap();
     let claude = Claude::spawning(stand_in(STAND_IN, path), [path_variable()], None).offering(bridge);
     let registered = claude.clone();
-    let listed: nullcoded::Lister = Arc::new(|| Box::pin(std::future::ready(ModelList::Listed { models: Vec::new() })));
+    let listed: nullcoded::Lister = Arc::new(|| {
+        Box::pin(std::future::ready(ModelList::Listed { models: Vec::new(), options: Default::default() }))
+    });
     let agents = agents
         .register_choosing("claude", move |folder, kept| Box::new(registered.agent(folder, kept)), listed)
         .register("test", move |_, _| Box::new(TestAgent::new(piece)));
@@ -564,7 +566,8 @@ async fn a_child_asked_for_in_a_broader_mode_than_its_parents_is_refused() {
     let path = SocketPath::new();
     let _claude = start_daemon(&path);
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
-    let supervised = Selection { model: None, mode: RuntimeMode::ApprovalRequired, plan: false };
+    let supervised =
+        Selection { model: None, mode: RuntimeMode::ApprovalRequired, plan: false, ..Selection::default() };
     send_on(&mut client, &thread, HOLD, Some(supervised)).await;
     let mut bridge = Bridged::start(&server(&path).await);
     bridge.initialize().await;
