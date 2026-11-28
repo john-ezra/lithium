@@ -51,7 +51,7 @@ const MOST_UNTRACKED: usize = 1000;
 /// length are well within.
 const UNTRACKED_LISTED: usize = 256 * 1024;
 
-/// The longest reading a diff may take: twice what any one read of where a folder stands may, for a read that runs
+/// The longest reading a diff may take, from when it has a place to run Git: twice what any one read of where a folder stands may, for a read that runs
 /// `git` six times and reads files besides.
 pub(super) const DIFF_LIMIT: Duration = Duration::from_secs(10);
 
@@ -83,23 +83,15 @@ impl Git {
     /// files Git does not track and does not ignore. The error says, for the user, why that cannot be told, in Git's
     /// own words where Git refused.
     pub(crate) async fn diff(&self, folder: &Path, started_at: Option<&str>) -> Result<Diff, String> {
-        let limit = self.diff_limit;
-        let deadline = Deadline::after(limit);
-        let (since, tracked, listed) = {
-            // Held only while a `git` runs, as reads of where a folder stands wait for the same places; and waited for
-            // only within the diff's limit.
-            let Ok(running) = tokio::time::timeout_at(deadline.at, self.reading.acquire()).await else {
-                return Err(format!(
-                    "the daemon was busy running Git for other reads for all of the {} seconds a diff is given, so it \
-                     did not begin this one",
-                    limit.as_secs()
-                ));
-            };
-            let _running = running.expect("the reads are never closed");
+        let (since, tracked, listed, deadline) = {
+            // Held only while a `git` runs, as reads of where a folder stands wait for the same places; and the diff's
+            // time counts from when it has one.
+            let _running = self.reading.acquire().await.expect("the reads are never closed");
+            let deadline = Deadline::after(self.diff_limit);
             let reader = Reader::new(self, folder, deadline).await?;
             let (commit, since) = reader.since(started_at).await?;
             let tracked = reader.tracked(&commit).await?;
-            (since, tracked, reader.untracked().await?)
+            (since, tracked, reader.untracked().await?, deadline)
         };
         let (files, every_file) = tracked_files(&tracked.stdout, tracked.cut);
         let Listed { top, paths, more } = listed;
@@ -706,81 +698,10 @@ fn read_at(top: &Path, path: &[u8], allowance: &mut Allowance) -> io::Result<Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::READS_AT_ONCE;
-    use crate::git::tests::{HUNG, git as run_git};
-    use crate::store::tests::TestDirectory;
-
-    /// A `git` for a test of what a diff tells rather than of its limit, which no slow machine reaches.
-    fn patient() -> Git {
-        Git::with_settings("/dev/null").with_limit(HUNG)
-    }
-
-    /// A reader of the repository `folder` is in, given as long as `git` gives a diff.
-    async fn reader<'a>(git: &'a Git, folder: &Path) -> Result<Reader<'a>, String> {
-        Reader::new(git, folder, Deadline::after(git.diff_limit)).await
-    }
 
     /// `named`, the files of a diff as they are read, as they are shown, with whether they were cut.
     fn shown((named, cut): (Vec<Named>, bool)) -> (Vec<FileDiff>, bool) {
         (named.into_iter().map(|named| named.file).collect(), cut)
-    }
-
-    /// A repository at `top`, whose one commit holds `README.md`.
-    fn repository(top: &Path) {
-        std::fs::create_dir_all(top).unwrap();
-        run_git(top, &["init", "--quiet", "--initial-branch=main"]);
-        std::fs::write(top.join("README.md"), "A project\n").unwrap();
-        run_git(top, &["add", "."]);
-        run_git(
-            top,
-            &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--quiet", "-m", "First"],
-        );
-    }
-
-    /// A diff whose time has run out before its next `git` begins, as between two of them or as it is given a place to
-    /// run one only once its time is up, says so, and never that the daemon ended a `git` it did not start.
-    #[tokio::test]
-    async fn a_diff_whose_time_ran_out_before_a_git_began_says_so() {
-        let directory = TestDirectory::new();
-        let top = holding(&directory, 0);
-        let git = patient();
-        let mut reader = reader(&git, &top).await.unwrap();
-
-        reader.deadline = Deadline { at: Instant::now(), limit: DIFF_LIMIT };
-        let since = reader.since(None).await;
-
-        let said = "the 10 seconds a diff is given ran out before the daemon could run Git for it";
-        assert_eq!(since.err().as_deref(), Some(said));
-    }
-
-    /// A diff that waits for a place to run Git waits only within its limit, and is refused at it, saying the daemon
-    /// was busy running Git for other reads, not that it ended Git, which it never started.
-    #[tokio::test]
-    async fn a_diff_with_no_place_to_run_git_by_its_limit_is_refused_saying_why() {
-        let directory = TestDirectory::new();
-        repository(&directory.0);
-        let git = Git::with_settings("/dev/null").with_limit(Duration::from_secs(2));
-        let _all = std::sync::Arc::clone(&git.reading).acquire_many_owned(READS_AT_ONCE as u32).await.unwrap();
-
-        let diff = tokio::time::timeout(Duration::from_secs(5), git.diff(&directory.0, None));
-        let refused = diff.await.expect("the diff waited past its limit");
-
-        let said = "the daemon was busy running Git for other reads for all of the 2 seconds a diff is given, so it did \
-                    not begin this one";
-        assert_eq!(refused.err().as_deref(), Some(said));
-    }
-
-    /// A repository in a folder of the test's own whose one commit holds `README.md` and `files` more files, and the
-    /// folder, which is the repository's top.
-    fn holding(directory: &TestDirectory, files: usize) -> PathBuf {
-        std::fs::create_dir_all(&directory.0).unwrap();
-        let top = std::fs::canonicalize(&directory.0).unwrap().join("project");
-        std::fs::create_dir_all(top.join("many")).unwrap();
-        for file in 0..files {
-            std::fs::write(top.join(format!("many/{file}")), format!("{file}\n")).unwrap();
-        }
-        repository(&top);
-        top
     }
 
     /// What Git printed for a file that became a link, whose patch it writes in two, and another file changed.
