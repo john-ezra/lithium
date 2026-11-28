@@ -10,6 +10,9 @@
 //!                        each made a folder's own name
 //! machines/              this machine's key and its pairings with others, which the daemon's pairing keeps
 //! projects.json          the projects, the folders the user added, which the daemon's projects keep
+//! accounts.json          the user's accounts with the providers, with the values of their variables and their API
+//!                        keys, which the daemon's accounts keep
+//! accounts/<id>/         an account's own folder, for a provider's program that keeps a sign-in of its own there
 //! remembered             what the user last sent on each agent, and the agent last sent on, which new threads start
 //!                        on, as JSON, replaced whole
 //! defaults.json          the permission mode new threads start in, replaced whole
@@ -63,6 +66,8 @@ struct Inner {
     worktrees: PathBuf,
     machines: PathBuf,
     projects: PathBuf,
+    accounts: PathBuf,
+    profiles: PathBuf,
     remembered: PathBuf,
     linear: PathBuf,
     defaults: PathBuf,
@@ -252,12 +257,14 @@ impl Store {
         let worktrees = private_directory(directory, "worktrees")?;
         let machines = private_directory(directory, "machines")?;
         let projects = directory.join("projects.json");
+        let (accounts, profiles) = (directory.join("accounts.json"), directory.join("accounts"));
         let (last_thread, remembered) = (directory.join("last-thread"), directory.join("remembered"));
         let linear = directory.join("linear.json");
         let defaults = directory.join("defaults.json");
         let schedules = directory.join("schedules.json");
         // What a daemon that died as it wrote any of them left.
         let _ = std::fs::remove_file(incoming(&projects));
+        let _ = std::fs::remove_file(incoming(&accounts));
         let _ = std::fs::remove_file(incoming(&schedules));
         let _ = std::fs::remove_file(incoming(&last_thread));
         let _ = std::fs::remove_file(incoming(&remembered));
@@ -272,6 +279,8 @@ impl Store {
             worktrees,
             machines,
             projects,
+            accounts,
+            profiles,
             remembered,
             linear,
             defaults,
@@ -333,6 +342,16 @@ impl Store {
     /// Where the daemon keeps its projects.
     pub(crate) fn projects(&self) -> &Path {
         &self.0.projects
+    }
+
+    /// Where the daemon keeps the user's accounts with the providers.
+    pub(crate) fn accounts(&self) -> &Path {
+        &self.0.accounts
+    }
+
+    /// Where the daemon keeps each account's own folder, by the account's id.
+    pub(crate) fn profiles(&self) -> &Path {
+        &self.0.profiles
     }
 
     /// Where the daemon keeps what it remembers of the user's choices for new threads.

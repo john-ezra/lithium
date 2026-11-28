@@ -42,6 +42,8 @@ pub(crate) enum ListChange {
     Commands(String, String, CommandList),
     /// What new threads start on where their project says nothing.
     NewThreads(RuntimeMode, Option<String>),
+    /// An account added, changed, or removed, or whose limits its provider told of.
+    Accounts,
 }
 
 /// How long an interrupted agent has to stop before the daemon ends its turn without it.

@@ -119,6 +119,8 @@ pub struct Chooser {
     models: BTreeMap<String, ModelList>,
     /// What the daemon remembers of the user's choices on each agent, for the options last chosen with each model.
     remembered: BTreeMap<String, Remembered>,
+    /// The name of each agent's account, by the agent's name, which heads its models.
+    names: BTreeMap<String, String>,
     cursor: Choice,
     /// The first of the chooser's lines shown.
     top: usize,
@@ -147,6 +149,7 @@ impl Chooser {
             project: None,
             models: BTreeMap::new(),
             remembered: BTreeMap::new(),
+            names: BTreeMap::new(),
             cursor: Choice::Mode(RuntimeMode::default()),
             top: 0,
             theme,
@@ -154,9 +157,15 @@ impl Chooser {
     }
 
     /// Shows the chooser on `choosing`, with the models yet to be listed, and what the daemon remembers of the user's
-    /// choices on each agent as `remembered`.
-    pub fn show(&mut self, app: &App, choosing: Choosing, remembered: BTreeMap<String, Remembered>) {
-        (self.top, self.models, self.remembered) = (0, BTreeMap::new(), remembered);
+    /// choices on each agent as `remembered`, and the name of each agent's account as `names`.
+    pub fn show(
+        &mut self,
+        app: &App,
+        choosing: Choosing,
+        remembered: BTreeMap<String, Remembered>,
+        names: BTreeMap<String, String>,
+    ) {
+        (self.top, self.models, self.remembered, self.names) = (0, BTreeMap::new(), remembered, names);
         match choosing {
             Choosing::Thread { agents, agent, selection, reported } => {
                 self.cursor = Choice::Mode(selection.mode);
@@ -302,7 +311,8 @@ impl Chooser {
                 Some(ModelList::Listed { models, .. }) => models.is_empty().then(|| "The agent lists none.".to_owned()),
             };
             if several {
-                lines.push(Line::Heading(format!("  {}", one_line(app, agent))));
+                let name = self.names.get(agent).unwrap_or(agent);
+                lines.push(Line::Heading(format!("  {}", one_line(app, name))));
             }
             lines.extend(said.iter().flat_map(|said| wrapped(app, said, inside)).map(Line::Said));
             let models = self.listed_models(agent).iter();
@@ -491,7 +501,14 @@ mod tests {
         let agents: Vec<String> = agents.iter().map(|agent| (*agent).to_owned()).collect();
         let projects = vec![Project { defaults, ..project(folder) }];
         let (remembered, threads) = (BTreeMap::new(), Vec::new());
-        DaemonMessage::List { agents: agents.clone(), choosing: agents, remembered, projects, threads }
+        DaemonMessage::List {
+            agents: agents.clone(),
+            choosing: agents,
+            accounts: Vec::new(),
+            remembered,
+            projects,
+            threads,
+        }
     }
 
     /// The agent each new thread was asked to start on, and what each message sent was to run on, in order.
@@ -571,6 +588,7 @@ mod tests {
                 remembered: Default::default(),
                 agents: agents.clone(),
                 choosing: agents,
+                accounts: Vec::new(),
                 threads: Vec::new(),
             })
             .unwrap();
@@ -603,6 +621,7 @@ mod tests {
             .send(DaemonMessage::List {
                 agents: agents.clone(),
                 choosing: agents,
+                accounts: Vec::new(),
                 remembered,
                 projects: Vec::new(),
                 threads,
