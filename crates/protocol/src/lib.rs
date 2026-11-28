@@ -353,6 +353,11 @@ pub enum ClientMessage {
     /// thread does. The daemon answers with [`DaemonMessage::Organized`] once the thread's file holds the change, or
     /// with [`DaemonMessage::Refused`], saying why not, when nothing changes.
     Organize { thread: ThreadId, change: Organize },
+    /// Has `writer` write, from now on, the text Null Code has written for the user, as T3 Code's setting of its text
+    /// generation model chooses who writes it. The daemon keeps it on its machine and tells each connection that
+    /// follows the list with a [`DaemonMessage::Writer`]. One whose agent is not among those that write changes
+    /// nothing.
+    SetWriter { writer: Writer },
 }
 
 /// A change to how a thread is kept, as T3 Code's menu of a thread offers it, which [`Thread::place`] and
@@ -461,6 +466,12 @@ pub enum DaemonMessage {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         remembered: BTreeMap<String, Remembered>,
         threads: Vec<ThreadSummary>,
+    },
+    /// Who writes the text Null Code has written for the user, and the agents that can, by name, for a connection
+    /// that follows the list: after the [`DaemonMessage::List`] that answers it, and again whenever it changes.
+    Writer {
+        writer: Writer,
+        writers: Vec<String>,
     },
     /// What the daemon now remembers of the user's choices on the agent named `agent`, which replaces what the client
     /// was told of it before, for a connection that follows the list.

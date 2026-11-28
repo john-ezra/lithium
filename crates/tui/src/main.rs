@@ -22,6 +22,7 @@ mod terminal;
 #[cfg(test)]
 mod testing;
 mod worktree;
+mod writer;
 
 use drafts::Drafts;
 use link::Link;

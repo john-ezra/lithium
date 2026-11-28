@@ -6,7 +6,7 @@ use crate::git_actions::Acting;
 use crate::head::Heads;
 use crate::machines::Machines;
 use crate::projects::{Projects, home_of, no_such_project};
-use crate::remembered::Remembering;
+use crate::remembered::{Remembering, Writing};
 use crate::store::{Origin, Store, StoredThread, Worktree};
 use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
@@ -123,6 +123,7 @@ pub(crate) struct Daemon {
     /// beside each: one list for the agent, held while the daemon runs.
     models: Arc<Mutex<HashMap<String, Listed>>>,
     remembering: Remembering,
+    writing: Writing,
 }
 
 /// The models an agent's provider listed, with the options it offers beside each, by the model's id.
@@ -268,6 +269,7 @@ impl Daemon {
             agents,
             machines: Arc::new(Machines::new(store.machines().to_owned())),
             remembering: Remembering::open(store.remembered().to_owned()),
+            writing: Writing::open(store.writer().to_owned()),
             store,
             git,
             terminals,
@@ -562,6 +564,25 @@ impl Daemon {
         &self.git
     }
 
+    /// Who writes the text Null Code has written for the user, as the user chose.
+    pub(crate) fn writing(&self) -> nullcode_protocol::Writer {
+        self.writing.get()
+    }
+
+    /// The names of the agents that can write it.
+    pub(crate) fn writers(&self) -> Vec<String> {
+        self.agents.writers.keys().cloned().collect()
+    }
+
+    /// Has `writer` write from now on, if its agent is among those that can, and tells the list if that changes who
+    /// does.
+    pub(crate) fn set_writer(&self, writer: nullcode_protocol::Writer) {
+        if self.agents.writers.contains_key(&writer.agent) && self.writing.set(writer.clone()) {
+            // Fails only where no one follows the list.
+            let _ = self.list.send(ListChange::Writer(writer));
+        }
+    }
+
     /// What a Git action of the thread `id` is carried out with, if there is such a thread.
     pub(crate) fn acting(&self, id: ThreadId) -> Option<Acting> {
         let threads = self.lock();
@@ -576,7 +597,7 @@ impl Daemon {
 
     /// Who writes the text Null Code has written for the user, as the user chose.
     pub(crate) fn writer(&self) -> Writer {
-        let chosen = nullcode_protocol::Writer::default();
+        let chosen = self.writing.get();
         let write = self.agents.writers.get(&chosen.agent).cloned();
         let (lister, models) = (self.agents.listers.get(&chosen.agent).cloned(), Arc::clone(&self.models));
         let agent = chosen.agent.clone();

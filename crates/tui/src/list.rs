@@ -64,6 +64,8 @@ pub enum Chosen {
         thread: ThreadId,
         change: Organize,
     },
+    /// The writer, to choose who writes the text Null Code has written for the user.
+    Writer,
 }
 
 /// A row the cursor may be on: a project's, or a thread's.
@@ -245,10 +247,11 @@ const PROJECT_KEYS: &[&str] = &[
     "r rename",
     "d remove",
     "v archived",
+    "w writer",
     "↑↓ choose",
     "ctrl+c quit",
 ];
-const NO_PROJECT_KEYS: &[&str] = &["a add project", "esc back", "ctrl+c quit"];
+const NO_PROJECT_KEYS: &[&str] = &["a add project", "esc back", "w writer", "ctrl+c quit"];
 const SHUT_KEYS: &[&str] =
     &["enter show settled", "esc back", "a add project", "v archived", "↑↓ choose", "ctrl+c quit"];
 const OPEN_KEYS: &[&str] =
@@ -673,6 +676,9 @@ impl List {
         if key.matches("a") {
             self.ask(Asking::Folder, ADD_FROM);
             return None;
+        }
+        if key.matches("w") {
+            return Some(Chosen::Writer);
         }
         if key.matches("v") {
             self.archive = true;
@@ -1143,7 +1149,7 @@ impl List {
                 let settle = if place.settled.is_some() { "s un-settle" } else { "s settle" };
                 let archive = thread.is_some_and(|thread| !runs(thread.state)).then_some("e archive");
                 let keys = ["enter open", "n new thread", "esc back", "d delete", "r rename", pin, settle];
-                let rest = ["a add project", "v archived", "↑↓ choose", "ctrl+c quit"];
+                let rest = ["a add project", "v archived", "w writer", "↑↓ choose", "ctrl+c quit"];
                 keys.into_iter().chain(archive).chain(rest).collect()
             }
         };

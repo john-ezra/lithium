@@ -140,6 +140,13 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                             }
                         };
                         writer.send(&answer).await?;
+                        if listing {
+                            writer.send(&DaemonMessage::Writer { writer: daemon.writing(), writers: daemon.writers() }).await?;
+                        }
+                        continue;
+                    }
+                    ClientMessage::SetWriter { writer: chosen } => {
+                        daemon.set_writer(chosen);
                         continue;
                     }
                     // A client may name a thread another has just deleted, which it has yet to be told of.
@@ -743,11 +750,16 @@ async fn follow_list(
             Ok(ListChange::Project(project)) => DaemonMessage::ProjectListed { project },
             Ok(ListChange::ProjectGone(project)) => DaemonMessage::ProjectUnlisted { project },
             Ok(ListChange::Remembered(agent, remembered)) => DaemonMessage::Remembered { agent, remembered },
+            Ok(ListChange::Writer(writer)) => DaemonMessage::Writer { writer, writers: daemon.writers() },
             Err(RecvError::Lagged(_)) => {
                 let (threads, projects);
                 (threads, changes, projects) = daemon.list();
                 let (agents, choosing, remembered) = (daemon.agents(), daemon.choosing(), daemon.remembered());
-                DaemonMessage::List { agents, choosing, remembered, projects, threads }
+                let list = DaemonMessage::List { agents, choosing, remembered, projects, threads };
+                if outbox.send(list).await.is_err() {
+                    return None;
+                }
+                DaemonMessage::Writer { writer: daemon.writing(), writers: daemon.writers() }
             }
             Err(RecvError::Closed) => return None,
         };

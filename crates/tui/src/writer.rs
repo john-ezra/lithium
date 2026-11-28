@@ -1,0 +1,264 @@
+//! The writer, which w in the list shows in its place: who writes the text Null Code has written for the user, a new
+//! thread's title, a new worktree's branch's name, a commit's message, and a pull request's title and description, as
+//! T3 Code's one setting of its text generation model offers it: the providers that can write, the models the one
+//! chosen lists, and the options its provider offers beside the model chosen. Each choice goes to the daemon as it is
+//! made, as T3 Code saves a setting as it changes.
+
+use crate::chooser::{Drawn, draw_choices};
+use crate::fit::{cut_end, fitted, one_line, shown_reason, wrapped};
+use nullcode_protocol::{Model, ModelList, OptionValue, Options, Writer};
+use opentui::input::KeyEvent;
+use opentui::native::WrapMode;
+use opentui::prelude::*;
+use std::collections::HashMap;
+
+/// What the user did in the writer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Wrote {
+    Back,
+    /// Chose this to write from now on.
+    Chose(Writer),
+}
+
+/// One of the writer's choices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Choice {
+    Agent(String),
+    Model(Model),
+    /// A value of the option of this id.
+    Value(String, OptionValue),
+}
+
+/// The keys that work in the writer, the most important first.
+const KEYS: &[&str] = &["enter choose", "esc back", "↑↓ move", "ctrl+c quit"];
+
+pub struct WriterPage {
+    pub view: View,
+    title: Text,
+    rows: View,
+    keys: Text,
+    /// Who writes, and the agents that can, once the daemon has said.
+    writer: Option<Writer>,
+    writers: Vec<String>,
+    /// The models each agent lists, by its name, once the daemon has said.
+    models: HashMap<String, ModelList>,
+    cursor: Option<Choice>,
+    /// The first of the writer's lines shown.
+    top: usize,
+    theme: Theme,
+}
+
+/// The provider of the agent `agent`, as T3 Code names it.
+fn provider(agent: &str) -> &str {
+    match agent {
+        "claude" => "Claude",
+        "codex" => "Codex",
+        "antigravity" => "Antigravity",
+        other => other,
+    }
+}
+
+/// Who writes once the provider of `agent` is chosen, as T3 Code has each write by default: Codex on its text
+/// generation model at low effort, Claude on Haiku, and Antigravity on the model its sessions run unless told.
+fn provider_default(agent: &str) -> Writer {
+    let model =
+        |id: &str, name: &str| Some(Model { id: id.to_owned(), name: name.to_owned(), description: String::new() });
+    match agent {
+        "codex" => Writer::default(),
+        "claude" => Writer {
+            agent: agent.to_owned(),
+            model: model("claude-haiku-5-5", "Claude Haiku 5.5"),
+            options: Options::new(),
+        },
+        _ => Writer { agent: agent.to_owned(), model: None, options: Options::new() },
+    }
+}
+
+impl WriterPage {
+    /// A writer, hidden.
+    pub fn new(app: &App) -> Self {
+        let theme = app.theme();
+        let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
+        let bar = View::new(app).row().padding_x(1).bg(theme.highlight_bg).child(&title);
+        let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
+        let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+        let view = View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&keys);
+        view.visible(false);
+        let (writer, writers, models, cursor, top) = (None, Vec::new(), HashMap::new(), None, 0);
+        Self { view, title, rows, keys, writer, writers, models, cursor, top, theme }
+    }
+
+    /// The agent that writes, once the daemon has said.
+    pub fn agent(&self) -> Option<String> {
+        self.writer.as_ref().map(|writer| writer.agent.clone())
+    }
+
+    /// Shows the writer, its cursor on the provider that writes.
+    pub fn show(&mut self, app: &App) {
+        (self.cursor, self.top) = (self.writer.as_ref().map(|writer| Choice::Agent(writer.agent.clone())), 0);
+        self.view.visible(true);
+        self.draw(app);
+    }
+
+    pub fn hide(&mut self) {
+        self.view.visible(false);
+    }
+
+    /// Takes it that `writer` writes, and that `writers` can.
+    pub fn told(&mut self, writer: Writer, writers: Vec<String>) {
+        (self.writer, self.writers) = (Some(writer), writers);
+    }
+
+    /// Takes `models` as what the agent `agent` lists.
+    pub fn listed(&mut self, agent: &str, models: ModelList) {
+        self.models.insert(agent.to_owned(), models);
+    }
+
+    /// Acts on `key`, and says what the user did by it, if anything.
+    pub fn key(&mut self, app: &App, key: &KeyEvent) -> Option<Wrote> {
+        if key.matches("escape") {
+            return Some(Wrote::Back);
+        }
+        let choices = self.choices();
+        let at = choices.iter().position(|choice| Some(choice) == self.cursor.as_ref()).unwrap_or(0);
+        let by: isize = match () {
+            () if key.matches("up") => -1,
+            () if key.matches("down") => 1,
+            () if key.matches("enter") => {
+                let taken = self.cursor.as_ref().and_then(|choice| self.taking(choice))?;
+                self.writer = Some(taken.clone());
+                self.draw(app);
+                return Some(Wrote::Chose(taken));
+            }
+            () => return None,
+        };
+        if !choices.is_empty() {
+            self.cursor = Some(choices[at.saturating_add_signed(by).min(choices.len() - 1)].clone());
+        }
+        self.draw(app);
+        None
+    }
+
+    /// Who writes once `choice` is taken, if anything changes.
+    fn taking(&self, choice: &Choice) -> Option<Writer> {
+        let mut writer = self.writer.clone()?;
+        match choice {
+            Choice::Agent(agent) if *agent == writer.agent => return None,
+            Choice::Agent(agent) => writer = provider_default(agent),
+            Choice::Model(model) if writer.model.as_ref().is_some_and(|chosen| chosen.id == model.id) => return None,
+            Choice::Model(model) => (writer.model, writer.options) = (Some(model.clone()), Options::new()),
+            Choice::Value(option, value) => {
+                writer.options.insert(option.clone(), value.clone());
+            }
+        }
+        Some(writer)
+    }
+
+    /// The models the agent that writes lists, and the options of the model chosen, as listed with it.
+    fn listing(&self) -> (&[Model], &[nullcode_protocol::ModelOption]) {
+        let Some(writer) = &self.writer else { return (&[], &[]) };
+        match self.models.get(&writer.agent) {
+            Some(ModelList::Listed { models, options }) => {
+                let chosen = writer.model.as_ref().and_then(|model| options.get(&model.id));
+                (models, chosen.map_or(&[], Vec::as_slice))
+            }
+            _ => (&[], &[]),
+        }
+    }
+
+    /// The choices, in the order of the writer's lines.
+    fn choices(&self) -> Vec<Choice> {
+        let (models, options) = self.listing();
+        let agents = self.writers.iter().cloned().map(Choice::Agent);
+        let models = models.iter().cloned().map(Choice::Model);
+        let values = options
+            .iter()
+            .flat_map(|option| option.values.iter().map(move |value| Choice::Value(option.id.clone(), value.clone())));
+        agents.chain(models).chain(values).collect()
+    }
+
+    /// Draws the writer as it stands, from the line that keeps the cursor in view.
+    pub fn draw(&mut self, app: &App) {
+        let (width, height) = app.size();
+        let inside = usize::from(width).saturating_sub(2);
+        self.title.set_text(cut_end(app, "Text generation model", inside));
+        self.keys.set_text(fitted(app, KEYS, usize::from(width)));
+        let Some(writer) = &self.writer else {
+            self.rows.clear();
+            let said = Text::new(app, "Asking the daemon who writes.").fg(self.theme.muted).wrap(WrapMode::None);
+            self.rows.add(&View::new(app).padding_x(1).child(&said));
+            return;
+        };
+        let choice = |choice: Choice, name: String, description: String, chosen: bool| Drawn::Choice {
+            on_cursor: Some(&choice) == self.cursor.as_ref(),
+            name,
+            description,
+            chosen,
+        };
+        let mut lines = vec![Drawn::Heading("Provider".to_owned())];
+        for agent in &self.writers {
+            let chosen = *agent == writer.agent;
+            lines.push(choice(Choice::Agent(agent.clone()), provider(agent).to_owned(), String::new(), chosen));
+        }
+        lines.push(Drawn::Heading("Model".to_owned()));
+        let said = match self.models.get(&writer.agent) {
+            None => Some("Asking the provider which models it offers.".to_owned()),
+            Some(ModelList::Unavailable { reason }) => Some(shown_reason(app, reason)),
+            Some(ModelList::Listed { models, .. }) => models.is_empty().then(|| "The provider lists none.".to_owned()),
+        };
+        lines.extend(said.iter().flat_map(|said| wrapped(app, said, inside)).map(Drawn::Said));
+        let (models, options) = self.listing();
+        for model in models {
+            let chosen = writer.model.as_ref().is_some_and(|chosen| chosen.id == model.id);
+            let (name, description) = (one_line(app, &model.name), one_line(app, &model.description));
+            lines.push(choice(Choice::Model(model.clone()), name, description, chosen));
+        }
+        for option in options {
+            lines.push(Drawn::Heading(one_line(app, &option.label)));
+            for value in &option.values {
+                // An option with no value chosen holds its default.
+                let chosen = writer.options.get(&option.id).map_or(value.default, |chosen| chosen.id == value.id);
+                let (name, description) = (one_line(app, &value.label), one_line(app, &value.description));
+                lines.push(choice(Choice::Value(option.id.clone(), value.clone()), name, description, chosen));
+            }
+        }
+        let room = usize::from(height).saturating_sub(2);
+        self.top = draw_choices(app, &self.rows, &lines, self.top, room, inside, &self.theme);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::*;
+    use nullcode_protocol::{ClientMessage, DaemonMessage};
+
+    /// Choosing another provider in the writer has it write at once on what T3 Code has it write on by default, and
+    /// asks which models it offers.
+    #[test]
+    fn choosing_another_provider_has_it_write_on_its_default_at_once() {
+        let (app, sent) = showing(100, 24, earlier());
+        let writers = vec!["antigravity".to_owned(), "claude".to_owned(), "codex".to_owned()];
+        app.proxy().send(DaemonMessage::Writer { writer: Writer::default(), writers }).unwrap();
+        app.press("ctrl+t");
+        app.press("w");
+        let model =
+            |id: &str, name: &str| Model { id: id.to_owned(), name: name.to_owned(), description: String::new() };
+        let models = vec![model("gpt-6-luna", "GPT-6 Luna"), model("gpt-6", "GPT-6")];
+        let listed = ModelList::Listed { models, options: Default::default() };
+        app.proxy().send(DaemonMessage::Models { agent: "codex".to_owned(), models: listed }).unwrap();
+        let frame = settled(&app);
+        app.press("up");
+        app.press("enter");
+        settled(&app);
+
+        assert!(frame.contains("● GPT-6 Luna"), "{frame}");
+        let sent = sent.borrow();
+        let chosen = sent.iter().rev().find_map(|sent| match sent {
+            ClientMessage::SetWriter { writer } => Some(writer.clone()),
+            _ => None,
+        });
+        assert_eq!(chosen, Some(provider_default("claude")));
+        assert!(sent.iter().any(|sent| matches!(sent, ClientMessage::Models { agent } if agent == "claude")));
+    }
+}

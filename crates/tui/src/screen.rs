@@ -31,6 +31,7 @@ use crate::page;
 use crate::recall::{self, Direction};
 use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
+use crate::writer::{WriterPage, Wrote};
 use nullcode_protocol::{
     Answer, ClientMessage, ContentHash, DaemonMessage, ItemId, NewWorktree, Organize, Project, ProjectId, Remembered,
     Reply, RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadState, Upload,
@@ -130,8 +131,9 @@ pub fn build(
     let chooser = Chooser::new(app);
     let agents = Agents::new(app);
     let actions = Actions::new(app);
+    let writer = WriterPage::new(app);
     app.root().add(&page).add(&list.view).add(&changes.view).add(&terminal.view).add(&chooser.view).add(&agents.view);
-    app.root().add(&actions.view);
+    app.root().add(&actions.view).add(&writer.view);
     let mut following = HashSet::new();
     let nowhere = matches!(start, Start::Projects { .. });
     let shown = match start {
@@ -173,6 +175,7 @@ pub fn build(
         chooser,
         agents,
         actions,
+        writer,
         home,
         machine,
         disconnected: None,
@@ -285,6 +288,12 @@ pub fn build(
                     }
                     screen.list_changed(app);
                 }
+                DaemonMessage::Writer { writer, writers } => {
+                    screen.writer.told(writer.clone(), writers.clone());
+                    if screen.over == Some(Over::Writer) {
+                        screen.writer.draw(app);
+                    }
+                }
                 DaemonMessage::Remembered { agent, remembered } => {
                     screen.remembered.insert(agent.clone(), remembered.clone());
                     screen.refresh(app);
@@ -347,6 +356,10 @@ pub fn build(
                 DaemonMessage::Models { agent, models } => {
                     if screen.over == Some(Over::Chooser) && screen.shown_agent().as_ref() == Some(agent) {
                         screen.chooser.listed(app, models.clone());
+                    }
+                    if screen.over == Some(Over::Writer) {
+                        screen.writer.listed(agent, models.clone());
+                        screen.writer.draw(app);
                     }
                 }
                 DaemonMessage::Commands { agent, folder, commands } => {
@@ -460,13 +473,15 @@ enum Over {
     Agents,
     /// The Git actions of the folder of the thread shown.
     Actions,
+    /// Who writes the text Null Code has written for the user.
+    Writer,
 }
 
 impl Over {
     /// Whether it is about the thread shown, and so goes when the thread does.
     fn is_about_the_thread(self) -> bool {
         match self {
-            Self::List => false,
+            Self::List | Self::Writer => false,
             Self::Changes | Self::Terminal | Self::Chooser | Self::Agents | Self::Actions => true,
         }
     }
@@ -666,6 +681,7 @@ struct Screen {
     chooser: Chooser,
     agents: Agents,
     actions: Actions,
+    writer: WriterPage,
     /// The home directory, which folders show from as `~`.
     home: Option<String>,
     /// The other machine the daemon runs on, by the name this one knows it by, if it runs on one.
@@ -865,6 +881,7 @@ impl Screen {
                 Over::Chooser => self.chooser_key(app, key) && !key.matches("ctrl+c"),
                 Over::Agents => self.agents_key(app, key) && !key.matches("ctrl+c"),
                 Over::Actions => self.actions_key(app, key) && !key.matches("ctrl+c"),
+                Over::Writer => self.writer_key(app, key) && !key.matches("ctrl+c"),
             };
         }
         if let Some(keyed) = self.menu.key(key, &self.message.text(), self.menu_rows.get() > 0) {
@@ -1520,7 +1537,31 @@ impl Screen {
                 self.agents.show(app, &title, agents);
             }
             Over::Actions => self.draw_over(app),
+            Over::Writer => {
+                if let Some(agent) = self.writer.agent() {
+                    (self.send)(ClientMessage::Models { agent });
+                }
+                self.writer.show(app);
+            }
         }
+    }
+
+    /// Acts on `key` while the writer is shown, and says whether it did, as it does every key: a choice goes to the
+    /// daemon at once, asking which models a provider newly chosen offers, and escape goes back to the list.
+    fn writer_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        let agent = self.writer.agent();
+        match self.writer.key(app, key) {
+            Some(Wrote::Chose(writer)) if self.reachable() => {
+                if agent.as_ref() != Some(&writer.agent) {
+                    (self.send)(ClientMessage::Models { agent: writer.agent.clone() });
+                }
+                (self.send)(ClientMessage::SetWriter { writer });
+            }
+            Some(Wrote::Chose(_)) => {}
+            Some(Wrote::Back) => self.show_list(app),
+            None => {}
+        }
+        true
     }
 
     /// Shows the chooser in the page's place, asking the daemon which models the agent offers, if the agent of the
@@ -1759,6 +1800,7 @@ impl Screen {
             Over::Chooser => self.chooser.hide(),
             Over::Agents => self.agents.hide(),
             Over::Actions => self.actions.hide(),
+            Over::Writer => self.writer.hide(),
         }
     }
 
@@ -1778,6 +1820,7 @@ impl Screen {
                 self.draw_terminal(app);
             }
             Some(Over::Chooser) => self.chooser.draw(app),
+            Some(Over::Writer) => self.writer.draw(app),
             Some(Over::Agents) => {
                 let (title, agents) = self.agents_of().unwrap_or_default();
                 self.agents.draw(app, &title, agents);
@@ -1882,6 +1925,7 @@ impl Screen {
                     self.list.tell(format!("Not {done}, as the daemon could not be reached."));
                 }
             }
+            Some(Chosen::Writer) => self.cover(app, Over::Writer),
             Some(Chosen::Ask(id)) => {
                 if !(self.send)(ClientMessage::Worktree { thread: id }) {
                     self.list.unasked();

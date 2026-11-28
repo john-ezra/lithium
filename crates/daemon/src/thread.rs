@@ -5,7 +5,7 @@ use crate::store::{Journal, Store, StoredThread, Unrecorded};
 use nullcode_protocol::{
     Answer, Attachment, DelegatedFrom, Head, Item, ItemId, ItemKind, ItemState, Limits, Organize, Project, ProjectId,
     PullRequestLink, Question, Remembered, Reply, Selection, SendId, Settings, Takes, Task, TaskStatus,
-    Thread as Snapshot, ThreadEvent, ThreadId, ThreadState, ThreadSummary, WaitingMessage,
+    Thread as Snapshot, ThreadEvent, ThreadId, ThreadState, ThreadSummary, WaitingMessage, Writer,
 };
 use std::io;
 use std::path::Path;
@@ -35,6 +35,8 @@ pub(crate) enum ListChange {
     ProjectGone(ProjectId),
     /// What is now remembered of the user's choices on the agent of this name.
     Remembered(String, Remembered),
+    /// Who now writes the text Null Code has written for the user.
+    Writer(Writer),
 }
 
 /// How long an interrupted agent has to stop before the daemon ends its turn without it.
