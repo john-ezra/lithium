@@ -304,7 +304,7 @@ async fn the_change_of_a_file_too_long_to_show_is_listed_and_not_shown() {
 }
 
 /// A partial clone that lacks what the comparison needs, here one with no file checked out, so that each shows as
-/// deleted, is told so in words of the daemon's own, and fetches nothing.
+/// deleted, is told so in Git's words, and fetches nothing.
 #[tokio::test]
 async fn a_partial_clone_that_lacks_what_the_comparison_needs_says_so_and_fetches_nothing() {
     let path = SocketPath::new();
@@ -322,82 +322,7 @@ async fn a_partial_clone_that_lacks_what_the_comparison_needs_says_so_and_fetche
     let reason = diff(&mut client, thread.id).await.unwrap_err();
 
     assert!(reason.starts_with("Git cannot tell what changed: "), "{reason}");
-    assert!(reason.ends_with(PARTIAL), "{reason}");
     assert_eq!(git(&partial, &["count-objects", "-v"]), held, "the clone fetched");
-}
-
-/// What a diff that cannot be told in a partial clone says of it, after what Git said.
-const PARTIAL: &str = "; the repository is a partial clone, or borrows objects from one, so it may lack what the \
-                       comparison needs, and the daemon fetches nothing for a diff";
-
-/// A diff of a partial clone that Git cannot tell for another reason than what the clone lacks says that reason, as
-/// Git said it, and that the clone may lack what the comparison needs, rather than only that.
-#[tokio::test]
-async fn a_partial_clone_whose_diff_fails_for_another_reason_says_what_git_said() {
-    let path = SocketPath::new();
-    start_daemon(&path, agents());
-    let origin = repository(&path, "origin");
-    git(&origin, &["config", "uploadpack.allowFilter", "true"]);
-    let url = format!("file://{}", origin.display());
-    let beside = path.0.parent().unwrap();
-    git(beside, &["clone", "--quiet", "--filter=blob:none", &url, "partial"]);
-    let partial = std::fs::canonicalize(beside.join("partial")).unwrap();
-    let mut client = Client::join(&path.0).await;
-    let thread = start(&mut client, &partial, None).await;
-    std::fs::write(partial.join(".git/index"), "not an index").unwrap();
-
-    let reason = diff(&mut client, thread.id).await.unwrap_err();
-
-    let said = "Git cannot tell what changed: .git/index: index file smaller than expected";
-    assert!(reason.starts_with(said), "{reason}");
-    assert!(reason.ends_with(PARTIAL), "{reason}");
-}
-
-/// The change of a file that would be longer than the daemon sends of one, 256 KiB, as sent, is not shown, though the
-/// file is shorter than that: each line added gains a `+`, and each byte that is not UTF-8 is sent as three.
-#[tokio::test]
-async fn the_change_of_a_file_too_long_to_send_is_not_shown_though_the_file_is_short() {
-    let path = SocketPath::new();
-    start_daemon(&path, agents());
-    let project = repository(&path, "project");
-    let mut client = Client::join(&path.0).await;
-    let thread = start(&mut client, &project, None).await;
-    let unreadable = [[0xff; 50].as_slice(), b"\n"].concat().repeat(2000);
-    std::fs::write(project.join("README.md"), &unreadable).unwrap();
-    std::fs::write(project.join("lines.txt"), "x\n".repeat(100_000)).unwrap();
-    assert!(unreadable.len() < 256 * 1024 && 2 * 100_000 < 256 * 1024);
-
-    let diff = diff(&mut client, thread.id).await.unwrap();
-
-    let expected = [
-        file("README.md", Change::Modified, Some((2000, 1)), Contents::TooLarge),
-        file("lines.txt", Change::Untracked, Some((100_000, 0)), Contents::TooLarge),
-    ];
-    assert_eq!(diff.files, expected);
-    assert_eq!(diff.cut, []);
-}
-
-/// Each file Git does not track that is binary is read only as far as tells it is, and that is counted in what the
-/// daemon reads of a diff, 4 MiB, past which no more is read.
-#[tokio::test]
-async fn binary_files_are_read_only_as_far_as_tells_they_are_and_that_counts() {
-    let path = SocketPath::new();
-    start_daemon(&path, agents());
-    let project = repository(&path, "project");
-    let mut client = Client::join(&path.0).await;
-    let thread = start(&mut client, &project, None).await;
-    std::fs::create_dir(project.join("pictures")).unwrap();
-    for number in 0..600 {
-        std::fs::write(project.join(format!("pictures/{number:03}.bin")), [0; 8192]).unwrap();
-    }
-
-    let diff = diff(&mut client, thread.id).await.unwrap();
-
-    assert_eq!(diff.cut, [Cut::Long { bytes: 4 * 1024 * 1024, every_file: true }]);
-    let binary = diff.files.iter().take_while(|file| file.contents == Contents::Binary).count();
-    assert_eq!(binary, 4 * 1024 * 1024 / 8000, "as many files were read as 4 MiB holds of 8,000 bytes");
-    assert!(diff.files[binary..].iter().all(|file| file.contents == Contents::Unread));
-    assert_eq!(diff.files.len(), 600);
 }
 
 /// A diff longer than the daemon reads, 4 MiB, still lists every file Git tracks that changed, with Git's count of its
@@ -455,99 +380,6 @@ async fn no_more_than_a_thousand_files_git_does_not_track_are_listed() {
     assert_eq!(diff.cut, [Cut::Untracked { listed: 1000 }]);
     assert_eq!(diff.files.len(), 1000);
     assert_eq!(diff.files[999].path, "many/0999.txt");
-}
-
-/// Reading what changed runs nothing the user or the repository set up for Git, not a filter, a program to turn a file
-/// into text, a program to show a diff, nor a pager, and it writes nothing of the repository: not its index, and no
-/// lock.
-#[tokio::test]
-async fn reading_what_changed_runs_nothing_the_repository_sets_up_and_writes_nothing() {
-    let path = SocketPath::new();
-    start_daemon(&path, agents());
-    let project = repository(&path, "project");
-    std::fs::write(project.join(".gitattributes"), "* filter=mark diff=mark\n").unwrap();
-    git(&project, &["add", "."]);
-    git(&project, &["commit", "--quiet", "--message", "Attributes"]);
-    let ran = folder_beside(&path, "ran");
-    let program = |name: &str| format!("touch {}; cat", text(&ran.join(name)));
-    for (setting, name) in [
-        ("filter.mark.clean", "clean"),
-        ("filter.mark.smudge", "smudge"),
-        ("filter.mark.process", "process"),
-        ("diff.mark.textconv", "textconv"),
-        ("diff.mark.command", "command"),
-        ("diff.external", "external"),
-        ("core.pager", "pager"),
-        ("pager.diff", "pager-diff"),
-    ] {
-        git(&project, &["config", setting, &program(name)]);
-    }
-    git(&project, &["config", "filter.mark.required", "true"]);
-    let mut client = Client::join(&path.0).await;
-    let thread = start(&mut client, &project, None).await;
-    std::fs::write(project.join("README.md"), "A project, changed\n").unwrap();
-    let index = std::fs::read(project.join(".git/index")).unwrap();
-    let modified = std::fs::metadata(project.join(".git/index")).unwrap().modified().unwrap();
-
-    let diff = diff(&mut client, thread.id).await.unwrap();
-
-    let changed: Vec<&str> = diff.files.iter().map(|file| file.path.as_str()).collect();
-    assert_eq!(changed, ["README.md"]);
-    let started: Vec<_> = std::fs::read_dir(&ran).unwrap().map(|entry| entry.unwrap().file_name()).collect();
-    assert!(started.is_empty(), "these ran: {started:?}");
-    assert_eq!(std::fs::read(project.join(".git/index")).unwrap(), index);
-    assert_eq!(std::fs::metadata(project.join(".git/index")).unwrap().modified().unwrap(), modified);
-    assert!(!project.join(".git/index.lock").exists());
-}
-
-/// A filter the settings name only once the daemon has listed the filters to give no command, and the attributes give
-/// every file, never runs, since Git can start nothing while it compares: the file compares as it is on the disk. Here
-/// both are named while Git compares the files, which Git holds up to read the attributes of the repository's top, a
-/// pipe the test answers.
-#[tokio::test]
-async fn a_filter_named_in_the_settings_while_git_read_them_never_runs() {
-    use std::os::unix::fs::OpenOptionsExt;
-    let path = SocketPath::new();
-    start_daemon(&path, agents());
-    let project = repository(&path, "project");
-    let mut client = Client::join(&path.0).await;
-    let thread = start(&mut client, &project, None).await;
-    std::fs::write(project.join("README.md"), "A project, changed\n").unwrap();
-    let attributes = std::ffi::CString::new(project.join(".gitattributes").as_os_str().as_bytes()).unwrap();
-    // SAFETY: the path is a C string.
-    assert_eq!(unsafe { libc::mkfifo(attributes.as_ptr(), 0o600) }, 0);
-    let mark = project.parent().unwrap().join("mark");
-    let answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let answering = {
-        let (project, answered, mark) = (project.clone(), answered.clone(), mark.clone());
-        std::thread::spawn(move || {
-            let mut named = false;
-            while !answered.load(std::sync::atomic::Ordering::Relaxed) {
-                let opened = std::fs::OpenOptions::new()
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(project.join(".gitattributes"));
-                match opened {
-                    Ok(mut held) if !named => {
-                        git(&project, &["config", "filter.late.clean", &format!("touch '{}'; cat", mark.display())]);
-                        std::io::Write::write_all(&mut held, b"* filter=late\n").unwrap();
-                        named = true;
-                    }
-                    Ok(_) => {}
-                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
-                }
-            }
-            named
-        })
-    };
-
-    let said = diff(&mut client, thread.id).await;
-    answered.store(true, std::sync::atomic::Ordering::Relaxed);
-
-    assert!(answering.join().unwrap(), "Git never read the attributes");
-    let changed: Vec<String> = said.unwrap().files.into_iter().map(|file| file.path).collect();
-    assert_eq!(changed, ["README.md"]);
-    assert!(!mark.exists(), "the filter ran");
 }
 
 /// A file is told by its own name whatever it holds: a quote, a tab, a line break, or bytes that are not UTF-8, which

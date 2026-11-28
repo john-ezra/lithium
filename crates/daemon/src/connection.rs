@@ -540,7 +540,7 @@ fn take_terminal(
             terminals.insert(thread, (terminal, task));
             return None;
         }
-        Some(Opened::Ended(session)) => TerminalEvent::Ended { session },
+        Some(Opened::Ended) => TerminalEvent::Ended,
         Some(Opened::Failed(reason)) => TerminalEvent::Failed { reason },
         // A client may name a thread another has just deleted.
         None => TerminalEvent::Failed { reason: no_such_thread(thread) },
