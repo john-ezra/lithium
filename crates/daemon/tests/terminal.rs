@@ -180,7 +180,7 @@ fn what_changed_in_a_folder_is_answered_beside_its_terminal_and_tells_of_what_it
         type_in(&mut client, thread.id, "echo notes > made.txt; echo made.\r").await;
         shown.until(&mut client, shows_line("made.")).await;
 
-        client.send(ClientMessage::Diff { thread: thread.id, request: 1 }).await;
+        client.send(ClientMessage::Diff { thread: thread.id, request: 1, turn: None }).await;
         let diff = loop {
             match client.message().await.expect("the daemon answers") {
                 DaemonMessage::Diff { thread: of, request: 1, diff } if of == thread.id => break diff,

@@ -410,6 +410,25 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         });
                         continue;
                     }
+                    ClientMessage::Rewind { thread: id, message, files } => {
+                        let (rewinding, outbox) = (daemon.rewind(id, message, files), outbox.clone());
+                        reading.spawn(async move {
+                            if let Err(reason) = rewinding.await {
+                                let _ = outbox.send(DaemonMessage::NotRewound { thread: id, message, reason }).await;
+                            }
+                        });
+                        continue;
+                    }
+                    ClientMessage::Linear { request, ask } => {
+                        // A change runs to its end whether or not the client stays, as one cut off part way would
+                        // leave the key or the teams as no one asked.
+                        let (daemon, outbox) = (daemon.clone(), outbox.clone());
+                        tokio::spawn(async move {
+                            let answer = crate::linear::answer(daemon, ask).await;
+                            let _ = outbox.send(DaemonMessage::Linear { request, answer }).await;
+                        });
+                        continue;
+                    }
                     ClientMessage::Search { query, request } => {
                         let (found, outbox) = (daemon.search(query), outbox.clone());
                         reading.spawn(async move {
@@ -419,12 +438,12 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         });
                         continue;
                     }
-                    ClientMessage::Diff { thread: id, request } => {
+                    ClientMessage::Diff { thread: id, request, turn } => {
                         if let Some(earlier) = asked.take() {
                             earlier.abort();
                         }
                         // A client may name a thread another has just deleted.
-                        let Some(diff) = daemon.diff(id) else {
+                        let Some(diff) = daemon.diff(id, turn) else {
                             writer.send(&DaemonMessage::NoDiff { thread: id, request, reason: no_such_thread(id) }).await?;
                             continue;
                         };
@@ -782,6 +801,7 @@ async fn follow_list(
             Ok(ListChange::Project(project)) => DaemonMessage::ProjectListed { project },
             Ok(ListChange::ProjectGone(project)) => DaemonMessage::ProjectUnlisted { project },
             Ok(ListChange::Remembered(agent, remembered)) => DaemonMessage::Remembered { agent, remembered },
+            Ok(ListChange::Commands(agent, folder, commands)) => DaemonMessage::Commands { agent, folder, commands },
             Ok(ListChange::NewThreads(mode, agent)) => DaemonMessage::NewThreads { mode, agent },
             Err(RecvError::Lagged(_)) => {
                 let (threads, projects);

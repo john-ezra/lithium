@@ -19,7 +19,7 @@
 
 use super::{Git, PRINTED, Purpose, refused};
 use crate::child::group::Written;
-use nullcode_protocol::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
+use nullcode_protocol::{Change, Contents, Cut, Diff, FileDiff, ItemId, Lines, Since};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -65,8 +65,14 @@ pub(super) struct Deadline {
 }
 
 impl Deadline {
-    fn after(limit: Duration) -> Self {
+    pub(super) fn after(limit: Duration) -> Self {
         Self { at: Instant::now() + limit, limit }
+    }
+
+    /// This, or one `most` from now, whichever comes first.
+    pub(super) fn within(self, most: Duration) -> Self {
+        let sooner = Self::after(most);
+        if sooner.at < self.at { sooner } else { self }
     }
 }
 
@@ -91,12 +97,7 @@ impl Git {
         let listed = paths.len() as u64;
         let left = if tracked.cut { 0 } else { LONGEST - tracked.stdout.len() };
         let (untracked, long) = untracked_files(top, paths, left, deadline).await?;
-        let mut files = one_per_path(files, untracked);
-        for file in &mut files {
-            if matches!(&file.contents, Contents::Hunks(hunks) if hunks.len() > LONGEST_FILE) {
-                file.contents = Contents::TooLarge;
-            }
-        }
+        let files = one_per_path(files, untracked);
         let mut cut = Vec::new();
         if tracked.cut || long {
             cut.push(Cut::Long { bytes: LONGEST as u64, every_file });
@@ -104,8 +105,43 @@ impl Git {
         if more {
             cut.push(Cut::Untracked { listed });
         }
-        Ok(Diff { since, files, cut })
+        Ok(Diff { since, files: shown(files), cut })
     }
+
+    /// What the turn `turn` changed in the repository `folder` is in: what differs from the checkpoint `before` it
+    /// to the checkpoint `after` it, as T3 Code tells a turn's changes, every file a checkpoint holds being one Git
+    /// tracks there. The error says, for the user, why that cannot be told.
+    pub(crate) async fn turn_diff(
+        &self,
+        folder: &Path,
+        before: &str,
+        after: &str,
+        turn: ItemId,
+    ) -> Result<Diff, String> {
+        let tracked = {
+            let _running = self.reading.acquire().await.expect("the reads are never closed");
+            let reader = Reader::new(self, folder, Deadline::after(self.diff_limit)).await?;
+            let (before, after) = (format!("{before}^{{commit}}"), format!("{after}^{{commit}}"));
+            let tracked = reader.read(&diff_args(&[&before, &after]), LONGEST).await?;
+            if tracked.status.code() != Some(0) && !tracked.cut {
+                return Err(cannot(&said(&tracked), "tell what the turn changed"));
+            }
+            tracked
+        };
+        let (files, every_file) = tracked_files(&tracked.stdout, tracked.cut);
+        let cut = if tracked.cut { vec![Cut::Long { bytes: LONGEST as u64, every_file }] } else { Vec::new() };
+        Ok(Diff { since: Since::Turn(turn), files: shown(files.into_iter().map(|named| named.file).collect()), cut })
+    }
+}
+
+/// `files` as a diff sends them: the change of one longer than [`LONGEST_FILE`] not shown.
+fn shown(mut files: Vec<FileDiff>) -> Vec<FileDiff> {
+    for file in &mut files {
+        if matches!(&file.contents, Contents::Hunks(hunks) if hunks.len() > LONGEST_FILE) {
+            file.contents = Contents::TooLarge;
+        }
+    }
+    files
 }
 
 /// The files Git does not track at `paths`, below the top of their repository, `top`, as [`read_untracked`] reads them with no more than `left` of them, and whether that cut what was read. The error says, for the user, that
@@ -245,7 +281,7 @@ impl<'a> Reader<'a> {
 
     /// What Git prints of what differs from `commit` in the files it tracks, as [`diff_args`] has it.
     async fn tracked(&self, commit: &str) -> Result<Written, String> {
-        let tracked = self.read(&diff_args(commit), LONGEST).await?;
+        let tracked = self.read(&diff_args(&[commit]), LONGEST).await?;
         if tracked.status.code() != Some(0) && !tracked.cut {
             return Err(cannot(&said(&tracked), "tell what changed"));
         }
@@ -284,10 +320,11 @@ fn said(written: &Written) -> Cow<'_, str> {
     String::from_utf8_lossy(&written.stderr)
 }
 
-/// What `git` is given to tell what differs from `commit`, in the order [`tracked_files`] reads: each file's kind
-/// of change and paths, then its count of lines, then a NUL, then its patch.
-fn diff_args(commit: &str) -> Vec<&str> {
-    vec![
+/// What `git` is given to tell what differs from the one commit of `commits` to the folder, or from the first of two
+/// to the second, in the order [`tracked_files`] reads: each file's kind of change and paths, then its count of
+/// lines, then a NUL, then its patch.
+fn diff_args<'a>(commits: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec![
         "-c",
         "core.quotePath=false",
         // No pager for a diff, which Git would otherwise look for by asking whether its output is a terminal.
@@ -308,9 +345,10 @@ fn diff_args(commit: &str) -> Vec<&str> {
         "--find-renames",
         "--submodule=short",
         "--ignore-submodules=dirty",
-        commit,
-        "--",
-    ]
+    ];
+    args.extend(commits);
+    args.push("--");
+    args
 }
 
 /// One file in what Git printed, as it is read.

@@ -298,6 +298,12 @@ impl Conversation {
     /// Applies `event` to the thread, and shows what it changed.
     pub fn apply(&mut self, app: &App, event: &ThreadEvent) {
         self.thread.apply(event);
+        // What a rewind took away shows no more, and what is left is drawn as a thread is when it first shows.
+        if let ThreadEvent::Rewound { .. } = event {
+            self.marked = None;
+            self.draw_afresh(app);
+            return;
+        }
         self.add_new(app);
         if let Some(item) = changed_by(event) {
             self.draw(app, item);
@@ -454,8 +460,9 @@ impl Conversation {
                 column.add(&line);
                 Body::Question { line, rows }
             }
-            // Words of the turn's own, about why it began or how it ended, which the agent did not say.
-            ItemKind::Wake | ItemKind::Interruption => {
+            // Words of the turn's own, which the agent did not say: why it began, how it ended, or that the agent
+            // compacted its context, which T3 Code shows among the turn's work.
+            ItemKind::Wake | ItemKind::Interruption | ItemKind::Compaction => {
                 let words = Text::new(app, "").fg(theme.muted);
                 column.add(&quote(app, theme.muted, &words));
                 Body::Note(words)
@@ -1978,6 +1985,7 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::Answered { item, .. }
         | ThreadEvent::Replied { item, .. } => Some(*item),
         ThreadEvent::MessageWaiting { .. }
+        | ThreadEvent::Rewound { .. }
         | ThreadEvent::TurnStarted { .. }
         | ThreadEvent::Steered { .. }
         | ThreadEvent::WaitingEdited { .. }
@@ -2009,7 +2017,9 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::PullRequestLinked { .. }
         | ThreadEvent::PullRequestUnlinked { .. }
         | ThreadEvent::PullRequestSynced { .. }
-        | ThreadEvent::PullRequestWatched { .. } => None,
+        | ThreadEvent::PullRequestWatched { .. }
+        | ThreadEvent::IssueLinked { .. }
+        | ThreadEvent::IssueUnlinked { .. } => None,
     }
 }
 

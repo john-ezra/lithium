@@ -186,6 +186,8 @@ pub enum ClientRequest {
     ThreadStart(ThreadStartParams),
     #[serde(rename = "thread/resume")]
     ThreadResume(ThreadResumeParams),
+    #[serde(rename = "thread/revert")]
+    ThreadRevert(ThreadRevertParams),
     #[serde(rename = "turn/start")]
     TurnStart(TurnStartParams),
     #[serde(rename = "turn/steer")]
@@ -396,6 +398,14 @@ pub struct TurnSteerParams {
     pub thread_id: String,
     pub expected_turn_id: String,
     pub input: Vec<UserInput>,
+}
+
+/// Definition `v2/ThreadRevertParams`: the conversation's history from the turn `before_turn_id` on, which Codex drops.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadRevertParams {
+    pub thread_id: String,
+    pub before_turn_id: String,
 }
 
 /// Definition `v2/TurnInterruptParams`.
@@ -1238,6 +1248,10 @@ pub enum ThreadItem {
         id: String,
         path: String,
     },
+    /// Codex compacting the conversation's context.
+    ContextCompaction {
+        id: String,
+    },
     #[serde(other)]
     Other,
 }
@@ -1623,6 +1637,7 @@ mod tests {
                 exclude_turns: true,
                 config: Some(config()),
             }),
+            ClientRequest::ThreadRevert(ThreadRevertParams { thread_id: thread(), before_turn_id: "turn".to_owned() }),
             ClientRequest::TurnSteer(TurnSteerParams {
                 thread_id: thread(),
                 expected_turn_id: "turn".to_owned(),
@@ -2015,6 +2030,7 @@ mod tests {
             ThreadItem::Reasoning { id: "item".to_owned(), summary: vec!["Thinking".to_owned()] },
             ThreadItem::WebSearch { id: "item".to_owned(), query: "rust".to_owned() },
             ThreadItem::ImageView { id: "item".to_owned(), path: "/work/a.png".to_owned() },
+            ThreadItem::ContextCompaction { id: "item".to_owned() },
         ];
         let statuses = [ToolStatus::InProgress, ToolStatus::Completed, ToolStatus::Failed, ToolStatus::Declined];
         for status in statuses {

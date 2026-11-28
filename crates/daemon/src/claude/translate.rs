@@ -1,7 +1,7 @@
 //! Turns the lines Claude's adapter writes, the Agent SDK's messages and the adapter's own failure, into the
 //! changes to a turn they stand for. It depends on nothing but the lines, so a recorded session replays exactly.
 
-use crate::agent::Given;
+use crate::agent::{Compacted, Given};
 use nullcode_protocol::{
     Choice, DecodeError, ItemKind, Limit, Models, Question, Reply, Setting, Settings, Used, Window, decode,
 };
@@ -88,6 +88,9 @@ pub enum Step {
     },
     /// The session's identifier, by which a later adapter resumes it.
     Session(String),
+    /// The identifier of a message of Claude's own in the session's transcript, at which a later adapter may resume it
+    /// to take the conversation back to there; the last of a turn's is where the turn left the conversation.
+    Cursor(String),
     /// What Claude Code says the turn runs on, as far as it says it, and the permission mode as Claude Code names it,
     /// if it says it.
     Settings {
@@ -390,6 +393,15 @@ struct EventKind {
     kind: String,
 }
 
+/// How many tokens the context held before and after a compaction, as Claude Code says.
+#[derive(Deserialize)]
+struct CompactMetadata {
+    #[serde(default, deserialize_with = "lenient")]
+    pre_tokens: Option<f64>,
+    #[serde(default, deserialize_with = "lenient")]
+    post_tokens: Option<f64>,
+}
+
 /// The parts of a line that say what it means between turns, and for a message Claude has yet to take up.
 #[derive(Deserialize)]
 struct Kind {
@@ -482,6 +494,8 @@ pub struct Translator {
     /// turn holds that call.
     requests: HashMap<u64, (Key, Option<String>)>,
     keys: Keys,
+    /// Whether Claude Code has said it is compacting the context, and has yet to say how that ended.
+    compacting: bool,
 }
 
 #[derive(Default)]
@@ -666,6 +680,7 @@ impl Translator {
             Message::Assistant {
                 message: AssistantMessage { model: Some(model), usage: Some(usage), .. },
                 parent_tool_use_id: None,
+                ..
             } if model != "<synthetic>" => {
                 let used = usage.read();
                 if used.input > 0 {
@@ -721,6 +736,7 @@ impl Translator {
                 return Ok(steps);
             }
         };
+        self.hear_compaction(&message, &mut steps);
         self.measure(&message, &mut steps);
         match message {
             Message::System { subtype, session_id, model, permission_mode, .. } if subtype == "init" => {
@@ -748,7 +764,10 @@ impl Translator {
                 steps.push(Step::Background(works(tasks)));
             }
             Message::StreamEvent { event, parent_tool_use_id: None } => self.stream(event, &mut steps),
-            Message::Assistant { message, parent_tool_use_id: None } => self.whole(message, &mut steps),
+            Message::Assistant { message, parent_tool_use_id: None, uuid } => {
+                self.whole(message, &mut steps);
+                steps.extend(uuid.map(Step::Cursor));
+            }
             Message::User {
                 message: UserMessage { content: UserContent::Blocks(blocks) },
                 parent_tool_use_id: None,
@@ -855,6 +874,33 @@ impl Translator {
             _ => {}
         }
         Ok(steps)
+    }
+
+    /// Shows how a compaction of the context ended, as `message` says, as T3 Code shows it: done at the boundary
+    /// Claude Code marks, with how many tokens the context held before and after where it says both, or, where a
+    /// status after the compaction began says it failed, failed, or stopped if the user interrupted the turn.
+    fn hear_compaction(&mut self, message: &Message, steps: &mut Vec<Step>) {
+        let Message::System { subtype, status, compact_result, compact_error, compact_metadata, .. } = message else {
+            return;
+        };
+        let ended = match (subtype.as_str(), status.as_deref(), compact_result.as_deref()) {
+            ("status", Some("compacting"), _) => {
+                self.compacting = true;
+                return;
+            }
+            ("compact_boundary", ..) => {
+                let (before, after) =
+                    compact_metadata.as_ref().map_or((None, None), |said| (said.pre_tokens, said.post_tokens));
+                Compacted::Done(before.zip(after.filter(|after| after.is_finite() && *after > 0.0)))
+            }
+            ("status", _, Some("failed")) if self.compacting && self.interrupted => Compacted::Stopped,
+            ("status", _, Some("failed")) if self.compacting => Compacted::Failed(compact_error.clone()),
+            _ => return,
+        };
+        self.compacting = false;
+        let key = self.keys.next();
+        steps.push(Step::Start { key, kind: ItemKind::Compaction, text: ended.words() });
+        steps.push(if ended.failed() { Step::Fail { key } } else { Step::Complete { key } });
     }
 
     fn stream(&mut self, event: StreamEvent, steps: &mut Vec<Step>) {
@@ -999,6 +1045,17 @@ enum Message {
         permission_mode: Option<String>,
         #[serde(default, deserialize_with = "lenient")]
         tasks: Option<Vec<Task>>,
+        /// What `status` says Claude Code is doing, such as compacting the context.
+        #[serde(default, deserialize_with = "lenient")]
+        status: Option<String>,
+        /// How the compaction a `status` follows ended, `success` or `failed`, and why it failed.
+        #[serde(default, deserialize_with = "lenient")]
+        compact_result: Option<String>,
+        #[serde(default, deserialize_with = "lenient")]
+        compact_error: Option<String>,
+        /// What a `compact_boundary` says of the compaction it marks.
+        #[serde(default, deserialize_with = "lenient")]
+        compact_metadata: Option<CompactMetadata>,
     },
     /// Claude Code's word, which it sends as the limits on a claude.ai plan change, of one of their windows.
     RateLimitEvent {
@@ -1012,6 +1069,8 @@ enum Message {
     Assistant {
         message: AssistantMessage,
         parent_tool_use_id: Option<String>,
+        #[serde(default)]
+        uuid: Option<String>,
     },
     User {
         message: UserMessage,
