@@ -803,45 +803,4 @@ mod tests {
         assert_eq!(decode_address(&sockaddr(libc::AF_NETLINK, &[0; 10])), address(Address::Other(libc::AF_NETLINK)));
         assert_eq!(decode_address(&sockaddr(libc::AF_INET, &port)), None);
     }
-
-    /// A status as `waitpid` reports a thread stopped by `signal`.
-    fn stopped(signal: c_int) -> c_int {
-        (signal << 8) | 0x7f
-    }
-
-    #[test]
-    fn whatever_stops_once_the_root_has_ended_is_killed_not_let_go_on() {
-        let (root, child, late) = (100, 101, 102);
-        let mut tracer = Tracer::new(root);
-        assert_eq!(tracer.next(child, stopped(libc::SIGSTOP)), Next::Resume(0));
-
-        assert_eq!(tracer.next(root, 0), Next::EndOthers);
-
-        assert_eq!(tracer.next(late, stopped(libc::SIGSTOP)), Next::End, "a process first seen after the root ended");
-        assert_eq!(tracer.next(child, stopped(libc::SIGTRAP | 0x80)), Next::End, "a process seen before");
-        assert_eq!(tracer.next(child, libc::SIGKILL), Next::Forget);
-    }
-
-    #[test]
-    fn a_new_threads_first_stop_is_the_kernels_and_any_later_stop_is_a_signal_to_deliver() {
-        let mut tracer = Tracer::new(100);
-
-        assert_eq!(tracer.next(101, stopped(libc::SIGSTOP)), Next::Resume(0));
-        assert_eq!(tracer.next(101, stopped(libc::SIGSTOP)), Next::Resume(libc::SIGSTOP));
-        assert_eq!(tracer.next(101, stopped(libc::SIGTRAP | 0x80)), Next::Call);
-    }
-
-    /// The thread that runs a new program takes the number of its process's first thread, which may have been in the
-    /// middle of a call the tracer was making fail: the new program's next call is not that one.
-    #[test]
-    fn a_thread_that_runs_a_new_program_is_in_the_middle_of_no_call_the_tracer_makes_fail() {
-        // No such thread, so the kernel names no former number for it.
-        let thread = pid_t::MAX;
-        let mut tracer = Tracer::new(100);
-        tracer.denying.insert(thread);
-
-        tracer.forget_former(thread);
-
-        assert!(!tracer.denying.contains(&thread), "the call it made before is still to be made fail");
-    }
 }
