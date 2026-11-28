@@ -22,7 +22,7 @@ use crate::fit::{
 use crate::limits::duration;
 use crate::machine::{At, Machine, Machines, ProjectAt, ThreadAt};
 use nullcode_protocol::{
-    Head, Organize, Project, ProjectId, Removable, ThreadId, ThreadState, ThreadSummary, Uncommitted,
+    Head, Organize, Project, ProjectId, Removable, SendId, ThreadId, ThreadState, ThreadSummary, Uncommitted,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -158,6 +158,8 @@ struct Deletion {
     title: String,
     /// Whether it removes the thread's worktree.
     remove_worktree: bool,
+    /// The start that made the thread, which names its draft, kept since the daemon may unlist the thread first.
+    started_by: Option<SendId>,
 }
 
 /// What the list says under its threads, and how.
@@ -545,6 +547,20 @@ impl List {
         projects.find(|(_, project)| project.folder == folder).map(|(_, project)| project)
     }
 
+    /// Chooses the row of the project `id`, whose new thread the screen shows.
+    pub fn choose_project(&mut self, id: ProjectAt) {
+        self.cursor = Some(Spot::Project(id));
+    }
+
+    /// The project first in the list but `besides`, of whichever machine, in which T3 Code's home starts a new thread.
+    pub fn home(&self, besides: ProjectAt) -> Option<(Machine, &Project)> {
+        let others = self.projects.iter().filter(|(at, _)| **at != besides);
+        let first = others.min_by(|(one_at, one), (other_at, other)| {
+            comes_before(one, other).then_with(|| one_at.machine.cmp(&other_at.machine))
+        });
+        first.map(|(at, project)| (at.machine, project))
+    }
+
     /// The newest thread of the project `id` that shows in a row of its own and is not archived, as T3 Code finds a
     /// project's latest.
     pub fn newest_in(&self, id: ProjectAt) -> Option<ThreadAt> {
@@ -624,15 +640,17 @@ impl List {
     /// Takes it that the deletion of `thread`, with its worktree if `remove_worktree`, has been sent to the daemon,
     /// which has yet to answer it.
     pub fn deleting(&mut self, thread: ThreadAt, remove_worktree: bool) {
-        let title = self.threads.get(&thread).map(|thread| thread.title.clone()).unwrap_or_default();
-        self.deleting.insert(thread, Deletion { title, remove_worktree });
+        let summary = self.threads.get(&thread);
+        let title = summary.map(|thread| thread.title.clone()).unwrap_or_default();
+        let started_by = summary.and_then(|thread| thread.started_by);
+        self.deleting.insert(thread, Deletion { title, remove_worktree, started_by });
     }
 
     /// Takes it that the daemon has carried out the deletion of `thread`, which the list then says, taking the
     /// thread out if it has yet to, and, of a deletion with its worktree, whether the worktree went, which
-    /// `not_removed` says why not.
-    pub fn deleted(&mut self, app: &App, thread: ThreadAt, not_removed: Option<&str>) {
-        let Some(Deletion { title, remove_worktree, .. }) = self.deleting.remove(&thread) else { return };
+    /// `not_removed` says why not; and gives the start that made the thread, which names its draft.
+    pub fn deleted(&mut self, app: &App, thread: ThreadAt, not_removed: Option<&str>) -> Option<SendId> {
+        let Deletion { title, remove_worktree, started_by } = self.deleting.remove(&thread)?;
         self.remove(thread);
         let named = named(app, &title);
         let what = if remove_worktree && not_removed.is_none() { format!("{named} and its worktree") } else { named };
@@ -641,6 +659,7 @@ impl List {
             said += &format!(" Its worktree was not removed: {}.", shown_reason(app, why));
         }
         self.said = Some(Said { text: said, refusing: not_removed.is_some() });
+        started_by
     }
 
     /// Ends the confirmation asked, as one whose question could not reach the daemon.
