@@ -765,10 +765,23 @@ impl Record {
         Self::show_settings(&mut state, settings);
     }
 
-    /// Records that the agent runs as `settings` say, whole, if that is not what the thread held.
+    /// Records that the agent runs as `settings` say, whole, if that is not what the thread held, writing nothing of a
+    /// part the program runs on a choice of that skips permission checks, which lasts only as long as the program, so
+    /// that a daemon stopped while it runs loads the thread saying nothing of it, as what the thread runs on holds
+    /// nothing of it either.
     fn show_settings(state: &mut State, settings: Settings) {
-        if settings != state.thread.settings {
-            Self::publish_locked(state, ThreadEvent::SettingsChanged { settings });
+        if settings == state.thread.settings {
+            return;
+        }
+        let mut written = settings.clone();
+        for part in PARTS {
+            let running = state.program.as_ref().and_then(|followed| followed.on.of(part));
+            if running.is_some_and(|choice| (state.skips)(part, &choice.id)) {
+                *setting(&mut written, part) = None;
+            }
+        }
+        if state.journal.record(&ThreadEvent::SettingsChanged { settings: written }) {
+            Self::tell_locked(state, ThreadEvent::SettingsChanged { settings });
         }
     }
 
@@ -2902,6 +2915,39 @@ mod tests {
 
         let settings = record.subscribe().unwrap().0.settings;
         assert_eq!((settings.model.as_deref(), settings.mode.as_deref()), (None, Some("asks said")));
+    }
+
+    /// What a program says of a part it runs on a choice of that skips permission checks is told, but never written,
+    /// as that choice lasts only as long as the program: a daemon stopped while it runs, with no pick of it to lapse,
+    /// as where the program put it in force by itself, loads the thread saying nothing of the part.
+    #[test]
+    fn what_a_program_says_of_a_choice_that_skips_checks_is_never_written() {
+        let directory = TestDirectory::new();
+        let id = {
+            let store = Store::open(&directory.0).unwrap();
+            let record = Record::open(
+                store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(),
+                unlisted(),
+                skips,
+            );
+            record.loaded();
+            let (program, _) =
+                record.start_program(RunsOn { model: Some(choosable("one")), mode: Some(choosable("asks")) });
+            let on = RunsOn { model: Some(choosable("one")), mode: Some(choosable("skips")) };
+            record.program_said(program, said(&on), on);
+            let settings = record.subscribe().unwrap().0.settings;
+            assert_eq!(settings.mode.as_deref(), Some("skips said"), "the mode in force was not told");
+            record.id()
+        };
+
+        let file = std::fs::read_to_string(directory.thread_file(id.0)).unwrap();
+        let store = Store::open(&directory.0).unwrap();
+        let record = Record::open(store.resume(store.load(id).unwrap()), unlisted(), skips);
+        record.loaded();
+
+        assert!(!file.contains("skips said"), "{file}");
+        let settings = record.subscribe().unwrap().0.settings;
+        assert_eq!((settings.model.as_deref(), settings.mode.as_deref()), (Some("one said"), None));
     }
 
     /// What the thread runs on is kept apart from what became of the user's last pick: a choice that lapsed, or that
