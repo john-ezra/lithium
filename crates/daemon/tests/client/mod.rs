@@ -29,7 +29,7 @@ pub struct SocketPath(pub PathBuf, std::sync::Mutex<Vec<Run>>, TestFolder);
 impl SocketPath {
     pub fn new() -> Self {
         let folder = TestFolder::new("nullcoded-test", "/".len() + SOCKET.len());
-        Self(folder.path().join(SOCKET), Default::default(), folder)
+        Self(folder.socket(SOCKET), Default::default(), folder)
     }
 
     /// The daemon's state directory, beside the socket.

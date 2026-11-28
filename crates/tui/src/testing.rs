@@ -319,20 +319,23 @@ pub(crate) fn rows(frame: &str) -> Vec<String> {
     rows.filter(|row| !row.is_empty()).collect()
 }
 
-/// The longest name of a socket a test binds in its [`TestDirectory`].
-const LONGEST_SOCKET_NAME: usize = 20;
+/// The longest path inside its [`TestDirectory`] that a test binds or reaches a socket at, in bytes: the one whose
+/// name holds what a terminal must not be shown.
+const LONGEST_SOCKET_NAME: usize = 27;
 
 /// A private directory of its own for one test, `0`, which is a [`TestFolder`] that goes when dropped.
-pub(crate) struct TestDirectory(
-    pub(crate) std::path::PathBuf,
-    #[expect(dead_code, reason = "held only to be dropped with the test directory, which removes the folder")]
-    TestFolder,
-);
+pub(crate) struct TestDirectory(pub(crate) std::path::PathBuf, TestFolder);
 
 impl TestDirectory {
-    /// Makes one named for `name`, in which a socket of a name up to [`LONGEST_SOCKET_NAME`] bytes long fits.
+    /// Makes one named for `name`, in which a socket fits anywhere up to [`LONGEST_SOCKET_NAME`] bytes inside it.
     pub(crate) fn new(name: &str) -> Self {
         let folder = TestFolder::new(&format!("nullcode-{name}"), "/".len() + LONGEST_SOCKET_NAME);
         Self(folder.path().to_owned(), folder)
+    }
+
+    /// The path `inside` the directory at which a socket is bound or reached, as [`TestFolder::socket`] hands it out.
+    #[track_caller]
+    pub(crate) fn socket(&self, inside: &str) -> std::path::PathBuf {
+        self.1.socket(inside)
     }
 }

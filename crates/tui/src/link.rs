@@ -425,7 +425,7 @@ mod tests {
     /// A private directory for one test, with the path of a socket in it.
     fn socket_place(name: &str) -> (TestDirectory, PathBuf) {
         let directory = TestDirectory::new(name);
-        let path = directory.0.join("nullcoded.sock");
+        let path = directory.socket("nullcoded.sock");
         (directory, path)
     }
 

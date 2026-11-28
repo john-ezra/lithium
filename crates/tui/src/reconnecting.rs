@@ -50,7 +50,7 @@ impl Places {
     }
 
     fn socket(&self) -> PathBuf {
-        self.directory.0.join("nullcoded.sock")
+        self.directory.socket("nullcoded.sock")
     }
 
     fn state(&self) -> PathBuf {
@@ -386,7 +386,7 @@ impl Held {
 impl Relay {
     fn new(places: &Places) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-        let path = places.directory.0.join("relay.sock");
+        let path = places.directory.socket("relay.sock");
         let (telling, told) = mpsc::unbounded_channel();
         let next = Arc::new(Mutex::new(Next::Carry));
         let sent = Sent::default();

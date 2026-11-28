@@ -829,6 +829,9 @@ pub(crate) mod tests {
     /// directory's `threads/` and a thread's file among it.
     const LONGEST_INSIDE: usize = 32;
 
+    /// The state directory's name inside a [`TestDirectory`].
+    const STATE: &str = "state";
+
     /// A test's state directory, `0`, which is left for the store to make, inside a [`TestFolder`] of the test's own,
     /// so that whatever the test keeps [beside](Self::beside) the state goes with it, and a socket may be bound at
     /// any path of up to [`LONGEST_INSIDE`] bytes in it.
@@ -837,7 +840,7 @@ pub(crate) mod tests {
     impl TestDirectory {
         pub(crate) fn new() -> Self {
             let own = TestFolder::new("nullcoded-store-test", LONGEST_INSIDE);
-            Self(own.path().join("state"), own)
+            Self(own.path().join(STATE), own)
         }
 
         /// A path named `name` outside the state directory, which goes with the test directory.
@@ -845,8 +848,21 @@ pub(crate) mod tests {
             self.1.path().join(name)
         }
 
+        /// The path `inside` the test directory at which a socket is bound or reached, as [`TestFolder::socket`]
+        /// hands it out.
+        #[track_caller]
+        pub(crate) fn socket(&self, inside: &str) -> PathBuf {
+            self.1.socket(inside)
+        }
+
         pub(crate) fn thread_file(&self, id: u64) -> PathBuf {
-            self.0.join("threads").join(format!("{id}.jsonl"))
+            self.1.path().join(thread_file_inside(id))
+        }
+
+        /// The path of thread `id`'s file, for a test that binds a socket in the file's place.
+        #[track_caller]
+        pub(crate) fn thread_file_as_socket(&self, id: u64) -> PathBuf {
+            self.socket(&thread_file_inside(id))
         }
 
         /// The lines of thread `id`'s file after its header.
@@ -854,6 +870,11 @@ pub(crate) mod tests {
             let text = std::fs::read_to_string(self.thread_file(id)).unwrap();
             text.lines().skip(1).map(str::to_owned).collect()
         }
+    }
+
+    /// Where thread `id`'s file is inside a [`TestDirectory`].
+    fn thread_file_inside(id: u64) -> String {
+        format!("{STATE}/threads/{id}.jsonl")
     }
 
     /// How many thread files in `directory` this process holds open, by the file the system says each of its

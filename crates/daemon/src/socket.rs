@@ -83,7 +83,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_client_of_another_account_is_closed_unread_and_the_next_rightful_client_is_accepted() {
         let directory = crate::store::tests::TestDirectory::new();
-        let path = directory.beside("nullcoded.sock");
+        let path = directory.socket("nullcoded.sock");
         let socket = LocalSocket::bind(&path).unwrap();
         // Expecting another account makes this process, which runs the client, the stranger.
         let expected = LocalUser(LocalUser::current().0.wrapping_add(1));
@@ -119,8 +119,7 @@ mod tests {
         let directory = crate::store::tests::TestDirectory::new();
         // The two meet in a window of a few system calls, which enough rounds are all but certain to hit.
         for round in 0..300 {
-            let path = directory.0.join(format!("{round}.sock"));
-            DirBuilder::new().recursive(true).mode(0o700).create(&directory.0).unwrap();
+            let path = directory.socket(&format!("{round}.sock"));
             // What a daemon that was killed leaves: a socket file nothing listens on. It never listened, since a
             // process another test starts holds a copy of every descriptor until it runs its program, and would
             // answer on a socket that had.

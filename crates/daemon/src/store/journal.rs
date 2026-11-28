@@ -893,7 +893,7 @@ pub(super) mod tests {
         let store = Store::open_holding(&directory.0, 1).unwrap();
         let journal = Arc::new(store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap().journal);
         let _last = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap().journal;
-        let (path, aside) = (directory.thread_file(1), directory.0.join("aside"));
+        let (path, aside) = (directory.thread_file_as_socket(1), directory.0.join("aside"));
         std::fs::rename(&path, &aside).unwrap();
 
         let mut refused = Vec::new();

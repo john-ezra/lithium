@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 /// The longest a socket's path may be: macOS allows 104 bytes with the zero that ends it, and Linux 108.
-const LONGEST_SOCKET: usize = 104 - 1;
+const LONGEST_SOCKET_PATH: usize = 104 - 1;
 
 /// How long a removal goes on trying while something the test started still writes in its folder, as a daemon's
 /// task may for a moment once a test has failed in the middle of what it asked: far longer than any one write takes,
@@ -18,28 +18,56 @@ const SETTLING: Duration = Duration::from_secs(5);
 
 /// A folder of a test's own, private to this user, which goes, with all it holds, once it is dropped. It is named
 /// with every link resolved, as the system and Git name it, so that a test's paths compare with theirs where the
-/// temporary directory is reached through a link, as macOS's is.
-pub struct TestFolder(PathBuf);
+/// temporary directory is reached through a link, as macOS's is. It hands out every path a socket is bound or reached
+/// at inside it, so that none is longer than the room it was made with.
+pub struct TestFolder {
+    path: PathBuf,
+    room: usize,
+}
 
 impl TestFolder {
-    /// A new folder named for `name`, the process, and a count, in the temporary directory or, where a socket's path
-    /// up to `room` bytes longer than the folder's could be too long for the system there, in `/tmp`, whatever
-    /// `TMPDIR` is.
+    /// A new folder named for `name`, the process, and a count, placed so that a socket fits anywhere up to `room`
+    /// bytes inside it, whatever `TMPDIR` is.
     pub fn new(name: &str, room: usize) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let own = format!("{name}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-        let resolved = |directory: &Path| std::fs::canonicalize(directory).expect("the temporary directory is there");
-        let mut folder = resolved(&std::env::temp_dir()).join(&own);
-        if folder.as_os_str().len() + room > LONGEST_SOCKET {
-            folder = resolved(Path::new("/tmp")).join(own);
-        }
-        std::fs::DirBuilder::new().mode(0o700).create(&folder).expect("the test's folder is made");
-        Self(folder)
+        let path = with_room_for_sockets(&own, room);
+        std::fs::DirBuilder::new().mode(0o700).create(&path).expect("the test's folder is made");
+        Self { path, room }
     }
 
     pub fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
+
+    /// The path `inside` the folder, at which a socket may be bound or reached. Panics, at the caller, if `inside`
+    /// goes further than the room the folder was made with, on every system, rather than only on one whose temporary
+    /// directory leaves no slack.
+    #[track_caller]
+    pub fn socket(&self, inside: &str) -> PathBuf {
+        let further = "/".len() + inside.len();
+        if further > self.room {
+            let test = std::thread::current().name().unwrap_or("a test").to_owned();
+            panic!(
+                "{test} asks for a socket at {inside:?}, {further} bytes past its folder {}, which was made with room \
+                 for {}: give the folder room for the longest socket path the test asks it for",
+                self.path.display(),
+                self.room,
+            );
+        }
+        self.path.join(inside)
+    }
+}
+
+/// The path `name` in the temporary directory or, where a socket's path up to `room` bytes longer would be too long
+/// for the system there, in `/tmp`, with every link resolved. Panics if neither place leaves the room.
+fn with_room_for_sockets(name: &str, room: usize) -> PathBuf {
+    let places = [std::env::temp_dir(), PathBuf::from("/tmp")];
+    let resolved = places.iter().map(|place| std::fs::canonicalize(place).expect("the temporary directory is there"));
+    let mut named = resolved.map(|place| place.join(name));
+    named.find(|path| path.as_os_str().len() + room <= LONGEST_SOCKET_PATH).unwrap_or_else(|| {
+        panic!("in no place does {name} leave room for a socket {room} bytes inside it, in {LONGEST_SOCKET_PATH} bytes")
+    })
 }
 
 /// The folder is removed, or the test is told why it could not be. Where it cannot be at once, every folder in it is
@@ -49,7 +77,7 @@ impl TestFolder {
 /// left.
 impl Drop for TestFolder {
     fn drop(&mut self) {
-        let folder = &self.0;
+        let folder = &self.path;
         let Err(first) = remove(folder) else { return };
         let deadline = Instant::now() + SETTLING;
         let last = loop {
@@ -120,12 +148,77 @@ mod tests {
         assert!(!path.exists(), "the folder is left");
     }
 
-    /// A folder is put where a socket's path `room` bytes longer than its own fits the system's limit.
-    #[test]
-    fn a_folder_leaves_room_for_a_socket_in_it() {
-        let folder = TestFolder::new("nullcode-testing-test", 40);
+    /// The name of the folder [`a_socket_path_handed_out_fits_the_system`] makes.
+    const PLACED: &str = "nullcode-testing-placed";
 
-        assert!(folder.path().as_os_str().len() + 40 <= LONGEST_SOCKET);
+    /// The room [`a_socket_path_handed_out_fits_the_system`] makes its folder with.
+    const ROOM: usize = 10;
+
+    /// A socket path as far inside a folder as its room allows fits the system, and a socket is bound there. The
+    /// folder's place is said on the standard output, for the test that runs this one under temporary directories of
+    /// its own.
+    #[test]
+    fn a_socket_path_handed_out_fits_the_system() {
+        let folder = TestFolder::new(PLACED, ROOM);
+        let path = folder.socket(&"s".repeat(ROOM - "/".len()));
+
+        let bound = std::os::unix::net::UnixListener::bind(&path);
+
+        println!("placed in {}", folder.path().parent().unwrap().display());
+        assert!(path.as_os_str().len() <= LONGEST_SOCKET_PATH, "{} is too long for a socket", path.display());
+        bound.expect("a socket is bound at the path handed out");
+    }
+
+    /// Under a temporary directory reached through a link, whose resolved path puts a folder and its room at, just
+    /// short of, and just past the limit, a socket path handed out always fits, in the temporary directory while it
+    /// can and in `/tmp` once it cannot.
+    #[test]
+    fn wherever_the_temporary_directory_is_a_socket_path_handed_out_fits() {
+        // Room for every long temporary directory made here, which only `/tmp` can be relied on to leave.
+        let places = TestFolder::new("nullcode-testing-places", 50);
+        let resolved = |path: &Path| std::fs::canonicalize(path).unwrap();
+        // The length of the temporary directory that puts the folder and its room at the limit with a process id of
+        // one digit; each digit more takes one away.
+        let at_limit = LONGEST_SOCKET_PATH - ROOM - "/".len() - PLACED.len() - "-".len() - "-0".len() - 1;
+        let mut seen = Vec::new();
+        for length in at_limit - 8..=at_limit + 1 {
+            let real = places.path().join("p".repeat(length - places.path().as_os_str().len() - "/".len()));
+            std::fs::create_dir(&real).unwrap();
+            let link = places.path().join(format!("{length}"));
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let test = "tests::a_socket_path_handed_out_fits_the_system";
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env("TMPDIR", &link)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&run.stdout);
+            let failed = String::from_utf8_lossy(&run.stderr);
+            assert!(run.status.success(), "under a temporary directory {length} bytes long: {said}{failed}");
+            let placed = said.lines().find_map(|line| line.strip_prefix("placed in ")).expect("the test says where");
+            seen.push(Path::new(placed) == real);
+        }
+
+        assert!(seen.contains(&true), "no folder was put in a temporary directory that left the room");
+        assert!(seen.contains(&false), "no temporary directory was too long for the folder: {seen:?}");
+        assert_eq!(resolved(&places.path().join(format!("{at_limit}"))).as_os_str().len(), at_limit);
+    }
+
+    /// A test that asks its folder for a socket path further inside than the room it made the folder with is refused,
+    /// in words that name the test, the path, and the room, whatever the system.
+    #[test]
+    fn a_socket_further_inside_than_the_room_is_refused_in_words_naming_the_test() {
+        let folder = TestFolder::new("nullcode-testing-test", "/".len() + "sock".len());
+
+        let fits = folder.socket("sock");
+        let said =
+            std::panic::catch_unwind(|| folder.socket("socks")).expect_err("a path past the room was handed out");
+
+        assert_eq!(fits, folder.path().join("sock"));
+        let said = said.downcast::<String>().expect("it says why");
+        let test = std::thread::current().name().unwrap_or("a test").to_owned();
+        assert!(said.starts_with(&format!("{test} asks for a socket at \"socks\", 6 bytes past its folder")), "{said}");
+        assert!(said.contains("which was made with room for 5"), "{said}");
     }
 
     /// A folder holding one the test left unwritable is removed, and the test, otherwise passing, fails, as it left it
