@@ -970,6 +970,12 @@ impl Conversation {
         original
     }
 
+    /// Takes up `editing` again, an edit that ended with an earlier page of the thread.
+    pub fn edit_again(&mut self, app: &App, editing: Editing) {
+        self.editing = Some(editing);
+        self.add_new(app);
+    }
+
     /// Ends the edit, if one runs, and returns it.
     pub fn end_edit(&mut self, app: &App) -> Option<Editing> {
         let editing = self.editing.take();

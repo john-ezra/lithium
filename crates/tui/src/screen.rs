@@ -681,10 +681,22 @@ struct Kept {
 /// What was typed in the message box of a thread followed and not shown, and not sent, and what its page says of it.
 #[derive(Default)]
 struct Draft {
+    /// What the box held before an edit of a waiting message, if one goes with it.
     text: String,
     /// The files attached to it.
     files: Vec<Upload>,
     notes: Vec<String>,
+    /// The edit of a waiting message that the box held as its page went, which comes back with the page, as T3 Code
+    /// keeps an edit across going to another thread.
+    edit: Option<Edit>,
+}
+
+/// An edit of a waiting message, kept while its thread does not show.
+struct Edit {
+    message: ItemId,
+    /// The message's text as the edit began.
+    original: String,
+    typed: String,
 }
 
 /// What the screen has asked the daemon to open, which it answers in the order asked.
@@ -776,8 +788,9 @@ struct Screen {
     agents: Agents,
     actions: Actions,
     search: Search,
-    /// The view the search shows in place of, which escape goes back to.
-    searched_from: Option<Over>,
+    /// The view the search shows in place of, which stays as it was, unseen, for escape to give back, and what had the
+    /// keyboard in it.
+    searched_from: Option<(Over, Option<AnyWidget>)>,
     /// What find is to look for in a thread chosen in the search once it shows, from the message that matched.
     find_after: Option<(ThreadId, String, ItemId)>,
     /// The home directory, which folders show from as `~`.
@@ -1600,25 +1613,25 @@ impl Screen {
     /// says of that, or which is forgotten if it had yet to start.
     fn show_page(&mut self, app: &App, shown: Shown) {
         self.nowhere = false;
-        // An edit of a waiting message ends with its page, which keeps what its box held before the edit.
         let edited = match &self.shown {
             Shown::Thread(conversation) => conversation.borrow_mut().end_edit(app),
             Shown::New(_) => None,
         };
-        let text = edited.map_or_else(|| self.message.text(), |edited| edited.draft);
+        let (text, edit) = match edited {
+            Some(Editing { message, original, draft }) => {
+                (draft, Some(Edit { message, original, typed: self.message.text() }))
+            }
+            None => (self.message.text(), None),
+        };
         let files = std::mem::take(&mut self.attached);
-        let typed = Draft { text, files, notes: std::mem::take(&mut self.notes) };
+        let typed = Draft { text, files, notes: std::mem::take(&mut self.notes), edit };
         self.body.clear();
         let draft = match &shown {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 self.body.add(&conversation.view);
                 let thread = conversation.thread();
-                let kept = |started_by| Draft {
-                    text: self.kept_drafts.read(started_by),
-                    files: Vec::new(),
-                    notes: Vec::new(),
-                };
+                let kept = |started_by| Draft { text: self.kept_drafts.read(started_by), ..Draft::default() };
                 self.drafts.remove(&thread.id).or_else(|| thread.started_by.map(kept))
             }
             Shown::New(_) => {
@@ -1632,7 +1645,8 @@ impl Screen {
                 if let Some(started_by) = left.started_by {
                     self.kept_drafts.keep_now(started_by, &typed.text);
                 }
-                if !typed.text.is_empty() || !typed.files.is_empty() || !typed.notes.is_empty() {
+                let Draft { text, files, notes, edit } = &typed;
+                if !text.is_empty() || !files.is_empty() || !notes.is_empty() || edit.is_some() {
                     self.drafts.insert(left.id, typed);
                 }
                 self.followed.insert(left.id, left);
@@ -1646,11 +1660,15 @@ impl Screen {
             }
             Shown::New(_) => {}
         }
-        let Draft { text, files, notes } = draft.unwrap_or_default();
+        let Draft { text, files, notes, edit } = draft.unwrap_or_default();
+        self.notes = notes;
+        let text = match edit {
+            Some(edit) => self.edit_again(app, edit, text),
+            None => text,
+        };
         self.message.set_text(text);
         self.attached = files;
         self.follow_menu(false);
-        self.notes = notes;
         self.reveal(app);
         self.follow_delegated(app);
         self.find_waiting(app);
@@ -2018,7 +2036,13 @@ impl Screen {
             Over::Chooser => self.chooser.hide(),
             Over::Agents => self.agents.hide(),
             Over::Actions => self.actions.hide(),
-            Over::Search => self.search.hide(),
+            Over::Search => {
+                self.search.hide();
+                // What the search showed in place of goes with it, where escape did not give it back.
+                if let Some((under, _)) = self.searched_from.take() {
+                    self.hide(under);
+                }
+            }
         }
     }
 
@@ -2684,6 +2708,23 @@ impl Screen {
         }
     }
 
+    /// What the box of the thread shown holds as it comes back with `edit`, an edit of a waiting message that went with
+    /// it, over `draft`, what the box held before the edit: the edit, taken up again, if the message still waits; or
+    /// else, if the edit changed it, what was typed for it above the draft, as an edit the daemon refused is, which the
+    /// page says; or else the draft.
+    fn edit_again(&mut self, app: &App, Edit { message, original, typed }: Edit, draft: String) -> String {
+        let Shown::Thread(conversation) = &self.shown else { return draft };
+        if conversation.borrow().thread().users_waiting(message) {
+            conversation.borrow_mut().edit_again(app, Editing { message, original, draft });
+            return typed;
+        }
+        if typed == original || typed.trim().is_empty() {
+            return draft;
+        }
+        self.note("The message being edited no longer waits. The edit is in the box.".to_owned());
+        above(vec![typed], &draft)
+    }
+
     /// Empties the box shown, of its text and the files attached.
     fn empty_box(&mut self) {
         self.message.set_text("");
@@ -2868,23 +2909,48 @@ impl Screen {
         self.redraw(app);
     }
 
-    /// Shows the search in place of the page or of the view that shows there, which escape goes back to.
+    /// Shows the search in place of the page or of the view that shows there, which escape goes back to. A view stays
+    /// as it is under the search, as T3 Code's palette leaves what it covers in place.
     fn show_search(&mut self, app: &App) {
-        self.searched_from = self.over;
+        let focused = app.focused();
+        if let Some(over) = self.over.take() {
+            self.view_of(over).visible(false);
+            self.searched_from = Some((over, focused));
+        }
         self.cover(app, Over::Search);
+    }
+
+    /// The view that shows `over`.
+    fn view_of(&self, over: Over) -> &View {
+        match over {
+            Over::List => &self.list.view,
+            Over::Changes => &self.changes.view,
+            Over::Terminal => &self.terminal.view,
+            Over::Chooser => &self.chooser.view,
+            Over::Agents => &self.agents.view,
+            Over::Actions => &self.actions.view,
+            Over::Search => &self.search.view,
+        }
     }
 
     /// Acts on `key` while the search shows, and says whether it did: a key it does not take is typed.
     fn search_key(&mut self, app: &App, key: &KeyEvent) -> bool {
         let Some(chosen) = self.search.key(key, &self.list) else { return false };
         match chosen {
-            // Each view comes back as its key shows it.
             Some(search::Chosen::Back) => match self.searched_from.take() {
-                Some(Over::Actions) => self.show_actions(app),
-                Some(Over::Chooser) => self.show_chooser(app),
-                Some(over) => self.cover(app, over),
+                Some((over, focused)) => {
+                    self.hide(Over::Search);
+                    self.over = Some(over);
+                    self.view_of(over).visible(true);
+                    if let Some(focused) = focused {
+                        app.focus(&focused);
+                    }
+                    self.draw_over(app);
+                }
                 None => self.reveal(app),
             },
+            // As ctrl+t does, the new thread being started, which holds its first message, keeps the page.
+            Some(search::Chosen::Open(_) | search::Chosen::Find { .. }) if self.starting() => self.draw_over(app),
             Some(search::Chosen::Open(id)) => {
                 self.find_after = None;
                 self.open(app, id);
@@ -4394,6 +4460,32 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow()), [start_in_worktree(Some("main"))]);
     }
 
+    /// A thread chosen in the search while a new thread starts in a worktree does not take the new thread's place, as
+    /// ctrl+t does not, so the first message and its files reach the thread once the daemon has started it.
+    #[test]
+    fn a_thread_chosen_in_the_search_while_a_new_thread_starts_leaves_its_first_message_to_reach_it() {
+        let (app, sent) = listing(100, 24, vec![summary(1, PROJECT, "Earlier question", ThreadState::Idle)]);
+        app.press("ctrl+t");
+        app.press("n");
+        app.press("ctrl+g");
+        app.type_text("feat/login");
+        app.press("tab");
+        let pasted = "x".repeat(32 * 1024);
+        app.paste(&pasted);
+        app.type_text("Hello");
+        app.press("enter");
+        app.press("ctrl+k");
+        app.press("enter");
+        app.proxy().send(DaemonMessage::Opened { thread: Thread::new(ThreadId(9), "test", PROJECT) }).unwrap();
+        settled(&app);
+
+        let Some(ClientMessage::Send { thread, text, attachments, .. }) = unnamed(&sent.borrow()).pop() else {
+            panic!("the first message was not sent")
+        };
+        assert_eq!((thread, text.as_str(), attachments.len()), (ThreadId(9), "Hello", 1));
+        assert_eq!(attachments[0].bytes, Bytes(pasted.into_bytes()));
+    }
+
     /// A thread started in a worktree that the daemon no longer has once the link is back becomes a new thread where
     /// it worked, which, like any new thread, starts in its folder itself until ctrl+g says otherwise.
     #[test]
@@ -4415,6 +4507,52 @@ mod tests {
         assert!(!let_go.contains("worktree on"), "{let_go}");
         assert!(keys(&let_go).contains("ctrl+g worktree"), "{let_go}");
         assert_eq!(unnamed(&sent.borrow()).last(), Some(&start(Some("test"), PROJECT)));
+    }
+
+    /// An edit of a waiting message goes with its thread when another thread shows, and is in the box again on coming
+    /// back while the message waits, to save; once the message no longer waits, what was typed for it is in the box
+    /// above what the box held before the edit, and the page says so.
+    #[test]
+    fn an_edit_of_a_waiting_message_outlasts_opening_another_thread_and_is_kept_once_the_message_has_gone() {
+        let others = vec![
+            summary(1, PROJECT, "Earlier question", ThreadState::Idle),
+            summary(2, PROJECT, "Fix the flaky test", ThreadState::Idle),
+        ];
+        let (app, sent) = listing(100, 24, others);
+        for message in
+            [waiting(2, "Ping"), event(ThreadEvent::TurnStarted { message: ItemId(2) }), waiting(3, "Queued")]
+        {
+            app.proxy().send(message).unwrap();
+        }
+        settled(&app);
+        let away_and_back = |app: &TestApp, meanwhile: Option<ThreadEvent>| {
+            app.press("ctrl+k");
+            app.press("enter");
+            app.proxy().send(DaemonMessage::Opened { thread: Thread::new(ThreadId(2), "test", PROJECT) }).unwrap();
+            if let Some(meanwhile) = meanwhile {
+                app.proxy().send(event(meanwhile)).unwrap();
+            }
+            settled(app);
+            app.press("ctrl+k");
+            app.press("enter");
+            settled(app)
+        };
+        app.type_text("draft");
+        app.press("ctrl+q");
+        app.type_text(", changed");
+        let back = away_and_back(&app, None);
+        app.press("enter");
+        let saved = settled(&app);
+        app.press("ctrl+q");
+        app.type_text(" again");
+        let gone = away_and_back(&app, Some(ThreadEvent::Steered { message: ItemId(3) }));
+
+        assert!(in_order(&back, &["Queued", "editing", "│ Queued, changed"]), "{back}");
+        assert!(saved.contains("│ draft") && !saved.contains("editing"), "{saved}");
+        let edited = ClientMessage::EditWaiting { thread: THREAD, item: ItemId(3), text: "Queued, changed".to_owned() };
+        assert!(sent.borrow().contains(&edited), "the edit was not saved");
+        assert!(in_order(&gone, &["no longer waits", "│ Queued again", "│ draft"]), "{gone}");
+        assert!(!gone.contains("editing"), "the edit outlived its message:\n{gone}");
     }
 
     /// A thread chosen in the list shows once the daemon has opened it only if the user still waits for it there: not
