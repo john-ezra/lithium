@@ -33,6 +33,7 @@ pub use claude::{ADAPTER as CLAUDE_ADAPTER, Claude, ClaudeAgent, takes_up as cla
 pub use codex::{Codex, CodexAgent};
 pub use daemon::Agents;
 pub use git::Git;
+pub use git::SETTINGS as GIT_SETTINGS;
 pub use socket::LocalSocket;
 pub use store::{Store, VERSION as THREAD_VERSION, read_thread, state_directory};
 pub use terminal::Terminals;

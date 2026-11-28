@@ -484,6 +484,7 @@ impl Spawned {
             .env("SHELL", "/bin/sh")
             .env("HOME", &home)
             .env("ENV", "")
+            .env("HISTFILE", "/dev/null")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())

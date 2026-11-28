@@ -822,46 +822,47 @@ pub(crate) mod tests {
         pub(super) static AFTER_LOCKING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
     }
-    use std::sync::atomic::AtomicU32;
+    use nullcode_testing::TestFolder;
     use std::time::Duration;
 
     /// The most a path inside a [`TestDirectory`] may add to its own, so that a socket may be bound at it: the state
     /// directory's `threads/` and a thread's file among it.
     const LONGEST_INSIDE: usize = 32;
 
-    /// The longest a test directory's own path may be, so that a socket at any path inside it fits: macOS allows a
-    /// socket's path 104 bytes with the zero that ends it, and Linux 108.
-    const LONGEST_DIRECTORY: usize = 104 - 1 - LONGEST_INSIDE;
+    /// The state directory's name inside a [`TestDirectory`].
+    const STATE: &str = "state";
 
-    /// A test's state directory, `0`, which is left for the store to make, inside a directory of the test's own that
-    /// goes, with all it holds, once the test is done, so that whatever the test keeps [beside](Self::beside) the
-    /// state goes with it. Both are named with every link resolved, as the system and Git name them, so that a test's
-    /// paths compare with theirs where the temporary directory is reached through a link, as macOS's is. The test's
-    /// own is in the temporary directory or, where a socket's path in it could be too long for the system, in `/tmp`,
-    /// so that a socket may be bound at any path of up to [`LONGEST_INSIDE`] bytes in it, whatever `TMPDIR` is.
-    pub(crate) struct TestDirectory(pub PathBuf, PathBuf);
+    /// A test's state directory, `0`, which is left for the store to make, inside a [`TestFolder`] of the test's own,
+    /// so that whatever the test keeps [beside](Self::beside) the state goes with it, and a socket may be bound at
+    /// any path of up to [`LONGEST_INSIDE`] bytes in it.
+    pub(crate) struct TestDirectory(pub PathBuf, TestFolder);
 
     impl TestDirectory {
         pub(crate) fn new() -> Self {
-            static NEXT: AtomicU32 = AtomicU32::new(0);
-            let name = format!("nullcoded-store-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-            let resolved =
-                |directory: &Path| std::fs::canonicalize(directory).expect("the temporary directory is there");
-            let mut own = resolved(&std::env::temp_dir()).join(&name);
-            if own.as_os_str().len() > LONGEST_DIRECTORY {
-                own = resolved(Path::new("/tmp")).join(name);
-            }
-            std::fs::create_dir(&own).unwrap();
-            Self(own.join("state"), own)
+            let own = TestFolder::new("nullcoded-store-test", LONGEST_INSIDE);
+            Self(own.path().join(STATE), own)
         }
 
         /// A path named `name` outside the state directory, which goes with the test directory.
         pub(crate) fn beside(&self, name: &str) -> PathBuf {
-            self.1.join(name)
+            self.1.path().join(name)
+        }
+
+        /// The path `inside` the test directory at which a socket is bound or reached, as [`TestFolder::socket`]
+        /// hands it out.
+        #[track_caller]
+        pub(crate) fn socket(&self, inside: &str) -> PathBuf {
+            self.1.socket(inside)
         }
 
         pub(crate) fn thread_file(&self, id: u64) -> PathBuf {
-            self.0.join("threads").join(format!("{id}.jsonl"))
+            self.1.path().join(thread_file_inside(id))
+        }
+
+        /// The path of thread `id`'s file, for a test that binds a socket in the file's place.
+        #[track_caller]
+        pub(crate) fn thread_file_as_socket(&self, id: u64) -> PathBuf {
+            self.socket(&thread_file_inside(id))
         }
 
         /// The lines of thread `id`'s file after its header.
@@ -869,6 +870,11 @@ pub(crate) mod tests {
             let text = std::fs::read_to_string(self.thread_file(id)).unwrap();
             text.lines().skip(1).map(str::to_owned).collect()
         }
+    }
+
+    /// Where thread `id`'s file is inside a [`TestDirectory`].
+    fn thread_file_inside(id: u64) -> String {
+        format!("{STATE}/threads/{id}.jsonl")
     }
 
     /// How many thread files in `directory` this process holds open, by the file the system says each of its
@@ -898,12 +904,6 @@ pub(crate) mod tests {
         }
         let path = std::ffi::CStr::from_bytes_until_nul(&path).ok()?;
         Some(PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes())))
-    }
-
-    impl Drop for TestDirectory {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.1);
-        }
     }
 
     /// The store in `directory`, opened and started as a daemon starts it, every thread file read and none kept.

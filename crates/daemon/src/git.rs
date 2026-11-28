@@ -127,8 +127,9 @@ const TRACES: &str = "GIT_TRACE";
 const ASKS_WITH: &str = "SSH_ASKPASS";
 
 /// Settings every `git` the daemon runs is given on its command line, where they outrank the repository's and the
-/// user's, those given in the environment among them, and which reach every `git` it starts in turn, as a hook's.
-const SETTINGS: [&str; 3] = [
+/// user's, those given in the environment among them, and which reach every `git` it starts in turn, as a hook's. A
+/// test gives them to every `git` it runs itself too, so that none starts anything that outlives the test.
+pub const SETTINGS: [&str; 3] = [
     // Git's fsmonitor, a command or a daemon of Git's own, which would go on watching the worktree.
     "core.fsmonitor=false",
     // Maintenance and garbage collection, which Git runs by itself after some commands, in the background.
@@ -1320,11 +1321,12 @@ mod tests {
         environment
     }
 
-    /// Runs `git` in `folder` with `args`, reading no one's settings and given nothing of the test's environment but
-    /// its `PATH`, which must succeed.
+    /// Runs `git` in `folder` with `args`, reading no one's settings, given the daemon's [`SETTINGS`], and given
+    /// nothing of the test's environment but its `PATH`, which must succeed.
     pub(super) fn git(folder: &Path, args: &[&str]) -> String {
         let mut command = std::process::Command::new("git");
-        command.current_dir(folder).args(args).env_clear().envs(isolated());
+        command.current_dir(folder).args(SETTINGS.iter().flat_map(|setting| ["-c", setting]));
+        command.args(args).env_clear().envs(isolated());
         let output = command.output().expect("git runs");
         assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
         String::from_utf8(output.stdout).unwrap().trim_end().to_owned()
