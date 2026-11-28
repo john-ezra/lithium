@@ -1,5 +1,7 @@
 //! Delegation: a thread's agent hands a task to another agent, which runs it as a child thread, an ordinary thread
-//! given the task's text alone, and the child's result comes back to the delegating thread, its parent.
+//! given the task's text alone, and the child's result comes back to the delegating thread, its parent. The child
+//! works in its parent's folder, or in a new worktree made from the commit the parent's folder is at, which holds
+//! none of the parent's uncommitted edits.
 //!
 //! The parent's file holds each task, from its start, which names the child's id, reserved before the child's file
 //! is made, to its end, with what it came to, kept in the parent's own record so that it outlives the child; and how
@@ -17,8 +19,8 @@ use crate::daemon::Daemon;
 use crate::store::Store;
 use crate::thread::{Begun, Thread};
 use nullcode_protocol::{
-    Attachment, Item, ItemKind, Model, RuntimeMode, Selection, Task, TaskStatus, Thread as Snapshot, ThreadEvent,
-    ThreadId, ThreadState,
+    Attachment, Item, ItemKind, Model, NewWorktree, RuntimeMode, Selection, Task, TaskStatus, Thread as Snapshot,
+    ThreadEvent, ThreadId, ThreadState,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,6 +38,8 @@ pub(crate) struct Asked {
     /// The task's text, which the child is given as its first message.
     pub task: String,
     pub title: Option<String>,
+    /// Whether the child works in a new worktree of its own, rather than in its parent's folder.
+    pub worktree: bool,
     /// The kind of sub-agent the child acts as, which leads its message, if not a general one.
     pub role: Option<String>,
     /// The agent the child runs on, or the parent's.
@@ -116,7 +120,8 @@ pub(crate) async fn delegate(daemon: &Daemon, parent: ThreadId, asked: Asked) ->
         None | Some("general") => asked.task,
         Some(role) => format!("Act as the {role} sub-agent for this task.\n\n{}", asked.task),
     };
-    match daemon.start_child(&parent, &task, prompt).await {
+    let worktree = asked.worktree.then(NewWorktree::default);
+    match daemon.start_child(&parent, &task, worktree.as_ref(), prompt).await {
         Ok(child) => {
             tokio::spawn(follow(daemon.store().clone(), parent.clone(), child, task.id));
         }
