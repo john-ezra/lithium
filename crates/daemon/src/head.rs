@@ -11,6 +11,7 @@ use tokio::sync::broadcast::{self, error::RecvError, error::TryRecvError};
 use tokio::sync::mpsc;
 
 /// What asks for one thread's folder to be read.
+#[derive(Clone)]
 pub(crate) struct Heads(mpsc::UnboundedSender<()>);
 
 impl Heads {

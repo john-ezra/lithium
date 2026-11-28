@@ -51,8 +51,14 @@
 //! - Reading what changed in a folder, which the daemon does when the user asks, is a read as that is, which runs no
 //!   program of the user's for diffs and nothing in a submodule, and is bounded in time and in what it reads, as
 //!   [`diff`] says.
+//! - The Git actions of a thread, which the user asks for one at a time, are [`actions`]: a commit, a new branch for
+//!   one, and the reads that say what a commit would hold, which run in the folder and reach no remote; and a push
+//!   and a pull, which are the user's own Git reaching the remote his settings name, as his own `git push` and
+//!   `git pull` would. Those two are the only `git` of an action that reaches anything, and [`Purpose::Reach`] is
+//!   theirs alone.
 //! - Git speaks untranslated, whatever the user's language, as the daemon reads some of what it says.
 
+pub(crate) mod actions;
 mod diff;
 
 use crate::child::group::{Groups, Kept, Written};
@@ -139,6 +145,10 @@ const STATUS_PRINTED: usize = 16 * 1024 * 1024;
 /// the user's deletion only that long.
 const REMOVAL_LIMIT: Duration = Duration::from_secs(5 * 60);
 
+/// The longest each `git` of a Git action but a push or a pull may take before it is ended, as long as T3 Code gives a
+/// commit, whose hooks may run a project's whole checks.
+const ACTION_LIMIT: Duration = Duration::from_secs(10 * 60);
+
 /// The most the daemon keeps of what a `git` says, its last lines, which are what it failed with: far more than Git
 /// says of any failure, and little enough that a hook that says much more holds only that much of the daemon.
 const SAID: usize = 64 * 1024;
@@ -194,6 +204,18 @@ enum Purpose {
     /// To remove a worktree the user asked to remove, which runs nothing the user or the repository set up, and is
     /// ended after [`REMOVAL_LIMIT`].
     Remove,
+    /// To read what a commit would hold, staging it in an index and object store of the daemon's own beside the
+    /// repository's, so that nothing of the repository changes: it runs nothing the user or the repository set up,
+    /// but for the filters a staging runs, and is ended after [`ACTION_LIMIT`].
+    Draft,
+    /// To change the repository as a Git action the user asked for does locally, a commit or a new branch: it runs
+    /// the hooks the user or the repository set up, as the user's own `git commit` does, reaches no remote, and is
+    /// ended after [`ACTION_LIMIT`].
+    Act,
+    /// To push or to pull, as the user asked: the user's own Git, which reaches the remote his settings name, runs the
+    /// hooks they set up, and is given as long as it takes, as T3 Code gives it, since ending a pull part way through
+    /// its checkout would leave the folder half updated.
+    Reach,
 }
 
 impl Purpose {
@@ -201,7 +223,7 @@ impl Purpose {
     /// reach whatever the user's settings and environment let it, as the user's own `git worktree add` would; and not
     /// the daemon's own doing, which reaches no remote.
     fn asked(self) -> bool {
-        matches!(self, Self::Find | Self::Make)
+        matches!(self, Self::Find | Self::Make | Self::Reach)
     }
 }
 
@@ -336,7 +358,7 @@ impl Git {
     /// This, with `variables` in the environment every `git` starts from besides, as though the daemon had been
     /// started where they are set.
     #[cfg(test)]
-    fn given(mut self, variables: &[(&str, &OsStr)]) -> Self {
+    pub(crate) fn given(mut self, variables: &[(&str, &OsStr)]) -> Self {
         let environment = self.environment.as_mut().expect("only a test's git, with an environment of its own");
         environment.extend(variables.iter().map(|(name, value)| (name.into(), value.into())));
         self
@@ -593,6 +615,18 @@ impl Git {
         printed: usize,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     ) -> Result<Written, String> {
+        self.output_given(folder, purpose, printed, args, &[]).await
+    }
+
+    /// Runs `git` as [`output`](Self::output) does, with `given` in its environment besides.
+    async fn output_given(
+        &self,
+        folder: &Path,
+        purpose: Purpose,
+        printed: usize,
+        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+        given: &[(&str, &OsStr)],
+    ) -> Result<Written, String> {
         let groups = if matches!(purpose, Purpose::Undo) { &self.undoing } else { &self.groups };
         let cannot = |error: io::Error| match error.kind() {
             io::ErrorKind::NotFound if !folder.is_dir() => format!("{} is not there", folder.display()),
@@ -614,21 +648,30 @@ impl Git {
                 "Git had not made the worktree after {}, so the daemon stopped making it",
                 minutes(MAKING_LIMIT)
             ),
+            Purpose::Draft | Purpose::Act | Purpose::Reach => {
+                format!("Git had not finished after {}, so the daemon ended it", minutes(ACTION_LIMIT))
+            }
         };
         let deadline = match purpose {
-            Purpose::Read => Instant::now() + self.read_limit,
-            Purpose::Find | Purpose::Make | Purpose::Undo => Instant::now() + MAKING_LIMIT,
-            Purpose::Remove => Instant::now() + REMOVAL_LIMIT,
-            Purpose::Compare(deadline) => deadline.at,
+            Purpose::Read => Some(Instant::now() + self.read_limit),
+            Purpose::Find | Purpose::Make | Purpose::Undo => Some(Instant::now() + MAKING_LIMIT),
+            Purpose::Remove => Some(Instant::now() + REMOVAL_LIMIT),
+            Purpose::Compare(deadline) => Some(deadline.at),
+            Purpose::Draft | Purpose::Act => Some(Instant::now() + ACTION_LIMIT),
+            Purpose::Reach => None,
         };
-        if deadline <= Instant::now() {
+        if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
             return Err(overran());
         }
         let mut command = self.command(folder, purpose, args);
+        command.envs(given.iter().copied());
         let git = groups.start_session(NAMED, &mut command).map_err(cannot)?;
         let ended = AtomicBool::new(false);
         let limit = async {
-            tokio::time::sleep_until(deadline).await;
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
             ended.store(true, Ordering::Relaxed);
         };
         let written = git.output_when(limit, Kept { stdout: printed, stderr: SAID }).await;
@@ -642,7 +685,7 @@ impl Git {
     /// name a repository or a program to ask with, and as this
     /// module says Git may run for Null Code.
     fn command(&self, folder: &Path, purpose: Purpose, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Command {
-        let reads = matches!(purpose, Purpose::Read | Purpose::Find | Purpose::Compare(_));
+        let reads = matches!(purpose, Purpose::Read | Purpose::Find | Purpose::Compare(_) | Purpose::Draft);
         let mut command = Command::new("git");
         if let Some(environment) = &self.environment {
             command.env_clear().envs(environment.iter().map(|(name, value)| (name, value)));
@@ -655,7 +698,7 @@ impl Git {
         for setting in SETTINGS {
             command.arg("-c").arg(setting);
         }
-        if !matches!(purpose, Purpose::Make) {
+        if !matches!(purpose, Purpose::Make | Purpose::Act | Purpose::Reach) {
             // No folder is named so, so no hook is found to run.
             command.arg("-c").arg("core.hooksPath=/dev/null");
         }
@@ -801,7 +844,7 @@ fn unused_folder(worktrees: &Path, repository: &str, name: &str) -> Result<PathB
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::store::tests::TestDirectory;
 
@@ -874,7 +917,7 @@ mod tests {
 
     /// Runs `git` in `folder` with `args`, reading no one's settings, given the daemon's [`SETTINGS`], and given
     /// nothing of the test's environment but its `PATH`, which must succeed.
-    pub(super) fn git(folder: &Path, args: &[&str]) -> String {
+    pub(crate) fn git(folder: &Path, args: &[&str]) -> String {
         let mut command = std::process::Command::new("git");
         command.current_dir(folder).args(SETTINGS.iter().flat_map(|setting| ["-c", setting]));
         command.args(args).env_clear().envs(isolated());
