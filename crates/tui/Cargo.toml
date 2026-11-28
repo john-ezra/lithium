@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 nullcode-protocol.workspace = true
 opentui.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 

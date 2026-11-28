@@ -14,6 +14,7 @@ pub(super) const TOOL: Tool = Tool {
                   task there on. Takes no arguments.",
     input: || json!({"type": "object", "properties": {}, "additionalProperties": false}),
     access: Access::Reads,
+    open_world: false,
     call,
 };
 

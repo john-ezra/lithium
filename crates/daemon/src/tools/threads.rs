@@ -67,6 +67,7 @@ pub(super) const LIST: Tool = Tool {
         })
     },
     access: Access::Reads,
+    open_world: false,
     call: list,
 };
 
@@ -95,6 +96,7 @@ pub(super) const READ: Tool = Tool {
         })
     },
     access: Access::Reads,
+    open_world: false,
     call: read,
 };
 
@@ -118,6 +120,7 @@ pub(super) const WAIT_TOOL: Tool = Tool {
         })
     },
     access: Access::Reads,
+    open_world: false,
     call: wait,
 };
 
@@ -142,6 +145,7 @@ pub(super) const INTERRUPT: Tool = Tool {
         })
     },
     access: Access::Acts,
+    open_world: false,
     call: interrupt,
 };
 

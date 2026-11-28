@@ -32,6 +32,7 @@ pub(super) const TOOL: Tool = Tool {
         })
     },
     access: Access::Acts,
+    open_world: false,
     call: send,
 };
 

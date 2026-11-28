@@ -34,6 +34,7 @@ pub(super) const DELEGATE: Tool = Tool {
                   `task`.",
     input: delegate_input,
     access: Access::Acts,
+    open_world: false,
     call: delegate,
 };
 
@@ -52,6 +53,7 @@ pub(super) const STATUS: Tool = Tool {
         })
     },
     access: Access::Reads,
+    open_world: false,
     call: status,
 };
 
@@ -74,6 +76,7 @@ pub(super) const CANCEL: Tool = Tool {
         })
     },
     access: Access::Acts,
+    open_world: false,
     call: cancel,
 };
 

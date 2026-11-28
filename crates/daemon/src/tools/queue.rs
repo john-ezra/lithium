@@ -50,6 +50,7 @@ pub(super) const QUEUE: Tool = Tool {
     access: Access::ActsWhen(|arguments| {
         !matches!(arguments.get("action").and_then(Value::as_str), Some("list" | "read"))
     }),
+    open_world: false,
     call: queue,
 };
 
@@ -75,6 +76,7 @@ pub(super) const PENDING_REQUEST: Tool = Tool {
         })
     },
     access: Access::ActsWhen(|arguments| arguments.get("action").and_then(Value::as_str) == Some("respond")),
+    open_world: false,
     call: pending_request,
 };
 

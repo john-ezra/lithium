@@ -23,6 +23,7 @@ pub(super) const TOOL: Tool = Tool {
                   `thread_wait`.",
     input,
     access: Access::Acts,
+    open_world: false,
     call: launch,
 };
 

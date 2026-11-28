@@ -8,7 +8,7 @@
 //! alone, `{"code":...,"message":...}`. A call of a tool that acts is refused so, with [`NOT_ACTIVE`], unless its
 //! thread runs a turn as it starts; a tool that only reads may be called at any time.
 
-use super::{Caller, capabilities, delegate, launch, queue, send, threads};
+use super::{Caller, capabilities, delegate, launch, links, pull_requests, queue, send, threads};
 use crate::jsonrpc::{self, Message};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -38,6 +38,8 @@ pub(super) struct Tool {
     /// The JSON Schema of its arguments.
     pub input: fn() -> Value,
     pub access: Access,
+    /// Whether it reaches beyond Null Code, as a pull request's tools reach GitHub.
+    pub open_world: bool,
     pub call: fn(Caller, Map<String, Value>) -> Calling,
 }
 
@@ -68,6 +70,18 @@ const TOOLS: &[Tool] = &[
     delegate::STATUS,
     delegate::CANCEL,
     send::TOOL,
+    links::LINK,
+    links::UNLINK,
+    links::LIST,
+    pull_requests::READ,
+    pull_requests::LIST,
+    pull_requests::CREATE,
+    pull_requests::UPDATE,
+    pull_requests::RESPOND,
+    pull_requests::REVIEW,
+    pull_requests::MERGE,
+    pull_requests::LOGS,
+    pull_requests::RERUN,
     launch::TOOL,
     threads::LIST,
     threads::READ,
@@ -166,7 +180,7 @@ fn listed(tool: &Tool) -> Value {
         "title": tool.title,
         "description": tool.description,
         "inputSchema": (tool.input)(),
-        "annotations": {"readOnlyHint": matches!(tool.access, Access::Reads), "openWorldHint": false},
+        "annotations": {"readOnlyHint": matches!(tool.access, Access::Reads), "openWorldHint": tool.open_world},
     })
 }
 
