@@ -56,6 +56,13 @@ impl std::fmt::Debug for Bytes {
     }
 }
 
+impl Bytes {
+    /// The bytes in Base64, with padding, in the standard alphabet, as they travel.
+    pub fn base64(&self) -> String {
+        encode(&self.0)
+    }
+}
+
 impl From<&[u8]> for Bytes {
     fn from(bytes: &[u8]) -> Self {
         Self(bytes.to_vec())

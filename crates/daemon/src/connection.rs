@@ -1,7 +1,7 @@
 use crate::daemon::{Daemon, Opened, no_such_thread};
 use crate::machines::{Answered, carry};
 use crate::terminal::{Feed, Following};
-use crate::thread::{ListChange, Thread};
+use crate::thread::{ListChange, Sent, Thread};
 use nullcode_protocol::machines::{MachinesAnswer, MachinesHello, Opening};
 use nullcode_protocol::{
     ClientMessage, DaemonMessage, DecodeError, Hello, NewWorktree, SendId, TerminalEvent, ThreadEvent, ThreadId,
@@ -143,21 +143,26 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         continue;
                     }
                     // A client may name a thread another has just deleted, which it has yet to be told of.
-                    ClientMessage::Send { thread: id, text, send_id, selection, steer } => {
-                        let sent = daemon.thread(id).map(|thread| {
-                            let sent =
-                                crate::delegation::send(daemon, &thread, text, send_id, selection.clone(), steer, None);
-                            // One sent again carries what it carried before, and changes nothing remembered.
-                            if let (Ok(_), Some(selection)) = (&sent, &selection) {
-                                daemon.remember(&thread.runs_on().0, selection);
+                    ClientMessage::Send { thread: id, text, send_id, selection, steer, attachments } => {
+                        let Some(thread) = daemon.thread(id) else { continue };
+                        // Kept before the message, which refers to them, and in the order sent, as all that is sent.
+                        let sent = match crate::attachments::keep(daemon.store(), id, attachments).await {
+                            Ok(kept) => {
+                                let message = Sent { text, send_id, selection: selection.clone(), steer, attachments: kept };
+                                let sent = crate::delegation::send(daemon, &thread, message, None);
+                                // One sent again carries what it carried before, and changes nothing remembered.
+                                if let (Ok(_), Some(selection)) = (&sent, &selection) {
+                                    daemon.remember(&thread.runs_on().0, selection);
+                                }
+                                // What the user writes is what T3 Code counts as a project's activity.
+                                if sent.is_ok() {
+                                    daemon.touch(thread.project());
+                                }
+                                sent
                             }
-                            // What the user writes is what T3 Code counts as a project's activity.
-                            if sent.is_ok() {
-                                daemon.touch(thread.project());
-                            }
-                            sent
-                        });
-                        let Some(Err(reason)) = sent else {
+                            Err(reason) => Err(reason),
+                        };
+                        let Err(reason) = sent else {
                             continue;
                         };
                         writer.send(&DaemonMessage::NotKept { thread: id, send_id, reason }).await?;

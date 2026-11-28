@@ -2,6 +2,7 @@
 //! JSON. Everything Null Code decides about Claude is decided here: the options the adapter hands the SDK, and
 //! what each SDK message means for the conversation.
 
+mod attach;
 mod commands;
 mod options;
 mod translate;
@@ -11,6 +12,7 @@ pub use translate::takes_up;
 use crate::agent::{
     Agent, Commander, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
 };
+use crate::attachments;
 use crate::child::group::Groups;
 use crate::child::{Adapter, Awaited};
 use crate::tools::{Bridge, Issued, Server};
@@ -335,6 +337,7 @@ impl Claude {
             kept: None,
             handed: None,
             not_bypassing: false,
+            sent: 0,
         }
     }
 }
@@ -366,6 +369,9 @@ pub struct ClaudeAgent {
     handed: Option<String>,
     /// Whether the thread has said that Claude Code would not bypass permissions, which it says once.
     not_bypassing: bool,
+    /// How much of the session's requests, in bytes, the messages the daemon has sent take, by which an image
+    /// attached is handed to Claude inline only while the requests have room for it. Counted while the daemon runs.
+    sent: u64,
 }
 
 /// An adapter kept from the last turn, with what it wrote that is still to be read, which goes with it.
@@ -524,9 +530,8 @@ impl Kept {
     }
 
     /// The next line: one held, or else the adapter's next, having passed on meanwhile what the user does: an
-    /// interrupt, the user's answers to what Claude has asked in the turn `reading` reads, by the item that asks each,
-    /// and a message the user sends into the turn, which Claude Code is given, as T3 Code steers one, to take up at
-    /// its next chance, ahead of what waits in its queue.
+    /// interrupt, and the user's answers to what Claude has asked in the turn `reading` reads, by the item that asks
+    /// each; or else a message the user sends into the turn.
     async fn line(&mut self, turn: &mut Turn, reading: &mut Reading) -> Next {
         if let Some(line) = self.held.pop_front() {
             return Next::Line(line);
@@ -544,15 +549,7 @@ impl Kept {
                             }
                             continue;
                         }
-                        FromUser::Steer(message) => {
-                            let Some(steer) = turn.steer(message) else { continue };
-                            let uuid = message_uuid(turn.thread(), message);
-                            reading.translator.steer(uuid.clone());
-                            let mut line = user_message(json!(steer.text), &uuid);
-                            line["priority"] = json!("next");
-                            reading.steers.insert(uuid, steer.text);
-                            line
-                        }
+                        FromUser::Steer(message) => return Next::Steer(message),
                         FromUser::Answer { request, answer } => {
                             let Some(Asked { request: id, input, for_session, .. }) = reading.asked.remove(&request)
                             else {
@@ -610,6 +607,8 @@ enum Next {
     /// The user interrupted the turn once Claude had ended it but for a message sent into it, so nothing more of it
     /// comes.
     Interrupted,
+    /// The user sends the waiting message of this id into the turn.
+    Steer(ItemId),
 }
 
 /// Where a line leaves the turn that read it.
@@ -716,6 +715,7 @@ impl ClaudeAgent {
     /// not change to the model chosen, or where a new adapter would end what Claude runs in the background.
     async fn deliver(&mut self, turn: &mut Turn, prompt: &str, uuid: &str) -> Result<Kept, TurnFailed> {
         let message = |content: Value| user_message(content, uuid);
+        let prompt = &attachments::with_paths(prompt, turn.attachments());
         let on = On::of(turn.selection());
         if let Some(mut kept) = self.kept.take()
             && kept.caught_up().await
@@ -729,7 +729,15 @@ impl ClaudeAgent {
                 && let Some(model) = kept.set_model(&on.model).await
                 && let Some(flags) = kept.set_flags(&on).await
             {
-                let message = message(kept.content(prompt).await);
+                let content = kept.content(prompt).await;
+                let content = match attach::content(content, turn.attachments(), &mut self.sent).await {
+                    Ok(content) => content,
+                    Err(failed) => {
+                        self.kept = Some(kept);
+                        return Err(TurnFailed(failed));
+                    }
+                };
+                let message = message(content);
                 let handing = match (model, flags) {
                     (true, true) => turn.handing_over(),
                     (false, _) => Err(TurnFailed(MODEL_REFUSED.to_owned())),
@@ -751,7 +759,8 @@ impl ClaudeAgent {
         let mut adapter = (self.claude.launch)(Some(turn.thread()), issued).await.map_err(would_not_start)?;
         adapter.send(&self.options(&on, tools.as_ref()));
         let mut kept = Kept::new(adapter, on);
-        let message = message(kept.content(prompt).await);
+        let content = kept.content(prompt).await;
+        let message = message(attach::content(content, turn.attachments(), &mut self.sent).await.map_err(TurnFailed)?);
         turn.handing_over()?;
         kept.adapter.send(&message);
         match kept.adapter.write_out().await {
@@ -784,6 +793,10 @@ impl ClaudeAgent {
         loop {
             let (lines, ended) = match kept.line(turn, &mut reading).await {
                 Next::Interrupted => return self.ended(kept, reading, turn, Ok(())),
+                Next::Steer(message) => {
+                    self.steer(&mut kept, &mut reading, turn, message).await;
+                    continue;
+                }
                 Next::Line(line) => match (&taking, &self.handed) {
                     (Some(message), _) => match translate::taking(&line, message, begun.is_some()) {
                         Taking::Begun => {
@@ -845,6 +858,31 @@ impl ClaudeAgent {
                 return Err(Unfinished::stopped(kept.adapter.stopped(None).await, &reading.translator));
             }
         }
+    }
+
+    /// Gives Claude the waiting message `message`, which the user sends into the turn `reading` reads, once the thread
+    /// has recorded it as the turn's, as T3 Code steers one: built as the message that opens a turn is, with the files
+    /// attached to it, and the priority `next`, for Claude Code to take up at its next chance, ahead of what waits in
+    /// its queue. A skill it names is not run, since only the adapter can say which skills Claude has, and it answers
+    /// that only between turns.
+    async fn steer(&mut self, kept: &mut Kept, reading: &mut Reading, turn: &mut Turn, message: ItemId) {
+        let Some(steer) = turn.steer(message) else { return };
+        let attached = turn.attached(&steer.attachments);
+        let text = attachments::with_paths(&steer.text, &attached);
+        let content = match attach::content(json!(text), &attached, &mut self.sent).await {
+            Ok(content) => content,
+            // The message is the turn's now, so it goes, pointing Claude to every file.
+            Err(_) => {
+                eprintln!("nullcoded: steered Claude without an image inline, which Claude does not take");
+                json!(text)
+            }
+        };
+        let uuid = message_uuid(turn.thread(), message);
+        reading.translator.steer(uuid.clone());
+        reading.steers.insert(uuid.clone(), steer.text);
+        let mut line = user_message(content, &uuid);
+        line["priority"] = json!("next");
+        kept.adapter.send(&line);
     }
 
     /// Ends the turn `reading` has read as Claude ended it, with `outcome`, keeping `kept` for the next turn; unless the

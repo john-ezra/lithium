@@ -129,6 +129,7 @@ async fn a_permission_request_is_seen_by_every_client_and_the_answer_reaches_the
             text: "Take notes".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     first.follow_until(&mut thread, |thread| pending(thread).is_some()).await;
@@ -168,6 +169,7 @@ async fn a_request_pending_when_its_turn_is_interrupted_ends_unanswered_and_a_la
             text: "Take notes".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut thread, |thread| pending(thread).is_some()).await;
@@ -183,6 +185,7 @@ async fn a_request_pending_when_its_turn_is_interrupted_ends_unanswered_and_a_la
             text: "Again".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut thread, |thread| pending(thread).is_some_and(|request| request != first)).await;
@@ -231,6 +234,7 @@ fn a_request_pending_when_the_daemon_stops_comes_back_unanswered() {
                 text: "Take notes".to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: None,
+                attachments: Vec::new(),
             })
             .await;
         client.follow_until(&mut thread, |thread| pending(thread).is_some()).await;
@@ -298,6 +302,7 @@ async fn a_message_gets_a_turn_whose_reply_streams_as_appended_pieces() {
             text: "Hi there".to_owned(),
             send_id,
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     let events = client.events_until_turn_completes(thread.id).await;
@@ -312,7 +317,8 @@ async fn a_message_gets_a_turn_whose_reply_streams_as_appended_pieces() {
                 item: ItemId(0),
                 text: "Hi there".to_owned(),
                 send_id: Some(send_id),
-                selection: None
+                selection: None,
+                attachments: Vec::new()
             },
             &ThreadEvent::TurnStarted { message: ItemId(0) },
             &ThreadEvent::ItemStarted { item: ItemId(1), kind: ItemKind::AssistantText, text: String::new() },
@@ -346,6 +352,7 @@ async fn a_message_sent_while_a_turn_runs_waits_in_view_of_every_client_and_then
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     client
@@ -361,6 +368,7 @@ async fn a_message_sent_while_a_turn_runs_waits_in_view_of_every_client_and_then
             text: "Second".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
@@ -402,6 +410,7 @@ async fn an_interrupted_turn_keeps_what_it_did_says_so_and_the_message_waiting_b
                 text: text.to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: None,
+                attachments: Vec::new(),
             })
             .await;
     }
@@ -435,6 +444,7 @@ async fn an_interrupt_of_a_turn_that_is_not_running_changes_nothing() {
                 text: text.to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: None,
+                attachments: Vec::new(),
             })
             .await;
     }
@@ -473,6 +483,7 @@ fn a_message_still_waiting_when_the_daemon_stops_is_answered_once_it_comes_back(
                 text: "First".to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: None,
+                attachments: Vec::new(),
             })
             .await;
         client
@@ -482,6 +493,7 @@ fn a_message_still_waiting_when_the_daemon_stops_is_answered_once_it_comes_back(
                 text: "Second".to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: None,
+                attachments: Vec::new(),
             })
             .await;
         client.follow_until(&mut thread, |thread| thread.waiting.len() == 1 && thread.items.len() == 2).await;
@@ -525,6 +537,7 @@ async fn a_client_that_opens_a_thread_mid_reply_ends_with_the_whole_conversation
             text: "Hi there".to_owned(),
             send_id,
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     // Wait for the first piece of the reply.
@@ -844,6 +857,7 @@ fn a_daemon_killed_mid_reply_comes_back_with_the_turn_failed_and_what_it_wrote_k
                 text: "Hi".to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: None,
+                attachments: Vec::new(),
             })
             .await;
         // Well past the first second of the reply, which the daemon writes while the rest streams.
@@ -933,7 +947,7 @@ fn content_an_agent_hands_over_is_referred_to_from_the_conversation_kept_once_an
         attachments
             .iter()
             .filter_map(|attachment| match attachment {
-                Attachment::Stored { sha256, .. } => Some(sha256.to_string()),
+                Attachment::Stored { sha256, .. } | Attachment::File { sha256, .. } => Some(sha256.to_string()),
                 Attachment::Inline { .. } => None,
             })
             .collect()
@@ -1041,6 +1055,7 @@ async fn the_list_names_each_threads_title_folder_agent_and_state_and_follows_ev
             text: "Take notes".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut asking, |thread| pending(thread).is_some()).await;
@@ -1141,6 +1156,7 @@ async fn a_turn_the_agent_starts_by_itself_runs_as_any_turn_and_a_message_sent_m
             text: "Second".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
@@ -1218,6 +1234,7 @@ async fn the_list_follows_each_turn_the_agent_starts_by_itself_and_keeps_the_fir
             text: "\n  Ring the bell  \nand more".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     allow_and_settle(&mut client, &mut thread).await;
@@ -1254,6 +1271,7 @@ async fn the_list_follows_each_turn_the_agent_starts_by_itself_and_keeps_the_fir
             text: "After the wake".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     allow_and_settle(&mut client, &mut thread).await;
@@ -1350,6 +1368,7 @@ fn questions_and_their_replies_come_back_after_a_restart_and_those_asking_as_it_
                 text: "Pick one".to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: None,
+                attachments: Vec::new(),
             })
             .await;
         let asking = |thread: &Thread| {
@@ -1430,6 +1449,7 @@ async fn two_threads_run_turns_at_once_each_making_progress_while_the_other_is_m
                 text: "Relay".to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: None,
+                attachments: Vec::new(),
             })
             .await;
     }
@@ -1476,6 +1496,7 @@ fn after_a_restart_the_list_is_as_it_was_and_a_thread_opened_from_it_carries_on(
                 text: "Take notes".to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: None,
+                attachments: Vec::new(),
             })
             .await;
         client.follow_until(&mut asking, |thread| pending(thread).is_some()).await;
@@ -1487,6 +1508,7 @@ fn after_a_restart_the_list_is_as_it_was_and_a_thread_opened_from_it_carries_on(
                 text: "Stream".to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: None,
+                attachments: Vec::new(),
             })
             .await;
         client.follow_until(&mut working, |thread| thread.items.len() == 2).await;
