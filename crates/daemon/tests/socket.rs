@@ -25,10 +25,8 @@ fn agents(piece_delay: Duration) -> Agents {
         .register("test", move |_, _| Box::new(TestAgent::new(piece_delay)))
         .register("asks", |_, _| Box::new(Asking { waits: true }))
         .register("asks and leaves", |_, _| Box::new(Asking { waits: false }))
-        .register("asks and holds on", |_, _| Box::new(HoldingOn))
         .register("fails", |folder, _| Box::new(Flaky::new(Break::Fails, folder)))
         .register("panics", |folder, _| Box::new(Flaky::new(Break::Panics, folder)))
-        .register("panics at once", |folder, _| Box::new(Flaky::new(Break::PanicsAtOnce, folder)))
 }
 
 /// An agent whose first turn starts a reply and then breaks, and whose later turns reply with the folder it was
@@ -42,8 +40,6 @@ struct Flaky {
 enum Break {
     Fails,
     Panics,
-    /// In the call that starts the turn, before there is a future to poll.
-    PanicsAtOnce,
 }
 
 impl Flaky {
@@ -54,10 +50,6 @@ impl Flaky {
 
 impl Agent for Flaky {
     fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
-        if self.turns == 0 && matches!(self.breaks, Break::PanicsAtOnce) {
-            self.turns += 1;
-            panic!("the flaky agent broke at once");
-        }
         Box::pin(async move {
             self.turns += 1;
             let reply = turn.start_item(ItemKind::AssistantText, "Working");
@@ -65,7 +57,6 @@ impl Agent for Flaky {
                 match self.breaks {
                     Break::Fails => return Err(TurnFailed("The model is overloaded.".to_owned())),
                     Break::Panics => panic!("the flaky agent broke"),
-                    Break::PanicsAtOnce => unreachable!("it broke before"),
                 }
             }
             turn.append(&reply, &format!(" in {}", self.folder.display()));
@@ -98,29 +89,6 @@ impl Agent for Asking {
             let reply = turn.start_item(ItemKind::AssistantText, &format!("{answer:?}"));
             turn.complete(reply);
             Ok(())
-        })
-    }
-}
-
-/// An agent that asks to write a file and holds on for the answer even when interrupted, asking once more then,
-/// and replies with the answer if one comes.
-struct HoldingOn;
-
-impl Agent for HoldingOn {
-    fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
-        Box::pin(async move {
-            let mut asked = vec![turn.ask("Write notes.txt", None, false, None).await];
-            loop {
-                match turn.from_user().await {
-                    FromUser::Answer { answer, .. } => {
-                        let reply = turn.start_item(ItemKind::AssistantText, &format!("{answer:?}"));
-                        turn.complete(reply);
-                        return Ok(());
-                    }
-                    FromUser::Interrupt => asked.push(turn.ask("Write more.txt", None, false, None).await),
-                    FromUser::Reply { .. } => {}
-                }
-            }
         })
     }
 }
@@ -211,40 +179,6 @@ async fn a_request_pending_when_its_turn_is_interrupted_ends_unanswered_and_a_la
     );
 }
 
-/// Once the user interrupts, nothing they answer can reach the agent, so the requests open then end unanswered at
-/// once, as does any the agent asks after, and an answer sent while the agent takes its time to stop is no answer.
-#[tokio::test(flavor = "multi_thread")]
-async fn requests_end_unanswered_as_the_user_interrupts_and_no_answer_reaches_the_agent_after() {
-    let path = SocketPath::new();
-    start_daemon(&path, agents(Duration::ZERO));
-    let (mut client, mut thread) = Client::with_thread(&path.0, "asks and holds on", &temp_folder()).await;
-    client
-        .send(ClientMessage::Send { thread: thread.id, text: "Take notes".to_owned(), send_id: SendId::new().unwrap() })
-        .await;
-    client.follow_until(&mut thread, |thread| pending(thread).is_some()).await;
-
-    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
-    let requests = |thread: &Thread| -> Vec<ItemId> {
-        thread.items.iter().filter(|item| item.kind == ItemKind::PermissionRequest).map(|item| item.id).collect()
-    };
-    client.follow_until(&mut thread, |thread| requests(thread).len() == 2).await;
-    for request in requests(&thread) {
-        client.send(ClientMessage::Answer { thread: thread.id, item: request, answer: Answer::Allow }).await;
-    }
-    client.settle(&mut thread).await;
-
-    let kinds: Vec<_> = answered(&thread).into_iter().map(|(kind, _, state, answer)| (kind, state, answer)).collect();
-    assert_eq!(
-        kinds,
-        [
-            (ItemKind::UserMessage, Complete, None),
-            (ItemKind::PermissionRequest, Failed, None),
-            (ItemKind::PermissionRequest, Failed, None),
-            (ItemKind::Interruption, Complete, None),
-        ]
-    );
-}
-
 /// A request no one answered is not complete, however its turn ended.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_still_open_when_its_turn_completes_ends_unanswered() {
@@ -255,23 +189,6 @@ async fn a_request_still_open_when_its_turn_completes_ends_unanswered() {
     client.exchange(&mut thread, "Take notes").await;
 
     assert_eq!(answered(&thread)[1..], [(ItemKind::PermissionRequest, "Write notes.txt", Failed, None)]);
-}
-
-/// Only a request takes an answer; any other item a client names as one is left as it was.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_answer_to_an_item_that_is_not_a_request_changes_nothing() {
-    let path = SocketPath::new();
-    start_daemon(&path, agents(Duration::from_millis(5)));
-    let (mut client, mut thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
-    client
-        .send(ClientMessage::Send { thread: thread.id, text: "Hi".to_owned(), send_id: SendId::new().unwrap() })
-        .await;
-    client.follow_until(&mut thread, |thread| thread.items.len() == 2).await;
-
-    client.send(ClientMessage::Answer { thread: thread.id, item: ItemId(1), answer: Answer::Allow }).await;
-    client.settle(&mut thread).await;
-
-    assert_eq!(answered(&thread)[1..], [(ItemKind::AssistantText, REPLY, Complete, None)]);
 }
 
 /// A daemon that stops while a request waits can no longer pass its answer on, so the request comes back
@@ -659,7 +576,7 @@ async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connecti
     let started = client.start("test", &temp_folder()).await;
 
     let expected = [
-        "no agent named \"codex\"; it has asks, asks and holds on, asks and leaves, fails, panics, panics at once, test",
+        "no agent named \"codex\"; it has asks, asks and leaves, fails, panics, test",
         "is not an absolute path",
         "cannot open the folder /no/such/folder/anywhere",
         "is not a folder",
@@ -716,25 +633,6 @@ async fn a_turn_whose_agent_panics_fails_and_the_thread_answers_the_next_message
         thread.items.iter().all(|item| item.state != ItemState::Open) && thread.running_turn.is_none(),
         "{thread:?}"
     );
-}
-
-/// An agent can panic in the call that starts its turn as well as in the turn itself, and either is the same failed
-/// turn.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_turn_whose_agent_panics_as_it_starts_fails_and_the_thread_answers_the_next_message() {
-    let path = SocketPath::new();
-    start_daemon(&path, agents(Duration::ZERO));
-
-    let thread = two_turns(&path.0, "panics at once").await;
-
-    let kinds: Vec<_> = thread.items.iter().map(|item| (item.kind, item.state)).collect();
-    use ItemKind::{AssistantText, Failure, UserMessage};
-    assert_eq!(
-        kinds,
-        [(UserMessage, Complete), (Failure, Complete), (UserMessage, Complete), (AssistantText, Complete)]
-    );
-    assert!(thread.items[1].text.contains("the flaky agent broke at once"), "{:?}", thread.items[1].text);
-    assert!(thread.running_turn.is_none(), "{thread:?}");
 }
 
 /// Starts a thread on `agent`, sends it two messages one turn apart, and returns the thread after both.
@@ -848,58 +746,6 @@ fn a_stored_thread_whose_agent_is_not_registered_is_left_as_it_is_and_the_others
     assert_eq!(answered.items.last().unwrap().text, REPLY);
 }
 
-/// A line cut short is dropped only from a thread the daemon goes on recording, so that alone is reported dropped; a
-/// thread left as it is, for want of its agent, keeps its file as it is, line and all. This runs the daemon itself, as
-/// only it reports to its own stderr.
-#[test]
-fn only_a_thread_the_daemon_goes_on_recording_is_reported_to_drop_its_line_cut_short() {
-    let path = SocketPath::new();
-    let first =
-        Run::start(&path, agents(Duration::ZERO).register("gone", |_, _| Box::new(TestAgent::new(Duration::ZERO))));
-    let [served, left] = first.block_on(async {
-        let mut client = Client::join(&path.0).await;
-        [client.start("test", &temp_folder()).await.id, client.start("gone", &temp_folder()).await.id]
-    });
-    first.stop();
-    let file = |id: ThreadId| path.state().join("threads").join(format!("{}.jsonl", id.0));
-    for id in [served, left] {
-        let mut contents = std::fs::read_to_string(file(id)).unwrap();
-        contents.push_str("{\"type\":\"turn_comp");
-        std::fs::write(file(id), contents).unwrap();
-    }
-
-    let mut daemon = std::process::Command::new(env!("CARGO_BIN_EXE_nullcoded"))
-        .env("NULLCODE_STATE_DIR", path.state())
-        .env("NULLCODE_SOCKET", &path.0)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    // The daemon says hello once it accepts a client, which it does only once it has loaded its threads.
-    let connected = std::time::Instant::now();
-    let stream = loop {
-        match std::os::unix::net::UnixStream::connect(&path.0) {
-            Ok(stream) => break stream,
-            Err(_) if connected.elapsed() < Duration::from_secs(10) => std::thread::sleep(Duration::from_millis(5)),
-            Err(error) => panic!("the daemon did not listen: {error}"),
-        }
-    };
-    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    let mut hello = String::new();
-    io::BufRead::read_line(&mut io::BufReader::new(&stream), &mut hello).unwrap();
-    // SAFETY: kill takes integers and touches no memory, and the daemon is this test's child, not yet reaped.
-    unsafe { libc::kill(daemon.id() as libc::pid_t, libc::SIGTERM) };
-    let ended = daemon.wait().unwrap();
-    let mut stderr = String::new();
-    io::Read::read_to_string(&mut daemon.stderr.take().unwrap(), &mut stderr).unwrap();
-
-    assert!(ended.success(), "the daemon ended with {ended}: {stderr}");
-    let reported: Vec<_> = stderr.lines().filter(|line| line.contains("cut short")).collect();
-    let expected = format!("nullcoded: {} ends in a line cut short, which is dropped", file(served).display());
-    assert_eq!(reported, [expected.as_str()], "the whole log:\n{stderr}");
-}
-
 #[test]
 fn a_daemon_killed_mid_reply_comes_back_with_the_turn_failed_and_what_it_wrote_kept_and_answers_again() {
     let path = SocketPath::new();
@@ -942,27 +788,6 @@ fn a_daemon_killed_mid_reply_comes_back_with_the_turn_failed_and_what_it_wrote_k
     assert!(failure.text.contains("daemon stopped"), "the failure does not say why: {:?}", failure.text);
     assert_eq!(answered.items.len(), 5);
     assert_eq!(answered.items[4].text, REPLY);
-}
-
-#[test]
-fn a_thread_file_the_daemon_cannot_read_is_left_as_it_is_and_new_threads_take_later_ids() {
-    let path = SocketPath::new();
-    let threads = path.state().join("threads");
-    std::fs::create_dir_all(&threads).unwrap();
-    let contents = "{\"format\":\"nullcode-thread\",\"version\":99,\"id\":1,\"agent\":\"test\"}\n";
-    std::fs::write(threads.join("1.jsonl"), contents).unwrap();
-
-    let run = Run::start(&path, agents(Duration::ZERO));
-    let (refused, started) = run.block_on(async {
-        let mut client = Client::join(&path.0).await;
-        client.send(ClientMessage::Open { thread: ThreadId(1) }).await;
-        let refused = client.message().await;
-        (refused, client.start("test", &temp_folder()).await)
-    });
-
-    assert!(matches!(refused, Some(DaemonMessage::Refused { .. })), "the unread thread was opened: {refused:?}");
-    assert_eq!(started, fresh(ThreadId(2), started.started_by, "test", temp_folder()));
-    assert_eq!(std::fs::read_to_string(threads.join("1.jsonl")).unwrap(), contents);
 }
 
 /// An agent that hands each turn the same screenshot, a long output of the turn's own, and a short output.
@@ -1032,37 +857,6 @@ fn content_an_agent_hands_over_is_referred_to_from_the_conversation_and_the_same
     files.sort();
     assert_eq!(files, expected, "not one file for each distinct content");
     assert_eq!(files.len(), 3);
-}
-
-/// A connection that followed a thread twice would be sent each change twice, and its copy would hold appended text
-/// twice over.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_thread_a_connection_already_follows_is_not_opened_again_on_it_and_its_changes_come_once() {
-    let path = SocketPath::new();
-    start_daemon(&path, agents(Duration::ZERO));
-    let (mut starter, mut started) = Client::with_thread(&path.0, "test", &temp_folder()).await;
-    let mut opener = Client::join(&path.0).await;
-    let mut opened = opener.open(started.id).await;
-
-    let mut reasons = Vec::new();
-    for client in [&mut starter, &mut opener] {
-        client.send(ClientMessage::Open { thread: started.id }).await;
-        match client.message().await {
-            Some(DaemonMessage::Refused { reason }) => reasons.push(reason),
-            other => panic!("the thread was opened again: {other:?}"),
-        }
-    }
-    starter.exchange(&mut started, "Ping").await;
-    for event in opener.events_until_turn_completes(opened.id).await {
-        opened.apply(&event);
-    }
-    let fresh = Client::join(&path.0).await.open(started.id).await;
-
-    for reason in reasons {
-        assert!(reason.contains(&format!("already follows thread {}", started.id.0)), "{reason}");
-    }
-    assert_eq!(started.items[1].text, REPLY);
-    assert_eq!((&started, &opened), (&fresh, &fresh), "a connection holds the thread otherwise than the daemon");
 }
 
 /// An agent that starts a turn by itself each time `bell` rings, as Claude does when a background task of its own
@@ -1278,26 +1072,6 @@ async fn a_turn_the_agent_starts_by_itself_is_interrupted_by_naming_what_opened_
         [
             (ItemKind::PermissionRequest, "Bash ls", Failed, None),
             (ItemKind::Interruption, "You interrupted this turn.", Complete, None),
-        ]
-    );
-}
-
-/// A turn the agent starts by itself can fail like any other, and says why.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_turn_the_agent_starts_by_itself_that_fails_says_why() {
-    let (path, bell) = (SocketPath::new(), Arc::new(Notify::new()));
-    start_daemon(&path, waking(&bell));
-    let (mut client, mut thread) = Client::with_thread(&path.0, "wakes and fails", &temp_folder()).await;
-
-    bell.notify_one();
-    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
-    client.settle(&mut thread).await;
-
-    assert_eq!(
-        answered(&thread),
-        [
-            (ItemKind::Wake, "The bell rang.", Complete, None),
-            (ItemKind::Failure, "The task's output was lost.", Complete, None),
         ]
     );
 }

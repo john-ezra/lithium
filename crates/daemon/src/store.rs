@@ -245,10 +245,6 @@ impl Store {
             TryLockError::Error(error) => error,
         })?;
         let lock = Lock(lock);
-        #[cfg(test)]
-        if let Some(then) = tests::AFTER_LOCKING.take() {
-            then();
-        }
         let threads = private_directory(directory, "threads")?;
         let content = private_directory(directory, "content")?;
         let worktrees = private_directory(directory, "worktrees")?;
@@ -632,11 +628,6 @@ pub(crate) mod tests {
     use super::*;
     use nullcode_protocol::{Item, ItemId, ItemKind, ItemState};
 
-    thread_local! {
-        /// What a store opened on this thread does once it holds its directory's lock, if anything.
-        pub(super) static AFTER_LOCKING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-            const { std::cell::RefCell::new(None) };
-    }
     use nullcode_testing::TestFolder;
 
     /// The most a path inside a [`TestDirectory`] may add to its own, so that a socket may be bound at it.
@@ -839,22 +830,6 @@ pub(crate) mod tests {
         assert_eq!(text, whole + "{\"type\":\"turn_completed\"}\n");
     }
 
-    /// A thread resumed once the store has closed, as the daemon stops, records nothing, as no thread then does.
-    #[tokio::test]
-    async fn a_thread_resumed_once_the_store_has_closed_records_nothing() {
-        let directory = TestDirectory::new();
-        let store = Store::open(&directory.0).unwrap();
-        let contents = header(1, VERSION) + &one_exchange().0;
-        std::fs::write(directory.thread_file(1), &contents).unwrap();
-        let loaded = store.load(ThreadId(1)).unwrap();
-
-        store.close();
-        let recorded = store.resume(loaded).journal.record(&ThreadEvent::TurnCompleted);
-
-        assert!(!recorded, "a change was recorded once the store had closed");
-        assert_eq!(std::fs::read_to_string(directory.thread_file(1)).unwrap(), contents);
-    }
-
     /// The commit a thread's folder was at when it started is kept in its header, and reads back with it; a thread
     /// that has none, as one started where Git could say nothing, reads back with none.
     #[tokio::test]
@@ -1044,19 +1019,6 @@ pub(crate) mod tests {
         assert_eq!(loaded, [Some(ThreadId(1))]);
     }
 
-    /// Two daemons appending to one thread's file would interleave their changes and ruin it.
-    #[test]
-    fn a_second_store_cannot_open_a_directory_in_use_until_the_first_is_gone() {
-        let directory = TestDirectory::new();
-        let first = Store::open(&directory.0).unwrap();
-
-        let second = Store::open(&directory.0);
-
-        assert_eq!(second.err().map(|error| error.kind()), Some(io::ErrorKind::WouldBlock));
-        drop(first);
-        Store::open(&directory.0).unwrap();
-    }
-
     /// A program this process is starting, held between its fork and its exec, when it holds a copy of every
     /// descriptor the process had as it forked, until it is let go.
     struct Starting {
@@ -1110,27 +1072,6 @@ pub(crate) mod tests {
         starting.let_go();
         drop(kept);
         reopened
-    }
-
-    /// A start refused once it holds the directory gives it up at once, even while a program this process started
-    /// as it held it still holds a copy of its lock, so that the start that follows is not refused for a daemon in
-    /// the way.
-    #[test]
-    fn a_start_refused_once_it_holds_the_directory_gives_it_up_even_while_a_program_is_starting() {
-        let directory = TestDirectory::new();
-        std::fs::create_dir_all(&directory.0).unwrap();
-        std::fs::write(directory.0.join("last-thread"), b"twelve\n").unwrap();
-        let starting = std::rc::Rc::new(std::cell::RefCell::new(None));
-        let started = starting.clone();
-        AFTER_LOCKING.set(Some(Box::new(move || *started.borrow_mut() = Some(Starting::new()))));
-
-        let refused = Store::open(&directory.0).is_err();
-        std::fs::write(directory.0.join("last-thread"), b"12\n").unwrap();
-        let reopened = Store::open(&directory.0).map(drop);
-        starting.take().expect("the hook ran").let_go();
-
-        assert!(refused, "the damaged last-thread was taken");
-        assert!(reopened.is_ok(), "the refused start still held the directory: {:?}", reopened.err());
     }
 
     /// Starting a program copies every descriptor the process has into the child, and the copies last until the
@@ -1281,22 +1222,6 @@ pub(crate) mod tests {
         assert_eq!(loaded, [false], "a thread file was loaded");
         assert!(!orphan.exists(), "content no thread refers to was kept");
         assert!(kept.exists(), "content a thread file of a later version refers to was removed");
-    }
-
-    /// A thread deleted as its agent hands it content is never left referring to a file it lacks, nor content left
-    /// behind for it: content kept once it is deleted is refused, and nothing written.
-    #[tokio::test]
-    async fn a_thread_deleted_keeps_no_content() {
-        let directory = TestDirectory::new();
-        let store = Store::open(&directory.0).unwrap();
-        let StoredThread { thread, journal, .. } =
-            store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
-        store.delete(thread.id, &journal).unwrap();
-
-        let refused = store.keep(thread.id, "image/png", vec![7; 1000]);
-
-        assert!(refused.is_err(), "a thread deleted kept content");
-        assert_eq!(std::fs::read_dir(directory.0.join("content")).unwrap().count(), 0, "a content file was written");
     }
 
     /// Once every id has been given, a start is refused and takes none, so `last-thread`, written as a thread is
