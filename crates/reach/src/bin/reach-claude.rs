@@ -4,10 +4,10 @@
 //! turn the daemon follows, by what the message says, as [`nullcode_reach::stand_in`] lists: a turn that calls a tool
 //! once the user allows it, or reports that the user refused it; one that runs until the user interrupts it; and one
 //! that replies, in a new session or, started with `--resume`, in the one it resumes; and one that calls the daemon's
-//! own tool through the tool server the SDK names in `--mcp-config`, which it starts as it starts, and speaks the
-//! Model Context Protocol to, as Claude Code does, only if `--allowedTools` allows that server's every tool. Each
-//! turn begins with the
-//! `init` that begins a turn and names the message it takes up, and ends with the result that names the message it
+//! own tools through the tool server the SDK names in `--mcp-config`, which it starts as it starts, and speaks the
+//! Model Context Protocol to, as Claude Code does, only if `--allowedTools` allows that server's every tool: one to
+//! name the agents it can delegate to, and one to delegate a task, whose result the daemon wakes it with. Each turn
+//! begins with the `init` that begins a turn and names the message it takes up, and ends with the result that names the message it
 //! answers. It answers the SDK's `initialize` as done, and ends when its input does. Anything else the SDK sends, or
 //! anything it sends in another shape than Claude Code takes, ends it failing, so that the turn, and the check, fail.
 
@@ -65,8 +65,8 @@ fn main() -> ExitCode {
 #[cfg(target_os = "linux")]
 use {
     nullcode_reach::stand_in::{
-        ASK_WHAT_TO_DELEGATE_TO, CALL_A_TOOL, CAN_DELEGATE_TO, RAN, REFUSED, REPLY, RESUMED, SESSION, STOPPED, WAIT,
-        WAITING,
+        ASK_WHAT_TO_DELEGATE_TO, CALL_A_TOOL, CAN_DELEGATE_TO, DELEGATE, DELEGATED, RAN, REFUSED, REPLY, RESUMED,
+        SESSION, STOPPED, TASK, TOLD, WAIT, WAITING,
     },
     serde_json::{Value, json},
     std::io::{BufRead, Write},
@@ -235,6 +235,8 @@ impl StandIn {
             CALL_A_TOOL => self.call_a_tool(answered),
             ASK_WHAT_TO_DELEGATE_TO => self.ask_what_to_delegate_to(answered),
             WAIT => self.wait(answered),
+            DELEGATE => self.delegate(answered),
+            woken if woken.contains(nullcoded::REPLY) => self.reply(TOLD, answered),
             _ => {
                 let reply = if self.resumed { RESUMED } else { REPLY };
                 self.reply(reply, answered)
@@ -281,22 +283,40 @@ impl StandIn {
         self.reply(if allowed { RAN } else { REFUSED }, answered)
     }
 
-    /// Calls [`TOOL`] of the daemon's tool server, without asking, and replies with the agents it names.
+    /// Calls [`TOOL`] of the daemon's tool server and replies with the agents it names.
     fn ask_what_to_delegate_to(&mut self, answered: &Value) -> Result<(), String> {
-        if !self.allowed.iter().any(|tool| *tool == format!("mcp__{SERVER}__*")) {
+        let result = self.call_the_daemon(TOOL, json!({}))?;
+        let agents = result["structuredContent"]["agents"].as_array().ok_or("the daemon's tool named no agents")?;
+        let named: Option<Vec<&str>> = agents.iter().map(|agent| agent["agent"].as_str()).collect();
+        let named = named.ok_or("the daemon's tool named an agent by no string")?.join(", ");
+        self.reply(&format!("{CAN_DELEGATE_TO}{named}"), answered)
+    }
+
+    /// Delegates [`TASK`] to the test agent through the daemon's tool server and replies [`DELEGATED`].
+    fn delegate(&mut self, answered: &Value) -> Result<(), String> {
+        let result = self.call_the_daemon("delegate_task", json!({"task": TASK, "target": {"agent": "test"}}))?;
+        if result["structuredContent"]["taskId"] != 1 {
+            return Err("the daemon's delegate_task started no task 1".into());
+        }
+        self.reply(DELEGATED, answered)
+    }
+
+    /// The result of calling the daemon's `tool` with `arguments`, without asking, as the daemon has every tool of its
+    /// server allowed, written to the SDK as Claude Code writes a call and its result. A tool that fails fails it.
+    fn call_the_daemon(&mut self, tool: &str, arguments: Value) -> Result<Value, String> {
+        if !self.allowed.iter().any(|allowed| *allowed == format!("mcp__{SERVER}__*")) {
             return Err("the SDK did not allow every tool of the daemon's server without asking".into());
         }
         let server = self.server.as_mut().ok_or("the SDK named no tool server of the daemon's")?;
-        let result = server.ask("tools/call", json!({"name": TOOL, "arguments": {}}))?;
-        let agents = result["structuredContent"]["agents"].as_array().filter(|_| result["isError"] == false);
-        let agents = agents.ok_or("the daemon's tool failed, or said nothing of the agents")?;
-        let named: Option<Vec<&str>> = agents.iter().map(|agent| agent["agent"].as_str()).collect();
-        let named = named.ok_or("the daemon's tool named an agent by no string")?.join(", ");
+        let result = server.ask("tools/call", json!({"name": tool, "arguments": arguments}))?;
+        if result["isError"] != false {
+            return Err(format!("the daemon's {tool} failed"));
+        }
         let (call, message) = (self.id("toolu"), self.id("message"));
         self.write(json!({
             "type": "assistant",
             "message": {"id": message, "role": "assistant", "content": [
-                {"type": "tool_use", "id": call, "name": format!("mcp__{SERVER}__{TOOL}"), "input": {}},
+                {"type": "tool_use", "id": call, "name": format!("mcp__{SERVER}__{tool}"), "input": arguments},
             ]},
             "parent_tool_use_id": null,
             "session_id": SESSION,
@@ -309,7 +329,7 @@ impl StandIn {
             "parent_tool_use_id": null,
             "session_id": SESSION,
         }))?;
-        self.reply(&format!("{CAN_DELEGATE_TO}{named}"), answered)
+        Ok(result)
     }
 
     /// Begins a reply, then runs until the SDK asks it to stop, says [`STOPPED`], so that the thread shows the

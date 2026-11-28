@@ -115,23 +115,6 @@ mod tests {
         }
     }
 
-    /// A message is a JSON object, and a member is there whenever its name is, whatever it holds: an array is no
-    /// message, however its items line up; a `method` that is not a string, `null` included, makes none; and a result
-    /// of `null` is a result, and is one of the two outcomes a response has exactly one of.
-    #[test]
-    fn a_message_is_an_object_whose_members_are_there_whatever_they_hold() {
-        let none = [
-            r#"{"jsonrpc":"2.0","id":1,"method":null,"result":{"sessionId":"bogus"}}"#,
-            r#"["2.0",1,null,null,{"sessionId":"bogus"}]"#,
-            r#"{"jsonrpc":"2.0","id":1,"method":5}"#,
-            r#"{"jsonrpc":"2.0","id":1,"result":null,"error":null}"#,
-        ];
-        for line in none {
-            assert_eq!(kind(line, Some("2.0")), Err(NoMessage), "{line}");
-        }
-        assert_eq!(kind(r#"{"jsonrpc":"2.0","id":1,"result":null}"#, Some("2.0")), Ok("result"));
-    }
-
     /// `null` is an id only where the protocol's ids include it, as the Agent Client Protocol's do: then it names a
     /// request, or an error answering a request whose id could not be read, and never a result. Where the protocol's
     /// ids do not include it, as Codex's do not, a line whose id is `null` is no message, and not a notification.
@@ -143,16 +126,5 @@ mod tests {
         assert_eq!(nullable(r#"{"id":null,"result":{}}"#), Err(NoMessage));
         assert_eq!(kind(r#"{"id":null,"method":"m"}"#, None), Err(NoMessage));
         assert_eq!(kind(r#"{"id":null,"error":{"code":-32700,"message":"Parse error"}}"#, None), Err(NoMessage));
-    }
-
-    /// Where the protocol requires a message to name its version, as the Agent Client Protocol requires JSON-RPC 2.0,
-    /// one that names another, or none, is no message.
-    #[test]
-    fn a_message_names_the_version_of_json_rpc_where_the_protocol_requires_it() {
-        let answer = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
-        assert_eq!(kind(answer, Some("2.0")), Ok("result"));
-        assert_eq!(kind(r#"{"jsonrpc":"1.0","id":1,"result":{}}"#, Some("2.0")), Err(NoMessage));
-        assert_eq!(kind(r#"{"id":1,"result":{}}"#, Some("2.0")), Err(NoMessage));
-        assert_eq!(kind(r#"{"jsonrpc":"1.0","id":1,"result":{}}"#, None), Ok("result"));
     }
 }

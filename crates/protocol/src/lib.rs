@@ -37,6 +37,13 @@
 //! agent. A [`ClientMessage::Models`] asks which models an agent offers, which the daemon asks the agent's provider
 //! once and then holds, and answers with a [`DaemonMessage::Models`].
 //!
+//! An agent may delegate a task to a child thread through the daemon's tools. The parent holds each task it delegated
+//! as a [`Task`], from [`ThreadEvent::TaskStarted`] to [`ThreadEvent::TaskEnded`], which carries the result; the child
+//! holds where it came from as [`Thread::delegated_from`], and its summary names its parent. Once a task ends untold
+//! and the parent runs no turn, the daemon wakes the parent with a message of its own, [`ThreadEvent::WakeWaiting`],
+//! which [`Thread::woken_by`] tells from the user's; a task read through `task_status` instead is told with
+//! [`ThreadEvent::TaskDelivered`].
+//!
 //! A client names each message and each start it sends by a [`SendId`] of its own making, so that what it sends is
 //! safe to send again when it cannot tell whether the daemon took it, as when its connection drops just after it was
 //! written: the daemon takes a message, or starts a thread, once for each identifier, across connections and across
