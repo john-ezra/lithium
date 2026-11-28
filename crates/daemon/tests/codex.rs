@@ -1589,10 +1589,6 @@ async fn through_processes(first: &str, prompts: &[&str]) -> (Thread, SocketPath
     (thread, path, launches)
 }
 
-/// How a turn fails when the app-server stopped after it was sent the message and before Codex said it took it.
-const UNANSWERED: &str = "Codex stopped before answering. This message may or may not have reached Codex; if no \
-                          answer appears, send it again.";
-
 /// An app-server that dies must not leave the thread working for ever, or swallow the messages after it, and the
 /// user is told what it last said.
 #[tokio::test(flavor = "multi_thread")]
@@ -1664,8 +1660,8 @@ async fn an_app_server_that_exits_between_turns_is_started_again_and_resumes_the
 }
 
 /// Null Code never sends a message to Codex twice. An app-server that takes a message and stops before saying it
-/// took it may or may not have passed it on, so the turn fails and says so, and the message is not sent again. Codex
-/// cannot resume a conversation that has no turn, so the next message starts another.
+/// took it fails the turn, and the message is not sent again. Codex cannot resume a conversation that has no turn, so
+/// the next message starts another.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_an_app_server_took_before_stopping_unanswered_fails_its_turn_and_is_never_sent_again() {
     let (thread, _path, launches) = through_processes("swallows", &["First", "Second"]).await;
@@ -1674,7 +1670,7 @@ async fn a_message_an_app_server_took_before_stopping_unanswered_fails_its_turn_
         conversation(&thread),
         [
             (UserMessage, "First", false),
-            (Failure, &format!("{UNANSWERED}\n\nCodex stopped before it said it took this message."), false),
+            (Failure, "Codex stopped before the turn finished.", false),
             (UserMessage, "Second", false),
             (AssistantText, "Partial reply", false),
         ]

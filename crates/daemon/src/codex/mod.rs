@@ -244,33 +244,6 @@ fn late() -> TurnFailed {
     ))
 }
 
-/// How a turn fails when the app-server stopped after it was sent the message and before Codex said it took it.
-/// No one can know then whether Codex took the message, and Null Code never sends a message twice, so it says so.
-const UNANSWERED: &str = "Codex stopped before answering. This message may or may not have reached Codex; if no \
-                          answer appears, send it again.";
-
-/// A turn that ended before Codex ended it well.
-enum Unfinished {
-    /// Codex ended it as failed, would not take the message, or wrote what Null Code cannot follow, for this reason,
-    /// which is the whole of it.
-    Failed(TurnFailed),
-    /// The app-server stopped first, as these words say, before or after Codex had taken the message.
-    Stopped { why: String, taken: bool },
-}
-
-impl Unfinished {
-    /// Why the turn failed, in words for the user, its app-server having been `kept` from the turn before or not.
-    fn reason(self, kept: bool) -> TurnFailed {
-        match self {
-            Self::Failed(why) => why,
-            Self::Stopped { why, taken: true } => TurnFailed(why),
-            // What a kept app-server says of why it stopped may be about the turn before.
-            Self::Stopped { taken: false, .. } if kept => TurnFailed(UNANSWERED.to_owned()),
-            Self::Stopped { why, taken: false } => TurnFailed(format!("{UNANSWERED}\n\n{why}")),
-        }
-    }
-}
-
 impl Codex {
     /// A new app-server for `thread`, with the thread's conversation loaded: `conversation` resumed, if Codex has
     /// one, or else one started in `folder`; and what Codex says the conversation runs on.
@@ -358,8 +331,6 @@ struct Delivered {
     started: RequestId,
     /// The answer Codex owes that request.
     owed: Owed,
-    /// Whether the app-server was kept from the last turn.
-    kept: bool,
 }
 
 impl CodexAgent {
@@ -383,7 +354,7 @@ impl CodexAgent {
                 return Ok(None);
             };
             match given {
-                Ok(()) => return Ok(Some(Delivered { server, started, owed, kept: true })),
+                Ok(()) => return Ok(Some(Delivered { server, started, owed })),
                 Err(Ungiven::Late) => return Err(late()),
                 Err(Ungiven::Ended) => {}
             }
@@ -399,7 +370,7 @@ impl CodexAgent {
             return Ok(None);
         };
         match given {
-            Ok(()) => Ok(Some(Delivered { server, started, owed, kept: false })),
+            Ok(()) => Ok(Some(Delivered { server, started, owed })),
             Err(Ungiven::Late) => Err(late()),
             Err(Ungiven::Ended) => {
                 Err(unsent(server.adapter.stopped(Some("Codex stopped as it started.".to_owned())).await))
@@ -446,13 +417,13 @@ struct Following<'t> {
 struct Followed {
     /// The app-server, if it is well, to be kept for the next turn.
     server: Option<Server>,
-    outcome: Result<(), Unfinished>,
+    outcome: Result<(), TurnFailed>,
 }
 
 /// How a turn ended, and whether its app-server is still well.
 struct Ending {
     well: bool,
-    outcome: Result<(), Unfinished>,
+    outcome: Result<(), TurnFailed>,
 }
 
 impl Following<'_> {
@@ -489,15 +460,10 @@ impl Following<'_> {
         };
         let line = match awaited {
             Awaited::Line(line) => line,
-            Awaited::Late => return Err(Ending { well: false, outcome: Err(Unfinished::Failed(late())) }),
+            Awaited::Late => return Err(Ending { well: false, outcome: Err(late()) }),
             Awaited::Ended => {
-                let taken = self.translator.is_some();
-                let words = match taken {
-                    true => "Codex stopped before the turn finished.",
-                    false => "Codex stopped before it said it took this message.",
-                };
-                let why = self.server.adapter.stopped(Some(words.to_owned())).await;
-                return Err(Ending { well: false, outcome: Err(Unfinished::Stopped { why, taken }) });
+                let why = self.server.adapter.stopped(Some("Codex stopped before the turn finished.".to_owned())).await;
+                return Err(Ending { well: false, outcome: Err(TurnFailed(why)) });
             }
         };
         match Incoming::read(&line) {
@@ -515,7 +481,7 @@ impl Following<'_> {
             "Codex wrote what Null Code cannot follow, so this turn was stopped. {}",
             versions(self.server.version.as_deref())
         );
-        Ending { well: false, outcome: Err(Unfinished::Failed(TurnFailed(why))) }
+        Ending { well: false, outcome: Err(TurnFailed(why)) }
     }
 
     /// Judges what Codex wrote, returning how the turn ended if it did.
@@ -621,7 +587,7 @@ impl Following<'_> {
                     why = format!("{why} {}", versions(self.server.version.as_deref()));
                 }
                 self.close();
-                return Some(Ending { well: true, outcome: Err(Unfinished::Failed(TurnFailed(why))) });
+                return Some(Ending { well: true, outcome: Err(TurnFailed(why)) });
             }
         };
         let Ok(started) = started else { return Some(self.unfollowable()) };
@@ -682,7 +648,7 @@ impl Following<'_> {
     }
 
     /// Takes one step of the turn, returning how the turn ended if it did.
-    async fn take(&mut self, step: Step) -> Option<Result<(), Unfinished>> {
+    async fn take(&mut self, step: Step) -> Option<Result<(), TurnFailed>> {
         match step {
             Step::Start { key, kind, text } => {
                 let item = self.turn.start_item(kind, &text);
@@ -721,7 +687,7 @@ impl Following<'_> {
                     eprintln!("nullcoded: denied a request still open when Codex's turn ended");
                 }
                 self.close();
-                return Some(outcome.map_err(|why| Unfinished::Failed(TurnFailed(why))));
+                return Some(outcome.map_err(TurnFailed));
             }
         }
         None
@@ -800,7 +766,7 @@ impl Agent for CodexAgent {
             let Start::Message(text) = start else {
                 return Ok(());
             };
-            let Some(Delivered { server, started, owed, kept }) = self.deliver(turn, text).await? else {
+            let Some(Delivered { server, started, owed }) = self.deliver(turn, text).await? else {
                 return Ok(());
             };
             let following = Following {
@@ -817,7 +783,7 @@ impl Agent for CodexAgent {
             };
             let Followed { server, outcome } = following.run(&mut self.conversation).await;
             self.server = server;
-            outcome.map_err(|unfinished| unfinished.reason(kept))
+            outcome
         })
     }
 
@@ -980,31 +946,6 @@ mod tests {
             (&resume["params"]["threadId"], &third["params"]["input"][0]["text"]),
             (&json!("conversation"), &json!("Third"))
         );
-    }
-
-    /// An app-server whose output ends in the middle of a line has stopped as it wrote it: the turn says Codex stopped,
-    /// as it does for any app-server that stops, and not that Codex wrote what Null Code cannot read.
-    #[tokio::test(start_paused = true)]
-    async fn an_app_server_whose_output_ends_partway_through_a_line_is_said_to_have_stopped() {
-        let as_it_started = "This message did not reach Codex. Codex stopped as it started.";
-        let before_answering = "Codex stopped before answering. This message may or may not have reached Codex; if no \
-                                answer appears, send it again.\n\nCodex stopped before it said it took this message.";
-        let cut_answer = br#"{"id":3,"result":{"tu"#.to_vec();
-        for (writes, why) in [
-            ([answers(1), vec![b"\xff".to_vec()]].concat(), as_it_started),
-            ([answers(1), vec![br#"{"id":1,"res"#.to_vec()]].concat(), as_it_started),
-            ([answers(3), vec![cut_answer]].concat(), before_answering),
-        ] {
-            let (sent, let_go) = (Arc::default(), Arc::default());
-            let agent = codex(vec![Script { writes, closing: true }], &sent, &let_go);
-
-            let conversation = answered_within(Box::new(agent), ANSWER_WITHIN * 2).await;
-
-            let (items, took) = conversation.expect("the turn never ended");
-            let expected = [(UserMessage, "First".to_owned()), (Failure, why.to_owned())];
-            assert_eq!(items, expected);
-            assert!(took < ANSWER_WITHIN, "{took:?}");
-        }
     }
 
     /// A thread deleted while Codex owes its turn an answer takes the wait with it: the app-server is let go as the

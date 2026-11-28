@@ -473,10 +473,6 @@ const LOST: &str = "Antigravity no longer has this thread's session, so it did n
 /// How a turn fails when `agy` stops while answering.
 const STOPPED: &str = "Antigravity stopped before the turn finished.";
 
-/// How a turn fails when `agy` stops after it was sent the message and before it began to answer it.
-const UNANSWERED: &str = "Antigravity stopped before answering. This message may or may not have reached \
-                          Antigravity; if no answer appears, send it again.";
-
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agy_that_stops_mid_turn_fails_the_turn_and_the_next_message_resumes_the_session_in_another() {
     let first = [ready(false), vec![Step::Take, Step::Write(chunk(SESSION, "Partial")), Step::Exit]].concat();
@@ -521,8 +517,7 @@ async fn an_agy_that_exits_between_turns_is_started_again_and_resumes_the_sessio
 }
 
 /// Null Code never sends a message twice. An `agy` that was written a message and stopped before anything came back
-/// for it may or may not have taken it, so the turn fails and says so, and the message is not sent again, whether
-/// that `agy` was new or kept from the turn before.
+/// for it fails the turn, and the message is not sent again, whether that `agy` was new or kept from the turn before.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_agy_stopped_without_answering_fails_its_turn_as_unanswered_and_is_never_sent_again() {
     let new = [ready(false), vec![Step::Take, Step::Exit]].concat();
@@ -536,11 +531,11 @@ async fn a_message_agy_stopped_without_answering_fails_its_turn_as_unanswered_an
         conversation(&thread),
         [
             (UserMessage, "First", false),
-            (Failure, UNANSWERED, false),
+            (Failure, STOPPED, false),
             (UserMessage, "Second", false),
             (AssistantText, "Two", false),
             (UserMessage, "Third", false),
-            (Failure, UNANSWERED, false),
+            (Failure, STOPPED, false),
             (UserMessage, "Fourth", false),
             (AssistantText, "Four", false),
         ]
