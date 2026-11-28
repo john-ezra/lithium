@@ -281,7 +281,7 @@ async fn a_start_refused_or_whose_thread_was_deleted_is_carried_out_afresh_when_
     client.send(start(&later, send_id)).await;
     let started = opened(&mut client).await;
     let mut other = Client::join(&path.0).await;
-    other.send(ClientMessage::Delete { thread: started.as_ref().unwrap().id }).await;
+    other.send(ClientMessage::Delete { thread: started.as_ref().unwrap().id, remove_worktree: false }).await;
     assert!(matches!(other.message().await, Some(DaemonMessage::Deleted { .. })));
     other.send(start(&later, send_id)).await;
     let after_deleting = opened(&mut other).await;
@@ -307,7 +307,10 @@ async fn a_start_sent_again_as_another_connection_deletes_its_thread_is_answered
     client.send(start(&folder, send_id)).await;
     let first = opened(&mut client).await.unwrap();
 
-    tokio::join!(client.send(start(&folder, send_id)), deleter.send(ClientMessage::Delete { thread: first.id }));
+    tokio::join!(
+        client.send(start(&folder, send_id)),
+        deleter.send(ClientMessage::Delete { thread: first.id, remove_worktree: false })
+    );
     client.send(ClientMessage::List).await;
     let mut answers = Vec::new();
     let read = async {
