@@ -4,6 +4,7 @@ use nullcoded::{
     serve, state_directory,
 };
 use std::io::Write;
+use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
@@ -31,6 +32,13 @@ async fn daemon() -> ExitCode {
         }
         Err(error) => {
             eprintln!("nullcoded: cannot open the state directory: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let listen = match listen_addresses() {
+        Ok(listen) => listen,
+        Err(error) => {
+            eprintln!("nullcoded: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -63,7 +71,7 @@ async fn daemon() -> ExitCode {
     let (git, terminals) = (Git::installed(), Terminals::login());
     let agents = registered(agents, &claude, &codex, &antigravity);
     tokio::select! {
-        result = serve(socket, store.clone(), agents, git.clone(), terminals.clone()) => {
+        result = serve(socket, store.clone(), agents, git.clone(), terminals.clone(), listen) => {
             let Err(error) = result;
             eprintln!("nullcoded: cannot read the stored threads: {error}");
             return ExitCode::FAILURE;
@@ -92,6 +100,25 @@ async fn daemon() -> ExitCode {
         // Returning would wait for the runtime's tasks, which are what has not ended.
         Ending::Now => std::process::exit(1),
     }
+}
+
+/// The addresses at which other machines pair with this one: those `NULLCODE_LISTEN` names, each an IP address and a
+/// port, separated by spaces or commas, or none where it is unset.
+fn listen_addresses() -> Result<Vec<SocketAddr>, String> {
+    let Some(listen) = std::env::var_os("NULLCODE_LISTEN") else { return Ok(Vec::new()) };
+    let listen = listen.into_string().map_err(|_| "NULLCODE_LISTEN is not UTF-8")?;
+    listen
+        .split([' ', ','])
+        .filter(|address| !address.is_empty())
+        .map(|address| {
+            address.parse().map_err(|_| {
+                format!(
+                    "NULLCODE_LISTEN holds {address:?}, which is not an IP address and a port, as 192.0.2.7:7300 or \
+                     [2001:db8::7]:7300"
+                )
+            })
+        })
+        .collect()
 }
 
 /// How a daemon that has stopped ends.

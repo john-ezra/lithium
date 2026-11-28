@@ -10,9 +10,9 @@
 //! Context Protocol over JSON-RPC 2.0, which the bridge passes on unchanged between the connection and the program,
 //! until either side closes.
 //!
-//! A first line that is neither a `Hello` nor a `ToolsHello` is not answered: the daemon closes the connection.
+//! Which protocol a connection speaks is told by its first line, read as a [`crate::machines::Opening`]. A first
+//! line that is none of its kinds is not answered: the daemon closes the connection.
 
-use crate::frame::DecodeError;
 use crate::hex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::io;
@@ -52,21 +52,6 @@ impl ToolsAnswer {
     /// Whether the daemon accepted the connection, speaking this build's tools protocol.
     pub fn accepts(&self) -> bool {
         self.accepted && self.tools == TOOLS_VERSION
-    }
-}
-
-/// A client's first line, which says which protocol its connection speaks for good.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
-pub enum Opening {
-    Threads(crate::Hello),
-    Tools(ToolsHello),
-}
-
-impl Opening {
-    /// The opening `line` holds, described if it holds none by how and where it fails, never by what it holds.
-    pub fn read(line: &str) -> Result<Self, DecodeError> {
-        crate::decode(line)
     }
 }
 
