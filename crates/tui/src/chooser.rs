@@ -699,7 +699,12 @@ mod tests {
     /// and has no chooser.
     #[test]
     fn a_thread_whose_agent_takes_no_choice_shows_what_its_program_says_and_no_chooser() {
-        let settings = Settings { model: Setting::new("gpt-5"), mode: Setting::new("on request"), runtime_mode: None };
+        let settings = Settings {
+            model: Setting::new("gpt-5"),
+            mode: Setting::new("on request"),
+            runtime_mode: None,
+            plan: false,
+        };
         let (app, sent) = showing(80, 20, Thread { settings, ..earlier() });
 
         app.press("ctrl+p");

@@ -6,7 +6,7 @@
 //! match where a message matched, which find then looks for.
 
 use crate::fit::{columns, cut_end, fitted, one_line};
-use crate::list::{OnMachine, branch_shown, state_word};
+use crate::list::{OnMachine, branch_shown};
 use nullcode_protocol::{ClientMessage, FoundMessage, FoundThread, HintField, ItemId, Marked, ThreadId};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -335,7 +335,7 @@ impl Search {
         };
         let (first, second) = (line(), line());
         first.add(&Text::new(app, if chosen { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None));
-        let (word, color) = state_word(summary.state, theme);
+        let (word, color) = list.row_word(summary);
         first.add(&Text::new(app, word).fg(color).width(STATE_COLUMNS as u16).wrap(WrapMode::None));
         // As T3 Code names beside the title the project of a row whose second line says what matched, but where that
         // is the project.

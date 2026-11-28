@@ -486,7 +486,7 @@ impl Configurable {
             let named = self.names.get(mode).and_then(|name| Setting::new(name.to_lowercase()));
             named.or_else(|| Setting::new(mode.clone()))
         });
-        Settings { model: self.model.clone().and_then(Setting::new), mode, runtime_mode: None }
+        Settings { model: self.model.clone().and_then(Setting::new), mode, runtime_mode: None, plan: false }
     }
 
     /// Takes what `result` says, the result of opening a session or of setting one of its options.
@@ -1153,6 +1153,7 @@ mod tests {
             model: model.and_then(Setting::new),
             mode: mode.and_then(Setting::new),
             runtime_mode: None,
+            plan: false,
         };
         assert_eq!(
             settings,

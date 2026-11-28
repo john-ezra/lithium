@@ -38,7 +38,8 @@ use std::rc::{Rc, Weak};
 #[derive(Debug, PartialEq, Eq)]
 pub enum Chosen {
     Open(ThreadAt),
-    /// A new thread on `machine`, on `agent`, or on the daemon's first agent, in `folder`, as the thread chosen has.
+    /// A new thread on `machine` in `folder`, the project's of the row chosen, carrying `agent`, the page's behind the
+    /// list, if it has one yet.
     New {
         machine: Machine,
         agent: Option<String>,
@@ -78,6 +79,8 @@ pub enum Chosen {
         thread: ThreadAt,
         change: Organize,
     },
+    /// The daemon's scheduled tasks.
+    Schedules,
 }
 
 /// A row the cursor may be on: a project's, or a thread's.
@@ -276,6 +279,7 @@ const PROJECT_KEYS: &[&str] = &[
     "d remove",
     "s defaults",
     "v archived",
+    SCHEDULED,
     NOTIFY,
     "↑↓ choose",
     "ctrl+c quit",
@@ -284,11 +288,12 @@ const PROJECT_KEYS: &[&str] = &[
 /// user is told that a thread wants them, named by how they are told now.
 const MARK_UNREAD: &str = "u mark unread";
 const NOTIFY: &str = "b notify";
-const NO_PROJECT_KEYS: &[&str] = &["a add project", "esc back", "ctrl+c quit"];
+const SCHEDULED: &str = "t scheduled tasks";
+const NO_PROJECT_KEYS: &[&str] = &["a add project", "esc back", SCHEDULED, "ctrl+c quit"];
 const SHUT_KEYS: &[&str] =
-    &["enter show settled", "esc back", "a add project", "v archived", "↑↓ choose", "ctrl+c quit"];
+    &["enter show settled", "esc back", "a add project", "v archived", SCHEDULED, "↑↓ choose", "ctrl+c quit"];
 const OPEN_KEYS: &[&str] =
-    &["enter hide settled", "esc back", "a add project", "v archived", "↑↓ choose", "ctrl+c quit"];
+    &["enter hide settled", "esc back", "a add project", "v archived", SCHEDULED, "↑↓ choose", "ctrl+c quit"];
 const ARCHIVED_KEYS: &[&str] = &["u unarchive", "d delete", "esc back", "↑↓ choose", "ctrl+c quit"];
 const ARCHIVE_KEYS: &[&str] = &["esc back", "↑↓ choose", "ctrl+c quit"];
 const ADD_KEYS: &[&str] = &["enter add", "esc cancel"];
@@ -315,6 +320,18 @@ impl<'a> OnMachine<'a> {
         self.list.projects.get(&At::new(self.machine, id))
     }
 
+    /// Every project, in the order the list shows them.
+    pub fn projects(&self) -> Vec<Project> {
+        let machine = self.machine;
+        let own = self.list.projects.iter().filter(move |(at, _)| at.machine == machine).map(|(_, project)| project);
+        projects_in_order(own).into_iter().cloned().collect()
+    }
+
+    /// The word for `thread`'s state, as its row shows it, and its color.
+    pub fn row_word(&self, thread: &ThreadSummary) -> (&'static str, Color) {
+        self.list.row_word(self.machine, thread)
+    }
+
     /// The summary of each thread that shows in a row of its own and is not archived, as the daemon last told it, in
     /// no order.
     pub fn listed(&self) -> impl Iterator<Item = &'a ThreadSummary> + use<'a> {
@@ -330,16 +347,6 @@ pub struct Here<'a> {
     pub folder: &'a str,
     pub agent: Option<&'a str>,
     pub project: Option<ProjectAt>,
-}
-
-/// The word for `thread`'s state, as its row shows it, and its color: done once it has finished unseen, and failed
-/// only until its failure is seen, as T3 Code's rows show them.
-fn row_word(thread: &ThreadSummary, theme: &Theme) -> (&'static str, Color) {
-    match thread.state {
-        ThreadState::Idle if thread.unseen => ("done", theme.success),
-        ThreadState::Failed if !thread.unseen => state_word(ThreadState::Idle, theme),
-        state => state_word(state, theme),
-    }
 }
 
 /// The word for `state`, as the list and a thread's bar both show it, and its color.
@@ -611,6 +618,20 @@ impl List {
         own || self.children(id).any(|child| self.asks(child, besides))
     }
 
+    /// The word for `thread`'s state, as its row shows it, and as the search shows it, and its color: deleting while
+    /// its deletion awaits the daemon; asking while it or a thread under it asks; done once it has finished unseen; and
+    /// failed only until its failure is seen, as T3 Code's rows show them.
+    fn row_word(&self, machine: Machine, thread: &ThreadSummary) -> (&'static str, Color) {
+        let (theme, at) = (&self.theme, At::new(machine, thread.id));
+        match thread.state {
+            _ if self.deleting.contains_key(&at) => ("deleting", theme.muted),
+            _ if self.asks(at, None) => state_word(ThreadState::Asking, theme),
+            ThreadState::Idle if thread.unseen => ("done", theme.success),
+            ThreadState::Failed if !thread.unseen => state_word(ThreadState::Idle, theme),
+            state => state_word(state, theme),
+        }
+    }
+
     /// How many threads a task of `id` was delegated to still run.
     fn running_children(&self, id: ThreadAt) -> usize {
         let runs = |child: &ThreadAt| {
@@ -799,7 +820,8 @@ impl List {
     }
 
     /// Acts on `key`, and says what the user chose by it, if anything. `here` is where the page the screen shows is,
-    /// for a new thread when the list has no row to take it from, and for a relative path to start from.
+    /// for the agent a new thread carries, its folder when the list has no row to take it from, and a relative path to
+    /// start from.
     pub fn key(&mut self, app: &App, key: &KeyEvent, here: Here) -> Option<Chosen> {
         let room = self.room(app);
         if self.confirming.is_some() {
@@ -848,6 +870,9 @@ impl List {
             self.top = 0;
             return None;
         }
+        if key.matches("t") {
+            return Some(Chosen::Schedules);
+        }
         let new = |machine: Machine, agent: Option<&str>, folder: &str| Chosen::New {
             machine,
             agent: agent.map(str::to_owned),
@@ -859,11 +884,12 @@ impl List {
             Some(Spot::Thread(id)) if key.matches("u") && !runs(self.threads.get(&id)?.state) => {
                 Some(Chosen::MarkUnread(id))
             }
+            // As T3 Code carries into a new thread what the page shown runs on, not what the thread marked does.
             Some(Spot::Thread(id)) if key.matches("n") => {
                 let thread = self.threads.get(&id)?;
                 let project = self.projects.get(&At::new(id.machine, thread.project));
                 let folder = project.map_or(&thread.folder, |project| &project.folder);
-                Some(new(id.machine, Some(&thread.agent), folder))
+                Some(new(id.machine, here.agent, folder))
             }
             Some(Spot::Project(id)) if key.matches("enter") || key.matches("n") => {
                 Some(new(id.machine, here.agent, &self.projects.get(&id)?.folder))
@@ -1259,11 +1285,7 @@ impl List {
                 }
                 Row::Thread(machine, thread) => {
                     let at = At::new(*machine, thread.id);
-                    let (word, color) = match self.deleting.contains_key(&at) {
-                        true => ("deleting", theme.muted),
-                        false if self.asks(at, None) => state_word(ThreadState::Asking, theme),
-                        false => row_word(thread, theme),
-                    };
+                    let (word, color) = self.row_word(*machine, thread);
                     let mut room = inside.saturating_sub(2 + STATE_COLUMNS);
                     let (title, agent_name) = (one_line(app, &thread.title), one_line(app, &thread.agent));
                     // Each shows whole beside the least of the title, or not at all, and the agent only where the
@@ -1349,7 +1371,7 @@ impl List {
                 let still = thread.is_some_and(|thread| !runs(thread.state));
                 let (archive, unread) = (still.then_some("e archive"), still.then_some(MARK_UNREAD));
                 let keys = ["enter open", "n new thread", "esc back", "d delete", "r rename", pin, settle];
-                let rest = ["a add project", NOTIFY, "v archived", "↑↓ choose", "ctrl+c quit"];
+                let rest = ["a add project", NOTIFY, "v archived", SCHEDULED, "↑↓ choose", "ctrl+c quit"];
                 keys.into_iter().chain(archive).chain(unread).chain(rest).collect()
             }
         };

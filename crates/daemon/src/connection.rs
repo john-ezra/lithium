@@ -77,6 +77,8 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
     let mut terminals: HashMap<ThreadId, (Following, AbortHandle)> = HashMap::new();
     // Whether the connection follows the list.
     let mut listing = false;
+    // Whether the connection follows the scheduled tasks.
+    let mut scheduling = false;
     // A start under way, which runs on its own, so that a client that leaves cuts nothing short. While one is, the
     // client's next lines wait, so that every answer still comes in the order asked, and what it follows still
     // reaches it.
@@ -282,6 +284,22 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                             Err(reason) => DaemonMessage::Refused { reason },
                         };
                         writer.send(&answer).await?;
+                        continue;
+                    }
+                    ClientMessage::Schedules => {
+                        if !scheduling {
+                            scheduling = true;
+                            followed.spawn(follow_schedules(daemon.clone(), outbox.clone()));
+                        }
+                        continue;
+                    }
+                    // A run asked for goes on whether or not the client stays to hear of it, as a Git action does.
+                    ClientMessage::Schedule { request, act } => {
+                        let (daemon, outbox) = (daemon.clone(), outbox.clone());
+                        tokio::spawn(async move {
+                            let refused = crate::schedules::act(&daemon, act).await.err();
+                            let _ = outbox.send(DaemonMessage::ScheduleActed { request, refused }).await;
+                        });
                         continue;
                     }
                     ClientMessage::Look { thread: id } => {
@@ -818,6 +836,19 @@ async fn follow_list(
         if outbox.send(message).await.is_err() {
             return None;
         }
+    }
+}
+
+/// Sends the scheduled tasks to `outbox` as they stand, and again at each change to them, until the connection ends.
+async fn follow_schedules(daemon: Arc<Daemon>, outbox: mpsc::Sender<DaemonMessage>) -> Option<ThreadId> {
+    let mut changed = daemon.schedules().follow();
+    loop {
+        changed.borrow_and_update();
+        let time_zone = crate::schedules::time::zone_name();
+        if outbox.send(DaemonMessage::Schedules { tasks: daemon.schedules().list(), time_zone }).await.is_err() {
+            return None;
+        }
+        changed.changed().await.ok()?;
     }
 }
 

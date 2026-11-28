@@ -25,6 +25,7 @@ mod links;
 mod mcp;
 mod pull_requests;
 mod queue;
+mod schedule;
 mod send;
 mod threads;
 mod watching;

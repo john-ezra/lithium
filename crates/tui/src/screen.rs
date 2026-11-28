@@ -35,12 +35,14 @@ use crate::notify::{Notifications, Watched};
 use crate::page;
 use crate::recall::{self, Direction};
 use crate::rewind::{self, Rewind};
+use crate::schedules::{self, Schedules};
 use crate::search::{self, Search};
 use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
 use nullcode_protocol::{
     Answer, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, ItemId, NewWorktree, Organize, Project,
-    ProjectId, Remembered, Reply, RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadState, Upload,
+    ProjectId, Remembered, Reply, RuntimeMode, ScheduleAct, ScheduledTask, Selection, SendId, Thread, ThreadEvent,
+    ThreadId, ThreadState, Upload,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
@@ -150,8 +152,9 @@ pub fn build(
     let rewind = Rewind::new(app);
     let search = Search::new(app);
     let issues = Issues::new(app);
+    let schedules = Schedules::new(app);
     app.root().add(&page).add(&list.view).add(&changes.view).add(&terminal.view).add(&chooser.view).add(&agents.view);
-    app.root().add(&actions.view).add(&rewind.view).add(&search.view).add(&issues.view);
+    app.root().add(&actions.view).add(&rewind.view).add(&search.view).add(&issues.view).add(&schedules.view);
     let mut following = HashSet::new();
     let nowhere = matches!(start, Start::Projects { .. });
     let shown = match start {
@@ -198,6 +201,9 @@ pub fn build(
         search,
         searched_from: None,
         find_after: None,
+        schedules,
+        schedules_on: Machine::HERE,
+        schedules_of: HashMap::new(),
         home,
         machines,
         on,
@@ -241,7 +247,13 @@ pub fn build(
         let screen = Rc::downgrade(&screen);
         move |cx| {
             if let Some(screen) = screen.upgrade() {
-                screen.borrow().age(cx.app());
+                let mut screen = screen.borrow_mut();
+                // When each task runs next is said by how far off it is, which ages too.
+                if screen.over == Some(Over::Schedules) {
+                    screen.draw_over(cx.app());
+                } else {
+                    screen.age(cx.app());
+                }
             }
         }
     });
@@ -412,13 +424,15 @@ enum Over {
     Issues,
     /// The search of the daemon's threads.
     Search,
+    /// The daemon's scheduled tasks.
+    Schedules,
 }
 
 impl Over {
     /// Whether it is about the thread shown, and so goes when the thread does.
     fn is_about_the_thread(self) -> bool {
         match self {
-            Self::List | Self::Search | Self::Issues => false,
+            Self::List | Self::Search | Self::Issues | Self::Schedules => false,
             Self::Changes | Self::Terminal | Self::Chooser | Self::Agents | Self::Actions | Self::Rewind => true,
         }
     }
@@ -554,10 +568,22 @@ struct Kept {
 /// What was typed in the message box of a thread followed and not shown, and not sent, and what its page says of it.
 #[derive(Default)]
 struct Draft {
+    /// What the box held before an edit of a waiting message, if one goes with it.
     text: String,
     /// The files attached to it.
     files: Vec<Upload>,
     notes: Vec<String>,
+    /// The edit of a waiting message that the box held as its page went, which comes back with the page, as T3 Code
+    /// keeps an edit across going to another thread.
+    edit: Option<Edit>,
+}
+
+/// An edit of a waiting message, kept while its thread does not show.
+struct Edit {
+    message: ItemId,
+    /// The message's text as the edit began.
+    original: String,
+    typed: String,
 }
 
 /// What a daemon offers to run threads on, as it said in listing its threads.
@@ -660,10 +686,17 @@ struct Screen {
     rewinding: Option<(ThreadAt, ItemId, String)>,
     issues: Issues,
     search: Search,
-    /// The view the search shows in place of, which escape goes back to.
-    searched_from: Option<Over>,
+    /// The view the search shows in place of, which stays as it was, unseen, for escape to give back, and what had the
+    /// keyboard in it.
+    searched_from: Option<(Over, Option<AnyWidget>)>,
     /// What find is to look for in a thread chosen in the search once it shows, from the message that matched.
     find_after: Option<(ThreadAt, String, ItemId)>,
+    schedules: Schedules,
+    /// The machine whose scheduled tasks the view holds.
+    schedules_on: Machine,
+    /// The machines whose scheduled tasks the screen follows, which it does once the view has first shown there, each
+    /// with the tasks and the time zone its daemon last told, once it has.
+    schedules_of: HashMap<Machine, Option<(Vec<ScheduledTask>, String)>>,
     /// The home directory, which folders show from as `~`.
     home: Option<String>,
     machines: Machines,
@@ -1041,6 +1074,21 @@ impl Screen {
                     self.draw_over(app);
                 }
             }
+            DaemonMessage::Schedules { tasks, time_zone } => {
+                self.schedules_of.insert(machine, Some((tasks.clone(), time_zone.clone())));
+                if machine == self.schedules_on {
+                    self.schedules.listed(tasks.clone(), time_zone);
+                    if self.over == Some(Over::Schedules) {
+                        self.draw_over(app);
+                    }
+                }
+            }
+            DaemonMessage::ScheduleActed { request, refused } => {
+                self.schedules.acted(*request, refused.as_deref());
+                if self.over == Some(Over::Schedules) {
+                    self.draw_over(app);
+                }
+            }
         }
         if !matches!(message, DaemonMessage::Terminal { .. } | DaemonMessage::Diff { .. }) {
             self.follow_delegated(app);
@@ -1078,6 +1126,7 @@ impl Screen {
                 Over::Rewind => self.rewind_key(app, key) && !key.matches("ctrl+c"),
                 Over::Issues => self.issues_key(app, key) && !key.matches("ctrl+c"),
                 Over::Search => self.search_key(app, key) && !key.matches("ctrl+c"),
+                Over::Schedules => self.schedules_key(app, key) && !key.matches("ctrl+c"),
             };
         }
         let menu = (!self.find.is_open()).then(|| self.menu.key(key, &self.message.text(), self.menu_rows.get() > 0));
@@ -1529,10 +1578,11 @@ impl Screen {
                         // A message sent in the mode the thread runs in goes to the program's session as it is, which
                         // the program may have moved into another mode by itself.
                         let held = thread.selection.as_ref().map(|held| (held.mode, held.plan));
-                        if let Some(mode) = thread.settings.runtime_mode
-                            && held == Some((selection.mode, selection.plan))
-                        {
-                            (selection.mode, selection.plan) = (mode, false);
+                        if held == Some((selection.mode, selection.plan)) {
+                            match (thread.settings.runtime_mode, thread.settings.plan) {
+                                (Some(mode), _) => (selection.mode, selection.plan) = (mode, false),
+                                (None, plan) => selection.plan |= plan,
+                            }
                         }
                         chosen(selection, thread.settings.model.as_deref())
                     }
@@ -1715,25 +1765,25 @@ impl Screen {
     /// what its page says of that, or which is forgotten if it had yet to start.
     fn show_page(&mut self, app: &App, machine: Machine, shown: Shown) {
         self.nowhere = false;
-        // An edit of a waiting message ends with its page, which keeps what its box held before the edit.
         let edited = match &self.shown {
             Shown::Thread(conversation) => conversation.borrow_mut().end_edit(app),
             Shown::New(_) => None,
         };
-        let text = edited.map_or_else(|| self.message.text(), |edited| edited.draft);
+        let (text, edit) = match edited {
+            Some(Editing { message, original, draft }) => {
+                (draft, Some(Edit { message, original, typed: self.message.text() }))
+            }
+            None => (self.message.text(), None),
+        };
         let files = std::mem::take(&mut self.attached);
-        let typed = Draft { text, files, notes: std::mem::take(&mut self.notes) };
+        let typed = Draft { text, files, notes: std::mem::take(&mut self.notes), edit };
         self.body.clear();
         let draft = match &shown {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 self.body.add(&conversation.view);
                 let thread = conversation.thread();
-                let kept = |started_by| Draft {
-                    text: self.kept_drafts.read(started_by),
-                    files: Vec::new(),
-                    notes: Vec::new(),
-                };
+                let kept = |started_by| Draft { text: self.kept_drafts.read(started_by), ..Draft::default() };
                 self.drafts.remove(&At::new(machine, thread.id)).or_else(|| thread.started_by.map(kept))
             }
             Shown::New(_) => {
@@ -1749,7 +1799,8 @@ impl Screen {
                     self.kept_drafts.keep_now(started_by, &typed.text);
                 }
                 let id = At::new(left_on, left.id);
-                if !typed.text.is_empty() || !typed.files.is_empty() || !typed.notes.is_empty() {
+                let Draft { text, files, notes, edit } = &typed;
+                if !text.is_empty() || !files.is_empty() || !notes.is_empty() || edit.is_some() {
                     self.drafts.insert(id, typed);
                 }
                 self.followed.insert(id, left);
@@ -1763,11 +1814,15 @@ impl Screen {
             }
             Shown::New(_) => {}
         }
-        let Draft { text, files, notes } = draft.unwrap_or_default();
+        let Draft { text, files, notes, edit } = draft.unwrap_or_default();
+        self.notes = notes;
+        let text = match edit {
+            Some(edit) => self.edit_again(app, edit, text),
+            None => text,
+        };
         self.message.set_text(text);
         self.attached = files;
         self.follow_menu(false);
-        self.notes = notes;
         self.reveal(app);
         self.follow_delegated(app);
         self.find_waiting(app);
@@ -1812,6 +1867,11 @@ impl Screen {
             }
             Over::Search => {
                 self.search.show(self.shown_id().map(|shown| shown.id));
+                self.draw_over(app);
+            }
+            Over::Schedules => {
+                self.schedules_here();
+                self.schedules.show();
                 self.draw_over(app);
             }
         }
@@ -2038,6 +2098,51 @@ impl Screen {
         self.refresh(app);
     }
 
+    /// Gives the scheduled tasks view the tasks of the page's machine, as Linear's view acts there, asking its daemon to
+    /// tell them the first time: it tells of each change from then on.
+    fn schedules_here(&mut self) {
+        let on = self.on;
+        if !self.schedules_of.contains_key(&on) && self.reachable() && (self.send)(on, ClientMessage::Schedules) {
+            self.schedules_of.insert(on, None);
+        }
+        if self.schedules_on != on {
+            self.schedules_on = on;
+            match self.schedules_of.get(&on).cloned().flatten() {
+                Some((tasks, zone)) => self.schedules.listed(tasks, &zone),
+                None => self.schedules.forget(),
+            }
+        }
+    }
+
+    /// Acts on `key` while the scheduled tasks show, and says whether the view took it: a key it does not take goes on
+    /// to the field of a new task being typed in. Each act the view asks for is sent to the daemon.
+    fn schedules_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        if self.schedules.passes(key) {
+            return false;
+        }
+        let on = self.schedules_on;
+        let (projects, here) = (self.list.on(on).projects(), self.here().2.map(|project| project.id));
+        let now = (self.now)().saturating_mul(1_000);
+        match self.schedules.key(app, key, &projects, here, now, self.reachable()) {
+            Some(schedules::Chosen::Back) => {
+                self.show_list(app);
+                return true;
+            }
+            Some(schedules::Chosen::Act(act)) => {
+                let request = self.schedules.request(Schedules::not_done(&act));
+                let adding = matches!(act, ScheduleAct::Add { .. });
+                if !(self.send)(on, ClientMessage::Schedule { request, act }) {
+                    self.schedules.unsent(request);
+                } else if adding {
+                    self.schedules.adding_as(request);
+                }
+            }
+            None => {}
+        }
+        self.draw_over(app);
+        true
+    }
+
     fn agents_key(&mut self, app: &App, key: &KeyEvent) -> bool {
         match self.agents.key(key) {
             Some(agents::Chosen::Open(id)) => self.open(app, At::new(self.on, id)),
@@ -2074,7 +2179,10 @@ impl Screen {
 
     /// A new thread in `folder`, asked for from the page shown, which is on `agent`: as T3 Code carries the model, its
     /// options, and Plan of the thread shown into a new thread on the same agent.
-    fn new_from_here(&self, agent: Option<String>, folder: String) -> New {
+    fn new_from_here(&self, machine: Machine, agent: Option<String>, folder: String) -> New {
+        // Another machine's daemon may not run the agent, and a new thread there then falls back as any does.
+        let offered = |agent: &String| self.offered(machine).is_some_and(|offered| offered.agent_names.contains(agent));
+        let agent = agent.filter(|agent| machine == self.on || offered(agent));
         let carried = self.selection().filter(|_| agent.is_some() && agent == self.shown_agent());
         New::carried(agent, carried, folder)
     }
@@ -2100,7 +2208,7 @@ impl Screen {
             Some(issues::Asked::Start { project, text }) => {
                 if let Some(folder) = self.list.on(self.on).project(project).map(|project| project.folder.clone()) {
                     let (_, agent, _) = self.here();
-                    let new = self.new_from_here(agent, folder);
+                    let new = self.new_from_here(self.on, agent, folder);
                     self.show_page(app, self.on, Shown::New(new));
                     self.message.set_text(&text);
                     return self.follow_box(app, false);
@@ -2288,7 +2396,14 @@ impl Screen {
             Over::Actions => self.actions.hide(),
             Over::Rewind => self.rewind.hide(),
             Over::Issues => self.issues.hide(),
-            Over::Search => self.search.hide(),
+            Over::Schedules => self.schedules.hide(),
+            Over::Search => {
+                self.search.hide();
+                // What the search showed in place of goes with it, where escape did not give it back.
+                if let Some((under, _)) = self.searched_from.take() {
+                    self.hide(under);
+                }
+            }
         }
     }
 
@@ -2328,6 +2443,10 @@ impl Screen {
                 let project = project.as_ref().map(|(id, title)| (*id, title.as_str()));
                 let reachable = self.reachable();
                 self.issues.draw(app, &issues::Here { thread, linked: &linked, project }, down, reachable);
+            }
+            Some(Over::Schedules) => {
+                let projects = self.list.on(self.schedules_on).projects();
+                self.schedules.draw(app, &projects, (self.now)().saturating_mul(1_000), down);
             }
             None => {}
         }
@@ -2412,11 +2531,15 @@ impl Screen {
         match self.list.key(app, key, here) {
             Some(Chosen::Open(id)) => self.open(app, id),
             Some(Chosen::New { machine, agent, folder }) => {
-                let new = self.new_from_here(agent, folder);
+                let new = self.new_from_here(machine, agent, folder);
                 self.show_page(app, machine, Shown::New(new));
             }
             Some(Chosen::Defaults(project)) => self.show_defaults(app, project),
             Some(Chosen::Back) => self.reveal(app),
+            Some(Chosen::Schedules) => {
+                self.cover(app, Over::Schedules);
+                return true;
+            }
             Some(Chosen::Add { machine, folder }) => {
                 if (self.send)(machine, ClientMessage::AddProject { folder: folder.clone() }) {
                     self.opening(machine).push_back(Opening::AddProject(folder));
@@ -2969,6 +3092,23 @@ impl Screen {
         }
     }
 
+    /// What the box of the thread shown holds as it comes back with `edit`, an edit of a waiting message that went with
+    /// it, over `draft`, what the box held before the edit: the edit, taken up again, if the message still waits; or
+    /// else, if the edit changed it, what was typed for it above the draft, as an edit the daemon refused is, which the
+    /// page says; or else the draft.
+    fn edit_again(&mut self, app: &App, Edit { message, original, typed }: Edit, draft: String) -> String {
+        let Shown::Thread(conversation) = &self.shown else { return draft };
+        if conversation.borrow().thread().users_waiting(message) {
+            conversation.borrow_mut().edit_again(app, Editing { message, original, draft });
+            return typed;
+        }
+        if typed == original || typed.trim().is_empty() {
+            return draft;
+        }
+        self.note("The message being edited no longer waits. The edit is in the box.".to_owned());
+        above(vec![typed], &draft)
+    }
+
     /// Empties the box shown, of its text and the files attached.
     fn empty_box(&mut self) {
         self.message.set_text("");
@@ -3156,6 +3296,9 @@ impl Screen {
             self.menu.unasked();
         }
         (self.send)(machine, ClientMessage::List);
+        if self.schedules_of.contains_key(&machine) {
+            (self.send)(machine, ClientMessage::Schedules);
+        }
         let mut others: Vec<ThreadAt> =
             self.followed.keys().copied().filter(|thread| thread.machine == machine).collect();
         others.sort_by_key(|thread| thread.id.0);
@@ -3172,23 +3315,51 @@ impl Screen {
         self.redraw(app);
     }
 
-    /// Shows the search in place of the page or of the view that shows there, which escape goes back to.
+    /// Shows the search in place of the page or of the view that shows there, which escape goes back to. A view stays
+    /// as it is under the search, as T3 Code's palette leaves what it covers in place.
     fn show_search(&mut self, app: &App) {
-        self.searched_from = self.over;
+        let focused = app.focused();
+        if let Some(over) = self.over.take() {
+            self.view_of(over).visible(false);
+            self.searched_from = Some((over, focused));
+        }
         self.cover(app, Over::Search);
+    }
+
+    /// The view that shows `over`.
+    fn view_of(&self, over: Over) -> &View {
+        match over {
+            Over::List => &self.list.view,
+            Over::Changes => &self.changes.view,
+            Over::Terminal => &self.terminal.view,
+            Over::Chooser => &self.chooser.view,
+            Over::Agents => &self.agents.view,
+            Over::Actions => &self.actions.view,
+            Over::Rewind => &self.rewind.view,
+            Over::Issues => &self.issues.view,
+            Over::Schedules => &self.schedules.view,
+            Over::Search => &self.search.view,
+        }
     }
 
     /// Acts on `key` while the search shows, and says whether it did: a key it does not take is typed.
     fn search_key(&mut self, app: &App, key: &KeyEvent) -> bool {
         let Some(chosen) = self.search.key(key, &self.list.on(self.on)) else { return false };
         match chosen {
-            // Each view comes back as its key shows it.
             Some(search::Chosen::Back) => match self.searched_from.take() {
-                Some(Over::Actions) => self.show_actions(app),
-                Some(Over::Chooser) => self.show_chooser(app),
-                Some(over) => self.cover(app, over),
+                Some((over, focused)) => {
+                    self.hide(Over::Search);
+                    self.over = Some(over);
+                    self.view_of(over).visible(true);
+                    if let Some(focused) = focused {
+                        app.focus(&focused);
+                    }
+                    self.draw_over(app);
+                }
                 None => self.reveal(app),
             },
+            // As ctrl+t does, the new thread being started, which holds its first message, keeps the page.
+            Some(search::Chosen::Open(_) | search::Chosen::Find { .. }) if self.starting() => self.draw_over(app),
             Some(search::Chosen::Open(id)) => {
                 self.find_after = None;
                 self.open(app, At::new(self.on, id));
@@ -4699,6 +4870,32 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow()), [start_in_worktree(Some("main"))]);
     }
 
+    /// A thread chosen in the search while a new thread starts in a worktree does not take the new thread's place, as
+    /// ctrl+t does not, so the first message and its files reach the thread once the daemon has started it.
+    #[test]
+    fn a_thread_chosen_in_the_search_while_a_new_thread_starts_leaves_its_first_message_to_reach_it() {
+        let (app, sent) = listing(100, 24, vec![summary(1, PROJECT, "Earlier question", ThreadState::Idle)]);
+        app.press("ctrl+t");
+        app.press("n");
+        app.press("ctrl+g");
+        app.type_text("feat/login");
+        app.press("tab");
+        let pasted = "x".repeat(32 * 1024);
+        app.paste(&pasted);
+        app.type_text("Hello");
+        app.press("enter");
+        app.press("ctrl+k");
+        app.press("enter");
+        app.proxy().send(DaemonMessage::Opened { thread: Thread::new(ThreadId(9), "test", PROJECT) }).unwrap();
+        settled(&app);
+
+        let Some(ClientMessage::Send { thread, text, attachments, .. }) = unnamed(&sent.borrow()).pop() else {
+            panic!("the first message was not sent")
+        };
+        assert_eq!((thread, text.as_str(), attachments.len()), (ThreadId(9), "Hello", 1));
+        assert_eq!(attachments[0].bytes, Bytes(pasted.into_bytes()));
+    }
+
     /// A thread started in a worktree that the daemon no longer has once the link is back becomes a new thread where
     /// it worked, which, like any new thread, starts in its folder itself until ctrl+g says otherwise.
     #[test]
@@ -4720,6 +4917,52 @@ mod tests {
         assert!(!let_go.contains("worktree on"), "{let_go}");
         assert!(keys(&let_go).contains("ctrl+g worktree"), "{let_go}");
         assert_eq!(unnamed(&sent.borrow()).last(), Some(&start(Some("test"), PROJECT)));
+    }
+
+    /// An edit of a waiting message goes with its thread when another thread shows, and is in the box again on coming
+    /// back while the message waits, to save; once the message no longer waits, what was typed for it is in the box
+    /// above what the box held before the edit, and the page says so.
+    #[test]
+    fn an_edit_of_a_waiting_message_outlasts_opening_another_thread_and_is_kept_once_the_message_has_gone() {
+        let others = vec![
+            summary(1, PROJECT, "Earlier question", ThreadState::Idle),
+            summary(2, PROJECT, "Fix the flaky test", ThreadState::Idle),
+        ];
+        let (app, sent) = listing(100, 24, others);
+        for message in
+            [waiting(2, "Ping"), event(ThreadEvent::TurnStarted { message: ItemId(2) }), waiting(3, "Queued")]
+        {
+            app.proxy().send(message).unwrap();
+        }
+        settled(&app);
+        let away_and_back = |app: &TestApp, meanwhile: Option<ThreadEvent>| {
+            app.press("ctrl+k");
+            app.press("enter");
+            app.proxy().send(DaemonMessage::Opened { thread: Thread::new(ThreadId(2), "test", PROJECT) }).unwrap();
+            if let Some(meanwhile) = meanwhile {
+                app.proxy().send(event(meanwhile)).unwrap();
+            }
+            settled(app);
+            app.press("ctrl+k");
+            app.press("enter");
+            settled(app)
+        };
+        app.type_text("draft");
+        app.press("ctrl+q");
+        app.type_text(", changed");
+        let back = away_and_back(&app, None);
+        app.press("enter");
+        let saved = settled(&app);
+        app.press("ctrl+q");
+        app.type_text(" again");
+        let gone = away_and_back(&app, Some(ThreadEvent::Steered { message: ItemId(3) }));
+
+        assert!(in_order(&back, &["Queued", "editing", "│ Queued, changed"]), "{back}");
+        assert!(saved.contains("│ draft") && !saved.contains("editing"), "{saved}");
+        let edited = ClientMessage::EditWaiting { thread: THREAD, item: ItemId(3), text: "Queued, changed".to_owned() };
+        assert!(sent.borrow().contains(&edited), "the edit was not saved");
+        assert!(in_order(&gone, &["no longer waits", "│ Queued again", "│ draft"]), "{gone}");
+        assert!(!gone.contains("editing"), "the edit outlived its message:\n{gone}");
     }
 
     /// A thread chosen in the list shows once the daemon has opened it only if the user still waits for it there: not
@@ -4769,8 +5012,9 @@ mod tests {
         assert!(after_going_back.starts_with(" Threads"), "{after_going_back}");
     }
 
-    /// N in the list shows a new thread in the folder and on the agent of the thread chosen; escape goes back to the
-    /// thread shown before; and keys typed in the list type nothing, but ctrl+c, which quits there too.
+    /// N in the list shows a new thread in the folder of the thread chosen, on the agent of the thread shown, not the
+    /// one chosen; escape goes back to the thread shown before; and keys typed in the list type nothing, but ctrl+c,
+    /// which quits there too.
     #[test]
     fn n_in_the_list_shows_a_new_thread_where_the_thread_chosen_works_and_escape_goes_back() {
         let mut threads = threads();
@@ -4793,9 +5037,9 @@ mod tests {
 
         assert_eq!(rows(&back)[0], "Earlier question · ~/project · test idle", "{back}");
         assert!(!back.contains("│ x"), "a key typed in the list reached the message box:\n{back}");
-        assert_eq!(rows(&new)[0], "new thread · /srv/site · claude idle", "{new}");
+        assert_eq!(rows(&new)[0], "new thread · /srv/site · test idle", "{new}");
         assert!(new.contains("│ Message the agent"), "the key that chose the new thread typed in its box:\n{new}");
-        assert_eq!(unnamed(&sent.borrow()), [start(Some("claude"), "/srv/site")]);
+        assert_eq!(unnamed(&sent.borrow()), [start(Some("test"), "/srv/site")]);
         assert!(app.is_quitting(), "ctrl+c in the list did not quit");
     }
 
@@ -4936,7 +5180,12 @@ mod tests {
     }
 
     fn claude_settings() -> Settings {
-        Settings { model: Setting::new("claude-fable-5-2"), mode: Setting::new("accept edits"), runtime_mode: None }
+        Settings {
+            model: Setting::new("claude-fable-5-2"),
+            mode: Setting::new("accept edits"),
+            runtime_mode: None,
+            plan: false,
+        }
     }
 
     const WEEK: u32 = 7 * 24 * 60;
@@ -5000,6 +5249,7 @@ mod tests {
             model: Setting::new("claude-fable-5-2"),
             mode: Setting::new(words),
             runtime_mode: Some(mode),
+            plan: false,
         };
         let supervised = Selection { mode: RuntimeMode::ApprovalRequired, ..Selection::default() };
         let thread = in_session(said("default", RuntimeMode::ApprovalRequired), Limits::NotYetKnown);
