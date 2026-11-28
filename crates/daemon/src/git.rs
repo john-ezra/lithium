@@ -253,9 +253,6 @@ pub struct Git {
     starts: Arc<watch::Sender<usize>>,
     /// Held by each read of where a folder stands while it runs.
     reading: Arc<tokio::sync::Semaphore>,
-    /// Held by each reading of the files Git does not track for a diff until it ends, which may be long after the diff
-    /// gave up on it, for a filesystem that does not answer.
-    reading_files: Arc<tokio::sync::Semaphore>,
     /// How long a read of where a folder stands, a diff, and a taking away of what a start made may each take:
     /// [`READ_LIMIT`], [`diff::DIFF_LIMIT`], and [`UNDO_LIMIT`], but for a test given [`Self::with_limit`].
     read_limit: Duration,
@@ -272,7 +269,6 @@ impl Default for Git {
             undoing: Groups::default(),
             starts: Arc::default(),
             reading: Arc::new(tokio::sync::Semaphore::new(READS_AT_ONCE)),
-            reading_files: Arc::new(tokio::sync::Semaphore::new(READS_AT_ONCE)),
             read_limit: READ_LIMIT,
             diff_limit: diff::DIFF_LIMIT,
             undo_limit: UNDO_LIMIT,

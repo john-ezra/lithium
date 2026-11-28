@@ -76,13 +76,13 @@ pub enum Contents {
     TooLarge,
     /// A folder Git does not track that is a repository of its own, whose contents are not shown.
     Repository,
-    /// Not read: a [`Cut::Long`] came before it, or a [`Cut::Late`] or a [`Cut::Failed`] says why.
+    /// Not read, as a [`Cut::Long`] came before it.
     Unread,
     /// A file Git does not track that the daemon could not read, as one it may not.
     Unreadable,
 }
 
-/// A bound that cut what a diff holds, or a failure that did.
+/// A bound that cut what a diff holds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "bound", rename_all = "snake_case")]
 pub enum Cut {
@@ -92,10 +92,4 @@ pub enum Cut {
     Long { bytes: u64, every_file: bool },
     /// More files that Git does not track differ than the daemon lists: only the first `listed` are.
     Untracked { listed: u64 },
-    /// The files Git does not track could not be read within the `seconds` the daemon gives a diff, as a filesystem
-    /// that does not answer keeps them: they show as [`Contents::Unread`], and the files Git tracks as Git told them.
-    Late { seconds: u64 },
-    /// The daemon could not read the files Git does not track, as the thread that reads them could not start or ended
-    /// without an answer: they show as [`Contents::Unread`], and the files Git tracks as Git told them.
-    Failed,
 }

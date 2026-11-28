@@ -49,7 +49,6 @@ use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -151,65 +150,39 @@ impl Git {
         let Listed { top, paths, more } = listed;
         let listed = paths.len() as u64;
         let left = if tracked.cut { 0 } else { LONGEST - tracked.stdout.len() };
-        let (untracked, reached) = self.untracked_files(top, paths, left, deadline).await;
+        let (untracked, long) = untracked_files(top, paths, left, deadline).await?;
         let Sent { files, unread, unlisted } = sent(one_per_path(files, untracked));
         let mut cut = Vec::new();
-        if tracked.cut || reached == Reached::Long || unread || unlisted {
+        if tracked.cut || long || unread || unlisted {
             cut.push(Cut::Long { bytes: LONGEST as u64, every_file: every_file && !unlisted });
         }
         if more {
             cut.push(Cut::Untracked { listed });
         }
-        match reached {
-            Reached::Late => cut.push(Cut::Late { seconds: limit.as_secs() }),
-            Reached::Failed => cut.push(Cut::Failed),
-            Reached::All | Reached::Long => {}
-        }
         Ok(Diff { since, files, cut })
-    }
-
-    /// The files Git does not track at `paths`, below the top of their repository, held as `top`, as
-    /// [`read_untracked`] reads them with no more than `left` of them, and how far it reached; or, should it not have
-    /// finished by `deadline` or at all, each unread. They are read on a thread of their own, which waits for one of the places
-    /// for that, but only once there is a file to read.
-    async fn untracked_files(
-        &self,
-        top: OwnedFd,
-        paths: Vec<Vec<u8>>,
-        left: usize,
-        deadline: Deadline,
-    ) -> (Vec<Named>, Reached) {
-        if paths.is_empty() {
-            return (Vec::new(), Reached::All);
-        }
-        if left == 0 {
-            return (each(&paths, Contents::Unread), Reached::Long);
-        }
-        let named = paths.clone();
-        let place = Arc::clone(&self.reading_files).acquire_owned();
-        let Ok(place) = tokio::time::timeout_at(deadline.at, place).await else {
-            return (each(&named, Contents::Unread), Reached::Late);
-        };
-        let place = place.expect("the places are never closed");
-        read_out(&named, detached(place, move |wanted| read_untracked(&top, paths, left, wanted)), deadline).await
     }
 }
 
-/// The files Git does not track at `named`, as the thread `reading` them, if it started, answers by `deadline`, and
-/// how far it reached; or each unread, should it not have.
-async fn read_out(
-    named: &[Vec<u8>],
-    reading: io::Result<tokio::sync::oneshot::Receiver<(Vec<Named>, bool)>>,
+/// The files Git does not track at `paths`, below the top of their repository, held as `top`, as [`read_untracked`]
+/// reads them with no more than `left` of them, and whether that cut what was read. The error says, for the user, that
+/// they could not be read by `deadline`, as on a filesystem that does not answer.
+async fn untracked_files(
+    top: OwnedFd,
+    paths: Vec<Vec<u8>>,
+    left: usize,
     deadline: Deadline,
-) -> (Vec<Named>, Reached) {
-    let Ok(reading) = reading else {
-        return (each(named, Contents::Unread), Reached::Failed);
-    };
+) -> Result<(Vec<Named>, bool), String> {
+    if left == 0 {
+        return Ok((each(&paths, Contents::Unread), !paths.is_empty()));
+    }
+    let reading = tokio::task::spawn_blocking(move || read_untracked(&top, paths, left));
     match tokio::time::timeout_at(deadline.at, reading).await {
-        Ok(Ok((files, long))) => (files, if long { Reached::Long } else { Reached::All }),
-        // The reading thread ended without an answer, as by a panic.
-        Ok(Err(_)) => (each(named, Contents::Unread), Reached::Failed),
-        Err(_) => (each(named, Contents::Unread), Reached::Late),
+        Ok(Ok(read)) => Ok(read),
+        Ok(Err(failed)) => std::panic::resume_unwind(failed.into_panic()),
+        Err(_) => Err(format!(
+            "the daemon could not read the files Git does not track within the {} seconds a diff is given",
+            deadline.limit.as_secs()
+        )),
     }
 }
 
@@ -297,19 +270,6 @@ struct Named {
     file: FileDiff,
 }
 
-/// How far a reading of the files Git does not track reached.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Reached {
-    /// Every file it was given.
-    All,
-    /// As far as it could within what was left of [`LONGEST`].
-    Long,
-    /// None, as it did not finish within the diff's limit.
-    Late,
-    /// None, as it could not start or ended without an answer.
-    Failed,
-}
-
 /// Each file Git does not track at `paths` as a file added, with `contents`, but a repository within, which shows as
 /// one.
 fn each(paths: &[Vec<u8>], contents: Contents) -> Vec<Named> {
@@ -322,24 +282,6 @@ fn untracked_file(path: &[u8], lines: Option<Lines>, contents: Contents) -> Name
     let shown = String::from_utf8_lossy(path).into_owned();
     let file = FileDiff { path: shown, from: None, change: Change::Untracked, lines, contents };
     Named { path: path.to_vec(), file }
-}
-
-/// Runs `work` on a thread of its own, holding `place` until it ends, and gives what it returns, telling `work`
-/// whether that is still awaited. The thread is not the runtime's, so work that does not end, as a read of a
-/// filesystem that does not answer, neither keeps a stopping daemon from exiting, as the runtime waits for its own
-/// threads, nor takes one of them; `place` bounds how many such threads there are.
-fn detached<T: Send + 'static>(
-    place: tokio::sync::OwnedSemaphorePermit,
-    work: impl FnOnce(&dyn Fn() -> bool) -> T + Send + 'static,
-) -> io::Result<tokio::sync::oneshot::Receiver<T>> {
-    let (answer, answered) = tokio::sync::oneshot::channel();
-    // Unnamed, as naming a thread writes to its file in `/proc`.
-    std::thread::Builder::new().spawn(move || {
-        let _place = place;
-        let done = work(&|| !answer.is_closed());
-        let _ = answer.send(done);
-    })?;
-    Ok(answered)
 }
 
 /// What reads one diff, in the top of a repository, with every `git` it runs started as `comparing` says.
@@ -735,16 +677,12 @@ fn quoted(prefix: &[u8], path: &[u8]) -> Vec<u8> {
 
 /// Each file Git does not track at `paths`, from the top of the repository, held as `top`, as a file added, reading
 /// no more of them than `left`, and whether that cut what was read. A file that is gone, or is no longer a file or a
-/// link, is left out. It stops at the next file once `wanted` says the reading is no longer, as for a diff answered
-/// or given up on, what it read by then being for no one.
-fn read_untracked(top: &OwnedFd, paths: Vec<Vec<u8>>, left: usize, wanted: &dyn Fn() -> bool) -> (Vec<Named>, bool) {
+/// link, is left out.
+fn read_untracked(top: &OwnedFd, paths: Vec<Vec<u8>>, left: usize) -> (Vec<Named>, bool) {
     let mut allowance = Allowance(left);
     let mut long = false;
     let mut files = Vec::new();
     for path in paths {
-        if !wanted() {
-            break;
-        }
         let untracked = |lines, contents| untracked_file(&path, lines, contents);
         if path.ends_with(b"/") {
             files.push(untracked(None, Contents::Repository));
@@ -1067,81 +1005,10 @@ mod tests {
         std::fs::write(top.join("another.txt"), "put in its place\n").unwrap();
         run_git(&top, &["init", "--quiet"]);
         let listed = reader.untracked().await.unwrap();
-        let (files, _) = shown(read_untracked(&listed.top, listed.paths, LONGEST, &|| true));
+        let (files, _) = shown(read_untracked(&listed.top, listed.paths, LONGEST));
 
         let read: Vec<_> = files.iter().map(|file| (file.path.as_str(), &file.contents)).collect();
         assert_eq!(read, [("new.txt", &Contents::Hunks("@@ -0,0 +1 @@\n+listed\n".to_owned()))]);
-    }
-
-    /// A diff with no files Git does not track to read waits for no place to read them, while every place is held:
-    /// given none, the reading reaches all of them at once, though its limit has passed, where a wait would be late.
-    #[tokio::test]
-    async fn a_diff_with_no_files_git_does_not_track_waits_for_no_place_to_read_them() {
-        let directory = TestDirectory::new();
-        std::fs::create_dir_all(&directory.0).unwrap();
-        let git = Git::with_settings("/dev/null");
-        let _held = Arc::clone(&git.reading_files).acquire_many_owned(READS_AT_ONCE as u32).await.unwrap();
-        let top = hold(&directory.0).unwrap();
-
-        let passed = Deadline { at: Instant::now(), limit: DIFF_LIMIT };
-        let (files, reached) = git.untracked_files(top, Vec::new(), LONGEST, passed).await;
-
-        assert!(files.is_empty() && reached == Reached::All);
-    }
-
-    /// A diff that waits for a place to read the files Git does not track holds no place to run Git meanwhile, which
-    /// reads of where a folder stands wait for. With one place left, a read of where the folder stands begun while the
-    /// diff's `git` runs, as the test knows by answering the attributes it reads from a pipe, ends while the diff waits,
-    /// and only then is the diff given a place to read the files: it reads them, within its limit. Were the place held
-    /// as it waited, the read would wait for the diff's limit, and the diff would show the files unread.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_diff_waiting_to_read_files_holds_no_place_to_run_git() {
-        use std::os::unix::fs::OpenOptionsExt;
-        let directory = TestDirectory::new();
-        repository(&directory.0);
-        std::fs::write(directory.0.join("README.md"), "A project, changed\n").unwrap();
-        std::fs::write(directory.0.join("new.txt"), "new\n").unwrap();
-        let attributes = CString::new(directory.0.join(".gitattributes").as_os_str().as_bytes()).unwrap();
-        // SAFETY: the path is a C string.
-        assert_eq!(unsafe { libc::mkfifo(attributes.as_ptr(), 0o600) }, 0);
-        let git = Arc::new(patient());
-        let files = Arc::clone(&git.reading_files).acquire_many_owned(READS_AT_ONCE as u32).await.unwrap();
-        let _all_but_one = Arc::clone(&git.reading).acquire_many_owned(READS_AT_ONCE as u32 - 1).await.unwrap();
-        let (comparing, compared) = tokio::sync::oneshot::channel();
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        // Answers each opening of the pipe with nothing, the first telling the test a `git` of the diff is running.
-        let answering = std::thread::spawn({
-            let (pipe, done) = (directory.0.join(".gitattributes"), Arc::clone(&done));
-            move || {
-                let mut comparing = Some(comparing);
-                while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                    match std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&pipe) {
-                        Ok(_) => drop(comparing.take().map(|comparing| comparing.send(()))),
-                        Err(_) => std::thread::sleep(Duration::from_millis(5)),
-                    }
-                }
-            }
-        });
-
-        let diff = tokio::spawn({
-            let (git, folder) = (Arc::clone(&git), directory.0.clone());
-            async move { git.diff(&folder, None).await }
-        });
-        compared.await.expect("Git never read the attributes");
-        git.head(&directory.0).await.expect("the folder stands on a branch");
-        let waited = !diff.is_finished();
-        drop(files);
-        let diff = diff.await.unwrap();
-        done.store(true, std::sync::atomic::Ordering::Relaxed);
-        answering.join().unwrap();
-
-        assert!(waited, "the diff ended before the read of where the folder stands");
-        let diff = diff.unwrap();
-        let files: Vec<_> = diff.files.iter().map(|file| (file.path.as_str(), &file.contents)).collect();
-        let added = Contents::Hunks("@@ -0,0 +1 @@\n+new\n".to_owned());
-        let changed = Contents::Hunks("@@ -1 +1 @@\n-A project\n+A project, changed\n".to_owned());
-        assert_eq!(files, [("README.md", &changed), ("new.txt", &added)]);
-        assert_eq!(diff.cut, []);
     }
 
     /// A diff that waits for a place to run Git waits only within its limit, and is refused at it, saying the daemon
@@ -1151,7 +1018,7 @@ mod tests {
         let directory = TestDirectory::new();
         repository(&directory.0);
         let git = Git::with_settings("/dev/null").with_limit(Duration::from_secs(2));
-        let _all = Arc::clone(&git.reading).acquire_many_owned(READS_AT_ONCE as u32).await.unwrap();
+        let _all = std::sync::Arc::clone(&git.reading).acquire_many_owned(READS_AT_ONCE as u32).await.unwrap();
 
         let diff = tokio::time::timeout(Duration::from_secs(5), git.diff(&directory.0, None));
         let refused = diff.await.expect("the diff waited past its limit");
@@ -1159,56 +1026,6 @@ mod tests {
         let said = "the daemon was busy running Git for other reads for all of the 2 seconds a diff is given, so it did \
                     not begin this one";
         assert_eq!(refused.err().as_deref(), Some(said));
-    }
-
-    /// Files Git does not track that get no place to read them by the diff's limit are each unread, and the reading
-    /// is late, which the diff says. Every place is held throughout, so the limit passes as the reading waits, whatever
-    /// else the machine is doing.
-    #[tokio::test]
-    async fn files_with_no_place_to_read_them_by_the_limit_are_unread_and_late() {
-        let directory = TestDirectory::new();
-        std::fs::create_dir_all(&directory.0).unwrap();
-        std::fs::write(directory.0.join("new.txt"), "new\n").unwrap();
-        let git = Git::with_settings("/dev/null");
-        let _files = Arc::clone(&git.reading_files).acquire_many_owned(READS_AT_ONCE as u32).await.unwrap();
-        let top = hold(&directory.0).unwrap();
-
-        let deadline = Deadline::after(Duration::from_millis(100));
-        let (files, reached) = git.untracked_files(top, vec![b"new.txt".to_vec()], LONGEST, deadline).await;
-
-        assert!(reached == Reached::Late);
-        let (files, _) = shown((files, false));
-        assert_eq!(
-            files.iter().map(|file| (file.path.as_str(), &file.contents)).collect::<Vec<_>>(),
-            [("new.txt", &Contents::Unread)]
-        );
-    }
-
-    /// A reading of the files Git does not track that cannot start, or that ends without an answer, as by a panic,
-    /// leaves each unread, and says it failed, rather than that each was read and could not be.
-    #[tokio::test]
-    async fn a_reading_that_fails_leaves_each_file_unread_and_says_so() {
-        let paths = vec![b"new.txt".to_vec(), b"within/".to_vec()];
-        let added = |path: &str, contents| FileDiff {
-            path: path.into(),
-            from: None,
-            change: Change::Untracked,
-            lines: None,
-            contents,
-        };
-        let unread = [added("new.txt", Contents::Unread), added("within/", Contents::Repository)];
-        let deadline = Deadline::after(HUNG);
-        let place = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.unwrap();
-        // Unwound without the panic hook, which would print it among the tests' output.
-        let panicked = detached(place, |_| std::panic::resume_unwind(Box::new(())));
-        let not_started = Err(io::Error::from(io::ErrorKind::WouldBlock));
-
-        for reading in [panicked, not_started] {
-            let (files, reached) = read_out(&paths, reading, deadline).await;
-            let files: Vec<FileDiff> = files.into_iter().map(|named| named.file).collect();
-            assert_eq!(files, unread);
-            assert!(reached == Reached::Failed);
-        }
     }
 
     /// A repository in a folder of the test's own whose one commit holds `README.md` and `files` more files, and the
@@ -1242,46 +1059,6 @@ mod tests {
         assert_eq!(held("pipe"), Err(Some(libc::ENOTDIR)));
     }
 
-    /// A reading of the files Git does not track that is no longer awaited, as one whose diff a newer request ended,
-    /// stops at the next file: given up on once it has begun the first, it reads none after that.
-    #[tokio::test]
-    async fn a_reading_no_longer_awaited_stops_at_the_next_file() {
-        let directory = TestDirectory::new();
-        std::fs::create_dir_all(&directory.0).unwrap();
-        for name in ["a", "b", "c"] {
-            std::fs::write(directory.0.join(name), "text\n").unwrap();
-        }
-        let top = hold(&directory.0).unwrap();
-        let place = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.unwrap();
-        let (begun, beginning) = std::sync::mpsc::channel();
-        let (given_up, giving_up) = std::sync::mpsc::channel::<()>();
-        let (read, reading) = std::sync::mpsc::channel();
-
-        let answer = detached(place, move |wanted| {
-            let asked = std::cell::Cell::new(0);
-            let paths = ["a", "b", "c"].map(|name| name.as_bytes().to_vec()).to_vec();
-            let (files, _) = read_untracked(&top, paths, LONGEST, &|| {
-                asked.set(asked.get() + 1);
-                // Before the second file, once the test has given up; and asked before the test is told the first
-                // has begun, so that it is still awaited then.
-                if asked.get() == 2 {
-                    giving_up.recv().unwrap();
-                }
-                let awaited = wanted();
-                if asked.get() == 1 {
-                    begun.send(()).unwrap();
-                }
-                awaited
-            });
-            read.send(files.len()).unwrap();
-        });
-        beginning.recv().unwrap();
-        drop(answer);
-        given_up.send(()).unwrap();
-
-        assert_eq!(reading.recv_timeout(HUNG), Ok(1));
-    }
-
     /// A file below a pipe put in a folder's place is left out at once, never waited on.
     #[test]
     fn a_file_below_a_pipe_in_a_folders_place_is_left_out_unwaited() {
@@ -1293,9 +1070,7 @@ mod tests {
         let top = hold(&directory.0).unwrap();
         let (read, reading) = std::sync::mpsc::channel();
 
-        std::thread::spawn(move || {
-            read.send(read_untracked(&top, vec![b"folder/file".to_vec()], LONGEST, &|| true).0.len())
-        });
+        std::thread::spawn(move || read.send(read_untracked(&top, vec![b"folder/file".to_vec()], LONGEST).0.len()));
 
         assert_eq!(reading.recv_timeout(HUNG), Ok(0));
     }
@@ -1327,7 +1102,7 @@ mod tests {
         let target = "somewhere/else.txt";
         std::os::unix::fs::symlink(target, directory.0.join("link")).unwrap();
         let top = hold(&directory.0).unwrap();
-        let read = |left| shown(read_untracked(&top, vec![b"link".to_vec()], left, &|| true));
+        let read = |left| shown(read_untracked(&top, vec![b"link".to_vec()], left));
 
         let (short, long) = read(target.len() - 1);
         assert!(long);
@@ -1347,37 +1122,6 @@ mod tests {
         @@ -1 +0,0 @@\n-x\n\
         diff --git a/t.txt b/t.txt\nnew file mode 120000\nindex 0000000..1de5659\n--- /dev/null\n+++ b/t.txt\n\
         @@ -0,0 +1 @@\n+target\n\\ No newline at end of file\n";
-
-    /// A reading that does not end, as one of a filesystem that does not answer, holds its place until it ends, and
-    /// holds neither a runtime that is shutting down, as the daemon's does as it stops, nor any of its threads.
-    #[test]
-    fn a_reading_that_does_not_end_holds_its_place_and_not_a_runtime_that_stops() {
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        let places = Arc::new(tokio::sync::Semaphore::new(1));
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-        let held = runtime.block_on(async {
-            let place = Arc::clone(&places).acquire_owned().await.unwrap();
-            let _answer = detached(place, move |_| released.recv()).unwrap();
-            let another = Arc::clone(&places).acquire_owned();
-            tokio::time::timeout(Duration::from_millis(100), another).await.is_err()
-        });
-        let (stopped, stopping) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            drop(runtime);
-            stopped.send(()).unwrap();
-        });
-        let stopped_at_once = stopping.recv_timeout(HUNG).is_ok();
-        release.send(()).unwrap();
-        let hung = std::time::Instant::now() + HUNG;
-        while places.available_permits() == 0 && std::time::Instant::now() < hung {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let given_back = places.available_permits() == 1;
-
-        assert!(held, "another took the place of a reading that had not ended");
-        assert!(stopped_at_once, "the runtime waited, as it stopped, for a reading that had not ended");
-        assert!(given_back, "the place was not given back once the reading ended");
-    }
 
     #[test]
     fn a_file_that_became_another_kind_shows_both_halves_of_its_patch() {

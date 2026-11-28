@@ -147,11 +147,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let cuts = every(Cut::Long { bytes: 4 << 20, every_file: false }, |cut| match cut {
         Cut::Long { every_file: false, .. } => Some(Cut::Long { bytes: 4 << 20, every_file: true }),
         Cut::Long { every_file: true, .. } => Some(Cut::Untracked { listed: 1000 }),
-        Cut::Untracked { .. } => Some(Cut::Late { seconds: 10 }),
-        Cut::Late { .. } => Some(Cut::Failed),
-        Cut::Failed => None,
+        Cut::Untracked { .. } => None,
     });
-    assert_eq!((changes.len(), contents.len(), cuts.len()), (8, 6, 5));
+    assert_eq!((changes.len(), contents.len(), cuts.len()), (8, 6, 3));
     let files = changes
         .into_iter()
         .zip(contents.iter().cycle().cloned())
