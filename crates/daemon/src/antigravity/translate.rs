@@ -59,8 +59,6 @@ pub(crate) struct Asked {
     pub text: String,
     /// The input the tool would run with, field by field, or else [`UNSAID`].
     pub detail: String,
-    /// Whether allowing it must take a deliberate step, as when Antigravity has not said what the call would run.
-    pub deliberate: bool,
     /// The tool call the request is about, if the turn holds it.
     pub call: Option<Key>,
     /// What kind of call it is, as Antigravity says, such as `read` or `execute`, if it says.
@@ -260,11 +258,10 @@ impl Translator {
             options.into_iter().find(|option| option.kind == kind).map(|option| option.option_id.clone())
         };
         let (allow_once, reject_once) = (option("allow_once"), option("reject_once"));
-        let deliberate = input.is_none();
         let detail = input.map_or_else(|| UNSAID.to_owned(), |input| input.0);
         let naming = serde_json::from_str::<Naming>(params_text);
         let (kind, ours) = (params.tool_call.kind, naming.is_ok_and(|naming| naming.tool_call.ours()));
-        Ok(Asked { text, detail, deliberate, call: call.map(|call| call.key), kind, ours, allow_once, reject_once })
+        Ok(Asked { text, detail, call: call.map(|call| call.key), kind, ours, allow_once, reject_once })
     }
 
     /// Ends what the turn left open as it ends well: the text or thinking streaming, and each call, with what it had
@@ -1056,7 +1053,6 @@ mod tests {
             Asked {
                 text: "touch a".to_owned(),
                 detail: "CommandLine: touch a\nWaitMsBeforeAsync: 5000".to_owned(),
-                deliberate: false,
                 call: Some(Key(1)),
                 kind: None,
                 ours: false,
@@ -1083,25 +1079,8 @@ mod tests {
         let asked = translator.permission(Some(&only_the_call)).unwrap();
         let own = translator.permission(Some(&its_own)).unwrap();
 
-        assert_eq!(
-            (asked.text.as_str(), asked.detail.as_str(), asked.deliberate),
-            ("Run command", "CommandLine: rm -rf x", false)
-        );
-        assert_eq!((own.detail.as_str(), own.deliberate), ("CommandLine: ls", false));
-    }
-
-    /// Where neither the request nor any update of its call says what the call would run, the request says so in
-    /// Null Code's own words, and allowing it takes a deliberate step.
-    #[test]
-    fn a_request_that_says_nothing_of_what_would_run_says_so_and_must_be_allowed_deliberately() {
-        let mut translator = Translator::new("s");
-        translator
-            .update(Some(&update(json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "Run command"}))));
-        let request = raw(&json!({"sessionId": "s", "toolCall": {"toolCallId": "c"}, "options": []}));
-
-        let asked = translator.permission(Some(&request)).unwrap();
-
-        assert_eq!((asked.text.as_str(), asked.detail.as_str(), asked.deliberate), ("Run command", UNSAID, true));
+        assert_eq!((asked.text.as_str(), asked.detail.as_str()), ("Run command", "CommandLine: rm -rf x"));
+        assert_eq!(own.detail, "CommandLine: ls");
     }
 
     /// A call is of the daemon's own tool server, which Auto and Auto-accept edits allow unasked, only as T3 Code
@@ -1138,10 +1117,7 @@ mod tests {
 
         let asked = translator.permission(Some(&request)).unwrap();
 
-        assert_eq!(
-            (asked.text.as_str(), asked.detail.as_str(), asked.deliberate),
-            ("Run command", "CommandLine: rm -rf x", false)
-        );
+        assert_eq!((asked.text.as_str(), asked.detail.as_str()), ("Run command", "CommandLine: rm -rf x"));
         assert_eq!(translator.end(), [], "a call that ended is ended again");
     }
 

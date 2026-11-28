@@ -123,7 +123,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 21;
+pub const PROTOCOL_VERSION: u32 = 22;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -487,13 +487,12 @@ pub enum ThreadEvent {
         item: ItemId,
     },
     /// The agent asks the user's permission to use a tool, as the [`ItemKind::PermissionRequest`] `item`, which
-    /// starts open. See [`Request`] for `call` and `deliberate`. `input`, the input the tool would run with, is the
+    /// starts open. See [`Request`] for `call`. `input`, the input the tool would run with, is the
     /// item's first attachment: it comes with the request, so that no one is ever asked without it.
     Asked {
         item: ItemId,
         text: String,
         call: Option<ItemId>,
-        deliberate: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         input: Option<Attachment>,
     },
@@ -1020,9 +1019,6 @@ impl Questions {
 pub struct Request {
     /// The [`ItemKind::ToolCall`] the request is about, when the thread holds it.
     pub call: Option<ItemId>,
-    /// Whether allowing the tool must take a deliberate step rather than a single keystroke, which could be a stray
-    /// one, as the agent asked. Denying it never does.
-    pub deliberate: bool,
     /// The user's answer, once there is one.
     pub answer: Option<Answer>,
 }
@@ -1178,14 +1174,14 @@ impl Thread {
                     send_id: None,
                 });
             }
-            ThreadEvent::Asked { item, text, call, deliberate, input } => {
+            ThreadEvent::Asked { item, text, call, input } => {
                 self.items.push(Item {
                     id: *item,
                     kind: ItemKind::PermissionRequest,
                     text: text.clone(),
                     attachments: input.iter().cloned().collect(),
                     state: ItemState::Open,
-                    request: Some(Request { call: *call, deliberate: *deliberate, answer: None }),
+                    request: Some(Request { call: *call, answer: None }),
                     questions: None,
                     send_id: None,
                 });
@@ -1341,13 +1337,7 @@ mod tests {
     }
 
     fn asks(item: u64) -> ThreadEvent {
-        ThreadEvent::Asked {
-            item: ItemId(item),
-            text: "Bash ls".to_owned(),
-            call: None,
-            deliberate: false,
-            input: None,
-        }
+        ThreadEvent::Asked { item: ItemId(item), text: "Bash ls".to_owned(), call: None, input: None }
     }
 
     #[test]

@@ -66,8 +66,8 @@ impl Agent for Flaky {
     }
 }
 
-/// An agent that asks to write a file in each turn, to be allowed only deliberately, and, if it `waits`, replies with the answer it was given, or
-/// stops where it is when interrupted; if it does not, it ends the turn at once.
+/// An agent that asks to write a file in each turn, and, if it `waits`, replies with the answer it was given, or stops
+/// where it is when interrupted; if it does not, it ends the turn at once.
 struct Asking {
     waits: bool,
 }
@@ -75,7 +75,7 @@ struct Asking {
 impl Agent for Asking {
     fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
-            let request = turn.ask("Write notes.txt", None, true, None).await;
+            let request = turn.ask("Write notes.txt", None, None).await;
             if !self.waits {
                 return Ok(());
             }
@@ -134,7 +134,7 @@ async fn a_permission_request_is_seen_by_every_client_and_the_answer_reaches_the
     late.settle(&mut seen_late).await;
 
     assert_eq!(answered(&opened_late)[1..], [(ItemKind::PermissionRequest, "Write notes.txt", ItemState::Open, None)]);
-    assert_eq!(opened_late.items[1].request, Some(Request { call: None, deliberate: true, answer: None }));
+    assert_eq!(opened_late.items[1].request, Some(Request { call: None, answer: None }));
     assert_eq!(
         answered(&thread),
         [
@@ -933,7 +933,7 @@ impl Agent for Waking {
             };
             let reply = turn.start_item(ItemKind::AssistantText, &opened);
             turn.complete(reply);
-            let request = turn.ask("Bash ls", None, false, None).await;
+            let request = turn.ask("Bash ls", None, None).await;
             loop {
                 match turn.from_user().await {
                     FromUser::Answer { request: answered, answer } if answered == request.id() => {

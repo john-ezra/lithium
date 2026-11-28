@@ -22,8 +22,6 @@ pub struct Question {
     pub text: String,
     /// The lines that give the request whole.
     pub detail: Vec<String>,
-    /// Whether allowing it grants more than the one action, so that it must be allowed deliberately.
-    pub deliberate: bool,
     pub asked: Asked,
 }
 
@@ -115,12 +113,11 @@ fn command(translator: &Translator, asked: &CommandApprovalParams) -> Question {
     let mut detail = lines(&[("command", asked.command.as_deref()), ("cwd", asked.cwd.as_deref())]);
     detail.extend(network.map(|network| format!("network: {network}")));
     detail.extend(because(asked.reason.as_deref()));
-    Question { call: Some(asked.item_id.clone()), text, detail, deliberate: false, asked: Asked::Decision }
+    Question { call: Some(asked.item_id.clone()), text, detail, asked: Asked::Decision }
 }
 
 /// A request to edit files, titled by the call that makes the edit, and shown with the changes it makes and the folder
-/// it asks to write anything under for the rest of the session, which grants more than the edit and so must be
-/// allowed deliberately.
+/// it asks to write anything under for the rest of the session.
 fn file_change(translator: &Translator, asked: &FileChangeApprovalParams) -> Question {
     let (text, mut detail) = match translator.call(&asked.item_id) {
         Some((title, changes)) => (title.to_owned(), changes.to_vec()),
@@ -128,13 +125,11 @@ fn file_change(translator: &Translator, asked: &FileChangeApprovalParams) -> Que
     };
     detail.extend(lines(&[("grant root", asked.grant_root.as_deref())]));
     detail.extend(because(asked.reason.as_deref()));
-    let deliberate = asked.grant_root.is_some();
-    Question { call: Some(asked.item_id.clone()), text, detail, deliberate, asked: Asked::Decision }
+    Question { call: Some(asked.item_id.clone()), text, detail, asked: Asked::Decision }
 }
 
 /// A request for more access, for this turn, shown as each path it would read or write and whether it would use the
-/// network, or as Codex wrote it where Null Code cannot read it; since that is more than one action, it must be
-/// allowed deliberately.
+/// network, or as Codex wrote it where Null Code cannot read it.
 fn permissions(asked: &PermissionsApprovalParams) -> Question {
     let mut detail = match serde_json::from_value::<PermissionProfile>(asked.permissions.clone()) {
         Ok(profile) => grants(&profile),
@@ -144,7 +139,7 @@ fn permissions(asked: &PermissionsApprovalParams) -> Question {
     detail.extend(because(asked.reason.as_deref()));
     let text = "Let Codex have more access for this turn".to_owned();
     let asked_for = Asked::Permissions(asked.permissions.clone());
-    Question { call: Some(asked.item_id.clone()), text, detail, deliberate: true, asked: asked_for }
+    Question { call: Some(asked.item_id.clone()), text, detail, asked: asked_for }
 }
 
 /// A tool server's request, in its own words, which [`unasked`] has found Null Code can allow.
@@ -155,7 +150,7 @@ fn elicitation(asked: &ElicitationParams) -> Question {
         None => format!("Allow the tool server {}", asked.server_name),
     };
     let detail = lines(&[("server", Some(&asked.server_name)), ("message", asked.message.as_deref())]);
-    Question { call: None, text, detail, deliberate: false, asked: Asked::Elicitation(accepted) }
+    Question { call: None, text, detail, asked: Asked::Elicitation(accepted) }
 }
 
 /// A form a tool server asks to be filled in, as far as allowing it once needs.

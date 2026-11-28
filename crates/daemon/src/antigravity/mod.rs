@@ -607,7 +607,7 @@ impl AntigravityAgent {
                         continue;
                     }
                     let call = request.call.and_then(|call| items.get(&call));
-                    let item = turn.ask(&request.text, call, request.deliberate, Some(&request.detail)).await;
+                    let item = turn.ask(&request.text, call, Some(&request.detail)).await;
                     if interrupted {
                         connection.adapter.send(&rpc::reply(id, cancelled()));
                     } else {
