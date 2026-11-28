@@ -1,6 +1,6 @@
 //! The list of the daemon's projects, each with its threads under it: where each stands, what it is about, its
-//! branch, and its agent. A project is added from here by typing its folder's path, renamed, and removed, as T3 Code's
-//! sidebar of a folder for each project has them.
+//! branch, and its agent. A project is added from here by typing its folder's path, renamed, removed, and given its
+//! own defaults for new threads, as T3 Code's sidebar of a folder for each project has them.
 //!
 //! The list is drawn from the daemon's summaries alone, as it last told them, and only the rows that fit are given
 //! widgets, so a list of hundreds costs what a screenful does.
@@ -53,6 +53,8 @@ pub enum Chosen {
     },
     /// The project to remove, with its threads, as the user has confirmed.
     Remove(ProjectId),
+    /// The project whose defaults for new threads to show, to set them.
+    Defaults(ProjectId),
 }
 
 /// A row the cursor may be on: a project's, or a thread's.
@@ -205,8 +207,16 @@ const TITLE_LEAST: usize = 12;
 /// The keys that work in the list on a thread, the most important first; on a project; and with no project.
 const KEYS: &[&str] =
     &["enter open", "n new thread", "esc back", "d delete", "a add project", "↑↓ choose", "ctrl+c quit"];
-const PROJECT_KEYS: &[&str] =
-    &["enter new thread", "esc back", "a add project", "r rename", "d remove", "↑↓ choose", "ctrl+c quit"];
+const PROJECT_KEYS: &[&str] = &[
+    "enter new thread",
+    "esc back",
+    "a add project",
+    "r rename",
+    "d remove",
+    "↑↓ choose",
+    "ctrl+c quit",
+    "s defaults",
+];
 const NO_PROJECT_KEYS: &[&str] = &["a add project", "esc back", "ctrl+c quit"];
 const ADD_KEYS: &[&str] = &["enter add", "esc cancel"];
 const RENAME_KEYS: &[&str] = &["enter rename", "esc cancel"];
@@ -378,6 +388,10 @@ impl List {
     /// The summary of the thread `id`, row or not, as the daemon last told it.
     pub fn summary(&self, id: ThreadId) -> Option<&ThreadSummary> {
         self.threads.get(&id)
+    }
+
+    pub fn project(&self, id: ProjectId) -> Option<&Project> {
+        self.projects.get(&id)
     }
 
     /// The project whose folder is `folder`, if one is.
@@ -594,6 +608,7 @@ impl List {
                 Some(new(here.agent, &self.projects.get(&id)?.folder))
             }
             None if key.matches("n") && !here.folder.is_empty() => Some(new(here.agent, here.folder)),
+            Some(Spot::Project(id)) if key.matches("s") => Some(Chosen::Defaults(id)),
             Some(Spot::Project(id)) if key.matches("r") => {
                 let title = self.projects.get(&id)?.title.clone();
                 self.ask(Asking::Name(id), &title);

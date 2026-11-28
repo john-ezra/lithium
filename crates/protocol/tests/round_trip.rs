@@ -1,11 +1,11 @@
 use nullcode_protocol::{
     Answer, Attachment, Bytes, Change, ChangedFile, Choice, ClientMessage, Command, CommandList, ContentHash, Contents,
-    Cut, DaemonMessage, DelegatedFrom, Delivery, Diff, FileDiff, FileEntry, GitAct, GitAction, GitDone, GitStatus,
-    Head, Heard, Hello, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, Model, ModelList, ModelOption, Models,
-    NewWorktree, OptionValue, Options, Project, ProjectId, Question, Questions, Remembered, Removable, Reply, Request,
-    RuntimeMode, Selection, SendId, Setting, Settings, Since, Skill, Takes, Task, TaskEnd, TaskStatus, TerminalEvent,
-    TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Uncommitted, Used,
-    WaitingMessage, Window, decode, encode,
+    Context, Cut, DaemonMessage, DefaultModel, Defaults, DelegatedFrom, Delivery, Diff, FileDiff, FileEntry, GitAct,
+    GitAction, GitDone, GitStatus, Head, Heard, Hello, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, Model,
+    ModelList, ModelOption, Models, NewWorktree, OptionValue, Options, Project, ProjectId, Question, Questions,
+    Remembered, Removable, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Since, Skill, Takes,
+    Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState,
+    ThreadSummary, Uncommitted, Used, WaitingMessage, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -146,6 +146,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         terminal: true,
         settings: settings.clone(),
         limits: limits.clone(),
+        context: Some(Context { used: 45_000, size: Some(200_000) }),
         selection: selections.last().cloned(),
         tasks: vec![
             task.clone(),
@@ -204,7 +205,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let value = |default| OptionValue { id: text.clone(), label: text.clone(), description: text.clone(), default };
     let option = ModelOption { id: text.clone(), label: text.clone(), values: vec![value(true), value(false)] };
     let options = BTreeMap::from([(text.clone(), vec![option])]);
-    round_trip(&DaemonMessage::Models { agent: text.clone(), models: ModelList::Listed { models, options } });
+    let default = Some(text.clone());
+    round_trip(&DaemonMessage::Models { agent: text.clone(), models: ModelList::Listed { models, options, default } });
     round_trip(&DaemonMessage::Models { agent: text.clone(), models: ModelList::Unavailable { reason: text.clone() } });
     round_trip(&ClientMessage::Commands { agent: text.clone(), folder: text.clone() });
     let (commands, skills) = (
@@ -327,8 +329,18 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let agents = vec!["claude".to_owned(), "test".to_owned()];
     let choosing = vec!["claude".to_owned()];
     let folder = "/work/naïve".to_owned();
-    let project = Project { id: ProjectId(3), title: text.clone(), folder, added: Some(1), active: Some(u64::MAX) };
-    let projects = vec![project.clone()];
+    let project = Project {
+        id: ProjectId(3),
+        title: text.clone(),
+        folder,
+        added: Some(1),
+        active: Some(u64::MAX),
+        defaults: Defaults::default(),
+    };
+    let model = selections.last().unwrap().model.clone().unwrap();
+    let model = DefaultModel { agent: text.clone(), model, options: selections.last().unwrap().options.clone() };
+    let own = Defaults { model: Some(model), mode: Some(RuntimeMode::ApprovalRequired) };
+    let projects = vec![project.clone(), Project { id: ProjectId(4), defaults: own.clone(), ..project.clone() }];
     let remembered = Remembered { model: selections.last().unwrap().model.clone(), options: BTreeMap::new() };
     let remembered = BTreeMap::from([(text.clone(), remembered)]);
     let threads = summaries.to_vec();
@@ -341,6 +353,11 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::AddProject { folder: "~/work".to_owned() });
     round_trip(&ClientMessage::RenameProject { project: project.id, title: text.clone() });
     round_trip(&ClientMessage::RemoveProject { project: project.id });
+    round_trip(&ClientMessage::SetProjectDefaults { project: project.id, defaults: own });
+    round_trip(&ClientMessage::SetProjectDefaults { project: project.id, defaults: Defaults::default() });
+    round_trip(&ClientMessage::SetDefaultMode { mode: RuntimeMode::AutoAcceptEdits });
+    round_trip(&DaemonMessage::NewThreads { mode: RuntimeMode::Auto, agent: Some(text.clone()) });
+    round_trip(&DaemonMessage::NewThreads { mode: RuntimeMode::FullAccess, agent: None });
     round_trip(&DaemonMessage::Project { project: project.clone() });
     round_trip(&DaemonMessage::ProjectListed { project: project.clone() });
     round_trip(&DaemonMessage::ProjectUnlisted { project: project.id });
@@ -413,6 +430,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::LimitsChanged { limits: Limits::NotYetKnown },
         ThreadEvent::LimitsChanged { limits: Limits::NoSource },
         ThreadEvent::Selected { selection: selections[0].clone() },
+        ThreadEvent::ContextChanged { context: Context { used: 999, size: None } },
         ThreadEvent::TaskStarted { task: Box::new(task.clone()) },
         ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Failed, result: attachments[0].clone() },
         ThreadEvent::TaskDelivered { task: 1 },

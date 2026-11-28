@@ -434,6 +434,9 @@ pub struct ModelEntry {
     pub model: String,
     pub display_name: String,
     pub description: String,
+    /// Whether a turn that names no model runs on it.
+    #[serde(default)]
+    pub is_default: bool,
     pub supported_reasoning_efforts: Vec<ReasoningEffortOption>,
     pub default_reasoning_effort: String,
     #[serde(default)]
@@ -1651,6 +1654,7 @@ mod tests {
                 model: "gpt-6.2-sol".to_owned(),
                 display_name: "GPT-6.2 Sol".to_owned(),
                 description: "Codex's own.".to_owned(),
+                is_default: true,
                 supported_reasoning_efforts: vec![ReasoningEffortOption {
                     reasoning_effort: "high".to_owned(),
                     _description: "Harder.".to_owned(),

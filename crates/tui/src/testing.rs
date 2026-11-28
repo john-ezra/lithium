@@ -79,6 +79,7 @@ pub(crate) fn earlier() -> Thread {
         folder: "/home/someone/project".to_owned(),
         tasks: Vec::new(),
         delegated_from: None,
+        context: None,
         items: vec![
             Item {
                 id: ItemId(0),
@@ -334,7 +335,8 @@ pub(crate) fn projects_of(threads: &[ThreadSummary]) -> Vec<Project> {
 /// The project of `folder`, titled by its last name.
 pub(crate) fn project(folder: &str) -> Project {
     let title = folder.rsplit('/').next().unwrap_or(folder).to_owned();
-    Project { id: project_of(folder), title, folder: folder.to_owned(), added: None, active: None }
+    let defaults = Default::default();
+    Project { id: project_of(folder), title, folder: folder.to_owned(), added: None, active: None, defaults }
 }
 
 pub(crate) fn summary(id: u64, folder: &str, title: &str, state: ThreadState) -> ThreadSummary {

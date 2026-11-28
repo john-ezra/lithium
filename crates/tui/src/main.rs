@@ -39,10 +39,11 @@ usage: nullcode [--on <machine>] [--agent <name>] [<folder>]
        nullcode [--on <machine>] --thread <id>";
 
 const ABOUT: &str = "\
-Shows a new thread on the agent the daemon knows as <name>, or on the daemon's first agent, in the project the daemon
-has had most recently at work, which starts with the first message sent to it, or, with no project, the list, to add
-one. Given <folder>, shows the oldest thread of the project of <folder>, or a new thread in it where it has none, the
-daemon adding the project if it has none, and making the folder if it is not there. With --thread, opens the daemon's thread <id> instead. Either way, ctrl+t lists every project the
+Shows a new thread in the project the daemon has had most recently at work, which starts with the first message sent
+to it, or, with no project, the list, to add one. The thread starts on the agent the daemon knows as <name>, or else
+on the agent a new thread in the project starts on: the project's own default, the agent last used, or the daemon's
+first agent. Given <folder>, shows the oldest thread of the project of <folder>, or, where it has none or <name> is
+given, a new thread in it, the daemon adding the project if it has none, and making the folder if it is not there. With --thread, opens the daemon's thread <id> instead. Either way, ctrl+t lists every project the
 daemon has, with its threads, to open another, start one, or add, rename, or remove a project. With --on, all of it
 is on the daemon of <machine>, a machine this one pairs with, reached through this machine's daemon, and <folder> is
 a folder there, named by its absolute path.";
@@ -114,10 +115,10 @@ fn failure(error: &dyn std::fmt::Display) -> String {
 /// The thread the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
 enum Request {
-    /// A new thread, on the daemon's first agent if it names none, in the project most recently at work, if there is
-    /// one.
+    /// A new thread, on `agent` if it names one, in the project most recently at work, if there is one.
     Home { agent: Option<String> },
-    /// A new thread, on the daemon's first agent if it names none, in the project of `folder`, an absolute path.
+    /// The oldest thread of the project of `folder`, an absolute path, or a new thread in it, on `agent` if it names
+    /// one, where it has none or an agent is named.
     Start { agent: Option<String>, folder: String },
     /// A thread the daemon has.
     Open(ThreadId),
@@ -199,8 +200,12 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
         Request::Start { agent, folder } => {
             // The daemon names the folder as it names a thread's, with every link in its path resolved.
             let project = runtime.block_on(link.add_project(&folder))?;
-            let (_, threads) = runtime.block_on(link.list())?;
-            match first_thread(&threads, project.id) {
+            // An agent named asks for a new thread on it, which no thread the project has would be.
+            let first = match agent {
+                Some(_) => None,
+                None => first_thread(&runtime.block_on(link.list())?.1, project.id),
+            };
+            match first {
                 Some(thread) => Start::Thread(Box::new(runtime.block_on(link.open(thread))?)),
                 None => Start::New { agent, folder: project.folder },
             }

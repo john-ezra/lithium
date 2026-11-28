@@ -178,6 +178,7 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
         )
         .register_choosing("test", |_, _| Box::new(TestAgent::default()), TestAgent::lister())
         .listing_commands("claude", commander)
+        .listing_live("antigravity")
 }
 
 #[cfg(test)]

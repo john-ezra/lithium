@@ -8,7 +8,7 @@
 
 use crate::store::{Worktree, replace};
 use crate::thread::{ListChange, Listing};
-use nullcode_protocol::{Project, ProjectId};
+use nullcode_protocol::{Defaults, Project, ProjectId};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -86,7 +86,8 @@ impl Projects {
             let had = held.projects.iter().chain(&made).find(|project| project.folder == folder).cloned();
             let project = had.unwrap_or_else(|| {
                 let (title, folder, added) = (title_of(folder), folder.to_owned(), Some(now()));
-                let project = Project { id: ProjectId(next), title, folder, added, active: None };
+                let project =
+                    Project { id: ProjectId(next), title, folder, added, active: None, defaults: Defaults::default() };
                 next += 1;
                 made.push(project.clone());
                 project
@@ -124,6 +125,22 @@ impl Projects {
         if let Err(error) = self.write(&held) {
             held.projects[at].title = was;
             return Err(format!("the daemon cannot keep the new name: {error}"));
+        }
+        let project = held.projects[at].clone();
+        let _ = self.list.send(ListChange::Project(project.clone()));
+        Ok(project)
+    }
+
+    /// Sets what the new threads of the project `id` start on to `defaults`. The error says, for the user, why not.
+    pub(crate) fn set_defaults(&self, id: ProjectId, defaults: Defaults) -> Result<Project, String> {
+        let mut held = self.lock();
+        let Some(at) = held.projects.iter().position(|project| project.id == id) else {
+            return Err(no_such_project(id));
+        };
+        let was = std::mem::replace(&mut held.projects[at].defaults, defaults);
+        if let Err(error) = self.write(&held) {
+            held.projects[at].defaults = was;
+            return Err(format!("the daemon cannot keep the project's defaults: {error}"));
         }
         let project = held.projects[at].clone();
         let _ = self.list.send(ListChange::Project(project.clone()));

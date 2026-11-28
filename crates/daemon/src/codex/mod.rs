@@ -182,13 +182,16 @@ impl Codex {
             return unlisted("Codex would not begin a session to say which models it offers.");
         }
         adapter.send(&protocol::initialized());
-        let (mut models, mut options, mut cursor) = (Vec::new(), BTreeMap::new(), None);
+        let (mut models, mut options, mut cursor, mut default) = (Vec::new(), BTreeMap::new(), None, None);
         for id in 1.. {
             let page = ClientRequest::ModelList(ModelListParams { cursor });
             let Ok(page) = call::<ModelListResponse>(&mut adapter, id, page).await else {
                 return unlisted("Codex did not say which models it offers.");
             };
             for entry in page.data {
+                if entry.is_default && default.is_none() {
+                    default = Some(entry.model.clone());
+                }
                 let offered = model_options(&entry);
                 if !offered.is_empty() {
                     options.insert(entry.model.clone(), offered);
@@ -200,7 +203,7 @@ impl Codex {
                 break;
             }
         }
-        ModelList::Listed { models, options }
+        ModelList::Listed { models, options, default }
     }
 
     /// An agent for a thread whose folder is `folder`, an absolute path that is valid UTF-8, resuming `conversation`,

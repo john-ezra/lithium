@@ -341,6 +341,14 @@ pub enum ClientMessage {
     /// The daemon answers with [`DaemonMessage::ProjectRemoved`] once it is gone, or with [`DaemonMessage::Refused`],
     /// when the threads deleted until then stay deleted.
     RemoveProject { project: ProjectId },
+    /// Sets what the new threads of the project `project` start on, in place of what the daemon's own defaults and
+    /// what it remembers say, as T3 Code's project overrides for new threads. The daemon answers with
+    /// [`DaemonMessage::Project`], or with [`DaemonMessage::Refused`].
+    SetProjectDefaults { project: ProjectId, defaults: Defaults },
+    /// Sets the permission mode a new thread starts in, in a project whose own defaults name none, as T3 Code's
+    /// setting for new threads does. The daemon tells every connection that follows the list, with
+    /// [`DaemonMessage::NewThreads`], and answers nothing else.
+    SetDefaultMode { mode: RuntimeMode },
 }
 
 /// A new Git worktree for a thread to start in, on a new branch from the commit the folder's repository is at.
@@ -431,10 +439,19 @@ pub enum DaemonMessage {
         threads: Vec<ThreadSummary>,
     },
     /// What the daemon now remembers of the user's choices on the agent named `agent`, which replaces what the client
-    /// was told of it before, for a connection that follows the list.
+    /// was told of it before, for a connection that follows the list: the agent is the one the user last sent a
+    /// message on.
     Remembered {
         agent: String,
         remembered: Remembered,
+    },
+    /// What a new thread starts on where its project's defaults say nothing, for a connection that follows the list,
+    /// after each [`DaemonMessage::List`] and whenever it changes: the permission mode, and the agent the user last
+    /// sent a message on, if the daemon remembers one, as T3 Code remembers the provider last used.
+    NewThreads {
+        mode: RuntimeMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
     },
     /// A thread that started, or whose summary changed, which replaces any summary of it the client's list holds.
     Listed {
@@ -614,6 +631,36 @@ pub struct Project {
     /// record began to say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<u64>,
+    /// What its new threads start on, where it says.
+    #[serde(default, skip_serializing_if = "Defaults::is_empty")]
+    pub defaults: Defaults,
+}
+
+/// What a project's new threads start on, as T3 Code's project overrides say it, each part in place of what holds
+/// for every project where it is set.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Defaults {
+    /// The agent, its model, and the options chosen beside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<DefaultModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<RuntimeMode>,
+}
+
+impl Defaults {
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none() && self.mode.is_none()
+    }
+}
+
+/// A model of an agent, with the options chosen beside it, as a new thread is to start on it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefaultModel {
+    /// The name the daemon knows the agent by.
+    pub agent: String,
+    pub model: Model,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub options: Options,
 }
 
 impl Project {
@@ -767,6 +814,11 @@ pub enum ThreadEvent {
     /// of at once.
     LimitsChanged {
         limits: Limits,
+    },
+    /// The agent's provider says how much of its model's context window the thread's conversation fills now, which
+    /// the daemon does not keep.
+    ContextChanged {
+        context: Context,
     },
     /// The thread's agent was handed a message to run on `selection`, which the thread runs on from then.
     Selected {
@@ -925,6 +977,10 @@ pub struct Thread {
     /// The user's limits on the agent's provider's account, which the daemon does not keep: after it restarts, they
     /// are not yet known until a turn on the same agent hears of them.
     pub limits: Limits,
+    /// How much of its model's context window the conversation fills, as the provider last said during a turn, which
+    /// the daemon does not keep: after it restarts, not known until a turn says again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<Context>,
     /// What the user chose for the agent to run on, which the thread keeps, for an agent that takes such a choice:
     /// none for one that does not.
     #[serde(default)]
@@ -992,11 +1048,13 @@ pub struct Model {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ModelList {
     /// In the order the provider gives them, with the options the provider offers beside each, by the model's id, for
-    /// each that has any.
+    /// each that has any, and the id of the one a thread runs on where none is chosen, if the provider says.
     Listed {
         models: Vec<Model>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         options: BTreeMap<String, Vec<ModelOption>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default: Option<String>,
     },
     /// None can be listed now, for this reason, in words for the user.
     Unavailable { reason: String },
@@ -1088,6 +1146,15 @@ impl Deref for Setting {
     fn deref(&self) -> &str {
         &self.0
     }
+}
+
+/// How much of a model's context window a conversation fills, in tokens, as T3 Code shows it: what the provider said
+/// the last request used, and the window's size, where the provider says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Context {
+    pub used: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
 }
 
 /// What a provider said of the user's usage limits on its account. They are the account's, so every thread of the
@@ -1402,6 +1469,7 @@ impl Thread {
             terminal: false,
             settings: Settings::default(),
             limits: Limits::NotYetKnown,
+            context: None,
             selection: None,
             tasks: Vec::new(),
             delegated_from: None,
@@ -1445,6 +1513,7 @@ impl Thread {
             ThreadEvent::Terminal { running } => self.terminal = *running,
             ThreadEvent::SettingsChanged { settings } => self.settings = settings.clone(),
             ThreadEvent::LimitsChanged { limits } => self.limits = limits.clone(),
+            ThreadEvent::ContextChanged { context } => self.context = Some(*context),
             ThreadEvent::Selected { selection } => self.selection = Some(selection.clone()),
             ThreadEvent::TaskStarted { task } => self.tasks.push(Task::clone(task)),
             ThreadEvent::TaskEnded { task, status, result } => {

@@ -131,13 +131,15 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                             let (threads, changes, projects) = daemon.list();
                             followed.spawn(follow_list(daemon.clone(), changes, outbox.clone()));
                             daemon.read_heads();
-                            DaemonMessage::List {
+                            let list = DaemonMessage::List {
                                 agents: daemon.agents(),
                                 choosing: daemon.choosing(),
                                 remembered: daemon.remembered(),
                                 projects,
                                 threads,
-                            }
+                            };
+                            writer.send(&list).await?;
+                            daemon.new_threads()
                         };
                         writer.send(&answer).await?;
                         continue;
@@ -231,6 +233,17 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         acting = Some(tokio::spawn(async move {
                             project_answer(daemon.rename_project(project, title).await)
                         }));
+                        continue;
+                    }
+                    ClientMessage::SetProjectDefaults { project, defaults } => {
+                        let daemon = daemon.clone();
+                        acting = Some(tokio::spawn(async move {
+                            project_answer(daemon.set_project_defaults(project, defaults).await)
+                        }));
+                        continue;
+                    }
+                    ClientMessage::SetDefaultMode { mode } => {
+                        daemon.set_default_mode(mode);
                         continue;
                     }
                     ClientMessage::RemoveProject { project } => {
@@ -732,11 +745,16 @@ async fn follow_list(
             Ok(ListChange::Project(project)) => DaemonMessage::ProjectListed { project },
             Ok(ListChange::ProjectGone(project)) => DaemonMessage::ProjectUnlisted { project },
             Ok(ListChange::Remembered(agent, remembered)) => DaemonMessage::Remembered { agent, remembered },
+            Ok(ListChange::NewThreads(mode, agent)) => DaemonMessage::NewThreads { mode, agent },
             Err(RecvError::Lagged(_)) => {
                 let (threads, projects);
                 (threads, changes, projects) = daemon.list();
                 let (agents, choosing, remembered) = (daemon.agents(), daemon.choosing(), daemon.remembered());
-                DaemonMessage::List { agents, choosing, remembered, projects, threads }
+                let list = DaemonMessage::List { agents, choosing, remembered, projects, threads };
+                if outbox.send(list).await.is_err() {
+                    return None;
+                }
+                daemon.new_threads()
             }
             Err(RecvError::Closed) => return None,
         };
