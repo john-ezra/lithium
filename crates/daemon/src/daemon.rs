@@ -2,11 +2,11 @@ use crate::account::Account;
 use crate::agent::{Agent, Constructor};
 use crate::git::Git;
 use crate::head::Heads;
-use crate::store::{Origin, Store, StoredThread};
+use crate::store::{Origin, Store, StoredThread, Worktree};
 use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
 use nullcode_protocol::{
-    Diff, NewWorktree, SendId, TerminalId, TerminalSession, TerminalSize, ThreadId, ThreadSummary,
+    Diff, NewWorktree, Removable, SendId, TerminalId, TerminalSession, TerminalSize, ThreadId, ThreadSummary,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -86,6 +86,15 @@ pub(crate) fn no_such_thread(id: ThreadId) -> String {
     format!("this daemon has no thread {}", id.0)
 }
 
+/// A thread deleted, as [`DaemonMessage::Deleted`](nullcode_protocol::DaemonMessage::Deleted) tells it.
+#[derive(Clone, Debug)]
+pub(crate) struct Deleted {
+    /// Whether everything its agent started, and everything in its terminal, is known to have ended.
+    pub ended: bool,
+    /// Why the worktree the deletion was asked to remove was not, in words for the user.
+    pub not_removed: Option<String>,
+}
+
 /// A thread's terminal, as a client that asked for it is given it.
 pub(crate) enum Opened {
     /// The terminal that runs, or was started, to follow.
@@ -130,13 +139,13 @@ fn forget(starting: &mut HashMap<SendId, Arc<Starting>>, send_id: SendId, under_
     }
 }
 
-/// A thread the daemon serves, what reads where its folder stands in Git, the commit the folder was at when the
-/// thread started, if Git could say, which what has changed in it is told from, and its terminal, if it has had one,
-/// which ends as it is dropped.
+/// A thread the daemon serves, what reads where its folder stands in Git, how it began, as its file records it: the
+/// worktree the daemon made for it, if it made one, and the commit the folder was at, if Git could say, which what has
+/// changed in it is told from; and its terminal, if it has had one, which ends as it is dropped.
 struct Served {
     thread: Arc<Thread>,
     head: Heads,
-    started_at: Option<String>,
+    origin: Origin,
     terminal: Option<Terminal>,
 }
 
@@ -151,9 +160,9 @@ impl Served {
         accounts: &Accounts,
         git: &Git,
     ) -> Self {
-        let (account, started_at) = (accounts.of(&stored.thread.agent, agent.as_ref()), stored.started_at.take());
+        let (account, origin) = (accounts.of(&stored.thread.agent, agent.as_ref()), std::mem::take(&mut stored.origin));
         let thread = Arc::new(Thread::start(stored, store.clone(), agent, list.clone(), account));
-        Self { head: Heads::follow(&thread, git.clone()), thread, started_at, terminal: None }
+        Self { head: Heads::follow(&thread, git.clone()), thread, origin, terminal: None }
     }
 }
 
@@ -332,7 +341,7 @@ impl Daemon {
     pub(crate) fn diff(&self, id: ThreadId) -> Option<impl Future<Output = Result<Diff, String>> + Send + 'static> {
         let threads = self.lock();
         let served = threads.get(&id)?;
-        let (git, folder, started_at) = (self.git.clone(), served.thread.folder(), served.started_at.clone());
+        let (git, folder, started_at) = (self.git.clone(), served.thread.folder(), served.origin.started_at.clone());
         Some(async move { git.diff(Path::new(&folder), started_at.as_deref()).await })
     }
 
@@ -399,18 +408,45 @@ impl Daemon {
         self.lock().values().for_each(|served| served.head.read());
     }
 
+    /// What deleting the thread `id` could remove: the worktree the daemon made for it, if no other thread works in
+    /// it, with what removing it would lose; or `None`, as for a thread the daemon does not have.
+    pub(crate) fn removable(&self, id: ThreadId) -> impl Future<Output = Option<Removable>> + Send + 'static {
+        let (worktree, git) = (self.unshared_worktree(id), self.git.clone());
+        async move {
+            let folder = worktree?.path;
+            let uncommitted = git.uncommitted(Path::new(&folder)).await;
+            Some(Removable { folder, uncommitted })
+        }
+    }
+
+    /// The worktree the daemon made for the thread `id`, if it has the thread and no other thread works in it.
+    fn unshared_worktree(&self, id: ThreadId) -> Option<Worktree> {
+        let threads = self.lock();
+        let worktree = threads.get(&id)?.origin.worktree.clone()?;
+        // Every folder is named with its links resolved, as the daemon made the worktree's.
+        let works_in = |served: &Served| Path::new(&served.thread.folder()).starts_with(&worktree.path);
+        let shared = threads.iter().any(|(other, served)| *other != id && works_in(served));
+        (!shared).then_some(worktree)
+    }
+
     /// Deletes the thread `id`, as [`Thread::delete`] says, and once it is gone from disk takes it out of the table,
     /// and returns once nothing its agent started still runs, nor anything in its terminal, with whether that is
-    /// known, as [`Thread::stop`] and [`Terminals::end_all_of`] say. The error says, for the user, why it was not
-    /// deleted.
-    pub(crate) async fn delete(&self, id: ThreadId) -> Result<bool, String> {
+    /// known, as [`Thread::stop`] and [`Terminals::end_all_of`] say; and then, if `remove_worktree`, once the
+    /// worktree the daemon made for it is removed, if it made one, with why not if it could not be. The error says,
+    /// for the user, why the thread was not deleted.
+    pub(crate) async fn delete(&self, id: ThreadId, remove_worktree: bool) -> Result<Deleted, String> {
         let thread = self.thread(id).ok_or_else(|| no_such_thread(id))?;
         thread.delete(self.store.clone()).await.map_err(|error| error.to_string())?;
         let served = self.lock().remove(&id);
+        let worktree = served.as_ref().and_then(|served| served.origin.worktree.clone()).filter(|_| remove_worktree);
         // Its terminal, if one runs, begins to end as it is dropped, as every follower of it is told.
         drop(served);
         let (agent, terminal) = tokio::join!(thread.stop(), self.terminals.end_all_of(id));
-        Ok(agent && terminal)
+        let not_removed = match worktree {
+            Some(worktree) => self.git.remove_worktree(&worktree).await.err(),
+            None => None,
+        };
+        Ok(Deleted { ended: agent && terminal, not_removed })
     }
 
     /// The names of the agents threads start on, the first being the one a start that names none is on.

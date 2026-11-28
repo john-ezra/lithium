@@ -1,5 +1,5 @@
-//! The user's own `git`, which the daemon runs to learn where a thread's folder stands and to make a worktree for a
-//! thread. It is found on the daemon's `PATH` and runs as the user's own tool would: in the daemon's environment, but
+//! The user's own `git`, which the daemon runs to learn where a thread's folder stands, and to make a worktree for a
+//! thread and remove it. It is found on the daemon's `PATH` and runs as the user's own tool would: in the daemon's environment, but
 //! for the variables that would name another repository than the folder's or have Git write a trace of its workings,
 //! with its arguments passed as a list and never through a shell. Settings given to Git in that environment are the
 //! user's own, as his settings file is, and are kept, whatever a `git` is run for. What `git` prints is content: it
@@ -46,6 +46,14 @@
 //! - Reading where a folder stands, which the daemon does by itself, runs nothing: no hook, no pager, no fsmonitor,
 //!   and no filter, since neither command it runs converts a file's contents; it takes no lock it can do without, so
 //!   it never writes the index; and a read that does not end in [`READ_LIMIT`] is ended.
+//! - Counting what a worktree holds that no commit does, which the daemon does when a client asks whether deleting a
+//!   thread could remove its worktree, is the user's plain `git status`, read as that is, but for the filters the
+//!   repository sets up, which `git status` runs, as the user's own does, where it compares a file's contents.
+//! - Removing a worktree, which the user asks for as he deletes its thread, is `git worktree remove --force`, of the
+//!   daemon's own doing, ended if it is not done by [`REMOVAL_LIMIT`]: it removes the folder, whatever it holds, and
+//!   Git's record of it, and leaves the branch. A worktree already gone counts as removed once Git has pruned its
+//!   record. What Git says of a removal it refuses may name what is in the worktree, so the daemon says only that it
+//!   refused.
 //! - Reading what changed in a folder, which the daemon does when the user asks, is a read as that is, in which Git
 //!   besides can start no program at all, nor on Linux a thread, so runs no filter, no program of the user's for
 //!   diffs, and nothing in a submodule, and is bounded in time and in what it reads, as [`diff`] says.
@@ -56,7 +64,7 @@ mod diff;
 
 use crate::child::group::{Groups, Kept, Written};
 use crate::store::Worktree;
-use nullcode_protocol::Head;
+use nullcode_protocol::{Head, Uncommitted};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -168,6 +176,15 @@ const PRINTED: usize = 64 * 1024;
 /// which is a megabyte and a half.
 const BRANCHES_PRINTED: usize = 16 * 1024 * 1024;
 
+/// The most the daemon reads of what `git status` lists of a worktree: some hundred thousand paths, which a folder Git
+/// does not track lists as one.
+const STATUS_PRINTED: usize = 16 * 1024 * 1024;
+
+/// The longest removing a worktree may take before what Git is doing is ended, as long as T3 Code gives it: far longer
+/// than Git takes to remove a worktree on a working disk, and short enough that a filesystem that does not answer holds
+/// the user's deletion only that long.
+const REMOVAL_LIMIT: Duration = Duration::from_secs(5 * 60);
+
 /// The most the daemon keeps of what a `git` says, its last lines, which are what it failed with: far more than Git
 /// says of any failure, and little enough that a hook that says much more holds only that much of the daemon.
 const SAID: usize = 64 * 1024;
@@ -227,6 +244,9 @@ enum Purpose {
     /// To tell what changed in a folder, of the user's asking, which is a read as [`Self::Read`] is, but starts as
     /// [`diff::Comparing`] says, so that it can start no program, and is ended at its deadline.
     Compare(diff::Comparing),
+    /// To remove a worktree the user asked to remove, which runs nothing the user or the repository set up, and is
+    /// begun only before, and ended at, the instant the removal's deadline is.
+    Remove(Instant),
 }
 
 impl Purpose {
@@ -501,6 +521,45 @@ impl Git {
         Ok(Made { folder, worktree, made, _starting: starting })
     }
 
+    /// What the worktree whose top folder is `worktree` holds that no commit does, as the user's plain `git status`
+    /// lists it, or `None` where Git cannot say.
+    pub(crate) async fn uncommitted(&self, worktree: &Path) -> Option<Uncommitted> {
+        let _reading = self.reading.acquire().await.expect("the reads are never closed");
+        let status = self.run(worktree, Purpose::Read, STATUS_PRINTED, ["status", "--porcelain"]).await.ok()?;
+        if status.code != Some(0) {
+            return None;
+        }
+        // A path per line, quoted where its name holds a line break, and one Git does not track marked `??`.
+        let (untracked, changed): (Vec<&str>, Vec<&str>) =
+            status.stdout.lines().partition(|line| line.starts_with("??"));
+        Some(Uncommitted { changed: changed.len() as u64, untracked: untracked.len() as u64 })
+    }
+
+    /// Removes `worktree`, whatever it holds, and Git's record of it, leaving its branch, by [`REMOVAL_LIMIT`] from
+    /// when it began, or else ends it then. One already gone counts as removed once Git has pruned its record. The
+    /// error says, for the user, why it was not removed.
+    pub(crate) async fn remove_worktree(&self, worktree: &Worktree) -> Result<(), String> {
+        let (until, repository) = (Instant::now() + REMOVAL_LIMIT, Path::new(&worktree.repository));
+        let removing = ["worktree", "remove", "--force", "--", worktree.path.as_str()];
+        let removed = self.run(repository, Purpose::Remove(until), PRINTED, removing).await?;
+        if removed.code == Some(0) {
+            return Ok(());
+        }
+        // How Git says so of a record it no longer has, and, in some versions, of one whose folder is gone.
+        let gone = ["is not a working tree", "cannot remove working tree"]
+            .iter()
+            .any(|said| removed.stderr.contains(said))
+            && std::fs::symlink_metadata(&worktree.path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+        if !gone {
+            return Err("Git would not remove the worktree".to_owned());
+        }
+        let pruned = self.run(repository, Purpose::Remove(until), PRINTED, ["worktree", "prune"]).await?;
+        match pruned.code {
+            Some(0) => Ok(()),
+            _ => Err("Git would not forget the worktree, whose folder is gone".to_owned()),
+        }
+    }
+
     /// What is held while a worktree of the repository whose Git directory is `repository`, as Git names it, is made.
     fn making_of(&self, repository: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut making = self.making.lock().expect("the locks are only ever looked up");
@@ -719,6 +778,9 @@ impl Git {
             Purpose::Undo(_) => {
                 format!("Git had not taken away what the start made after {} seconds", self.undo_limit.as_secs())
             }
+            Purpose::Remove(_) => {
+                format!("Git had not removed the worktree after {}, so the daemon ended it", minutes(REMOVAL_LIMIT))
+            }
             // True whether a `git` was ended at the deadline or none was running.
             Purpose::Find(_) | Purpose::Make(_) => format!(
                 "Git had not made the worktree after {}, so the daemon stopped making it",
@@ -727,7 +789,7 @@ impl Git {
         };
         let deadline = match purpose {
             Purpose::Read => Instant::now() + self.read_limit,
-            Purpose::Find(until) | Purpose::Make(until) | Purpose::Undo(until) => until,
+            Purpose::Find(until) | Purpose::Make(until) | Purpose::Undo(until) | Purpose::Remove(until) => until,
             Purpose::Compare(comparing) => comparing.deadline.at,
         };
         if deadline <= Instant::now() {
@@ -909,6 +971,7 @@ fn minutes(limit: Duration) -> String {
 }
 
 const _: () = assert!(MAKING_LIMIT.as_secs().is_multiple_of(60), "the user is told the limit in minutes");
+const _: () = assert!(REMOVAL_LIMIT.as_secs().is_multiple_of(60), "the user is told the limit in minutes");
 
 /// `nullcode-` and the lowest number that makes a name no branch among `branches` has, nor could be made beside them:
 /// a name cannot be both a branch's and the folder of another's, as `a` and `a/b` would be.

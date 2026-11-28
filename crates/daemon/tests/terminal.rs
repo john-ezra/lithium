@@ -315,11 +315,11 @@ fn deleting_a_thread_ends_its_terminal_and_everything_in_it_before_the_deletion_
         let job = job(&shown).unwrap();
 
         let mut deleting = Client::join(&path.0).await;
-        deleting.send(ClientMessage::Delete { thread: thread.id }).await;
+        deleting.send(ClientMessage::Delete { thread: thread.id, remove_worktree: false }).await;
         let answer = deleting.message().await;
         let job_ran = runs(job);
 
-        assert_eq!(answer, Some(DaemonMessage::Deleted { thread: thread.id, ended: true }));
+        assert_eq!(answer, Some(DaemonMessage::Deleted { thread: thread.id, ended: true, not_removed: None }));
         assert!(!job_ran, "a job in the terminal ran on after its thread's deletion was answered");
         let mut gone = false;
         while !(gone && shown.ended) {
@@ -765,7 +765,7 @@ fn a_shell_starts_with_every_signal_at_its_default_however_the_daemon_was_starte
         .filter(|signal| !shows_line(&format!("took {signal}."))(&shown[0]))
         .collect();
 
-    client.send(&ClientMessage::Delete { thread });
+    client.send(&ClientMessage::Delete { thread, remove_worktree: false });
     let ended = loop {
         match client.next() {
             Some(DaemonMessage::Deleted { ended, .. }) => break ended,

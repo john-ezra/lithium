@@ -85,7 +85,7 @@ fn content_files(path: &SocketPath) -> Vec<String> {
 
 /// Asks the daemon to delete `thread`, returning every message the client reads until the daemon answers.
 async fn delete(client: &mut Client, thread: ThreadId) -> Vec<DaemonMessage> {
-    client.send(ClientMessage::Delete { thread }).await;
+    client.send(ClientMessage::Delete { thread, remove_worktree: false }).await;
     let mut read = Vec::new();
     while !matches!(read.last(), Some(DaemonMessage::Deleted { .. } | DaemonMessage::Refused { .. })) {
         read.push(client.message().await.expect("the daemon answers the deletion"));
@@ -164,7 +164,9 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
     run.stop();
 
     assert!(!thread_file(&path, id).exists(), "the deleted thread's file is still there");
-    let deleted_at = deleter.iter().position(|message| *message == DaemonMessage::Deleted { thread: id, ended: true });
+    let deleted_at = deleter
+        .iter()
+        .position(|message| *message == DaemonMessage::Deleted { thread: id, ended: true, not_removed: None });
     assert!(deleted_at.is_some(), "the client that asked was not answered: {deleter:?}");
     for (who, read) in [("the client that asked", &deleter), ("the other client", &watcher)] {
         let gone = read.iter().position(|message| *message == DaemonMessage::Gone { thread: id }).unwrap();
@@ -195,7 +197,10 @@ fn about(message: &DaemonMessage, thread: ThreadId) -> bool {
         DaemonMessage::List { threads, .. } => threads.iter().any(|summary| summary.id == thread),
         // A terminal's messages are its own, which end with its own end, as a deleted thread's terminal's do.
         DaemonMessage::Terminal { .. } => false,
-        DaemonMessage::Refused { .. } | DaemonMessage::Diff { .. } | DaemonMessage::NoDiff { .. } => false,
+        DaemonMessage::Refused { .. }
+        | DaemonMessage::Diff { .. }
+        | DaemonMessage::NoDiff { .. }
+        | DaemonMessage::Worktree { .. } => false,
     }
 }
 
@@ -249,8 +254,8 @@ fn a_deletion_says_when_something_the_agent_started_is_not_known_to_have_ended()
     run.stop();
 
     let [Some((ending, ended)), Some((outliving, outlived))] = &answers[..] else { panic!("{answers:?}") };
-    assert_eq!(*ended, DaemonMessage::Deleted { thread: *ending, ended: true });
-    assert_eq!(*outlived, DaemonMessage::Deleted { thread: *outliving, ended: false });
+    assert_eq!(*ended, DaemonMessage::Deleted { thread: *ending, ended: true, not_removed: None });
+    assert_eq!(*outlived, DaemonMessage::Deleted { thread: *outliving, ended: false, not_removed: None });
     assert_eq!(file, Vec::<String>::new(), "a thread not known to have ended was left on disk");
 }
 
@@ -265,7 +270,7 @@ fn a_daemon_started_after_a_deletion_lists_nothing_of_the_thread_and_never_gives
         let (mut client, mut thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
         client.exchange(&mut thread, "Hello").await;
         let answer = delete(&mut client, thread.id).await;
-        assert_eq!(answer.last(), Some(&DaemonMessage::Deleted { thread: thread.id, ended: true }));
+        assert_eq!(answer.last(), Some(&DaemonMessage::Deleted { thread: thread.id, ended: true, not_removed: None }));
         thread.id
     });
     first.stop();
@@ -305,7 +310,10 @@ fn an_image_two_conversations_show_stays_until_both_are_deleted() {
             }
             assert_eq!(stored_image(&threads[0]), stored_image(&threads[1]), "the same image is two files");
             let answer = delete(&mut client, threads[0].id).await;
-            assert_eq!(answer.last(), Some(&DaemonMessage::Deleted { thread: threads[0].id, ended: true }));
+            assert_eq!(
+                answer.last(),
+                Some(&DaemonMessage::Deleted { thread: threads[0].id, ended: true, not_removed: None })
+            );
             (threads[0].id, threads[1].id, stored_image(&threads[1]))
         });
         let after_first = content_files(&path);
@@ -317,7 +325,7 @@ fn an_image_two_conversations_show_stays_until_both_are_deleted() {
             let mut client = Client::join(&path.0).await;
             let shown = stored_image(&client.open(second).await);
             let answer = delete(&mut client, second).await;
-            assert_eq!(answer.last(), Some(&DaemonMessage::Deleted { thread: second, ended: true }));
+            assert_eq!(answer.last(), Some(&DaemonMessage::Deleted { thread: second, ended: true, not_removed: None }));
             shown
         });
         run.stop();

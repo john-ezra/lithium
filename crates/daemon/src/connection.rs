@@ -1,4 +1,4 @@
-use crate::daemon::{Daemon, Opened, no_such_thread};
+use crate::daemon::{Daemon, Deleted, Opened, no_such_thread};
 use crate::terminal::{Feed, Following};
 use crate::thread::{ListChange, Thread};
 use nullcode_protocol::{
@@ -68,9 +68,10 @@ async fn exchange(
     let (outbox, mut queue) = mpsc::channel(MESSAGES_IN_FLIGHT);
     // Dropped with the connection, which stops following its threads.
     let mut followed = JoinSet::new();
-    // The diff the client asked for last, while it is being read. It is answered once it is read, after whatever came
-    // between, which is why its answer names its request. A request ends the one before it, and the connection's end
-    // ends the last, each ending every `git` still reading it.
+    // The diff the client asked for last, while it is being read, and each question of a thread's worktree, while Git
+    // counts what it holds. Each is answered once it is read, after whatever came between, which is why its answer
+    // names what it answers. A diff ends the diff before it, and the connection's end ends them all, each ending every
+    // `git` still reading for it.
     let mut reading = JoinSet::new();
     let mut asked: Option<AbortHandle> = None;
     // Each thread the connection follows, by what hands its follower a start of it sent again.
@@ -113,9 +114,9 @@ async fn exchange(
                 if deleting.as_mut().and_then(Deleting::under_way).is_some() =>
             {
                 match deleted.unwrap_or_else(|_| Err("the daemon failed in deleting the thread".to_owned())) {
-                    Ok(ended) => {
+                    Ok(deleted) => {
                         if let Some(asked) = deleting.as_mut() {
-                            asked.stage = Stage::Carried { ended };
+                            asked.stage = Stage::Carried(deleted);
                         }
                         hand_on(&mut deleting, &following, listing.as_ref(), &mut followed, &outbox);
                     }
@@ -171,9 +172,16 @@ async fn exchange(
                         }
                         continue;
                     }
-                    ClientMessage::Delete { thread } => {
+                    ClientMessage::Worktree { thread } => {
+                        let (removable, outbox) = (daemon.removable(thread), outbox.clone());
+                        reading.spawn(async move {
+                            let _ = outbox.send(DaemonMessage::Worktree { thread, removable: removable.await }).await;
+                        });
+                        continue;
+                    }
+                    ClientMessage::Delete { thread, remove_worktree } => {
                         let daemon = daemon.clone();
-                        let deletion = tokio::spawn(async move { daemon.delete(thread).await });
+                        let deletion = tokio::spawn(async move { daemon.delete(thread, remove_worktree).await });
                         deleting = Some(Deleting { thread, stage: Stage::UnderWay(deletion) });
                         continue;
                     }
@@ -304,18 +312,16 @@ struct Deleting {
 }
 
 enum Stage {
-    UnderWay(JoinHandle<Result<bool, String>>),
-    /// Carried out, with whether everything of the thread is known to have ended, and waiting for the thread's end to
-    /// be in the outbox, if the connection follows the thread.
-    Carried {
-        ended: bool,
-    },
+    UnderWay(JoinHandle<Result<Deleted, String>>),
+    /// Carried out, as it says, and waiting for the thread's end to be in the outbox, if the connection follows the
+    /// thread.
+    Carried(Deleted),
     /// Its answer handed on, and yet to be written.
     HandedOn,
 }
 
 impl Deleting {
-    fn under_way(&mut self) -> Option<&mut JoinHandle<Result<bool, String>>> {
+    fn under_way(&mut self) -> Option<&mut JoinHandle<Result<Deleted, String>>> {
         match &mut self.stage {
             Stage::UnderWay(deletion) => Some(deletion),
             _ => None,
@@ -342,8 +348,10 @@ fn hand_on(
     outbox: &mpsc::Sender<DaemonMessage>,
 ) {
     let Some(Deleting { thread, stage }) = deleting else { return };
-    let (Stage::Carried { ended }, false) = (&*stage, following.contains_key(thread)) else { return };
-    let answer = DaemonMessage::Deleted { thread: *thread, ended: *ended };
+    let (Stage::Carried(Deleted { ended, not_removed }), false) = (&*stage, following.contains_key(thread)) else {
+        return;
+    };
+    let answer = DaemonMessage::Deleted { thread: *thread, ended: *ended, not_removed: not_removed.clone() };
     *stage = Stage::HandedOn;
     // The follower of the list ends only with the daemon's list, after which no change to it can come.
     let unpassed = match listing {

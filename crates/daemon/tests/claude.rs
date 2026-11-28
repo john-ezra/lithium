@@ -840,7 +840,7 @@ async fn a_thread_deleted_as_its_adapter_runs_is_answered_only_once_the_adapter_
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     let started = started_by(&launches);
 
-    client.send(ClientMessage::Delete { thread: thread.id }).await;
+    client.send(ClientMessage::Delete { thread: thread.id, remove_worktree: false }).await;
     loop {
         match client.message().await {
             Some(DaemonMessage::Deleted { .. }) => break,

@@ -8,7 +8,10 @@ mod client;
 mod repository;
 
 use client::{Client, HUNG, Run, SocketPath, limited_git, start_daemon, start_daemon_with};
-use nullcode_protocol::{ClientMessage, DaemonMessage, Head, ItemKind, NewWorktree, SendId, Thread, ThreadSummary};
+use nullcode_protocol::{
+    ClientMessage, DaemonMessage, Head, ItemKind, NewWorktree, Removable, SendId, Thread, ThreadId, ThreadSummary,
+    Uncommitted,
+};
 use nullcoded::{Agent, Agents, Start, Turn, TurnFuture};
 use repository::{empty_repository, folder_beside, git, git_in, known, repository, text};
 use std::path::{Path, PathBuf};
@@ -191,7 +194,7 @@ async fn deleting_a_thread_started_in_a_worktree_leaves_the_worktree_its_branch_
     };
     let before = as_it_was();
 
-    client.send(ClientMessage::Delete { thread: thread.id }).await;
+    client.send(ClientMessage::Delete { thread: thread.id, remove_worktree: false }).await;
     loop {
         match client.message().await.expect("the daemon answers the deletion") {
             DaemonMessage::Deleted { .. } => break,
@@ -207,6 +210,140 @@ async fn deleting_a_thread_started_in_a_worktree_leaves_the_worktree_its_branch_
     assert!(before.2.contains("refs/heads/nullcode-1 "), "the branch was never made: {}", before.2);
     assert!(before.3.contains(&format!("worktree {}\n", thread.folder)), "Git never knew the worktree: {}", before.3);
     assert_eq!(std::fs::read_to_string(worktree.join("notes.md")).unwrap(), "Work in progress\n");
+}
+
+/// What the daemon answers when asked whether deleting `thread` could remove its worktree, passing over the events of
+/// the threads the client follows, which may come first.
+async fn removable(client: &mut Client, thread: ThreadId) -> Option<Removable> {
+    client.send(ClientMessage::Worktree { thread }).await;
+    loop {
+        match client.message().await.expect("the daemon answers the question") {
+            DaemonMessage::Worktree { thread: asked, removable } if asked == thread => return removable,
+            DaemonMessage::Event { .. } => {}
+            other => panic!("expected the answer to the question, got {other:?}"),
+        }
+    }
+}
+
+/// Deletes `thread`, removing its worktree if `remove_worktree`, and returns why the worktree was not removed, if it
+/// was not, once the daemon has answered that the thread is deleted.
+async fn delete(client: &mut Client, thread: ThreadId, remove_worktree: bool) -> Option<String> {
+    client.send(ClientMessage::Delete { thread, remove_worktree }).await;
+    loop {
+        match client.message().await.expect("the daemon answers the deletion") {
+            DaemonMessage::Deleted { thread: deleted, not_removed, .. } if deleted == thread => return not_removed,
+            DaemonMessage::Refused { reason } => panic!("the deletion was refused: {reason}"),
+            _ => {}
+        }
+    }
+}
+
+/// Deleting a thread could remove only a worktree the daemon made for it that no other thread works in, and the
+/// daemon says what removing it would lose, as `git status` counts it: changed paths, and paths Git does not track,
+/// a folder of them as one. A thread in a plain folder, one in a worktree another thread works in, and one the
+/// daemon does not have, have none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_could_remove_only_a_worktree_no_other_thread_works_in_and_says_what_it_would_lose() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    let mut client = Client::join(&path.0).await;
+    let plain = match start(&mut client, &project, None).await {
+        DaemonMessage::Opened { thread } => thread,
+        other => panic!("the daemon did not start the thread: {other:?}"),
+    };
+    let made = start_in_worktree(&mut client, &project, None).await;
+    let worktree = PathBuf::from(&made.folder);
+
+    let in_plain = removable(&mut client, plain.id).await;
+    let clean = removable(&mut client, made.id).await;
+    std::fs::write(worktree.join("README.md"), "Changed\n").unwrap();
+    std::fs::write(worktree.join("notes.md"), "Notes\n").unwrap();
+    std::fs::create_dir(worktree.join("drafts")).unwrap();
+    std::fs::write(worktree.join("drafts/one.md"), "One\n").unwrap();
+    std::fs::write(worktree.join("drafts/two.md"), "Two\n").unwrap();
+    let changed = removable(&mut client, made.id).await;
+    let beside = match start(&mut client, &worktree.join("crates"), None).await {
+        DaemonMessage::Opened { thread } => thread,
+        other => panic!("the daemon did not start the thread: {other:?}"),
+    };
+    let shared = removable(&mut client, made.id).await;
+    let of_beside = removable(&mut client, beside.id).await;
+    let unknown = removable(&mut client, ThreadId(99)).await;
+
+    let folder = made.folder.clone();
+    assert_eq!(in_plain, None);
+    assert_eq!(clean, Some(Removable { folder: folder.clone(), uncommitted: Some(Uncommitted::default()) }));
+    let uncommitted = Some(Uncommitted { changed: 1, untracked: 2 });
+    assert_eq!(changed, Some(Removable { folder, uncommitted }));
+    assert_eq!(shared, None, "offered a worktree another thread works in");
+    assert_eq!(of_beside, None, "offered a worktree the daemon made for another thread");
+    assert_eq!(unknown, None);
+}
+
+/// Deleting a thread with its worktree removes the worktree's folder, whatever it holds, and Git's record of it, and
+/// keeps its branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_thread_with_its_worktree_removes_the_folder_and_gits_record_and_keeps_the_branch() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    let mut client = Client::join(&path.0).await;
+    let mut thread = start_in_worktree(&mut client, &project, None).await;
+    client.exchange(&mut thread, "Hi").await;
+    let worktree = PathBuf::from(&thread.folder);
+    std::fs::write(worktree.join("README.md"), "Changed\n").unwrap();
+    std::fs::write(worktree.join("notes.md"), "Notes\n").unwrap();
+    let commit = git(&project, &["rev-parse", "HEAD"]);
+
+    let not_removed = delete(&mut client, thread.id, true).await;
+
+    assert_eq!(not_removed, None);
+    assert_eq!(kept(&path).0, Vec::<String>::new(), "the thread's file is still there");
+    assert!(!worktree.exists(), "the worktree's folder is still there");
+    let listed = git(&project, &["worktree", "list", "--porcelain"]);
+    assert!(!listed.contains(&thread.folder), "Git still knows the worktree:\n{listed}");
+    assert_eq!(git(&project, &["rev-parse", "refs/heads/nullcode-1"]), commit, "the branch went");
+}
+
+/// A worktree already gone, its folder removed by hand, is removed all the same: Git forgets it, and the deletion
+/// says nothing of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worktree_already_gone_counts_as_removed_and_git_forgets_it() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    let mut client = Client::join(&path.0).await;
+    let thread = start_in_worktree(&mut client, &project, None).await;
+    let worktree = PathBuf::from(&thread.folder);
+    std::fs::remove_dir_all(&worktree).unwrap();
+
+    let not_removed = delete(&mut client, thread.id, true).await;
+
+    assert_eq!(not_removed, None);
+    let listed = git(&project, &["worktree", "list", "--porcelain"]);
+    assert!(!listed.contains(&thread.folder), "Git still knows the worktree:\n{listed}");
+    assert!(git(&project, &["branch", "--list", "nullcode-1"]).contains("nullcode-1"), "the branch went");
+}
+
+/// A worktree Git will not remove, as one locked, is left as it was, the thread deleted all the same, and the answer
+/// says why in the daemon's own words.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worktree_git_will_not_remove_is_left_and_the_thread_is_deleted_all_the_same() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    let mut client = Client::join(&path.0).await;
+    let thread = start_in_worktree(&mut client, &project, None).await;
+    let worktree = PathBuf::from(&thread.folder);
+    git(&project, &["worktree", "lock", "--reason", "kept by hand", &thread.folder]);
+
+    let not_removed = delete(&mut client, thread.id, true).await;
+
+    assert_eq!(not_removed.as_deref(), Some("Git would not remove the worktree"));
+    assert_eq!(kept(&path), (Vec::<String>::new(), vec!["project/nullcode-1".to_owned()]));
+    assert!(worktree.join("README.md").is_file(), "the worktree's files went");
+    assert!(client.list().await.is_empty(), "the thread is still listed");
 }
 
 /// A branch the user names is made as named, and its folder takes the name with each slash a hyphen, or that and a
