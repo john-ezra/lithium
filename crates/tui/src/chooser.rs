@@ -310,7 +310,12 @@ mod tests {
         let (app, sent) = starting(80, 20, Start::New { agent: None, folder: "/home/someone".to_owned() });
         let agents = vec!["test".to_owned()];
         app.proxy()
-            .send(DaemonMessage::List { agents: agents.clone(), choosing: agents, threads: Vec::new() })
+            .send(DaemonMessage::List {
+                projects: Vec::new(),
+                agents: agents.clone(),
+                choosing: agents,
+                threads: Vec::new(),
+            })
             .unwrap();
         settled(&app);
 

@@ -5,8 +5,8 @@ use crate::conversation::ARM_AFTER;
 use crate::link::Disconnected;
 use crate::screen::{Start, build};
 use nullcode_protocol::{
-    Attachment, Choice, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Question, SendId, Thread,
-    ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode,
+    Attachment, Choice, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Project, ProjectId, Question,
+    SendId, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode,
 };
 use nullcode_testing::TestFolder;
 use opentui::testing::TestApp;
@@ -60,6 +60,7 @@ pub(crate) fn earlier() -> Thread {
         id: THREAD,
         started_by: Some(started_by()),
         agent: "test".to_owned(),
+        project: project_of(PROJECT),
         folder: "/home/someone/project".to_owned(),
         tasks: Vec::new(),
         delegated_from: None,
@@ -286,9 +287,29 @@ pub(crate) fn in_order(frame: &str, texts: &[&str]) -> bool {
 
 pub(crate) const PROJECT: &str = "/home/someone/project";
 
+/// The project a test's daemon keeps `folder` in, the same each time for the same folder.
+pub(crate) fn project_of(folder: &str) -> ProjectId {
+    ProjectId(folder.bytes().fold(7, |id: u64, byte| id.wrapping_mul(31).wrapping_add(u64::from(byte))))
+}
+
+/// The projects of the folders `threads` work in, each titled by its folder's last name.
+pub(crate) fn projects_of(threads: &[ThreadSummary]) -> Vec<Project> {
+    let mut folders: Vec<&str> = threads.iter().map(|thread| thread.folder.as_str()).collect();
+    folders.sort_unstable();
+    folders.dedup();
+    folders.into_iter().map(project).collect()
+}
+
+/// The project of `folder`, titled by its last name.
+pub(crate) fn project(folder: &str) -> Project {
+    let title = folder.rsplit('/').next().unwrap_or(folder).to_owned();
+    Project { id: project_of(folder), title, folder: folder.to_owned() }
+}
+
 pub(crate) fn summary(id: u64, folder: &str, title: &str, state: ThreadState) -> ThreadSummary {
     let (id, agent, folder, title) = (ThreadId(id), "test".to_owned(), folder.to_owned(), title.to_owned());
-    ThreadSummary { id, agent, folder, title, state, head: None, worktree: false, parent: None }
+    let project = project_of(&folder);
+    ThreadSummary { id, project, agent, folder, title, state, head: None, worktree: false, parent: None }
 }
 
 /// The daemon's threads: the one [`earlier`] is, and three more in two folders, one of which asks.
@@ -308,7 +329,14 @@ pub(crate) fn listing(
     threads: Vec<ThreadSummary>,
 ) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     let (app, sent) = showing(width, height, earlier());
-    app.proxy().send(DaemonMessage::List { agents: vec!["test".to_owned()], threads, choosing: Vec::new() }).unwrap();
+    app.proxy()
+        .send(DaemonMessage::List {
+            projects: projects_of(&threads),
+            agents: vec!["test".to_owned()],
+            threads,
+            choosing: Vec::new(),
+        })
+        .unwrap();
     settled(&app);
     (app, sent)
 }

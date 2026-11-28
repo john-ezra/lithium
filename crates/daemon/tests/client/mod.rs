@@ -239,11 +239,14 @@ impl Client {
         }
     }
 
-    /// The next change to the list this connection follows.
+    /// The next change to a thread in the list this connection follows, passing over those to its projects.
     pub async fn listed(&mut self) -> ThreadSummary {
-        match self.message().await {
-            Some(DaemonMessage::Listed { thread }) => thread,
-            other => panic!("expected a change to the list, got {other:?}"),
+        loop {
+            match self.message().await {
+                Some(DaemonMessage::Listed { thread }) => return thread,
+                Some(DaemonMessage::ProjectListed { .. } | DaemonMessage::ProjectUnlisted { .. }) => {}
+                other => panic!("expected a change to the list, got {other:?}"),
+            }
         }
     }
 

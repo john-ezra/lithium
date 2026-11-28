@@ -9,6 +9,7 @@
 //!                        each Git worktree the daemon made for a thread, by its repository's name and its branch's,
 //!                        each made a folder's own name
 //! machines/              this machine's key and its pairings with others, which the daemon's pairing keeps
+//! projects.json          the projects, the folders the user added, which the daemon's projects keep
 //! ```
 //!
 //! A thread's file is its only copy. Loading a thread replays its changes, and every later change is appended,
@@ -24,7 +25,7 @@ pub(crate) use journal::{Journal, Unrecorded};
 use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
 use nullcode_protocol::{
-    Attachment, ContentHash, DelegatedFrom, ItemId, SendId, Thread, ThreadEvent, ThreadId, decode, encode,
+    Attachment, ContentHash, DelegatedFrom, ItemId, ProjectId, SendId, Thread, ThreadEvent, ThreadId, decode, encode,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -81,6 +82,7 @@ struct Inner {
     threads: PathBuf,
     worktrees: PathBuf,
     machines: PathBuf,
+    projects: PathBuf,
     content: Content,
     next_thread: AtomicU64,
     /// Where the highest id given is written, and the highest written there, held while it is written.
@@ -146,6 +148,8 @@ pub(crate) struct Origin {
     /// The commit the thread's folder was at when the thread started, if Git could say, which what has changed in
     /// the folder is told from.
     pub started_at: Option<String>,
+    /// The project the thread belongs to, which a thread kept before projects were does not record.
+    pub project: Option<ProjectId>,
 }
 
 /// A worktree the daemon made for a thread when it started, as the thread's file records it, so that the daemon knows
@@ -195,6 +199,9 @@ struct Header {
     /// The task the thread was started for, if it is a child thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delegated_from: Option<DelegatedFrom>,
+    /// As [`Origin::project`] gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project: Option<ProjectId>,
 }
 
 /// The part of a header every version shares, read first so that a file of another version is named as one.
@@ -256,6 +263,9 @@ impl Store {
         let content = private_directory(directory, "content")?;
         let worktrees = private_directory(directory, "worktrees")?;
         let machines = private_directory(directory, "machines")?;
+        let projects = directory.join("projects.json");
+        // What a daemon that died as it wrote `projects.json` left.
+        let _ = std::fs::remove_file(incoming(&projects));
         let last_thread = directory.join("last-thread");
         // What a daemon that died as it wrote `last-thread` left.
         let _ = std::fs::remove_file(incoming(&last_thread));
@@ -267,6 +277,7 @@ impl Store {
             threads,
             worktrees,
             machines,
+            projects,
             content,
             next_thread: AtomicU64::new(next_thread),
             last_thread: (last_thread, Mutex::new(written)),
@@ -319,6 +330,11 @@ impl Store {
     /// Where the daemon keeps this machine's key and its pairings.
     pub(crate) fn machines(&self) -> &Path {
         &self.0.machines
+    }
+
+    /// Where the daemon keeps its projects.
+    pub(crate) fn projects(&self) -> &Path {
+        &self.0.projects
     }
 
     /// Where the daemon makes the worktrees it makes for threads.
@@ -402,6 +418,7 @@ impl Store {
             started_at: origin.started_at.clone(),
             send_id: Some(send_id),
             delegated_from: delegated_from.clone(),
+            project: origin.project,
         };
         let mut lines = encode(&header);
         if let Some(first) = first {
@@ -425,6 +442,7 @@ impl Store {
             started_by: Some(send_id),
             worktree: origin.worktree.is_some(),
             delegated_from,
+            project: origin.project.unwrap_or_default(),
             ..Thread::new(id, agent, folder)
         };
         first.into_iter().for_each(|first| thread.apply(first));
@@ -667,10 +685,12 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
         return Err(format!("its header names thread {}", header.id.0));
     }
 
-    let origin = Origin { worktree: header.worktree, started_at: header.started_at };
+    let origin = Origin { worktree: header.worktree, started_at: header.started_at, project: header.project };
     let worktree = origin.worktree.is_some();
     let (started_by, delegated_from) = (header.send_id, header.delegated_from);
-    let mut thread = Thread { started_by, worktree, delegated_from, ..Thread::new(id, header.agent, header.folder) };
+    let project = origin.project.unwrap_or_default();
+    let mut thread =
+        Thread { started_by, worktree, delegated_from, project, ..Thread::new(id, header.agent, header.folder) };
     let (mut kept, mut handed) = (None, None);
     for (number, line) in (2..).zip(lines) {
         let change: Change = decode(line).map_err(|error| format!("line {number} is {error}"))?;
@@ -789,6 +809,7 @@ pub(crate) mod tests {
             id: ThreadId(1),
             started_by: None,
             agent: "test".to_owned(),
+            project: ProjectId::default(),
             folder: "/".to_owned(),
             selection: None,
             tasks: Vec::new(),
@@ -925,7 +946,7 @@ pub(crate) mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let commit = "8f2c3e1a4b5d6c7e8f9a0b1c2d3e4f5a6b7c8d9e".to_owned();
-        let started = Origin { worktree: None, started_at: Some(commit.clone()) };
+        let started = Origin { started_at: Some(commit.clone()), ..Origin::default() };
 
         let send_id = SendId::new().unwrap();
         let created = store.create("test", "/", &started, SendId::new().unwrap()).unwrap();

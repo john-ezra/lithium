@@ -22,6 +22,7 @@ mod git;
 mod head;
 mod jsonrpc;
 mod machines;
+mod projects;
 mod socket;
 mod store;
 mod terminal;
