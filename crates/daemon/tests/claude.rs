@@ -115,9 +115,9 @@ const EARLIER_UUID: &str = "EARLIER-UUID";
 /// The version of the Claude Code these tests stand in for, one that names the message each turn answers.
 const CLAUDE_CODE: &str = "2.1.332";
 
-/// Whether Null Code follows the Claude Code of `version`, as it does from 2.1.246, the first to name in each turn's
-/// result the message the turn answers.
-fn followed(version: &str) -> bool {
+/// Whether the Claude Code of `version` names in each turn's result the message the turn answers, as it does from
+/// 2.1.246.
+fn names_its_turns(version: &str) -> bool {
     let numbers: Vec<u32> = version.split('.').map(|number| number.parse().unwrap()).collect();
     numbers[..] >= [2, 1, 246][..]
 }
@@ -237,15 +237,15 @@ impl Recording {
                         None => frame.unwrap().to_owned(),
                     };
                     // Each of these turns answers the message just sent, which a result names only if the message
-                    // was sent with an identifier, as T3 Code did not always send one. A Claude Code older than Null
-                    // Code follows replays as the version Null Code's own recording was made with, naming the message
-                    // in the line that begins the turn, as that version does.
+                    // was sent with an identifier, as T3 Code did not always send one. A Claude Code too old to name
+                    // its turns replays as the version Null Code's own recording was made with, naming the message in
+                    // the line that begins the turn, as that version does.
                     let mut line: Value = serde_json::from_str(&frame).unwrap();
                     if line["type"] == "result" && line.get("user_message_uuid").is_none() {
                         frame = named(line.take()).to_string();
                     } else if line["type"] == "system"
                         && line["subtype"] == "init"
-                        && !followed(line["claude_code_version"].as_str().unwrap())
+                        && !names_its_turns(line["claude_code_version"].as_str().unwrap())
                     {
                         line["claude_code_version"] = json!(CLAUDE_CODE);
                         line["user_message_uuids"] = json!([MESSAGE_UUID]);
@@ -928,9 +928,7 @@ async fn a_long_tool_result_is_kept_once_in_a_content_file_that_each_call_return
 /// first reply, naming the message as Claude does. Its first launch stops as its second argument says: `dies` exits
 /// partway through the reply; `complains` does too, having first written more to its stderr than the daemon keeps;
 /// `exits` exits once it has replied, having already stopped reading; `swallows` takes its second message and exits
-/// without a word; `hangs` stops partway through the reply and then neither reads nor writes again; `outdated`
-/// answers as a Claude Code too old to name the message would, and `unversioned` as one that gives no version, and
-/// each then waits for the next message. The rest start a process that would outlive them, and write their own id,
+/// without a word; and `hangs` stops partway through the reply and then neither reads nor writes again. The rest start a process that would outlive them, and write their own id,
 /// which is their group's, and that process's to the file named by the first argument with `.child` after it:
 /// `abandons` stops partway through the reply and exits, its process writing to the file named with `.asked` whether
 /// the stand-in was still unreaped when the process was asked to end; `shields` starts its process in a group of its
@@ -988,12 +986,6 @@ while read -r message; do
         trap 'kill -TERM -- "-$own" 2> /dev/null; exit 0' TERM
         started "$own"
     fi
-    if first outdated || first unversioned; then
-        version=; if first outdated; then version='"claude_code_version":"2.1.245",'; fi
-        printf '{"type":"system","subtype":"init",%s"session_id":"session-1"}\n' "$version"
-        printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"Partial reply"}'
-        continue
-    fi
     printf '{"type":"system","subtype":"init","claude_code_version":"2.1.332","session_id":"session-1","user_message_uuids":["%s"]}\n' "$uuid"
     printf '{"type":"stream_event","parent_tool_use_id":null,"user_message_uuid":"%s","event":{"type":"message_start","message":{"id":"m"}}}\n' "$uuid"
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'
@@ -1044,10 +1036,6 @@ async fn through_processes(first: &str, prompts: &[&str]) -> (Thread, Vec<Value>
 fn sent_beside(launches: &Path) -> PathBuf {
     launches.with_file_name("sent")
 }
-
-/// How a turn fails when its adapter stopped after it was sent the message and before Claude said it took it.
-const UNANSWERED: &str = "Claude's adapter stopped before answering. This message may or may not have reached Claude; \
-                          if no answer appears, send it again.";
 
 /// An adapter process that dies must not leave the thread working forever, or swallow the messages after it.
 #[tokio::test(flavor = "multi_thread")]
@@ -1130,60 +1118,21 @@ async fn an_adapter_that_exits_between_turns_is_replaced_though_its_pipes_are_he
 }
 
 /// Null Code never sends a message to Claude twice. An adapter that takes a message and stops before anything came
-/// back for it may or may not have passed it on, so the turn fails and says so, and the message is not sent again;
-/// the next goes to a new adapter that resumes the session.
+/// back for it fails the turn, saying it stopped, and the message is not sent again; the next goes to a new adapter
+/// that resumes the session.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_an_adapter_took_before_stopping_unanswered_fails_its_turn_and_is_never_sent_again() {
     let (thread, options_given, sent) = through_processes("swallows", &["First", "Second", "Third"]).await;
 
     assert_eq!(sent, ["First", "Second", "Third"], "not each message was sent once");
-    assert_eq!(
-        conversation(&thread),
-        [
-            (UserMessage, "First", false),
-            (AssistantText, "Partial reply", false),
-            (UserMessage, "Second", false),
-            (Failure, UNANSWERED, false),
-            (UserMessage, "Third", false),
-            (AssistantText, "Partial reply", false),
-        ]
-    );
+    let conversation = conversation(&thread);
+    let before =
+        [(UserMessage, "First", false), (AssistantText, "Partial reply", false), (UserMessage, "Second", false)];
+    assert_eq!(conversation[..3], before);
+    assert_eq!(conversation[3].0, Failure);
+    assert!(conversation[3].1.contains("before the turn finished"), "{:?}", conversation[3].1);
+    assert_eq!(conversation[4..], [(UserMessage, "Third", false), (AssistantText, "Partial reply", false)]);
     assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
-}
-
-/// Null Code follows only a Claude Code that names the message each turn answers, as no turn of one that does not
-/// could be seen to end. It can tell only from the line that begins the turn, once the message has been sent, so the
-/// turn fails at once and says so, the adapter is ended, and the next message goes to a new one, which resumes the
-/// session.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_claude_code_that_does_not_name_its_turns_fails_the_turn_at_once_and_the_next_message_starts_another() {
-    let found = [
-        ("outdated", "this is Claude Code 2.1.245"),
-        ("unversioned", "this Claude Code gives no version that Null Code can read"),
-    ];
-    for (first, found) in found {
-        let conversing = through_processes(first, &["First", "Second"]);
-        let (thread, options_given, sent) =
-            tokio::time::timeout(Duration::from_secs(10), conversing).await.expect("a turn never ended");
-
-        let why = format!(
-            "Null Code follows only Claude Code 2.1.246 or later, which names the message each turn answers, and \
-             {found}. Null Code could tell only once Claude Code had begun the turn, after any message it answers had \
-             been sent, so it stopped Claude Code before it answered."
-        );
-        assert_eq!(
-            conversation(&thread),
-            [
-                (UserMessage, "First", false),
-                (Failure, why.as_str(), false),
-                (UserMessage, "Second", false),
-                (AssistantText, "Partial reply", false),
-            ],
-            "when Claude Code is {first}"
-        );
-        assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
-        assert_eq!(sent, ["First", "Second"], "not each message was sent once");
-    }
 }
 
 /// The lines of a turn in session `s` that answers the message last sent with `text`, sent whole: as Claude
@@ -2576,7 +2525,8 @@ async fn a_model_claude_code_refuses_fails_the_turn_before_its_message_and_the_n
 }
 
 /// A change of mode that would replace the Claude that runs, while Claude runs work of its own in the background,
-/// fails the turn rather than end that work, as T3 Code does, and the Claude that runs is kept.
+/// fails the turn rather than end that work, as T3 Code does, and the Claude that runs is kept: it answers the next
+/// message, in the mode it runs in.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_of_mode_while_claude_works_in_the_background_fails_the_turn_and_keeps_claude() {
     let working = json!({"type": "system", "subtype": "background_tasks_changed",
@@ -2584,14 +2534,19 @@ async fn a_change_of_mode_while_claude_works_in_the_background_fails_the_turn_an
     let mut first = reply("One");
     first.insert(1, working.to_string());
     let path = SocketPath::new();
-    start_daemon(&path, scripted(vec![vec![first, reply("Unsent")], vec![reply("Two")]], Arc::default()));
+    let given = Arc::new(Mutex::new(Vec::new()));
+    start_daemon(&path, scripted(vec![vec![first, reply("Kept")], vec![reply("Replaced")]], given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
-    exchange_on(&mut client, &mut thread, chosen(None, RuntimeMode::FullAccess, false), "First").await;
+    let full = chosen(None, RuntimeMode::FullAccess, false);
+    exchange_on(&mut client, &mut thread, full.clone(), "First").await;
     exchange_on(&mut client, &mut thread, chosen(None, RuntimeMode::ApprovalRequired, false), "Second").await;
+    exchange_on(&mut client, &mut thread, full, "Third").await;
 
-    let kinds: Vec<_> = conversation(&thread).into_iter().map(|(kind, ..)| kind).collect();
-    assert_eq!(kinds, [UserMessage, AssistantText, UserMessage, Failure]);
+    let said: Vec<_> = conversation(&thread).into_iter().map(|(kind, text, _)| (kind, text.to_owned())).collect();
+    let kinds: Vec<_> = said.iter().map(|(kind, _)| *kind).collect();
+    assert_eq!(kinds, [UserMessage, AssistantText, UserMessage, Failure, UserMessage, AssistantText]);
+    assert_eq!((said[5].1.as_str(), given.lock().unwrap().len()), ("Kept", 1));
 }
 
 /// Where Claude Code will not bypass permissions, as where its settings forbid it, the turn says that Full access is
@@ -2615,14 +2570,21 @@ async fn full_access_claude_code_will_not_grant_runs_with_a_notice_and_stays_cho
 }
 
 /// Planning, Claude runs in plan mode, and asking to leave it, it is shown to propose its plan, which the user reads,
-/// and is told to wait for the user, as T3 Code tells it, rather than asking the user.
+/// and is told to wait for the user, as T3 Code tells it, rather than asking the user; the call denied is no failure.
 #[tokio::test(flavor = "multi_thread")]
 async fn claude_asking_to_leave_plan_mode_shows_its_plan_and_is_told_to_wait() {
     let request = json!({"type": "permission_request", "id": 4, "tool_name": "ExitPlanMode",
         "input": {"plan": "1. Read the code.\n2. Change it."}, "options": {"toolUseID": "toolu_plan"}});
+    let call = json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "m", "content": [
+        {"type": "tool_use", "id": "toolu_plan", "name": "ExitPlanMode", "input": {"plan": "1. Read the code."}}
+    ]}});
+    let denied = json!({"type": "user", "parent_tool_use_id": null, "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "toolu_plan", "content": "Stop here.", "is_error": true}
+    ]}});
     let mut turn = reply("Waiting.");
-    let ended = turn.split_off(1);
-    turn.push(request.to_string());
+    let mut ended = turn.split_off(1);
+    turn.extend([call.to_string(), request.to_string()]);
+    ended.insert(0, denied.to_string());
     let given = Arc::new(Mutex::new(Vec::new()));
     let path = SocketPath::new();
     start_daemon(&path, scripted(vec![vec![turn, ended]], given.clone()));

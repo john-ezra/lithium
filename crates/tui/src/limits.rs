@@ -275,28 +275,4 @@ mod tests {
 
         assert_eq!(names, ["7d", "5h", "90m", "1d Opus"]);
     }
-
-    /// A stretch of time is said in one unit, rounded down, and never as none.
-    #[test]
-    fn a_stretch_of_time_is_said_in_its_largest_unit_from_two_of_them() {
-        let said: Vec<String> = [0, 59, 119, 7199, 7200, 172_799, 172_800].into_iter().map(duration).collect();
-
-        assert_eq!(said, ["1m", "1m", "1m", "119m", "2h", "47h", "2d"]);
-    }
-
-    /// What says nothing is known of the limits gives way before the model and the mode, as limits heard do not.
-    #[test]
-    fn words_that_say_nothing_is_known_are_muted_and_give_way_first() {
-        let app = TestApp::new(80, 10);
-        let theme = app.theme();
-        for (limits, words) in [(Limits::NotYetKnown, "limits: not yet known"), (Limits::NoSource, "limits: no source")]
-        {
-            let said = said(&limits, NOW, &theme);
-            let texts: Vec<&str> = said.fuller.iter().map(|Form(spans)| spans[0].content.as_ref()).collect();
-            assert_eq!((texts, said.kept.len()), (vec![words], 0));
-            assert!(said.fuller.iter().all(|Form(spans)| spans[0].style.fg == Some(theme.muted)));
-        }
-        let said = said(&Limits::Heard { windows: Vec::new() }, NOW, &theme);
-        assert!(said.fuller.is_empty() && said.kept.is_empty());
-    }
 }

@@ -234,7 +234,8 @@ mod tests {
     use super::*;
     use crate::screen::Start;
     use crate::testing::*;
-    use nullcode_protocol::{ClientMessage, DaemonMessage, Setting, Settings, Thread};
+    use nullcode_protocol::{ClientMessage, DaemonMessage, ItemId, Setting, Settings, Thread, ThreadEvent};
+    use opentui::testing::TestApp;
 
     fn model(id: &str) -> Model {
         Model { id: id.to_owned(), name: id.to_owned(), description: "The same reply.".to_owned() }
@@ -244,6 +245,62 @@ mod tests {
     fn runs_on(frame: &str) -> String {
         let row = frame.lines().nth(1).unwrap_or_default();
         row.trim().split("  ").next().unwrap_or_default().to_owned()
+    }
+
+    /// Has the chooser choose the mode named `mode`, among the models the test agent lists.
+    fn choose(app: &TestApp, mode: &str) {
+        app.press("ctrl+p");
+        let models = ModelList::Listed { models: vec![model("first"), model("second")] };
+        app.proxy().send(DaemonMessage::Models { agent: "test".to_owned(), models }).unwrap();
+        for _ in 0..10 {
+            let frame = settled(app);
+            if frame.lines().any(|line| line.contains("› ") && line.contains(mode)) {
+                break;
+            }
+            app.press("up");
+        }
+        app.press("enter");
+    }
+
+    /// What each message `sent` was sent to run on, in order.
+    fn carried(sent: &[ClientMessage]) -> Vec<Option<Selection>> {
+        let carried = |sent: &ClientMessage| match sent {
+            ClientMessage::Send { selection, .. } => Some(selection.clone()),
+            _ => None,
+        };
+        sent.iter().filter_map(carried).collect()
+    }
+
+    /// A choice made here goes with the messages sent until the daemon takes one, and then what the thread holds is
+    /// what the row says and what a message runs on, as another interface may have chosen otherwise since.
+    #[test]
+    fn once_the_daemon_takes_a_choice_the_row_and_the_next_message_follow_what_it_holds() {
+        let full = Selection::default();
+        let (app, sent) = showing(80, 20, Thread { selection: Some(full.clone()), ..earlier() });
+        let supervised = Selection { mode: RuntimeMode::ApprovalRequired, ..Selection::default() };
+        choose(&app, mode_name(supervised.mode));
+        app.type_text("First");
+        app.press("enter");
+        settled(&app);
+        let Some(ClientMessage::Send { send_id, .. }) = sent.borrow().last().cloned() else { panic!("not sent") };
+        let (item, selection) = (ItemId(2), Some(supervised.clone()));
+        for taken in [
+            ThreadEvent::MessageWaiting { item, text: "First".to_owned(), send_id: Some(send_id), selection },
+            ThreadEvent::TurnStarted { message: item },
+            ThreadEvent::Selected { selection: supervised.clone() },
+            // Another interface's message, handed over since.
+            ThreadEvent::Selected { selection: full.clone() },
+        ] {
+            app.proxy().send(event(taken)).unwrap();
+        }
+        let row = runs_on(&settled(&app));
+        app.type_text("Second");
+        app.press("enter");
+        settled(&app);
+
+        assert!(row.contains(mode_name(full.mode)), "{row}");
+        let ran_on = carried(&sent.borrow()).pop().unwrap().unwrap_or(full);
+        assert!(row.contains(mode_name(ran_on.mode)), "the row says {row:?} and the message ran on {ran_on:?}");
     }
 
     /// A choice made before a new thread's first message shows in the row under the bar at once, with no question
@@ -257,18 +314,8 @@ mod tests {
             .unwrap();
         settled(&app);
 
-        app.press("ctrl+p");
-        let models = ModelList::Listed { models: vec![model("first"), model("second")] };
-        app.proxy().send(DaemonMessage::Models { agent: "test".to_owned(), models }).unwrap();
         let supervised = mode_name(RuntimeMode::ApprovalRequired);
-        for _ in 0..10 {
-            let frame = settled(&app);
-            if frame.lines().any(|line| line.contains("› ") && line.contains(supervised)) {
-                break;
-            }
-            app.press("up");
-        }
-        app.press("enter");
+        choose(&app, supervised);
         let row = runs_on(&settled(&app));
         app.type_text("Ask first");
         app.press("enter");
@@ -277,15 +324,8 @@ mod tests {
         settled(&app);
 
         assert!(row.contains(supervised), "{row}");
-        let carried: Vec<_> = sent
-            .borrow()
-            .iter()
-            .filter_map(|sent| match sent {
-                ClientMessage::Send { selection, .. } => Some(selection.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(carried, [Some(Selection { mode: RuntimeMode::ApprovalRequired, ..Selection::default() })]);
+        let supervised = Selection { mode: RuntimeMode::ApprovalRequired, ..Selection::default() };
+        assert_eq!(carried(&sent.borrow()), [Some(supervised)]);
     }
 
     /// A thread whose agent takes no choice yet says what its program reports it runs on, and no mode of Null Code's,
