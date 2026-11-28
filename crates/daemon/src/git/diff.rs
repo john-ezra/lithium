@@ -4,8 +4,6 @@
 //! It is read as where a folder stands is, running nothing the user or the repository set up, writing nothing, and
 //! reaching no remote, and besides:
 //!
-//! - No filter: each filter the settings name as the daemon lists them, before Git compares, is given no command and
-//!   is not required, so Git compares a file as it is on the disk.
 //! - No program turns a file into text, no program of the user's shows the diff, and no file orders it.
 //! - Every path is from the top of the repository, with the prefixes Git gives by default, and in the bytes Git has
 //!   for it, whatever the user's settings for diffs.
@@ -44,7 +42,7 @@ use super::{Git, PRINTED, Purpose, refused};
 use crate::child::group::Written;
 use nullcode_protocol::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::io::{self, Read};
@@ -372,7 +370,7 @@ impl<'a> Reader<'a> {
     async fn new(git: &'a Git, folder: &Path, deadline: Deadline) -> Result<Self, String> {
         let comparing = Comparing { deadline, within: None };
         let found = ["rev-parse", "--show-toplevel", "--absolute-git-dir"];
-        let found = git.output(folder, Purpose::Compare(comparing), PRINTED, &[], found).await?;
+        let found = git.output(folder, Purpose::Compare(comparing), PRINTED, found).await?;
         if found.status.code() != Some(0) || found.cut {
             return Err(refused(&said(&found), "Git finds no repository for the thread's folder"));
         }
@@ -432,20 +430,9 @@ impl<'a> Reader<'a> {
         Ok((commit, if started_at.is_some() { Since::Started(short) } else { Since::Now(short) }))
     }
 
-    /// What Git prints of what differs from `commit` in the files it tracks, as [`diff_args`] has it, with each filter
-    /// the settings name as it starts given no command.
+    /// What Git prints of what differs from `commit` in the files it tracks, as [`diff_args`] has it.
     async fn tracked(&self, commit: &str) -> Result<Written, String> {
-        let filters = self.filters().await?;
-        self.compared(commit, &filters).await
-    }
-
-    /// What Git prints of what differs from `commit` in the files it tracks, as [`diff_args`] has it, with each of
-    /// `filters` given no command.
-    async fn compared(&self, commit: &str, filters: &BTreeSet<Vec<u8>>) -> Result<Written, String> {
-        let unset = unset_filters(filters);
-        let settings: Vec<(&OsStr, &OsStr)> =
-            unset.iter().map(|(name, value)| (OsStr::from_bytes(name), OsStr::new(value))).collect();
-        let tracked = self.output(LONGEST, &settings, &diff_args(commit)).await?;
+        let tracked = self.read(&diff_args(commit), LONGEST).await?;
         if tracked.status.code() != Some(0) && !tracked.cut {
             let said = said(&tracked);
             // Git's words alone do not tell a missing object a clone was promised from one that is lost.
@@ -467,17 +454,6 @@ impl<'a> Reader<'a> {
         promised(own.as_deref(), counted.as_deref())
     }
 
-    /// The names of the filters the settings name.
-    async fn filters(&self) -> Result<BTreeSet<Vec<u8>>, String> {
-        let listing = ["config", "-z", "--name-only", "--get-regexp", r"^filter\."];
-        let listed = self.read(&listing, PRINTED).await?;
-        // Git says 1 where no setting is named so.
-        if !matches!(listed.status.code(), Some(0 | 1)) || listed.cut {
-            return Err(cannot(&said(&listed), "read the repository's settings"));
-        }
-        Ok(filter_names(&listed.stdout))
-    }
-
     /// The first [`MOST_UNTRACKED`] files Git does not track and does not ignore, the last the reader runs Git for.
     async fn untracked(self) -> Result<Listed, String> {
         let listing = ["ls-files", "-z", "--others", "--exclude-standard", "--full-name"];
@@ -493,16 +469,11 @@ impl<'a> Reader<'a> {
         Ok(Listed { top: self.top.held, paths, more })
     }
 
-    /// Runs `git` with `args` in the top, to read, keeping no more than `printed` of what it prints.
+    /// Runs `git` with `args` in the top, to read, keeping no more than `printed` of what it prints. It starts there,
+    /// rather than being told of it, as Git also looks at the folder it was started in; and at the top Git looks no
+    /// further, so never goes by its path.
     async fn read(&self, args: &[&str], printed: usize) -> Result<Written, String> {
-        self.output(printed, &[], args).await
-    }
-
-    /// Runs `git` with `args` in the top, given `settings`, keeping no more than `printed` of what it prints. It starts
-    /// there, rather than being told of it, as Git also looks at the folder it was started in; and at the top Git looks
-    /// no further, so never goes by its path.
-    async fn output(&self, printed: usize, settings: &[(&OsStr, &OsStr)], args: &[&str]) -> Result<Written, String> {
-        self.git.output(&self.top.path, Purpose::Compare(self.comparing), printed, settings, args).await
+        self.git.output(&self.top.path, Purpose::Compare(self.comparing), printed, args).await
     }
 }
 
@@ -592,28 +563,6 @@ fn diff_args(commit: &str) -> Vec<&str> {
         commit,
         "--",
     ]
-}
-
-/// The names of the filters whose settings `git config -z --name-only` listed as `listed`, which may hold any
-/// character.
-fn filter_names(listed: &[u8]) -> BTreeSet<Vec<u8>> {
-    listed
-        .split(|byte| *byte == 0)
-        .filter_map(|name| name.strip_prefix(b"filter."))
-        .filter_map(|rest| rest.iter().rposition(|byte| *byte == b'.').map(|dot| rest[..dot].to_vec()))
-        .collect()
-}
-
-/// The settings that take away the command of each of `filters`, and make none required, which Git would otherwise
-/// stop at for want of a command.
-fn unset_filters(filters: &BTreeSet<Vec<u8>>) -> Vec<(Vec<u8>, &'static str)> {
-    let mut unset = Vec::new();
-    for filter in filters {
-        for (key, value) in [("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")] {
-            unset.push(([b"filter.", &filter[..], b".", key.as_bytes()].concat(), value));
-        }
-    }
-    unset
 }
 
 /// One file in what Git printed, as it is read.
@@ -1522,25 +1471,5 @@ mod tests {
         assert_eq!(quoted(b"a/", b"plain name.txt"), b"a/plain name.txt");
         assert_eq!(quoted(b"a/", "caf\u{e9}".as_bytes()), "a/caf\u{e9}".as_bytes());
         assert_eq!(quoted(b"b/", b"we\"ird\tna\\me\x01\x7f"), b"\"b/we\\\"ird\\tna\\\\me\\001\\177\"");
-    }
-
-    /// Each filter the settings name loses its commands and is required no more, whatever its name holds.
-    #[test]
-    fn every_filter_named_is_given_no_command() {
-        let names = b"filter.lfs.clean\0filter.lfs.smudge\0filter.a.b=c.process\0filter.lfs.required\0";
-
-        let unset: Vec<(String, &str)> = unset_filters(&filter_names(names))
-            .into_iter()
-            .map(|(key, value)| (String::from_utf8(key).unwrap(), value))
-            .collect();
-
-        let expected: Vec<(String, &str)> = ["a.b=c", "lfs"]
-            .into_iter()
-            .flat_map(|name| {
-                [("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")]
-                    .map(|(key, value)| (format!("filter.{name}.{key}"), value))
-            })
-            .collect();
-        assert_eq!(unset, expected);
     }
 }

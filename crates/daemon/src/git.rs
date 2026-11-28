@@ -35,7 +35,7 @@
 //!   started that left the session, or one that outlived being killed. Of what it prints the daemon reads only so
 //!   much, as [`PRINTED`] says, and ends it past that; of what it says, it keeps the last [`SAID`].
 //! - Making a worktree is a checkout, which runs the hooks and filters the user or the repository set up for one, as
-//!   the user's own `git worktree add` does; only that does.
+//!   the user's own `git worktree add` does; a diff runs the filters too, as the user's own `git diff` does.
 //! - A start that does not finish takes away what it made, within [`UNDO_LIMIT`], and only that, as it knew it before
 //!   Git ran: the folder it made, known by its device and inode; Git's record of the worktree, found among the
 //!   repository's records by the folder it names; and the branch, which no branch had before, only while it points
@@ -669,8 +669,8 @@ impl Git {
         Ok(branch.to_owned())
     }
 
-    /// Runs `git` in `folder` for `purpose` with `args`, as [`output`](Self::output) does, given no settings of the
-    /// caller's own; and refuses it if it printed more than `printed` bytes.
+    /// Runs `git` in `folder` for `purpose` with `args`, as [`output`](Self::output) does, and refuses it if it printed
+    /// more than `printed` bytes.
     async fn run(
         &self,
         folder: &Path,
@@ -678,7 +678,7 @@ impl Git {
         printed: usize,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     ) -> Result<Ran, String> {
-        let written = self.output(folder, purpose, printed, &[], args).await?;
+        let written = self.output(folder, purpose, printed, args).await?;
         if written.cut {
             return Err("Git printed more than the daemon reads of it, so the daemon ended it".to_owned());
         }
@@ -686,16 +686,14 @@ impl Git {
         Ok(Ran { code: written.status.code(), stdout: text(written.stdout), stderr: text(written.stderr) })
     }
 
-    /// Runs `git` in `folder` for `purpose` with `args`, given `settings` as [`command_given`](Self::command_given)
-    /// gives them, in a session of its own, to its end and the end of its session, with what it wrote by then, of which
-    /// it reads no more than `printed` bytes of what it prints, ending it past that, and the last [`SAID`] of what it
-    /// says. The error says, for the user, why it could not run, or why it was ended at its deadline.
+    /// Runs `git` in `folder` for `purpose` with `args`, as [`command`](Self::command) has it, in a session of its own,
+    /// to its end and the end of its session, with what it wrote by then, of which it reads no more than `printed`
+    /// bytes of what it prints, ending it past that, and the last [`SAID`] of what it says. The error says, for the user, why it could not run, or why it was ended at its deadline.
     async fn output(
         &self,
         folder: &Path,
         purpose: Purpose,
         printed: usize,
-        settings: &[(&OsStr, &OsStr)],
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     ) -> Result<Written, String> {
         let groups = if matches!(purpose, Purpose::Undo(_)) { &self.undoing } else { &self.groups };
@@ -738,7 +736,7 @@ impl Git {
                 _ => overran(),
             });
         }
-        let mut command = self.command_given(folder, purpose, settings, args);
+        let mut command = self.command(folder, purpose, args);
         let git = groups.start_session(NAMED, &mut command).map_err(cannot)?;
         let ended = AtomicBool::new(false);
         let limit = async {
@@ -754,20 +752,8 @@ impl Git {
 
     /// `git`, to run in `folder` for `purpose` with `args`, in the daemon's environment but for the variables that
     /// name a repository, say how to read a pathspec, turn on a trace, or name a program to ask with, and as this
-    /// module says Git may run for Null Code; given `settings` of the caller's own besides, each a name and a value,
-    /// which outrank every other of the same name but the daemon's own, and leave all others as they are, the user's
-    /// given in the environment among them. Each is given on the command line, which Git reads after every other way
-    /// it takes settings, with its value in the environment, so that its name may hold `=`, as a filter's may. The
-    /// values are so in the environment of every program Git starts, as a hook or a filter, which may read them, so
-    /// nothing secret is given through it. A caller that set `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS` itself would
-    /// drop the user's settings given there, and be outranked by those it did not drop.
-    fn command_given(
-        &self,
-        folder: &Path,
-        purpose: Purpose,
-        settings: &[(&OsStr, &OsStr)],
-        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
-    ) -> Command {
+    /// module says Git may run for Null Code.
+    fn command(&self, folder: &Path, purpose: Purpose, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Command {
         let reads = matches!(purpose, Purpose::Read | Purpose::Find(_) | Purpose::Compare(_));
         let mut command = Command::new("git");
         if let Some(environment) = &self.environment {
@@ -788,12 +774,6 @@ impl Git {
         }
         if reads {
             command.arg("--no-pager");
-        }
-        for (number, (name, value)) in settings.iter().enumerate() {
-            let variable = format!("NULLCODE_GIT_SETTING_{number}");
-            let mut given = OsString::from("--config-env=");
-            given.extend([name, OsStr::new("="), OsStr::new(&variable)]);
-            command.arg(given).env(variable, value);
         }
         for setting in SETTINGS {
             command.arg("-c").arg(setting);
@@ -1222,8 +1202,7 @@ mod tests {
         let directory = TestDirectory::new();
         let repository = origin(&directory.0, "project");
         let settings = own_settings(&directory.0, "");
-        let daemons =
-            Git::with_settings(&settings).command_given(&repository, Purpose::Read, &[], std::iter::empty::<&str>());
+        let daemons = Git::with_settings(&settings).command(&repository, Purpose::Read, std::iter::empty::<&str>());
         let mut own = Command::new("git");
         own.current_dir(&repository).envs(isolated());
 
@@ -1564,32 +1543,6 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&asked).ok(), None, "the remote was asked");
         assert_eq!(std::fs::read_to_string(&ran).ok(), None, "a hook ran");
-    }
-
-    /// A caller's own settings outrank the user's of the same name given in the environment, in either way Git reads
-    /// them, and drop none of his others, though a name holds `=`, as a filter's may.
-    #[tokio::test]
-    async fn a_callers_own_settings_outrank_the_users_given_in_the_environment_and_drop_none_of_his_others() {
-        let directory = TestDirectory::new();
-        let repository = origin(&directory.0, "project");
-        let given = [
-            ("GIT_CONFIG_COUNT", "1"),
-            ("GIT_CONFIG_KEY_0", "user.counted"),
-            ("GIT_CONFIG_VALUE_0", "kept"),
-            ("GIT_CONFIG_PARAMETERS", "'filter.a=b.clean'='theirs' 'user.listed'='kept'"),
-        ];
-        let given: Vec<(&str, &OsStr)> = given.iter().map(|(name, value)| (*name, OsStr::new(value))).collect();
-        let git_runs = Git::with_settings("/dev/null").given(&given);
-        let own = [(OsStr::new("filter.a=b.clean"), OsStr::new("ours"))];
-
-        let mut values = Vec::new();
-        for name in ["filter.a=b.clean", "user.counted", "user.listed"] {
-            let mut command = git_runs.command_given(&repository, Purpose::Read, &own, ["config", "--get", name]);
-            let read = command.output().await.unwrap();
-            values.push(String::from_utf8(read.stdout).unwrap());
-        }
-
-        assert_eq!(values, ["ours\n", "kept\n", "kept\n"]);
     }
 
     /// The daemon's own pathspecs are read as it writes them, however the daemon's environment says to read the
