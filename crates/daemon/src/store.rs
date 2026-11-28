@@ -64,6 +64,7 @@ struct Inner {
     machines: PathBuf,
     projects: PathBuf,
     remembered: PathBuf,
+    linear: PathBuf,
     defaults: PathBuf,
     schedules: PathBuf,
     content: Content,
@@ -252,6 +253,7 @@ impl Store {
         let machines = private_directory(directory, "machines")?;
         let projects = directory.join("projects.json");
         let (last_thread, remembered) = (directory.join("last-thread"), directory.join("remembered"));
+        let linear = directory.join("linear.json");
         let defaults = directory.join("defaults.json");
         let schedules = directory.join("schedules.json");
         // What a daemon that died as it wrote any of them left.
@@ -259,6 +261,7 @@ impl Store {
         let _ = std::fs::remove_file(incoming(&schedules));
         let _ = std::fs::remove_file(incoming(&last_thread));
         let _ = std::fs::remove_file(incoming(&remembered));
+        let _ = std::fs::remove_file(incoming(&linear));
         let _ = std::fs::remove_file(incoming(&defaults));
         let written = read_last_thread(&last_thread)?;
         let highest = thread_ids(&threads)?.into_iter().rev().find(|id| id.0 <= MAX_ID).map_or(0, |id| id.0);
@@ -270,6 +273,7 @@ impl Store {
             machines,
             projects,
             remembered,
+            linear,
             defaults,
             schedules,
             content,
@@ -334,6 +338,11 @@ impl Store {
     /// Where the daemon keeps what it remembers of the user's choices for new threads.
     pub(crate) fn remembered(&self) -> &Path {
         &self.0.remembered
+    }
+
+    /// Where the daemon keeps the user's key for Linear, and the teams each project's issues come from.
+    pub(crate) fn linear(&self) -> &Path {
+        &self.0.linear
     }
 
     /// Where the daemon keeps the permission mode new threads start in.
@@ -491,9 +500,7 @@ impl Store {
         if id.0 > MAX_ID {
             return Err(refuse(format!("its id is above the largest a thread may have, {MAX_ID}")));
         }
-        let Replayed { thread, kept, origin, handed, whole } = replay(id, &contents).map_err(refuse)?;
-        let ids = thread.items.iter().map(|item| item.id).chain(thread.waiting.iter().map(|message| message.id));
-        let next_item = ids.map(|id| id.0 + 1).max().unwrap_or(0);
+        let Replayed { thread, next_item, kept, origin, handed, whole } = replay(id, &contents).map_err(refuse)?;
         let (length, whole) = (contents.len() as u64, whole as u64);
         let file = ThreadFile { path, target: Arc::new(OnDisk), length, whole };
         Ok(LoadedThread { thread, next_item, kept, origin, handed, file })
@@ -678,6 +685,9 @@ pub fn read_thread(id: ThreadId, contents: &[u8]) -> Result<Thread, String> {
 /// What a thread file holds.
 struct Replayed {
     thread: Thread,
+    /// One more than the largest id any item the file holds a change of was given, rewound since or not, so that no
+    /// id is given again.
+    next_item: u64,
     kept: Option<String>,
     origin: Origin,
     handed: Option<ItemId>,
@@ -714,7 +724,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
     let project = origin.project.unwrap_or_default();
     let mut thread =
         Thread { started_by, worktree, delegated_from, project, ..Thread::new(id, header.agent, header.folder) };
-    let (mut kept, mut handed, mut visited) = (None, None, header.visits);
+    let (mut kept, mut handed, mut visited, mut next_item) = (None, None, header.visits, 0);
     for (number, line) in (2..).zip(lines) {
         let change: Change = decode(line).map_err(|error| format!("line {number} is {error}"))?;
         match change {
@@ -731,6 +741,17 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
                     item.0
                 ));
             }
+            Change::Thread(
+                ref event @ (ThreadEvent::ItemStarted { item, .. }
+                | ThreadEvent::Asked { item, .. }
+                | ThreadEvent::Questioned { item, .. }
+                | ThreadEvent::Woke { item, .. }
+                | ThreadEvent::MessageWaiting { item, .. }
+                | ThreadEvent::WakeWaiting { item, .. }),
+            ) => {
+                next_item = next_item.max(item.0 + 1);
+                thread.apply(event);
+            }
             Change::Thread(event) => {
                 visited |= matches!(event, ThreadEvent::Seen { .. });
                 thread.apply(&event);
@@ -743,7 +764,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
         thread.seen = thread.ended;
     }
     let handed = handed.filter(|handed| thread.waiting.iter().any(|message| message.id == *handed));
-    Ok(Replayed { thread, kept, origin, handed, whole })
+    Ok(Replayed { thread, next_item, kept, origin, handed, whole })
 }
 
 /// The ids of the thread files in `threads`, in increasing order, each named as [`thread_id`] says.
@@ -844,6 +865,8 @@ pub(crate) mod tests {
             selection: None,
             tasks: Vec::new(),
             delegated_from: None,
+            turns: vec![ItemId(0)],
+            issues: Vec::new(),
             context: None,
             renamed: None,
             place: Default::default(),

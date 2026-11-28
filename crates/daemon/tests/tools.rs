@@ -9,8 +9,8 @@ mod repository;
 use client::{Client, HUNG, Run, SocketPath, temp_folder};
 use nullcode_protocol::tools::ToolsToken;
 use nullcode_protocol::{
-    Attachment, ClientMessage, Delivery, ItemKind, ModelList, RuntimeMode, Selection, SendId, TaskStatus, Thread,
-    ThreadId, encode,
+    Attachment, ClientMessage, DaemonMessage, Delivery, ItemKind, LinearAnswer, LinearAsk, ModelList, RuntimeMode,
+    Selection, SendId, TaskStatus, Thread, ThreadId, encode,
 };
 use nullcoded::{Agents, Antigravity, Bridge, Claude, Codex, REPLY, TestAgent};
 use repository::{folder_beside, git, repository, text};
@@ -603,6 +603,63 @@ async fn a_child_asked_for_in_a_broader_mode_than_its_parents_is_refused() {
     interrupt(&mut client, &mut thread).await;
 }
 
+/// A thread an agent launches on another agent answers the message it was launched with, as a run the agent can wait
+/// on, and its reply is what reading the thread gives.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_an_agent_launches_answers_its_message_and_is_waited_on_and_read() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let mut call = async |name: &str, arguments: Value| {
+        let answer = bridge.ask("tools/call", json!({"name": name, "arguments": arguments})).await;
+        assert_eq!(answer["result"]["isError"], false, "{answer}");
+        answer["result"]["structuredContent"].clone()
+    };
+
+    let model = json!({"instanceId": "test", "model": "test"});
+    let launched = call("thread_launch", json!({"modelSelection": model, "message": "Say hello."})).await;
+    let launched_id = launched["threadId"].clone();
+    let waited = call("thread_wait", json!({"threadId": launched_id, "runId": launched["runId"]})).await;
+    let read = call("thread_read", json!({"threadId": launched_id, "maxCharsPerItem": 20_000})).await;
+    interrupt(&mut client, &mut thread).await;
+
+    assert_ne!(launched_id, thread.id.0, "{launched}");
+    assert_eq!(waited["status"], "completed", "{waited}");
+    assert_eq!(waited["timedOut"], false, "{waited}");
+    let items = read["items"].as_array().unwrap();
+    let said: Vec<_> = items.iter().map(|item| (item["type"].as_str(), item["text"].as_str())).collect();
+    assert_eq!(said, [(Some("user_message"), Some("Say hello.")), (Some("assistant_message"), Some(REPLY))]);
+    assert_eq!(items[1]["runId"], launched["runId"], "{read}");
+}
+
+/// Messages an agent reorders in a thread's queue are given to its agent in their new order.
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_messages_an_agent_reorders_are_sent_in_their_new_order() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_some() && !thread.items.is_empty()).await;
+    for text in ["A", "B", "C"] {
+        send(&mut client, &thread, text).await;
+    }
+    client.follow_until(&mut thread, |thread| thread.waiting.len() == 3).await;
+    let queued: Vec<u64> = thread.waiting.iter().map(|message| message.id.0).collect();
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    for (moved, before) in [(queued[2], json!(queued[0])), (queued[0], Value::Null)] {
+        let arguments = json!({"action": "reorder", "queuedRunId": moved, "beforeRunId": before});
+        let answer = bridge.ask("tools/call", json!({"name": "queue", "arguments": arguments})).await;
+        assert_eq!(answer["result"]["isError"], false, "{answer}");
+    }
+    interrupt(&mut client, &mut thread).await;
+    client.follow_until(&mut thread, |thread| thread.waiting.is_empty() && thread.running_turn.is_none()).await;
+
+    let sent = thread.items.iter().filter(|item| item.kind == ItemKind::UserMessage).map(|item| item.text.as_str());
+    assert_eq!(sent.collect::<Vec<_>>(), [HOLD, "C", "B", "A"]);
+}
+
 /// A daemon stopped while a child runs comes back with the child's turn failed, as every such turn is, and so its
 /// task failed, with why, and the parent woken with that.
 #[test]
@@ -813,5 +870,213 @@ async fn a_worktree_git_refuses_fails_the_task_with_gits_reason() {
     assert_eq!(said["status"], "failed", "{answer}");
     assert!(said["summary"].as_str().unwrap().contains("not a git repository"), "{answer}");
     assert_eq!(Client::join(&path.0).await.list().await.len(), 1);
+    interrupt(&mut client, &mut thread).await;
+}
+
+/// The key the user gives for Linear in these tests, which only the stand-in for Linear is to see.
+const LINEAR_KEY: &str = "lin_api_stand-in-key-7Q";
+
+/// What the stand-in for Linear's API was asked: each request's `authorization` header and its GraphQL body.
+type Asked = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+
+/// Stands in for Linear's GraphQL API on the loopback address, answering each operation the daemon makes as Linear
+/// would for a workspace of two teams, OPS and ENG, each with an issue, and recording what it was asked.
+async fn linear_stand_in() -> (String, Asked) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/graphql", listener.local_addr().unwrap());
+    let asked: Asked = Arc::default();
+    let recording = asked.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else { return };
+            let recording = recording.clone();
+            tokio::spawn(async move {
+                let (reader, mut writer) = stream.into_split();
+                let mut reader = BufReader::new(reader);
+                let (mut length, mut authorization) = (0, String::new());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap() == 0 {
+                        return;
+                    }
+                    let line = line.trim_end();
+                    if line.is_empty() {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap_or((line, ""));
+                    match name.to_ascii_lowercase().as_str() {
+                        "content-length" => length = value.trim().parse().unwrap(),
+                        "authorization" => authorization = value.trim().to_owned(),
+                        _ => {}
+                    }
+                }
+                let mut body = vec![0; length];
+                tokio::io::AsyncReadExt::read_exact(&mut reader, &mut body).await.unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                let answer = linear_answer(&body);
+                recording.lock().unwrap().push((authorization, body));
+                let answer = answer.to_string();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    answer.len()
+                );
+                writer.write_all(head.as_bytes()).await.unwrap();
+                writer.write_all(answer.as_bytes()).await.unwrap();
+            });
+        }
+    });
+    (url, asked)
+}
+
+/// An issue of the stand-in's, in the team `team`, as Linear's fields for it read.
+fn linear_issue(team: &str, number: u64, updated: &str) -> Value {
+    let identifier = format!("{team}-{number}");
+    json!({
+        "id": format!("issue-{}", identifier.to_lowercase()), "identifier": identifier, "number": number,
+        "title": format!("Issue {identifier}"), "url": format!("https://linear.app/stand-in/issue/{identifier}/slug"),
+        "createdAt": "2026-11-01T00:00:00.000Z", "updatedAt": updated, "completedAt": null, "canceledAt": null,
+        "state": {"id": "state-todo", "name": "Todo", "type": "unstarted", "position": 1},
+        "team": {"key": team}, "creator": {"id": "user-1", "name": "Ada", "displayName": "ada"}, "botActor": null,
+        "assignee": null, "labels": {"nodes": []},
+    })
+}
+
+fn linear_answer(body: &Value) -> Value {
+    let query = body["query"].as_str().unwrap();
+    let operation = query.split(['(', ' ', '{']).nth(1).unwrap();
+    let variables = &body["variables"];
+    let data = match operation {
+        "Viewer" => json!({
+            "viewer": {"id": "user-1", "name": "Ada", "displayName": "ada", "email": "ada@example.invalid"},
+            "organization": {"urlKey": "stand-in"},
+            "teams": {"nodes": [{"id": "team-ops", "key": "OPS", "name": "Operations"},
+                {"id": "team-eng", "key": "ENG", "name": "Engineering"}]},
+        }),
+        "Issues" => {
+            let issue = match variables["filter"]["team"]["key"]["eq"].as_str().unwrap() {
+                "OPS" => linear_issue("OPS", 1, "2026-11-02T00:00:00.000Z"),
+                team => linear_issue(team, 7, "2026-11-03T00:00:00.000Z"),
+            };
+            json!({"issues": {"nodes": [issue], "pageInfo": {"hasNextPage": false, "endCursor": null}}})
+        }
+        "Issue" => {
+            let identifier = variables["id"].as_str().unwrap();
+            let (team, number) = identifier.split_once('-').unwrap();
+            let mut issue = linear_issue(team, number.parse().unwrap(), "2026-11-03T00:00:00.000Z");
+            issue["description"] = json!("What is wrong.");
+            issue["team"]["states"] = json!({"nodes": [
+                {"id": "state-done", "name": "Done", "type": "completed", "position": 0},
+                {"id": "state-todo", "name": "Todo", "type": "unstarted", "position": 1},
+            ]});
+            issue["comments"] = json!({"nodes": [{"id": "comment-1", "body": "Seen it.", "createdAt": "2026-11-02T00:00:00.000Z",
+                "user": {"id": "user-1", "name": "Ada", "displayName": "ada"}, "botActor": null}],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}});
+            issue["attachments"] = json!({"nodes": []});
+            json!({"issue": issue})
+        }
+        "Team" => json!({
+            "teams": {"nodes": [{"id": format!("team-{}", variables["key"].as_str().unwrap().to_lowercase()),
+                "key": variables["key"], "name": "A team", "states": {"nodes": []},
+                "labels": {"nodes": [{"id": "label-bug", "name": "Bug"}]}, "members": {"nodes": []}}]},
+            "issueLabels": {"nodes": []},
+        }),
+        "IssueCreate" => json!({"issueCreate": {"success": true,
+            "issue": {"identifier": "OPS-2", "url": "https://linear.app/stand-in/issue/OPS-2/found"}}}),
+        "CommentCreate" => json!({"commentCreate": {"success": true}}),
+        other => panic!("the stand-in for Linear was asked {other}"),
+    };
+    json!({"data": data})
+}
+
+/// What the daemon answers a client's ask of Linear with, the client's other messages passed over.
+async fn linear_ask(client: &mut Client, request: u64, ask: LinearAsk) -> (LinearAnswer, String) {
+    client.send(ClientMessage::Linear { request, ask }).await;
+    loop {
+        let line = client.line().await.expect("the daemon closed the connection");
+        if let DaemonMessage::Linear { request: answered, answer } = nullcode_protocol::decode(&line).unwrap()
+            && answered == request
+        {
+            return (answer, line);
+        }
+    }
+}
+
+/// Calls the tool `name` with `arguments`, in a session already open, and gives what it said, failing the test if it
+/// failed.
+async fn issue_tool(bridge: &mut Bridged, name: &str, arguments: Value) -> Value {
+    let answer = bridge.ask("tools/call", json!({"name": name, "arguments": arguments})).await;
+    assert_eq!(answer["result"]["isError"], false, "{name}: {answer}");
+    answer["result"]["structuredContent"].clone()
+}
+
+/// The user gives the daemon a key for Linear and binds the thread's project to two teams; an agent then lists the
+/// issues of both, reads one, files one in the first team, comments on one in the team its key names, and links it to
+/// its thread, each reaching Linear with the user's key, which the user's client is never sent and only the user can
+/// read where it is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_lists_reads_files_and_comments_on_its_projects_linear_issues_with_the_users_key() {
+    let (url, asked) = linear_stand_in().await;
+    let path = SocketPath::new();
+    let (agents, _claude) = agents(&path, Duration::from_millis(5));
+    client::start_daemon(&path, agents.reaching_linear_at(url));
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    // The asks below pass over the thread's events, and the tools that write need its turn running.
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+
+    let (connected, line) = linear_ask(&mut client, 1, LinearAsk::Connect { key: LINEAR_KEY.to_owned() }).await;
+    let LinearAnswer::Status { status } = connected else { panic!("not connected: {connected:?}") };
+    assert_eq!((status.account.as_deref(), status.teams.len()), (Some("ada"), 2), "{status:?}");
+    assert!(!line.contains(LINEAR_KEY), "the client was sent the key: {line}");
+    let teams = vec!["ops".to_owned(), "ENG".to_owned()];
+    let (bound, line) = linear_ask(&mut client, 2, LinearAsk::Bind { project: thread.project, teams }).await;
+    let LinearAnswer::Status { status } = bound else { panic!("not bound: {bound:?}") };
+    assert_eq!(status.bindings[0].teams, ["OPS", "ENG"], "{status:?}");
+    assert!(!line.contains(LINEAR_KEY), "the client was sent the key: {line}");
+    let kept = path.state().join("linear.json");
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&kept).unwrap().permissions()) & 0o777,
+        0o600
+    );
+
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let listed = issue_tool(&mut bridge, "list_issues", json!({})).await;
+    let read = issue_tool(&mut bridge, "read_issue", json!({"key": "ENG-7"})).await;
+    let created = issue_tool(&mut bridge, "create_issue", json!({"title": "Found", "labels": ["bug"]})).await;
+    let commented = issue_tool(&mut bridge, "comment_on_issue", json!({"key": "ENG-7", "body": "On it."})).await;
+    let linked = issue_tool(&mut bridge, "link_issue", json!({"url": "https://linear.app/stand-in/issue/ENG-7"})).await;
+    let on_thread = issue_tool(&mut bridge, "list_thread_issues", json!({})).await;
+
+    let keys: Vec<_> =
+        listed["issues"].as_array().unwrap().iter().map(|issue| (&issue["key"], &issue["scope"])).collect();
+    assert_eq!(keys, [(&json!("ENG-7"), &json!("ENG")), (&json!("OPS-1"), &json!("OPS"))], "{listed}");
+    assert_eq!(listed["issues"][0]["projectId"], thread.project.0, "{listed}");
+    assert_eq!(
+        (&read["displayKey"], &read["writable"], &read["body"]),
+        (&json!("ENG-7"), &json!(true), &json!("What is wrong."))
+    );
+    assert_eq!(
+        read["states"],
+        json!([{"category": "open", "name": "Todo"}, {"category": "closed", "name": "Done", "closeReason": "completed"}])
+    );
+    assert_eq!(read["comments"][0]["author"], "ada", "{read}");
+    assert_eq!((&created["key"], &created["scope"]), (&json!("OPS-2"), &json!("OPS")), "{created}");
+    assert_eq!((&commented["key"], &commented["scope"]), (&json!("ENG-7"), &json!("ENG")), "{commented}");
+    assert_eq!(linked["alreadyLinked"], false, "{linked}");
+    assert_eq!(on_thread["issues"][0]["displayKey"], "ENG-7", "{on_thread}");
+    assert_eq!(on_thread["issues"][0]["source"], "agent", "{on_thread}");
+    let asked = asked.lock().unwrap().clone();
+    assert!(asked.iter().all(|(authorization, _)| authorization == LINEAR_KEY), "{asked:?}");
+    let input = |operation: &str| {
+        let found = asked.iter().find(|(_, body)| body["query"].as_str().unwrap().contains(operation));
+        found.map(|(_, body)| body["variables"]["input"].clone()).unwrap_or_else(|| panic!("never asked {operation}"))
+    };
+    let create = input("issueCreate(");
+    assert_eq!(
+        (&create["teamId"], &create["labelIds"], &create["title"]),
+        (&json!("team-ops"), &json!(["label-bug"]), &json!("Found"))
+    );
+    assert_eq!(input("commentCreate("), json!({"issueId": "issue-eng-7", "body": "On it."}));
+    client.follow_until(&mut thread, |thread| !thread.issues.is_empty()).await;
     interrupt(&mut client, &mut thread).await;
 }

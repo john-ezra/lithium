@@ -4,7 +4,7 @@
 
 use super::{Schedules, time};
 use crate::child;
-use crate::daemon::{Daemon, no_such_thread};
+use crate::daemon::{Daemon, Launch, Unlaunched, no_such_thread};
 use crate::projects::no_such_project;
 use crate::thread::{Sent, Thread};
 use nullcode_protocol::{
@@ -141,19 +141,32 @@ pub(crate) async fn run(daemon: &Arc<Daemon>, task: ScheduledTask, trigger: Trig
 /// thread, started on the task's agent and selection, in its project's folder, or in a new worktree of it. Returns
 /// the thread; the error says, for the user, why the prompt was not sent.
 async fn dispatch(daemon: &Daemon, task: &ScheduledTask, sent: SendId) -> Result<ThreadId, String> {
-    let message =
-        |selection| Sent { text: task.prompt.clone(), send_id: sent, selection, steer: None, attachments: Vec::new() };
     if let Some(id) = task.thread {
         let thread = daemon.thread(id).ok_or_else(|| no_such_thread(id))?;
-        thread.send(message(None))?;
+        thread.send(Sent {
+            text: task.prompt.clone(),
+            send_id: sent,
+            selection: None,
+            steer: None,
+            attachments: Vec::new(),
+        })?;
         return Ok(id);
     }
     let project = daemon.project(task.project).ok_or_else(|| no_such_project(task.project))?;
     let start = SendId::new().map_err(|error| format!("the daemon cannot name the run's thread: {error}"))?;
     let worktree = task.worktree.then(NewWorktree::default);
-    let thread = daemon.start(start, Some(&task.agent), &project.folder, worktree.as_ref()).await?;
-    thread.send(message(task.selection.clone()))?;
-    Ok(thread.id())
+    let launch = Launch {
+        start,
+        agent: &task.agent,
+        folder: &project.folder,
+        worktree: worktree.as_ref(),
+        message: Some((task.prompt.clone(), sent)),
+        selection: task.selection.clone(),
+    };
+    match daemon.launch(launch).await {
+        Ok(thread) => Ok(thread.id()),
+        Err(Unlaunched::Unstarted(why) | Unlaunched::Unkept(_, why)) => Err(why),
+    }
 }
 
 /// Whether the message the last run of `task` sent still waits in the thread `task` is bound to.

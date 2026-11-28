@@ -416,19 +416,38 @@ impl List {
         }
     }
 
-    /// Takes `thread`'s summary in place of any the list holds. A thread chosen that this takes out of the rows, as
-    /// one archived or settled, leaves the row after it chosen, or else the one before.
+    /// Takes `thread`'s summary in place of any the list holds. A thread chosen that this settles or archives leaves
+    /// chosen the next thread after it that is not settled, or else the first from the top, as T3 Code goes on to it;
+    /// where there is none, the nearest thread's row, or else the row of the settled threads that now holds it, or
+    /// else its project's. Any other row chosen that this takes out of the rows leaves the row after it chosen, or
+    /// else the one before.
     pub fn update(&mut self, thread: ThreadSummary) {
         let before = self.order();
+        let held = self.threads.get(&thread.id).map(|held| held.place);
+        let (id, project, place) = (thread.id, thread.project, thread.place);
         self.threads.insert(thread.id, thread);
         let Some(cursor) = self.cursor else { return };
         let after = self.order();
-        if after.contains(&cursor) {
+        let parked = cursor == Spot::Thread(id)
+            && held.is_some_and(|held| {
+                (held.settled.is_none() && place.settled.is_some())
+                    || (held.archived.is_none() && place.archived.is_some())
+            });
+        if !parked && after.contains(&cursor) {
             return;
         }
         let Some(at) = before.iter().position(|row| *row == cursor) else { return };
-        let mut near = before[at + 1..].iter().chain(before[..at].iter().rev());
-        self.cursor = near.find(|row| after.contains(row)).copied();
+        let shown = |row: &&Spot| **row != cursor && after.contains(row);
+        let onward = || before[at + 1..].iter().chain(&before[..at]).filter(shown);
+        let near = || before[at + 1..].iter().chain(before[..at].iter().rev()).filter(shown);
+        if !parked {
+            self.cursor = near().next().copied();
+            return;
+        }
+        let active = |row: &&Spot| matches!(row, Spot::Thread(other) if self.threads[other].place.settled.is_none());
+        let nearest = || near().find(|row| matches!(row, Spot::Thread(_)));
+        let holding = [Spot::Settled(project), Spot::Project(project)].into_iter().find(|row| after.contains(row));
+        self.cursor = onward().find(active).or_else(nearest).copied().or(holding);
     }
 
     /// Takes `project` in place of any the list holds of the same id.
@@ -1176,7 +1195,11 @@ impl List {
                     };
                     let shows_running = !running.is_empty() && shows(&running);
                     let kept = match thread.place.archived {
-                        Some(at) => format!("archived {} ago", duration((self.now)().saturating_sub(at / 1000))),
+                        Some(at) => match (self.now)().saturating_sub(at / 1000) {
+                            // As T3 Code says it of a time less than a minute ago.
+                            seconds if seconds < 60 => "archived just now".to_owned(),
+                            seconds => format!("archived {} ago", duration(seconds)),
+                        },
                         None if thread.place.pinned.is_some() => "pinned".to_owned(),
                         None => String::new(),
                     };

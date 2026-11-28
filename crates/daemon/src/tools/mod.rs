@@ -15,14 +15,19 @@
 //! answered. A tool that only reads is answered whether or not a turn runs. Nothing
 //! here knows which provider's program calls.
 
+mod arguments;
 mod bridge;
 mod capabilities;
 mod delegate;
+mod issues;
+mod launch;
 mod links;
 mod mcp;
 mod pull_requests;
+mod queue;
 mod schedule;
 mod send;
+mod threads;
 mod watching;
 
 pub use bridge::bridge;
@@ -30,8 +35,11 @@ pub(crate) use mcp::serves;
 
 use crate::connection::{Lines, Writer};
 use crate::daemon::Daemon;
-use nullcode_protocol::ThreadId;
+use crate::delegation::{self, mode_name};
+use crate::thread::Thread;
+use mcp::{Failure, NOT_ACTIVE};
 use nullcode_protocol::tools::{TOOLS_VERSION, ToolsAnswer, ToolsHello, ToolsToken};
+use nullcode_protocol::{Selection, SendId, ThreadId};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -41,13 +49,38 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::task::JoinSet;
 
-/// The tokens the daemon has issued that are still live, each by its hash, with the thread it was issued for.
+/// The tokens the daemon has issued that are still live, each by its hash, with the thread it was issued for; and the
+/// launches calls have named by a key.
 #[derive(Clone, Default)]
-pub struct Tools(Arc<Mutex<HashMap<[u8; 32], ThreadId>>>);
+pub struct Tools {
+    grants: Arc<Mutex<HashMap<[u8; 32], ThreadId>>>,
+    launches: Arc<Mutex<HashMap<(ThreadId, String), Launch>>>,
+}
+
+/// What a thread's start, and its first message, if it has one, were sent by.
+#[derive(Clone, Copy)]
+struct Launch {
+    start: SendId,
+    message: SendId,
+}
 
 impl Tools {
     fn grants(&self) -> MutexGuard<'_, HashMap<[u8; 32], ThreadId>> {
-        self.0.lock().expect("the tools' grants are consistent")
+        self.grants.lock().expect("the tools' grants are consistent")
+    }
+
+    /// What the launch the thread `caller` named `key` is sent by: what it was sent by before, should the call have
+    /// been made already while the daemon runs, so that the call made again finds the thread it started.
+    fn launch(&self, caller: ThreadId, key: Option<String>) -> io::Result<Launch> {
+        let new = || Ok(Launch { start: SendId::new()?, message: SendId::new()? });
+        let Some(key) = key else { return new() };
+        let mut launches = self.launches.lock().expect("the tools' launches are consistent");
+        if let Some(launch) = launches.get(&(caller, key.clone())) {
+            return Ok(*launch);
+        }
+        let launch = new()?;
+        launches.insert((caller, key), launch);
+        Ok(launch)
     }
 
     /// A new token for the program of `thread` about to start, live for as long as the [`Issued`] is held.
@@ -178,4 +211,40 @@ where
 struct Caller {
     daemon: Arc<Daemon>,
     thread: ThreadId,
+}
+
+impl Caller {
+    /// What the calling thread runs on, which bounds what its calls may start or act on.
+    fn held(&self) -> Result<Selection, Failure> {
+        let gone = || Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() };
+        Ok(self.daemon.thread(self.thread).ok_or_else(gone)?.selection().unwrap_or_default())
+    }
+
+    /// The thread `id`, or a failure saying the daemon has none.
+    fn thread(&self, id: ThreadId) -> Result<Arc<Thread>, Failure> {
+        let not_found = || Failure { code: "thread_not_found", message: format!("Null Code has no thread {}.", id.0) };
+        self.daemon.thread(id).ok_or_else(not_found)
+    }
+
+    /// The thread `id`, for the call to act on: refused, as T3 Code refuses it, where it is another thread that runs in
+    /// a broader mode than the calling thread's.
+    fn acting_on(&self, id: ThreadId) -> Result<Arc<Thread>, Failure> {
+        let thread = self.thread(id)?;
+        let held = self.held()?;
+        if id != self.thread
+            && let Some(target) = thread.selection()
+            && let Err(refusal) = delegation::within(&held, target.mode, target.plan)
+        {
+            let message = format!(
+                "Thread {} runs in {}{}, broader than this thread's {}{}. The user can act on it directly.",
+                id.0,
+                mode_name(target.mode),
+                if target.plan { " with plan" } else { "" },
+                mode_name(held.mode),
+                if held.plan { " with plan" } else { "" },
+            );
+            return Err(Failure { code: refusal.code, message });
+        }
+        Ok(thread)
+    }
 }

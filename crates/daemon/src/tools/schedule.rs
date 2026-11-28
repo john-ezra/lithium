@@ -2,8 +2,8 @@
 //! changes, reads, deletes, and runs the daemon's scheduled tasks, as T3 Code's tools of those names do.
 
 use super::Caller;
-use super::delegate::{invalid, text};
-use super::mcp::{Calling, Failure, NOT_ACTIVE, Tool};
+use super::arguments::{invalid, text};
+use super::mcp::{Access, Calling, Failure, NOT_ACTIVE, Tool};
 use crate::delegation::within;
 use crate::schedules::{self, Asked, Trigger, time};
 use crate::thread::Thread;
@@ -62,7 +62,7 @@ pub(super) const SCHEDULE: Tool = Tool {
             "additionalProperties": false,
         })
     },
-    read_only: false,
+    access: Access::Acts,
     open_world: false,
     call: schedule,
 };
@@ -83,7 +83,7 @@ pub(super) const LIST: Tool = Tool {
             "additionalProperties": false,
         })
     },
-    read_only: true,
+    access: Access::Reads,
     open_world: false,
     call: list,
 };
@@ -101,7 +101,7 @@ pub(super) const DELETE: Tool = Tool {
             "additionalProperties": false,
         })
     },
-    read_only: false,
+    access: Access::Acts,
     open_world: false,
     call: delete,
 };
@@ -119,7 +119,7 @@ pub(super) const RUN_NOW: Tool = Tool {
             "additionalProperties": false,
         })
     },
-    read_only: false,
+    access: Access::Acts,
     open_world: false,
     call: run_now,
 };
