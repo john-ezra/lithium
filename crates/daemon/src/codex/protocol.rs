@@ -370,11 +370,12 @@ pub struct TurnStartParams {
     pub collaboration_mode: Option<CollaborationMode>,
 }
 
-/// Definition `v2/UserInput`, of which Null Code sends text alone.
+/// Definition `v2/UserInput`, of which Null Code sends text, and images by the URL of their data.
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum UserInput {
     Text { text: String },
+    Image { url: String },
 }
 
 /// Definition `v2/TurnSteerParams`: input for the turn that runs, which Codex refuses if `expected_turn_id` is not
@@ -1046,6 +1047,10 @@ pub enum ThreadItem {
         id: String,
         server: String,
         tool: String,
+        /// Read as a value, since an item is read by way of its kind's tag, which a raw value cannot be; its object's
+        /// fields come in the order of their names.
+        #[serde(default)]
+        arguments: Option<serde_json::Value>,
         status: ToolStatus,
         #[serde(default)]
         result: Option<McpResult>,
@@ -1481,7 +1486,10 @@ mod tests {
                 effort,
                 service_tier: matches!(mode, ModeKind::Plan).then(|| "fast".to_owned()),
                 thread_id: thread(),
-                input: vec![UserInput::Text { text: "Hello".to_owned() }],
+                input: vec![
+                    UserInput::Text { text: "Hello".to_owned() },
+                    UserInput::Image { url: "data:image/png;base64,iVBORw0KGgo=".to_owned() },
+                ],
                 model: Some("gpt-6.2-sol".to_owned()),
                 approval_policy,
                 approvals_reviewer,
@@ -1805,6 +1813,7 @@ mod tests {
                 id: "item".to_owned(),
                 server: "docs".to_owned(),
                 tool: "search".to_owned(),
+                arguments: Some(json!({"q": "rust"})),
                 status: *status,
                 result: Some(McpResult { content: vec![json!({"type": "text", "text": "Found"})] }),
                 error: Some(TurnError { message: "Failed".to_owned() }),

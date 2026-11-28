@@ -1,11 +1,13 @@
 mod actions;
 mod agents;
+mod attach;
 mod catch_up;
 mod changes;
 mod chooser;
 mod conversation;
 mod drafts;
 mod fit;
+mod input;
 mod limits;
 mod link;
 mod list;

@@ -14,6 +14,7 @@ pub(super) const TOOL: Tool = Tool {
                   task there on. Takes no arguments.",
     input: || json!({"type": "object", "properties": {}, "additionalProperties": false}),
     read_only: true,
+    open_world: false,
     call,
 };
 

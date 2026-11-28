@@ -1,11 +1,12 @@
 //! The interface every agent sits behind, the built-in test agent and each provider alike.
 
 use crate::account::Account;
+use crate::attachments::Attached;
 use crate::store::Store;
 use crate::thread::Record;
 use nullcode_protocol::{
-    Answer, Attachment, CommandList, ItemId, ItemKind, Limit, ModelList, Question, Reply, Selection, Settings, Takes,
-    ThreadEvent, ThreadId, WaitingMessage,
+    Answer, Attachment, CommandList, Input, ItemId, ItemKind, Limit, ModelList, Question, Reply, Selection, Settings,
+    Takes, ThreadEvent, ThreadId, WaitingMessage,
 };
 use std::any::Any;
 use std::future::Future;
@@ -155,6 +156,8 @@ pub struct Turn {
     opening: ItemId,
     /// What the message the turn answers was sent to run on, if it says.
     chose: Option<Selection>,
+    /// The files the user attached to the message the turn answers.
+    attached: Vec<Attached>,
     /// Whether the turn was set aside, as [`Self::woke_first`] says.
     set_aside: bool,
 }
@@ -201,6 +204,18 @@ pub(crate) enum Ending {
     Interrupted(String),
 }
 
+/// What a tool call was asked to do, as an agent gives it to [`Turn::give_input`], in the form T3 Code keeps for each
+/// kind of call, which [`Input`] describes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Given {
+    /// A command line, whole.
+    Command(String),
+    /// The paths of the files an edit changes.
+    Edit(Vec<String>),
+    /// Any other tool's input, as the JSON text its provider gave.
+    Tool(String),
+}
+
 /// An item the agent has started and not yet completed.
 #[must_use = "an item stays open until it is completed"]
 pub struct OpenItem(ItemId);
@@ -221,19 +236,19 @@ impl Turn {
         account: Account,
         opening: &Opening,
     ) -> Option<(Self, oneshot::Receiver<()>)> {
-        let chose = match opening {
-            Opening::Message(message) => message.selection.clone(),
-            Opening::Woke(_) => None,
+        let (chose, attached) = match opening {
+            Opening::Message(message) => (message.selection.clone(), attached(&store, &message.attachments)),
+            Opening::Woke(_) => (None, Vec::new()),
         };
         let (opening, from_user, interrupted) = record.begin_turn(opening)?;
-        Some((Self { record, store, account, from_user, opening, chose, set_aside: false }, interrupted))
+        Some((Self { record, store, account, from_user, opening, chose, attached, set_aside: false }, interrupted))
     }
 
     /// The turn a daemon that stopped left running in the thread, if there is one.
     pub(crate) fn left_running(record: Arc<Record>, store: Store, account: Account) -> Option<Self> {
         let opening = record.running_turn()?;
         let from_user = mpsc::unbounded_channel().1;
-        Some(Self { record, store, account, from_user, opening, chose: None, set_aside: false })
+        Some(Self { record, store, account, from_user, opening, chose: None, attached: Vec::new(), set_aside: false })
     }
 
     /// Records that the agent is about to give the message the turn answers to a program of its own, which it may do
@@ -286,10 +301,9 @@ impl Turn {
     /// after the user interrupted the turn is never answered, and ends at once.
     pub async fn ask(&mut self, text: &str, call: Option<&OpenItem>, input: Option<&str>, takes: Takes) -> OpenItem {
         let input = match input {
-            Some(input) => Some(self.kept("text/plain", input.as_bytes().to_vec()).await.unwrap_or_else(|error| {
-                let missing = format!("The daemon could not keep the input this would run with: {error}");
-                Attachment::Inline { media_type: "text/plain".to_owned(), text: missing }
-            })),
+            Some(input) => {
+                Some(self.kept_or_why("text/plain", input.to_owned(), "the input this would run with").await)
+            }
             None => None,
         };
         self.record.take_up();
@@ -313,10 +327,22 @@ impl Turn {
         self.record.steer(message)
     }
 
+    /// The files the user attached to a message, `attachments`, as the agent is handed them, as a message sent into
+    /// the turn with [`Self::steer`] carries them.
+    pub fn attached(&self, attachments: &[Attachment]) -> Vec<Attached> {
+        attached(&self.store, attachments)
+    }
+
     /// What the user chose for the agent to run on, for an agent that takes such a choice: what the message the turn
     /// answers was sent to run on, or else what the thread runs on.
     pub fn selection(&self) -> Selection {
         self.chose.clone().or_else(|| self.record.selection()).unwrap_or_default()
+    }
+
+    /// The files the user attached to the message the turn answers, in the order attached, as the daemon keeps them:
+    /// none for a turn the agent started by itself.
+    pub fn attachments(&self) -> &[Attached] {
+        &self.attached
     }
 
     /// The thread the turn is in.
@@ -348,6 +374,27 @@ impl Turn {
         let attachment = self.kept(media_type, content).await?;
         self.record.publish(ThreadEvent::AttachmentAdded { item: item.0, attachment });
         Ok(())
+    }
+
+    /// Says what the tool call `item` was asked to do, whole, in place of anything said of it before. Its command line
+    /// or input is kept as [`Self::attach`] keeps content, or else, if it cannot be, the call says why in its place.
+    pub async fn give_input(&mut self, item: &OpenItem, given: Given) {
+        const WHAT: &str = "the input this call was given";
+        let input = match given {
+            Given::Command(command) => Input::Command { command: self.kept_or_why("text/plain", command, WHAT).await },
+            Given::Edit(paths) => Input::Edit { paths },
+            Given::Tool(input) => Input::Tool { input: self.kept_or_why("application/json", input, WHAT).await },
+        };
+        self.record.publish(ThreadEvent::InputGiven { item: item.0, input });
+    }
+
+    /// `text`, whose media type is `media_type`, as the daemon keeps it, or else, in its place, why the daemon could
+    /// not keep `what` it is, which short text in the conversation cannot fail to be kept as.
+    async fn kept_or_why(&self, media_type: &str, text: String, what: &str) -> Attachment {
+        self.kept(media_type, text.into_bytes()).await.unwrap_or_else(|error| {
+            let missing = format!("The daemon could not keep {what}: {error}");
+            Attachment::Inline { media_type: "text/plain".to_owned(), text: missing }
+        })
     }
 
     /// `content`, whose media type is `media_type`, as the daemon keeps it, which [`Self::attach`] describes.
@@ -408,12 +455,17 @@ impl Turn {
     }
 }
 
+/// What each of `attachments` that is a file the user attached is handed to the agent as, with `store` keeping it.
+fn attached(store: &Store, attachments: &[Attachment]) -> Vec<Attached> {
+    attachments.iter().filter_map(|attachment| Attached::of(store, attachment)).collect()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::store::Origin;
     use crate::store::tests::TestDirectory;
-    use crate::thread::Thread;
+    use crate::thread::{Sent, Thread};
     use nullcode_protocol::SendId;
     use tokio::sync::broadcast;
     use tokio::time::{Duration, Instant};
@@ -440,7 +492,7 @@ pub(crate) mod tests {
         let sent = Instant::now();
         for batch in batches {
             for message in *batch {
-                thread.send((*message).to_owned(), SendId::new().unwrap(), None, None).unwrap();
+                thread.send(Sent::typed((*message).to_owned())).unwrap();
             }
             for _ in *batch {
                 tokio::time::timeout(within, ended(&mut events)).await.ok()?;

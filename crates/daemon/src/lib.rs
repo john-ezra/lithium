@@ -12,6 +12,7 @@
 mod account;
 mod agent;
 mod antigravity;
+mod attachments;
 mod child;
 mod claude;
 mod codex;
@@ -21,6 +22,7 @@ mod delegation;
 mod files;
 mod git;
 mod git_actions;
+mod github;
 mod head;
 mod jsonrpc;
 mod machines;
@@ -34,10 +36,11 @@ mod thread;
 mod tools;
 
 pub use agent::{
-    Agent, Commander, CommandsFuture, Constructor, EndedFuture, FromUser, ListFuture, Lister, OpenItem, Start, Turn,
-    TurnFailed, TurnFuture, WakeFuture,
+    Agent, Commander, CommandsFuture, Constructor, EndedFuture, FromUser, Given, ListFuture, Lister, OpenItem, Start,
+    Turn, TurnFailed, TurnFuture, WakeFuture,
 };
 pub use antigravity::{Antigravity, AntigravityAgent};
+pub use attachments::Attached;
 pub use child::Adapter;
 pub use claude::{ADAPTER as CLAUDE_ADAPTER, Claude, ClaudeAgent, takes_up as claude_takes_up};
 pub use codex::{Codex, CodexAgent};

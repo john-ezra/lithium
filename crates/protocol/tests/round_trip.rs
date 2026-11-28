@@ -1,11 +1,11 @@
 use nullcode_protocol::{
     Answer, Attachment, Bytes, Change, ChangedFile, Choice, ClientMessage, Command, CommandList, ContentHash, Contents,
     Cut, DaemonMessage, DelegatedFrom, Delivery, Diff, FileDiff, FileEntry, GitAct, GitAction, GitDone, GitStatus,
-    Head, Heard, Hello, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, Model, ModelList, ModelOption, Models,
-    NewWorktree, OptionValue, Options, Project, ProjectId, Question, Questions, Remembered, Removable, Reply, Request,
-    RuntimeMode, Selection, SendId, Setting, Settings, Since, Skill, Takes, Task, TaskEnd, TaskStatus, TerminalEvent,
-    TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Uncommitted, Used,
-    WaitingMessage, Window, decode, encode,
+    Head, Heard, Hello, Input, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, LinkSource, Model, ModelList,
+    ModelOption, Models, NewWorktree, OptionValue, Options, Project, ProjectId, PullRequestLink, Question, Questions,
+    Remembered, Removable, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Since, Skill, Takes,
+    Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState,
+    ThreadSummary, Uncommitted, Used, WaitingMessage, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -88,7 +88,15 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         delivered: None,
     };
     let ended = Some(TaskEnd { status: TaskStatus::Interrupted, result: attachments[0].clone() });
+    let link = PullRequestLink {
+        host: "github.com".to_owned(),
+        repository: "owner/name".to_owned(),
+        number: 7,
+        url: "https://github.com/Owner/Name/pull/7".to_owned(),
+        source: LinkSource::Created,
+    };
     let snapshot = Thread {
+        pull_requests: vec![link.clone(), PullRequestLink { source: LinkSource::Agent, ..link.clone() }],
         id: thread,
         started_by: Some(SendId::new().unwrap()),
         agent: "Test agent".to_owned(),
@@ -113,6 +121,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             kind,
             text: text.clone(),
             attachments: if id == 3 { attachments.clone() } else { Vec::new() },
+            input: (kind == ItemKind::ToolCall).then(|| Input::Command { command: attachments[0].clone() }),
             state: [ItemState::Open, ItemState::Complete, ItemState::Failed][id as usize % 3],
             request: (kind == ItemKind::PermissionRequest).then(|| Request {
                 call: Some(ItemId(3)),
@@ -130,8 +139,15 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
                 text: text.clone(),
                 send_id: Some(send_id),
                 selection: selections.last().cloned(),
+                attachments: Vec::new(),
             },
-            WaitingMessage { id: ItemId(6), text: text.clone(), send_id: None, selection: None },
+            WaitingMessage {
+                id: ItemId(6),
+                text: text.clone(),
+                send_id: None,
+                selection: None,
+                attachments: Vec::new(),
+            },
         ],
         running_turn: Some(ItemId(0)),
         head: Some(Head::Branch("feat/two-words".to_owned())),
@@ -162,10 +178,24 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             send_id,
         });
     }
-    round_trip(&ClientMessage::Send { thread, text: text.clone(), send_id, selection: None, steer: Some(item) });
+    round_trip(&ClientMessage::Send {
+        thread,
+        text: text.clone(),
+        send_id,
+        selection: None,
+        steer: Some(item),
+        attachments: Vec::new(),
+    });
     for selection in &selections {
         let selection = Some(selection.clone());
-        round_trip(&ClientMessage::Send { thread, text: text.clone(), send_id, selection, steer: None });
+        round_trip(&ClientMessage::Send {
+            thread,
+            text: text.clone(),
+            send_id,
+            selection,
+            steer: None,
+            attachments: Vec::new(),
+        });
     }
     round_trip(&ClientMessage::SendNow { thread, item, turn: item });
     round_trip(&ClientMessage::EditWaiting { thread, item, text: text.clone() });
@@ -348,8 +378,20 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&DaemonMessage::Snapshot { thread: Thread { selection: None, ..snapshot.clone() } });
     round_trip(&DaemonMessage::Snapshot { thread: snapshot });
     for event in [
-        ThreadEvent::MessageWaiting { item, text: text.clone(), send_id: Some(send_id), selection: None },
-        ThreadEvent::MessageWaiting { item, text: text.clone(), send_id: None, selection: Some(selections[0].clone()) },
+        ThreadEvent::MessageWaiting {
+            item,
+            text: text.clone(),
+            send_id: Some(send_id),
+            selection: None,
+            attachments: Vec::new(),
+        },
+        ThreadEvent::MessageWaiting {
+            item,
+            text: text.clone(),
+            send_id: None,
+            selection: Some(selections[0].clone()),
+            attachments: Vec::new(),
+        },
         ThreadEvent::TurnStarted { message: item },
         ThreadEvent::Steered { message: item },
         ThreadEvent::WaitingEdited { item, text: text.clone() },
@@ -362,6 +404,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::AttachmentAdded { item, attachment: attachments[0].clone() },
         ThreadEvent::AttachmentAdded { item, attachment: attachments[1].clone() },
         ThreadEvent::AttachmentAdded { item, attachment: attachments[2].clone() },
+        ThreadEvent::InputGiven { item, input: Input::Command { command: attachments[0].clone() } },
+        ThreadEvent::InputGiven { item, input: Input::Edit { paths: vec![text.clone(), "/b".to_owned()] } },
+        ThreadEvent::InputGiven { item, input: Input::Tool { input: attachments[1].clone() } },
         ThreadEvent::ItemCompleted { item },
         ThreadEvent::ItemFailed { item },
         ThreadEvent::Asked {
@@ -391,6 +436,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Failed, result: attachments[0].clone() },
         ThreadEvent::TaskDelivered { task: 1 },
         ThreadEvent::WakeWaiting { item, text: text.clone(), tasks: vec![1, 2] },
+        ThreadEvent::PullRequestLinked { link: link.clone() },
+        ThreadEvent::PullRequestUnlinked { host: link.host.clone(), repository: link.repository.clone(), number: 7 },
     ] {
         round_trip(&DaemonMessage::Event { thread, event });
     }
@@ -463,6 +510,7 @@ fn a_waiting_message_joins_the_conversation_when_its_turn_starts_after_the_items
         text: text.to_owned(),
         send_id: None,
         selection: None,
+        attachments: Vec::new(),
     };
     for event in [
         waiting(0, "First"),
@@ -486,7 +534,13 @@ fn a_waiting_message_joins_the_conversation_when_its_turn_starts_after_the_items
     };
     assert_eq!(
         while_first_runs.waiting,
-        [WaitingMessage { id: ItemId(1), text: "Second".to_owned(), send_id: None, selection: None }]
+        [WaitingMessage {
+            id: ItemId(1),
+            text: "Second".to_owned(),
+            send_id: None,
+            selection: None,
+            attachments: Vec::new()
+        }]
     );
     assert_eq!(while_first_runs.running_turn, Some(ItemId(0)));
     assert_eq!(
@@ -508,7 +562,13 @@ fn a_turn_the_agent_starts_by_itself_opens_with_its_reason_which_names_it() {
     let woke = ThreadEvent::Woke { item: ItemId(0), text: "A background task finished.".to_owned() };
     for event in [
         woke,
-        ThreadEvent::MessageWaiting { item: ItemId(1), text: "Second".to_owned(), send_id: None, selection: None },
+        ThreadEvent::MessageWaiting {
+            item: ItemId(1),
+            text: "Second".to_owned(),
+            send_id: None,
+            selection: None,
+            attachments: Vec::new(),
+        },
         ThreadEvent::ItemStarted { item: ItemId(2), kind: ItemKind::AssistantText, text: "It passed.".to_owned() },
     ] {
         thread.apply(&event);
@@ -524,7 +584,13 @@ fn a_turn_the_agent_starts_by_itself_opens_with_its_reason_which_names_it() {
     assert_eq!(while_woken.running_turn, Some(ItemId(0)));
     assert_eq!(
         while_woken.waiting,
-        [WaitingMessage { id: ItemId(1), text: "Second".to_owned(), send_id: None, selection: None }]
+        [WaitingMessage {
+            id: ItemId(1),
+            text: "Second".to_owned(),
+            send_id: None,
+            selection: None,
+            attachments: Vec::new()
+        }]
     );
     assert_eq!(
         conversation(&thread),
@@ -584,18 +650,26 @@ fn a_thread_holds_a_message_by_its_send_id_waiting_and_in_the_conversation() {
     let (first, second, never) = (SendId::new().unwrap(), SendId::new().unwrap(), SendId::new().unwrap());
     let mut thread = Thread::new(ThreadId(1), "Test agent", "/");
     for event in [
-        ThreadEvent::MessageWaiting { item: ItemId(0), text: "Same".to_owned(), send_id: Some(first), selection: None },
+        ThreadEvent::MessageWaiting {
+            item: ItemId(0),
+            text: "Same".to_owned(),
+            send_id: Some(first),
+            selection: None,
+            attachments: Vec::new(),
+        },
         ThreadEvent::MessageWaiting {
             item: ItemId(1),
             text: "Same".to_owned(),
             send_id: Some(second),
             selection: None,
+            attachments: Vec::new(),
         },
         ThreadEvent::MessageWaiting {
             item: ItemId(2),
             text: "Kept before identifiers".to_owned(),
             send_id: None,
             selection: None,
+            attachments: Vec::new(),
         },
     ] {
         thread.apply(&event);

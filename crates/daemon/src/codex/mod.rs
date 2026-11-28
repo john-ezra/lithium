@@ -12,6 +12,7 @@ mod protocol;
 mod translate;
 
 use crate::agent::{Agent, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
+use crate::attachments::{self, Attached};
 use crate::child::group::Groups;
 use crate::child::{ANSWER_WITHIN, Adapter, Awaited, Owed, Ungiven};
 use crate::tools::{self, Bridge, Issued};
@@ -249,6 +250,7 @@ impl Server {
     /// Hands `text`, the message `turn` answers, to Codex to start a turn with, on what the user chose, returning the
     /// request's id and the answer Codex owes it.
     async fn start(&mut self, turn: &mut Turn, text: &str) -> Result<(RequestId, Owed), TurnFailed> {
+        let input = input(text, turn.attachments()).await?;
         turn.handing_over()?;
         let Selection { model, mode, plan, mut options } = turn.selection();
         let model = model.map(|model| model.id);
@@ -262,7 +264,7 @@ impl Server {
         });
         let params = TurnStartParams {
             thread_id: self.conversation.clone(),
-            input: vec![UserInput::Text { text: text.to_owned() }],
+            input,
             model,
             approval_policy,
             approvals_reviewer,
@@ -277,12 +279,8 @@ impl Server {
     }
 
     /// Sends `text` into the running turn, which Codex named `turn`, and returns the request's id.
-    fn steer(&mut self, turn: &str, text: String) -> RequestId {
-        let params = TurnSteerParams {
-            thread_id: self.conversation.clone(),
-            expected_turn_id: turn.to_owned(),
-            input: vec![UserInput::Text { text }],
-        };
+    fn steer(&mut self, turn: &str, input: Vec<UserInput>) -> RequestId {
+        let params = TurnSteerParams { thread_id: self.conversation.clone(), expected_turn_id: turn.to_owned(), input };
         let id = self.next_id();
         self.adapter.send(&protocol::request(id, ClientRequest::TurnSteer(params)));
         RequestId::Number(id)
@@ -294,6 +292,18 @@ impl Server {
         self.adapter.send(&protocol::request(id, ClientRequest::TurnInterrupt(params)));
         RequestId::Number(id)
     }
+}
+
+/// What a turn hands Codex of the message `text` and the files `attached` to it, as T3 Code hands it: the text,
+/// pointing Codex to every file, then each image of a type Codex takes, inline, as the URL of its data.
+async fn input(text: &str, attached: &[Attached]) -> Result<Vec<UserInput>, TurnFailed> {
+    let text = attachments::with_paths(text, attached);
+    let mut input: Vec<UserInput> = (!text.is_empty()).then_some(UserInput::Text { text }).into_iter().collect();
+    for image in attached.iter().filter(|file| file.is_native_image()) {
+        let data = image.base64().await.map_err(TurnFailed)?;
+        input.push(UserInput::Image { url: format!("data:{};base64,{data}", image.essence()) });
+    }
+    Ok(input)
 }
 
 /// What Null Code says, after a failure that may be Codex not following the protocol Null Code speaks, of the Codex
@@ -625,7 +635,7 @@ impl Following<'_> {
     async fn next(&mut self) -> Result<Option<Incoming>, Ending> {
         let awaited = tokio::select! {
             awaited = self.server.adapter.awaiting(self.owed.as_ref()) => awaited,
-            action = self.turn.from_user() => return self.act(action).map_or(Ok(None), Err),
+            action = self.turn.from_user() => return self.act(action).await.map_or(Ok(None), Err),
         };
         let line = match awaited {
             Awaited::Line(line) => line,
@@ -806,7 +816,7 @@ impl Following<'_> {
     /// turn has no turn to name to Codex, and ends it at once, as does one after Codex has ended it. Once the user has
     /// interrupted, the requests still open can no longer be answered, and are denied. A message sent into the turn
     /// goes to Codex once Codex has named the turn, and until the turn ends or is interrupted, as T3 Code sends one.
-    fn act(&mut self, action: FromUser) -> Option<Ending> {
+    async fn act(&mut self, action: FromUser) -> Option<Ending> {
         match action {
             FromUser::Interrupt if self.ended.is_some() => return self.ended.take(),
             FromUser::Interrupt => {
@@ -836,7 +846,17 @@ impl Following<'_> {
                     && self.ended.is_none()
                     && let Some(message) = self.turn.steer(message)
                 {
-                    self.steering.push(self.server.steer(&turn, message.text));
+                    let attached = self.turn.attached(&message.attachments);
+                    let input = match input(&message.text, &attached).await {
+                        Ok(input) => input,
+                        // The message is the turn's now, so it goes, pointing Codex to every file, as Codex would
+                        // find no file whose stored copy cannot be read.
+                        Err(TurnFailed(why)) => {
+                            eprintln!("nullcoded: steered Codex without an image inline: {why}");
+                            vec![UserInput::Text { text: attachments::with_paths(&message.text, &attached) }]
+                        }
+                    };
+                    self.steering.push(self.server.steer(&turn, input));
                 }
             }
         }
@@ -853,6 +873,11 @@ impl Following<'_> {
             Step::Append { key, text } => {
                 if let Some(item) = self.items.get(&key) {
                     self.turn.append(item, &text);
+                }
+            }
+            Step::Input { key, given } => {
+                if let Some(item) = self.items.get(&key) {
+                    self.turn.give_input(item, given).await;
                 }
             }
             Step::Attach { key, content } => {
@@ -1029,6 +1054,19 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn an_image_attached_goes_to_codex_after_the_text_that_points_to_it() {
+        let directory = crate::store::tests::TestDirectory::new();
+        let image = crate::attachments::tests::image(&directory);
+
+        let input = input("Look", std::slice::from_ref(&image)).await.unwrap();
+
+        let data = nullcode_protocol::Bytes(crate::attachments::tests::PIXELS.to_vec()).base64();
+        let text = crate::attachments::tests::pointed(&image);
+        let wanted = [UserInput::Text { text }, UserInput::Image { url: format!("data:image/png;base64,{data}") }];
+        assert_eq!(json!(input), json!(wanted));
+    }
 
     /// The lines with which Codex 0.999.0, with someone signed in, answers the first `n` requests of a conversation it
     /// starts as "conversation", the fourth naming the turn "turn", each as a write of its own.
