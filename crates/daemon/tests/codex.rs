@@ -1061,6 +1061,46 @@ async fn a_message_codex_will_not_take_fails_with_its_reason_and_the_next_goes_t
     assert_eq!(given, [turn_start(3, "conversation", "One"), turn_start(4, "conversation", "Two")]);
 }
 
+/// Rewound to before its second message, a thread's conversation has Codex drop its history from that message's turn
+/// on, as T3 Code rewinds Codex, and the next message follows on from the first turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_rewound_to_before_a_message_has_codex_drop_that_turn_and_the_rest() {
+    let turn = |id: i64, turn: &str, text: &str| {
+        let [replied, completed] = reply(turn, text);
+        exchange(json!({"id": id, "method": "turn/start"}), [turn_started(id, turn), replied, completed])
+    };
+    let reverted = json!({"id": 5, "result": {"thread": {"id": "conversation"}}});
+    let exchanges = [
+        turn(3, "turn-1", "One."),
+        turn(4, "turn-2", "Two."),
+        exchange(json!({"id": 5, "method": "thread/revert"}), [reverted]),
+        turn(6, "turn-3", "Three."),
+    ];
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![greeted(false).into_iter().chain(exchanges).collect()], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
+    client.exchange_on(&mut thread, "First", supervised()).await;
+    client.exchange_on(&mut thread, "Second", supervised()).await;
+
+    let second = thread.turns[1];
+    client.rewind(&mut thread, second, false).await;
+    client.exchange_on(&mut thread, "Third", supervised()).await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "One.", false),
+            (UserMessage, "Third", false),
+            (AssistantText, "Three.", false)
+        ]
+    );
+    let revert =
+        json!({"id": 5, "method": "thread/revert", "params": {"threadId": "conversation", "beforeTurnId": "turn-2"}});
+    assert_eq!(played(&given).await[0][6], revert);
+}
+
 /// How the conversation tells of a turn the user interrupted whose app-server had not stopped in time.
 const STOPPED_LATE: &str = "You interrupted this turn. The agent had not stopped 5 seconds after being asked, so the \
                             daemon ended the turn without it, and is stopping the agent.";

@@ -22,6 +22,8 @@ It adds one member of its own, `codex`, naming the version that printed the sche
 
 The `turn/steer` branch of `ClientRequest` and the definition `v2/TurnSteerParams` it refers to were added by hand, in the shape and words of the neighbouring branches and of T3 Code's generated copy of Codex's schema (`packages/effect-codex-app-server/src/_generated/schema.gen.ts`), because the work that first sent `turn/steer` could not run `codex`. The next run of `bin/codex-schema`, which now keeps `turn/steer`, replaces them with what Codex prints, and `bin/codex-schema --check` says whether that differs.
 
+The `thread/revert` branch of `ClientRequest` and the definition `v2/ThreadRevertParams` it refers to were added by hand in the same way, from the same file, because the work that first sent `thread/revert` could not run `codex` either. The next run of `bin/codex-schema`, which now keeps `thread/revert`, replaces them in the same way.
+
 ## What was left out
 
 - Every definition of the bundle's 788 that the messages Null Code speaks do not refer to.
