@@ -222,6 +222,10 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let diff = Diff { since: Since::Started("a1b2c3d".to_owned()), files, cut: Vec::new() };
     round_trip(&DaemonMessage::Diff { thread, request: 1, diff });
     round_trip(&DaemonMessage::NoDiff { thread, request: u64::MAX, reason: text.clone() });
+    let sha256 = ContentHash([0xcd; 32]);
+    round_trip(&ClientMessage::Content { sha256 });
+    round_trip(&DaemonMessage::Content { sha256, text: text.clone() });
+    round_trip(&DaemonMessage::NoContent { sha256, reason: text.clone() });
     // Every byte there is, as a terminal's programs may write any.
     let bytes = Bytes((0..=255).collect());
     let size = TerminalSize { cols: 100, rows: 29 };

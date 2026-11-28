@@ -900,7 +900,7 @@ fn attaching() -> Agents {
 }
 
 #[test]
-fn content_an_agent_hands_over_is_referred_to_from_the_conversation_and_the_same_content_is_one_file() {
+fn content_an_agent_hands_over_is_referred_to_from_the_conversation_kept_once_and_read_back_whole() {
     let path = SocketPath::new();
     let first = Run::start(&path, attaching());
     let before = first.block_on(async {
@@ -940,6 +940,14 @@ fn content_an_agent_hands_over_is_referred_to_from_the_conversation_and_the_same
     files.sort();
     assert_eq!(files, expected, "not one file for each distinct content");
     assert_eq!(files.len(), 3);
+    let Attachment::Stored { sha256, .. } = first_reply[1] else { unreachable!("matched above") };
+    let read = second.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        client.send(ClientMessage::Content { sha256 }).await;
+        client.message().await
+    });
+    let text = "turn 1 output\n".repeat(1_000);
+    assert_eq!(read, Some(DaemonMessage::Content { sha256, text }), "the output is not read back whole");
 }
 
 /// An agent that starts a turn by itself each time `bell` rings, as Claude does when a background task of its own
@@ -993,6 +1001,7 @@ fn folder_beside(path: &SocketPath, name: &str) -> String {
 fn summary(thread: &Thread, title: &str, state: ThreadState) -> ThreadSummary {
     ThreadSummary {
         id: thread.id,
+        started_by: thread.started_by,
         agent: thread.agent.clone(),
         folder: thread.folder.clone(),
         title: title.to_owned(),
