@@ -8,7 +8,7 @@
 //! alone, `{"code":...,"message":...}`. A call of a tool that acts is refused so, with [`NOT_ACTIVE`], unless its
 //! thread runs a turn as it starts; a tool that only reads may be called at any time.
 
-use super::{Caller, capabilities, delegate, launch, links, pull_requests, queue, send, threads};
+use super::{Caller, capabilities, delegate, launch, links, pull_requests, queue, send, threads, watching};
 use crate::jsonrpc::{self, Message};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -71,7 +71,9 @@ const TOOLS: &[Tool] = &[
     delegate::CANCEL,
     send::TOOL,
     links::LINK,
+    links::LINK_MANY,
     links::UNLINK,
+    links::UNLINK_MANY,
     links::LIST,
     pull_requests::READ,
     pull_requests::LIST,
@@ -91,9 +93,17 @@ const TOOLS: &[Tool] = &[
     queue::PENDING_REQUEST,
 ];
 
+/// The tools served to a thread that was not delegated, after the others, as a child's parent owns its pull requests.
+const PARENTS_TOOLS: &[Tool] = &[watching::WATCH, watching::UNWATCH];
+
+/// The tools served to a child thread, if `child`, or else to one that was not delegated.
+fn served(child: bool) -> impl Iterator<Item = &'static Tool> {
+    TOOLS.iter().chain(PARENTS_TOOLS.iter().filter(move |_| !child))
+}
+
 /// Whether the daemon serves a tool named `name`.
 pub(crate) fn serves(name: &str) -> bool {
-    TOOLS.iter().any(|tool| tool.name == name)
+    served(false).any(|tool| tool.name == name)
 }
 
 /// A request's id, as the protocol has them: a number or a string, never `null`.
@@ -114,8 +124,8 @@ pub(super) enum Incoming {
     Nothing,
 }
 
-/// What `line` asks of the daemon.
-pub(super) fn read(line: &str) -> Incoming {
+/// What `line`, from a child thread if `child`, asks of the daemon.
+pub(super) fn read(line: &str, child: bool) -> Incoming {
     let message = match jsonrpc::read::<Id>(line, Some("2.0")) {
         Ok(message) => message,
         Err(jsonrpc::NoMessage) if serde_json::from_str::<&RawValue>(line).is_err() => {
@@ -124,14 +134,14 @@ pub(super) fn read(line: &str) -> Incoming {
         Err(jsonrpc::NoMessage) => return Incoming::Answer(error(None, INVALID_REQUEST, "Invalid Request")),
     };
     match message {
-        Message::Request { id, method, params } => request(id, &method, params.as_deref()),
+        Message::Request { id, method, params } => request(id, &method, params.as_deref(), child),
         // The daemon asks the program nothing, so no response answers anything of its.
         Message::Notification { .. } | Message::Response { .. } => Incoming::Nothing,
     }
 }
 
-/// What the request `method`, with `params`, asks.
-fn request(id: Id, method: &str, params: Option<&RawValue>) -> Incoming {
+/// What the request `method`, with `params`, from a child thread if `child`, asks.
+fn request(id: Id, method: &str, params: Option<&RawValue>, child: bool) -> Incoming {
     let answer = match method {
         "initialize" => {
             #[derive(Deserialize)]
@@ -151,7 +161,7 @@ fn request(id: Id, method: &str, params: Option<&RawValue>) -> Incoming {
             })
         }
         "ping" => json!({}),
-        "tools/list" => json!({"tools": TOOLS.iter().map(listed).collect::<Vec<_>>()}),
+        "tools/list" => json!({"tools": served(child).map(listed).collect::<Vec<_>>()}),
         "tools/call" => {
             #[derive(Deserialize)]
             struct Call {
@@ -163,7 +173,7 @@ fn request(id: Id, method: &str, params: Option<&RawValue>) -> Incoming {
             let Some(Call { name, arguments }) = call else {
                 return Incoming::Answer(error(Some(&id), INVALID_PARAMS, "Invalid params"));
             };
-            let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) else {
+            let Some(tool) = served(child).find(|tool| tool.name == name) else {
                 return Incoming::Answer(error(Some(&id), INVALID_PARAMS, "Unknown tool"));
             };
             return Incoming::Call { id, tool, arguments: arguments.unwrap_or_default() };
@@ -225,7 +235,8 @@ mod tests {
     /// daemon has no such method, which is what has it open the session the way the daemon speaks.
     #[test]
     fn a_discovery_of_the_server_is_a_method_it_does_not_have() {
-        let Incoming::Answer(answer) = read(r#"{"jsonrpc":"2.0","id":"d","method":"server/discover","params":{}}"#)
+        let Incoming::Answer(answer) =
+            read(r#"{"jsonrpc":"2.0","id":"d","method":"server/discover","params":{}}"#, false)
         else {
             panic!("a discovery was not answered at once");
         };

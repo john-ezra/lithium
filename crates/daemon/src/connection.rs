@@ -194,6 +194,8 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                     }
                     ClientMessage::Stop { thread: id } => {
                         if let Some(thread) = daemon.thread(id) {
+                            // As T3 Code's stop does, it ends the thread's pull request watches too.
+                            thread.end_watches();
                             crate::delegation::stop(daemon, &thread);
                         }
                         continue;
