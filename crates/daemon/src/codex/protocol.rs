@@ -323,6 +323,8 @@ pub struct CollaborationSettings {
 #[serde(rename_all = "camelCase")]
 pub struct ThreadStartParams {
     pub cwd: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config: Option<Config>,
 }
 
 /// Definition `v2/ThreadResumeParams`.
@@ -332,7 +334,13 @@ pub struct ThreadResumeParams {
     pub thread_id: String,
     /// Leaves the thread's turns out of the answer, which would otherwise hold the whole conversation.
     pub exclude_turns: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config: Option<Config>,
 }
+
+/// Settings of Codex's own for the thread, each named by its dotted path in Codex's settings, which it sets over the
+/// user's for this thread alone, leaving the rest of the user's as they are.
+pub type Config = serde_json::Map<String, Value>;
 
 /// Definition `v2/TurnStartParams`. What it says the turn runs on holds for the turns after it too.
 #[derive(Debug, Serialize)]
@@ -1276,6 +1284,12 @@ mod tests {
         serde_json::to_value(serializable).unwrap()
     }
 
+    /// Settings for a thread, as the daemon gives them.
+    fn config() -> Config {
+        let server = json!({"command": "/bin/nullcoded", "args": ["tools"], "env": {"NULLCODE_TOOLS": "token"}});
+        Config::from_iter([("mcp_servers.nullcode".to_owned(), server)])
+    }
+
     /// Every message Null Code writes, as it writes it.
     fn written() -> Vec<(&'static str, Value)> {
         let thread = || "thread".to_owned();
@@ -1287,8 +1301,13 @@ mod tests {
             ClientRequest::AccountRead(AccountReadParams { refresh_token: false }),
             ClientRequest::ModelList(ModelListParams { cursor: None }),
             ClientRequest::ModelList(ModelListParams { cursor: Some("page".to_owned()) }),
-            ClientRequest::ThreadStart(ThreadStartParams { cwd: "/work".to_owned() }),
-            ClientRequest::ThreadResume(ThreadResumeParams { thread_id: thread(), exclude_turns: true }),
+            ClientRequest::ThreadStart(ThreadStartParams { cwd: "/work".to_owned(), config: Some(config()) }),
+            ClientRequest::ThreadStart(ThreadStartParams { cwd: "/work".to_owned(), config: None }),
+            ClientRequest::ThreadResume(ThreadResumeParams {
+                thread_id: thread(),
+                exclude_turns: true,
+                config: Some(config()),
+            }),
             ClientRequest::TurnInterrupt(TurnInterruptParams { thread_id: thread(), turn_id: "turn".to_owned() }),
         ];
         let granular = Granular {

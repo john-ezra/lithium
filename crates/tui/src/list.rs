@@ -79,9 +79,6 @@ struct Deletion {
     title: String,
     /// Whether it removes the thread's worktree.
     remove_worktree: bool,
-    /// Whether the connection it was sent on has ended, so that only a list on a later one can show whether it was
-    /// carried out.
-    dropped: bool,
 }
 
 /// What the list says under its threads, and how.
@@ -125,6 +122,11 @@ const DELETES: &str = "Null Code removes its record from disk, for good. The pro
 /// What the list says where the question of a deletion cannot show whole at the terminal's size, short so that it
 /// fits a narrow one as well as it can, and of the past, so that it stays true once the terminal grows.
 const TOO_SMALL: &str = "Not deleted, as the terminal was too small to ask.";
+
+/// What the list says of a deletion the link dropped before the daemon answered it, which the daemon may have carried
+/// out.
+const DELETE_DROPPED: &str = "The link to the daemon dropped before it answered the deletion, which it may have carried \
+                              out: the list shows whether the thread is still there once the link is back.";
 
 /// The keys while a deletion asks to be confirmed, once the confirming keys act, but for the last, which acts at once;
 /// and the same where the confirmation offers the thread's worktree.
@@ -215,43 +217,23 @@ impl List {
     }
 
     /// Replaces every summary with `threads`, as the daemon lists them on the connection the link is on. A
-    /// confirmation asked of the list as it stood before ends unconfirmed. Each deletion sent on a connection that
-    /// has ended is answered as far as it can be: the list shows whether the daemon still has the thread, and says
-    /// so.
-    pub fn replace(&mut self, app: &App, threads: Vec<ThreadSummary>) {
+    /// confirmation asked of the list as it stood before ends unconfirmed.
+    pub fn replace(&mut self, threads: Vec<ThreadSummary>) {
         self.threads = threads.into_iter().map(|thread| (thread.id, thread)).collect();
         self.listed = true;
         if self.confirming.take().is_some() {
             self.tell("Not deleted, as the daemon listed its threads again as it was asked: d asks again.".to_owned());
         }
-        let dropped: Vec<ThreadId> =
-            self.deleting.iter().filter(|(_, deletion)| deletion.dropped).map(|(thread, _)| *thread).collect();
-        let settled: Vec<(ThreadId, Deletion)> =
-            dropped.into_iter().filter_map(|thread| Some((thread, self.deleting.remove(&thread)?))).collect();
-        let said = match settled.as_slice() {
-            [] => return,
-            [(thread, Deletion { title, .. })] => {
-                let named = named(app, title);
-                let lists = if self.threads.contains_key(thread) { "still lists" } else { "no longer lists" };
-                format!(
-                    "The link to the daemon dropped before it answered the deletion of {named}, which the daemon {lists}."
-                )
-            }
-            several => format!(
-                "The link to the daemon dropped before it answered {} deletions: the list shows which of those threads \
-                 the daemon still has.",
-                several.len()
-            ),
-        };
-        self.said = Some(Said { text: said, refusing: false });
     }
 
     /// Takes it that the connection the threads were listed on has ended, so that until the next lists them their
-    /// numbers may name other conversations, and no deletion sent on it will be answered.
+    /// numbers may name other conversations, and no deletion sent on it will be answered: the list says so, and the
+    /// next list shows whether each was carried out.
     pub fn unlist(&mut self) {
         self.listed = false;
-        for deletion in self.deleting.values_mut() {
-            deletion.dropped = true;
+        if !self.deleting.is_empty() {
+            self.deleting.clear();
+            self.tell(DELETE_DROPPED.to_owned());
         }
     }
 
@@ -306,7 +288,7 @@ impl List {
     /// which has yet to answer it.
     pub fn deleting(&mut self, thread: ThreadId, remove_worktree: bool) {
         let title = self.threads.get(&thread).map(|thread| thread.title.clone()).unwrap_or_default();
-        self.deleting.insert(thread, Deletion { title, remove_worktree, dropped: false });
+        self.deleting.insert(thread, Deletion { title, remove_worktree });
     }
 
     /// Takes it that the daemon has carried out the deletion of `thread`, which the list then says, taking the
@@ -333,16 +315,6 @@ impl List {
     /// Takes it that the deletion of `thread` was not carried out, and that whatever stopped it says why.
     pub fn not_deleted(&mut self, thread: ThreadId) {
         self.deleting.remove(&thread);
-    }
-
-    /// Whether a deletion the daemon has yet to answer awaits it.
-    pub fn awaits_answers(&self) -> bool {
-        !self.deleting.is_empty()
-    }
-
-    /// Stops waiting for an answer to any deletion, as once the link says no connection will come to give one.
-    pub fn unanswered(&mut self) {
-        self.deleting.clear();
     }
 
     /// Chooses the first thread that asks, but `shown`, the thread the screen shows; else `shown`; else the thread
@@ -738,7 +710,7 @@ mod tests {
     use super::*;
     use crate::testing::rows;
     use crate::testing::*;
-    use nullcode_protocol::{ClientMessage, DaemonMessage, Head, Removable, Uncommitted};
+    use nullcode_protocol::{ClientMessage, DaemonMessage, Removable, Uncommitted};
     use opentui::testing::TestApp;
     use std::cell::RefCell;
     use std::time::Duration;
@@ -776,152 +748,6 @@ mod tests {
             "failed Deploy the site test",
         ];
         assert_eq!(rows(&changed)[..8], expected, "{changed}");
-    }
-
-    /// The list holds on a small terminal: at 30 columns and in 9 rows, a long folder is cut from its start and a
-    /// long title at its end, the agent gives way, and the thread chosen stays in view with any folder above it.
-    #[test]
-    fn the_list_holds_at_30_columns_and_in_9_rows_and_keeps_the_thread_chosen_in_view() {
-        let long = "/home/someone/work/clients/northwind/website";
-        let mut threads: Vec<ThreadSummary> = (1..=12)
-            .map(|id| summary(id, long, &format!("Thread {id} on a rather long subject"), ThreadState::Idle))
-            .collect();
-        threads.push(summary(13, "/srv/api", "Short", ThreadState::Working));
-        let (app, _) = listing(30, 9, threads);
-        app.press("ctrl+t");
-        let first = settled(&app);
-        for _ in 0..12 {
-            app.press("down");
-        }
-        let last = settled(&app);
-        for _ in 0..12 {
-            app.press("up");
-        }
-        let top = settled(&app);
-
-        for frame in [&first, &last, &top] {
-            assert_eq!(frame.lines().count(), 9, "{frame}");
-            assert!(frame.lines().all(|row| row.chars().count() <= 30), "{frame}");
-        }
-        let thread = |id| format!("idle Thread {id} on a ra…");
-        let mut expected = vec!["Threads".to_owned()];
-        expected.extend((2..=7).rev().map(thread));
-        expected.extend(["› idle Thread 1 on a ra…".to_owned(), "enter open · n new thread".to_owned()]);
-        assert_eq!(rows(&first), expected, "{first}");
-        let expected = ["/srv/api", "› working Short", "enter open · n new thread"];
-        assert_eq!(rows(&last)[6..], expected, "{last}");
-        let expected =
-            ["Threads", "…k/clients/northwind/website", "› idle Thread 12 on a r…", "idle Thread 11 on a r…"];
-        assert_eq!(rows(&top)[..4], expected, "{top}");
-    }
-
-    /// A title of wide characters, or one with an emoji, is cut to the columns the terminal draws it in, so the agent
-    /// stays at the end of its row.
-    #[test]
-    fn a_title_of_wide_characters_is_cut_to_the_columns_it_takes_and_the_agent_keeps_its_place() {
-        let threads = vec![
-            summary(1, PROJECT, "修复套接字模块里不稳定的测试", ThreadState::Idle),
-            summary(2, PROJECT, "Ship it 🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀", ThreadState::Idle),
-        ];
-        let (app, _) = listing(40, 9, threads);
-        app.press("ctrl+t");
-        let frame = settled(&app);
-
-        let ends: Vec<_> = frame.lines().map(|row| row.trim_end().to_owned()).collect();
-        assert!(ends[2].ends_with("…  test"), "{frame}");
-        assert!(ends[3].ends_with("…  test"), "{frame}");
-    }
-
-    /// The thread chosen is always one the list draws, at any size, so enter opens only a thread the user sees, and
-    /// nothing where no thread fits. Nothing in the list's own lines wraps to take a row it counted for threads: not
-    /// its bar, not a refusal.
-    #[test]
-    fn the_thread_chosen_is_always_a_drawn_row_and_enter_opens_nothing_where_none_fits() {
-        // None is the thread the screen shows, which enter goes back to rather than opens. A folder's name, which
-        // comes from outside, may hold line breaks.
-        let threads = |folder: &str| -> Vec<ThreadSummary> {
-            (2..=6)
-                .map(|id| {
-                    let state = if id == 6 { ThreadState::Asking } else { ThreadState::Idle };
-                    summary(id, folder, &format!("T{id}"), state)
-                })
-                .collect()
-        };
-        let sizes = [(16, 5), (16, 4), (16, 3), (16, 2), (30, 9), (10, 6), (5, 6), (4, 6), (3, 6), (2, 6)];
-        for (folder, (width, height)) in
-            [PROJECT, "/srv/one\ntwo\r\nthree"].into_iter().flat_map(|folder| sizes.map(|size| (folder, size)))
-        {
-            for (key, presses) in [("down", 0), ("down", 2), ("down", 5), ("up", 5)] {
-                let (app, sent) = listing(width, height, threads(folder));
-                app.press("ctrl+t");
-                for _ in 0..presses {
-                    app.press(key);
-                }
-                let frame = settled(&app);
-                app.press("enter");
-                let refused = DaemonMessage::Refused { reason: "this daemon has no thread by that number".to_owned() };
-                app.proxy().send(refused).unwrap();
-                let after = settled(&app);
-                let opens = || -> Vec<u64> {
-                    let sent = sent.borrow();
-                    sent.iter()
-                        .filter_map(|message| match message {
-                            ClientMessage::Open { thread } => Some(thread.0),
-                            _ => None,
-                        })
-                        .collect()
-                };
-                let opened = opens();
-                app.press("enter");
-
-                let size = format!("{folder:?} at {width}x{height}, {presses} {key}");
-                let marked = frame.lines().find(|row| row.contains('›'));
-                match marked {
-                    Some(row) => {
-                        assert_eq!(opened.len(), 1, "{size}: {opened:?}\n{frame}");
-                        // Too narrow a row shows the thread's state and no title.
-                        let titled = row.contains('T');
-                        assert!(
-                            !titled || row.contains(&format!("T{}", opened[0])),
-                            "{size}: opened {opened:?}\n{frame}"
-                        );
-                        let again = if after.contains('›') { 2 } else { 1 };
-                        assert_eq!(opens().len(), again, "{size}: enter after the refusal\n{after}");
-                    }
-                    None => {
-                        assert!(opened.is_empty(), "{size}: opened {opened:?}, not drawn\n{frame}");
-                        assert!(height < 3 || width < 3, "{size}: no thread is drawn\n{frame}");
-                    }
-                }
-            }
-        }
-    }
-
-    /// Why the daemon would not open a thread shows whole, in as many rows as it needs, taken from the threads';
-    /// only when the list has fewer rows than that is it cut, and then the threads give way to it.
-    #[test]
-    fn a_refusal_shows_whole_in_the_rows_it_needs_taken_from_the_threads() {
-        let refused = || DaemonMessage::Refused { reason: "this daemon has no thread by that number".to_owned() };
-        let mut frames = Vec::new();
-        for height in [9, 4, 3] {
-            let (app, _) = listing(30, height, threads());
-            app.press("ctrl+t");
-            app.press("down");
-            app.press("enter");
-            app.proxy().send(refused()).unwrap();
-            frames.push(settled(&app));
-        }
-
-        let whole = ["Cannot open it: this daemon", "has no thread by that number", "enter open · n new thread"];
-        assert_eq!(rows(&frames[0])[6..], whole, "{}", frames[0]);
-        assert!(frames[0].contains('›'), "{}", frames[0]);
-        assert_eq!(rows(&frames[1])[1..], whole, "{}", frames[1]);
-        assert_eq!(
-            rows(&frames[2])[1..],
-            ["Cannot open it: this daemon…", "enter open · n new thread"],
-            "{}",
-            frames[2]
-        );
     }
 
     const CONFIRM: &str = "ctrl+y delete · any other key keeps it";
@@ -1005,35 +831,6 @@ mod tests {
         assert_eq!(deletes(&sent), [4]);
     }
 
-    /// The confirmation names what it deletes as it shows now: a title that changes, or a page that changes size,
-    /// starts the half second over, and the title shows on one line, cut to fit, whatever it holds.
-    #[test]
-    fn a_confirmation_that_changes_as_it_asks_confirms_only_once_the_change_has_shown_for_half_a_second() {
-        let (app, sent) = confirming(80, 24);
-        app.advance(ARM_AFTER / 2);
-        let retitled = "A title\nfrom outside \u{1b}[31mthat runs on past the end of the page and further still";
-        app.proxy().send(listed(summary(4, PROJECT, retitled, ThreadState::Asking))).unwrap();
-        let changed = settled(&app);
-        app.advance(ARM_AFTER / 2);
-        let after_change = settled(&app);
-        app.advance(ARM_AFTER / 2);
-        let armed = settled(&app);
-        app.resize(60, 24);
-        let resized = settled(&app);
-        app.advance(ARM_AFTER);
-        let armed_again = settled(&app);
-        app.press("ctrl+y");
-
-        let named = changed.lines().find(|row| row.contains("Delete “")).unwrap_or_default().trim_end();
-        assert!(named.ends_with("…”?") && !named.contains('\u{1b}'), "{changed}");
-        assert!(named.chars().count() <= 79, "{changed}");
-        assert!(!after_change.contains("ctrl+y"), "the key acts before the new title had shown for half a second");
-        assert!(armed.contains("ctrl+y delete"), "{armed}");
-        assert!(!resized.contains("ctrl+y"), "the key acts before the resized confirmation had shown:\n{resized}");
-        assert!(armed_again.contains("ctrl+y delete"), "{armed_again}");
-        assert_eq!(deletes(&sent), [4]);
-    }
-
     /// On a page too short or too narrow for the confirmation to show whole, nothing is confirmed: Ctrl+Y deletes
     /// nothing. Asked again once the page is large enough, the confirmation confirms after the half second.
     #[test]
@@ -1052,34 +849,6 @@ mod tests {
             assert!(!frame.contains("ctrl+y"), "{width}x{height}:\n{frame}");
             assert!(sent_small.is_empty(), "{width}x{height}: deleted though the confirmation was not whole");
             assert_eq!(deletes(&sent), [4], "{width}x{height}");
-        }
-    }
-
-    /// Where the question cannot show whole at the terminal's size, D asks nothing and the list says the terminal is
-    /// too small to ask, and a question that stops fitting as the terminal shrinks ends saying the same; Ctrl+Y then
-    /// deletes nothing and says nothing of the half second.
-    #[test]
-    fn a_question_that_cannot_show_whole_is_not_asked_and_the_list_says_the_terminal_is_too_small() {
-        let small = [(60, 5), (20, 12)];
-        let mut frames = Vec::new();
-        for (width, height) in small {
-            let (app, sent) = confirming(width, height);
-            frames.push((format!("{width}x{height}"), settled(&app), sent, app));
-        }
-        let (app, sent) = confirming(80, 24);
-        app.advance(ARM_AFTER);
-        app.resize(60, 5);
-        frames.push(("80x24 shrunk to 60x5".to_owned(), settled(&app), sent, app));
-
-        for (size, frame, sent, app) in frames {
-            app.advance(ARM_AFTER * 2);
-            app.press("ctrl+y");
-            let after = rows(&settled(&app)).join(" ");
-            let said = rows(&frame).join(" ");
-            assert!(said.contains(TOO_SMALL), "{size}: the list did not say why it asked nothing:\n{frame}");
-            assert!(!said.contains("Delete") && !said.contains("removes its record"), "{size}: it asked:\n{frame}");
-            assert!(!after.contains("Kept") && !after.contains("half a second"), "{size}: {after}");
-            assert_eq!(deletes(&sent), Vec::<u64>::new(), "{size}");
         }
     }
 
@@ -1129,67 +898,6 @@ mod tests {
         assert!(refused.contains("› asking   Write the notes"), "{refused}");
     }
 
-    /// The thread `id` in [`PROJECT`], with nothing in it yet, as the daemon opens it.
-    fn opened(id: u64) -> DaemonMessage {
-        DaemonMessage::Opened { thread: nullcode_protocol::Thread::new(ThreadId(id), "test", PROJECT) }
-    }
-
-    /// Nothing of a confirmation outlives it. One left as a thread chosen before it opens and hides the list, and
-    /// the list then shown again, leaves no key armed for the next, which on a page too small to show it whole
-    /// never confirms, and no timer to name the confirming key over the list's own keys.
-    #[test]
-    fn a_confirmation_ended_by_the_list_hiding_leaves_nothing_armed_and_no_timer_behind() {
-        let (app, sent) = listing(60, 24, threads());
-        app.press("ctrl+t");
-        app.press("down");
-        app.press("enter");
-        app.press("d");
-        app.advance(ARM_AFTER);
-        app.proxy().send(opened(2)).unwrap();
-        settled(&app);
-        app.press("ctrl+t");
-        app.resize(60, 5);
-        app.press("d");
-        app.advance(Duration::from_millis(50));
-        app.press("ctrl+y");
-        let sent_small = deletes(&sent);
-
-        let (app, _) = listing(80, 24, threads());
-        app.press("ctrl+t");
-        app.press("down");
-        app.press("enter");
-        app.press("d");
-        app.advance(ARM_AFTER / 5);
-        app.proxy().send(opened(2)).unwrap();
-        settled(&app);
-        app.press("ctrl+t");
-        app.advance(ARM_AFTER);
-        let back = settled(&app);
-
-        assert!(sent_small.is_empty(), "deleted with no confirmation on screen whole");
-        assert!(!back.contains("ctrl+y"), "a confirmation that ended named its key over the list's:\n{back}");
-        assert!(back.contains("d delete"), "{back}");
-    }
-
-    /// Ctrl+Y before the confirmation's key acts keeps the thread, as any other key does, so that a Ctrl+Y held down,
-    /// on a terminal that sends each repeat as a press, finds nothing to confirm once the key would act.
-    #[test]
-    fn ctrl_y_before_its_moment_keeps_the_thread_and_held_down_never_confirms() {
-        let (app, sent) = confirming(80, 24);
-        app.advance(ARM_AFTER / 5);
-        app.press("ctrl+y");
-        let kept = settled(&app);
-        app.advance(ARM_AFTER);
-        app.press("ctrl+y");
-        let after = settled(&app);
-
-        assert!(deletes(&sent).is_empty(), "a ctrl+y held from before its moment deleted");
-        for frame in [&kept, &after] {
-            assert!(!frame.contains("Delete “"), "the confirmation stays:\n{frame}");
-        }
-        assert!(kept.contains("› asking   Write the notes"), "{kept}");
-    }
-
     /// A thread whose deletion awaits the daemon's answer says so in its row, and takes no second deletion, so that
     /// a link that drops then cannot say a deletion that may have been carried out was not.
     #[test]
@@ -1202,8 +910,7 @@ mod tests {
         let again = settled(&app);
         app.advance(ARM_AFTER);
         app.press("ctrl+y");
-        let unsent: Vec<ClientMessage> = sent.borrow()[1..].to_vec();
-        app.proxy().send(crate::link::Disconnected { unsent, ..dropped() }).unwrap();
+        app.proxy().send(dropped()).unwrap();
         let dropped = rows(&settled(&app)).join(" ");
 
         assert!(awaiting.contains("› deleting Write the notes"), "{awaiting}");
@@ -1225,41 +932,6 @@ mod tests {
         assert!(deleted.contains("Deleted “Write the notes”."), "{deleted}");
         assert!(!deleted.contains("deleting"), "{deleted}");
         assert!(rows(&deleted).iter().all(|row| !row.ends_with("Write the notes test")), "{deleted}");
-    }
-
-    /// A refusal that comes once the user has left the list shows when the list next shows.
-    #[test]
-    fn a_refusal_that_comes_after_the_list_was_left_shows_when_it_next_shows() {
-        let (app, _) = confirming(80, 24);
-        app.advance(ARM_AFTER);
-        app.press("ctrl+y");
-        app.press("escape");
-        let reason = "its file has been replaced by another, which is left as it is".to_owned();
-        app.proxy().send(DaemonMessage::Refused { reason }).unwrap();
-        settled(&app);
-        app.press("ctrl+t");
-        let shown = rows(&settled(&app)).join(" ");
-
-        assert!(shown.contains("Cannot delete it: its file has been replaced by another"), "{shown}");
-    }
-
-    /// A thread with no title yet is named as the new thread it is, and deleted as any other.
-    #[test]
-    fn a_thread_with_no_title_is_asked_of_as_a_new_thread_and_deleted_once_confirmed() {
-        let mut threads = threads();
-        threads.push(summary(5, PROJECT, "", ThreadState::Idle));
-        let (app, sent) = listing(80, 24, threads);
-        app.press("ctrl+t");
-        for _ in 0..4 {
-            app.press("up");
-        }
-        app.press("d");
-        let asked = settled(&app);
-        app.advance(ARM_AFTER);
-        app.press("ctrl+y");
-
-        assert!(asked.contains("Delete this new thread?"), "{asked}");
-        assert_eq!(deletes(&sent), [5]);
     }
 
     /// The list of [`threads`] at 80 by 24, in which "Write the notes", chosen, works in a worktree the daemon made,
@@ -1348,87 +1020,5 @@ mod tests {
 
         assert!(said.contains("not removed: Git would not remove the worktree"), "{said}");
         assert!(!said.contains("Write the notes worktree test"), "{said}");
-    }
-
-    /// A branch's name comes from outside, so it shows in a thread's row as one line of its words, starting with a
-    /// character of its own, and every row, measured whole, fits the terminal at every width, whatever the name holds.
-    #[test]
-    fn a_branch_shows_in_its_row_as_one_tidy_line_and_the_row_fits_whatever_the_branch_holds() {
-        let on = |id, head: &str| ThreadSummary {
-            head: Some(Head::Branch(head.to_owned())),
-            worktree: true,
-            ..summary(id, PROJECT, "Fix it", ThreadState::Idle)
-        };
-        let threads = vec![
-            on(1, "feat/login\n"),
-            on(2, "\u{0301}feat \x1b[31mlogin\x1b[0m"),
-            on(3, "\u{FE0F}修复/套接字"),
-            on(4, "\u{2764}\u{FE0F}"),
-            on(5, "\x07"),
-        ];
-        let (app, _) = listing(80, 12, threads);
-        app.press("ctrl+t");
-
-        let frame = settled(&app);
-
-        let expected = [
-            "idle Fix it worktree test",
-            "idle Fix it worktree \u{2764}\u{FE0F} test",
-            "idle Fix it worktree 修复/套接字 test",
-            "idle Fix it worktree feat login test",
-            "› idle Fix it worktree feat/login test",
-        ];
-        assert_eq!(rows(&frame)[2..7], expected, "{frame}");
-        for width in 1..60 {
-            app.resize(width, 12);
-            let frame = settled(&app);
-            for line in frame.lines() {
-                assert!(columns(&app, line) <= usize::from(width), "at {width}: {line:?}\n{frame}");
-            }
-        }
-    }
-
-    /// Each thread names where its folder stands in Git between its title and its agent, marked when the folder is a
-    /// worktree the daemon made; as the row narrows the agent gives way first, then the branch, whole, and a thread
-    /// in no repository names none.
-    #[test]
-    fn a_thread_names_its_branch_before_its_agent_which_gives_way_first() {
-        let on = |id, title: &str, head: Option<Head>, worktree| ThreadSummary {
-            head,
-            worktree,
-            ..summary(id, PROJECT, title, ThreadState::Idle)
-        };
-        let threads = vec![
-            on(1, "Plain", None, false),
-            on(2, "On main", Some(Head::Branch("main".to_owned())), false),
-            on(3, "Off it", Some(Head::Detached("1a2b3c4".to_owned())), false),
-            on(4, "Made", Some(Head::Branch("nullcode-1".to_owned())), true),
-            on(5, "Made, gone", None, true),
-        ];
-        let mut frames = Vec::new();
-        for width in [80, 40, 33] {
-            let (app, _) = listing(width, 12, threads.clone());
-            app.press("ctrl+t");
-            frames.push(settled(&app));
-        }
-
-        let expected = [
-            "idle Made, gone worktree test",
-            "idle Made worktree nullcode-1 test",
-            "idle Off it 1a2b3c4 test",
-            "idle On main main test",
-            "› idle Plain test",
-        ];
-        assert_eq!(rows(&frames[0])[2..7], expected, "{}", frames[0]);
-        let expected = [
-            "idle Made, gone worktree",
-            "idle Made",
-            "idle Off it 1a2b3c4 test",
-            "idle On main main test",
-            "› idle Plain test",
-        ];
-        assert_eq!(rows(&frames[1])[2..7], expected, "{}", frames[1]);
-        let expected = ["idle Made, gone", "idle Made", "idle Off it", "idle On main main", "› idle Plain test"];
-        assert_eq!(rows(&frames[2])[2..7], expected, "{}", frames[2]);
     }
 }

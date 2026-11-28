@@ -13,6 +13,7 @@ mod translate;
 use crate::agent::{Agent, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
 use crate::child::group::Groups;
 use crate::child::{ANSWER_WITHIN, Adapter, Awaited, Owed, Ungiven};
+use crate::tools::{self, Bridge, Issued};
 use ask::{Asked, Question};
 use nullcode_protocol::DecodeError;
 use nullcode_protocol::{Answer, Model, ModelList, RuntimeMode, Selection, Settings, ThreadId};
@@ -25,6 +26,7 @@ use protocol::{
     TurnStartParams, TurnStartResponse, Unread, UserInput,
 };
 use serde::de::DeserializeOwned;
+use serde_json::json;
 use serde_json::value::RawValue;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
@@ -74,24 +76,35 @@ const UNANSWERABLE: &str = "Null Code does not answer this request.";
 /// What Codex is told of a request whose parameters Null Code cannot read.
 const UNREADABLE: &str = "Null Code cannot read this request.";
 
-/// Starts an app-server for a thread, or for none, in the given folder.
-type Launch = dyn Fn(Option<ThreadId>, PathBuf) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>> + Send + Sync;
+/// The daemon's tools that Codex is to call only directly, never from code it runs, which would call one that waits
+/// as a nested call and poll it.
+const DIRECT_ONLY: &[&str] = &["delegate_task"];
 
-/// How the daemon reaches Codex: how it starts an app-server for a thread.
+/// Starts an app-server for a thread, or for none, in the given folder, holding what it is handed for as long as it
+/// runs.
+type Launch = dyn Fn(Option<ThreadId>, PathBuf, Option<Issued>) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
+    + Send
+    + Sync;
+
+/// How the daemon reaches Codex: how it starts an app-server for a thread, and the bridge to the daemon's tools, if
+/// Codex is offered them.
 #[derive(Clone)]
 pub struct Codex {
     launch: Arc<Launch>,
     groups: Groups,
+    bridge: Option<Bridge>,
 }
 
 impl Codex {
     /// Reaches Codex through the app-servers `launch` makes.
     pub fn new(launch: impl Fn() -> io::Result<Adapter> + Send + Sync + 'static) -> Self {
-        let launch = move |_, _| -> Pin<Box<dyn Future<Output = _> + Send>> {
+        // An app-server with no process of its own has no program to hold a token for, so any it is handed is dead
+        // at once.
+        let launch = move |_, _, _| -> Pin<Box<dyn Future<Output = _> + Send>> {
             let server = launch();
             Box::pin(async { server })
         };
-        Self { launch: Arc::new(launch), groups: Groups::default() }
+        Self { launch: Arc::new(launch), groups: Groups::default(), bridge: None }
     }
 
     /// Reaches Codex through app-server processes, each started from the command `command` makes, in the thread's
@@ -104,15 +117,23 @@ impl Codex {
         let groups = Groups::default();
         let launch = {
             let groups = groups.clone();
-            move |thread, folder: PathBuf| -> Pin<Box<dyn Future<Output = _> + Send>> {
+            move |thread, folder: PathBuf, issued| -> Pin<Box<dyn Future<Output = _> + Send>> {
                 let (mut command, groups) = (command(), groups.clone());
                 command.env_clear().envs(environment.iter().cloned()).current_dir(folder);
                 Box::pin(async move {
-                    Adapter::spawn_holding(&mut command, "Codex's app-server", thread, &groups, ()).await
+                    Adapter::spawn(&mut command, "Codex's app-server", thread, &groups, issued).await
                 })
             }
         };
-        Self { launch: Arc::new(launch), groups }
+        Self { launch: Arc::new(launch), groups, bridge: None }
+    }
+
+    /// Offers Codex the daemon's tools, through `bridge`, which each conversation an app-server starts or resumes
+    /// starts as tool servers, with a token made as the app-server starts and live until its process group has
+    /// ended. Only an app-server [`Self::spawning`] starts holds its token, as one [`Self::new`] makes has no process
+    /// of its own.
+    pub fn offering(self, bridge: Bridge) -> Self {
+        Self { bridge: Some(bridge), ..self }
     }
 
     /// The `codex` on `PATH`, as the user runs it, with the sign-in and settings it has: it runs in the thread's
@@ -152,7 +173,7 @@ impl Codex {
         let Ok(here) = std::env::current_dir() else {
             return unlisted("Codex's app-server would not start to say which models Codex offers.");
         };
-        let Ok(mut adapter) = (self.launch)(None, here).await else {
+        let Ok(mut adapter) = (self.launch)(None, here, None).await else {
             return unlisted("Codex's app-server would not start to say which models Codex offers.");
         };
         if call::<InitializeResponse>(&mut adapter, 0, initialize()).await.is_err() {
@@ -346,7 +367,10 @@ impl Codex {
         folder: &Path,
         conversation: Option<&str>,
     ) -> Result<(Server, Settings), TurnFailed> {
-        let mut adapter = (self.launch)(Some(thread), folder.to_owned()).await.map_err(|error| match error.kind() {
+        let issued = self.bridge.as_ref().map(|bridge| bridge.issue(thread)).transpose();
+        let (bridged, held) = issued.map_err(|error| unsent(format!("Codex would not start: {error}")))?.unzip();
+        let config = bridged.as_ref().map(config);
+        let mut adapter = (self.launch)(Some(thread), folder.to_owned(), held).await.map_err(|error| match error.kind() {
             // Starting in a folder that is not there fails as a program that is not there does.
             io::ErrorKind::NotFound if !folder.is_dir() => unsent(format!(
                 "Codex would not start in this thread's folder, {}, which is not there.",
@@ -389,12 +413,12 @@ impl Codex {
         }
         let (request, doing) = match conversation {
             Some(id) => {
-                let params = ThreadResumeParams { thread_id: id.to_owned(), exclude_turns: true };
+                let params = ThreadResumeParams { thread_id: id.to_owned(), exclude_turns: true, config };
                 (ClientRequest::ThreadResume(params), "resume this thread's conversation")
             }
             None => {
                 let cwd = folder.to_str().expect("a thread's folder is valid UTF-8").to_owned();
-                (ClientRequest::ThreadStart(ThreadStartParams { cwd }), "start a conversation")
+                (ClientRequest::ThreadStart(ThreadStartParams { cwd, config }), "start a conversation")
             }
         };
         let loaded: ThreadResponse = call(&mut adapter, 2, request).await.map_err(|unanswered| {
@@ -413,6 +437,24 @@ impl Codex {
         let model = loaded.model.clone();
         Ok((Server { adapter, conversation: loaded.thread.id, version, model, next: 3 }, settings))
     }
+}
+
+/// The daemon's tools as Codex is to start them for a conversation, which it needs again each time an app-server
+/// resumes it: `tools` as the server `nullcode`, less what Codex is to call only directly, and again as
+/// `nullcode-direct`, with only that, kept out of the code Codex runs and out of the tools it holds back until asked
+/// for. Each is set by its own path, so that the user's own tool servers stay.
+fn config(tools: &tools::Server) -> protocol::Config {
+    let env: serde_json::Map<_, _> = tools.env.iter().map(|(name, value)| ((*name).to_owned(), json!(value))).collect();
+    let server = json!({"command": tools.command, "args": tools.args, "env": env});
+    let mut all = server.clone();
+    all["disabled_tools"] = json!(DIRECT_ONLY);
+    let mut direct = server;
+    direct["enabled_tools"] = json!(DIRECT_ONLY);
+    direct["omit_tools_from"] = json!(["code_mode", "deferred"]);
+    protocol::Config::from_iter([
+        ("mcp_servers.nullcode".to_owned(), all),
+        ("mcp_servers.nullcode-direct".to_owned(), direct),
+    ])
 }
 
 /// A message handed to an app-server to start a turn with.
@@ -1051,7 +1093,7 @@ mod tests {
         ];
         let codex = Codex::spawning(|| Command::new("env"), environment.clone());
 
-        let mut server = (codex.launch)(Some(ThreadId(1)), std::env::temp_dir()).await.unwrap();
+        let mut server = (codex.launch)(Some(ThreadId(1)), std::env::temp_dir(), None).await.unwrap();
         let mut given = Vec::new();
         while let Some(line) = server.line().await.unwrap() {
             given.push(line);
@@ -1072,7 +1114,7 @@ mod tests {
         let folder = std::env::temp_dir().canonicalize().unwrap();
         let codex = Codex::spawning(|| Command::new("pwd"), [("PATH".into(), std::env::var_os("PATH").unwrap())]);
 
-        let mut server = (codex.launch)(Some(ThreadId(1)), folder.clone()).await.unwrap();
+        let mut server = (codex.launch)(Some(ThreadId(1)), folder.clone(), None).await.unwrap();
 
         assert_eq!(server.line().await.unwrap().as_deref(), folder.to_str());
     }

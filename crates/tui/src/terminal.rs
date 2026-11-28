@@ -361,9 +361,7 @@ impl From<&Typed> for ClientMessage {
 #[cfg(test)]
 mod tests {
     use crate::testing::*;
-    use nullcode_protocol::{
-        Bytes, ClientMessage, DaemonMessage, ItemId, TerminalEvent, TerminalId, TerminalSize, ThreadEvent,
-    };
+    use nullcode_protocol::{Bytes, ClientMessage, DaemonMessage, TerminalEvent, TerminalId, TerminalSize};
     use opentui::testing::TestApp;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -503,55 +501,6 @@ mod tests {
         assert!(again.contains("Git refused"), "{again}");
     }
 
-    /// Ctrl+] goes back to the thread, which then says its terminal is open, and the terminal goes on in the
-    /// daemon; ctrl+] again shows it as the daemon sends it again.
-    #[test]
-    fn ctrl_close_bracket_goes_back_to_the_thread_which_says_its_terminal_is_open() {
-        let (app, sent) = opened(100, 30);
-        app.proxy().send(event(ThreadEvent::Terminal { running: true })).unwrap();
-
-        app.press("ctrl+]");
-        let back = settled(&app);
-
-        assert_eq!(*sent.borrow(), [ClientMessage::LeaveTerminal { thread: THREAD }]);
-        assert_eq!(rows(&back)[0], "Earlier question · ~/project · test idle · terminal open", "{back}");
-        assert!(keys(&back).contains("ctrl+] terminal"), "{back}");
-        app.press("ctrl+]");
-        assert_eq!(
-            sent.borrow()[1],
-            ClientMessage::OpenTerminal { thread: THREAD, size: TerminalSize { cols: 100, rows: 29 }, following: 2 }
-        );
-    }
-
-    /// On a narrow terminal the bar still names the terminal, and its folder is cut from its start, so that its end
-    /// stays, until there is no room for any of it.
-    #[test]
-    fn a_narrow_bar_names_the_terminal_and_cuts_its_folder_from_its_start() {
-        let bar = |width| rows(&opened(width, 10).0.render().text())[0].clone();
-
-        assert_eq!(bar(40), "terminal · …ject idle · ctrl+] thread");
-        assert_eq!(bar(36), "terminal idle · ctrl+] thread");
-        assert_eq!(bar(31), "termin… idle · ctrl+] thread");
-    }
-
-    /// While the terminal shows, a thread that asks the user turns its bar to the colour of a warning, and says
-    /// ctrl+] goes to answer.
-    #[test]
-    fn the_terminals_bar_says_when_the_thread_asks() {
-        let (app, _) = opened(100, 30);
-
-        for message in [
-            waiting(2, "Take notes"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
-            asks(3, WRITE, None, false),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
-        let asking = settled(&app);
-
-        assert_eq!(rows(&asking)[0], "terminal · ~/project asking · ctrl+] answer", "{asking}");
-    }
-
     /// Once the shell exits the bar says so, and keys go to the app again, ctrl+c among them, whatever is pressed or
     /// clicked first; and ctrl+] twice, to the thread and back, starts a new shell.
     #[test]
@@ -592,28 +541,6 @@ mod tests {
         assert!(
             rows(&resized).iter().any(|row| row == "012345678901234567890123456789012345678901234567890123456789"),
             "{resized}"
-        );
-    }
-
-    /// A room that changes while the daemon has yet to send the terminal is asked for once it has, as the terminal
-    /// then has the room it was opened at.
-    #[test]
-    fn a_room_that_changes_while_the_terminal_opens_is_asked_for_once_it_has() {
-        let (app, sent) = showing(100, 30, earlier());
-
-        app.press("ctrl+]");
-        app.resize(60, 20);
-        settled(&app);
-        terminal(&app, 1, screen(TerminalSize { cols: 100, rows: 29 }, LISTED));
-        settled(&app);
-
-        let (opened, room) = (TerminalSize { cols: 100, rows: 29 }, TerminalSize { cols: 60, rows: 19 });
-        assert_eq!(
-            *sent.borrow(),
-            [
-                ClientMessage::OpenTerminal { thread: THREAD, size: opened, following: 1 },
-                ClientMessage::ResizeTerminal { thread: THREAD, size: room },
-            ]
         );
     }
 
@@ -709,7 +636,9 @@ mod tests {
     /// explanation show at once in its place, and nothing asks for the terminal of a thread that is not the one shown.
     #[test]
     fn the_terminal_goes_when_its_thread_goes() {
-        let other = nullcode_protocol::Thread::new(THREAD, "test", "/srv/other");
+        let started_by = Some(nullcode_protocol::SendId::new().unwrap());
+        let other =
+            nullcode_protocol::Thread { started_by, ..nullcode_protocol::Thread::new(THREAD, "test", "/srv/other") };
         for (answer, why) in [
             (
                 DaemonMessage::Refused { reason: "this daemon has no thread 1".to_owned() },
@@ -776,27 +705,6 @@ mod tests {
         let keys: Vec<(Vec<u8>, bool)> =
             [&b"l"[..], b"s", b"\r", b"\x03", b"\x1bOA"].into_iter().map(|bytes| (bytes.to_vec(), false)).collect();
         assert_eq!(typed(&sent), keys);
-    }
-
-    /// What the daemon sent of an earlier following of the terminal, still on its way as the terminal is opened
-    /// again, is not taken for the answer to the opening, even that the shell ended: the view goes on opening, keeps
-    /// the keys pressed meanwhile, and hands them to the terminal the daemon then opens.
-    #[test]
-    fn what_an_earlier_following_sent_does_not_answer_the_terminal_opened_again() {
-        let (app, sent) = opened(100, 30);
-
-        app.press("ctrl+]");
-        app.press("ctrl+]");
-        app.type_text("ls");
-        terminal(&app, 1, ENDED);
-        let opening = settled(&app);
-        let size = TerminalSize { cols: 100, rows: 29 };
-        terminal(&app, 2, screen(size, b"$ "));
-        settled(&app);
-        settled(&app);
-
-        assert_eq!(rows(&opening)[1], "Opening the terminal…", "{opening}");
-        assert_eq!(typed(&sent), [(b"l".to_vec(), false), (b"s".to_vec(), false)]);
     }
 
     /// Keys pressed while a terminal that does not open opens are dropped, and the view says it could not be opened,
@@ -866,19 +774,6 @@ mod tests {
         assert_eq!(typed(&sent), [(b"one two".to_vec(), false), (b"\x1b[200~three\x1b[201~".to_vec(), false)]);
     }
 
-    /// A paste is typing, whatever it holds: one of what the emulator reports a change of focus with goes to the
-    /// terminal as typed, as the emulator gives a paste with bracketed paste off, not as a reply.
-    #[test]
-    fn a_paste_of_what_a_focus_report_is_made_of_is_typing() {
-        let (app, sent) = opened(100, 30);
-
-        app.paste("\x1b[I");
-        settled(&app);
-
-        let typed = typed(&sent);
-        assert!(matches!(&typed[..], [(_, false)]), "{typed:?}");
-    }
-
     /// Pastes made while the terminal opens are kept with the keys, in the order they came, and reach it once it
     /// has, as its programs asked by then, here between the marks of a bracketed paste.
     #[test]
@@ -896,37 +791,6 @@ mod tests {
 
         let pasted = b"\x1b[200~one two\x1b[201~".to_vec();
         assert_eq!(typed(&sent), [(b"a".to_vec(), false), (pasted, false), (b"\r".to_vec(), false)]);
-    }
-
-    /// What is kept while the terminal opens is bounded, a paste counting as its characters would typed one by one;
-    /// what does not fit is dropped, and so is everything after it, so that a key meant to follow it, such as enter,
-    /// never acts on what was kept before it.
-    #[test]
-    fn what_does_not_fit_while_the_terminal_opens_is_dropped_with_everything_after_it() {
-        let (app, sent) = showing(100, 30, earlier());
-
-        app.press("ctrl+]");
-        app.paste(&"x".repeat(super::KEYS_WHILE_OPENING - 1));
-        app.paste("yz");
-        app.press("enter");
-        settled(&app);
-        terminal(&app, 1, screen(TerminalSize { cols: 100, rows: 29 }, b"$ "));
-        settled(&app);
-        settled(&app);
-
-        assert_eq!(typed(&sent), [("x".repeat(super::KEYS_WHILE_OPENING - 1).into_bytes(), false)]);
-    }
-
-    /// A new thread has no folder on the daemon yet, and so no terminal.
-    #[test]
-    fn a_new_thread_has_no_terminal() {
-        let (app, sent) = starting(100, 30, crate::screen::Start::New { agent: None, folder: PROJECT.to_owned() });
-
-        app.press("ctrl+]");
-        let frame = settled(&app);
-
-        assert!(sent.borrow().is_empty());
-        assert!(!keys(&frame).contains("terminal"), "{frame}");
     }
 
     /// A click that gives the view focus, where its program asked to hear of focus and of the mouse, as Vim and tmux

@@ -154,7 +154,7 @@ pub(crate) fn settled(app: &TestApp) -> String {
 
 /// The link's word that its connection to the daemon ended, and that it is bringing the link back.
 pub(crate) fn dropped() -> Disconnected {
-    Disconnected { reason: "the daemon closed the connection".to_owned(), retrying: true, unsent: Vec::new() }
+    Disconnected { reason: "the daemon closed the connection".to_owned(), retrying: true }
 }
 
 pub(crate) fn event(event: ThreadEvent) -> DaemonMessage {

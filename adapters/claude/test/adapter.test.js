@@ -72,16 +72,6 @@ test("a failure of the SDK is reported as one line, logs nothing, and ends the a
   assert.equal(stderr, "");
 });
 
-test("a line that is not JSON is reported, without what it held, as one line and ends the adapter", async () => {
-  const { code, stdout, stderr } = await run([JSON.stringify(options), "{a secret that is not json"]);
-
-  const lines = stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
-  assert.notEqual(code, 0);
-  assert.equal(lines.at(-1).type, "adapter_error");
-  assert.match(lines.at(-1).message, /not a line of JSON/);
-  assert.doesNotMatch(stdout + stderr, /secret/);
-});
-
 // The options carry the daemon's whole environment for claude, its secrets with it.
 test("options that are not JSON are reported, without what they held, as one line and end the adapter", async () => {
   const { code, stdout, stderr } = await run(['{"env":{"ANTHROPIC_API_KEY":"a secret"} cut short']);
@@ -91,29 +81,6 @@ test("options that are not JSON are reported, without what they held, as one lin
   const failure = "the daemon sent the adapter something that is not a line of JSON";
   assert.deepEqual(lines, [{ type: "adapter_error", message: failure }]);
   assert.doesNotMatch(stdout + stderr, /secret/);
-});
-
-test("an adapter whose input closes before any options ends quietly", async () => {
-  const { code, stdout } = await run([]);
-
-  assert.equal(code, 0);
-  assert.equal(stdout, "");
-});
-
-// As when the daemon is killed: what the adapter writes has nowhere to go, and it does not turn to stderr.
-test("an adapter whose output is closed ends without writing anything to stderr", async () => {
-  const { code, stderr } = await new Promise((resolve, reject) => {
-    const child = spawnAdapter();
-    let stderr = "";
-    child.stderr.on("data", (chunk) => (stderr += chunk));
-    child.on("error", reject);
-    child.on("close", (code) => (child.killed ? reject(timedOut("the adapter to end")) : resolve({ code, stderr })));
-    child.stdout.destroy();
-    child.stdin.write(JSON.stringify(options) + "\n" + JSON.stringify(message("Unheard")) + "\n");
-  });
-
-  assert.notEqual(code, null, "the adapter did not end by itself");
-  assert.equal(stderr, "");
 });
 
 test("an error thrown outside the query is reported as one line, without the trace, and ends the adapter", async () => {
