@@ -659,10 +659,7 @@ async fn a_command_the_user_denies_is_declined_and_codex_carries_on() {
         ]
     );
     let request = &thread.items[2];
-    assert_eq!(
-        request.request,
-        Some(Request { call: Some(thread.items[1].id), deliberate: false, answer: Some(Answer::Deny) })
-    );
+    assert_eq!(request.request, Some(Request { call: Some(thread.items[1].id), answer: Some(Answer::Deny) }));
     let [Attachment::Inline { text, .. }] = &request.attachments[..] else { panic!("{request:#?}") };
     assert_eq!(text, "command: /bin/bash -lc 'rm draft.txt'\ncwd: /work\nreason: Removing a file needs your approval.");
     assert_eq!(given, [turn_start(3, "conversation", "Tidy up"), decided(0, "decline")]);
@@ -688,7 +685,7 @@ async fn more_access_the_user_allows_is_granted_as_asked_for_the_turn() {
     let (thread, given) = answering(exchanges, &["Fetch it"], Some(Answer::Allow)).await;
 
     let detail = "network\ncwd: /work\nreason: Fetching the crate needs the network.";
-    assert_eq!(request_shown(&thread), ("Let Codex have more access for this turn", true, detail));
+    assert_eq!(request_shown(&thread), ("Let Codex have more access for this turn", detail));
     assert_eq!(given, [turn_start(3, "conversation", "Fetch it"), granted]);
 }
 
@@ -862,7 +859,7 @@ async fn a_tool_servers_request_the_user_allows_is_answered_with_its_form_filled
     let (thread, given) = answering(exchanges, &["Check the task"], Some(Answer::Allow)).await;
 
     let detail = "server: nullcode\nmessage: Allow the nullcode MCP server to run tool \"task_status\"?";
-    assert_eq!(request_shown(&thread), ("Allow the nullcode MCP server to run tool \"task_status\"?", false, detail));
+    assert_eq!(request_shown(&thread), ("Allow the nullcode MCP server to run tool \"task_status\"?", detail));
     assert_eq!(given[1..], [accepted]);
 }
 
@@ -1100,14 +1097,14 @@ fn asks_command(params: Value) -> Value {
     json!({"id": 0, "method": "item/commandExecution/requestApproval", "params": params})
 }
 
-/// The request the user was asked: its line, whether allowing it must be deliberate, and its detail.
-fn request_shown(thread: &Thread) -> (&str, bool, &str) {
+/// The request the user was asked: its line and its detail.
+fn request_shown(thread: &Thread) -> (&str, &str) {
     let request = thread.items.iter().find(|item| item.kind == PermissionRequest).expect("a request was put");
     let detail = match &request.attachments[..] {
         [Attachment::Inline { text, .. }] => text.as_str(),
         _ => "",
     };
-    (request.text.as_str(), request.request.as_ref().unwrap().deliberate, detail)
+    (request.text.as_str(), detail)
 }
 
 /// A request to reach a host over the network shows the host and the protocol, whatever call it is of.
@@ -1121,7 +1118,7 @@ async fn a_request_to_reach_a_host_shows_the_host_and_the_protocol() {
     let (thread, given) = put(before, request, Some(Answer::Allow), decided(0, "accept")).await;
 
     let detail = "network: crates.io over https\nreason: Fetching needs the network.";
-    assert_eq!(request_shown(&thread), ("Run rm draft.txt", false, detail));
+    assert_eq!(request_shown(&thread), ("Run rm draft.txt", detail));
     assert_eq!(given, [decided(0, "accept")]);
 }
 
@@ -1134,7 +1131,7 @@ async fn every_line_of_what_a_request_would_run_is_shown() {
     let (thread, _) = put(Vec::new(), request, Some(Answer::Deny), decided(0, "decline")).await;
 
     let detail = "command: \necho first\necho second\ncwd: /work";
-    assert_eq!(request_shown(&thread), ("Run echo first", false, detail));
+    assert_eq!(request_shown(&thread), ("Run echo first", detail));
 }
 
 /// A request Null Code cannot read, such as one nested deeper than it reads, is refused in JSON-RPC's own terms, and

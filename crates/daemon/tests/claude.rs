@@ -618,7 +618,7 @@ async fn a_recorded_request_the_user_allows_lets_the_call_run() {
     assert_eq!((conversation[2].1, conversation[3].1), (command, command));
     let request = &thread.items[3];
     let call = Some(thread.items[2].id);
-    assert_eq!(request.request, Some(Request { call, deliberate: false, answer: Some(Answer::Allow) }));
+    assert_eq!(request.request, Some(Request { call, answer: Some(Answer::Allow) }));
     let [Attachment::Inline { text, .. }] = &request.attachments[..] else { panic!("{request:#?}") };
     assert_eq!(
         text,
@@ -639,7 +639,7 @@ async fn a_recorded_request_the_user_denies_fails_the_call_and_claude_carries_on
         [(ToolCall, write, true), (PermissionRequest, write, false), (AssistantText, "write permission denied", false)]
     );
     let call = Some(thread.items[1].id);
-    assert_eq!(thread.items[2].request, Some(Request { call, deliberate: false, answer: Some(Answer::Deny) }));
+    assert_eq!(thread.items[2].request, Some(Request { call, answer: Some(Answer::Deny) }));
 }
 
 /// The lines of a turn in session `s` that answers the message last sent and has streamed "Partial" so far.

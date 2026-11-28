@@ -124,11 +124,6 @@ impl Conversation {
         &self.thread
     }
 
-    /// Whether enter allows the request that asks, as ctrl+y has asked it to, rather than send.
-    pub fn enter_allows(&self) -> bool {
-        matches!(self.asking, Some(Asking { answering: Answering::Request { ready: true }, .. }))
-    }
-
     /// Takes it that the message box holds `typed`.
     pub fn set_typed(&mut self, app: &App, typed: String) {
         if self.typed != typed {
@@ -140,7 +135,6 @@ impl Conversation {
     /// Takes it that the daemon can be asked about the thread, or that it cannot.
     pub fn set_reachable(&mut self, app: &App, reachable: bool) {
         self.reachable = reachable;
-        self.cancel(app);
         self.draw_panel(app);
     }
 
@@ -153,29 +147,25 @@ impl Conversation {
     }
 
     /// What the panel would show of the request or the question that asks, in rows at the terminal's width, if one
-    /// asks. Its keys want the most rows any of the ways it names them takes, so that pressing one moves nothing, and
-    /// a question's choices a row each with them; and none while they cannot act or the panel is too narrow for one
-    /// of them whole.
+    /// asks. Its keys want the rows that naming them takes, and a question's choices a row each with them; and none
+    /// while they cannot act or the panel is too narrow for one of them whole.
     pub fn wants(&self, app: &App) -> Option<page::Request> {
         let (asking, item) = self.asking_item()?;
         let room = panel_room(app);
         let (line, glanced, named, choices) = match &asking.answering {
-            Answering::Request { .. } => {
+            Answering::Request => {
                 let glanced = item.attachments.iter().flat_map(glance).count().min(GLANCE_LINES + 1);
-                let deliberate = item.request.is_some_and(|request| request.deliberate);
-                let named =
-                    if deliberate { vec![hints(true, false), hints(true, true)] } else { vec![hints(false, false)] };
-                (request_line(item), glanced, named, 0)
+                (request_line(item), glanced, REQUEST_HINTS, 0)
             }
             Answering::Question(_) => {
                 let (at, question, count) = shown_question(item)?;
-                (question_line(question, at, count), 0, vec![QUESTION_HINTS], choice_rows(question).len())
+                (question_line(question, at, count), 0, QUESTION_HINTS, choice_rows(question).len())
             }
         };
         let line = wrapped(app, &self.led(app, asking, line), room).len().min(LINE_ROWS);
-        let whole = named.iter().flat_map(|hints| hints.iter()).all(|hint| hint.chars().count() <= room);
+        let whole = named.iter().all(|hint| hint.chars().count() <= room);
         let keys = match self.reachable && whole {
-            true => choices + named.iter().map(|hints| hint_rows(hints, room).len()).max().unwrap_or(0),
+            true => choices + hint_rows(named, room).len(),
             false => 0,
         };
         let rows = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
@@ -201,16 +191,11 @@ impl Conversation {
         self.showing && self.given.keys > 0
     }
 
-    /// Starts the answer keys' moment over if what asks came into view or left it since it `was` in view, and
-    /// cancels an allow begun if it left, so that the keys never answer what the user has not seen as it stands with
-    /// them.
+    /// Starts the answer keys' moment over if what asks came into view or left it since it `was` in view, so that the
+    /// keys never answer what the user has not seen as it stands with them.
     fn seen(&mut self, app: &App, was: bool) {
-        if self.in_view() == was {
-            return;
-        }
-        self.arm(app);
-        if was && let Some(Asking { answering: Answering::Request { ready }, .. }) = &mut self.asking {
-            *ready = false;
+        if self.in_view() != was {
+            self.arm(app);
         }
     }
 
@@ -493,7 +478,7 @@ impl Conversation {
             let after = now.as_ref().map(|(thread, item, ..)| (*thread, *item));
             let answering = |kind| match kind {
                 ItemKind::Question => Answering::Question(Choosing::default()),
-                _ => Answering::Request { ready: false },
+                _ => Answering::Request,
             };
             self.asking = now.map(|(thread, item, kind, shown)| Asking {
                 thread,
@@ -582,9 +567,8 @@ impl Conversation {
             if acts { named.join("\n") } else { vec![" "; named.len()].join("\n") }
         };
         let (line, attachments, keys) = match &asking.answering {
-            Answering::Request { ready } => {
-                let deliberate = item.request.is_some_and(|request| request.deliberate);
-                let keys = vec![named(hints(deliberate, *ready), asking.armed).into()];
+            Answering::Request => {
+                let keys = vec![named(REQUEST_HINTS, asking.armed).into()];
                 (request_line(item), &item.attachments[..], keys)
             }
             Answering::Question(choosing) => {
@@ -609,42 +593,31 @@ impl Conversation {
     }
 
     /// Acts on `key` before the message box sees it, and says what it did. The keys that answer what asks are never
-    /// text, so the message box keeps every other key; enter allows a request ctrl+y was pressed for, and any other
-    /// key cancels that.
+    /// text, so the message box keeps every other key.
     pub fn key(&mut self, app: &App, key: &KeyEvent) -> Key {
         if key.matches("escape") && self.reachable && self.delegates() {
-            self.cancel(app);
             return Key::Sends(ClientMessage::Stop { thread: self.thread.id });
         }
         if key.matches("escape")
             && let Some(turn) = self.interruptible()
         {
-            self.cancel(app);
             return Key::Sends(ClientMessage::Interrupt { thread: self.thread.id, turn });
         }
         match self.asking.as_ref().filter(|_| self.reachable).map(|asking| &asking.answering) {
-            Some(Answering::Request { .. }) => self.request_key(app, key),
+            Some(Answering::Request) => self.request_key(app, key),
             Some(Answering::Question(_)) => self.questions_key(app, key),
             None if key.matches("ctrl+y") || key.matches("ctrl+n") => Key::Taken,
             None => Key::Passed,
         }
     }
 
-    /// Acts on `key` for the request that asks: ctrl+y allows it, or for one to be allowed deliberately readies enter
-    /// to, and ctrl+n denies it.
+    /// Acts on `key` for the request that asks: ctrl+y allows it, and ctrl+n denies it.
     fn request_key(&mut self, app: &App, key: &KeyEvent) -> Key {
         let (allow, deny) = (key.matches("ctrl+y"), key.matches("ctrl+n"));
-        let Some(&Asking { thread, item: request, armed, answering: Answering::Request { ready }, .. }) =
-            self.asking.as_ref()
-        else {
+        let Some(&Asking { thread, item: request, armed, .. }) = self.asking.as_ref() else {
             return Key::Passed;
         };
-        let answer = |answer| Key::Sends(ClientMessage::Answer { thread, item: request, answer });
-        if ready && key.matches("enter") {
-            return answer(Answer::Allow);
-        }
         if !allow && !deny {
-            self.cancel(app);
             return Key::Passed;
         }
         // A key pressed as a request comes, or held down since one was answered, is not yet an answer.
@@ -657,20 +630,8 @@ impl Conversation {
         if key.kind == KeyEventKind::Repeat {
             return Key::Taken;
         }
-        let deliberate = asked_in(&self.thread, &self.delegated, thread, request)
-            .and_then(|item| item.request)
-            .is_some_and(|asked| asked.deliberate);
-        match (deny, deliberate) {
-            (true, _) => answer(Answer::Deny),
-            (false, false) => answer(Answer::Allow),
-            (false, true) => {
-                if let Some(Asking { answering: Answering::Request { ready }, .. }) = &mut self.asking {
-                    *ready = true;
-                }
-                self.draw_panel(app);
-                Key::Taken
-            }
-        }
+        let answer = if allow { Answer::Allow } else { Answer::Deny };
+        Key::Sends(ClientMessage::Answer { thread, item: request, answer })
     }
 
     /// Acts on `key` for the questions that ask, the first without a reply shown: tab and shift+tab move the mark down
@@ -721,16 +682,6 @@ impl Conversation {
             return Key::Taken;
         };
         Key::Sends(ClientMessage::Reply { thread: asking.thread, item: asking.item, question: at, reply })
-    }
-
-    /// Cancels an allow begun, if one was.
-    pub fn cancel(&mut self, app: &App) {
-        if let Some(Asking { answering: Answering::Request { ready }, .. }) = &mut self.asking
-            && *ready
-        {
-            *ready = false;
-            self.draw_panel(app);
-        }
     }
 
     /// What the user can interrupt the turn that runs by, if the daemon can be reached: the item that opened it, or,
@@ -826,9 +777,8 @@ struct Asking {
 
 /// How far the user has come in answering what asks.
 enum Answering {
-    /// A permission request, and whether ctrl+y has been pressed for it, one to be allowed deliberately, so that enter
-    /// allows it.
-    Request { ready: bool },
+    /// A permission request.
+    Request,
     /// The question shown, of those that ask, and where the user stands in choosing among its rows.
     Question(Choosing),
 }
@@ -1035,15 +985,8 @@ fn request_line(request: &Item) -> String {
     format!("? {}", printable(&request.text))
 }
 
-/// The keys that answer a request, to be allowed only deliberately if `deliberate`, and with ctrl+y pressed for it
-/// if `ready`.
-fn hints(deliberate: bool, ready: bool) -> &'static [&'static str] {
-    match (deliberate, ready) {
-        (false, _) => &["ctrl+y allow", "ctrl+n deny"],
-        (true, false) => &["ctrl+y then enter allow", "ctrl+n deny"],
-        (true, true) => &["enter allow", "ctrl+n deny", "any other key cancels"],
-    }
-}
+/// The keys that answer a request.
+const REQUEST_HINTS: &[&str] = &["ctrl+y allow", "ctrl+n deny"];
 
 /// `hints` in rows of at most `width` columns, as many to a row as fit.
 fn hint_rows(hints: &[&str], width: usize) -> Vec<String> {
@@ -1618,7 +1561,7 @@ mod tests {
     /// that a key meant for something else, pressed as a request comes, answers nothing.
     #[test]
     fn the_answer_keys_act_and_show_only_once_the_request_has_asked_for_a_moment() {
-        let (app, sent) = asked_unarmed_with(Some(ItemId(3)), false);
+        let (app, sent) = asked_unarmed_with(Some(ItemId(3)));
         let coming = settled(&app);
         app.press("ctrl+y");
         app.press("ctrl+n");
@@ -1634,69 +1577,31 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow()), [answer(4, Answer::Deny)]);
     }
 
-    /// A request the agent says a stray keystroke must not allow takes two different keys, ctrl+y and then enter,
-    /// and the panel says what is left. Enter then allows and sends nothing; ctrl+y again, held or let go, changes
-    /// nothing; any other key cancels it and does what it always does. Denying it still takes one key.
-    #[test]
-    fn a_request_to_be_allowed_deliberately_takes_ctrl_y_then_enter_and_any_other_key_cancels() {
-        let ctrl_y = KeyEvent::from_shortcut("ctrl+y").unwrap();
-        let (app, sent) = asked_with(Some(ItemId(3)), true);
-        let before = settled(&app);
-        app.press("ctrl+y");
-        app.event(Event::Key(KeyEvent { kind: KeyEventKind::Release, ..ctrl_y }));
-        app.event(Event::Key(KeyEvent { kind: KeyEventKind::Repeat, ..ctrl_y }));
-        app.press("ctrl+y");
-        let after = settled(&app);
-        let sent_after = sent.borrow().clone();
-        app.press("x");
-        let cancelled = settled(&app);
-        app.press("ctrl+y");
-        app.press("enter");
-
-        assert_eq!(panel(&before).last().unwrap(), "ctrl+y then enter allow · ctrl+n deny", "{before}");
-        assert_eq!(panel(&after).last().unwrap(), "enter allow · ctrl+n deny · any other key cancels", "{after}");
-        assert_eq!(keys(&after), "esc interrupt · ctrl+t threads · ctrl+o changes · ctrl+c quit", "{after}");
-        assert!(sent_after.is_empty(), "ctrl+y alone sent {sent_after:?}");
-        assert_eq!(panel(&cancelled).last().unwrap(), "ctrl+y then enter allow · ctrl+n deny", "{cancelled}");
-        assert!(cancelled.contains("│ x"), "the other key did not reach the message box:\n{cancelled}");
-        assert_eq!(unnamed(&sent.borrow()), [answer(4, Answer::Allow)], "enter sent the message box");
-        assert!(settled(&app).contains("│ x"), "the message box was emptied");
-
-        for keys in [&["ctrl+n"][..], &["ctrl+y", "ctrl+n"]] {
-            let (app, sent) = asked_with(Some(ItemId(3)), true);
-            keys.iter().for_each(|&key| app.press(key));
-            assert_eq!(unnamed(&sent.borrow()), [answer(4, Answer::Deny)], "{keys:?}");
-        }
-    }
-
     /// With more than one request open, the oldest asks, in the panel, and the others wait their turn in the
-    /// conversation; the keys answer only the one asking. When the one asking changes, the panel follows it, an
-    /// allow begun on the one before is cancelled, and the keys wait their moment again.
+    /// conversation; the keys answer only the one asking. When the one asking changes, the panel follows it, and the
+    /// keys wait their moment again.
     #[test]
     fn with_requests_open_the_oldest_asks_the_others_wait_their_turn_and_the_keys_answer_the_one_asking() {
-        let (app, sent) = asked_with(Some(ItemId(3)), true);
-        for message in [started(5, ItemKind::ToolCall, "Bash ls"), asks(6, "Run ls", Some(ItemId(5)), true)] {
+        let (app, sent) = asked_with(Some(ItemId(3)));
+        for message in [started(5, ItemKind::ToolCall, "Bash ls"), asks(6, "Run ls", Some(ItemId(5)))] {
             app.proxy().send(message).unwrap();
         }
         let two = settled(&app);
-        app.press("ctrl+y");
         app.proxy().send(event(ThreadEvent::ItemFailed { item: ItemId(4) })).unwrap();
         let next = settled(&app);
         app.press("ctrl+y");
+        let sent_at_once = sent.borrow().clone();
         app.advance(ARM_AFTER);
         let next_asking = settled(&app);
-        app.press("enter");
-        let sent_after_enter = sent.borrow().clone();
         app.press("ctrl+y");
-        app.press("enter");
 
         assert_eq!(panel(&two)[0], format!("? {WRITE}"), "{two}");
         assert!(in_order(&two, &[&format!("? {WRITE} · asking"), "? Run ls · waits its turn"]), "{two}");
         assert!(!two.contains("○ Bash ls"), "the waiting request's call shows besides it:\n{two}");
         assert_eq!(panel(&next), ["? Run ls", ""], "the panel did not follow the request that asks:\n{next}");
         assert!(next.contains("? Run ls · asking"), "{next}");
-        assert_eq!(panel(&next_asking).last().unwrap(), "ctrl+y then enter allow · ctrl+n deny", "{next_asking}");
-        assert!(sent_after_enter.is_empty(), "an allow begun on the request before allowed this one");
+        assert_eq!(panel(&next_asking).last().map(String::as_str), Some(ALLOW), "{next_asking}");
+        assert!(sent_at_once.is_empty(), "a key answered the request the moment it came to ask: {sent_at_once:?}");
         assert_eq!(unnamed(&sent.borrow()), [answer(6, Answer::Allow)]);
     }
 
@@ -1709,7 +1614,7 @@ mod tests {
             let (call, request) = (5 + 2 * step, 6 + 2 * step);
             for message in [
                 started(call, ItemKind::ToolCall, &format!("Bash step {step}")),
-                asks(request, &format!("Run step {step}"), Some(ItemId(call)), false),
+                asks(request, &format!("Run step {step}"), Some(ItemId(call))),
                 attached(request, inline(&format!("command: step {step}"))),
             ] {
                 app.proxy().send(message).unwrap();
@@ -1743,7 +1648,7 @@ mod tests {
             waiting(30, "Take notes"),
             event(ThreadEvent::TurnStarted { message: ItemId(30) }),
             started(31, ItemKind::ToolCall, WRITE),
-            asks(32, WRITE, Some(ItemId(31)), false),
+            asks(32, WRITE, Some(ItemId(31))),
             attached(32, inline(INPUT)),
         ] {
             app.proxy().send(message).unwrap();
@@ -1822,7 +1727,7 @@ mod tests {
     #[test]
     fn a_request_about_no_call_shown_asks_by_itself_and_says_how_it_was_answered() {
         for call in [None, Some(ItemId(99))] {
-            let (app, _) = asked_with(call, false);
+            let (app, _) = asked_with(call);
 
             let pending = app.render().text();
             app.proxy().send(event(ThreadEvent::Answered { item: ItemId(4), answer: Answer::Deny })).unwrap();
@@ -2061,7 +1966,7 @@ mod tests {
     fn a_request_that_comes_while_a_question_asks_waits_its_turn_behind_it() {
         let (app, sent) = questioned(80, 30, vec![library()]);
         app.press("tab");
-        for message in [started(5, ItemKind::ToolCall, "Bash ls"), asks(6, "Run ls", Some(ItemId(5)), false)] {
+        for message in [started(5, ItemKind::ToolCall, "Bash ls"), asks(6, "Run ls", Some(ItemId(5)))] {
             app.proxy().send(message).unwrap();
         }
         let waits = settled(&app);
@@ -2215,19 +2120,14 @@ mod tests {
 
     /// A client that opens the thread late draws exactly what one that watched every event come draws, a moment after
     /// every event, once the answer keys act for each: whatever became of each request, allowed, denied, withdrawn, or
-    /// ended by an interrupt, whether it asked through its call or by itself, deliberate or not, while others wait
-    /// their turn behind it; and of questions, replied to or ended without, asking before requests and behind them.
+    /// ended by an interrupt, whether it asked through its call or by itself, while others wait their turn behind it;
+    /// and of questions, replied to or ended without, asking before requests and behind them.
     #[test]
     fn a_late_client_draws_what_a_watching_client_draws_after_every_event() {
         let item = ItemId;
         let text = str::to_owned;
-        let asked = |id, text: &str, call, deliberate| ThreadEvent::Asked {
-            item: ItemId(id),
-            text: text.to_owned(),
-            call,
-            deliberate,
-            input: None,
-        };
+        let asked =
+            |id, text: &str, call| ThreadEvent::Asked { item: ItemId(id), text: text.to_owned(), call, input: None };
         let input = |id, text: &str| ThreadEvent::AttachmentAdded { item: ItemId(id), attachment: inline(text) };
         let events = [
             ThreadEvent::MessageWaiting { item: item(2), text: text("Take notes"), send_id: None, selection: None },
@@ -2237,24 +2137,24 @@ mod tests {
             ThreadEvent::TextAppended { item: item(4), text: text(" the notes.") },
             ThreadEvent::ItemCompleted { item: item(4) },
             ThreadEvent::ItemStarted { item: item(5), kind: ItemKind::ToolCall, text: text("Write a.txt") },
-            asked(6, "Write a.txt", Some(item(5)), false),
+            asked(6, "Write a.txt", Some(item(5))),
             input(6, "file_path: a.txt"),
             ThreadEvent::Answered { item: item(6), answer: Answer::Allow },
             input(5, "wrote a.txt"),
             ThreadEvent::ItemCompleted { item: item(5) },
             ThreadEvent::ItemStarted { item: item(7), kind: ItemKind::ToolCall, text: text("Bash rm -rf build") },
-            asked(8, "Run rm -rf build", Some(item(7)), true),
+            asked(8, "Run rm -rf build", Some(item(7))),
             input(8, "command: rm -rf build"),
-            asked(9, "Fetch example.com", None, false),
+            asked(9, "Fetch example.com", None),
             input(9, "url: https://example.com"),
-            asked(10, "Search the web", Some(item(99)), false),
+            asked(10, "Search the web", Some(item(99))),
             input(10, "query: notes"),
             ThreadEvent::Answered { item: item(8), answer: Answer::Deny },
             ThreadEvent::ItemFailed { item: item(7) },
             ThreadEvent::Answered { item: item(9), answer: Answer::Allow },
             ThreadEvent::ItemFailed { item: item(10) },
             ThreadEvent::ItemStarted { item: item(11), kind: ItemKind::ToolCall, text: text("Read b.txt") },
-            asked(12, "Read b.txt", Some(item(11)), false),
+            asked(12, "Read b.txt", Some(item(11))),
             ThreadEvent::ItemFailed { item: item(12) },
             ThreadEvent::ItemFailed { item: item(11) },
             ThreadEvent::ItemStarted { item: item(13), kind: ItemKind::AssistantText, text: text("Done") },
@@ -2266,8 +2166,8 @@ mod tests {
             ThreadEvent::Replied { item: item(21), reply: Reply::Wrote(text("No")) },
             ThreadEvent::Questioned { item: item(22), questions: vec![library()] },
             ThreadEvent::ItemStarted { item: item(14), kind: ItemKind::ToolCall, text: text("Bash sleep 60") },
-            asked(15, "Run sleep 60", Some(item(14)), false),
-            asked(16, "Write c.txt", None, true),
+            asked(15, "Run sleep 60", Some(item(14))),
+            asked(16, "Write c.txt", None),
             input(16, "file_path: c.txt"),
             ThreadEvent::Questioned { item: item(23), questions: vec![features()] },
             ThreadEvent::ItemFailed { item: item(22) },
@@ -2313,9 +2213,9 @@ mod tests {
             waiting(2, "List"),
             event(ThreadEvent::TurnStarted { message: ItemId(2) }),
             started(3, ItemKind::ToolCall, "Bash \x1b[1mls\x1b[0m"),
-            asks(4, "Run \x1b]0;title\x07ls", Some(ItemId(3)), false),
+            asks(4, "Run \x1b]0;title\x07ls", Some(ItemId(3))),
             attached(4, inline("command: \x1b[32mls\x1b[0m")),
-            asks(5, "Fetch \x1b[4mexample.com\x1b[0m", None, false),
+            asks(5, "Fetch \x1b[4mexample.com\x1b[0m", None),
             attached(5, inline("url: \x1b[4mexample.com\x1b[0m")),
         ] {
             app.proxy().send(message).unwrap();
@@ -2472,7 +2372,7 @@ mod tests {
                 waiting(2, "Run it"),
                 event(ThreadEvent::TurnStarted { message: ItemId(2) }),
                 started(3, ItemKind::ToolCall, "Bash ls"),
-                asks(4, text, Some(ItemId(3)), false),
+                asks(4, text, Some(ItemId(3))),
             ] {
                 app.proxy().send(message).unwrap();
             }
@@ -2489,8 +2389,8 @@ mod tests {
         for message in [
             waiting(2, "Run it"),
             event(ThreadEvent::TurnStarted { message: ItemId(2) }),
-            asks(4, "Run it", None, false),
-            asks(5, "\x07", None, false),
+            asks(4, "Run it", None),
+            asks(5, "\x07", None),
         ] {
             app.proxy().send(message).unwrap();
         }

@@ -182,22 +182,22 @@ pub(crate) const WRITE: &str = "Write /home/someone/project/notes.txt";
 pub(crate) const INPUT: &str = "file_path: /home/someone/project/notes.txt\ncontent: Two\nlines";
 
 /// A screen whose running turn calls a tool, as the item 3, and asks permission for it as the item 4, about
-/// the call `call`, to be allowed only deliberately if `deliberate`.
-pub(crate) fn asked_with(call: Option<ItemId>, deliberate: bool) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
-    let (app, sent) = asked_unarmed_with(call, deliberate);
+/// the call `call`.
+pub(crate) fn asked_with(call: Option<ItemId>) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+    let (app, sent) = asked_unarmed_with(call);
     app.advance(ARM_AFTER);
     settled(&app);
     (app, sent)
 }
 
 /// The screen of [`asked_with`], the moment the request comes to ask.
-pub(crate) fn asked_unarmed_with(call: Option<ItemId>, deliberate: bool) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+pub(crate) fn asked_unarmed_with(call: Option<ItemId>) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     let (app, sent) = screen_of_height(30);
     for message in [
         waiting(2, "Take notes"),
         event(ThreadEvent::TurnStarted { message: ItemId(2) }),
         started(3, ItemKind::ToolCall, WRITE),
-        asks(4, WRITE, call, deliberate),
+        asks(4, WRITE, call),
         attached(4, inline(INPUT)),
     ] {
         app.proxy().send(message).unwrap();
@@ -206,14 +206,14 @@ pub(crate) fn asked_unarmed_with(call: Option<ItemId>, deliberate: bool) -> (Tes
     (app, sent)
 }
 
-pub(crate) fn asks(item: u64, text: &str, call: Option<ItemId>, deliberate: bool) -> DaemonMessage {
-    event(ThreadEvent::Asked { item: ItemId(item), text: text.to_owned(), call, deliberate, input: None })
+pub(crate) fn asks(item: u64, text: &str, call: Option<ItemId>) -> DaemonMessage {
+    event(ThreadEvent::Asked { item: ItemId(item), text: text.to_owned(), call, input: None })
 }
 
 /// A screen whose running turn asks permission to write notes, as the item 4, about the call it shows as the
 /// item 3.
 pub(crate) fn asked() -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
-    asked_with(Some(ItemId(3)), false)
+    asked_with(Some(ItemId(3)))
 }
 
 /// A question `text`, with a choice for each of `choices`, a label and its description, that takes `several` of them

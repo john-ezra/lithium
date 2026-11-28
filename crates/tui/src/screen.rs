@@ -746,7 +746,7 @@ impl Screen {
             conversation.borrow_mut().set_typed(app, self.message.text());
         }
         let width = usize::from(app.size().0);
-        let (title, folder, branch, agent, state, (running, delegates), enter_allows) = match &self.shown {
+        let (title, folder, branch, agent, state, (running, delegates)) = match &self.shown {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
@@ -754,12 +754,12 @@ impl Screen {
                 let (folder, agent) = (thread.folder.clone(), thread.agent.clone());
                 let (title, branch) = (self.titled(thread), branch_shown(app, thread.head.as_ref(), thread.worktree));
                 let stops = (conversation.interrupts(), conversation.delegates());
-                (title, folder, branch, agent, state, stops, conversation.enter_allows())
+                (title, folder, branch, agent, state, stops)
             }
             Shown::New(New { agent, folder, stage, .. }) => {
                 let state = if matches!(stage, Stage::Starting(_)) { "starting" } else { "idle" };
                 let agent = agent.as_ref().or(self.first_agent.as_ref()).cloned().unwrap_or_default();
-                (String::new(), folder.clone(), String::new(), agent, state, (false, false), false)
+                (String::new(), folder.clone(), String::new(), agent, state, (false, false))
             }
         };
         let terminal = matches!(&self.shown, Shown::Thread(conversation) if conversation.borrow().thread().terminal);
@@ -796,8 +796,7 @@ impl Screen {
             (reachable && running && !delegates).then_some("esc interrupt"),
             Some("ctrl+t threads"),
             (!self.kept.is_empty()).then_some("ctrl+r kept"),
-            // Enter allows the request ctrl+y was pressed for.
-            (reachable && !enter_allows && !naming).then_some("enter send"),
+            (reachable && !naming).then_some("enter send"),
             views.then_some("ctrl+o changes"),
             (views && self.has_agents()).then_some("ctrl+a agents"),
             (reachable && !self.starting() && self.selection().is_some()).then_some("ctrl+p settings"),
@@ -2060,7 +2059,7 @@ mod tests {
             waiting(2, "Take notes"),
             event(ThreadEvent::TurnStarted { message: ItemId(2) }),
             started(3, ItemKind::ToolCall, WRITE),
-            asks(4, WRITE, Some(ItemId(3)), false),
+            asks(4, WRITE, Some(ItemId(3))),
             attached(4, inline(INPUT)),
         ];
         for message in asking {
@@ -2608,7 +2607,6 @@ mod tests {
                 item: ItemId(2),
                 text: "Write notes.txt".to_owned(),
                 call: Some(ItemId(1)),
-                deliberate: false,
                 input: None,
             },
         ] {
@@ -2667,7 +2665,7 @@ mod tests {
         }
         settled(&app);
         app.press("ctrl+t");
-        for message in [started(3, ItemKind::ToolCall, WRITE), asks(4, WRITE, Some(ItemId(3)), false)] {
+        for message in [started(3, ItemKind::ToolCall, WRITE), asks(4, WRITE, Some(ItemId(3)))] {
             app.proxy().send(message).unwrap();
         }
         settled(&app);
@@ -3116,7 +3114,7 @@ mod tests {
             }
             app.proxy().send(listed(summary(5, PROJECT, "Write the notes", ThreadState::Asking))).unwrap();
             let drawn = settled(&app);
-            for message in [started(4, ItemKind::ToolCall, "Bash ls"), asks(6, "Bash ls", Some(ItemId(4)), false)] {
+            for message in [started(4, ItemKind::ToolCall, "Bash ls"), asks(6, "Bash ls", Some(ItemId(4)))] {
                 app.proxy().send(message).unwrap();
             }
             settled(&app);
@@ -3137,16 +3135,15 @@ mod tests {
 
     const LONG: &str = "Run cargo test --workspace --all-targets in /home/someone/project and write down the results";
 
-    /// The screen of a thread whose running turn asks permission for the long command [`LONG`], to be allowed only
-    /// deliberately if `deliberate`, as the item 4, on a terminal 30 by `height`, once the request has asked for a
-    /// moment; another thread asks too if `notice`.
-    fn asked_long(height: u16, deliberate: bool, notice: bool) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+    /// The screen of a thread whose running turn asks permission for the long command [`LONG`], as the item 4, on a
+    /// terminal 30 by `height`, once the request has asked for a moment; another thread asks too if `notice`.
+    fn asked_long(height: u16, notice: bool) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let (app, sent) = showing(30, height, earlier());
         for message in [
             waiting(2, "Run the tests"),
             event(ThreadEvent::TurnStarted { message: ItemId(2) }),
             started(3, ItemKind::ToolCall, "Bash cargo test"),
-            asks(4, LONG, Some(ItemId(3)), deliberate),
+            asks(4, LONG, Some(ItemId(3))),
         ] {
             app.proxy().send(message).unwrap();
         }
@@ -3169,7 +3166,7 @@ mod tests {
     /// moment.
     #[test]
     fn on_a_terminal_too_short_for_the_keys_they_do_nothing_and_nothing_names_them() {
-        let (app, sent) = asked_long(6, false, false);
+        let (app, sent) = asked_long(6, false);
         let frame = settled(&app);
         app.press("ctrl+n");
         app.press("ctrl+y");

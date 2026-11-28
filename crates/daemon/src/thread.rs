@@ -731,16 +731,10 @@ impl Record {
     }
 
     /// Starts a permission request, which ends unanswered at once if the user has interrupted its turn.
-    pub(crate) fn ask(
-        &self,
-        text: String,
-        call: Option<ItemId>,
-        deliberate: bool,
-        input: Option<Attachment>,
-    ) -> ItemId {
+    pub(crate) fn ask(&self, text: String, call: Option<ItemId>, input: Option<Attachment>) -> ItemId {
         let mut state = self.lock();
         let item = state.next_id();
-        Self::publish_locked(&mut state, ThreadEvent::Asked { item, text, call, deliberate, input });
+        Self::publish_locked(&mut state, ThreadEvent::Asked { item, text, call, input });
         Self::fail_if_interrupted(&mut state, item);
         item
     }
@@ -1448,7 +1442,7 @@ mod tests {
     impl Agent for Listening {
         fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
             Box::pin(async move {
-                let _request = turn.ask("Bash ls", None, false, None).await;
+                let _request = turn.ask("Bash ls", None, None).await;
                 loop {
                     let action = turn.from_user().await;
                     self.heard.lock().unwrap().push(action.clone());
@@ -1536,7 +1530,7 @@ mod tests {
     impl Agent for Questioning {
         fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
             Box::pin(async move {
-                let _request = turn.ask("Bash ls", None, false, None).await;
+                let _request = turn.ask("Bash ls", None, None).await;
                 let choice =
                     |label: &str| nullcode_protocol::Choice { label: label.to_owned(), description: String::new() };
                 let question = Question {

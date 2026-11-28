@@ -366,14 +366,8 @@ async fn recorded_requests_allowed_once_and_denied_once_reach_antigravity_as_its
         ]
     );
     let (allowed, denied) = (&thread.items[2], &thread.items[6]);
-    assert_eq!(
-        allowed.request,
-        Some(Request { call: Some(thread.items[1].id), deliberate: false, answer: Some(Answer::Allow) })
-    );
-    assert_eq!(
-        denied.request,
-        Some(Request { call: Some(thread.items[5].id), deliberate: false, answer: Some(Answer::Deny) })
-    );
+    assert_eq!(allowed.request, Some(Request { call: Some(thread.items[1].id), answer: Some(Answer::Allow) }));
+    assert_eq!(denied.request, Some(Request { call: Some(thread.items[5].id), answer: Some(Answer::Deny) }));
     let [Attachment::Inline { text, .. }] = &allowed.attachments[..] else { panic!("{allowed:#?}") };
     assert_eq!(text, "CommandLine: touch allowed.txt\nWaitMsBeforeAsync: 5000\ntoolSummary: Touch allowed.txt");
     let returned = |item: usize| match &thread.items[item].attachments[..] {
@@ -1011,10 +1005,9 @@ async fn a_session_resumed_with_a_null_result_is_resumed() {
 }
 
 /// A permission prompt shows what it would allow: what the call's updates said of its input when the request itself
-/// names only the call, or else that Antigravity has not said, and then allowing it takes a deliberate step.
+/// names only the call, or else that Antigravity has not said.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_request_shows_the_input_its_calls_updates_gave_or_else_says_none_was_given_and_must_be_allowed_deliberately()
-{
+async fn a_request_shows_the_input_its_calls_updates_gave_or_else_says_none_was_given() {
     let call = update(
         SESSION,
         json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "Run command", "status": "pending",
@@ -1058,11 +1051,11 @@ async fn a_request_shows_the_input_its_calls_updates_gave_or_else_says_none_was_
     let shown: Vec<_> = requests
         .iter()
         .map(|item| match &item.attachments[..] {
-            [Attachment::Inline { text, .. }] => (text.as_str(), item.request.as_ref().unwrap().deliberate),
+            [Attachment::Inline { text, .. }] => text.as_str(),
             other => panic!("{other:#?}"),
         })
         .collect();
-    assert_eq!(shown, [("CommandLine: rm -rf build", false), ("Antigravity has not said what this would run.", true)]);
+    assert_eq!(shown, ["CommandLine: rm -rf build", "Antigravity has not said what this would run."]);
     let sent = given.lock().unwrap()[0].sent.clone();
     assert_eq!(sent[3]["result"]["outcome"], json!({"outcome": "selected", "optionId": "allow"}));
 }
