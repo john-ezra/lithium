@@ -1,5 +1,7 @@
 use crate::account::{Account, Following};
-use crate::agent::{self, Agent, CANNOT_REWIND, EndedFuture, Ending, FromUser, Opening, Start, Turn, TurnFailed};
+use crate::agent::{
+    self, Agent, CANNOT_REWIND, EndedFuture, Ending, FromUser, NotRewound, Opening, Start, Turn, TurnFailed,
+};
 use crate::checkpoint::Checkpoints;
 use crate::delegation;
 use crate::naming::{Said, TitledFrom, Titling};
@@ -843,12 +845,13 @@ async fn rewind(
         _ => None,
     };
     // As in T3 Code, the provider goes first, so that one that refuses leaves the folder and its index as they are.
-    if let Err(why) = agent::rewind(agent, message, kept).await {
+    if let Err(not) = agent::rewind(agent, message, kept).await {
+        let (why, advice) = match not {
+            NotRewound::Failed(why) => (why, " Try again; if it keeps failing, check the provider."),
+            NotRewound::Cannot(why) => (why, ""),
+        };
         let why = account.hidden(why.trim_end_matches('.'));
-        return Err(format!(
-            "The provider could not roll back this conversation: {why}. Try again; if it keeps failing, check the \
-             provider."
-        ));
+        return Err(format!("The provider could not roll back this conversation: {why}.{advice}"));
     }
     if let Some(checkpoints) = restoring
         && let Err(why) = checkpoints.restore(folder, kept).await

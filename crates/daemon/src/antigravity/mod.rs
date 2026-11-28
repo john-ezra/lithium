@@ -65,10 +65,12 @@ pub struct Antigravity {
     launching: Launching,
 }
 
-/// The models a session offered, and how its `agy` was started.
+/// The models a session offered, the one a new session runs on unless told, if it said, and how its `agy` was started.
+#[derive(Clone)]
 struct Said {
     under: Setup,
     models: Vec<Model>,
+    default: Option<String>,
 }
 
 /// An ask of the models that failed: of `agy` started as `setup` says, when, and why, for the user.
@@ -253,21 +255,23 @@ impl Antigravity {
     }
 
     /// How Antigravity lists the models it offers, as [`Self::models`] says, each with the thinking it offered when a
-    /// session ran on it, as T3 Code shows a model's levels once a session has said them.
+    /// session ran on it, as T3 Code shows a model's levels once a session has said them, and the one a new session
+    /// runs on unless told as the one that runs where none is chosen, as T3 Code marks it its default.
     pub fn lister(&self) -> Lister {
         let antigravity = self.clone();
         Arc::new(move || {
             let antigravity = antigravity.clone();
             Box::pin(async move {
-                let models = match antigravity.models().await {
-                    Ok(models) => models,
+                let Said { models, default, .. } = match antigravity.models().await {
+                    Ok(said) => said,
                     Err(reason) => return ModelList::Unavailable { reason },
                 };
                 let levels = antigravity.levels.lock().expect("the levels are consistent");
                 let options: BTreeMap<_, _> = (models.iter())
                     .filter_map(|model| Some((model.id.clone(), vec![levels.get(&model.id)?.clone()?])))
                     .collect();
-                ModelList::Listed { models, options, default: None }
+                let default = default.filter(|default| models.iter().any(|model| model.id == *default));
+                ModelList::Listed { models, options, default }
             })
         })
     }
@@ -276,18 +280,18 @@ impl Antigravity {
     /// offered them, or else as [`Self::ask_models`] asks them, once at a time, which every list waiting on it is
     /// answered with, and not asked again for [`ASK_AGAIN_AFTER`] once it fails. The error says, for the user, why
     /// there are none.
-    async fn models(&self) -> Result<Vec<Model>, String> {
+    async fn models(&self) -> Result<Said, String> {
         let known = |setup: &Setup| match &*self.models.lock().expect("the models are consistent") {
-            Some(Said { under, models }) if under == setup => Some(models.clone()),
+            Some(said) if said.under == *setup => Some(said.clone()),
             _ => None,
         };
-        if let Some(models) = known(&self.launching.now()) {
-            return Ok(models);
+        if let Some(said) = known(&self.launching.now()) {
+            return Ok(said);
         }
         let mut failed = self.asking.lock().await;
         let setup = self.launching.now();
-        if let Some(models) = known(&setup) {
-            return Ok(models);
+        if let Some(said) = known(&setup) {
+            return Ok(said);
         }
         let recent = failed.as_ref().filter(|failed| failed.setup == setup && failed.at.elapsed() < ASK_AGAIN_AFTER);
         if let Some(Failed { reason, .. }) = recent {
@@ -303,7 +307,7 @@ impl Antigravity {
     /// ask, for no thread, in the daemon's own folder, which opens a session offered no tools and is sent no prompt,
     /// and is let go once it has said. They are kept as those of the last session opened. The error says, for the
     /// user, why there are none.
-    async fn ask_models(&self, setup: Setup) -> Result<Vec<Model>, String> {
+    async fn ask_models(&self, setup: Setup) -> Result<Said, String> {
         let here = std::env::current_dir().map_err(|_| UNSAID.to_owned())?;
         let (_helper, opened) = write::Helper::open(self, &here, setup.clone()).await.map_err(unasked)?;
         let mut config = Configurable::observing(Arc::clone(&self.levels));
@@ -311,9 +315,9 @@ impl Antigravity {
         if config.models.is_empty() {
             return Err(UNSAID.to_owned());
         }
-        let said = Said { under: setup, models: config.models.clone() };
-        *self.models.lock().expect("the models are consistent") = Some(said);
-        Ok(config.models)
+        let said = Said { under: setup, models: config.models, default: config.model };
+        *self.models.lock().expect("the models are consistent") = Some(said.clone());
+        Ok(said)
     }
 
     /// How Antigravity lists the commands it offers a message in a folder: as the last session of a thread in that
@@ -711,7 +715,7 @@ impl AntigravityAgent {
                 return Err(TurnFailed(UNFOLLOWABLE.to_owned()));
             };
             turn.keep(&session);
-            self.hear_opened(&mut connection, &opened, &setup, turn);
+            self.hear_opened(&mut connection, &opened, &setup, true, turn);
             self.session = Some(session.clone());
             connection.session = session;
             return Ok(connection);
@@ -732,7 +736,7 @@ impl AntigravityAgent {
         };
         match resumed {
             Ok(resumed) => {
-                self.hear_opened(&mut connection, &resumed, &setup, turn);
+                self.hear_opened(&mut connection, &resumed, &setup, false, turn);
                 connection.session = session;
                 Ok(connection)
             }
@@ -745,12 +749,18 @@ impl AntigravityAgent {
 
     /// Takes what `opened`, the result of opening the session in `connection`, started as `setup` says, says it can
     /// be set to run on, which the thread runs on, and the models it offers, which are the user's choice from then on.
-    fn hear_opened(&self, connection: &mut Connection, opened: &RawValue, setup: &Setup, turn: &mut Turn) {
+    /// Only a session `new`, not resumed, runs on the model a session runs on unless told, as T3 Code takes it.
+    fn hear_opened(&self, connection: &mut Connection, opened: &RawValue, setup: &Setup, new: bool, turn: &mut Turn) {
         connection.config.hear_answer(opened);
         turn.settings(connection.config.settings());
         if !connection.config.models.is_empty() {
-            let said = Said { under: setup.clone(), models: connection.config.models.clone() };
-            *self.antigravity.models.lock().expect("the models are consistent") = Some(said);
+            let mut known = self.antigravity.models.lock().expect("the models are consistent");
+            let default = if new {
+                connection.config.model.clone()
+            } else {
+                known.as_ref().filter(|said| said.under == *setup).and_then(|said| said.default.clone())
+            };
+            *known = Some(Said { under: setup.clone(), models: connection.config.models.clone(), default });
         }
     }
 
@@ -1096,9 +1106,9 @@ mod tests {
 
         let listed = Antigravity::new(move |_| launch()).lister()().await;
 
-        let ModelList::Listed { models, .. } = &listed else { panic!("{listed:?}") };
+        let ModelList::Listed { models, default, .. } = &listed else { panic!("{listed:?}") };
         let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
-        assert_eq!(ids, ["one", "two"]);
+        assert_eq!((ids, default.as_deref()), (vec!["one", "two"], Some("one")));
         let sent = sent.lock().unwrap();
         assert!(sent[0].iter().all(|line| !line.contains("session/prompt")), "{sent:?}");
     }

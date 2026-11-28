@@ -655,7 +655,10 @@ fn quick(status: Option<&GitStatus>, busy: bool) -> Quick {
     }
     if status.upstream.is_none() {
         return match () {
-            () if !status.primary_remote => hint("Publish repository", ""),
+            // T3 Code publishes from here through a dialog, which Null Code does not have.
+            () if !status.primary_remote => {
+                hint("Publish repository", "Add an \"origin\" remote with Git before pushing.")
+            }
             () if !ahead && open_pull_request(status) => hint("Commit", UP_TO_DATE),
             () if !ahead => hint("Push", "No local commits to push."),
             () if pushes_only => run("Push", GitAction::Push),
