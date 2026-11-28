@@ -403,6 +403,22 @@ impl Git {
         (at.code == Some(0)).then(|| at.value().to_owned())
     }
 
+    /// The files under `folder` that Git does not ignore, tracked or not, by their paths from it, as many as `most`
+    /// bytes of their paths hold; or `None` for a folder in no repository, or when `git` cannot say.
+    pub(crate) async fn unignored(&self, folder: &Path, most: usize) -> Option<Vec<String>> {
+        let _reading = self.reading.acquire().await.expect("the reads are never closed");
+        let listing = ["ls-files", "-z", "--cached", "--others", "--exclude-standard"];
+        let listed = self.output(folder, Purpose::Read, most, listing).await.ok()?;
+        if !listed.cut && !listed.status.success() {
+            return None;
+        }
+        let listed = String::from_utf8_lossy(&listed.stdout);
+        // A listing cut short ends in part of a path.
+        let whole =
+            if listed.ends_with('\0') { &listed[..] } else { listed.rsplit_once('\0').map_or("", |(whole, _)| whole) };
+        Some(whole.split('\0').filter(|path| !path.is_empty()).map(str::to_owned).collect())
+    }
+
     /// Makes a worktree of the repository `folder` is in, in a folder of its own under `worktrees`, on a new branch
     /// named `branch`, or `nullcode-` and the lowest number no branch has, from the commit `folder` is at. A thread
     /// started in a folder below the repository's top works in the same folder of the worktree. The error says, for

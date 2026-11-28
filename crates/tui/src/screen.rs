@@ -24,6 +24,7 @@ use crate::fit::{
 use crate::limits::{self, Form, Said};
 use crate::link::{Disconnected, Reconnected};
 use crate::list::{Chosen, List, branch_shown, state_word};
+use crate::menu::{self, Keyed, Menu};
 use crate::page;
 use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
@@ -94,6 +95,7 @@ pub fn build(
         .child(&message);
     let others = Text::new(app, "").fg(theme.warning).padding_x(2).wrap(WrapMode::None).visible(false);
     let choice = Choice::new(app, &message);
+    let menu = Menu::new(app);
     let body = View::new(app).column();
     let page = View::new(app)
         .column()
@@ -104,6 +106,7 @@ pub fn build(
         .child(&body)
         .child(&others)
         .child(&choice.view)
+        .child(&menu.view)
         .child(&message_box);
     let list = List::new(app, home.clone(), machine.clone());
     let changes = Changes::new(app);
@@ -161,6 +164,8 @@ pub fn build(
         message: message.clone(),
         others,
         choice,
+        menu,
+        menu_rows: Cell::new(0),
         body,
         page,
         refusal,
@@ -273,6 +278,14 @@ pub fn build(
                         screen.chooser.listed(app, models.clone());
                     }
                 }
+                DaemonMessage::Commands { agent, folder, commands } => {
+                    screen.menu.listed(agent, folder, commands.clone());
+                    screen.refresh(app);
+                }
+                DaemonMessage::Files { request, entries, .. } => {
+                    screen.menu.found(*request, entries.clone());
+                    screen.refresh(app);
+                }
             }
             if !matches!(message, DaemonMessage::Terminal { .. } | DaemonMessage::Diff { .. }) {
                 screen.follow_delegated(app);
@@ -321,7 +334,11 @@ pub fn build(
     });
     message.on_change({
         let screen = screen.clone();
-        move |cx, _| screen.borrow().refresh(cx.app())
+        move |cx, _| screen.borrow_mut().follow_box(cx.app(), true)
+    });
+    message.on_cursor_change({
+        let screen = screen.clone();
+        move |cx, _, _| screen.borrow_mut().follow_box(cx.app(), false)
     });
     message.on_submit({
         move |cx, text| {
@@ -567,6 +584,10 @@ struct Screen {
     others: Text,
     /// Above the message box of a new thread, whether it is to start in a new worktree.
     choice: Choice,
+    /// Above the message box, the menu of what the word being typed may be: a command, a skill, or a file.
+    menu: Menu,
+    /// The rows the menu was given as the page was last laid out.
+    menu_rows: Cell<u16>,
     /// Where the conversation of a thread the daemon has shows.
     body: View,
     /// Everything that shows the thread, which the list takes the place of.
@@ -706,6 +727,19 @@ impl Screen {
                 Over::Actions => self.actions_key(app, key) && !key.matches("ctrl+c"),
             };
         }
+        if let Some(keyed) = self.menu.key(key, &self.message.text(), self.menu_rows.get() > 0) {
+            if let Keyed::Chose { text, cursor, chooser } = keyed {
+                self.message.set_text(&text);
+                if let Ok(cell) = self.message.buffer().byte_index_to_cell_offset(cursor) {
+                    self.message.set_cursor_offset(cell);
+                }
+                if chooser {
+                    self.show_chooser(app);
+                }
+            }
+            self.follow_box(app, false);
+            return true;
+        }
         if key.matches("ctrl+g")
             && let Some(thread) = self.shown_id()
         {
@@ -776,6 +810,52 @@ impl Screen {
         }
     }
 
+    /// Has the menu follow the message box as it stands, as [`Self::follow_menu`] does, then shows the page as it is
+    /// now.
+    fn follow_box(&mut self, app: &App, edited: bool) {
+        self.follow_menu(edited);
+        self.refresh(app);
+    }
+
+    /// Has the menu follow the message box as it stands, `edited` or with only its cursor moved, and asks the daemon
+    /// what the menu that shows needs.
+    fn follow_menu(&mut self, edited: bool) {
+        let context = self.menu_context();
+        let (text, cell) = (self.message.text(), self.message.cursor_offset());
+        let cursor = self.message.buffer().cell_offset_to_byte_index(cell).unwrap_or(text.len());
+        let asks = match context {
+            Some(context) => self.menu.follow(&text, cursor, edited, context),
+            None => self.menu.follow("", 0, edited, menu::Context::default()),
+        };
+        for ask in asks {
+            if !(self.send)(ask) {
+                self.menu.unasked();
+            }
+        }
+    }
+
+    /// What the menus may offer on the page shown, or `None` where they offer nothing, as on a new thread whose first
+    /// message has been sent, or while the daemon cannot be asked.
+    fn menu_context(&self) -> Option<menu::Context> {
+        if !self.reachable() || self.starting() {
+            return None;
+        }
+        let chooses = self.selection().is_some();
+        Some(match &self.shown {
+            Shown::Thread(conversation) => {
+                let conversation = conversation.borrow();
+                let thread = conversation.thread();
+                let settled = matches!(thread.state(), ThreadState::Idle | ThreadState::Failed);
+                let compacts = settled && !thread.items.is_empty();
+                menu::Context { agent: Some(thread.agent.clone()), folder: thread.folder.clone(), chooses, compacts }
+            }
+            Shown::New(New { agent, folder, .. }) => {
+                let agent = agent.clone().or_else(|| self.first_agent.clone());
+                menu::Context { agent, folder: folder.clone(), chooses, compacts: false }
+            }
+        })
+    }
+
     /// Shows where the thread stands in the bar, and in the terminal's while it shows, or the link while it is down,
     /// what the page says of the daemon, the notice of other threads that ask, and under the message box the keys that
     /// work now but for those that answer a request, which the panel names, as many as fit; and shares the page's rows
@@ -837,7 +917,6 @@ impl Screen {
             (!self.kept.is_empty()).then_some("ctrl+r kept"),
             (reachable && !naming).then_some("enter send"),
             views.then_some("ctrl+o changes"),
-            views.then_some("ctrl+g git"),
             (views && self.has_agents()).then_some("ctrl+a agents"),
             (reachable && !self.starting() && self.selection().is_some()).then_some("ctrl+p settings"),
             naming.then_some("tab message"),
@@ -845,9 +924,15 @@ impl Screen {
             choosing.then_some(if worktree { "ctrl+g no worktree" } else { "ctrl+g worktree" }),
             Some("ctrl+c quit"),
             views.then_some("ctrl+] terminal"),
+            views.then_some("ctrl+g git"),
             (!naming).then_some("shift+enter new line"),
         ];
-        let hints: Vec<&str> = hints.into_iter().flatten().collect();
+        let menu = (self.menu.is_open() && self.menu_rows.get() > 0).then_some(&self.menu);
+        let hints = hints.into_iter().flatten().filter(|hint| {
+            let key = hint.split(' ').next().unwrap_or_default();
+            menu.is_none_or(|menu| !menu.takes(key))
+        });
+        let hints: Vec<&str> = menu.map_or(&[][..], Menu::hints).iter().copied().chain(hints).collect();
         // The border's two corners, and a stretch of it on each side of the title.
         self.message_box.bottom_title(fitted(app, &hints, width.saturating_sub(4)));
         let others = match self.disconnected {
@@ -985,6 +1070,7 @@ impl Screen {
             request: conversation.and_then(|conversation| conversation.borrow().wants(app)),
             refusal: refusal.as_ref().map_or(0, |(_, lines)| rows(lines.len())),
             notice,
+            menu: self.menu.wants(),
             choice: u16::from(conversation.is_none() && self.choice.is_on()),
             message: typed
                 .map_or(1, |(typed, _)| u16::try_from(typed).unwrap_or(MESSAGE_LINES))
@@ -1002,6 +1088,8 @@ impl Screen {
         }
         self.others.height(given.notice).visible(given.notice > 0);
         self.choice.lay_out(app, given.choice);
+        self.menu_rows.set(given.menu);
+        self.menu.lay_out(app, given.menu);
         self.message.height(given.message);
         self.message_box.height(given.message + 2).visible(given.message > 0);
         // A widget hidden loses the keyboard, which the message box has whenever the page shows but while the branch
@@ -1076,6 +1164,7 @@ impl Screen {
         }
         let Draft { text, notes } = draft.unwrap_or_default();
         self.message.set_text(text);
+        self.follow_menu(false);
         self.notes = notes;
         self.reveal(app);
         self.follow_delegated(app);
@@ -1691,6 +1780,7 @@ impl Screen {
     /// Empties the box shown.
     fn empty_box(&mut self) {
         self.message.set_text("");
+        self.follow_menu(false);
     }
 
     /// What the box of the thread `id`, or of the page shown if none, holds.
@@ -1721,7 +1811,10 @@ impl Screen {
         let text = above(texts, &self.box_text(id));
         match id {
             Some(id) if self.shown_id() != Some(id) => self.drafts.entry(id).or_default().text = text,
-            _ => drop(self.message.set_text(text)),
+            _ => {
+                self.message.set_text(text);
+                self.follow_menu(false);
+            }
         }
     }
 
@@ -1836,6 +1929,7 @@ impl Screen {
     /// one is, is followed again only once the daemon has said its thread is the one shown.
     fn reconnect(&mut self, app: &App) {
         self.disconnected = None;
+        self.menu.unasked();
         (self.send)(ClientMessage::List);
         let mut others: Vec<ThreadId> = self.followed.keys().copied().collect();
         others.sort_by_key(|id| id.0);
@@ -1877,8 +1971,8 @@ mod tests {
     use crate::conversation::ARM_AFTER;
     use crate::testing::*;
     use nullcode_protocol::{
-        Answer, Head, Heard, ItemId, ItemKind, Limit, Limits, Models, NewWorktree, Question, Reply, Setting, Settings,
-        ThreadEvent, ThreadState, Used, Window,
+        Answer, FileEntry, Head, Heard, ItemId, ItemKind, Limit, Limits, Models, NewWorktree, Question, Reply, Setting,
+        Settings, ThreadEvent, ThreadState, Used, Window,
     };
     use opentui::testing::TestApp;
     use std::num::NonZeroU32;
@@ -1893,6 +1987,33 @@ mod tests {
 
         assert_eq!(unnamed(&sent.borrow()), [message(THREAD, "What is two plus two?")]);
         assert!(!app.render().text().contains("What is two plus two?"));
+    }
+
+    /// While a menu shows, enter chooses from it rather than sending what is half typed: the file chosen is mentioned
+    /// in its place, and only the next enter sends the message, the mention in it.
+    #[test]
+    fn enter_in_an_open_menu_mentions_the_file_and_sends_nothing() {
+        let (app, sent) = screen();
+        app.type_text("Read @mai");
+        let request = sent.borrow().iter().rev().find_map(|sent| match sent {
+            ClientMessage::Files { request, folder, query } if folder == "/home/someone/project" && query == "mai" => {
+                Some(*request)
+            }
+            _ => None,
+        });
+        let entries = vec![FileEntry { path: "src/main.rs".to_owned(), folder: false }];
+        app.proxy().send(DaemonMessage::Files { request: request.unwrap(), entries, truncated: false }).unwrap();
+        settled(&app);
+
+        app.press("enter");
+        let sends = |sent: &[ClientMessage]| {
+            unnamed(sent).into_iter().filter(|sent| matches!(sent, ClientMessage::Send { .. })).collect::<Vec<_>>()
+        };
+        assert_eq!(sends(&sent.borrow()), []);
+        app.type_text("please");
+        app.press("enter");
+
+        assert_eq!(sends(&sent.borrow()), [message(THREAD, "Read [main.rs](src/main.rs) please")]);
     }
 
     /// The bar follows where Git says the thread's folder stands, as the daemon tells it: a branch, a commit off every
