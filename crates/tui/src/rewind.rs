@@ -13,10 +13,10 @@ use opentui::prelude::*;
 use std::cell::Cell;
 use std::rc::{Rc, Weak};
 
-/// What T3 Code's question says.
+/// What T3 Code's question says, but that the files a message attached do not return with its prompt here.
 const TITLE: &str = "Edit from here?";
-const SAID: &str = "Rewind chat to before this message. Your prompt and attachments return to the composer. \
-                    “Revert files too” also undoes your own edits.";
+const SAID: &str = "Rewind chat to before this message. Your prompt returns to the composer. “Revert files too” \
+                    also undoes your own edits.";
 
 /// What the user chose in the view.
 #[derive(Debug, PartialEq, Eq)]
