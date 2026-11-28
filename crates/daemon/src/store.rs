@@ -10,7 +10,9 @@
 //!                        each made a folder's own name
 //! machines/              this machine's key and its pairings with others, which the daemon's pairing keeps
 //! projects.json          the projects, the folders the user added, which the daemon's projects keep
-//! remembered             what the user last sent on each agent, which new threads start on, as JSON, replaced whole
+//! remembered             what the user last sent on each agent, and the agent last sent on, which new threads start
+//!                        on, as JSON, replaced whole
+//! defaults.json          the permission mode new threads start in, replaced whole
 //! schedules.json         the scheduled tasks, which the daemon's schedules keep, replaced whole at each change
 //! ```
 //!
@@ -62,6 +64,7 @@ struct Inner {
     machines: PathBuf,
     projects: PathBuf,
     remembered: PathBuf,
+    defaults: PathBuf,
     schedules: PathBuf,
     content: Content,
     next_thread: AtomicU64,
@@ -249,12 +252,14 @@ impl Store {
         let machines = private_directory(directory, "machines")?;
         let projects = directory.join("projects.json");
         let (last_thread, remembered) = (directory.join("last-thread"), directory.join("remembered"));
+        let defaults = directory.join("defaults.json");
         let schedules = directory.join("schedules.json");
         // What a daemon that died as it wrote any of them left.
         let _ = std::fs::remove_file(incoming(&projects));
         let _ = std::fs::remove_file(incoming(&schedules));
         let _ = std::fs::remove_file(incoming(&last_thread));
         let _ = std::fs::remove_file(incoming(&remembered));
+        let _ = std::fs::remove_file(incoming(&defaults));
         let written = read_last_thread(&last_thread)?;
         let highest = thread_ids(&threads)?.into_iter().rev().find(|id| id.0 <= MAX_ID).map_or(0, |id| id.0);
         let next_thread = highest.max(written) + 1;
@@ -265,6 +270,7 @@ impl Store {
             machines,
             projects,
             remembered,
+            defaults,
             schedules,
             content,
             next_thread: AtomicU64::new(next_thread),
@@ -328,6 +334,11 @@ impl Store {
     /// Where the daemon keeps what it remembers of the user's choices for new threads.
     pub(crate) fn remembered(&self) -> &Path {
         &self.0.remembered
+    }
+
+    /// Where the daemon keeps the permission mode new threads start in.
+    pub(crate) fn defaults(&self) -> &Path {
+        &self.0.defaults
     }
 
     /// Where the daemon keeps its scheduled tasks.
@@ -833,6 +844,7 @@ pub(crate) mod tests {
             selection: None,
             tasks: Vec::new(),
             delegated_from: None,
+            context: None,
             renamed: None,
             place: Default::default(),
             pull_requests: Vec::new(),

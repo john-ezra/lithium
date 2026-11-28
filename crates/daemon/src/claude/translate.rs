@@ -19,6 +19,13 @@ pub struct Key(u64);
 /// One change to the turn, in the order the lines call for them.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Step {
+    /// Claude's last request, on `model`, filled `used` tokens of its context window.
+    Used {
+        model: String,
+        used: u64,
+    },
+    /// The size of each model's context window, in tokens, by the model's name.
+    Windows(Vec<(String, u64)>),
     Start {
         key: Key,
         kind: ItemKind,
@@ -651,6 +658,31 @@ impl Translator {
         }
     }
 
+    /// What `message` says of how full the context window is, as T3 Code reads it: a reply of Claude's own, not a
+    /// subagent's nor one Claude Code makes up, used what its request read and wrote, and a result says the size of
+    /// each model's window.
+    fn measure(&self, message: &Message, steps: &mut Vec<Step>) {
+        match message {
+            Message::Assistant {
+                message: AssistantMessage { model: Some(model), usage: Some(usage), .. },
+                parent_tool_use_id: None,
+            } if model != "<synthetic>" => {
+                let used = usage.read();
+                if used.input > 0 {
+                    steps.push(Step::Used { model: model.clone(), used: used.input + used.output });
+                }
+            }
+            Message::Result { model_usage: Some(models), .. } => {
+                let windows = models.iter().filter_map(|(model, usage)| Some((model.clone(), usage.context_window?)));
+                let windows: Vec<_> = windows.filter(|(_, window)| *window > 0).collect();
+                if !windows.is_empty() {
+                    steps.push(Step::Windows(windows));
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Ends as cut off what the stream has shown of the message streaming now, which Claude Code broke off.
     fn cut_off(&mut self, steps: &mut Vec<Step>) {
         for block in self.streaming.iter_mut().flat_map(|streaming| streaming.blocks.values_mut()) {
@@ -689,6 +721,7 @@ impl Translator {
                 return Ok(steps);
             }
         };
+        self.measure(&message, &mut steps);
         match message {
             Message::System { subtype, session_id, model, permission_mode, .. } if subtype == "init" => {
                 if let Some(session) = session_id {
@@ -1000,6 +1033,9 @@ enum Message {
         /// Why the stretch of the turn the result ends ended, as Claude Code says.
         #[serde(default, deserialize_with = "lenient")]
         terminal_reason: Option<String>,
+        /// What each model the turn ran on came to, by the model's name.
+        #[serde(default, rename = "modelUsage", deserialize_with = "lenient")]
+        model_usage: Option<HashMap<String, ModelUsage>>,
     },
     /// The adapter's own lines, not the SDK's.
     AdapterError {
@@ -1337,6 +1373,44 @@ enum Delta {
 struct AssistantMessage {
     id: String,
     content: Each<ContentBlock>,
+    #[serde(default, deserialize_with = "lenient")]
+    model: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    usage: Option<Usage>,
+}
+
+/// What a request of Claude's read and wrote, in tokens, as the API counts them.
+#[derive(Deserialize)]
+struct Usage {
+    #[serde(default, deserialize_with = "lenient")]
+    input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    cache_creation_input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    cache_read_input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    output_tokens: Option<u64>,
+}
+
+/// What a request read, its cache included, and wrote.
+struct Measured {
+    input: u64,
+    output: u64,
+}
+
+impl Usage {
+    fn read(&self) -> Measured {
+        let counted = [self.input_tokens, self.cache_creation_input_tokens, self.cache_read_input_tokens];
+        Measured { input: counted.into_iter().flatten().sum(), output: self.output_tokens.unwrap_or(0) }
+    }
+}
+
+/// What a result says of a model the turn ran on.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelUsage {
+    #[serde(default, deserialize_with = "lenient")]
+    context_window: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1675,6 +1749,32 @@ mod tests {
                 window(week, Some(Models::Opus), Some(100), None),
                 window(week, Some(Models::Sonnet), None, Some(2)),
             ]
+        );
+    }
+
+    /// What a conversation fills of its model's window is what its last request read, from the cache too, and wrote,
+    /// as T3 Code counts it, by the model the message names; a message Claude Code makes up, or a subagent's, counts
+    /// nothing; and a result says the window of each model that has one.
+    #[test]
+    fn the_context_used_is_what_the_last_request_read_and_wrote_and_a_result_says_each_models_window() {
+        let usage = json!({"input_tokens": 3, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 40_000,
+            "output_tokens": 500});
+        let assistant = |model: &str, parent: serde_json::Value| {
+            json!({"type": "assistant", "parent_tool_use_id": parent,
+                "message": {"id": model, "model": model, "content": [], "usage": usage}})
+        };
+        let windows = json!({"opus": {"contextWindow": 200_000}, "haiku": {"costUSD": 1}});
+        let steps = read_all(&[
+            assistant("opus", serde_json::Value::Null),
+            assistant("<synthetic>", serde_json::Value::Null),
+            assistant("haiku", json!("toolu_1")),
+            json!({"type": "result", "subtype": "success", "result": "Done", "modelUsage": windows}),
+        ]);
+
+        let measured = steps.into_iter().filter(|step| matches!(step, Step::Used { .. } | Step::Windows(_)));
+        assert_eq!(
+            measured.collect::<Vec<_>>(),
+            [Step::Used { model: "opus".to_owned(), used: 40_603 }, Step::Windows(vec![("opus".to_owned(), 200_000)])]
         );
     }
 

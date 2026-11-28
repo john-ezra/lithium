@@ -6,7 +6,7 @@ use crate::git_actions::Acting;
 use crate::head::Heads;
 use crate::machines::Machines;
 use crate::projects::{Projects, home_of, no_such_project};
-use crate::remembered::Remembering;
+use crate::remembered::{DefaultMode, Remembering};
 use crate::schedules::Schedules;
 use crate::search::{Found, Searching};
 use crate::store::{Origin, Store, StoredThread, Worktree};
@@ -14,11 +14,11 @@ use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
 use crate::tools::Tools;
 use nullcode_protocol::{
-    CommandList, ContentHash, DelegatedFrom, Diff, FileEntry, GitStatus, ItemId, Model, ModelList, ModelOption,
-    NewWorktree, Project, ProjectId, Remembered, Removable, Selection, SendId, Task, TerminalId, TerminalSize,
-    ThreadEvent, ThreadId, ThreadSummary,
+    CommandList, ContentHash, DaemonMessage, Defaults, DelegatedFrom, Diff, FileEntry, GitStatus, ItemId, Model,
+    ModelList, NewWorktree, Project, ProjectId, Remembered, Removable, RuntimeMode, Selection, SendId, Task,
+    TerminalId, TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -36,6 +36,8 @@ pub struct Agents {
     listers: BTreeMap<String, Lister>,
     /// How each agent whose provider lists commands and skills for a message lists them.
     commanders: BTreeMap<String, Commander>,
+    /// The agents whose providers learn the models they offer as they go, whose lists are not held.
+    live: BTreeSet<String>,
     /// The first registered, which starts a thread whose start names no agent.
     first: Option<String>,
     tools: Tools,
@@ -84,6 +86,13 @@ impl Agents {
         self
     }
 
+    /// Has the agent registered as `name` list its models anew each time they are asked for, as one whose provider
+    /// learns them as it goes.
+    pub fn listing_live(mut self, name: impl Into<String>) -> Self {
+        self.live.insert(name.into());
+        self
+    }
+
     /// The agents' names: the first registered, then the others by name.
     fn names(&self) -> Vec<String> {
         let others = self.constructors.keys().filter(|name| self.first.as_ref() != Some(*name));
@@ -113,13 +122,11 @@ pub(crate) struct Daemon {
     accounts: Accounts,
     /// The models each agent offers, by the agent's name, once its provider has listed them, with the options offered
     /// beside each: one list for the agent, held while the daemon runs.
-    models: Arc<Mutex<HashMap<String, Listed>>>,
+    models: Arc<Mutex<HashMap<String, ModelList>>>,
     remembering: Remembering,
+    default_mode: DefaultMode,
     schedules: Schedules,
 }
-
-/// The models an agent's provider listed, with the options it offers beside each, by the model's id.
-type Listed = (Vec<Model>, BTreeMap<String, Vec<ModelOption>>);
 
 /// Why no models are listed for an agent that takes no choice of what it runs on.
 const NOT_CHOSEN: &str = "Null Code cannot change the model or the permission mode of this agent yet.";
@@ -262,6 +269,7 @@ impl Daemon {
             agents,
             machines: Arc::new(Machines::new(store.machines().to_owned())),
             remembering: Remembering::open(store.remembered().to_owned()),
+            default_mode: DefaultMode::open(store.defaults().to_owned()),
             store,
             git,
             terminals,
@@ -491,6 +499,27 @@ impl Daemon {
         renamed.unwrap_or_else(|_| Err("the daemon failed in renaming the project".to_owned()))
     }
 
+    /// Sets what the new threads of the project `id` start on to `defaults`. The error says, for the user, why not.
+    pub(crate) async fn set_project_defaults(&self, id: ProjectId, defaults: Defaults) -> Result<Project, String> {
+        let projects = self.projects.clone();
+        let set = tokio::task::spawn_blocking(move || projects.set_defaults(id, defaults)).await;
+        set.unwrap_or_else(|_| Err("the daemon failed in setting the project's defaults".to_owned()))
+    }
+
+    /// Sets the permission mode new threads start in where their project names none, and tells the list if that
+    /// changes it.
+    pub(crate) fn set_default_mode(&self, mode: RuntimeMode) {
+        if self.default_mode.set(mode) {
+            // Fails only where no one follows the list.
+            let _ = self.list.send(ListChange::NewThreads(mode, self.remembering.last()));
+        }
+    }
+
+    /// What new threads start on where their project says nothing, as a connection that follows the list is told.
+    pub(crate) fn new_threads(&self) -> DaemonMessage {
+        DaemonMessage::NewThreads { mode: self.default_mode.get(), agent: self.remembering.last() }
+    }
+
     /// Removes the project `id`: deletes each of its threads, the newest first, as [`Self::delete`] does, leaving its
     /// worktree, and then the project, as T3 Code removes one. The error says, for the user, why it was not removed,
     /// which leaves the threads deleted until then deleted.
@@ -604,19 +633,20 @@ impl Daemon {
     }
 
     /// The models the agent named `agent` offers: those its provider listed before, or else those it lists now, which
-    /// are held from then on.
+    /// are held from then on; or, for an agent whose provider learns its models as it goes, those it lists now.
     pub(crate) fn models(&self, agent: String) -> impl Future<Output = ModelList> + Send + 'static {
         let lister = self.agents.listers.get(&agent).cloned();
-        let held = self.models.lock().expect("the models are consistent").get(&agent).cloned();
+        let live = self.agents.live.contains(&agent);
+        let held = self.models.lock().expect("the models are consistent").get(&agent).cloned().filter(|_| !live);
         let models = Arc::clone(&self.models);
         async move {
             let Some(lister) = lister else { return ModelList::Unavailable { reason: NOT_CHOSEN.to_owned() } };
-            if let Some((models, options)) = held {
-                return ModelList::Listed { models, options };
+            if let Some(held) = held {
+                return held;
             }
             let listed = lister().await;
-            if let ModelList::Listed { models: listed, options } = &listed {
-                models.lock().expect("the models are consistent").insert(agent, (listed.clone(), options.clone()));
+            if let ModelList::Listed { .. } = &listed {
+                models.lock().expect("the models are consistent").insert(agent, listed.clone());
             }
             listed
         }
@@ -780,12 +810,20 @@ impl Daemon {
 
     /// The models the agent named `agent` offers, if its provider has listed them while the daemon runs.
     pub(crate) fn held_models(&self, agent: &str) -> Option<Vec<Model>> {
-        self.models.lock().expect("the models are consistent").get(agent).map(|(models, _)| models.clone())
+        match self.models.lock().expect("the models are consistent").get(agent) {
+            Some(ModelList::Listed { models, .. }) => Some(models.clone()),
+            _ => None,
+        }
     }
 
     /// What the daemon remembers of the user's choices on each agent, by the agent's name.
     pub(crate) fn remembered(&self) -> BTreeMap<String, Remembered> {
         self.remembering.all()
+    }
+
+    /// The agent the user last sent a message on, if any is remembered.
+    pub(crate) fn last_agent(&self) -> Option<String> {
+        self.remembering.last()
     }
 
     /// Takes `selection` as what the user last sent on the agent named `agent`, which new threads of the agent start

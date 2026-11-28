@@ -4,10 +4,10 @@
 use super::protocol::{
     Approval, ApprovalName, CommandAction, FileChange, ItemNotification, LimitId, McpResult, Notification,
     RateLimitSnapshot, RateLimitWindow, RequestId, Sandbox, SandboxKind, SettingsNotification, ThreadItem,
-    ThreadResponse, ToolStatus, Turn, TurnStatus,
+    ThreadResponse, TokenUsageNotification, ToolStatus, Turn, TurnStatus,
 };
 use crate::agent::Given;
-use nullcode_protocol::{ItemKind, Limit, Setting, Settings, Used, Window};
+use nullcode_protocol::{Context, ItemKind, Limit, Setting, Settings, Used, Window};
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 
@@ -45,6 +45,8 @@ pub enum Step {
     Ended(Result<(), String>),
     /// Codex confirmed what the conversation runs on now, as a turn started on another model or mode changes it.
     Settled(Settings),
+    /// How much of the model's context window the conversation fills, as Codex last said.
+    Context(Context),
 }
 
 /// What Codex, as it loaded the conversation, said it runs on, in the thread's words.
@@ -186,6 +188,10 @@ impl Translator {
                 let settings =
                     running(said.model.as_deref(), said.approval_policy.as_ref(), said.sandbox_policy.as_ref());
                 steps.push(Step::Settled(settings));
+            }
+            Notification::TokenUsageUpdated(TokenUsageNotification { token_usage: usage }) => {
+                let size = usage.model_context_window.filter(|size| *size > 0);
+                steps.push(Step::Context(Context { used: usage.last.total_tokens, size }));
             }
             _ => {}
         }
@@ -526,6 +532,32 @@ mod tests {
                 append("m", " there"),
                 append("m", ", friend"),
                 complete("m")
+            ]
+        );
+    }
+
+    /// What the conversation fills of its window is the total of the last request, against the model's window where
+    /// Codex says it, as T3 Code reads it, and not what the whole thread has used.
+    #[test]
+    fn the_context_used_is_the_last_requests_total_against_the_models_window() {
+        let usage = |window: Value| {
+            let breakdown = |total: u64| {
+                json!({"totalTokens": total, "inputTokens": 1, "cachedInputTokens": 0, "outputTokens": 1,
+                    "reasoningOutputTokens": 0})
+            };
+            let usage = json!({"total": breakdown(900_000), "last": breakdown(45_120), "modelContextWindow": window});
+            notification(
+                "thread/tokenUsage/updated",
+                json!({"threadId": "thread", "turnId": "turn", "tokenUsage": usage}),
+            )
+        };
+        let steps = read_all(&mut named(), vec![usage(json!(258_400)), usage(Value::Null)]);
+
+        assert_eq!(
+            steps,
+            [
+                Step::Context(Context { used: 45_120, size: Some(258_400) }),
+                Step::Context(Context { used: 45_120, size: None })
             ]
         );
     }

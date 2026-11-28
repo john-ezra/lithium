@@ -1,9 +1,10 @@
 //! The list of the daemon's projects, each with its threads under it: where each stands, what it is about, its
-//! branch, and its agent. A project is added from here by typing its folder's path, renamed, and removed, as T3 Code's
-//! sidebar of a folder for each project has them. A thread is renamed, pinned, settled, and archived from here, as
-//! T3 Code's menu of a thread has them: within each project the pinned threads come first, then the active, and then
-//! the settled, under a row that opens to show them, as T3 Code's sidebar has its sections; and the archived threads
-//! show apart, in a list of their own, from which they are unarchived or deleted.
+//! branch, and its agent. A project is added from here by typing its folder's path, renamed, removed, and given its
+//! own defaults for new threads, as T3 Code's sidebar of a folder for each project has them. A thread is renamed,
+//! pinned, settled, and archived from here, as T3 Code's menu of a thread has them: within each project the pinned
+//! threads come first, then the active, and then the settled, under a row that opens to show them, as T3 Code's
+//! sidebar has its sections; and the archived threads show apart, in a list of their own, from which they are
+//! unarchived or deleted.
 //!
 //! The list is drawn from the daemon's summaries alone, as it last told them, and only the rows that fit are given
 //! widgets, so a list of hundreds costs what a screenful does.
@@ -59,6 +60,8 @@ pub enum Chosen {
     },
     /// The project to remove, with its threads, as the user has confirmed.
     Remove(ProjectId),
+    /// The project whose defaults for new threads to show, to set them.
+    Defaults(ProjectId),
     /// The thread to mark unread.
     MarkUnread(ThreadId),
     /// The next way of telling the user that a thread wants them.
@@ -254,6 +257,7 @@ const PROJECT_KEYS: &[&str] = &[
     "a add project",
     "r rename",
     "d remove",
+    "s defaults",
     "v archived",
     SCHEDULED,
     NOTIFY,
@@ -779,6 +783,7 @@ impl List {
                 Some(new(here.agent, &self.projects.get(&id)?.folder))
             }
             None if key.matches("n") && !here.folder.is_empty() => Some(new(here.agent, here.folder)),
+            Some(Spot::Project(id)) if key.matches("s") => Some(Chosen::Defaults(id)),
             Some(Spot::Project(id)) if key.matches("r") => {
                 let title = self.projects.get(&id)?.title.clone();
                 self.ask(Asking::Name(Spot::Project(id)), &title);

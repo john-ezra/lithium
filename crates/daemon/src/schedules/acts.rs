@@ -5,8 +5,8 @@ use super::{Draft, Trigger, no_such_task, run, time};
 use crate::daemon::Daemon;
 use crate::projects::no_such_project;
 use nullcode_protocol::{
-    NewSchedule, ProjectId, RunStatus, Schedule, ScheduleAct, ScheduleId, ScheduledTask, Selection, ThreadId,
-    ThreadMode,
+    DefaultModel, NewSchedule, ProjectId, Remembered, RunStatus, RuntimeMode, Schedule, ScheduleAct, ScheduleId,
+    ScheduledTask, Selection, ThreadId, ThreadMode,
 };
 use std::sync::Arc;
 
@@ -132,18 +132,27 @@ fn enable(daemon: &Daemon, id: ScheduleId, enabled: bool) -> Result<ScheduledTas
     })
 }
 
-/// The task the user's `new` asks for: a new thread each run, on the agent it names or the daemon's first, which runs
-/// on what the user last sent on that agent, with full access, as T3 Code's form starts.
+/// The task the user's `new` asks for, as T3 Code's form starts one: a new thread each run, with full access, on the
+/// agent it names, or else that of its project's default model, or else the one the user last sent on, or else the
+/// daemon's first; running on the project's default model where that is on the agent, and else on what the user last
+/// sent on the agent.
 fn user_task(daemon: &Daemon, new: NewSchedule) -> Result<Asked, String> {
+    let agents = daemon.agents();
+    let project = daemon.project(new.project).ok_or_else(|| no_such_project(new.project))?;
+    let own = project.defaults.model.filter(|own| agents.contains(&own.agent));
     let agent = match new.agent {
+        Some(agent) if !agents.contains(&agent) => return Err(format!("this daemon has no agent named \"{agent}\"")),
         Some(agent) => agent,
-        None => daemon.agents().into_iter().next().ok_or("this daemon has no agents")?,
+        None => (own.as_ref().map(|own| own.agent.clone()))
+            .or_else(|| daemon.last_agent().filter(|last| agents.contains(last)))
+            .or_else(|| agents.first().cloned())
+            .ok_or("this daemon has no agents")?,
     };
-    if !daemon.agents().contains(&agent) {
-        return Err(format!("this daemon has no agent named \"{agent}\""));
-    }
-    let remembered = || daemon.remembered().get(&agent).map(|remembered| remembered.selection()).unwrap_or_default();
-    let selection = daemon.chooses(&agent).then(remembered);
+    let started = match own.filter(|own| own.agent == agent) {
+        Some(DefaultModel { model, options, .. }) => Selection { model: Some(model), options, ..Selection::default() },
+        None => daemon.remembered().get(&agent).map(Remembered::selection).unwrap_or_default(),
+    };
+    let selection = daemon.chooses(&agent).then_some(Selection { mode: RuntimeMode::FullAccess, ..started });
     Ok(Asked {
         title: new.title,
         prompt: new.prompt,

@@ -116,7 +116,11 @@ fn agents(path: &SocketPath, piece: Duration) -> (Agents, Claude) {
     let claude = Claude::spawning(stand_in(STAND_IN, path), [path_variable()], None).offering(bridge);
     let registered = claude.clone();
     let listed: nullcoded::Lister = Arc::new(|| {
-        Box::pin(std::future::ready(ModelList::Listed { models: Vec::new(), options: Default::default() }))
+        Box::pin(std::future::ready(ModelList::Listed {
+            models: Vec::new(),
+            options: Default::default(),
+            default: None,
+        }))
     });
     let agents = agents
         .register_choosing("claude", move |folder, kept| Box::new(registered.agent(folder, kept)), listed)

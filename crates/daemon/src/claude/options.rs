@@ -19,6 +19,9 @@ const CONTEXT_WINDOW: &str = "contextWindow";
 /// The value of the reasoning option that names no effort, so that Claude Code runs at its own.
 const DEFAULT_EFFORT: &str = "default";
 
+/// The model the SDK lists for whichever Claude Code runs on unless told otherwise, which is set by naming none.
+const DEFAULT_MODEL: &str = "default";
+
 /// What Claude Code appends to a model's name for its larger context window, and the value that chooses it.
 const LARGER_WINDOW: &str = "[1m]";
 const LARGER: &str = "1m";
@@ -38,8 +41,9 @@ pub(super) struct Compiled {
 pub(super) fn compile(model: Option<&Model>, options: &Options) -> Compiled {
     let chosen = |option: &str| options.get(option).map(|value| value.id.as_str());
     let window = if chosen(CONTEXT_WINDOW) == Some(LARGER) { LARGER_WINDOW } else { "" };
+    let named = model.filter(|model| !(model.id == DEFAULT_MODEL && window.is_empty()));
     Compiled {
-        model: model.map(|model| format!("{}{window}", model.id)),
+        model: named.map(|model| format!("{}{window}", model.id)),
         effort: chosen(EFFORT).filter(|effort| *effort != DEFAULT_EFFORT).map(str::to_owned),
         fast: chosen(FAST_MODE).map(|fast| fast == FAST),
     }
@@ -63,9 +67,9 @@ fn effort_label(effort: &str) -> &str {
 
 /// The models the SDK listed, as `listed`, the adapter's answer, holds them, under their names, each to be chosen by
 /// the name the SDK sets it by, with the options offered beside each, by its name, or `None` if it holds no list.
-/// One with no such name is passed over, and so is Claude Code's `default`, which names no model but whichever Claude
-/// Code runs on unless told otherwise. A model listed again with its larger context window is that model with the
-/// window to choose.
+/// One with no such name is passed over. Claude Code's `default`, whichever model it runs on unless told otherwise, is
+/// the one a thread runs on where none is chosen. A model listed again with its larger context window is that model
+/// with the window to choose.
 pub fn models(listed: serde_json::Value) -> Option<ModelList> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -90,7 +94,7 @@ pub fn models(listed: serde_json::Value) -> Option<ModelList> {
     let windowed = |id: &str| !id.ends_with(LARGER_WINDOW) && ids.contains(&format!("{id}{LARGER_WINDOW}").as_str());
     let (mut models, mut options) = (Vec::new(), BTreeMap::new());
     for model in &listed {
-        let Some(id) = model.value.clone().filter(|id| id != "default") else { continue };
+        let Some(id) = model.value.clone() else { continue };
         if id.strip_suffix(LARGER_WINDOW).is_some_and(|base| ids.contains(&base)) {
             continue;
         }
@@ -117,5 +121,6 @@ pub fn models(listed: serde_json::Value) -> Option<ModelList> {
         let description = model.description.clone().unwrap_or_default();
         models.push(Model { name: name.unwrap_or_else(|| id.clone()), description, id });
     }
-    Some(ModelList::Listed { models, options })
+    let default = ids.contains(&DEFAULT_MODEL).then(|| DEFAULT_MODEL.to_owned());
+    Some(ModelList::Listed { models, options, default })
 }

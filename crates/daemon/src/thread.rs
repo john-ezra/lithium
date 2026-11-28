@@ -4,10 +4,10 @@ use crate::delegation;
 use crate::store::{Journal, Store, StoredThread, Unrecorded};
 use crate::watch::{self, WatchRead};
 use nullcode_protocol::{
-    Answer, Attachment, DelegatedFrom, Head, Input, Item, ItemId, ItemKind, ItemState, Limits, Organize, Project,
-    ProjectId, PullRequestLink, PullRequestSnapshot, PullRequestWatch, Question, Remembered, Reply, Selection, SendId,
-    Settings, Takes, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadState, ThreadSummary,
-    WaitingMessage,
+    Answer, Attachment, Context, DelegatedFrom, Head, Input, Item, ItemId, ItemKind, ItemState, Limits, Organize,
+    Project, ProjectId, PullRequestLink, PullRequestSnapshot, PullRequestWatch, Question, Remembered, Reply,
+    RuntimeMode, Selection, SendId, Settings, Takes, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId,
+    ThreadState, ThreadSummary, WaitingMessage,
 };
 use std::io;
 use std::path::Path;
@@ -35,8 +35,10 @@ pub(crate) enum ListChange {
     Project(Project),
     /// A project removed, once each of its threads was deleted.
     ProjectGone(ProjectId),
-    /// What is now remembered of the user's choices on the agent of this name.
+    /// What is now remembered of the user's choices on the agent of this name, the agent last sent on.
     Remembered(String, Remembered),
+    /// What new threads start on where their project says nothing.
+    NewThreads(RuntimeMode, Option<String>),
 }
 
 /// How long an interrupted agent has to stop before the daemon ends its turn without it.
@@ -1094,6 +1096,15 @@ impl Record {
         let mut state = self.lock();
         if state.thread.limits != *limits {
             Self::tell_locked(&mut state, ThreadEvent::LimitsChanged { limits: limits.clone() });
+        }
+    }
+
+    /// Tells the thread's clients that its conversation fills its model's context window as `context` says, if it
+    /// said otherwise before. It is not recorded in the thread's file: the provider says it again in the next turn.
+    pub(crate) fn show_context(&self, context: Context) {
+        let mut state = self.lock();
+        if state.thread.context != Some(context) {
+            Self::tell_locked(&mut state, ThreadEvent::ContextChanged { context });
         }
     }
 
