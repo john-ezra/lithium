@@ -408,6 +408,12 @@ impl Starting {
     }
 }
 
+/// What the user chose in the chooser for a thread to run on, and whether a message has carried it since.
+struct Picked {
+    selection: Selection,
+    sent: bool,
+}
+
 /// A message handed to the link for a thread, named as it was sent, which the daemon has yet to show it took. Any
 /// sending of it may still reach the daemon, so it keeps its name until then, wherever its text is.
 struct Submitted {
@@ -1115,6 +1121,7 @@ impl Screen {
             }
             Shown::New(_) => {
                 self.choice.reset();
+                self.new_choice = None;
                 None
             }
         };
@@ -1231,6 +1238,75 @@ impl Screen {
                 self.choosing.contains(agent).then(|| choice.as_deref().cloned().unwrap_or_default())
             }
         }
+    }
+
+    /// Shows the chooser in the page's place, asking the daemon which models the agent offers, if the agent of the
+    /// thread shown takes the user's choice of what it runs on, the thread is not starting, and the daemon can be
+    /// asked.
+    fn show_chooser(&mut self, app: &App) {
+        let chooses = self.reachable() && !self.starting() && self.selection().is_some();
+        if let Some(agent) = self.shown_agent().filter(|_| chooses) {
+            (self.send)(ClientMessage::Models { agent });
+            self.cover(app, Over::Chooser);
+        }
+    }
+
+    /// The agent of the thread shown, once the daemon has said which a new thread starts on.
+    fn shown_agent(&self) -> Option<String> {
+        match &self.shown {
+            Shown::Thread(conversation) => Some(conversation.borrow().thread().agent.clone()),
+            Shown::New(New { agent, .. }) => agent.clone().or_else(|| self.first_agent.clone()),
+        }
+    }
+
+    /// Acts on `key` while the chooser is shown, and says whether it did, as it does every key.
+    fn chooser_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        match self.chooser.key(app, key) {
+            Some(Chose::Took(selection)) => {
+                match self.shown_id() {
+                    Some(thread) => drop(self.chosen.insert(thread, Picked { selection, sent: false })),
+                    None => self.new_choice = Some(selection),
+                }
+                self.reveal(app);
+            }
+            Some(Chose::Back) => self.reveal(app),
+            None => {}
+        }
+        true
+    }
+
+    /// What the thread shown is to run on, as the user chose it here, or else as the daemon holds it, if its agent
+    /// takes the user's choice; and whether that is a choice no message has carried yet.
+    fn choice(&self) -> Option<(Selection, bool)> {
+        match &self.shown {
+            Shown::Thread(conversation) => {
+                let conversation = conversation.borrow();
+                let thread = conversation.thread();
+                let held = thread.selection.clone()?;
+                Some(match self.chosen.get(&thread.id) {
+                    Some(Picked { selection, sent }) => (selection.clone(), !sent),
+                    None => (held, false),
+                })
+            }
+            Shown::New(New { agent, .. }) => {
+                let agent = agent.as_ref().or(self.first_agent.as_ref())?;
+                let chosen = self.new_choice.clone();
+                self.choosing.contains(agent).then(|| (chosen.clone().unwrap_or_default(), chosen.is_some()))
+            }
+        }
+    }
+
+    /// What the thread shown is to run on, if its agent takes the user's choice, as [`Self::choice`] says.
+    fn selection(&self) -> Option<Selection> {
+        self.choice().map(|(selection, _)| selection)
+    }
+
+    /// What a message sent now from the page of the thread `id` is to run on, if the user chose it here, which from
+    /// then the message has carried.
+    fn sent_choice(&mut self, id: ThreadId) -> Option<Selection> {
+        let picked = self.chosen.get_mut(&id)?;
+        picked.sent = true;
+        Some(picked.selection.clone())
     }
 
     /// Shows the terminal of the thread shown in the page's place, or in the place of the view that shows there,
