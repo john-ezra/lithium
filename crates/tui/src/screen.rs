@@ -26,6 +26,7 @@ use crate::limits::{self, Form, Said};
 use crate::link::{Disconnected, Reconnected};
 use crate::list::{Chosen, Here, List, branch_shown, state_word};
 use crate::menu::{self, Keyed, Menu};
+use crate::notify::{Notifications, Watched};
 use crate::page;
 use crate::recall::{self, Direction};
 use crate::terminal::{TerminalPage, Typed};
@@ -57,18 +58,22 @@ pub enum Start {
 }
 
 /// Fills `app` with the screen, showing `start`, and folders in `home`, the home directory, from a `~`, naming in its
-/// bars the `machine` the daemon runs on, if it is another than this one, telling how old what it shows is by `now`, which says the time in seconds since the Unix epoch. The screen then follows the
-/// [`DaemonMessage`]s, the [`Disconnected`], and the [`Reconnected`] the app receives, and hands to `send` each message
-/// the user submits, each interrupt, each answer to a request, and each thread the user opens, starts, or deletes. It
-/// follows the threads that come to it by [`DaemonMessage::Opened`], and the list that comes by
-/// [`DaemonMessage::List`], and asks for neither but on a new connection, which it asks for both again. While the link
-/// is down it sends nothing and keeps nothing to send later: what is typed stays in the box.
+/// bars the `machine` the daemon runs on, if it is another than this one, telling how old what it shows is by `now`,
+/// which says the time in seconds since the Unix epoch, and telling the user by `notifications` of each thread that
+/// comes to want them. The screen then follows the [`DaemonMessage`]s, the [`Disconnected`], and the [`Reconnected`]
+/// the app receives, and hands to `send` each message the user submits, each interrupt, each answer to a request, and
+/// each thread the user opens, starts, or deletes. It follows the threads that come to it by
+/// [`DaemonMessage::Opened`], and the list that comes by [`DaemonMessage::List`], and asks for neither but on a new
+/// connection, which it asks for both again. While the link is down it sends nothing and keeps nothing to send later:
+/// what is typed stays in the box.
+#[allow(clippy::too_many_arguments)]
 pub fn build(
     app: &App,
     start: Start,
     home: Option<String>,
     machine: Option<String>,
     kept: Drafts,
+    notifications: Notifications,
     now: impl Fn() -> u64 + 'static,
     send: impl FnMut(ClientMessage) -> bool + 'static,
 ) {
@@ -116,7 +121,8 @@ pub fn build(
         .child(&choice.view)
         .child(&menu.view)
         .child(&message_box);
-    let list = List::new(app, home.clone(), machine.clone());
+    let mut list = List::new(app, home.clone(), machine.clone());
+    list.set_notifying(notifications.mode().key());
     let changes = Changes::new(app);
     let terminal = TerminalPage::new(app);
     let chooser = Chooser::new(app);
@@ -187,6 +193,9 @@ pub fn build(
         body,
         page,
         refusal,
+        visited: None,
+        focused: true,
+        notifications,
         send: Box::new(send),
     }));
     if nowhere {
@@ -343,6 +352,15 @@ pub fn build(
             if !matches!(message, DaemonMessage::Terminal { .. } | DaemonMessage::Diff { .. }) {
                 screen.follow_delegated(app);
             }
+            screen.visit();
+        }
+    });
+    app.on_terminal_focus({
+        let screen = screen.clone();
+        move |_, focused| {
+            let mut screen = screen.borrow_mut();
+            screen.focused = focused;
+            screen.visit();
         }
     });
     app.on_message({
@@ -661,6 +679,11 @@ struct Screen {
     /// Under the bar, what the page says of the daemon: why the link to it is down, or that it does not yet follow
     /// the thread shown; and the page's notes of what is in its box.
     refusal: Text,
+    /// The last turn of the thread shown to end as the user had it on screen, once one has.
+    visited: Option<ItemId>,
+    /// Whether the terminal has the user's focus, as it says, which it is taken to until it says otherwise.
+    focused: bool,
+    notifications: Notifications,
     send: Box<dyn FnMut(ClientMessage) -> bool>,
 }
 
@@ -1620,6 +1643,7 @@ impl Screen {
     /// the thread goes, since the thread it is about is no longer the one shown, and the page shows in its place.
     fn replace_shown(&mut self, app: &App, shown: Shown) -> Shown {
         let was = std::mem::replace(&mut self.shown, shown);
+        self.visited = None;
         if self.over.is_some_and(Over::is_about_the_thread) {
             self.reveal(app);
         }
@@ -1701,6 +1725,32 @@ impl Screen {
         }
         self.message.focus();
         self.refresh(app);
+        self.visit();
+    }
+
+    /// Tells the daemon the user has seen how the last turn of the thread shown ended, as T3 Code records a visit, if
+    /// the thread is on screen, not covered by the list, in a terminal with the user's focus, and the daemon can be
+    /// told; and if the turn ended unseen since the thread last came on screen so, so that a thread marked unread as
+    /// it shows stays so until it is shown again or another turn ends.
+    fn visit(&mut self) {
+        let Shown::Thread(conversation) = &self.shown else { return };
+        if !self.focused || self.over == Some(Over::List) || !self.reachable() {
+            return;
+        }
+        let (id, ended, unseen) = {
+            let conversation = conversation.borrow();
+            let thread = conversation.thread();
+            (thread.id, thread.ended, thread.unseen())
+        };
+        if self.visited == ended {
+            return;
+        }
+        if let Some(turn) = ended.filter(|_| unseen)
+            && !(self.send)(ClientMessage::Seen { thread: id, turn })
+        {
+            return;
+        }
+        self.visited = ended;
     }
 
     /// Where the page shown is: its folder, its agent, and its project, if it is a thread the daemon has.
@@ -1770,6 +1820,16 @@ impl Screen {
                 } else {
                     self.list.tell("Not deleted, as the daemon could not be reached.".to_owned());
                 }
+            }
+            Some(Chosen::MarkUnread(id)) => {
+                if !(self.send)(ClientMessage::MarkUnread { thread: id }) {
+                    self.list.tell("Not marked unread, as the daemon could not be reached.".to_owned());
+                }
+            }
+            Some(Chosen::Notify) => {
+                let said = self.notifications.choose_next(app);
+                self.list.set_notifying(self.notifications.mode().key());
+                self.list.say(said);
             }
             None => {}
         }
@@ -2389,8 +2449,13 @@ impl Screen {
         self.redraw(app);
     }
 
-    /// Redraws what shows the list: the list, if it is shown, and the thread's word of the others that ask.
+    /// Redraws what shows the list: the list, if it is shown, and the thread's word of the others that ask; and tells
+    /// the user of each thread that has come to want them.
     fn list_changed(&mut self, app: &App) {
+        let rows = self.list.row_threads().map(|(thread, asks)| {
+            (thread.id, thread.title.as_str(), Watched { state: thread.state, asks, unseen: thread.unseen })
+        });
+        self.notifications.watch(app, self.focused, rows);
         if self.over == Some(Over::List) {
             self.draw_over(app);
         }
@@ -2678,7 +2743,7 @@ mod tests {
         assert_eq!(sent_down, [ClientMessage::Open { thread: ThreadId(4) }, look]);
         let open = |id| ClientMessage::Open { thread: ThreadId(id) };
         assert_eq!(sent_back, [ClientMessage::List, open(1), open(4)]);
-        let then = &sent.borrow()[sent_down.len() + sent_back.len()..];
+        let then = besides_visits(&sent.borrow()[sent_down.len() + sent_back.len()..]);
         assert_eq!(then, [ClientMessage::Look { thread: ThreadId(4) }], "going back to the other asked for it again");
         assert!(in_order(&shown, &["Earlier answer", "Asked meanwhile", "Answered meanwhile"]), "{shown}");
         assert_eq!(shown.matches("Earlier answer").count(), 1, "{shown}");
@@ -2893,7 +2958,7 @@ mod tests {
         assert!(!other.contains("│ Typed for"), "what was typed for the thread let go went to another:\n{other}");
         let (open, look) = (ClientMessage::Open { thread: THREAD }, ClientMessage::Look { thread: THREAD });
         assert_eq!(
-            unnamed(&sent.borrow()),
+            besides_visits(&sent.borrow()),
             [ClientMessage::List, open, look],
             "choosing the other asks only where it stands"
         );
@@ -2927,8 +2992,8 @@ mod tests {
         assert!(!chosen.contains("Earlier answer"), "the thread forgotten showed for the daemon's:\n{chosen}");
         assert_eq!(rows(&opened)[0], "Made anew · ~/project · test idle", "{opened}");
         let open = ClientMessage::Open { thread: THREAD };
-        assert_eq!(unnamed(&sent.borrow())[..before], [ClientMessage::List, open.clone(), open.clone()]);
-        assert_eq!(unnamed(&sent.borrow())[before..], [ClientMessage::List, open]);
+        assert_eq!(besides_visits(&sent.borrow()[..before]), [ClientMessage::List, open.clone(), open.clone()]);
+        assert_eq!(besides_visits(&sent.borrow()[before..]), [ClientMessage::List, open]);
     }
 
     /// A thread the daemon starts with the number of one it no longer has is followed once, as it is the only one.
@@ -4199,5 +4264,66 @@ mod tests {
         let allow = ClientMessage::Answer { thread: ThreadId(5), item: ItemId(2), answer: Answer::Allow };
         assert_eq!(answered.last(), Some(&allow), "{answered:?}");
         assert!(!after.contains("Write notes.txt"), "{after}");
+    }
+
+    /// A turn that ends while the list covers the thread is unseen there, done in its row, until the thread shows
+    /// again, when the daemon is told it was seen; and a thread marked unread as it shows stays so on showing again.
+    #[test]
+    fn a_turn_that_ends_unseen_shows_done_until_its_thread_shows_and_one_marked_unread_stays_so() {
+        let (app, sent) = listing(80, 24, vec![summary(1, PROJECT, "Earlier question", ThreadState::Idle)]);
+        let seen = |turn| ClientMessage::Seen { thread: THREAD, turn };
+        for message in [waiting(2, "Ping"), event(ThreadEvent::TurnStarted { message: ItemId(2) })] {
+            app.proxy().send(message).unwrap();
+        }
+        app.press("ctrl+t");
+        app.proxy().send(event(ThreadEvent::TurnCompleted)).unwrap();
+        let unseen = summary(1, PROJECT, "Earlier question", ThreadState::Idle);
+        let unseen = nullcode_protocol::ThreadSummary { unseen: true, ..unseen };
+        app.proxy().send(listed(unseen)).unwrap();
+        let covered = settled(&app);
+        let while_covered = sent.borrow().clone();
+        app.press("escape");
+        let on_showing = unnamed(&sent.borrow());
+        app.proxy().send(event(ThreadEvent::Seen { turn: Some(ItemId(2)) })).unwrap();
+        app.press("ctrl+t");
+        app.press("u");
+        app.proxy().send(event(ThreadEvent::Seen { turn: None })).unwrap();
+        app.press("escape");
+        settled(&app);
+
+        assert!(rows(&covered).iter().any(|row| row.contains("done Earlier question")), "{covered}");
+        assert!(!while_covered.contains(&seen(ItemId(2))), "seen while the list covered it");
+        assert_eq!(on_showing.last(), Some(&seen(ItemId(2))), "{on_showing:?}");
+        let marked = &sent.borrow()[on_showing.len()..];
+        assert_eq!(marked, [ClientMessage::MarkUnread { thread: THREAD }], "the mark did not stay");
+    }
+
+    /// Once chosen, the bell rings for each change that brings a thread to want the user, a turn completed or failed
+    /// or a request, and a desktop notification names each, but only while the terminal is not focused, and never of
+    /// a thread first seen.
+    #[test]
+    fn the_user_is_told_of_each_thread_that_comes_to_want_them_as_they_chose() {
+        let (app, _) = listing(80, 24, threads());
+        app.press("ctrl+t");
+        let unseen = |summary| nullcode_protocol::ThreadSummary { unseen: true, ..summary };
+        app.proxy().send(listed(unseen(summary(2, PROJECT, "Fix the flaky test", ThreadState::Idle)))).unwrap();
+        settled(&app);
+        let while_off = told();
+        app.proxy().send(listed(summary(2, PROJECT, "Fix the flaky test", ThreadState::Working))).unwrap();
+        for _ in 0..3 {
+            app.press("b");
+        }
+        app.event(opentui::input::Event::Focus(false));
+        app.proxy().send(listed(unseen(summary(2, PROJECT, "Fix the flaky test", ThreadState::Idle)))).unwrap();
+        app.proxy().send(listed(unseen(summary(9, PROJECT, "Arrived done", ThreadState::Idle)))).unwrap();
+        settled(&app);
+        let unfocused = told();
+        app.event(opentui::input::Event::Focus(true));
+        app.proxy().send(listed(summary(2, PROJECT, "Fix the flaky test", ThreadState::Asking))).unwrap();
+        settled(&app);
+
+        assert_eq!(while_off, Vec::<String>::new());
+        assert_eq!(unfocused, ["bell", "Thread completed: Fix the flaky test"]);
+        assert_eq!(told(), ["bell"]);
     }
 }

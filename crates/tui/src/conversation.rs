@@ -1670,7 +1670,8 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::TaskStarted { .. }
         | ThreadEvent::TaskEnded { .. }
         | ThreadEvent::TaskDelivered { .. }
-        | ThreadEvent::WakeWaiting { .. } => None,
+        | ThreadEvent::WakeWaiting { .. }
+        | ThreadEvent::Seen { .. } => None,
     }
 }
 
@@ -2107,7 +2108,7 @@ mod tests {
         assert!(away.contains("Earlier question") && !away.contains("Message 29"), "not scrolled away:\n{away}");
         assert_eq!(panel(&away).first().map(String::as_str), Some(&format!("? {WRITE}") as &str), "{away}");
         assert_eq!(panel(&away).last().map(String::as_str), Some(ALLOW), "{away}");
-        assert_eq!(unnamed(&sent.borrow()), [answer(32, Answer::Allow)]);
+        assert_eq!(besides_visits(&sent.borrow()), [answer(32, Answer::Allow)]);
     }
 
     /// On a narrow terminal the request's line and its keys wrap, and none of them is lost.
@@ -2765,7 +2766,7 @@ mod tests {
 
         assert!(frame.contains("Turn failed: The agent's program stopped before the turn finished."), "{frame}");
         assert!(frame.lines().next().unwrap().ends_with("failed"), "the thread looks busy:\n{frame}");
-        assert_eq!(unnamed(&sent.borrow()), [message(THREAD, "Ping again")]);
+        assert_eq!(besides_visits(&sent.borrow()), [message(THREAD, "Ping again")]);
     }
 
     /// What a tool returned is a glance under the call, not the whole of it, and never the terminal's own codes.

@@ -336,6 +336,13 @@ pub enum ClientMessage {
     /// The daemon answers with [`DaemonMessage::ProjectRemoved`] once it is gone, or with [`DaemonMessage::Refused`],
     /// when the threads deleted until then stay deleted.
     RemoveProject { project: ProjectId },
+    /// Says the user has seen how the turn that the item `turn` opened in `thread` ended, as a client says once it
+    /// shows the thread to the user, if that is the thread's last [ended](Thread::ended) turn: the thread is
+    /// [unseen](Thread::unseen) no longer, as [`ThreadEvent::Seen`]. A visit to any other turn changes nothing.
+    Seen { thread: ThreadId, turn: ItemId },
+    /// Marks `thread` unread, if one of its turns has ended: it is [unseen](Thread::unseen) again until the user next
+    /// sees it, as [`ThreadEvent::Seen`] with no turn.
+    MarkUnread { thread: ThreadId },
 }
 
 /// A new Git worktree for a thread to start in, on a new branch from the commit the folder's repository is at.
@@ -644,6 +651,9 @@ pub struct ThreadSummary {
     /// The thread that delegated a task to this one, as [`Thread::delegated_from`] gives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<ThreadId>,
+    /// As [`Thread::unseen`] gives it.
+    #[serde(default)]
+    pub unseen: bool,
 }
 
 /// Where a thread stands, as [`Thread::state`] gives it.
@@ -799,6 +809,11 @@ pub enum ThreadEvent {
     WaitingRemoved {
         item: ItemId,
     },
+    /// The user has seen how the turn `turn` opened ended, or, with none, marked the thread unread.
+    Seen {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<ItemId>,
+    },
 }
 
 /// A task a thread's agent delegated to another thread, its child, as the delegating thread holds it.
@@ -926,6 +941,13 @@ pub struct Thread {
     /// The task this thread was started for, if it is a child thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_from: Option<DelegatedFrom>,
+    /// The item that opened the last turn to end, if one has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<ItemId>,
+    /// The item that opened the last turn whose end the user has seen, if the user has seen one since it last marked
+    /// the thread unread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<ItemId>,
 }
 
 /// What the user chose for a thread's agent to run on. A thread that holds none runs on the provider's own model in
@@ -1393,6 +1415,8 @@ impl Thread {
             selection: None,
             tasks: Vec::new(),
             delegated_from: None,
+            ended: None,
+            seen: None,
         }
     }
 
@@ -1428,7 +1452,8 @@ impl Thread {
                     send_id: None,
                 });
             }
-            ThreadEvent::TurnCompleted => self.running_turn = None,
+            ThreadEvent::TurnCompleted => self.ended = self.running_turn.take().or(self.ended),
+            ThreadEvent::Seen { turn } => self.seen = *turn,
             ThreadEvent::HeadChanged { head } => self.head = head.clone(),
             ThreadEvent::Terminal { running } => self.terminal = *running,
             ThreadEvent::SettingsChanged { settings } => self.settings = settings.clone(),
@@ -1612,6 +1637,14 @@ impl Thread {
         }
     }
 
+    /// Whether the thread has finished since the user last saw it: no turn runs or waits, and its last turn, which
+    /// completed or failed rather than being interrupted, ended after the last the user has seen.
+    pub fn unseen(&self) -> bool {
+        let interrupted = self.items.last().is_some_and(|last| last.kind == ItemKind::Interruption);
+        let settled = matches!(self.state(), ThreadState::Idle | ThreadState::Failed);
+        self.ended.is_some() && self.ended != self.seen && settled && !interrupted
+    }
+
     pub fn summary(&self) -> ThreadSummary {
         ThreadSummary {
             id: self.id,
@@ -1624,6 +1657,7 @@ impl Thread {
             head: self.head.clone(),
             worktree: self.worktree,
             parent: self.delegated_from.as_ref().map(|from| from.thread),
+            unseen: self.unseen(),
         }
     }
 }
@@ -1712,6 +1746,23 @@ mod tests {
         assert_eq!(thread(&failure).state(), Failed);
         assert_eq!(thread(&[&failure[..], &[waits(2, "Again")]].concat()).state(), Working);
         assert_eq!(thread(&interrupted).state(), Idle);
+    }
+
+    /// A turn that completes or fails is unseen until the user sees it, and again once marked unread; one the user
+    /// interrupted is not, as T3 Code counts only a run that completed or failed.
+    #[test]
+    fn a_thread_is_unseen_once_a_turn_completes_or_fails_until_seen_but_not_once_interrupted() {
+        let ended = |kind| [waits(0, "Hi"), turn(0), started(1, kind), ThreadEvent::TurnCompleted];
+        let done_then = |more: &[ThreadEvent]| thread(&[&ended(ItemKind::AssistantText)[..], more].concat());
+        let (seen, unread) = (ThreadEvent::Seen { turn: Some(ItemId(0)) }, ThreadEvent::Seen { turn: None });
+
+        assert!(!thread(&[]).unseen());
+        assert!(!thread(&[waits(0, "Hi"), turn(0)]).unseen());
+        assert!(thread(&ended(ItemKind::AssistantText)).unseen());
+        assert!(thread(&ended(ItemKind::Failure)).unseen());
+        assert!(!thread(&ended(ItemKind::Interruption)).unseen());
+        assert!(!done_then(std::slice::from_ref(&seen)).unseen());
+        assert!(done_then(&[seen, unread]).unseen());
     }
 
     fn question(choices: usize, several: bool) -> Question {

@@ -53,6 +53,10 @@ pub enum Chosen {
     },
     /// The project to remove, with its threads, as the user has confirmed.
     Remove(ProjectId),
+    /// The thread to mark unread.
+    MarkUnread(ThreadId),
+    /// The next way of telling the user that a thread wants them.
+    Notify,
 }
 
 /// A row the cursor may be on: a project's, or a thread's.
@@ -105,6 +109,8 @@ pub struct List {
     home: Option<String>,
     /// The other machine the daemon runs on, if it runs on one.
     machine: Option<String>,
+    /// The key that chooses how the user is told that a thread wants them, which names how now.
+    notifying: &'static str,
     theme: Theme,
 }
 
@@ -202,11 +208,23 @@ const STATE_COLUMNS: usize = 9;
 /// The fewest columns a title is cut to before the branch or the agent's name gives way to it.
 const TITLE_LEAST: usize = 12;
 
-/// The keys that work in the list on a thread, the most important first; on a project; and with no project.
-const KEYS: &[&str] =
-    &["enter open", "n new thread", "esc back", "d delete", "a add project", "↑↓ choose", "ctrl+c quit"];
+/// The keys that work in the list on a thread, the most important first; on a project; and with no project. The key
+/// that marks a thread unread is named only on a thread that is not running, and [`NOTIFY`] by how the user is told.
+const KEYS: &[&str] = &[
+    "enter open",
+    "n new thread",
+    "esc back",
+    "d delete",
+    "a add project",
+    MARK_UNREAD,
+    NOTIFY,
+    "↑↓ choose",
+    "ctrl+c quit",
+];
 const PROJECT_KEYS: &[&str] =
-    &["enter new thread", "esc back", "a add project", "r rename", "d remove", "↑↓ choose", "ctrl+c quit"];
+    &["enter new thread", "esc back", "a add project", "r rename", "d remove", NOTIFY, "↑↓ choose", "ctrl+c quit"];
+const MARK_UNREAD: &str = "u mark unread";
+const NOTIFY: &str = "b notify";
 const NO_PROJECT_KEYS: &[&str] = &["a add project", "esc back", "ctrl+c quit"];
 const ADD_KEYS: &[&str] = &["enter add", "esc cancel"];
 const RENAME_KEYS: &[&str] = &["enter rename", "esc cancel"];
@@ -217,6 +235,16 @@ pub struct Here<'a> {
     pub folder: &'a str,
     pub agent: Option<&'a str>,
     pub project: Option<ProjectId>,
+}
+
+/// The word for `thread`'s state, as its row shows it, and its color: done once it has finished unseen, and failed
+/// only until its failure is seen, as T3 Code's rows show them.
+fn row_word(thread: &ThreadSummary, theme: &Theme) -> (&'static str, Color) {
+    match thread.state {
+        ThreadState::Idle if thread.unseen => ("done", theme.success),
+        ThreadState::Failed if !thread.unseen => state_word(ThreadState::Idle, theme),
+        state => state_word(state, theme),
+    }
 }
 
 /// The word for `state`, as the list and a thread's bar both show it, and its color.
@@ -292,6 +320,7 @@ impl List {
             top: 0,
             home,
             machine,
+            notifying: NOTIFY,
             theme,
         }
     }
@@ -508,6 +537,11 @@ impl List {
         self.ask(Asking::Folder, folder);
     }
 
+    /// Whether the thread `id` runs no turn, as a thread T3 Code offers to mark unread does not.
+    fn settled(&self, id: ThreadId) -> bool {
+        self.threads.get(&id).is_some_and(|thread| matches!(thread.state, ThreadState::Idle | ThreadState::Failed))
+    }
+
     /// The rows of the list, in their order.
     fn order(&self) -> Vec<Spot> {
         rows(&self.projects, &self.threads).iter().map(Row::spot).collect()
@@ -539,6 +573,22 @@ impl List {
     /// Says `said`, why something was not done, under the threads, until the next key.
     pub fn tell(&mut self, said: String) {
         self.said = Some(Said { text: said, refusing: true });
+    }
+
+    /// Says `said`, what was done, under the threads, until the next key.
+    pub fn say(&mut self, said: String) {
+        self.said = Some(Said { text: said, refusing: false });
+    }
+
+    /// Names the key that chooses how the user is told that a thread wants them as `key`.
+    pub fn set_notifying(&mut self, key: &'static str) {
+        self.notifying = key;
+    }
+
+    /// Each thread in a row of its own, with whether it, or one under it, asks the user.
+    pub fn row_threads(&self) -> impl Iterator<Item = (&ThreadSummary, bool)> {
+        let own = self.threads.values().filter(|thread| !self.under_parent(thread));
+        own.map(|thread| (thread, self.asks(thread.id, None)))
     }
 
     /// Whether `key` goes on to what the user is asked to type, rather than to the list, which takes only enter and
@@ -577,6 +627,9 @@ impl List {
             self.ask(Asking::Folder, ADD_FROM);
             return None;
         }
+        if key.matches("b") {
+            return Some(Chosen::Notify);
+        }
         // Where no row fits none is drawn, so none is chosen.
         let chosen = self.cursor.filter(|_| room > 0);
         let new = |agent: Option<&str>, folder: &str| Chosen::New {
@@ -585,6 +638,7 @@ impl List {
         };
         match chosen {
             Some(Spot::Thread(id)) if key.matches("enter") => Some(Chosen::Open(id)),
+            Some(Spot::Thread(id)) if key.matches("u") && self.settled(id) => Some(Chosen::MarkUnread(id)),
             Some(Spot::Thread(id)) if key.matches("n") => {
                 let thread = self.threads.get(&id)?;
                 let folder = self.projects.get(&thread.project).map_or(&thread.folder, |project| &project.folder);
@@ -902,7 +956,7 @@ impl List {
                     let (word, color) = match self.deleting.contains_key(&thread.id) {
                         true => ("deleting", theme.muted),
                         false if self.asks(thread.id, None) => state_word(ThreadState::Asking, theme),
-                        false => state_word(thread.state, theme),
+                        false => row_word(thread, theme),
                     };
                     let mut room = inside.saturating_sub(2 + STATE_COLUMNS);
                     let (title, agent_name) = (one_line(app, &thread.title), one_line(app, &thread.agent));
@@ -955,7 +1009,10 @@ impl List {
             (None, Some(Spot::Project(_))) => PROJECT_KEYS,
             (None, _) => KEYS,
         };
-        keys.iter().copied().filter(|key| self.behind || *key != "esc back").collect()
+        let settled = matches!(self.cursor, Some(Spot::Thread(id)) if self.settled(id));
+        let keys = keys.iter().copied().filter(|key| self.behind || *key != "esc back");
+        let keys = keys.filter(|key| settled || *key != MARK_UNREAD);
+        keys.map(|key| if key == NOTIFY { self.notifying } else { key }).collect()
     }
 
     /// Draws the notice, what the list says or the confirmation of a deletion, and the keys under it. A confirmation

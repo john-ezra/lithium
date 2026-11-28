@@ -145,6 +145,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             Task { ended: ended.clone(), delivered: Some(Delivery::Wake(ItemId(6))), ..task.clone() },
         ],
         delegated_from: Some(DelegatedFrom { thread: ThreadId(3), task: 2, title: text.clone() }),
+        ended: Some(ItemId(7)),
+        seen: Some(ItemId(5)),
     };
 
     round_trip(&Hello::current());
@@ -301,8 +303,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&DaemonMessage::Opened { thread: snapshot.clone() });
     round_trip(&DaemonMessage::Refused { reason: text.clone() });
     round_trip(&ClientMessage::List);
-    let summaries = [ThreadState::Idle, ThreadState::Working, ThreadState::Asking, ThreadState::Failed]
-        .map(|state| ThreadSummary { state, title: text.clone(), ..snapshot.summary() });
+    let summaries = [ThreadState::Idle, ThreadState::Working, ThreadState::Asking, ThreadState::Failed].map(|state| {
+        ThreadSummary { state, title: text.clone(), unseen: state == ThreadState::Idle, ..snapshot.summary() }
+    });
     let agents = vec!["claude".to_owned(), "test".to_owned()];
     let choosing = vec!["claude".to_owned()];
     let folder = "/work/naïve".to_owned();
@@ -320,6 +323,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::AddProject { folder: "~/work".to_owned() });
     round_trip(&ClientMessage::RenameProject { project: project.id, title: text.clone() });
     round_trip(&ClientMessage::RemoveProject { project: project.id });
+    round_trip(&ClientMessage::Seen { thread, turn: item });
+    round_trip(&ClientMessage::MarkUnread { thread });
     round_trip(&DaemonMessage::Project { project: project.clone() });
     round_trip(&DaemonMessage::ProjectListed { project: project.clone() });
     round_trip(&DaemonMessage::ProjectUnlisted { project: project.id });
@@ -349,6 +354,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::Steered { message: item },
         ThreadEvent::WaitingEdited { item, text: text.clone() },
         ThreadEvent::WaitingRemoved { item },
+        ThreadEvent::Seen { turn: Some(item) },
+        ThreadEvent::Seen { turn: None },
         ThreadEvent::Woke { item, text: text.clone() },
         ThreadEvent::ItemStarted { item, kind: ItemKind::AssistantText, text: text.clone() },
         ThreadEvent::TextAppended { item, text: text.clone() },

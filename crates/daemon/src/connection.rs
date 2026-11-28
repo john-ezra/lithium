@@ -199,6 +199,18 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         }
                         continue;
                     }
+                    ClientMessage::Seen { thread: id, turn } => {
+                        if let Some(thread) = daemon.thread(id) {
+                            thread.seen(turn);
+                        }
+                        continue;
+                    }
+                    ClientMessage::MarkUnread { thread: id } => {
+                        if let Some(thread) = daemon.thread(id) {
+                            thread.mark_unread();
+                        }
+                        continue;
+                    }
                     ClientMessage::Worktree { thread } => {
                         let (removable, outbox) = (daemon.removable(thread), outbox.clone());
                         reading.spawn(async move {
