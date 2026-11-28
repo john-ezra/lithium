@@ -116,7 +116,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 20;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,6 +404,9 @@ pub struct ThreadSummary {
     pub head: Option<Head>,
     /// As [`Thread::worktree`] gives it.
     pub worktree: bool,
+    /// The thread that delegated a task to this one, as [`Thread::delegated_from`] gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ThreadId>,
 }
 
 /// Where a thread stands, as [`Thread::state`] gives it.
@@ -522,6 +525,95 @@ pub enum ThreadEvent {
     Selected {
         selection: Selection,
     },
+    /// The thread's agent delegated `task` to a child thread, which the daemon starts on the task's text alone.
+    TaskStarted {
+        task: Box<Task>,
+    },
+    /// The child of the task numbered `task` has settled, as [`Task::ended`] says, with what it came to.
+    TaskEnded {
+        task: u32,
+        status: TaskStatus,
+        result: Attachment,
+    },
+    /// The agent read what the task numbered `task` came to, which is then not woken for.
+    TaskDelivered {
+        task: u32,
+    },
+    /// The daemon tells the thread's agent what the ended tasks `tasks` came to, in a message of its own, `text`,
+    /// which waits as [`ThreadEvent::MessageWaiting`] says, and delivers them so.
+    WakeWaiting {
+        item: ItemId,
+        text: String,
+        tasks: Vec<u32>,
+    },
+}
+
+/// A task a thread's agent delegated to another thread, its child, as the delegating thread holds it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Task {
+    /// Its number among the thread's tasks, counting from 1.
+    pub id: u32,
+    pub child: ThreadId,
+    /// What it is, in a line.
+    pub title: String,
+    /// The name the daemon knows the child's agent by.
+    pub agent: String,
+    /// What the child runs on, for an agent that takes such a choice; none for one that runs on its own defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<Selection>,
+    /// What the agent named the call that delegated it by, so that the call made again is answered with this task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<String>,
+    /// The thread's latest item as the task started, after which the task shows; none in a thread without items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<ItemId>,
+    /// How it ended, once its child settled: had no turn running, no message waiting, and no task of its own unended
+    /// or untold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<TaskEnd>,
+    /// How its end reached the thread's agent, once it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered: Option<Delivery>,
+}
+
+/// How a [`Task`] ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskEnd {
+    pub status: TaskStatus,
+    /// What it came to, as text for the agent: the child's last reply, or why it failed.
+    pub result: Attachment,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Completed,
+    Failed,
+    /// Stopped by something other than its child's agent, as by its child's being deleted.
+    Cancelled,
+    /// The user interrupted the child's last turn.
+    Interrupted,
+}
+
+/// How an ended [`Task`] reached its thread's agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Delivery {
+    /// The agent read it.
+    Read,
+    /// The daemon told it, in the message of this id, a [`ThreadEvent::WakeWaiting`].
+    Wake(ItemId),
+}
+
+/// The task a child thread was started for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegatedFrom {
+    /// The thread that delegated it.
+    pub thread: ThreadId,
+    /// The task's number there.
+    pub task: u32,
+    /// The task's title, which is the child's.
+    pub title: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -572,6 +664,12 @@ pub struct Thread {
     /// none for one that does not.
     #[serde(default)]
     pub selection: Option<Selection>,
+    /// The tasks the thread's agent delegated, in the order it did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<Task>,
+    /// The task this thread was started for, if it is a child thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_from: Option<DelegatedFrom>,
 }
 
 /// What the user chose for a thread's agent to run on. A new thread runs on the provider's own model in
@@ -589,8 +687,8 @@ pub struct Selection {
 }
 
 /// What the agent may do without asking the user, the same four for every provider, each of which its agent puts
-/// in the provider's own terms.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// in the provider's own terms. They are ordered by how much they allow, the narrowest first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RuntimeMode {
     /// Asks before commands and file changes.
@@ -987,6 +1085,8 @@ impl Thread {
             settings: Settings::default(),
             limits: Limits::NotYetKnown,
             selection: None,
+            tasks: Vec::new(),
+            delegated_from: None,
         }
     }
 
@@ -1033,6 +1133,26 @@ impl Thread {
             ThreadEvent::SettingsChanged { settings } => self.settings = settings.clone(),
             ThreadEvent::LimitsChanged { limits } => self.limits = limits.clone(),
             ThreadEvent::Selected { selection } => self.selection = Some(selection.clone()),
+            ThreadEvent::TaskStarted { task } => self.tasks.push(Task::clone(task)),
+            ThreadEvent::TaskEnded { task, status, result } => {
+                if let Some(task) = self.task_mut(*task) {
+                    task.ended = Some(TaskEnd { status: *status, result: result.clone() });
+                }
+            }
+            ThreadEvent::TaskDelivered { task } => {
+                if let Some(task) = self.task_mut(*task) {
+                    task.delivered.get_or_insert(Delivery::Read);
+                }
+            }
+            ThreadEvent::WakeWaiting { item, text, tasks } => {
+                let text = text.clone();
+                self.waiting.push(WaitingMessage { id: *item, text, send_id: None, selection: None });
+                for task in tasks {
+                    if let Some(task) = self.task_mut(*task) {
+                        task.delivered.get_or_insert(Delivery::Wake(*item));
+                    }
+                }
+            }
             ThreadEvent::ItemStarted { item, kind, text } => {
                 self.items.push(Item {
                     id: *item,
@@ -1110,6 +1230,21 @@ impl Thread {
         }
     }
 
+    fn task_mut(&mut self, id: u32) -> Option<&mut Task> {
+        self.tasks.iter_mut().find(|task| task.id == id)
+    }
+
+    /// The task numbered `id`, if the thread delegated one.
+    pub fn task(&self, id: u32) -> Option<&Task> {
+        self.tasks.iter().find(|task| task.id == id)
+    }
+
+    /// The tasks a waiting message or a [`ItemKind::UserMessage`] of id `message` tells the agent of, if it is the
+    /// daemon's wake, rather than the user's.
+    pub fn woken_by(&self, message: ItemId) -> impl Iterator<Item = &Task> {
+        self.tasks.iter().filter(move |task| task.delivered == Some(Delivery::Wake(message)))
+    }
+
     fn item_mut(&mut self, id: ItemId) -> Option<&mut Item> {
         // Events almost always concern the newest items.
         self.items.iter_mut().rev().find(|item| item.id == id)
@@ -1121,9 +1256,13 @@ impl Thread {
         self.waiting.iter().any(|message| message.send_id == Some(send_id)) || self.items.iter().any(sent)
     }
 
-    /// What the thread is about: the first line of its first message that holds more than spaces, without the
-    /// spaces around it, and cut to [`TITLE_LIMIT`] characters and an ellipsis if longer; empty before any message.
+    /// What the thread is about: a child thread's task's title, or else the first line of its first message that holds
+    /// more than spaces, without the spaces around it, and cut to [`TITLE_LIMIT`] characters and an ellipsis if
+    /// longer; empty before any message.
     pub fn title(&self) -> Cow<'_, str> {
+        if let Some(from) = &self.delegated_from {
+            return Cow::Borrowed(&from.title);
+        }
         let first = self.items.iter().find(|item| item.kind == ItemKind::UserMessage).map(|item| &item.text);
         let first = first.or(self.waiting.first().map(|message| &message.text));
         let line = first.and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty())).unwrap_or("");
@@ -1159,6 +1298,7 @@ impl Thread {
             state: self.state(),
             head: self.head.clone(),
             worktree: self.worktree,
+            parent: self.delegated_from.as_ref().map(|from| from.thread),
         }
     }
 }

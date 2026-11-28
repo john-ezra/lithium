@@ -1168,7 +1168,11 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::Terminal { .. }
         | ThreadEvent::SettingsChanged { .. }
         | ThreadEvent::LimitsChanged { .. }
-        | ThreadEvent::Selected { .. } => None,
+        | ThreadEvent::Selected { .. }
+        | ThreadEvent::TaskStarted { .. }
+        | ThreadEvent::TaskEnded { .. }
+        | ThreadEvent::TaskDelivered { .. }
+        | ThreadEvent::WakeWaiting { .. } => None,
     }
 }
 

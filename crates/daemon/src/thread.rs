@@ -1,9 +1,10 @@
 use crate::account::{Account, Following};
 use crate::agent::{self, Agent, EndedFuture, Ending, FromUser, Opening, Start, Turn, TurnFailed};
+use crate::delegation;
 use crate::store::{Journal, Store, StoredThread, Unrecorded};
 use nullcode_protocol::{
     Answer, Attachment, Head, Item, ItemId, ItemKind, ItemState, Limits, Question, Reply, Selection, SendId, Settings,
-    Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary, WaitingMessage,
+    Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary, WaitingMessage,
 };
 use std::io;
 use std::path::Path;
@@ -78,6 +79,8 @@ impl Thread {
         {
             turn.finish(Ending::Failed(TurnFailed(HANDED_BEFORE_STOPPING.to_owned())));
         }
+        // Tasks that ended as the daemon stopped, before the agent was told of them; the answering below finds it.
+        record.wake();
         let (waiting, waits) = mpsc::unbounded_channel();
         let ended = agent.ended(id);
         let answering = tokio::spawn(answer(record.clone(), store, account, agent, waits));
@@ -120,6 +123,40 @@ impl Thread {
     pub(crate) fn runs_on(&self) -> (String, Settings) {
         let state = self.record.lock();
         (state.thread.agent.clone(), state.thread.settings.clone())
+    }
+
+    /// What the user chose for the agent to run on, if the agent takes such a choice.
+    pub(crate) fn selection(&self) -> Option<Selection> {
+        self.record.selection()
+    }
+
+    /// The task numbered `id` the thread's agent delegated, as it stands, if there is one.
+    pub(crate) fn task(&self, id: u32) -> Option<Task> {
+        self.record.lock().thread.task(id).cloned()
+    }
+
+    /// Records that the thread's agent delegated a task, made by `task` of its number and of the thread's latest item,
+    /// as [`Record::start_task`] says.
+    pub(crate) fn start_task(
+        &self,
+        request: Option<&str>,
+        task: impl FnOnce(u32, Option<ItemId>) -> Task,
+    ) -> Result<Begun, String> {
+        self.record.start_task(request, task)
+    }
+
+    /// Records that the task `task` ended as `status` says, with `result`, if it had not already, and, if no turn
+    /// runs, has the agent told of it in a message of the daemon's, which is then answered.
+    pub(crate) fn end_task(&self, task: u32, status: TaskStatus, result: Attachment) {
+        if self.record.end_task(task, status, result) {
+            // Fails only once the runtime is shutting down, which ends the thread's task.
+            let _ = self.waiting.send(());
+        }
+    }
+
+    /// Records that the agent read what the task `task` came to, if it has ended and was not delivered before.
+    pub(crate) fn deliver(&self, task: u32) {
+        self.record.deliver(task);
     }
 
     /// Whether a turn runs: one the agent began by itself, or one that answers a message, from when the message is
@@ -311,6 +348,14 @@ async fn run(running: impl Future<Output = Result<(), TurnFailed>>, mut interrup
     }
 }
 
+/// What recording a delegated task came to.
+pub(crate) enum Begun {
+    /// The task, new.
+    New(Task),
+    /// The task the call's key named already.
+    Again(Task),
+}
+
 /// A thread's summary, which stays as it is while this lives.
 pub struct HeldSummary<'a>(MutexGuard<'a, State>);
 
@@ -480,11 +525,76 @@ impl Record {
         untouched
     }
 
-    /// Ends the running turn, after which nothing the user does reaches its agent.
+    /// Ends the running turn, after which nothing the user does reaches its agent, and queues a wake for the tasks that
+    /// ended and were not delivered, as [`Self::wake`] says.
     pub(crate) fn end_turn(&self) {
         let mut state = self.lock();
         state.turn = None;
         Self::publish_locked(&mut state, ThreadEvent::TurnCompleted);
+        Self::wake_locked(&mut state);
+    }
+
+    /// Records that the thread's agent delegated a task, which `task` makes of its number and of the thread's latest
+    /// item, once the file has it; unless the thread holds a task the agent named `request` already, which is returned
+    /// instead. The error says why the file could not take it, when there is no task.
+    pub(crate) fn start_task(
+        &self,
+        request: Option<&str>,
+        task: impl FnOnce(u32, Option<ItemId>) -> Task,
+    ) -> Result<Begun, String> {
+        let mut state = self.lock();
+        let held = state.thread.tasks.iter().find(|held| request.is_some() && held.request.as_deref() == request);
+        if let Some(held) = held {
+            return Ok(Begun::Again(held.clone()));
+        }
+        let id = u32::try_from(state.thread.tasks.len() + 1).map_err(|_| "the thread has delegated too many tasks")?;
+        let task = task(id, state.thread.items.last().map(|item| item.id));
+        let started = ThreadEvent::TaskStarted { task: Box::new(task.clone()) };
+        match state.journal.record_whole(&started) {
+            Ok(()) => {}
+            Err(Unrecorded::Closed) => return Err("the daemon is stopping".to_owned()),
+            Err(Unrecorded::Failed(why)) => return Err(why),
+        }
+        Self::tell_locked(&mut state, started);
+        Ok(Begun::New(task))
+    }
+
+    /// Records that the task `task` ended as `status` says, with `result`, unless it ended already, and says whether a
+    /// wake was queued for it then, as one is when no turn runs.
+    fn end_task(&self, task: u32, status: TaskStatus, result: Attachment) -> bool {
+        let mut state = self.lock();
+        if state.thread.task(task).is_none_or(|task| task.ended.is_some()) {
+            return false;
+        }
+        Self::publish_locked(&mut state, ThreadEvent::TaskEnded { task, status, result });
+        state.turn.is_none() && Self::wake_locked(&mut state)
+    }
+
+    /// Records that the agent read what the task `task` came to, if it has ended and was not delivered before.
+    fn deliver(&self, task: u32) {
+        let mut state = self.lock();
+        if state.thread.task(task).is_some_and(|task| task.ended.is_some() && task.delivered.is_none()) {
+            Self::publish_locked(&mut state, ThreadEvent::TaskDelivered { task });
+        }
+    }
+
+    /// Queues a wake, if no turn runs, as [`Self::wake_locked`] says, and says whether it did.
+    pub(crate) fn wake(&self) -> bool {
+        let mut state = self.lock();
+        state.turn.is_none() && Self::wake_locked(&mut state)
+    }
+
+    /// Queues the daemon's message telling the agent what each task that ended and was not delivered came to, which
+    /// delivers them, if there are any, and says whether it did.
+    fn wake_locked(state: &mut State) -> bool {
+        let ended: Vec<&Task> =
+            state.thread.tasks.iter().filter(|task| task.ended.is_some() && task.delivered.is_none()).collect();
+        if ended.is_empty() {
+            return false;
+        }
+        let (text, tasks) = (delegation::wake_text(&ended), ended.iter().map(|task| task.id).collect());
+        let item = state.next_id();
+        Self::publish_locked(state, ThreadEvent::WakeWaiting { item, text, tasks })
     }
 
     /// Whether the user has interrupted the running turn.

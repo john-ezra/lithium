@@ -972,6 +972,7 @@ fn summary(thread: &Thread, title: &str, state: ThreadState) -> ThreadSummary {
         state,
         head: None,
         worktree: false,
+        parent: None,
     }
 }
 

@@ -17,6 +17,7 @@
 
 mod bridge;
 mod capabilities;
+mod delegate;
 mod mcp;
 
 pub use bridge::bridge;
