@@ -1,0 +1,149 @@
+use super::*;
+use crate::store::Store;
+use crate::store::tests::TestDirectory;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+/// One daemon's machines, on a state directory of its own, listening at a loopback port the system picked if it was
+/// started so.
+struct Daemon {
+    machines: Arc<Machines>,
+    listening: Option<tokio::task::JoinHandle<()>>,
+    _store: Store,
+    directory: TestDirectory,
+}
+
+impl Daemon {
+    fn new() -> Self {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let machines = Arc::new(Machines::new(store.machines().to_owned()));
+        Self { machines, listening: None, _store: store, directory }
+    }
+
+    /// A daemon whose codes are good for `lifetime`.
+    fn lasting(lifetime: Duration) -> Self {
+        let mut daemon = Self::new();
+        daemon.machines = Arc::new(Machines { lifetime, ..Machines::new(daemon.machines.directory.clone()) });
+        daemon
+    }
+
+    /// Listens at a loopback port the system picks, and returns where.
+    async fn listen(&mut self) -> SocketAddr {
+        self.listening = Some(tokio::spawn(self.machines.clone().listen("127.0.0.1:0".parse().unwrap())));
+        loop {
+            if let Some(address) = lock(&self.machines.listening).first() {
+                return *address;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    async fn ask(&self, request: MachinesRequest) -> MachinesAnswer {
+        self.machines.answer(request).await
+    }
+
+    async fn allow(&self, name: &str) -> PairingCode {
+        match self.ask(MachinesRequest::Allow { name: name.to_owned() }).await {
+            MachinesAnswer::Code { code, .. } => code,
+            other => panic!("no code: {other:?}"),
+        }
+    }
+
+    async fn pair(&self, name: &str, address: SocketAddr, code: &PairingCode) -> MachinesAnswer {
+        self.ask(MachinesRequest::Pair { name: name.to_owned(), address, code: code.clone() }).await
+    }
+
+    async fn list(&self) -> MachinesAnswer {
+        self.ask(MachinesRequest::List).await
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        if let Some(listening) = &self.listening {
+            listening.abort();
+        }
+    }
+}
+
+fn machines(reaches: &[(&str, SocketAddr)], allowed: &[&str]) -> MachinesAnswer {
+    MachinesAnswer::Machines {
+        reaches: reaches
+            .iter()
+            .map(|(name, address)| Reached { name: (*name).to_owned(), addresses: vec![*address] })
+            .collect(),
+        allowed: allowed.iter().map(|name| (*name).to_owned()).collect(),
+    }
+}
+
+/// A target that made a code for "Framework", listening, and a caller that paired with it as "Mac mini".
+async fn paired() -> (Daemon, Daemon, SocketAddr) {
+    let (mut target, caller) = (Daemon::new(), Daemon::new());
+    let address = target.listen().await;
+    let code = target.allow("Framework").await;
+    assert_eq!(caller.pair("Mac mini", address, &code).await, MachinesAnswer::Done);
+    (target, caller, address)
+}
+
+#[tokio::test]
+async fn a_code_pairs_two_daemons_and_each_lists_the_other_as_kept() {
+    let (target, caller, address) = paired().await;
+
+    assert_eq!(target.list().await, machines(&[], &["Framework"]));
+    assert_eq!(caller.list().await, machines(&[("Mac mini", address)], &[]));
+    let again = |daemon: &Daemon| Machines::new(daemon.machines.directory.clone());
+    assert_eq!(again(&target).answer(MachinesRequest::List).await, machines(&[], &["Framework"]));
+    assert_eq!(again(&caller).answer(MachinesRequest::List).await, machines(&[("Mac mini", address)], &[]));
+}
+
+#[tokio::test]
+async fn a_wrong_a_used_and_an_expired_code_each_pair_nothing() {
+    let (target, _caller, address) = paired().await;
+    let other = Daemon::new();
+    let wrong = PairingCode::from_bytes([7; 16]);
+    let _waiting = target.allow("Laptop").await;
+    let mut expiring = Daemon::lasting(Duration::ZERO);
+    let expiring_address = expiring.listen().await;
+    let expired = expiring.allow("Laptop").await;
+    let used = target.allow("Desktop").await;
+    assert_eq!(other.pair("Framework", address, &used).await, MachinesAnswer::Done);
+
+    let refusals = [
+        other.pair("Elsewhere", address, &wrong).await,
+        other.pair("Framework again", address, &used).await,
+        other.pair("Expiring", expiring_address, &expired).await,
+    ];
+
+    for refusal in refusals {
+        assert!(matches!(refusal, MachinesAnswer::Refused { .. }), "{refusal:?}");
+    }
+    assert_eq!(other.list().await, machines(&[("Framework", address)], &[]));
+    assert_eq!(target.list().await, machines(&[], &["Framework", "Desktop"]));
+    assert_eq!(expiring.list().await, machines(&[], &[]));
+}
+
+#[tokio::test]
+async fn forgetting_a_machine_takes_it_off_its_list() {
+    let (target, caller, _) = paired().await;
+    let forget = |name: &str, side| MachinesRequest::Forget { name: name.to_owned(), side };
+
+    assert_eq!(caller.ask(forget("Mac mini", Side::Reaches)).await, MachinesAnswer::Done);
+    assert_eq!(target.ask(forget("Framework", Side::Allowed)).await, MachinesAnswer::Done);
+
+    assert_eq!(caller.list().await, machines(&[], &[]));
+    assert_eq!(target.list().await, machines(&[], &[]));
+    assert!(matches!(target.ask(forget("Framework", Side::Allowed)).await, MachinesAnswer::Refused { .. }));
+}
+
+#[tokio::test]
+async fn the_machines_files_are_the_users_alone() {
+    let (target, caller, _) = paired().await;
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+    for (daemon, list) in [(&target, files::ALLOWED), (&caller, files::REACHES)] {
+        let directory = daemon.directory.0.join("machines");
+        assert_eq!(mode(&directory), 0o700);
+        assert_eq!((mode(&directory.join(files::KEY)), mode(&directory.join(list))), (0o600, 0o600));
+    }
+}

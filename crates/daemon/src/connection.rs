@@ -1,6 +1,7 @@
 use crate::daemon::{Daemon, Opened, no_such_thread};
 use crate::terminal::{Feed, Following};
 use crate::thread::{ListChange, Thread};
+use nullcode_protocol::machines::{MachinesHello, Opening};
 use nullcode_protocol::{
     ClientMessage, DaemonMessage, DecodeError, Hello, NewWorktree, SendId, TerminalEvent, ThreadEvent, ThreadId,
     decode, encode,
@@ -61,8 +62,10 @@ async fn exchange(
     let Some(line) = lines.next_line().await? else {
         return Ok(());
     };
-    if !decode::<Hello>(&line).map_err(|error| unreadable(1, error))?.is_compatible() {
-        return Ok(());
+    match decode::<Opening>(&line).map_err(|error| unreadable(1, error))? {
+        Opening::Threads(hello) if hello.is_compatible() => {}
+        Opening::Threads(_) => return Ok(()),
+        Opening::Machines(hello) => return machines(lines, writer, hello, daemon).await,
     }
 
     let (outbox, mut queue) = mpsc::channel(MESSAGES_IN_FLIGHT);
@@ -490,6 +493,25 @@ fn follow_thread(
 /// Whether `message`, just written, answers a start of `thread` sent again, which its follower writes.
 fn answers_again(message: &DaemonMessage, thread: ThreadId) -> bool {
     matches!(message, DaemonMessage::Opened { thread: whole } if whole.id == thread)
+}
+
+/// Serves a client that speaks the machines protocol, its hello being `hello`, until it leaves, answering each request
+/// in turn. One whose hello names another version of it gets the daemon's hello and nothing more.
+async fn machines(
+    mut lines: Lines<impl AsyncRead + Unpin>,
+    mut writer: Writer<impl AsyncWrite + Unpin>,
+    hello: MachinesHello,
+    daemon: &Daemon,
+) -> io::Result<()> {
+    writer.send(&MachinesHello::current()).await?;
+    if !hello.is_compatible() {
+        return Ok(());
+    }
+    while let Some(line) = lines.next_line().await? {
+        let request = decode(&line).map_err(|error| unreadable(lines.number, error))?;
+        writer.send(&daemon.machines.answer(request).await).await?;
+    }
+    Ok(())
 }
 
 /// What a client writes, read a line at a time, each line a request only once its newline has come.

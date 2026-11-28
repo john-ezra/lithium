@@ -1,0 +1,306 @@
+//! Pairing this machine with others, as the protocol crate's `machines` documentation describes: the codes this
+//! daemon makes, kept in memory alone, the listeners at which other machines pair with them, the pairing this daemon
+//! makes with another's code, and the two lists, kept in `machines` in the state directory, as [`files`] says.
+
+mod files;
+mod noise;
+#[cfg(test)]
+mod tests;
+
+use files::{Access, Allowed, Reach};
+use noise::{PrivateKey, PublicKey, pre_shared_key, read_frame, read_handshake, remote, write_handshake};
+use nullcode_protocol::machines::{
+    GRANTED, HANDSHAKE_FRAME, MachinesAnswer, MachinesRequest, PAIRING, PairingCode, REFUSED, Reached, Side, name_fault,
+};
+use std::io;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+/// How long a code is good for once it is made.
+const CODE_LIFETIME: Duration = Duration::from_secs(5 * 60);
+
+/// How long a connection another machine opens has to finish its handshake.
+const HANDSHAKE_WITHIN: Duration = Duration::from_secs(5);
+
+/// How long this daemon gives a pairing it makes, from dialing to the answer.
+const PAIRED_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long the daemon waits before it tries again to listen at an address it could not, as one Tailscale has yet
+/// to bring up.
+const LISTEN_AGAIN_AFTER: Duration = Duration::from_secs(5);
+
+/// The machines this daemon reaches and allows, and the codes it has made.
+pub(crate) struct Machines {
+    directory: PathBuf,
+    lifetime: Duration,
+    /// The codes made and not yet used, each good until its time by the wall clock, which goes on while the machine
+    /// sleeps.
+    codes: Mutex<Vec<Code>>,
+    /// Held while the key is made, and while a list is read and written again.
+    writing: Mutex<()>,
+    /// The addresses the daemon listens at now.
+    listening: Mutex<Vec<SocketAddr>>,
+}
+
+struct Code {
+    psk: [u8; 32],
+    name: String,
+    expires: SystemTime,
+}
+
+impl Machines {
+    /// The machines kept in `directory`.
+    pub(crate) fn new(directory: PathBuf) -> Self {
+        Self {
+            directory,
+            lifetime: CODE_LIFETIME,
+            codes: Mutex::default(),
+            writing: Mutex::default(),
+            listening: Mutex::default(),
+        }
+    }
+
+    /// Carries out `request` from a local client.
+    pub(crate) async fn answer(&self, request: MachinesRequest) -> MachinesAnswer {
+        let answer = match request {
+            MachinesRequest::Allow { name } => self.allow(name),
+            MachinesRequest::Pair { name, address, code } => self.pair(name, address, &code).await,
+            MachinesRequest::List => self.list(),
+            MachinesRequest::Forget { name, side } => self.forget(&name, side),
+        };
+        answer.unwrap_or_else(|reason| MachinesAnswer::Refused { reason })
+    }
+
+    fn allow(&self, name: String) -> Result<MachinesAnswer, String> {
+        named(&name)?;
+        if files::read_allowed(&self.directory).map_err(said)?.iter().any(|allowed| allowed.name == name) {
+            return Err("this machine already allows a machine by that name: forget that one first, with nullcode \
+                        pair --forget --allowed"
+                .to_owned());
+        }
+        self.key()?;
+        let code = noise::new_code().map_err(said)?;
+        let expires = SystemTime::now() + self.lifetime;
+        lock(&self.codes).push(Code { psk: pre_shared_key(&code), name, expires });
+        let listening = lock(&self.listening).clone();
+        Ok(MachinesAnswer::Code { code, seconds: self.lifetime.as_secs(), listening })
+    }
+
+    async fn pair(&self, name: String, address: SocketAddr, code: &PairingCode) -> Result<MachinesAnswer, String> {
+        named(&name)?;
+        if address.port() == 0 {
+            return Err("an address needs a port other than 0".to_owned());
+        }
+        if files::read_reaches(&self.directory).map_err(said)?.iter().any(|reach| reach.name == name) {
+            return Err("this machine already reaches a machine by that name: forget that one first, with nullcode \
+                        pair --forget --reaches"
+                .to_owned());
+        }
+        let own = self.key()?;
+        let target = tokio::time::timeout(PAIRED_WITHIN, call(address, &own, &pre_shared_key(code)))
+            .await
+            .map_err(|_| format!("the daemon at {address} did not finish pairing within ten seconds"))??;
+        let _writing = lock(&self.writing);
+        let mut reaches = files::read_reaches(&self.directory).map_err(said)?;
+        if reaches.iter().any(|reach| reach.name == name) {
+            return Err("this machine came to reach another machine by that name as it paired".to_owned());
+        }
+        reaches.retain(|reach| reach.key != target);
+        reaches.push(Reach { name, addresses: vec![address], key: target });
+        files::write_reaches(&self.directory, reaches).map_err(|error| {
+            format!("the other machine allows this one, and this machine could not keep it: {error}")
+        })?;
+        Ok(MachinesAnswer::Done)
+    }
+
+    fn list(&self) -> Result<MachinesAnswer, String> {
+        let reaches = files::read_reaches(&self.directory).map_err(said)?;
+        let allowed = files::read_allowed(&self.directory).map_err(said)?;
+        Ok(MachinesAnswer::Machines {
+            reaches: reaches
+                .into_iter()
+                .map(|reach| Reached { name: reach.name, addresses: reach.addresses })
+                .collect(),
+            allowed: allowed.into_iter().map(|allowed| allowed.name).collect(),
+        })
+    }
+
+    fn forget(&self, name: &str, side: Side) -> Result<MachinesAnswer, String> {
+        let _writing = lock(&self.writing);
+        let forgot = match side {
+            Side::Reaches => {
+                let mut reaches = files::read_reaches(&self.directory).map_err(said)?;
+                let before = reaches.len();
+                reaches.retain(|reach| reach.name != name);
+                (reaches.len() < before).then(|| files::write_reaches(&self.directory, reaches))
+            }
+            Side::Allowed => {
+                let mut allowed = files::read_allowed(&self.directory).map_err(said)?;
+                let before = allowed.len();
+                allowed.retain(|allowed| allowed.name != name);
+                (allowed.len() < before).then(|| files::write_allowed(&self.directory, allowed))
+            }
+        };
+        match forgot {
+            Some(written) => written.map(|()| MachinesAnswer::Done).map_err(said),
+            None => Err("this machine has no machine by that name in that list".to_owned()),
+        }
+    }
+
+    /// This machine's key, made the first time it is needed.
+    fn key(&self) -> Result<PrivateKey, String> {
+        let _writing = lock(&self.writing);
+        if let Some(key) = files::read_key(&self.directory).map_err(said)? {
+            return Ok(key);
+        }
+        let key = PrivateKey::generate().map_err(said)?;
+        files::write_key(&self.directory, &key).map_err(said)?;
+        Ok(key)
+    }
+
+    /// Listens for other machines at `address` for as long as the future runs, trying again while the address cannot
+    /// be listened at, and answers each connection.
+    pub(crate) async fn listen(self: Arc<Self>, address: SocketAddr) {
+        let mut said = false;
+        let listener = loop {
+            match TcpListener::bind(address).await {
+                Ok(listener) => break listener,
+                Err(error) => {
+                    if !std::mem::replace(&mut said, true) {
+                        eprintln!(
+                            "nullcoded: cannot listen for other machines at {address} yet, and will try again: {error}"
+                        );
+                    }
+                    tokio::time::sleep(LISTEN_AGAIN_AFTER).await;
+                }
+            }
+        };
+        let bound = listener.local_addr().unwrap_or(address);
+        lock(&self.listening).push(bound);
+        eprintln!("nullcoded: listening for other machines at {bound}");
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let machines = self.clone();
+                    // A connection that has not finished its handshake in time is dropped, which closes it.
+                    tokio::spawn(async move { tokio::time::timeout(HANDSHAKE_WITHIN, machines.hear(stream)).await });
+                }
+                Err(error) => {
+                    eprintln!("nullcoded: accepting another machine's connection failed: {error}");
+                    // Such failures, like running out of file descriptors, last a while; do not spin on them.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+
+    /// Hears a machine that pairs with one of the codes made here, and grants it if it proves one. One that proves
+    /// none is sent nothing.
+    async fn hear(&self, mut stream: TcpStream) -> io::Result<()> {
+        if stream.read_u8().await? != PAIRING {
+            return Ok(());
+        }
+        let first = read_frame(&mut stream, HANDSHAKE_FRAME).await?;
+        let Some((psk, mut handshake)) = self.opened(&first)? else { return Ok(()) };
+        write_handshake(&mut stream, &mut handshake).await?;
+        let third = read_frame(&mut stream, HANDSHAKE_FRAME).await?;
+        read_handshake(&mut handshake, &third)?;
+        let caller = remote(&handshake)?;
+        let mut transport = handshake.into_transport_mode().map_err(noise::failed)?;
+        let answer = if self.grant(&psk, caller) { GRANTED } else { REFUSED };
+        noise::write_transport(&mut stream, &mut transport, &[answer]).await?;
+        stream.shutdown().await
+    }
+
+    /// The pre-shared key of the code still good with which `first`, a caller's first message, was made, and the
+    /// handshake that read it.
+    fn opened(&self, first: &[u8]) -> io::Result<Option<([u8; 32], snow::HandshakeState)>> {
+        let mut codes = lock(&self.codes);
+        let now = SystemTime::now();
+        codes.retain(|code| code.expires > now);
+        if codes.is_empty() {
+            return Ok(None);
+        }
+        let own = self.key().map_err(io::Error::other)?;
+        for code in codes.iter() {
+            let mut handshake = noise::handshake(PAIRING, &own, &code.psk, false)?;
+            if read_handshake(&mut handshake, first).is_ok() {
+                return Ok(Some((code.psk, handshake)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Uses the code whose pre-shared key is `psk`, allowing `caller` under the name the code was made for, and says
+    /// whether it was allowed: not if the code was used meanwhile, the name taken by another machine, or the list
+    /// could not be written.
+    fn grant(&self, psk: &[u8; 32], caller: PublicKey) -> bool {
+        let code = {
+            let mut codes = lock(&self.codes);
+            codes.iter().position(|code| &code.psk == psk).map(|at| codes.remove(at))
+        };
+        let Some(Code { name, .. }) = code else { return false };
+        let _writing = lock(&self.writing);
+        let kept = files::read_allowed(&self.directory).and_then(|mut allowed| {
+            if allowed.iter().any(|allowed| allowed.name == name && allowed.key != caller) {
+                return Ok(false);
+            }
+            allowed.retain(|allowed| allowed.key != caller && allowed.name != name);
+            allowed.push(Allowed { name, key: caller, access: Access::FullControl });
+            files::write_allowed(&self.directory, allowed).map(|()| true)
+        });
+        kept.unwrap_or_else(|error| {
+            eprintln!("nullcoded: cannot keep the pairing another machine made: {error}");
+            false
+        })
+    }
+}
+
+/// Pairs with the daemon at `address`, as the machine whose key is `own`, proving `psk`, and returns the far
+/// machine's key once it has allowed this one.
+async fn call(address: SocketAddr, own: &PrivateKey, psk: &[u8; 32]) -> Result<PublicKey, String> {
+    let failed = |error: io::Error| format!("pairing with the daemon at {address} failed: {error}");
+    let mut stream = TcpStream::connect(address).await.map_err(|error| format!("cannot reach {address}: {error}"))?;
+    let mut handshake = noise::handshake(PAIRING, own, psk, true).map_err(failed)?;
+    stream.write_all(&[PAIRING]).await.map_err(failed)?;
+    write_handshake(&mut stream, &mut handshake).await.map_err(failed)?;
+    let second = match read_frame(&mut stream, HANDSHAKE_FRAME).await {
+        Err(error) if matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset) => {
+            return Err(format!(
+                "the daemon at {address} took no pairing with that code: a code is good once, for five minutes"
+            ));
+        }
+        second => second.map_err(failed)?,
+    };
+    read_handshake(&mut handshake, &second).map_err(failed)?;
+    let target = remote(&handshake).map_err(failed)?;
+    if target == own.public() {
+        return Err(format!("the daemon at {address} is this machine's own"));
+    }
+    write_handshake(&mut stream, &mut handshake).await.map_err(failed)?;
+    let mut transport = handshake.into_transport_mode().map_err(|error| failed(noise::failed(error)))?;
+    match noise::read_transport(&mut stream, &mut transport, HANDSHAKE_FRAME).await.map_err(failed)?[..] {
+        [GRANTED] => Ok(target),
+        [REFUSED] => Err(format!(
+            "the daemon at {address} refused the pairing: it allows another machine by the name its code was made \
+             for, or could not keep the pairing"
+        )),
+        _ => Err(failed(io::Error::new(io::ErrorKind::InvalidData, "its answer is not a pairing's"))),
+    }
+}
+
+fn named(name: &str) -> Result<(), String> {
+    name_fault(name).map_or(Ok(()), |fault| Err(fault.to_owned()))
+}
+
+fn said(error: io::Error) -> String {
+    error.to_string()
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}

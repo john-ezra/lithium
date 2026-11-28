@@ -20,6 +20,7 @@ mod daemon;
 mod git;
 mod head;
 mod jsonrpc;
+mod machines;
 mod socket;
 mod store;
 mod terminal;
@@ -42,20 +43,29 @@ pub use test_agent::{REPLY, TestAgent};
 use daemon::Daemon;
 use std::convert::Infallible;
 use std::io;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 /// Serves every thread in `store` whose agent is among `agents`, and every thread clients start on them, to each
 /// client that connects to `socket`, until the future is dropped, which closes the socket. It learns where each
-/// thread's folder stands, and makes worktrees, with `git`, and opens a thread's terminal with `terminals`. The error
-/// is the failure to list the stored threads. Must be polled inside a multi-threaded Tokio runtime.
+/// thread's folder stands, and makes worktrees, with `git`, and opens a thread's terminal with `terminals`. Other
+/// machines pair with it at each address in `listen`, at which it listens for as long, a port of 0 being one the
+/// system picks. The error is the failure to list the stored threads. Must be polled inside a multi-threaded Tokio
+/// runtime.
 pub async fn serve(
     socket: LocalSocket,
     store: Store,
     agents: Agents,
     git: Git,
     terminals: Terminals,
+    listen: Vec<SocketAddr>,
 ) -> io::Result<Infallible> {
     let daemon = Arc::new(Daemon::open(store, agents, git, terminals)?);
+    // Dropped with the future, which stops the listening.
+    let mut listening = tokio::task::JoinSet::new();
+    for address in listen {
+        listening.spawn(daemon.machines.clone().listen(address));
+    }
     loop {
         match socket.accept().await {
             Ok(stream) => {

@@ -74,6 +74,9 @@
 //! follows the thread's terminal is told it ended as for any terminal, by the terminal's own [`TerminalEvent::Ended`],
 //! which may come before the thread's end or after it.
 //!
+//! A client that pairs this machine with another speaks the [`machines`] protocol in place of this one, which its
+//! first line says.
+//!
 //! Nothing here opens a socket, so any transport that carries lines can carry the protocol.
 //!
 //! Both sides' logs hold no conversation content, so a [`DecodeError`] describes a line by how and where it fails,
@@ -85,6 +88,7 @@ mod frame;
 mod hex;
 mod local;
 mod log;
+pub mod machines;
 mod send_id;
 mod terminal;
 

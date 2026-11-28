@@ -108,7 +108,7 @@ impl Run {
             LocalSocket::bind(&path.0).expect("bind the socket")
         };
         let terminals = isolated_terminals(path);
-        let serving = runtime.spawn(serve(socket, store.clone(), agents, git.clone(), terminals.clone()));
+        let serving = runtime.spawn(serve(socket, store.clone(), agents, git.clone(), terminals.clone(), Vec::new()));
         Self { runtime, store, git, terminals, serving }
     }
 

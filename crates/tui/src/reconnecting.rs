@@ -175,7 +175,7 @@ impl Daemon {
         // Git with no settings of the user's, as the daemon's tests run it.
         let git = Git::with_settings("/dev/null");
         let terminals = places.terminals();
-        let serving = runtime.spawn(serve(socket, store.clone(), agents, git.clone(), terminals.clone()));
+        let serving = runtime.spawn(serve(socket, store.clone(), agents, git.clone(), terminals.clone(), Vec::new()));
         Self { runtime, store, git, terminals, serving }
     }
 
