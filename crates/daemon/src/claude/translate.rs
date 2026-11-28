@@ -19,6 +19,13 @@ pub struct Key(u64);
 /// One change to the turn, in the order the lines call for them.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Step {
+    /// Claude's last request, on `model`, filled `used` tokens of its context window.
+    Used {
+        model: String,
+        used: u64,
+    },
+    /// The size of each model's context window, in tokens, by the model's name.
+    Windows(Vec<(String, u64)>),
     Start {
         key: Key,
         kind: ItemKind,
@@ -654,6 +661,32 @@ impl Translator {
         }
     }
 
+    /// What `message` says of how full the context window is, as T3 Code reads it: a reply of Claude's own, not a
+    /// subagent's nor one Claude Code makes up, used what its request read and wrote, and a result says the size of
+    /// each model's window.
+    fn measure(&self, message: &Message, steps: &mut Vec<Step>) {
+        match message {
+            Message::Assistant {
+                message: AssistantMessage { model: Some(model), usage: Some(usage), .. },
+                parent_tool_use_id: None,
+                ..
+            } if model != "<synthetic>" => {
+                let used = usage.read();
+                if used.input > 0 {
+                    steps.push(Step::Used { model: model.clone(), used: used.input + used.output });
+                }
+            }
+            Message::Result { model_usage: Some(models), .. } => {
+                let windows = models.iter().filter_map(|(model, usage)| Some((model.clone(), usage.context_window?)));
+                let windows: Vec<_> = windows.filter(|(_, window)| *window > 0).collect();
+                if !windows.is_empty() {
+                    steps.push(Step::Windows(windows));
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Ends as cut off what the stream has shown of the message streaming now, which Claude Code broke off.
     fn cut_off(&mut self, steps: &mut Vec<Step>) {
         for block in self.streaming.iter_mut().flat_map(|streaming| streaming.blocks.values_mut()) {
@@ -692,6 +725,7 @@ impl Translator {
                 return Ok(steps);
             }
         };
+        self.measure(&message, &mut steps);
         match message {
             Message::System { subtype, session_id, model, permission_mode, .. } if subtype == "init" => {
                 if let Some(session) = session_id {
@@ -700,6 +734,7 @@ impl Translator {
                 let said = Settings {
                     model: model.and_then(Setting::new),
                     mode: permission_mode.clone().map(mode_words).and_then(Setting::new),
+                    runtime_mode: permission_mode.as_deref().and_then(super::runtime_mode),
                 };
                 if said != Settings::default() {
                     let mode = said.mode.as_ref().and(permission_mode);
@@ -709,7 +744,8 @@ impl Translator {
             // As when Claude leaves plan mode in the middle of a turn.
             Message::System { subtype, permission_mode: Some(mode), .. } if subtype == "status" => {
                 if let Some(words) = Setting::new(mode_words(mode.clone())) {
-                    steps.push(Step::Settings { said: Settings { model: None, mode: Some(words) }, mode: Some(mode) });
+                    let said = Settings { model: None, mode: Some(words), runtime_mode: super::runtime_mode(&mode) };
+                    steps.push(Step::Settings { said, mode: Some(mode) });
                 }
             }
             Message::System { subtype, tasks, .. } if subtype == "background_tasks_changed" => {
@@ -1006,6 +1042,9 @@ enum Message {
         /// Why the stretch of the turn the result ends ended, as Claude Code says.
         #[serde(default, deserialize_with = "lenient")]
         terminal_reason: Option<String>,
+        /// What each model the turn ran on came to, by the model's name.
+        #[serde(default, rename = "modelUsage", deserialize_with = "lenient")]
+        model_usage: Option<HashMap<String, ModelUsage>>,
     },
     /// The adapter's own lines, not the SDK's.
     AdapterError {
@@ -1343,6 +1382,44 @@ enum Delta {
 struct AssistantMessage {
     id: String,
     content: Each<ContentBlock>,
+    #[serde(default, deserialize_with = "lenient")]
+    model: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    usage: Option<Usage>,
+}
+
+/// What a request of Claude's read and wrote, in tokens, as the API counts them.
+#[derive(Deserialize)]
+struct Usage {
+    #[serde(default, deserialize_with = "lenient")]
+    input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    cache_creation_input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    cache_read_input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    output_tokens: Option<u64>,
+}
+
+/// What a request read, its cache included, and wrote.
+struct Measured {
+    input: u64,
+    output: u64,
+}
+
+impl Usage {
+    fn read(&self) -> Measured {
+        let counted = [self.input_tokens, self.cache_creation_input_tokens, self.cache_read_input_tokens];
+        Measured { input: counted.into_iter().flatten().sum(), output: self.output_tokens.unwrap_or(0) }
+    }
+}
+
+/// What a result says of a model the turn ran on.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelUsage {
+    #[serde(default, deserialize_with = "lenient")]
+    context_window: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1600,6 +1677,7 @@ impl<'de> Deserialize<'de> for Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nullcode_protocol::RuntimeMode;
     use serde_json::json;
 
     fn read_all(lines: &[serde_json::Value]) -> Vec<Step> {
@@ -1683,6 +1761,32 @@ mod tests {
         );
     }
 
+    /// What a conversation fills of its model's window is what its last request read, from the cache too, and wrote,
+    /// as T3 Code counts it, by the model the message names; a message Claude Code makes up, or a subagent's, counts
+    /// nothing; and a result says the window of each model that has one.
+    #[test]
+    fn the_context_used_is_what_the_last_request_read_and_wrote_and_a_result_says_each_models_window() {
+        let usage = json!({"input_tokens": 3, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 40_000,
+            "output_tokens": 500});
+        let assistant = |model: &str, parent: serde_json::Value| {
+            json!({"type": "assistant", "parent_tool_use_id": parent,
+                "message": {"id": model, "model": model, "content": [], "usage": usage}})
+        };
+        let windows = json!({"opus": {"contextWindow": 200_000}, "haiku": {"costUSD": 1}});
+        let steps = read_all(&[
+            assistant("opus", serde_json::Value::Null),
+            assistant("<synthetic>", serde_json::Value::Null),
+            assistant("haiku", json!("toolu_1")),
+            json!({"type": "result", "subtype": "success", "result": "Done", "modelUsage": windows}),
+        ]);
+
+        let measured = steps.into_iter().filter(|step| matches!(step, Step::Used { .. } | Step::Windows(_)));
+        assert_eq!(
+            measured.collect::<Vec<_>>(),
+            [Step::Used { model: "opus".to_owned(), used: 40_603 }, Step::Windows(vec![("opus".to_owned(), 200_000)])]
+        );
+    }
+
     /// The mode is said in words for the user, and one the SDK does not declare as Claude Code names it; `init` that
     /// says neither model nor mode says nothing of them; and `status` says the mode when it changes.
     #[test]
@@ -1705,6 +1809,11 @@ mod tests {
         let said = |model: Option<&str>, mode: Option<&str>| Settings {
             model: model.and_then(Setting::new),
             mode: mode.and_then(Setting::new),
+            runtime_mode: match mode {
+                Some("accept edits") => Some(RuntimeMode::AutoAcceptEdits),
+                Some("bypass permissions") => Some(RuntimeMode::FullAccess),
+                _ => None,
+            },
         };
         let steps: Vec<_> = steps
             .into_iter()

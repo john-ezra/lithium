@@ -3,7 +3,7 @@
 //! read in some state, and lists those a thread holds, as T3 Code's agents do. Linking asks nothing of GitHub.
 
 use super::Caller;
-use super::mcp::{Calling, Failure, NOT_ACTIVE, Tool};
+use super::mcp::{Access, Calling, Failure, NOT_ACTIVE, Tool};
 use super::pull_requests::{CHILD_REPORT, arguments, identity, invalid};
 use crate::github::Target;
 use crate::thread::Thread;
@@ -22,7 +22,7 @@ pub(super) const LINK: Tool = Tool {
     description: "Keeps a pull request with a thread, this one unless `threadId` names another, by its `url`, or by \
                   `repository` and `number`. Linking one already linked changes nothing.",
     input: target_input,
-    read_only: false,
+    access: Access::Acts,
     open_world: false,
     call: link,
 };
@@ -44,7 +44,7 @@ pub(super) const LINK_MANY: Tool = Tool {
             "additionalProperties": false,
         })
     },
-    read_only: false,
+    access: Access::Acts,
     open_world: false,
     call: link_many,
 };
@@ -55,7 +55,7 @@ pub(super) const UNLINK: Tool = Tool {
     description: "Takes a pull request's link away from a thread. One that was not linked comes back with `wasLinked` \
                   false.",
     input: target_input,
-    read_only: false,
+    access: Access::Acts,
     open_world: false,
     call: unlink,
 };
@@ -73,7 +73,7 @@ pub(super) const UNLINK_MANY: Tool = Tool {
             "additionalProperties": false,
         })
     },
-    read_only: false,
+    access: Access::Acts,
     open_world: false,
     call: unlink_many,
 };
@@ -94,7 +94,7 @@ pub(super) const LIST: Tool = Tool {
             "additionalProperties": false,
         })
     },
-    read_only: true,
+    access: Access::Reads,
     open_world: false,
     call: list,
 };

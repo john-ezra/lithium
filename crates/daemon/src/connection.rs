@@ -131,13 +131,15 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                             let (threads, changes, projects) = daemon.list();
                             followed.spawn(follow_list(daemon.clone(), changes, outbox.clone()));
                             daemon.read_heads();
-                            DaemonMessage::List {
+                            let list = DaemonMessage::List {
                                 agents: daemon.agents(),
                                 choosing: daemon.choosing(),
                                 remembered: daemon.remembered(),
                                 projects,
                                 threads,
-                            }
+                            };
+                            writer.send(&list).await?;
+                            daemon.new_threads()
                         };
                         writer.send(&answer).await?;
                         continue;
@@ -175,14 +177,17 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         continue;
                     }
                     ClientMessage::EditWaiting { thread: id, item, text } => {
-                        if let Some(thread) = daemon.thread(id) {
-                            thread.edit_waiting(item, text);
+                        let Some(thread) = daemon.thread(id) else { continue };
+                        if let Err(reason) = thread.edit_waiting(item, text.clone()) {
+                            let text = Some(text);
+                            writer.send(&DaemonMessage::NotChanged { thread: id, item, text, reason }).await?;
                         }
                         continue;
                     }
                     ClientMessage::RemoveWaiting { thread: id, item } => {
-                        if let Some(thread) = daemon.thread(id) {
-                            thread.remove_waiting(item);
+                        let Some(thread) = daemon.thread(id) else { continue };
+                        if let Err(reason) = thread.remove_waiting(item) {
+                            writer.send(&DaemonMessage::NotChanged { thread: id, item, text: None, reason }).await?;
                         }
                         continue;
                     }
@@ -245,6 +250,17 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         acting = Some(tokio::spawn(async move {
                             project_answer(daemon.rename_project(project, title).await)
                         }));
+                        continue;
+                    }
+                    ClientMessage::SetProjectDefaults { project, defaults } => {
+                        let daemon = daemon.clone();
+                        acting = Some(tokio::spawn(async move {
+                            project_answer(daemon.set_project_defaults(project, defaults).await)
+                        }));
+                        continue;
+                    }
+                    ClientMessage::SetDefaultMode { mode } => {
+                        daemon.set_default_mode(mode);
                         continue;
                     }
                     ClientMessage::RemoveProject { project } => {
@@ -400,6 +416,16 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                             if let Err(reason) = rewinding.await {
                                 let _ = outbox.send(DaemonMessage::NotRewound { thread: id, message, reason }).await;
                             }
+                        });
+                        continue;
+                    }
+                    ClientMessage::Linear { request, ask } => {
+                        // A change runs to its end whether or not the client stays, as one cut off part way would
+                        // leave the key or the teams as no one asked.
+                        let (daemon, outbox) = (daemon.clone(), outbox.clone());
+                        tokio::spawn(async move {
+                            let answer = crate::linear::answer(daemon, ask).await;
+                            let _ = outbox.send(DaemonMessage::Linear { request, answer }).await;
                         });
                         continue;
                     }
@@ -775,11 +801,16 @@ async fn follow_list(
             Ok(ListChange::Project(project)) => DaemonMessage::ProjectListed { project },
             Ok(ListChange::ProjectGone(project)) => DaemonMessage::ProjectUnlisted { project },
             Ok(ListChange::Remembered(agent, remembered)) => DaemonMessage::Remembered { agent, remembered },
+            Ok(ListChange::NewThreads(mode, agent)) => DaemonMessage::NewThreads { mode, agent },
             Err(RecvError::Lagged(_)) => {
                 let (threads, projects);
                 (threads, changes, projects) = daemon.list();
                 let (agents, choosing, remembered) = (daemon.agents(), daemon.choosing(), daemon.remembered());
-                DaemonMessage::List { agents, choosing, remembered, projects, threads }
+                let list = DaemonMessage::List { agents, choosing, remembered, projects, threads };
+                if outbox.send(list).await.is_err() {
+                    return None;
+                }
+                daemon.new_threads()
             }
             Err(RecvError::Closed) => return None,
         };

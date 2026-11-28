@@ -4,7 +4,7 @@
 //! thread's branch.
 
 use super::Caller;
-use super::mcp::{Calling, Failure, NOT_ACTIVE, Tool};
+use super::mcp::{Access, Calling, Failure, NOT_ACTIVE, Tool};
 use crate::git_actions::{self, Given};
 use crate::github::Target;
 use crate::github::pulls::{self, Check, Detail, Listing, Unlocated};
@@ -41,7 +41,7 @@ pub(super) const READ: Tool = Tool {
                 goes on with the part it came from."},
         }))
     },
-    read_only: true,
+    access: Access::Reads,
     open_world: true,
     call: read,
 };
@@ -64,7 +64,7 @@ pub(super) const LIST: Tool = Tool {
             "additionalProperties": false,
         })
     },
-    read_only: true,
+    access: Access::Reads,
     open_world: true,
     call: list,
 };
@@ -89,7 +89,7 @@ pub(super) const CREATE: Tool = Tool {
             "additionalProperties": false,
         })
     },
-    read_only: false,
+    access: Access::Acts,
     open_world: true,
     call: create,
 };
@@ -114,7 +114,7 @@ pub(super) const UPDATE: Tool = Tool {
             "requestReviewers": reviewers,
         }))
     },
-    read_only: false,
+    access: Access::Acts,
     open_world: true,
     call: update,
 };
@@ -131,7 +131,7 @@ pub(super) const RESPOND: Tool = Tool {
             "resolved": {"type": "boolean"},
         }))
     },
-    read_only: false,
+    access: Access::Acts,
     open_world: true,
     call: respond,
 };
@@ -162,7 +162,7 @@ pub(super) const REVIEW: Tool = Tool {
             }},
         }))
     },
-    read_only: false,
+    access: Access::Acts,
     open_world: true,
     call: review,
 };
@@ -184,7 +184,7 @@ pub(super) const MERGE: Tool = Tool {
         schema["required"] = json!(["expectedHeadSha"]);
         schema
     },
-    read_only: false,
+    access: Access::Acts,
     open_world: true,
     call: merge,
 };
@@ -200,7 +200,7 @@ pub(super) const LOGS: Tool = Tool {
                 to 200."},
         }))
     },
-    read_only: true,
+    access: Access::Reads,
     open_world: true,
     call: logs,
 };
@@ -210,7 +210,7 @@ pub(super) const RERUN: Tool = Tool {
     title: "Re-run CI",
     description: "Runs a pull request's failed checks again, or the one `check` names.",
     input: || with_target(json!({"check": {"type": "string", "minLength": 1}})),
-    read_only: false,
+    access: Access::Acts,
     open_world: true,
     call: rerun,
 };

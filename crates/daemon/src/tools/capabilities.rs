@@ -1,7 +1,7 @@
 //! `orchestrator_capabilities`: what the calling thread runs on, and what a task it delegated could run on.
 
 use super::Caller;
-use super::mcp::{Calling, Failure, NOT_ACTIVE, Tool};
+use super::mcp::{Access, Calling, Failure, NOT_ACTIVE, Tool};
 use crate::delegation::mode_name;
 use nullcode_protocol::{Model, RuntimeMode};
 use serde_json::{Map, Value, json};
@@ -13,7 +13,7 @@ pub(super) const TOOL: Tool = Tool {
                   lists every agent a delegated task could run on, with the models and modes Null Code can start a \
                   task there on. Takes no arguments.",
     input: || json!({"type": "object", "properties": {}, "additionalProperties": false}),
-    read_only: true,
+    access: Access::Reads,
     open_world: false,
     call,
 };

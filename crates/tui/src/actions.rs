@@ -246,11 +246,17 @@ impl Actions {
         (true, asked)
     }
 
+    /// Whether an action may start now: the daemon can be reached, none runs, and the latest reading of where the
+    /// folder stands has answered, so that no action is taken on what the folder was.
+    fn acts(&self, reachable: bool) -> bool {
+        reachable && self.running.is_none() && !self.reading
+    }
+
     fn menu_key(&mut self, key: &KeyEvent, reachable: bool) -> Option<Asked> {
         if key.matches("escape") || key.matches("ctrl+g") {
             return Some(Asked::Back);
         }
-        let idle = reachable && self.running.is_none();
+        let idle = self.acts(reachable);
         let status = self.status()?.clone();
         let menu = menu(&status);
         if key.matches("enter") && idle {
@@ -305,7 +311,7 @@ impl Actions {
             () if key.matches("f") && unavailable.is_none() => true,
             () => return None,
         };
-        if !reachable {
+        if !self.acts(reachable) {
             return None;
         }
         self.stage = Stage::Menu;
@@ -315,6 +321,7 @@ impl Actions {
     fn form_key(&mut self, app: &App, key: &KeyEvent, reachable: bool) -> (bool, Option<Asked>) {
         let files: Vec<String> =
             self.status().map(|status| status.files.iter().map(|file| file.path.clone()).collect()).unwrap_or_default();
+        let acts = self.acts(reachable);
         let Stage::Commit(form) = &mut self.stage else { return (false, None) };
         if key.matches("escape") {
             self.stage = Stage::Menu;
@@ -335,7 +342,7 @@ impl Actions {
         let new_branch = key.matches("ctrl+n");
         if key.matches("enter") || new_branch {
             let selected: Vec<String> = files.iter().filter(|file| !form.excluded.contains(*file)).cloned().collect();
-            if selected.is_empty() || !reachable || self.running.is_some() {
+            if selected.is_empty() || !acts {
                 return (true, None);
             }
             let files = (!form.excluded.is_empty()).then_some(selected);
@@ -388,17 +395,17 @@ impl Actions {
         self.title.set_text(cut_end(app, &format!("{heading} · {}", one_line(app, title)), room));
         self.status.set_text(state);
         self.rows.clear();
-        let lines = match &self.stage {
+        let room = usize::from(height).saturating_sub(2 + if self.message_box.is_visible() { 5 } else { 0 });
+        let mut lines = self.place_lines(app, folder, inside);
+        let left = room.saturating_sub(lines.len());
+        lines.extend(match &self.stage {
             Stage::Menu => self.menu_lines(app, inside),
-            Stage::Commit(form) => self.form_lines(app, form, inside, usize::from(height).saturating_sub(9)),
+            Stage::Commit(form) => self.form_lines(app, form, inside, left),
             Stage::Confirm(pending) => self.confirm_lines(app, pending, inside),
-        };
-        let mut lines = lines;
-        lines.splice(0..0, self.place_lines(app, folder, inside));
+        });
         if let Some(said) = self.said_line(app, inside) {
             lines.extend([Line::blank(), said]);
         }
-        let room = usize::from(height).saturating_sub(2 + if self.message_box.is_visible() { 5 } else { 0 });
         for line in lines.into_iter().take(room) {
             self.rows.add(&line.view(app));
         }
@@ -444,15 +451,17 @@ impl Actions {
         let busy = self.running.is_some();
         let mut lines = Vec::new();
         let quick = quick(status, busy);
+        // Nothing is offered while the folder is read again, as the bar says.
         let (color, hint) = match quick.act {
-            Some(_) => (theme.foreground, ""),
+            Some(_) if !self.reading => (theme.foreground, ""),
+            Some(_) => (theme.muted, ""),
             None => (theme.muted, quick.hint),
         };
         lines.push(Line::item(app, "enter", quick.label, hint, color, inside));
         if let Some(status) = status {
             for (key, (label, reason)) in ["c", "p", "r"].into_iter().zip(menu(status)) {
                 let reason = if busy { Some(BUSY) } else { reason };
-                let color = if reason.is_some() { theme.muted } else { theme.foreground };
+                let color = if reason.is_some() || self.reading { theme.muted } else { theme.foreground };
                 lines.push(Line::item(app, key, label, reason.unwrap_or_default(), color, inside));
             }
             lines.push(Line::blank());
@@ -461,12 +470,13 @@ impl Actions {
         lines
     }
 
+    /// The commit form's lines, in at most `room` rows, which the files take what is left of.
     fn form_lines(&self, app: &App, form: &Form, inside: usize, room: usize) -> Vec<Line> {
         let theme = &self.theme;
         let said = "Review and confirm your commit. Leave the message blank to auto-generate one.";
         let mut lines = vec![Line::text(cut_end(app, &format!(" {said}"), inside), theme.muted), Line::blank()];
         if let Some(status) = self.status() {
-            lines.extend(files_lines(app, status, Some(form), inside, room, theme));
+            lines.extend(files_lines(app, status, Some(form), inside, room.saturating_sub(lines.len()), theme));
         }
         lines
     }
@@ -478,19 +488,19 @@ impl Actions {
         for line in crate::fit::wrapped(app, &description, inside.saturating_sub(1)) {
             lines.push(Line::text(format!(" {line}"), theme.foreground));
         }
+        // As T3 Code says it, under what the action does and above the choices, which then offer no feature branch.
+        let unavailable = feature_branch_unavailable(pending, self.status());
+        for line in
+            unavailable.iter().flat_map(|unavailable| crate::fit::wrapped(app, unavailable, inside.saturating_sub(1)))
+        {
+            lines.push(Line::text(format!(" {line}"), theme.muted));
+        }
         lines.push(Line::blank());
         lines.push(Line::item(app, "enter", &continues, "", theme.foreground, inside));
-        let unavailable = feature_branch_unavailable(pending, self.status());
-        let color = if unavailable.is_some() { theme.muted } else { theme.foreground };
-        let feature = "Check out feature branch & continue";
-        lines.push(Line::item(app, "f", feature, "", color, inside));
-        lines.push(Line::item(app, "esc", "Abort", "", theme.foreground, inside));
-        if let Some(unavailable) = unavailable {
-            lines.push(Line::blank());
-            for line in crate::fit::wrapped(app, &unavailable, inside.saturating_sub(1)) {
-                lines.push(Line::text(format!(" {line}"), theme.muted));
-            }
+        if unavailable.is_none() {
+            lines.push(Line::item(app, "f", "Check out feature branch & continue", "", theme.foreground, inside));
         }
+        lines.push(Line::item(app, "esc", "Abort", "", theme.foreground, inside));
         lines
     }
 
@@ -510,7 +520,7 @@ impl Actions {
     }
 
     fn key_names(&self, reachable: bool) -> Vec<&'static str> {
-        let idle = reachable && self.running.is_none();
+        let idle = self.acts(reachable);
         match &self.stage {
             Stage::Menu => {
                 let status = self.status();
@@ -544,14 +554,10 @@ impl Actions {
             .collect(),
             Stage::Confirm(pending) => {
                 let feature = feature_branch_unavailable(pending, self.status()).is_none();
-                [
-                    reachable.then_some("enter continue"),
-                    (reachable && feature).then_some("f feature branch"),
-                    Some("esc abort"),
-                ]
-                .into_iter()
-                .flatten()
-                .collect()
+                [idle.then_some("enter continue"), (idle && feature).then_some("f feature branch"), Some("esc abort")]
+                    .into_iter()
+                    .flatten()
+                    .collect()
             }
         }
     }
@@ -677,6 +683,9 @@ fn menu(status: &GitStatus) -> Vec<(&'static str, Option<&'static str>)> {
     let pull_request = match () {
         () if !branch => Some("Detached HEAD: check out a branch before creating a pull request."),
         () if !pushes_somewhere => Some("Add an \"origin\" remote before creating a pull request."),
+        // T3 Code counts no commits ahead of the default branch on the default branch itself, so that its reason, of
+        // no local commits, would be false beside the commits it is ahead of its upstream by; it then says none.
+        () if status.default_branch && status.ahead > 0 => Some(""),
         () if status.ahead_of_default.unwrap_or(status.ahead) == 0 => {
             Some("No local commits to include in a pull request.")
         }
@@ -734,18 +743,18 @@ fn feature_branch_unavailable(pending: &Pending, status: Option<&GitStatus>) -> 
 }
 
 /// A row of the view: text on its left, in a color, and on its right something quieter, if anything.
-struct Line {
+pub(crate) struct Line {
     text: String,
     color: Color,
     end: Option<(String, Color)>,
 }
 
 impl Line {
-    fn text(text: impl Into<String>, color: Color) -> Self {
+    pub(crate) fn text(text: impl Into<String>, color: Color) -> Self {
         Self { text: text.into(), color, end: None }
     }
 
-    fn blank() -> Self {
+    pub(crate) fn blank() -> Self {
         Self::text("", Color::TRANSPARENT)
     }
 
@@ -762,12 +771,12 @@ impl Line {
         Self { text, color, end: said.map(|said| (said, color)) }
     }
 
-    fn ending(mut self, end: Option<&str>, color: Color) -> Self {
+    pub(crate) fn ending(mut self, end: Option<&str>, color: Color) -> Self {
         self.end = end.filter(|end| !end.is_empty()).map(|end| (end.to_owned(), color));
         self
     }
 
-    fn view(self, app: &App) -> View {
+    pub(crate) fn view(self, app: &App) -> View {
         let view = View::new(app).row().justify(Justify::SpaceBetween).overflow(Overflow::Hidden);
         view.add(&Text::new(app, self.text).fg(self.color).wrap(WrapMode::None));
         if let Some((end, color)) = self.end {
@@ -840,6 +849,37 @@ mod tests {
         app.proxy().send(DaemonMessage::GitStatus { thread, request, status }).unwrap();
         settled(&app);
         (app, sent)
+    }
+
+    /// In a commit's review with more files than its rows hold, the file Space leaves out is the one marked on screen,
+    /// and the commit holds every file but that one.
+    #[test]
+    fn the_file_left_out_of_a_commit_is_the_one_marked_on_screen() {
+        let (app, sent) = showing(100, 24, earlier());
+        app.press("ctrl+g");
+        let ClientMessage::GitStatus { thread, request } = last(&sent) else { panic!("not asked: {:?}", last(&sent)) };
+        let path = |at: usize| format!("src/file_{at:02}.rs");
+        let files = (0..16).map(|at| ChangedFile { path: path(at), insertions: 1, deletions: 0 }).collect();
+        let status = GitStatus { files, ..status() };
+        app.proxy().send(DaemonMessage::GitStatus { thread, request, status }).unwrap();
+        settled(&app);
+        app.press("c");
+        app.press("tab");
+        for _ in 0..13 {
+            app.press("down");
+        }
+        app.press("space");
+        let frame = settled(&app);
+        app.press("tab");
+        app.press("enter");
+        settled(&app);
+
+        let marked = frame.lines().find(|line| line.contains('›')).unwrap_or_else(|| panic!("no mark:\n{frame}"));
+        assert!(marked.contains(&path(13)), "{frame}");
+        let ClientMessage::GitAct { act: GitAct::Run { files: Some(files), .. }, .. } = last(&sent) else {
+            panic!("not committed: {:?}", last(&sent))
+        };
+        assert_eq!(files, (0..16).filter(|at| *at != 13).map(path).collect::<Vec<_>>());
     }
 
     /// Enter on the default branch pushes nothing until the user has said to go on there, or on a new branch, which

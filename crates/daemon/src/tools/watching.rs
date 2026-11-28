@@ -4,7 +4,7 @@
 
 use super::Caller;
 use super::links::{Named, agent_link, kept_not, target, target_input};
-use super::mcp::{Calling, Tool};
+use super::mcp::{Access, Calling, Tool};
 use super::pull_requests::{arguments, identity, invalid};
 use crate::github::pulls::checks_state;
 use crate::github::watch::{Read, read};
@@ -35,7 +35,7 @@ pub(super) const WATCH: Tool = Tool {
         });
         schema
     },
-    read_only: false,
+    access: Access::Acts,
     open_world: false,
     call: watch,
 };
@@ -45,7 +45,7 @@ pub(super) const UNWATCH: Tool = Tool {
     title: "Stop watching pull request",
     description: "Stops watching a pull request for this thread. It stays linked.",
     input: target_input,
-    read_only: false,
+    access: Access::Acts,
     open_world: false,
     call: unwatch,
 };

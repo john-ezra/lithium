@@ -561,6 +561,9 @@ pub struct ModelEntry {
     pub model: String,
     pub display_name: String,
     pub description: String,
+    /// Whether a turn that names no model runs on it.
+    #[serde(default)]
+    pub is_default: bool,
     pub supported_reasoning_efforts: Vec<ReasoningEffortOption>,
     pub default_reasoning_effort: String,
     #[serde(default)]
@@ -1012,6 +1015,7 @@ pub enum Telling {
     ThreadSettingsUpdated,
     GoalUpdated,
     GoalCleared,
+    TokenUsageUpdated,
 }
 
 impl Telling {
@@ -1031,6 +1035,7 @@ impl Telling {
             "thread/settings/updated" => Self::ThreadSettingsUpdated,
             "thread/goal/updated" => Self::GoalUpdated,
             "thread/goal/cleared" => Self::GoalCleared,
+            "thread/tokenUsage/updated" => Self::TokenUsageUpdated,
             _ => return None,
         })
     }
@@ -1063,6 +1068,7 @@ impl Telling {
             Self::ThreadSettingsUpdated => Notification::ThreadSettingsUpdated(message.read()?),
             Self::GoalUpdated => Notification::GoalUpdated(message.read()?),
             Self::GoalCleared => Notification::GoalCleared,
+            Self::TokenUsageUpdated => Notification::TokenUsageUpdated(message.read()?),
         })
     }
 }
@@ -1103,6 +1109,36 @@ pub enum Notification {
     GoalUpdated(GoalUpdatedNotification),
     #[cfg_attr(test, serde(rename = "thread/goal/cleared"))]
     GoalCleared,
+    /// What the turn's requests have used of the model's context window.
+    #[cfg_attr(test, serde(rename = "thread/tokenUsage/updated"))]
+    TokenUsageUpdated(TokenUsageNotification),
+}
+
+/// Definition `v2/ThreadTokenUsageUpdatedNotification`, but for its ids, which say whose it is.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUsageNotification {
+    pub token_usage: ThreadTokenUsage,
+}
+
+/// Definition `v2/ThreadTokenUsage`, as far as what the last request used and the size of the model's window, which
+/// is all T3 Code shows of it.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadTokenUsage {
+    pub last: TokenUsageBreakdown,
+    #[serde(default)]
+    pub model_context_window: Option<u64>,
+}
+
+/// Definition `v2/TokenUsageBreakdown`, as far as its total.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUsageBreakdown {
+    pub total_tokens: u64,
 }
 
 /// Definition `v2/ThreadGoalUpdatedNotification`, but for whose it is.
@@ -1817,6 +1853,7 @@ mod tests {
                 model: "gpt-6.2-sol".to_owned(),
                 display_name: "GPT-6.2 Sol".to_owned(),
                 description: "Codex's own.".to_owned(),
+                is_default: true,
                 supported_reasoning_efforts: vec![ReasoningEffortOption {
                     reasoning_effort: "high".to_owned(),
                     _description: "Harder.".to_owned(),
@@ -2060,6 +2097,11 @@ mod tests {
         notifications
             .extend(goals.into_iter().map(|goal| value(Notification::GoalUpdated(GoalUpdatedNotification { goal }))));
         notifications.push(value(Notification::GoalCleared));
+        for model_context_window in [Some(258_400), None] {
+            let last = TokenUsageBreakdown { total_tokens: 45_120 };
+            let token_usage = ThreadTokenUsage { last, model_context_window };
+            notifications.push(value(Notification::TokenUsageUpdated(TokenUsageNotification { token_usage })));
+        }
         read.extend(
             notifications
                 .into_iter()
@@ -2194,7 +2236,7 @@ mod tests {
         let response = Incoming::read(r#"{"id":4,"result":{"turn":{"id":"t"}}}"#).unwrap();
         let failed = Incoming::read(r#"{"id":"x","error":{"code":-32601,"message":"no such method"}}"#).unwrap();
         let asked = Incoming::read(r#"{"id":0,"method":"item/tool/call","params":{"anything":1}}"#).unwrap();
-        let told = Incoming::read(r#"{"method":"thread/tokenUsage/updated","params":{},"emittedAtMs":1}"#).unwrap();
+        let told = Incoming::read(r#"{"method":"turn/diff/updated","params":{},"emittedAtMs":1}"#).unwrap();
 
         let Incoming::Response { id: RequestId::Number(4), outcome: Ok(result) } = response else {
             panic!("{response:?}")

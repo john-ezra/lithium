@@ -5,10 +5,10 @@ use crate::delegation;
 use crate::store::{Journal, Store, StoredThread, Unrecorded};
 use crate::watch::{self, WatchRead};
 use nullcode_protocol::{
-    Answer, Attachment, DelegatedFrom, Head, Input, Item, ItemId, ItemKind, ItemState, Limits, Organize, Project,
-    ProjectId, PullRequestLink, PullRequestSnapshot, PullRequestWatch, Question, Remembered, Reply, Selection, SendId,
-    Settings, Takes, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadState, ThreadSummary,
-    WaitingMessage,
+    Answer, Attachment, Context, DelegatedFrom, Head, Input, IssueLink, Item, ItemId, ItemKind, ItemState, Limits,
+    Organize, Project, ProjectId, PullRequestLink, PullRequestSnapshot, PullRequestWatch, Question, Remembered, Reply,
+    RuntimeMode, Selection, SendId, Settings, Takes, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId,
+    ThreadState, ThreadSummary, WaitingMessage,
 };
 use std::io;
 use std::path::Path;
@@ -36,8 +36,10 @@ pub(crate) enum ListChange {
     Project(Project),
     /// A project removed, once each of its threads was deleted.
     ProjectGone(ProjectId),
-    /// What is now remembered of the user's choices on the agent of this name.
+    /// What is now remembered of the user's choices on the agent of this name, the agent last sent on.
     Remembered(String, Remembered),
+    /// What new threads start on where their project says nothing.
+    NewThreads(RuntimeMode, Option<String>),
 }
 
 /// How long an interrupted agent has to stop before the daemon ends its turn without it.
@@ -201,6 +203,14 @@ impl Thread {
     /// What the user chose for the agent to run on, if the agent takes such a choice.
     pub(crate) fn selection(&self) -> Option<Selection> {
         self.record.selection()
+    }
+
+    /// Has the thread run on `selection` from now, if its agent takes such a choice, as an agent's launch of a thread
+    /// with no message has it: what the thread holds is what a message sent with no choice runs on.
+    pub(crate) fn select(&self, selection: Selection) {
+        if self.selection().is_some_and(|held| held != selection) {
+            self.record.publish(ThreadEvent::Selected { selection });
+        }
     }
 
     /// The task numbered `id` the thread's agent delegated, as it stands, if there is one.
@@ -438,6 +448,32 @@ impl Thread {
         self.record.lock().turn.is_some()
     }
 
+    /// The issues linked to the thread, in the order they were linked.
+    pub(crate) fn issues(&self) -> Vec<IssueLink> {
+        self.record.lock().thread.issues.clone()
+    }
+
+    /// Links `link` to the thread, recorded in its file before anyone is told, unless the thread holds a link to the
+    /// same issue already, and says whether it held one: `None` where the file can no longer be written.
+    pub(crate) fn link_issue(&self, link: IssueLink) -> Option<bool> {
+        let mut state = self.record.lock();
+        if state.thread.issues.iter().any(|held| held.names(&link.team, &link.key)) {
+            return Some(true);
+        }
+        Record::publish_locked(&mut state, ThreadEvent::IssueLinked { link }).then_some(false)
+    }
+
+    /// Takes away the link to the issue `key` of `team`, recorded as a link is, and gives the link it took away, if
+    /// the thread held one: `None` where the file can no longer be written.
+    pub(crate) fn unlink_issue(&self, team: &str, key: &str) -> Option<Option<IssueLink>> {
+        let mut state = self.record.lock();
+        let Some(held) = state.thread.issues.iter().find(|held| held.names(team, key)).cloned() else {
+            return Some(None);
+        };
+        let event = ThreadEvent::IssueUnlinked { team: held.team.clone(), key: held.key.clone() };
+        Record::publish_locked(&mut state, event).then_some(Some(held))
+    }
+
     /// Tells the thread's clients, and its summary, that Git says the thread's folder stands at `head`, if Git said
     /// otherwise before. Where the folder stands is what Git says now, which is not the thread's to keep, so it is
     /// not recorded in the thread's file.
@@ -496,15 +532,22 @@ impl Thread {
     }
 
     /// Puts `text` in place of the text of the user's waiting message `message`, if the agent has yet to be given it;
-    /// or, should the thread's file not take the change, changes nothing.
-    pub fn edit_waiting(&self, message: ItemId, text: String) {
-        self.record.change_waiting(message, ThreadEvent::WaitingEdited { item: message, text });
+    /// or says why not, for the user, changing nothing, as T3 Code refuses the edit of a run no longer queued.
+    pub fn edit_waiting(&self, message: ItemId, text: String) -> Result<(), String> {
+        self.record.change_waiting(message, ThreadEvent::WaitingEdited { item: message, text })
     }
 
     /// Takes the user's waiting message `message` out of those that wait, if the agent has yet to be given it, so that
-    /// it is never sent; or, should the thread's file not take the change, changes nothing.
-    pub fn remove_waiting(&self, message: ItemId) {
-        self.record.change_waiting(message, ThreadEvent::WaitingRemoved { item: message });
+    /// it is never sent; or says why not, for the user, changing nothing.
+    pub fn remove_waiting(&self, message: ItemId) -> Result<(), String> {
+        self.record.change_waiting(message, ThreadEvent::WaitingRemoved { item: message })
+    }
+
+    /// Moves the user's waiting message `message` just before the user's waiting message `before`, or, with none, to
+    /// the end of those that wait, if the agent has yet to be given either; or says why not, for the user, changing
+    /// nothing.
+    pub fn move_waiting(&self, message: ItemId, before: Option<ItemId>) -> Result<(), String> {
+        self.record.move_waiting(message, before)
     }
 
     /// Renames, pins, settles, or archives the thread, or undoes one of those, as `change` says and T3 Code's menu of a
@@ -1240,10 +1283,11 @@ impl Record {
     pub(crate) fn settle(&self, said: Settings) {
         let mut state = self.lock();
         let held = &state.thread.settings;
-        let settings = Settings {
-            model: said.model.or_else(|| held.model.clone()),
-            mode: said.mode.or_else(|| held.mode.clone()),
+        let (mode, runtime_mode) = match said.mode {
+            Some(mode) => (Some(mode), said.runtime_mode),
+            None => (held.mode.clone(), held.runtime_mode),
         };
+        let settings = Settings { model: said.model.or_else(|| held.model.clone()), mode, runtime_mode };
         if settings != *held {
             Self::publish_locked(&mut state, ThreadEvent::SettingsChanged { settings });
         }
@@ -1255,6 +1299,15 @@ impl Record {
         let mut state = self.lock();
         if state.thread.limits != *limits {
             Self::tell_locked(&mut state, ThreadEvent::LimitsChanged { limits: limits.clone() });
+        }
+    }
+
+    /// Tells the thread's clients that its conversation fills its model's context window as `context` says, if it
+    /// said otherwise before. It is not recorded in the thread's file: the provider says it again in the next turn.
+    pub(crate) fn show_context(&self, context: Context) {
+        let mut state = self.lock();
+        if state.thread.context != Some(context) {
+            Self::tell_locked(&mut state, ThreadEvent::ContextChanged { context });
         }
     }
 
@@ -1414,11 +1467,36 @@ impl Record {
     /// Makes `change`, an edit or a removal of the user's waiting message `message`, if the message is the user's
     /// still and the file has the change whole, so that a daemon that comes back never gives the agent what the user
     /// changed.
-    fn change_waiting(&self, message: ItemId, change: ThreadEvent) {
-        let mut state = self.lock();
-        if Self::users_waiting(&state, message).is_some() && state.journal.record_whole(&change).is_ok() {
-            Self::tell_locked(&mut state, change);
+    fn change_waiting(&self, message: ItemId, change: ThreadEvent) -> Result<(), String> {
+        Self::change_waiting_locked(&mut self.lock(), message, change)
+    }
+
+    fn change_waiting_locked(state: &mut State, message: ItemId, change: ThreadEvent) -> Result<(), String> {
+        if Self::users_waiting(state, message).is_none() {
+            return Err("the message is not queued".to_owned());
         }
+        match state.journal.record_whole(&change) {
+            Ok(()) => {}
+            Err(Unrecorded::Closed) => return Err("the daemon is stopping".to_owned()),
+            Err(Unrecorded::Failed(why)) => return Err(why),
+        }
+        Self::tell_locked(state, change);
+        Ok(())
+    }
+
+    /// Moves the waiting message `message` as [`Thread::move_waiting`] says, recording the move only where it changes
+    /// the order.
+    fn move_waiting(&self, message: ItemId, before: Option<ItemId>) -> Result<(), String> {
+        let mut state = self.lock();
+        if before.is_some_and(|before| before == message || Self::users_waiting(&state, before).is_none()) {
+            return Err("the message it was to go before is not queued".to_owned());
+        }
+        let waiting = &state.thread.waiting;
+        let next = waiting.iter().skip_while(|waiting| waiting.id != message).nth(1).map(|waiting| waiting.id);
+        if next == before && Self::users_waiting(&state, message).is_some() {
+            return Ok(());
+        }
+        Self::change_waiting_locked(&mut state, message, ThreadEvent::WaitingMoved { item: message, before })
     }
 
     /// The message that has waited longest, if any waits.
@@ -2142,10 +2220,10 @@ mod tests {
         thread.send(Sent::typed("Second".to_owned())).unwrap();
         thread.send(Sent::typed("Third".to_owned())).unwrap();
         let waiting: Vec<ItemId> = thread.subscribe().unwrap().0.waiting.iter().map(|message| message.id).collect();
-        thread.edit_waiting(waiting[0], "Second, edited".to_owned());
-        thread.remove_waiting(waiting[1]);
-        thread.edit_waiting(turn, "First, edited".to_owned());
-        thread.remove_waiting(turn);
+        thread.edit_waiting(waiting[0], "Second, edited".to_owned()).unwrap();
+        thread.remove_waiting(waiting[1]).unwrap();
+        assert!(thread.edit_waiting(turn, "First, edited".to_owned()).is_err());
+        assert!(thread.remove_waiting(turn).is_err());
         let ended = thread.stop().await;
         let closed = store.close();
         drop((thread, store, events));
@@ -2740,7 +2818,7 @@ mod tests {
     }
 
     fn settings(model: &str, mode: &str) -> Settings {
-        Settings { model: Setting::new(model), mode: Setting::new(mode) }
+        Settings { model: Setting::new(model), mode: Setting::new(mode), runtime_mode: None }
     }
 
     fn window(minutes: u32) -> Window {
@@ -2762,7 +2840,7 @@ mod tests {
         let said = vec![
             (settings("model one", "default"), Vec::new()),
             (settings("model one", "default"), Vec::new()),
-            (Settings { model: None, mode: Setting::new("plan") }, Vec::new()),
+            (Settings { mode: Setting::new("plan"), ..Settings::default() }, Vec::new()),
             (Settings::default(), Vec::new()),
         ];
         let thread = saying(&store, &Account::new(false), said);
