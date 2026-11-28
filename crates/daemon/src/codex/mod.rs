@@ -1245,8 +1245,8 @@ impl Following<'_> {
                         Ok(input) => input,
                         // The message is the turn's now, so it goes, pointing Codex to every file, as Codex would
                         // find no file whose stored copy cannot be read.
-                        Err(TurnFailed(why)) => {
-                            eprintln!("nullcoded: steered Codex without an image inline: {why}");
+                        Err(TurnFailed(_)) => {
+                            eprintln!("nullcoded: steered Codex without an image inline, which could not be read");
                             vec![UserInput::Text { text: attachments::with_paths(&message.text, &attached) }]
                         }
                     };
