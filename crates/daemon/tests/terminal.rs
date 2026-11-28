@@ -6,8 +6,8 @@ mod repository;
 
 use client::{Client, HUNG, Run, SocketPath};
 use nullcode_protocol::{
-    Bytes, Change, ClientMessage, DaemonMessage, Hello, SendId, TerminalEvent, TerminalId, TerminalSession,
-    TerminalSize, ThreadEvent, ThreadId, decode, encode,
+    Bytes, Change, ClientMessage, DaemonMessage, Hello, SendId, TerminalEvent, TerminalId, TerminalSize, ThreadEvent,
+    ThreadId, decode, encode,
 };
 use nullcoded::{Agents, TestAgent};
 use std::io::{self, BufRead, Write};
@@ -42,8 +42,6 @@ struct Shown {
     /// How many times the daemon sent the terminal as it stands.
     screens: usize,
     ended: bool,
-    /// What the daemon said it knows of the terminal's session, once it said it ended.
-    session: Option<TerminalSession>,
     /// Whether the daemon said a terminal runs for the thread, as it last said.
     running: Option<bool>,
     /// The terminal shown, as the daemon last named it.
@@ -52,7 +50,7 @@ struct Shown {
 
 impl Shown {
     fn new(thread: ThreadId) -> Self {
-        Self { thread, screen: screen(SIZE), screens: 0, ended: false, session: None, running: None, terminal: None }
+        Self { thread, screen: screen(SIZE), screens: 0, ended: false, running: None, terminal: None }
     }
 
     fn contents(&self) -> String {
@@ -73,7 +71,7 @@ impl Shown {
                     let resized = screen(size).screen().size();
                     self.screen.screen_mut().set_size(resized.0, resized.1);
                 }
-                TerminalEvent::Ended { session } => (self.ended, self.session) = (true, Some(session)),
+                TerminalEvent::Ended => self.ended = true,
                 TerminalEvent::Failed { reason } => panic!("the terminal failed: {reason}"),
             },
             DaemonMessage::Event { thread, event: ThreadEvent::Terminal { running } } if thread == self.thread => {
@@ -254,8 +252,7 @@ fn a_client_behind_under_focus_reporting_takes_nothing_of_the_terminal_another_d
 }
 
 /// A client that asks to follow a terminal, as one coming back on a new connection does, starts none: it is told only
-/// that the terminal no longer runs, whether the daemon never ran it, when it knows nothing of what ran in it, or it has
-/// ended since, when it says what it knows. Only a client that opens the thread's terminal, as the user asks, starts
+/// that the terminal no longer runs, whether the daemon never ran it or it has ended since. Only a client that opens the thread's terminal, as the user asks, starts
 /// one.
 #[test]
 fn following_a_terminal_starts_none_and_is_told_when_none_runs() {
@@ -272,7 +269,6 @@ fn following_a_terminal_starts_none_and_is_told_when_none_runs() {
             .await;
         shown.until(&mut client, |shown| shown.ended).await;
         assert_eq!((shown.screens, shown.running), (0, None), "following started a terminal");
-        assert_eq!(shown.session, Some(TerminalSession::Unknown));
 
         client.send(ClientMessage::OpenTerminal { thread: thread.id, size: SIZE, following: 2 }).await;
         let mut shown = Shown::new(thread.id);
@@ -287,7 +283,6 @@ fn following_a_terminal_starts_none_and_is_told_when_none_runs() {
         let mut shown = Shown::new(thread.id);
         shown.until(&mut client, |shown| shown.ended).await;
         assert_eq!((shown.screens, shown.running), (0, None), "following a terminal that ended started another");
-        assert_eq!(shown.session, Some(TerminalSession::Emptied));
     });
     run.stop();
 }
@@ -335,8 +330,7 @@ fn deleting_a_thread_ends_its_terminal_and_everything_in_it_before_the_deletion_
 
 /// A client that followed a terminal and comes back on a new connection, as an interface does once its link is back,
 /// follows that terminal and no other: if its shell ended meanwhile, and another client started a new one, the client
-/// is told the terminal it followed ended, and that the daemon no longer knows what ran in it, and is not given the new
-/// one.
+/// is told the terminal it followed ended, and is not given the new one.
 #[test]
 fn a_client_back_after_its_terminal_ended_is_told_so_though_another_runs_in_its_place() {
     let path = SocketPath::new();
@@ -368,15 +362,14 @@ fn a_client_back_after_its_terminal_ended_is_told_so_though_another_runs_in_its_
         again.until(&mut back, |shown| shown.ended || shown.screens > 0).await;
 
         assert_eq!((again.ended, again.screens), (true, 0), "the client was given the new terminal");
-        assert_eq!(again.session, Some(TerminalSession::Unknown));
     });
     run.stop();
 }
 
 /// A client that comes back to a terminal after the daemon has restarted, as an interface does once its link is back,
-/// is told it ended, and that the daemon knows nothing of what ran in it, which the run before this one ended.
+/// is told it ended, as the run before this one ended it.
 #[test]
-fn a_client_back_after_its_daemon_restarted_is_told_its_terminal_ended_and_nothing_more_is_known() {
+fn a_client_back_after_its_daemon_restarted_is_told_its_terminal_ended() {
     let path = SocketPath::new();
     let folder = folder(&path);
     let run = Run::start(&path, agents());
@@ -399,7 +392,7 @@ fn a_client_back_after_its_daemon_restarted_is_told_its_terminal_ended_and_nothi
         again
     });
 
-    assert_eq!((again.screens, again.session), (0, Some(TerminalSession::Unknown)));
+    assert_eq!((again.screens, again.ended), (0, true));
     run.stop();
 }
 

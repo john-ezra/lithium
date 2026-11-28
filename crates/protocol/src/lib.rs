@@ -93,7 +93,7 @@ pub use frame::{DecodeError, decode, encode};
 pub use local::{LONGEST_SOCKET_PATH, LocalUser, local_socket_path, temporary_path_for_sockets};
 pub use log::log_panics_by_place_only;
 pub use send_id::SendId;
-pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalSession, TerminalSize};
+pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalSize};
 
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;

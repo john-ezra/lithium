@@ -70,7 +70,7 @@ impl Watching {
             }
             TerminalEvent::Output { bytes } => drop(self.screen.feed(&bytes.0)),
             TerminalEvent::Resized { size } => self.screen.resize(size),
-            TerminalEvent::Ended { .. } => self.ended = true,
+            TerminalEvent::Ended => self.ended = true,
             TerminalEvent::Failed { reason } => panic!("the terminal failed: {reason}"),
         }
         true
@@ -174,10 +174,10 @@ async fn a_shell_that_exits_ends_its_terminal() {
     watching.ended().await;
     assert!(watching.screen.contents().lines().any(|line| line == "bye."), "{}", watching.screen.contents());
     assert_eq!((told.recv_timeout(HUNG), told.recv_timeout(HUNG)), (Ok(true), Ok(false)));
-    assert_eq!(terminal.ended(), Some(TerminalSession::Emptied));
+    assert!(terminal.ended());
     // Who follows it only after it ended is told only that it did.
     let (_, mut after) = terminal.open(SIZE);
-    let ended = Some(TerminalEvent::Ended { session: TerminalSession::Emptied });
+    let ended = Some(TerminalEvent::Ended);
     assert_eq!((after.next().await, after.next().await), (ended, None));
 }
 
@@ -196,7 +196,7 @@ async fn a_follower_behind_as_the_shell_exits_is_handed_its_last_screen_once_the
     // Held, taking nothing, until the terminal has ended.
     following.type_in(b"echo first.; echo last.; exit\r", false);
     let waited = Instant::now();
-    while terminal.ended().is_none() {
+    while !terminal.ended() {
         assert!(waited.elapsed() < HUNG, "the shell never exited");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -206,9 +206,7 @@ async fn a_follower_behind_as_the_shell_exits_is_handed_its_last_screen_once_the
     while let Some(event) = behind.next().await {
         handed.push(event);
     }
-    let [TerminalEvent::Screen { screen, .. }, TerminalEvent::Ended { session: TerminalSession::Emptied }] =
-        &handed[..]
-    else {
+    let [TerminalEvent::Screen { screen, .. }, TerminalEvent::Ended] = &handed[..] else {
         panic!("the follower behind was handed {} events, not its last screen and that it ended", handed.len())
     };
     let mut last = Screen::new(SIZE);
@@ -387,31 +385,8 @@ async fn stopping_ends_every_terminal_and_starts_none_after() {
     tokio::time::timeout(HUNG, terminals.stop()).await.expect("the terminals never stopped");
 
     assert_eq!((told.recv_timeout(HUNG), told.recv_timeout(HUNG)), (Ok(true), Ok(false)));
-    assert_eq!(terminal.ended(), Some(TerminalSession::Emptied));
+    assert!(terminal.ended());
     assert!(terminals.start(THREAD, &scratch.folder, SIZE, |_| {}).is_err());
-}
-
-/// A terminal whose session the daemon could not tell had been left empty as it ended, as when a process in it
-/// outlives being killed, tells its followers that some of it may still be running, and keeps saying so.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_terminal_whose_session_may_not_have_emptied_says_so_as_it_ends() {
-    let scratch = Scratch::new();
-    let terminal = scratch.terminals(&[]).start(THREAD, &scratch.folder, SIZE, |_| {}).unwrap();
-    let (following, feed) = terminal.open(SIZE);
-    let mut watching = Watching::new(feed).await;
-    following.type_in(b"echo \"shell $$.\"\r", false);
-    let [shell] = ids(&mut watching, "shell").await[..] else { panic!("the shell gave no id") };
-    let _untold = crate::child::group::tests::untold(shell);
-
-    following.type_in(b"exit\r", false);
-    let mut handed = Vec::new();
-    while let Some(event) = tokio::time::timeout(HUNG, watching.feed.next()).await.expect("the terminal never ended") {
-        handed.push(event);
-    }
-
-    let given_up = TerminalEvent::Ended { session: TerminalSession::GivenUp };
-    assert_eq!(handed.last(), Some(&given_up), "{} events", handed.len());
-    assert_eq!(terminal.ended(), Some(TerminalSession::GivenUp));
 }
 
 /// What a terminal tells as it ends, that it no longer runs, it tells holding nothing of the terminal, so that what is
@@ -438,52 +413,4 @@ async fn a_terminal_tells_it_has_ended_holding_nothing_of_itself() {
     following.type_in(b"exit\r", false);
 
     assert_eq!(told.recv_timeout(HUNG), Ok(Some(true)), "the terminal told it ended holding its own state");
-}
-
-/// Ending a thread's terminals, as deleting the thread does, returns once each terminal's relay has returned and
-/// closed the terminal, not as soon as every process in its session has ended; and says that they are not known to
-/// have ended if a relay has not returned by the bound, which is as long as ending a group may take. The terminal is
-/// dropped, as deleting its thread drops it, once its shell has exited and its relay is telling so.
-#[tokio::test(flavor = "multi_thread")]
-async fn ending_a_threads_terminals_waits_for_each_relay_to_close_the_terminal_up_to_a_bound() {
-    // A relay released is given longer than any test waits, and one held past the bound is given this.
-    const HELD_PAST: Duration = Duration::from_secs(1);
-    for released in [true, false] {
-        let scratch = Scratch::new();
-        let terminals = scratch.terminals(&["-c", "exit 0"]);
-        let (holding, held) = mpsc::channel();
-        let (release, releases) = mpsc::channel::<()>();
-        // The relay tells the terminal has ended once its session has, and closes the terminal after.
-        let told = move |running: bool| {
-            if !running {
-                holding.send(()).unwrap();
-                let _ = releases.recv();
-            }
-        };
-        let terminal = terminals.start(THREAD, &scratch.folder, SIZE, told).unwrap();
-        held.recv_timeout(HUNG).expect("the terminal's session never ended");
-        let dropping = tokio::task::spawn_blocking(move || drop(terminal));
-        tokio::time::timeout(HUNG, dropping)
-            .await
-            .expect("the terminal could not be dropped as its relay told")
-            .unwrap();
-        let (started, bound) = (Instant::now(), if released { HUNG } else { HELD_PAST });
-        let ending = tokio::spawn({
-            let terminals = terminals.clone();
-            async move { terminals.end_all_within(THREAD, bound).await }
-        });
-
-        if released {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            assert!(!ending.is_finished(), "the ending returned with the relay held");
-            drop(release);
-            let ended = tokio::time::timeout(HUNG, ending).await.expect("the ending never returned").unwrap();
-            assert!(ended, "a relay that returned was not known to have");
-        } else {
-            let ended = tokio::time::timeout(HUNG, ending).await.expect("the ending never returned").unwrap();
-            assert!(!ended, "a relay held past the bound was taken to have returned");
-            assert!(started.elapsed() >= HELD_PAST, "the ending gave the relay {:?}", started.elapsed());
-            drop(release);
-        }
-    }
 }

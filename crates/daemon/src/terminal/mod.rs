@@ -24,11 +24,10 @@ mod shell;
 
 pub(crate) use shell::Shell;
 
-use crate::child::group::{ENDED_WITHIN, Groups};
-use nullcode_protocol::{Bytes, TerminalEvent, TerminalId, TerminalSession, TerminalSize, ThreadId};
+use crate::child::group::Groups;
+use nullcode_protocol::{Bytes, TerminalEvent, TerminalId, TerminalSize, ThreadId};
 use pty::{Ready, Wake};
 use screen::Screen;
-use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -36,7 +35,6 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{broadcast, oneshot};
 
 /// The most a terminal's programs' output is read in one go before it is handed on: enough that a burst of output
@@ -58,9 +56,6 @@ pub struct Terminals {
     shell: Shell,
     /// The name the next terminal started is given.
     next: Arc<AtomicU64>,
-    /// Each thread's terminals whose relays may not have returned, each closed once its relay has, and with it the
-    /// terminal's last descriptors.
-    relays: Arc<Mutex<HashMap<ThreadId, Vec<oneshot::Receiver<()>>>>>,
 }
 
 impl Terminals {
@@ -84,7 +79,7 @@ impl Terminals {
 
     fn running(shell: Shell) -> Self {
         let next = Arc::new(AtomicU64::new(first_name()));
-        Self { groups: Groups::default(), shell, next, relays: Arc::default() }
+        Self { groups: Groups::default(), shell, next }
     }
 
     /// Starts no more terminals, and ends every one running, and every process in its session. It returns once each
@@ -98,26 +93,10 @@ impl Terminals {
         self.groups.kill_all();
     }
 
-    /// Ends every terminal `thread` has had that has yet to end, and returns once each has, and its relay has
-    /// returned, closing the terminal; with whether every process in their sessions is known to have ended, as
-    /// [`Groups::end_all_of`] says, and every relay to have returned, which each is given only as long as ending a
-    /// group may take.
+    /// Ends every terminal `thread` has had that has yet to end, and returns once each has, with whether every process
+    /// in their sessions is known to have ended, as [`Groups::end_all_of`] says.
     pub(crate) async fn end_all_of(&self, thread: ThreadId) -> bool {
-        self.end_all_within(thread, ENDED_WITHIN).await
-    }
-
-    /// Ends `thread`'s terminals as [`Terminals::end_all_of`] does, giving their relays until `bound` from now.
-    async fn end_all_within(&self, thread: ThreadId, bound: std::time::Duration) -> bool {
-        let within = tokio::time::Instant::now() + bound;
-        let emptied = self.groups.end_all_of(thread).await;
-        let relays = self.relays.lock().expect("the relays are consistent").remove(&thread).unwrap_or_default();
-        let returned = async {
-            for relay in relays {
-                let _ = relay.await;
-            }
-        };
-        let returned = tokio::time::timeout_at(within, returned).await.is_ok();
-        emptied && returned
+        self.groups.end_all_of(thread).await
     }
 
     /// Starts a terminal of `thread` of `size` whose shell runs in `folder`. It tells `told` that it runs, with
@@ -163,31 +142,22 @@ impl Terminals {
             asked: None,
             wake: wake.clone(),
         };
-        let state = State {
-            stage: Stage::Running(live),
-            followers: Vec::new(),
-            next_follower: 0,
-            ends: Some(ends),
-            outlived: false,
-        };
+        let state = State { stage: Stage::Running(live), followers: Vec::new(), next_follower: 0, ends: Some(ends) };
         let shared = Arc::new(Shared { id, state: Mutex::new(state), closed: Condvar::new() });
         let ending = shared.clone();
         // How the shell exited is the user's to see, in the terminal, and no one else's.
-        tokio::spawn(async move { ending.close(!shell.session_ended_when(asked).await) });
-        let relaying = shared.clone();
-        let (returned, returns) = oneshot::channel::<()>();
-        {
-            let mut relays = self.relays.lock().expect("the relays are consistent");
-            let of_thread = relays.entry(thread).or_default();
-            of_thread.retain_mut(|relay| relay.try_recv() == Err(TryRecvError::Empty));
-            of_thread.push(returns);
-        }
-        let relayed = std::thread::Builder::new().name("nullcoded-terminal".to_owned()).spawn(move || {
-            relay(&relaying, pty.master, &wake, told, wait);
-            // Closed only once the master and the wake's pipe, the terminal's last descriptors, have.
-            drop(wake);
-            drop(returned);
+        tokio::spawn(async move {
+            if !shell.session_ended_when(asked).await {
+                eprintln!(
+                    "nullcoded: a process in a terminal's session outlived being killed, and may still be running"
+                );
+            }
+            ending.close();
         });
+        let relaying = shared.clone();
+        let relayed = std::thread::Builder::new()
+            .name("nullcoded-terminal".to_owned())
+            .spawn(move || relay(&relaying, pty.master, &wake, told, wait));
         if let Err(error) = relayed {
             shared.lock().ends = None;
             return Err(error);
@@ -207,11 +177,9 @@ impl Terminal {
         self.shared.id
     }
 
-    /// Whether the terminal has ended, its shell having exited and every process in its session been ended, and if
-    /// so, whether the daemon gave up on some of them, which may still be running.
-    pub(crate) fn ended(&self) -> Option<TerminalSession> {
-        let state = self.shared.lock();
-        matches!(state.stage, Stage::Ended).then(|| state.session())
+    /// Whether the terminal has ended, its shell having exited and every process in its session been ended.
+    pub(crate) fn ended(&self) -> bool {
+        matches!(self.shared.lock().stage, Stage::Ended)
     }
 
     /// How many things hold the terminal but the daemon: each following of it, each feed, and, until each has
@@ -325,7 +293,7 @@ impl Feed {
                 Now::Following(events) => Some(events.recv().await),
                 Now::Ending => {
                     self.now = Now::Done;
-                    return Some(TerminalEvent::Ended { session: self.shared.lock().session() });
+                    return Some(TerminalEvent::Ended);
                 }
                 Now::Done => return None,
             };
@@ -378,8 +346,6 @@ struct State {
     next_follower: u64,
     /// Dropped to ask that every process in the shell's session end.
     ends: Option<oneshot::Sender<()>>,
-    /// Whether the daemon gave up on some process in the shell's session as it ended, which may still be running.
-    outlived: bool,
 }
 
 struct Follower {
@@ -422,11 +388,6 @@ impl Live {
 }
 
 impl State {
-    /// What is known of the shell's session, once the terminal has ended.
-    fn session(&self) -> TerminalSession {
-        if self.outlived { TerminalSession::GivenUp } else { TerminalSession::Emptied }
-    }
-
     fn drives(&self, id: u64) -> bool {
         self.followers.last().is_some_and(|follower| follower.id == id)
     }
@@ -456,11 +417,9 @@ impl Shared {
         self.state.lock().expect("the terminal is consistent")
     }
 
-    /// Takes every process in the shell's session to have ended, or to have been given up on if `outlived`, and has
-    /// the relay end.
-    fn close(&self, outlived: bool) {
+    /// Takes every process in the shell's session to have ended, or been given up on, and has the relay end.
+    fn close(&self) {
         let mut state = self.lock();
-        state.outlived = outlived;
         state.stage = match std::mem::replace(&mut state.stage, Stage::Ended) {
             Stage::Running(live) => {
                 live.wake.wake();

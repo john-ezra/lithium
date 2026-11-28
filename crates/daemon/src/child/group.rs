@@ -47,9 +47,6 @@ pub(crate) const ASKED_TO_END: Duration = Duration::from_secs(2);
 /// outlives being killed, which only a process the system cannot stop does.
 const KILLED_WITHIN: Duration = Duration::from_secs(2);
 
-/// The longest the daemon takes to end a group, asking it and then killing it, before it gives up on what is left.
-pub(crate) const ENDED_WITHIN: Duration = ASKED_TO_END.saturating_add(KILLED_WITHIN);
-
 /// The most a pipe holds unread, of any a program can make without the system's leave: all a group wrote that is
 /// still to be read once it has ended fits in it, and whatever more there is, something still running wrote.
 const PIPE_HOLDS: usize = 1 << 20;
@@ -1147,20 +1144,6 @@ pub(crate) mod tests {
     /// The leaders of the groups of which the system is taken, in these tests, to be unable to tell whether anything
     /// else is in them.
     pub(super) static UNTOLD: Mutex<Vec<Pid>> = Mutex::new(Vec::new());
-
-    /// Has the system taken to be unable to tell whether anything but `leader`, a process a test started, is in its
-    /// group or session, until what this returns is dropped.
-    pub(crate) fn untold(leader: libc::pid_t) -> impl Drop {
-        struct Untold(Pid);
-        impl Drop for Untold {
-            fn drop(&mut self) {
-                UNTOLD.lock().unwrap().retain(|&untold| untold != self.0);
-            }
-        }
-        let leader = Pid::read(leader).expect("a test's process is never the first");
-        UNTOLD.lock().unwrap().push(leader);
-        Untold(leader)
-    }
 
     /// Ending every group a thread has had says whether each is known to have ended: not so for one the system cannot
     /// tell is empty, which is said once, for the thread whose group it was.
