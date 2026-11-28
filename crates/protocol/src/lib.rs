@@ -84,6 +84,12 @@
 //! [`ClientMessage::Delete`] does each, and leaves its folder and every worktree as they are. The list of threads holds
 //! the projects too, a project with no threads among them, and tells of each that is added, renamed, or removed.
 //!
+//! A [`ClientMessage::Organize`] renames, pins, settles, or archives a thread, or undoes one of those, as T3 Code's
+//! menu of a thread does: the thread holds the title the user gave it as [`Thread::renamed`], and where it is kept
+//! among its project's threads as [`Thread::place`], which its summary carries, each change coming to its clients as
+//! an event, recorded in the thread's file first. An archived thread takes no message until it is unarchived, and a
+//! settled one that takes a message is active again.
+//!
 //! A thread may have a terminal, which runs the user's shell on the daemon's machine, in the thread's folder, and goes
 //! on running whoever follows it. A [`ClientMessage::OpenTerminal`] follows it, or starts one if none runs, as the user
 //! asks, and a [`ClientMessage::FollowTerminal`] follows again one the client showed, and no other; the daemon answers
@@ -149,7 +155,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 33;
+pub const PROTOCOL_VERSION: u32 = 34;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -350,6 +356,30 @@ pub enum ClientMessage {
     /// Marks `thread` unread, if one of its turns has ended: it is [unseen](Thread::unseen) again until the user next
     /// sees it, as [`ThreadEvent::Seen`] with no turn.
     MarkUnread { thread: ThreadId },
+    /// Renames, pins, settles, or archives `thread`, or undoes one of those, as `change` says, as T3 Code's menu of a
+    /// thread does. The daemon answers with [`DaemonMessage::Organized`] once the thread's file holds the change, or
+    /// with [`DaemonMessage::Refused`], saying why not, when nothing changes.
+    Organize { thread: ThreadId, change: Organize },
+}
+
+/// A change to how a thread is kept, as T3 Code's menu of a thread offers it, which [`Thread::place`] and
+/// [`Thread::renamed`] hold. Each but a rename is refused for an archived thread, as is a settle while a turn runs,
+/// asks, or a message waits, an archive while a turn runs or a message waits or a task the thread delegated has yet to
+/// end, and an archive or unarchive that would change nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Organize {
+    /// Titles the thread so, without the spaces around it, which must hold something else.
+    Rename(String),
+    /// Keeps the thread above the project's others, and makes a settled one active again.
+    Pin,
+    Unpin,
+    /// Moves finished work out of the project's active threads without deleting it, and unpins it.
+    Settle,
+    Unsettle,
+    /// Takes the thread out of the list, to a list of archived threads of its own, where it takes no message.
+    Archive,
+    Unarchive,
 }
 
 /// A new Git worktree for a thread to start in, on a new branch from the commit the folder's repository is at.
@@ -465,6 +495,11 @@ pub enum DaemonMessage {
     /// The project a [`ClientMessage::RemoveProject`] removed, with every thread of it.
     ProjectRemoved {
         project: ProjectId,
+    },
+    /// The thread a [`ClientMessage::Organize`] changed, whose file holds the change, which its events and its summary
+    /// tell.
+    Organized {
+        thread: ThreadId,
     },
     /// The models the user may choose for the agent named `agent`, as a [`ClientMessage::Models`] asked.
     Models {
@@ -661,6 +696,30 @@ pub struct ThreadSummary {
     /// As [`Thread::unseen`] gives it.
     #[serde(default)]
     pub unseen: bool,
+    /// As [`Thread::place`] gives it.
+    #[serde(default, skip_serializing_if = "Place::is_active")]
+    pub place: Place,
+}
+
+/// Where a thread is kept among its project's, as the user organized it: pinned above the others, settled below them,
+/// or archived out of the list. Each holds when it came to be so, in milliseconds since the Unix epoch, by the
+/// daemon's clock. A thread is never both pinned and settled; archived, it keeps which it was, for when it comes back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<u64>,
+}
+
+impl Place {
+    /// Whether the thread is kept as any new one is: among the project's active threads, neither pinned nor settled
+    /// nor archived.
+    pub fn is_active(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Where a thread stands, as [`Thread::state`] gives it.
@@ -830,6 +889,25 @@ pub enum ThreadEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn: Option<ItemId>,
     },
+    /// The user titled the thread `title`, which [`Thread::title`] gives from then on.
+    Renamed {
+        title: String,
+    },
+    /// The user pinned the thread at `at`, which also makes a settled one active again.
+    Pinned {
+        at: u64,
+    },
+    Unpinned,
+    /// The thread was settled at `at`, which also unpins it.
+    Settled {
+        at: u64,
+    },
+    Unsettled,
+    /// The user archived the thread at `at`.
+    Archived {
+        at: u64,
+    },
+    Unarchived,
     /// The pull request `link` names was linked to the thread.
     PullRequestLinked {
         link: PullRequestLink,
@@ -974,6 +1052,12 @@ pub struct Thread {
     /// the thread unread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen: Option<ItemId>,
+    /// The title the user gave the thread, which [`Thread::title`] gives in place of the one its messages would.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed: Option<String>,
+    /// Where the user keeps the thread among its project's.
+    #[serde(default, skip_serializing_if = "Place::is_active")]
+    pub place: Place,
     /// The pull requests linked to the thread, in the order they were linked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pull_requests: Vec<PullRequestLink>,
@@ -1481,6 +1565,8 @@ impl Thread {
             delegated_from: None,
             ended: None,
             seen: None,
+            renamed: None,
+            place: Place::default(),
             pull_requests: Vec::new(),
         }
     }
@@ -1504,6 +1590,13 @@ impl Thread {
                 }
             }
             ThreadEvent::WaitingRemoved { item } => self.waiting.retain(|waiting| waiting.id != *item),
+            ThreadEvent::Renamed { title } => self.renamed = Some(title.clone()),
+            ThreadEvent::Pinned { at } => self.place = Place { pinned: Some(*at), settled: None, ..self.place },
+            ThreadEvent::Unpinned => self.place.pinned = None,
+            ThreadEvent::Settled { at } => self.place = Place { pinned: None, settled: Some(*at), ..self.place },
+            ThreadEvent::Unsettled => self.place.settled = None,
+            ThreadEvent::Archived { at } => self.place.archived = Some(*at),
+            ThreadEvent::Unarchived => self.place.archived = None,
             ThreadEvent::PullRequestLinked { link } => {
                 if !self.pull_requests.iter().any(|held| held.names(&link.host, &link.repository, link.number)) {
                     self.pull_requests.push(link.clone());
@@ -1693,10 +1786,13 @@ impl Thread {
         self.waiting.iter().any(|message| message.send_id == Some(send_id)) || self.items.iter().any(sent)
     }
 
-    /// What the thread is about: a child thread's task's title, or else the first line of its first message that holds
-    /// more than spaces, without the spaces around it, and cut to [`TITLE_LIMIT`] characters and an ellipsis if
-    /// longer; empty before any message.
+    /// What the thread is about: the title the user gave it, or a child thread's task's title, or else the first line
+    /// of its first message that holds more than spaces, without the spaces around it, and cut to [`TITLE_LIMIT`]
+    /// characters and an ellipsis if longer; empty before any message.
     pub fn title(&self) -> Cow<'_, str> {
+        if let Some(renamed) = &self.renamed {
+            return Cow::Borrowed(renamed);
+        }
         if let Some(from) = &self.delegated_from {
             return Cow::Borrowed(&from.title);
         }
@@ -1747,6 +1843,7 @@ impl Thread {
             worktree: self.worktree,
             parent: self.delegated_from.as_ref().map(|from| from.thread),
             unseen: self.unseen(),
+            place: self.place,
         }
     }
 }
