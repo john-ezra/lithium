@@ -10,6 +10,7 @@
 //! never asks which one it holds.
 
 mod account;
+mod accounts;
 mod agent;
 mod antigravity;
 mod attachments;
@@ -42,6 +43,7 @@ mod tools;
 mod watch;
 mod writer;
 
+pub use accounts::{Launching, Provided, Provider, Setup};
 pub use agent::{
     Agent, Commander, CommandsFuture, Constructor, EndedFuture, FromUser, Given, ListFuture, Lister, OpenItem,
     RewindFuture, Start, Turn, TurnFailed, TurnFuture, WakeFuture,

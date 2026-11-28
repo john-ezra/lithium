@@ -4,6 +4,7 @@
 use crate::conversation::ARM_AFTER;
 use crate::drafts::Drafts;
 use crate::link::Disconnected;
+use crate::machine::{Machine, Machines};
 use crate::notify::{Notifications, Tell};
 use crate::screen::{Start, build};
 use nullcode_protocol::{
@@ -150,20 +151,66 @@ pub(crate) fn starting_with(
     start: Start,
     drafts: Drafts,
 ) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
-    let app = TestApp::new(width, height);
     let sent = Rc::new(RefCell::new(Vec::new()));
-    let notifications = Notifications::kept_nowhere(Box::new(Told));
-    build(&app, start, Some("/home/someone".to_owned()), None, drafts, notifications, || NOW.get(), {
+    let app = built(width, height, start, drafts, Machines::here_only(), Machine::HERE, {
         let sent = sent.clone();
-        move |message| {
-            let taken = LINK_TAKES.get();
-            if taken {
-                sent.borrow_mut().push(message);
-            }
-            taken
-        }
+        move |_, message| sent.borrow_mut().push(message)
     });
     (app, sent)
+}
+
+/// What a screen of several machines hands to each machine's daemon, in order.
+pub(crate) type SentTo = Rc<RefCell<Vec<(Machine, ClientMessage)>>>;
+
+/// A screen `width` by `height` of this machine and the machines it pairs with, named `paired`, that shows `start`, of
+/// the machine `on`, first, and the messages it hands to each machine's daemon.
+pub(crate) fn among(
+    width: u16,
+    height: u16,
+    start: Start,
+    paired: &[&str],
+    on: impl FnOnce(&Machines) -> Machine,
+) -> (TestApp, Machines, SentTo) {
+    let machines = Machines::new(paired.iter().map(|name| (*name).to_owned()));
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let app = built(width, height, start, Drafts::none(), machines.clone(), on(&machines), {
+        let sent = sent.clone();
+        move |machine, message| sent.borrow_mut().push((machine, message))
+    });
+    (app, machines, sent)
+}
+
+/// The screen the program builds of `machines`, as these tests take it to be, handing to `sent` what it sends.
+fn built(
+    width: u16,
+    height: u16,
+    start: Start,
+    drafts: Drafts,
+    machines: Machines,
+    on: Machine,
+    mut sent: impl FnMut(Machine, ClientMessage) + 'static,
+) -> TestApp {
+    let app = TestApp::new(width, height);
+    let notifications = Notifications::kept_nowhere(Box::new(Told));
+    let home = Some("/home/someone".to_owned());
+    build(
+        &app,
+        on,
+        start,
+        home,
+        machines,
+        drafts,
+        notifications,
+        || NOW.get(),
+        move |machine, message| {
+            let taken = LINK_TAKES.get();
+            if taken {
+                sent(machine, message);
+            }
+            taken
+        },
+    );
+    app
 }
 
 thread_local! {
@@ -425,7 +472,9 @@ pub(crate) fn listing(
     let (app, sent) = showing(width, height, earlier());
     let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
     let projects = projects_of(&threads);
-    app.proxy().send(DaemonMessage::List { agents, choosing, remembered, projects, threads }).unwrap();
+    app.proxy()
+        .send(DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads })
+        .unwrap();
     settled(&app);
     (app, sent)
 }

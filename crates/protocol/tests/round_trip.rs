@@ -1,13 +1,13 @@
 use nullcode_protocol::{
-    Answer, Attachment, Bytes, Change, ChangedFile, Choice, ClientMessage, Command, CommandList, ContentHash, Contents,
-    Context, Cut, DaemonMessage, DefaultModel, Defaults, DelegatedFrom, Delivery, Diff, FileDiff, FileEntry,
-    FoundMessage, FoundThread, GitAct, GitAction, GitDone, GitStatus, Head, Heard, Hello, Hint, HintField, Input,
-    IssueLink, IssueLinkSource, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, LinkSource, Marked, Model,
-    ModelList, ModelOption, Models, NewWorktree, OptionValue, Options, Organize, Place, Project, ProjectId,
-    PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestWatch, Question, Questions, Remembered,
-    Removable, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Since, Skill, Takes, Task, TaskEnd,
-    TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary,
-    Uncommitted, Used, WaitingMessage, WatchWake, Window, decode, encode,
+    Account, AccountChange, Answer, Attachment, Bytes, Change, ChangedFile, Choice, ClientMessage, Command,
+    CommandList, ContentHash, Contents, Context, Cut, DaemonMessage, DefaultModel, Defaults, DelegatedFrom, Delivery,
+    Diff, FileDiff, FileEntry, FoundMessage, FoundThread, GitAct, GitAction, GitDone, GitStatus, Head, Heard, Hello,
+    Hint, HintField, Input, IssueLink, IssueLinkSource, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines,
+    LinkSource, Marked, Model, ModelList, ModelOption, Models, NewWorktree, OptionValue, Options, Organize, Place,
+    Project, ProjectId, PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestWatch, Question, Questions,
+    Remembered, Removable, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, SignIn, Since, Skill,
+    Takes, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId,
+    ThreadState, ThreadSummary, Uncommitted, Used, WaitingMessage, WatchWake, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -347,6 +347,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ahead_of_default: Some(0),
         primary_remote: true,
         files: vec![ChangedFile { path: text.clone(), insertions: 1, deletions: 0 }],
+        pull_request: Some(PullRequestState::Merged),
     };
     round_trip(&ClientMessage::GitStatus { thread, request: 2 });
     round_trip(&DaemonMessage::GitStatus { thread, request: 2, status });
@@ -419,9 +420,40 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let remembered = Remembered { model: selections.last().unwrap().model.clone(), options: BTreeMap::new() };
     let remembered = BTreeMap::from([(text.clone(), remembered)]);
     let threads = summaries.to_vec();
-    round_trip(&DaemonMessage::List { agents, choosing, remembered: remembered.clone(), projects, threads });
+    let account = Account {
+        id: "claude_work".to_owned(),
+        provider: "claude".to_owned(),
+        name: text.clone(),
+        variables: vec!["ANTHROPIC_API_KEY".to_owned()],
+        arguments: Some("--add-dir \"/a b\"".to_owned()),
+        sign_in: None,
+        limits: Limits::NotYetKnown,
+    };
+    let signing = Account { sign_in: Some(SignIn::ApiKey), arguments: None, variables: Vec::new(), ..account.clone() };
+    let accounts = vec![account, signing];
+    round_trip(&DaemonMessage::Accounts {
+        agents: agents.clone(),
+        choosing: choosing.clone(),
+        accounts: accounts.clone(),
+    });
+    round_trip(&DaemonMessage::List { agents, choosing, accounts, remembered: remembered.clone(), projects, threads });
     let (agents, choosing, projects, threads) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    round_trip(&DaemonMessage::List { agents, choosing, remembered: BTreeMap::new(), projects, threads });
+    let accounts = Vec::new();
+    round_trip(&DaemonMessage::List { agents, choosing, accounts, remembered: BTreeMap::new(), projects, threads });
+    round_trip(&DaemonMessage::AccountChanged { account: text.clone() });
+    let (account, name) = ("codex".to_owned(), text.clone());
+    for change in [
+        AccountChange::Add { provider: account.clone(), name: name.clone() },
+        AccountChange::Rename { account: account.clone(), name: name.clone() },
+        AccountChange::Remove { account: account.clone() },
+        AccountChange::SetVariable { account: account.clone(), name: name.clone(), value: text.clone() },
+        AccountChange::UnsetVariable { account: account.clone(), name: name.clone() },
+        AccountChange::SetArguments { account: account.clone(), arguments: text.clone() },
+        AccountChange::SignInWithLogin { account: account.clone() },
+        AccountChange::SignInWithApiKey { account: account.clone(), key: text.clone() },
+    ] {
+        round_trip(&ClientMessage::ChangeAccount { change });
+    }
     let remembered = Remembered { options: BTreeMap::from([(text.clone(), Options::new())]), ..Remembered::default() };
     round_trip(&DaemonMessage::Remembered { agent: text.clone(), remembered });
     round_trip(&DaemonMessage::Listed { thread: summaries[2].clone() });

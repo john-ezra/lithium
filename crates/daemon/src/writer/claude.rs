@@ -2,11 +2,13 @@
 //! tool servers but those its own settings would force, keeping no session, and answering in the shape a schema gives.
 //! The images the user attached go with the prompt as Claude takes them inline.
 
-use super::{WRITING_LIMIT, Write, Writing, said};
+use super::{WRITING_LIMIT, Write, Writing, given, said, variables};
+use crate::accounts::Launching;
 use crate::git::Git;
 use crate::git::actions::Scratch;
 use nullcode_protocol::Bytes;
 use serde_json::{Value, json};
+use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -15,12 +17,13 @@ const NO_SESSION_PERSISTENCE: &str = "--no-session-persistence";
 /// What a `claude` too old for [`NO_SESSION_PERSISTENCE`] says of it, as T3 Code knows it, which is run again without.
 const NO_SESSION_PERSISTENCE_REJECTED: &str = "error: unknown option '--no-session-persistence'";
 
-/// How Claude writes, run as the user's own program by `git`, as `gh` is.
-pub fn claude(git: &Git) -> Write {
+/// How Claude writes, run as the user's own program by `git`, as `gh` is, under the variables of the account
+/// `launching` starts.
+pub fn claude(git: &Git, launching: Launching) -> Write {
     let git = git.clone();
     Arc::new(move |writing| {
-        let git = git.clone();
-        Box::pin(async move { write(&git, writing).await })
+        let (git, variables) = (git.clone(), variables(&launching));
+        Box::pin(async move { write(&git, &variables, writing).await })
     })
 }
 
@@ -32,7 +35,7 @@ struct Ran {
     stderr: String,
 }
 
-async fn write(git: &Git, writing: Writing) -> Result<Value, String> {
+async fn write(git: &Git, variables: &[(String, OsString)], writing: Writing) -> Result<Value, String> {
     let apart = match writing.apart {
         true => Some(Scratch::new().map_err(|error| format!("Failed to create title directory: {error}"))?),
         false => None,
@@ -40,10 +43,10 @@ async fn write(git: &Git, writing: Writing) -> Result<Value, String> {
     let folder = apart.as_ref().map_or(writing.folder.as_path(), |apart| apart.0.as_path());
     let images = image_blocks(&writing).await;
     let scratch = Scratch::new().map_err(|error| format!("the daemon cannot make a folder to write in: {error}"))?;
-    let mut ran = attempt(git, folder, &scratch.0, &writing, images.as_deref()).await?;
+    let mut ran = attempt(git, variables, folder, &scratch.0, &writing, images.as_deref()).await?;
     // A model behind an endpoint that takes no images rejects them, so the writing goes on without.
     if !ran.success && images.is_some() {
-        ran = attempt(git, folder, &scratch.0, &writing, None).await?;
+        ran = attempt(git, variables, folder, &scratch.0, &writing, None).await?;
     }
     if !ran.success {
         let detail =
@@ -70,20 +73,22 @@ async fn write(git: &Git, writing: Writing) -> Result<Value, String> {
 /// `claude` is too old to be asked not to.
 async fn attempt(
     git: &Git,
+    variables: &[(String, OsString)],
     folder: &Path,
     scratch: &Path,
     writing: &Writing,
     images: Option<&[Value]>,
 ) -> Result<Ran, String> {
-    let ran = run(git, folder, scratch, writing, images, true).await?;
+    let ran = run(git, variables, folder, scratch, writing, images, true).await?;
     if ran.success || !ran.stderr.contains(NO_SESSION_PERSISTENCE_REJECTED) {
         return Ok(ran);
     }
-    run(git, folder, scratch, writing, images, false).await
+    run(git, variables, folder, scratch, writing, images, false).await
 }
 
 async fn run(
     git: &Git,
+    variables: &[(String, OsString)],
     folder: &Path,
     scratch: &Path,
     writing: &Writing,
@@ -130,7 +135,7 @@ async fn run(
     let cannot = |error: std::io::Error| format!("the daemon cannot hand Claude what to write: {error}");
     std::fs::write(&file, input).map_err(cannot)?;
     let input = std::fs::File::open(&file).map_err(cannot)?;
-    let ran = git.program("claude", folder, &args, Some(input), &[], WRITING_LIMIT).await?;
+    let ran = git.program("claude", folder, &args, Some(input), &given(variables), WRITING_LIMIT).await?;
     let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
     // A stream of JSON is a message to a line, the result last.
     let stdout = match images {

@@ -6,7 +6,7 @@
 //! match where a message matched, which find then looks for.
 
 use crate::fit::{columns, cut_end, fitted, one_line};
-use crate::list::{List, branch_shown};
+use crate::list::{OnMachine, branch_shown};
 use nullcode_protocol::{ClientMessage, FoundMessage, FoundThread, HintField, ItemId, Marked, ThreadId};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -211,7 +211,7 @@ impl Search {
 
     /// Acts on `key`, and says what the user chose by it, if anything: up and down move among the rows, enter opens
     /// the one chosen, and escape, or ctrl+k again, goes back. Every other key is what is typed.
-    pub fn key(&mut self, key: &KeyEvent, list: &List) -> Option<Option<Chosen>> {
+    pub fn key(&mut self, key: &KeyEvent, list: &OnMachine) -> Option<Option<Chosen>> {
         let choices = self.choices(list);
         let at = self.at(&choices);
         let chosen = match () {
@@ -239,7 +239,7 @@ impl Search {
     }
 
     /// The rows that can be chosen, as the last answer and the list have them, with their headings.
-    fn sections(&self, list: &List) -> Vec<(&'static str, Vec<Choice>)> {
+    fn sections(&self, list: &OnMachine) -> Vec<(&'static str, Vec<Choice>)> {
         let listed = |thread: ThreadId| list.summary(thread).is_some();
         let typed = !self.input.value().trim().is_empty();
         let Some(answer) = self.answer.as_ref().filter(|_| typed) else {
@@ -262,7 +262,7 @@ impl Search {
         vec![("Threads", threads), ("In messages", messages.collect())]
     }
 
-    fn choices(&self, list: &List) -> Vec<Choice> {
+    fn choices(&self, list: &OnMachine) -> Vec<Choice> {
         self.sections(list).into_iter().flat_map(|(_, choices)| choices).collect()
     }
 
@@ -274,7 +274,7 @@ impl Search {
 
     /// Draws the search as it stands, with `list` for what each thread found is, saying the link is `down` while it
     /// is.
-    pub fn draw(&mut self, app: &App, list: &List, down: Option<&str>) {
+    pub fn draw(&mut self, app: &App, list: &OnMachine, down: Option<&str>) {
         let (width, height) = app.size();
         let inside = usize::from(width).saturating_sub(2);
         let theme = self.theme;
@@ -320,7 +320,7 @@ impl Search {
 
     /// The two lines of the row of `choice`: where its thread stands and its title, and under them the message that
     /// matched, or why it matched, or else its project and its branch.
-    fn choice_lines(&self, app: &App, list: &List, choice: &Choice, chosen: bool) -> Vec<View> {
+    fn choice_lines(&self, app: &App, list: &OnMachine, choice: &Choice, chosen: bool) -> Vec<View> {
         let theme = &self.theme;
         let inside = usize::from(app.size().0).saturating_sub(2);
         let Some(summary) = list.summary(choice.thread()) else { return Vec::new() };

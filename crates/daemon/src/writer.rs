@@ -11,10 +11,12 @@ mod codex;
 pub use claude::claude;
 pub use codex::codex;
 
+use crate::accounts::Launching;
 use crate::agent::ListFuture;
 use crate::attachments::Attached;
 use nullcode_protocol::{Options, Writer as Chosen};
 use serde_json::{Value, json};
+use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -54,6 +56,8 @@ pub type Write = Arc<dyn Fn(Writing) -> WriteFuture + Send + Sync>;
 #[derive(Clone)]
 pub(crate) struct Writer {
     chosen: Chosen,
+    /// The provider's name, as T3 Code names it in what it says of the writing.
+    provider: String,
     write: Option<Write>,
     models: Arc<dyn Fn() -> ListFuture + Send + Sync>,
 }
@@ -104,10 +108,15 @@ impl Asked {
 }
 
 impl Writer {
-    /// The provider of `chosen`, which writes by `write`, or cannot write if it is `None`, and lists its models by
-    /// `models`.
-    pub(crate) fn new(chosen: Chosen, write: Option<Write>, models: Arc<dyn Fn() -> ListFuture + Send + Sync>) -> Self {
-        Self { chosen, write, models }
+    /// The provider of `chosen`, named `provider`, which writes by `write`, or cannot write if it is `None`, and lists
+    /// its models by `models`.
+    pub(crate) fn new(
+        chosen: Chosen,
+        provider: String,
+        write: Option<Write>,
+        models: Arc<dyn Fn() -> ListFuture + Send + Sync>,
+    ) -> Self {
+        Self { chosen, provider, write, models }
     }
 
     /// Whether this daemon can have the provider write at all.
@@ -137,19 +146,21 @@ impl Writer {
         let written = write(writing).await?;
         match asked.fits(&written) {
             true => Ok(written),
-            false => Err(format!("{} returned invalid structured output.", provider(&self.chosen.agent))),
+            false => Err(format!("{} returned invalid structured output.", self.provider)),
         }
     }
 }
 
-/// The provider of the agent `agent`, as T3 Code names it in what it says of the writing.
-fn provider(agent: &str) -> &str {
-    match agent {
-        "claude" => "Claude",
-        "codex" => "Codex",
-        "antigravity" => "Antigravity",
-        other => other,
-    }
+/// The variables of the account `launching` starts, each with its value as its program is given it, which a
+/// provider's program writes under, as T3 Code runs an instance's text generation in the instance's environment.
+pub(crate) fn variables(launching: &Launching) -> Vec<(String, OsString)> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    launching.now().variables(home.as_deref()).collect()
+}
+
+/// `variables` as a program is handed them besides the daemon's environment.
+pub(crate) fn given(variables: &[(String, OsString)]) -> Vec<(&str, &OsStr)> {
+    variables.iter().map(|(name, value)| (name.as_str(), value.as_os_str())).collect()
 }
 
 /// `value`, cut to `most` characters, saying so where it was, as T3 Code cuts each part of what it asks.
@@ -227,7 +238,8 @@ mod tests {
         let chosen = Chosen { agent: "claude".to_owned(), model: None, options: Options::new() };
         let unlisted =
             Arc::new(|| -> ListFuture { Box::pin(async { ModelList::Unavailable { reason: String::new() } }) });
-        let writer = Writer::new(chosen, Some(claude_writer(&git)), unlisted);
+        let writer =
+            Writer::new(chosen, "Claude".to_owned(), Some(claude_writer(&git, Launching::default())), unlisted);
 
         let asked = Asked::texts("Write it.".to_owned(), &[("subject", Kind::Text), ("body", Kind::Text)]);
         let written = writer.write(&bin, &asked).await.unwrap();

@@ -67,7 +67,7 @@ impl Antigravity {
 
     /// What Antigravity wrote, in a session opened in `folder`, in answer to what `writing` asks.
     async fn converse(&self, folder: &Path, writing: &Writing) -> Result<String, String> {
-        let adapter = (self.launch)(None, folder.to_owned(), None)
+        let adapter = (self.launch)(None, folder.to_owned(), None, self.launching.now())
             .await
             .map_err(|error| format!("Antigravity would not start: {error}"))?;
         let mut helper = Helper { adapter, calls: Calls::default() };

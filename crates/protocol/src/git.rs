@@ -1,8 +1,9 @@
+use crate::PullRequestState;
 use serde::{Deserialize, Serialize};
 
 /// Where the folder of a thread stands in Git, as its Git actions need it: what a commit would hold, and how its
 /// branch stands against its upstream and against the repository's default branch, read from what the repository
-/// holds now, without asking any remote.
+/// holds now, without asking any remote; and how the branch's pull request stands, as GitHub has it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitStatus {
     /// The branch the folder is on, or `None` off every branch.
@@ -21,6 +22,8 @@ pub struct GitStatus {
     pub primary_remote: bool,
     /// The files a commit of everything would hold, by their paths from the top of the repository.
     pub files: Vec<ChangedFile>,
+    /// How the branch's pull request stands, its open one or else its latest, where it has one and GitHub said.
+    pub pull_request: Option<PullRequestState>,
 }
 
 impl GitStatus {

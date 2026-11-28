@@ -4,6 +4,7 @@
 
 use super::{Printed, Target, graphql, graphql_tolerating, pr, rest};
 use crate::git::Git;
+use nullcode_protocol::{PullRequestSnapshot, PullRequestState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -26,7 +27,7 @@ pub(crate) enum Unlocated {
 }
 
 /// The pull request numbered `number`, of `repository` where one is given and else of the folder's, or, without a
-/// number, the one whose head is the folder's branch, `branch`: the open one, and else the latest.
+/// number, the one of the folder's branch, `branch`, as [`super::branch_pull_request`] finds it.
 pub(crate) async fn locate(
     git: &Git,
     folder: &Path,
@@ -47,13 +48,10 @@ pub(crate) async fn locate(
         return found(said["url"].as_str().unwrap_or_default());
     }
     let Some(branch) = branch else { return Err(Unlocated::BranchHasNone) };
-    let asked = ["list", "--head", branch, "--state", "all", "--limit", "20", "--json", "url,headRefName,state"];
-    let said: Value =
-        json_of(&pr(git, folder, &asked, None).await.map_err(Unlocated::Failed)?).map_err(Unlocated::Failed)?;
-    let listed: Vec<&Value> = said.as_array().into_iter().flatten().filter(|pr| pr["headRefName"] == branch).collect();
-    let chosen = listed.iter().find(|pr| pr["state"] == "OPEN").or(listed.first());
-    let Some(chosen) = chosen else { return Err(Unlocated::BranchHasNone) };
-    found(chosen["url"].as_str().unwrap_or_default())
+    match super::branch_pull_request(git, folder, branch).await.map_err(Unlocated::Failed)? {
+        Some(chosen) => found(&chosen.url),
+        None => Err(Unlocated::BranchHasNone),
+    }
 }
 
 fn json_of(text: &str) -> Result<Value, String> {
@@ -63,7 +61,7 @@ fn json_of(text: &str) -> Result<Value, String> {
 /// A pull request as a read of it finds it.
 pub(crate) struct Detail {
     pub(crate) title: String,
-    pub(crate) state: &'static str,
+    pub(crate) state: PullRequestState,
     pub(crate) is_draft: bool,
     pub(crate) author: Option<String>,
     pub(crate) head_branch: String,
@@ -263,12 +261,12 @@ pub(crate) async fn detail(git: &Git, folder: &Path, target: &Target) -> Result<
     })
 }
 
-/// A pull request's state, as T3 Code names one.
-fn state_of(state: &Value) -> &'static str {
+/// A pull request's state, as GitHub names it.
+pub(super) fn state_of(state: &Value) -> PullRequestState {
     match state.as_str() {
-        Some("MERGED") => "merged",
-        Some("CLOSED") => "closed",
-        _ => "open",
+        Some("MERGED") => PullRequestState::Merged,
+        Some("CLOSED") => PullRequestState::Closed,
+        _ => PullRequestState::Open,
     }
 }
 
@@ -416,7 +414,7 @@ pub(crate) struct Listed {
     pub(crate) author: Option<String>,
     pub(crate) head_branch: String,
     pub(crate) base_branch: String,
-    pub(crate) state: &'static str,
+    pub(crate) state: PullRequestState,
     pub(crate) is_draft: bool,
     pub(crate) review_decision: Option<&'static str>,
     pub(crate) checks_state: Option<&'static str>,
@@ -481,15 +479,23 @@ pub(crate) async fn list(git: &Git, folder: &Path, listing: &Listing<'_>) -> Res
         .collect())
 }
 
-/// The head of the pull request `target` names, and its state, as GitHub has them now.
-pub(crate) async fn head_and_state(
+/// The head of the pull request `target` names, and the pull request as its link keeps it, as GitHub has them now.
+pub(crate) async fn head_and_snapshot(
     git: &Git,
     folder: &Path,
     target: &Target,
-) -> Result<(Option<String>, &'static str), String> {
-    let asked = ["view", &target.url, "--json", "headRefOid,state"];
+) -> Result<(Option<String>, PullRequestSnapshot), String> {
+    let asked = ["view", &target.url, "--json", "headRefOid,state,title,headRefName,baseRefName,isDraft"];
     let said = json_of(&pr(git, folder, &asked, None).await?)?;
-    Ok((said["headRefOid"].as_str().map(str::to_owned), state_of(&said["state"])))
+    let text = |key: &str| said[key].as_str().unwrap_or_default().to_owned();
+    let snapshot = PullRequestSnapshot {
+        state: state_of(&said["state"]),
+        title: text("title"),
+        head_branch: text("headRefName"),
+        base_branch: text("baseRefName"),
+        is_draft: said["isDraft"] == true,
+    };
+    Ok((said["headRefOid"].as_str().map(str::to_owned), snapshot))
 }
 
 /// Whether `expected` names the commit `head`, as T3 Code takes it: the whole of its hash, or seven or more of its
@@ -505,7 +511,7 @@ pub(crate) fn is_head(head: &str, expected: &str) -> bool {
 /// The head of the pull request `target` names, as GitHub has it now, if `expected` names it, and else why not, for
 /// the agent: a write pinned to a head is refused once the head has moved from it.
 pub(crate) async fn pinned_head(git: &Git, folder: &Path, target: &Target, expected: &str) -> Result<String, String> {
-    let (head, _) = head_and_state(git, folder, target).await?;
+    let (head, _) = head_and_snapshot(git, folder, target).await?;
     match head {
         Some(head) if is_head(&head, expected) => Ok(head),
         head => Err(format!(
@@ -675,7 +681,7 @@ pub(crate) async fn logs(
             continue;
         };
         let path = format!("repos/{}/{}/actions/jobs/{job}/logs", target.owner, target.name);
-        match rest(git, folder, &target.host, "GET", &path, None, LOG_PRINTED).await {
+        match super::log(git, folder, &target.host, &path, LOG_PRINTED).await {
             Ok(Printed { text, cut }) => {
                 let (tail, cut_tail) = tail(&text, lines);
                 let detail = cut.then(|| "The log is too large; this is from its start.".to_owned());

@@ -6,7 +6,7 @@
 
 use crate::chooser::{Drawn, draw_choices};
 use crate::fit::{cut_end, fitted, one_line, shown_reason, wrapped};
-use nullcode_protocol::{Model, ModelList, OptionValue, Options, Writer};
+use nullcode_protocol::{Account, Model, ModelList, OptionValue, Options, Writer};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -42,36 +42,30 @@ pub struct WriterPage {
     writers: Vec<String>,
     /// The models each agent lists, by its name, once the daemon has said.
     models: HashMap<String, ModelList>,
+    /// The user's accounts with the providers, each the agent of its id.
+    accounts: Vec<Account>,
+    /// The name of the machine whose writer shows, where the interface links to more than one.
+    machine: Option<String>,
     cursor: Option<Choice>,
     /// The first of the writer's lines shown.
     top: usize,
     theme: Theme,
 }
 
-/// The provider of the agent `agent`, as T3 Code names it.
-fn provider(agent: &str) -> &str {
-    match agent {
-        "claude" => "Claude",
-        "codex" => "Codex",
-        "antigravity" => "Antigravity",
-        other => other,
-    }
-}
-
-/// Who writes once the provider of `agent` is chosen, as T3 Code has each write by default: Codex on its text
-/// generation model at low effort, Claude on Haiku, and Antigravity on the model its sessions run unless told.
-fn provider_default(agent: &str) -> Writer {
-    let model =
-        |id: &str, name: &str| Some(Model { id: id.to_owned(), name: name.to_owned(), description: String::new() });
-    match agent {
-        "codex" => Writer::default(),
-        "claude" => Writer {
-            agent: agent.to_owned(),
-            model: model("claude-haiku-5-5", "Claude Haiku 5.5"),
-            options: Options::new(),
-        },
-        _ => Writer { agent: agent.to_owned(), model: None, options: Options::new() },
-    }
+/// Who writes once the agent `agent`, an account with the provider named `provider`, is chosen, as T3 Code has each
+/// provider write by default: Codex on its text generation model at low effort, Claude on Haiku, and Antigravity on
+/// the model its sessions run unless told.
+fn provider_default(provider: &str, agent: &str) -> Writer {
+    let model = match provider {
+        "codex" => Writer::default().model,
+        "claude" => Some(Model {
+            id: "claude-haiku-5-5".to_owned(),
+            name: "Claude Haiku 5.5".to_owned(),
+            description: String::new(),
+        }),
+        _ => None,
+    };
+    Writer { agent: agent.to_owned(), model, options: Options::new() }
 }
 
 impl WriterPage {
@@ -85,7 +79,8 @@ impl WriterPage {
         let view = View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&keys);
         view.visible(false);
         let (writer, writers, models, cursor, top) = (None, Vec::new(), HashMap::new(), None, 0);
-        Self { view, title, rows, keys, writer, writers, models, cursor, top, theme }
+        let (accounts, machine) = (Vec::new(), None);
+        Self { view, title, rows, keys, writer, writers, models, accounts, machine, cursor, top, theme }
     }
 
     /// The agent that writes, once the daemon has said.
@@ -93,8 +88,19 @@ impl WriterPage {
         self.writer.as_ref().map(|writer| writer.agent.clone())
     }
 
-    /// Shows the writer, its cursor on the provider that writes.
-    pub fn show(&mut self, app: &App) {
+    /// Shows the writer of the machine named `machine` where the interface links to more than one, as its daemon
+    /// `told` of it, if it has, with `accounts`, the machine's, its cursor on the provider that writes.
+    pub fn show(
+        &mut self,
+        app: &App,
+        told: Option<(Writer, Vec<String>)>,
+        accounts: Vec<Account>,
+        machine: Option<String>,
+    ) {
+        let (writer, writers) = told.unzip();
+        (self.writer, self.writers, self.accounts, self.machine) =
+            (writer, writers.unwrap_or_default(), accounts, machine);
+        self.models.clear();
         (self.cursor, self.top) = (self.writer.as_ref().map(|writer| Choice::Agent(writer.agent.clone())), 0);
         self.view.visible(true);
         self.draw(app);
@@ -107,6 +113,20 @@ impl WriterPage {
     /// Takes it that `writer` writes, and that `writers` can.
     pub fn told(&mut self, writer: Writer, writers: Vec<String>) {
         (self.writer, self.writers) = (Some(writer), writers);
+    }
+
+    /// Takes `accounts` as the machine's accounts now.
+    pub fn accounts(&mut self, accounts: Vec<Account>) {
+        self.accounts = accounts;
+    }
+
+    /// The name of the agent `agent`: the account's it is, or else its own.
+    fn name<'a>(&'a self, agent: &'a str) -> &'a str {
+        self.account(agent).map_or(agent, |account| account.name.as_str())
+    }
+
+    fn account(&self, agent: &str) -> Option<&Account> {
+        self.accounts.iter().find(|account| account.id == agent)
     }
 
     /// Takes `models` as what the agent `agent` lists.
@@ -144,7 +164,9 @@ impl WriterPage {
         let mut writer = self.writer.clone()?;
         match choice {
             Choice::Agent(agent) if *agent == writer.agent => return None,
-            Choice::Agent(agent) => writer = provider_default(agent),
+            Choice::Agent(agent) => {
+                writer = provider_default(self.account(agent).map_or(agent, |account| &account.provider), agent);
+            }
             Choice::Model(model) if writer.model.as_ref().is_some_and(|chosen| chosen.id == model.id) => return None,
             Choice::Model(model) => (writer.model, writer.options) = (Some(model.clone()), Options::new()),
             Choice::Value(option, value) => {
@@ -181,7 +203,11 @@ impl WriterPage {
     pub fn draw(&mut self, app: &App) {
         let (width, height) = app.size();
         let inside = usize::from(width).saturating_sub(2);
-        self.title.set_text(cut_end(app, "Text generation model", inside));
+        let title = self
+            .machine
+            .as_ref()
+            .map_or_else(|| "Text generation model".to_owned(), |on| format!("Text generation model on {on}"));
+        self.title.set_text(cut_end(app, &title, inside));
         self.keys.set_text(fitted(app, KEYS, usize::from(width)));
         let Some(writer) = &self.writer else {
             self.rows.clear();
@@ -198,7 +224,8 @@ impl WriterPage {
         let mut lines = vec![Drawn::Heading("Provider".to_owned())];
         for agent in &self.writers {
             let chosen = *agent == writer.agent;
-            lines.push(choice(Choice::Agent(agent.clone()), provider(agent).to_owned(), String::new(), chosen));
+            let name = one_line(app, self.name(agent));
+            lines.push(choice(Choice::Agent(agent.clone()), name, String::new(), chosen));
         }
         lines.push(Drawn::Heading("Model".to_owned()));
         let said = match self.models.get(&writer.agent) {
@@ -258,7 +285,7 @@ mod tests {
             ClientMessage::SetWriter { writer } => Some(writer.clone()),
             _ => None,
         });
-        assert_eq!(chosen, Some(provider_default("claude")));
+        assert_eq!(chosen, Some(provider_default("claude", "claude")));
         assert!(sent.iter().any(|sent| matches!(sent, ClientMessage::Models { agent } if agent == "claude")));
     }
 }

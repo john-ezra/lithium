@@ -3,7 +3,7 @@
 //! daemon holds one copy for each agent, which every thread of that agent shows. It holds them in memory alone, and
 //! asks the provider for none: after the daemon restarts they are not yet known until a turn hears of them again.
 
-use crate::thread::Record;
+use crate::thread::{ListChange, Listing, Record};
 use nullcode_protocol::{Heard, Limit, Limits};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,6 +14,8 @@ pub(crate) struct Account(Arc<Mutex<Held>>);
 
 struct Held {
     limits: Limits,
+    /// Where each change to them is told, for the list of accounts.
+    list: Option<Listing>,
     /// Every thread that shows them, each by the key its [`Following`] holds.
     threads: Vec<(u64, Arc<Record>)>,
     next: u64,
@@ -36,7 +38,19 @@ impl Account {
     /// or else of one with no source for them.
     pub(crate) fn new(told: bool) -> Self {
         let limits = if told { Limits::NotYetKnown } else { Limits::NoSource };
-        Self(Arc::new(Mutex::new(Held { limits, threads: Vec::new(), next: 0 })))
+        Self(Arc::new(Mutex::new(Held { limits, list: None, threads: Vec::new(), next: 0 })))
+    }
+
+    /// The account as [`Self::new`] makes it, each change to whose limits is also told to `list`.
+    pub(crate) fn telling(told: bool, list: Listing) -> Self {
+        let account = Self::new(told);
+        account.lock().list = Some(list);
+        account
+    }
+
+    /// Its limits, as they stand now.
+    pub(crate) fn limits(&self) -> Limits {
+        self.lock().limits.clone()
     }
 
     /// Has the thread `record` show the account's limits, as they stand now and as they change, until what this
@@ -81,6 +95,10 @@ impl Account {
         held.limits = Limits::Heard { windows: known };
         for (_, record) in &held.threads {
             record.show_limits(&held.limits);
+        }
+        if let Some(list) = &held.list {
+            // Fails only where no one follows the list.
+            let _ = list.send(ListChange::Accounts);
         }
     }
 

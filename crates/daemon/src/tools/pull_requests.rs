@@ -810,9 +810,12 @@ fn merge(caller: Caller, given: Map<String, Value>) -> Calling {
         let git = caller.daemon.git();
         let head = pulls::pinned_head(git, &folder, &target, &asked.expected_head_sha).await.map_err(failed)?;
         pulls::merge(git, &folder, &target, &head, method, asked.auto).await.map_err(failed)?;
-        let (_, state) = pulls::head_and_state(git, &folder, &target).await.map_err(failed)?;
+        let (_, snapshot) = pulls::head_and_snapshot(git, &folder, &target).await.map_err(failed)?;
         let mut said = identity(&target);
-        said["state"] = json!(state);
+        said["state"] = json!(snapshot.state);
+        for thread in caller.daemon.threads() {
+            thread.pull_request_read(&target.host, &target.repository(), target.number, &snapshot);
+        }
         Ok(said)
     })
 }
@@ -874,7 +877,7 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use crate::terminal::Terminals;
     use crate::test_agent::TestAgent;
-    use nullcode_protocol::{LinkSource, PullRequestLink, SendId};
+    use nullcode_protocol::{LinkSource, PullRequestLink, PullRequestSnapshot, PullRequestState, SendId};
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
@@ -894,7 +897,7 @@ case "$1 $2" in
   'repo view') echo main;;
   'pr create') touch "$0.created"; echo https://github.com/Owner/Repo/pull/7;;
   'pr view') if [ -e "$0.merged" ]; then state=MERGED; else state=OPEN; fi
-    echo "{\"headRefOid\":\"abcdef1234567890abcdef1234567890abcdef12\",\"state\":\"$state\"}";;
+    echo "{\"headRefOid\":\"abcdef1234567890abcdef1234567890abcdef12\",\"state\":\"$state\",\"title\":\"Add the greeting\",\"headRefName\":\"work\",\"baseRefName\":\"main\",\"isDraft\":false}";;
   'pr merge') touch "$0.merged";;
   *) exit 1;;
 esac
@@ -940,7 +943,8 @@ esac
     }
 
     /// An agent's pull request of its thread's branch publishes the branch under its own name, is opened with what
-    /// the agent wrote, into the repository's default branch, and is linked to the thread, which keeps the link.
+    /// the agent wrote, into the repository's default branch, and is linked to the thread, which keeps the link,
+    /// reading as GitHub has the pull request.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_agents_pull_request_is_opened_of_its_branch_and_linked_to_its_thread() {
         let directory = TestDirectory::new();
@@ -965,19 +969,31 @@ esac
             number: 7,
             url: URL.to_owned(),
             source: LinkSource::Created,
-            snapshot: None,
+            snapshot: Some(snapshot(PullRequestState::Open)),
             watch: None,
         };
         let (snapshot, _) = thread.subscribe().unwrap();
         assert_eq!(snapshot.pull_requests, [link]);
     }
 
+    /// The pull request [`GH`] tells of, as a link keeps it, in `state`.
+    fn snapshot(state: PullRequestState) -> PullRequestSnapshot {
+        PullRequestSnapshot {
+            state,
+            title: "Add the greeting".to_owned(),
+            head_branch: "work".to_owned(),
+            base_branch: "main".to_owned(),
+            is_draft: false,
+        }
+    }
+
     /// A merge is pinned to the head the agent read: one named by a head GitHub no longer has asks GitHub to merge
-    /// nothing, and one named by the head, as its first seven digits, merges only that commit.
+    /// nothing, and one named by the head, as its first seven digits, merges only that commit, after which the
+    /// thread's link reads merged.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_merge_is_refused_once_the_head_has_moved_and_pinned_to_the_head_otherwise() {
         let directory = TestDirectory::new();
-        let (caller, _thread, _remote, bin) = served(&directory).await;
+        let (caller, thread, _remote, bin) = served(&directory).await;
         call(&CREATE, &caller, json!({"title": "Add the greeting", "body": ""}))
             .await
             .map_err(|failure| failure.message)
@@ -995,5 +1011,7 @@ esac
             asked(&bin).lines().filter(|line| line.starts_with("pr merge")).map(str::to_owned).collect();
         assert_eq!(merges, [format!("pr merge {URL} --squash --match-head-commit {HEAD}")]);
         assert_eq!(merged.map_err(|failure| failure.message).unwrap()["state"], "merged");
+        let (shown, _) = thread.subscribe().unwrap();
+        assert_eq!(shown.pull_requests[0].snapshot, Some(snapshot(PullRequestState::Merged)));
     }
 }

@@ -10,6 +10,7 @@ mod rpc;
 mod translate;
 mod write;
 
+use crate::accounts::{Launching, Setup};
 use crate::agent::{
     Agent, Commander, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
 };
@@ -18,8 +19,8 @@ use crate::child::{ANSWER_WITHIN, Adapter, Awaited};
 use crate::tools::{Bridge, Issued, Server};
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
-    CancelNotification, EnvVariable, ErrorCode, InitializeRequest, LoadSessionRequest, McpServer, McpServerStdio,
-    NewSessionRequest, PromptRequest, RequestId, RequestPermissionOutcome, RequestPermissionResponse,
+    AuthenticateRequest, CancelNotification, EnvVariable, ErrorCode, InitializeRequest, LoadSessionRequest, McpServer,
+    McpServerStdio, NewSessionRequest, PromptRequest, RequestId, RequestPermissionOutcome, RequestPermissionResponse,
     ResumeSessionRequest, SelectedPermissionOutcome, SetSessionConfigOptionRequest, SetSessionModeRequest,
 };
 use nullcode_protocol::{Answer, CommandList, ItemId, Model, ModelList, Selection, Takes, ThreadId};
@@ -28,6 +29,7 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -36,8 +38,9 @@ use tokio::sync::broadcast;
 use translate::{Configurable, Key, Levels, Step, Translator};
 
 /// Starts an `agy acp`, or a stand-in for one, for a thread, or for none, as to write, in the folder given, holding
-/// what it is handed for as long as it runs.
-type Launch = dyn Fn(Option<ThreadId>, PathBuf, Option<Issued>) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
+/// what it is handed for as long as it runs, started as the account's setup says.
+type Launch =
+    dyn Fn(Option<ThreadId>, PathBuf, Option<Issued>, Setup) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
     + Send
     + Sync;
 
@@ -54,6 +57,8 @@ pub struct Antigravity {
     /// The thinking each model offered when a session ran on it.
     levels: Levels,
     offered: Arc<Mutex<Offered>>,
+    /// How the account's `agy` is started.
+    launching: Launching,
 }
 
 /// The commands Antigravity's sessions offer, as each last said: by the folder of the session's thread, and those
@@ -71,6 +76,58 @@ impl Default for Offered {
         let (changed, _) = broadcast::channel(16);
         Self { by_folder: HashMap::new(), last: Vec::new(), changed }
     }
+}
+
+/// The sign-in method of an account that signs in with an API key, as Antigravity names it.
+const API_KEY: &str = "gemini-api-key";
+
+/// The folder, in an account's own, that `agy` keeps its settings for the protocol in, as T3 Code names it.
+const APP_DATA: &str = "antigravity-acp";
+
+/// The variables of the daemon's environment that would sign `agy` in otherwise than as the account says, or point it
+/// at another folder, which T3 Code takes out of the environment of an `agy` it starts in a profile of its own.
+const NOT_THE_ACCOUNTS: &[&str] = &[
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "GOOGLE_CLOUD_QUOTA_PROJECT",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GCLOUD_PROJECT",
+    "CLOUDSDK_CORE_PROJECT",
+    "AGY_ACP_CCPA_PROJECT",
+    "AGY_ACP_ENABLE_OAUTH",
+    "GEMINI_HOME",
+    "AGY_ACP_FORCE_FILE_STORAGE",
+    "AGY_CLI_DISABLE_AUTO_UPDATE",
+];
+
+/// Has `command` start `agy` as the account's `setup` says: in the daemon's environment under the account's
+/// variables, or, for an account that signs in with an API key, as T3 Code starts it for that sign-in, in the
+/// account's own folder in the state directory, told to sign in with the key, which it is handed in its environment
+/// alone, so that the sign-in `agy` keeps in the user's own folder is neither read nor changed.
+fn set_up(command: &mut Command, setup: &Setup) -> io::Result<()> {
+    let mut environment = setup.environment(std::env::vars_os());
+    if let Some(key) = &setup.key {
+        let settings = setup.profile.join(APP_DATA);
+        for folder in [&setup.profile, &settings] {
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder)?;
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let method = format!("{{\"auth\":{{\"type\":\"{API_KEY}\"}}}}\n");
+        crate::store::replace(&settings.join("settings.json"), method.as_bytes())?;
+        environment.retain(|(name, _)| !NOT_THE_ACCOUNTS.iter().any(|taken| name == taken));
+        environment.extend([
+            ("GEMINI_API_KEY".into(), key.into()),
+            ("GEMINI_HOME".into(), setup.profile.clone().into_os_string()),
+            ("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into()),
+            ("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into()),
+        ]);
+        command.arg("--gemini-dir").arg(&setup.profile).args(["--app-data-dir", APP_DATA]);
+    }
+    command.env_clear().envs(environment);
+    Ok(())
 }
 
 /// Why no models are listed for Antigravity before any session of it has opened.
@@ -93,7 +150,7 @@ impl Antigravity {
     /// `agy acp` does.
     pub fn new(launch: impl Fn(&Path) -> io::Result<Adapter> + Send + Sync + 'static) -> Self {
         // What `launch` makes has no process of its own to hold a token for, so any it is handed is dead at once.
-        let launch = move |_, folder: PathBuf, _| -> Pin<Box<dyn Future<Output = _> + Send>> {
+        let launch = move |_, folder: PathBuf, _, _| -> Pin<Box<dyn Future<Output = _> + Send>> {
             let adapter = launch(&folder);
             Box::pin(async { adapter })
         };
@@ -104,19 +161,23 @@ impl Antigravity {
             models: Arc::default(),
             levels: Levels::default(),
             offered: Arc::default(),
+            launching: Launching::default(),
         }
     }
 
     /// Reaches Antigravity through processes started from the command `command` makes, each in the thread's folder
-    /// and in the daemon's whole environment, as `agy` run there by the user would be.
+    /// and in the daemon's whole environment, as `agy` run there by the user would be, under the account's variables;
+    /// or, for an account that signs in with an API key, as [`set_up`] says.
     pub fn spawning(command: impl Fn() -> Command + Send + Sync + 'static) -> Self {
         let groups = Groups::default();
         let launch = {
             let groups = groups.clone();
-            move |thread, folder: PathBuf, issued| -> Pin<Box<dyn Future<Output = _> + Send>> {
+            move |thread, folder: PathBuf, issued, setup: Setup| -> Pin<Box<dyn Future<Output = _> + Send>> {
                 let (mut command, groups) = (command(), groups.clone());
                 command.current_dir(&folder);
+                let set = set_up(&mut command, &setup);
                 Box::pin(async move {
+                    set?;
                     Adapter::spawn(&mut command, "Antigravity's agy", thread, &groups, issued)
                         .await
                         .map_err(|error| unstarted(error, &command, &folder))
@@ -124,7 +185,15 @@ impl Antigravity {
             }
         };
         let (models, levels, offered) = (Arc::default(), Levels::default(), Arc::default());
-        Self { launch: Arc::new(launch), groups, bridge: None, models, levels, offered }
+        Self {
+            launch: Arc::new(launch),
+            groups,
+            bridge: None,
+            models,
+            levels,
+            offered,
+            launching: Launching::default(),
+        }
     }
 
     /// Offers Antigravity the daemon's tools, through `bridge`, which each session an `agy` opens, resumes, or loads
@@ -133,6 +202,13 @@ impl Antigravity {
     /// of its own.
     pub fn offering(self, bridge: Bridge) -> Self {
         Self { bridge: Some(bridge), ..self }
+    }
+
+    /// This Antigravity, for an account whose `agy` is started as `launching` says at the time, which offers the
+    /// models and commands its own sessions do.
+    pub fn on(&self, launching: Launching) -> Self {
+        let (models, levels, offered) = (Arc::default(), Levels::default(), Arc::default());
+        Self { launching, models, levels, offered, ..self.clone() }
     }
 
     /// How Antigravity lists the models it offers: as the last session opened offered them, each with the thinking
@@ -504,7 +580,9 @@ impl AntigravityAgent {
         let issued = self.antigravity.bridge.as_ref().map(|bridge| bridge.issue(turn.thread())).transpose();
         let (tools, issued) = issued.map_err(would_not_start)?.unzip();
         let servers: Vec<McpServer> = tools.iter().map(mcp_server).collect();
-        let adapter = (self.antigravity.launch)(Some(turn.thread()), self.folder.clone(), issued)
+        let setup = self.antigravity.launching.now();
+        let keyed = setup.key.is_some();
+        let adapter = (self.antigravity.launch)(Some(turn.thread()), self.folder.clone(), issued, setup)
             .await
             .map_err(would_not_start)?;
         let mut connection = Connection {
@@ -534,6 +612,13 @@ impl AntigravityAgent {
         };
         connection.prompts = agreed.prompts;
         connection.steers = agreed.steers;
+        if keyed {
+            let signing_in = connection.call("authenticate", AuthenticateRequest::new(API_KEY), turn).await;
+            if let Err(unanswered) = signing_in {
+                let failed = "could not authenticate with the configured credentials";
+                return Err(Self::unanswered(&mut connection, unanswered, failed).await);
+            }
+        }
         let Some(session) = self.session.clone() else {
             let params = NewSessionRequest::new(self.folder.clone()).mcp_servers(servers);
             let opened = match connection.call("session/new", params, turn).await {

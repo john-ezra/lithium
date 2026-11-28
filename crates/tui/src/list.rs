@@ -21,6 +21,7 @@ use crate::fit::{
     columns, cut_end, cut_start, fitted, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
 };
 use crate::limits::duration;
+use crate::machine::{At, Machine, Machines, ProjectAt, ThreadAt};
 use nullcode_protocol::{
     Head, Organize, Project, ProjectId, Removable, Retitled, SendId, ThreadId, ThreadState, ThreadSummary, Uncommitted,
 };
@@ -29,16 +30,18 @@ use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
 use std::cell::Cell;
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
 /// What the user chose in the list.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Chosen {
-    Open(ThreadId),
-    /// A new thread in `folder`, the project's of the row chosen, carrying `agent`, the page's behind the list, if it has
-    /// one yet.
+    Open(ThreadAt),
+    /// A new thread on `machine` in `folder`, the project's of the row chosen, carrying `agent`, the page's behind the
+    /// list, if it has one yet.
     New {
+        machine: Machine,
         agent: Option<String>,
         folder: String,
     },
@@ -46,30 +49,34 @@ pub enum Chosen {
     Back,
     /// The thread whose deletion is to be confirmed, which asks the daemon first what deleting it could remove of its
     /// worktree.
-    Ask(ThreadId),
+    Ask(ThreadAt),
     /// The thread to delete, as the user has confirmed, with its worktree if `remove_worktree`.
     Delete {
-        thread: ThreadId,
+        thread: ThreadAt,
         remove_worktree: bool,
     },
-    /// The folder to add as a project, as the user typed it, with a path from the project shown made absolute.
-    Add(String),
+    /// The folder to add as a project of `machine`, as the user typed it, with a path from the project shown made
+    /// absolute.
+    Add {
+        machine: Machine,
+        folder: String,
+    },
     /// The project to rename, and its new name, as typed.
     Rename {
-        project: ProjectId,
+        project: ProjectAt,
         title: String,
     },
     /// The project to remove, with its threads, as the user has confirmed.
-    Remove(ProjectId),
+    Remove(ProjectAt),
     /// The project whose defaults for new threads to show, to set them.
-    Defaults(ProjectId),
+    Defaults(ProjectAt),
     /// The thread to mark unread.
-    MarkUnread(ThreadId),
+    MarkUnread(ThreadAt),
     /// The next way of telling the user that a thread wants them.
     Notify,
     /// The thread to rename, pin, settle, or archive, or undo one of those for, as `change` says.
     Organize {
-        thread: ThreadId,
+        thread: ThreadAt,
         change: Organize,
     },
     /// The daemon's scheduled tasks.
@@ -77,22 +84,32 @@ pub enum Chosen {
     /// The writer, to choose who writes the text Null Code has written for the user.
     Writer,
     /// The thread to have titled again by the user's provider.
-    Retitle(ThreadId),
+    Retitle(ThreadAt),
 }
 
 /// A row the cursor may be on: a project's, or a thread's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Spot {
-    Project(ProjectId),
-    Thread(ThreadId),
+    Project(ProjectAt),
+    Thread(ThreadAt),
     /// The row of a project's settled threads.
-    Settled(ProjectId),
+    Settled(ProjectAt),
+}
+
+impl Spot {
+    /// The machine whose row it is.
+    fn machine(&self) -> Machine {
+        match self {
+            Spot::Project(at) | Spot::Settled(at) => at.machine,
+            Spot::Thread(at) => at.machine,
+        }
+    }
 }
 
 /// What the list asks the user to type, in the row under its question.
 enum Asking {
-    /// The path of a folder to add as a project.
-    Folder,
+    /// The path of a folder to add as a project of the machine.
+    Folder(Machine),
     /// A new name for the project or the thread.
     Name(Spot),
 }
@@ -108,9 +125,9 @@ pub struct List {
     /// The deletion the user is asked to confirm, if one is.
     confirming: Option<Confirmation>,
     /// The threads whose deletion the daemon has yet to answer.
-    deleting: HashMap<ThreadId, Deletion>,
+    deleting: HashMap<ThreadAt, Deletion>,
     /// The projects whose removal the daemon has yet to answer, each with its title as it was confirmed.
-    removing: HashMap<ProjectId, String>,
+    removing: HashMap<ProjectAt, String>,
     /// What the user is asked to type, if anything, which `input` takes while it shows, in `typing`, after `prompt`.
     asking: Option<Asking>,
     typing: View,
@@ -118,11 +135,12 @@ pub struct List {
     input: Input,
     notice: Text,
     keys: Text,
-    projects: HashMap<ProjectId, Project>,
-    threads: HashMap<ThreadId, ThreadSummary>,
-    /// Whether the daemon has listed its threads on the connection the link is on. A number held from an earlier
-    /// connection may name another conversation on a daemon that came back on other state, so none is deleted by it.
-    listed: bool,
+    projects: HashMap<ProjectAt, Project>,
+    threads: HashMap<ThreadAt, ThreadSummary>,
+    /// The machines whose daemons have listed their threads on the connection the link to each is on. A number held
+    /// from an earlier connection may name another conversation on a daemon that came back on other state, so none
+    /// is deleted by it.
+    listed: HashSet<Machine>,
     /// The row chosen: a thread, which enter opens, or a project.
     cursor: Option<Spot>,
     /// Whether a page shows behind the list, for escape to go back to.
@@ -130,14 +148,15 @@ pub struct List {
     /// Whether the list shows the archived threads, in place of the others.
     archive: bool,
     /// The projects whose settled threads show, as their row was opened to show them.
-    open_settled: HashSet<ProjectId>,
+    open_settled: HashSet<ProjectAt>,
     /// The time by the machine's clock, in seconds since the Unix epoch, for how long ago a thread was archived.
     now: Box<dyn Fn() -> u64>,
     /// The first of the list's rows shown.
     top: usize,
     home: Option<String>,
-    /// The other machine the daemon runs on, if it runs on one.
-    machine: Option<String>,
+    machines: Machines,
+    /// The word for the link to each machine's daemon that is down, while it is.
+    down: HashMap<Machine, &'static str>,
     /// The key that chooses how the user is told that a thread wants them, which names how now.
     notifying: &'static str,
     theme: Theme,
@@ -172,8 +191,8 @@ struct Confirmation {
 /// What a confirmation deletes: a thread, or a project, with its threads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
-    Thread(ThreadId),
-    Project(ProjectId),
+    Thread(ThreadAt),
+    Project(ProjectAt),
 }
 
 /// What a confirmation offers to delete besides the thread.
@@ -227,11 +246,11 @@ const ADD_FROM: &str = "~/";
 
 /// A row of the list: a project, above its threads, a thread, or the row of a project's settled threads.
 enum Row<'a> {
-    Project(&'a Project),
-    Thread(&'a ThreadSummary),
+    Project(Machine, &'a Project),
+    Thread(Machine, &'a ThreadSummary),
     /// The project's settled threads, `count` of them, which show under it while it is `open`.
     Settled {
-        project: ProjectId,
+        project: ProjectAt,
         count: usize,
         open: bool,
     },
@@ -240,8 +259,8 @@ enum Row<'a> {
 impl Row<'_> {
     fn spot(&self) -> Spot {
         match self {
-            Row::Project(project) => Spot::Project(project.id),
-            Row::Thread(thread) => Spot::Thread(thread.id),
+            Row::Project(machine, project) => Spot::Project(At::new(*machine, project.id)),
+            Row::Thread(machine, thread) => Spot::Thread(At::new(*machine, thread.id)),
             Row::Settled { project, .. } => Spot::Settled(*project),
         }
     }
@@ -288,12 +307,51 @@ const RENAME_KEYS: &[&str] = &["enter rename", "esc cancel"];
 /// What the list of archived threads says while it has none, as T3 Code's archive does.
 const NO_ARCHIVED: [&str; 2] = ["No archived threads", "Archived threads will appear here."];
 
+/// What a [`List`] holds of one machine's, by its daemon's numbers.
+#[derive(Clone, Copy)]
+pub struct OnMachine<'a> {
+    list: &'a List,
+    machine: Machine,
+}
+
+impl<'a> OnMachine<'a> {
+    /// The summary of the thread `id`, row or not, as the daemon last told it.
+    pub fn summary(&self, id: ThreadId) -> Option<&'a ThreadSummary> {
+        self.list.summary(At::new(self.machine, id))
+    }
+
+    /// The project `id`, as the daemon last told it.
+    pub fn project(&self, id: ProjectId) -> Option<&'a Project> {
+        self.list.projects.get(&At::new(self.machine, id))
+    }
+
+    /// Every project, in the order the list shows them.
+    pub fn projects(&self) -> Vec<Project> {
+        let machine = self.machine;
+        let own = self.list.projects.iter().filter(move |(at, _)| at.machine == machine).map(|(_, project)| project);
+        projects_in_order(own).into_iter().cloned().collect()
+    }
+
+    /// The word for `thread`'s state, as its row shows it, and its color.
+    pub fn row_word(&self, thread: &ThreadSummary) -> (&'static str, Color) {
+        self.list.row_word(self.machine, thread)
+    }
+
+    /// The summary of each thread that shows in a row of its own and is not archived, as the daemon last told it, in
+    /// no order.
+    pub fn listed(&self) -> impl Iterator<Item = &'a ThreadSummary> + use<'a> {
+        let machine = self.machine;
+        self.list.row_threads().filter(move |(at, ..)| at.machine == machine).map(|(_, thread, _)| thread)
+    }
+}
+
 /// Where the page the list shows over is: its folder, its agent, if it has one yet, and its project, once known, for a
 /// new thread and a relative path to start from.
 pub struct Here<'a> {
+    pub machine: Machine,
     pub folder: &'a str,
     pub agent: Option<&'a str>,
-    pub project: Option<ProjectId>,
+    pub project: Option<ProjectAt>,
 }
 
 /// The word for `state`, as the list and a thread's bar both show it, and its color.
@@ -322,10 +380,10 @@ pub fn branch_shown(app: &App, head: Option<&Head>, worktree: bool) -> String {
 }
 
 impl List {
-    /// An empty list, hidden, which shows folders in `home`, the home directory, from a `~`, and names the `machine` the
-    /// daemon runs on, if it is another than this one.
+    /// An empty list, hidden, which shows folders in `home`, the home directory, from a `~`, and the projects and
+    /// threads of each of `machines`, naming the machine of each where there are several.
     /// `now` is the time by the machine's clock, in seconds since the Unix epoch.
-    pub fn new(app: &App, home: Option<String>, machine: Option<String>, now: impl Fn() -> u64 + 'static) -> Self {
+    pub fn new(app: &App, home: Option<String>, machines: Machines, now: impl Fn() -> u64 + 'static) -> Self {
         let theme = app.theme();
         // Each line of the list is one row, cut to fit rather than wrapped, so that it takes the one row counted for
         // it, and the row chosen is always one drawn.
@@ -364,7 +422,7 @@ impl List {
             keys,
             projects: HashMap::new(),
             threads: HashMap::new(),
-            listed: false,
+            listed: HashSet::new(),
             cursor: None,
             behind: false,
             archive: false,
@@ -372,19 +430,28 @@ impl List {
             now: Box::new(now),
             top: 0,
             home,
-            machine,
+            machines,
+            down: HashMap::new(),
             notifying: NOTIFY,
             theme,
         }
     }
 
-    /// Replaces every project with `projects` and every summary with `threads`, as the daemon lists them on the
-    /// connection the link is on, choosing as [`Self::show`] does, for `shown`, where the list shows with no row
-    /// chosen. A confirmation asked of the list as it stood before ends unconfirmed.
-    pub fn replace(&mut self, projects: Vec<Project>, threads: Vec<ThreadSummary>, shown: Option<ThreadId>) {
-        self.projects = projects.into_iter().map(|project| (project.id, project)).collect();
-        self.threads = threads.into_iter().map(|thread| (thread.id, thread)).collect();
-        self.listed = true;
+    /// Replaces every project of `machine` with `projects` and every summary of its with `threads`, as its daemon
+    /// lists them on the connection the link to it is on, choosing as [`Self::show`] does, for `shown`, where the list
+    /// shows with no row chosen. A confirmation asked of the list as it stood before ends unconfirmed.
+    pub fn replace(
+        &mut self,
+        machine: Machine,
+        projects: Vec<Project>,
+        threads: Vec<ThreadSummary>,
+        shown: Option<ThreadAt>,
+    ) {
+        self.projects.retain(|at, _| at.machine != machine);
+        self.threads.retain(|at, _| at.machine != machine);
+        self.projects.extend(projects.into_iter().map(|project| (At::new(machine, project.id), project)));
+        self.threads.extend(threads.into_iter().map(|thread| (At::new(machine, thread.id), thread)));
+        self.listed.insert(machine);
         if !self.order().iter().any(|row| Some(*row) == self.cursor) {
             self.cursor = None;
             if self.view.is_visible() {
@@ -397,31 +464,42 @@ impl List {
         }
     }
 
-    /// Takes it that the connection the threads were listed on has ended, so that until the next lists them their
-    /// numbers may name other conversations, and no deletion or removal sent on it will be answered: the list says
-    /// so, and the next list shows whether each was carried out.
-    pub fn unlist(&mut self) {
-        self.listed = false;
-        if !self.deleting.is_empty() {
-            self.deleting.clear();
+    /// Takes it that the connection the threads of `machine` were listed on has ended, so that until the next lists
+    /// them their numbers may name other conversations, and no deletion or removal sent on it will be answered: the
+    /// list says so, and the next list shows whether each was carried out. Its rows stay as they were last listed, as
+    /// T3 Code keeps an unreachable environment's.
+    pub fn unlist(&mut self, machine: Machine) {
+        self.listed.remove(&machine);
+        let before = self.deleting.len();
+        self.deleting.retain(|at, _| at.machine != machine);
+        if self.deleting.len() < before {
             self.tell(DELETE_DROPPED.to_owned());
         }
-        if !self.removing.is_empty() {
-            self.removing.clear();
+        let before = self.removing.len();
+        self.removing.retain(|at, _| at.machine != machine);
+        if self.removing.len() < before {
             self.tell(REMOVE_DROPPED.to_owned());
         }
     }
 
-    /// Takes `thread`'s summary in place of any the list holds. A thread chosen that this settles or archives leaves
-    /// chosen the next thread after it that is not settled, or else the first from the top, as T3 Code goes on to it;
-    /// where there is none, the nearest thread's row, or else the row of the settled threads that now holds it, or
-    /// else its project's. Any other row chosen that this takes out of the rows leaves the row after it chosen, or
-    /// else the one before.
-    pub fn update(&mut self, thread: ThreadSummary) {
+    /// Takes it that the link to the daemon of `machine` is down, as `down` names it, or up, if it is none.
+    pub fn set_down(&mut self, machine: Machine, down: Option<&'static str>) {
+        match down {
+            Some(down) => self.down.insert(machine, down),
+            None => self.down.remove(&machine),
+        };
+    }
+
+    /// Takes `thread`'s summary, of `machine`, in place of any the list holds. A thread chosen that this settles or
+    /// archives leaves chosen the next thread after it that is not settled, or else the first from the top, as T3
+    /// Code goes on to it; where there is none, the nearest thread's row, or else the row of the settled threads that
+    /// now holds it, or else its project's. Any other row chosen that this takes out of the rows leaves the row after
+    /// it chosen, or else the one before.
+    pub fn update(&mut self, machine: Machine, thread: ThreadSummary) {
         let before = self.order();
-        let held = self.threads.get(&thread.id).map(|held| held.place);
-        let (id, project, place) = (thread.id, thread.project, thread.place);
-        self.threads.insert(thread.id, thread);
+        let (id, project, place) = (At::new(machine, thread.id), At::new(machine, thread.project), thread.place);
+        let held = self.threads.get(&id).map(|held| held.place);
+        self.threads.insert(id, thread);
         let Some(cursor) = self.cursor else { return };
         let after = self.order();
         let parked = cursor == Spot::Thread(id)
@@ -447,19 +525,19 @@ impl List {
     }
 
     /// Takes `project` in place of any the list holds of the same id.
-    pub fn update_project(&mut self, project: Project) {
-        self.projects.insert(project.id, project);
+    pub fn update_project(&mut self, machine: Machine, project: Project) {
+        self.projects.insert(At::new(machine, project.id), project);
     }
 
     /// Drops the thread `id`, which has been deleted, choosing the row after it in its place if it was chosen, or
     /// else the one before.
-    pub fn remove(&mut self, id: ThreadId) {
+    pub fn remove(&mut self, id: ThreadAt) {
         self.leave(Spot::Thread(id));
         self.threads.remove(&id);
     }
 
     /// Drops the project `id`, which has been removed, as [`Self::remove`] drops a thread.
-    pub fn remove_project(&mut self, id: ProjectId) {
+    pub fn remove_project(&mut self, id: ProjectAt) {
         self.leave(Spot::Project(id));
         self.projects.remove(&id);
     }
@@ -475,82 +553,84 @@ impl List {
     }
 
     /// How many of the list's rows but `besides` ask the user's permission, a thread or one under it, but for
-    /// `besides` itself.
-    pub fn asking_besides(&self, besides: Option<ThreadId>) -> usize {
-        let asks = |thread: &&ThreadSummary| Some(thread.id) != besides && self.asks(thread.id, besides);
-        self.threads.values().filter(|thread| !self.under_parent(thread)).filter(asks).count()
+    /// `besides` itself, on a machine whose daemon can be reached to answer.
+    pub fn asking_besides(&self, besides: Option<ThreadAt>) -> usize {
+        let asks =
+            |at: &ThreadAt| Some(*at) != besides && !self.down.contains_key(&at.machine) && self.asks(*at, besides);
+        let rows = self.threads.iter().filter(|(at, thread)| !self.under_parent(at.machine, thread));
+        rows.map(|(at, _)| *at).filter(asks).count()
     }
 
-    /// Whether `thread` shows under its parent, not in a row of its own, as it does while its parent is there.
-    fn under_parent(&self, thread: &ThreadSummary) -> bool {
-        thread.parent.is_some_and(|parent| self.threads.contains_key(&parent))
+    /// Whether `thread`, of `machine`, shows under its parent, not in a row of its own, as it does while its parent is
+    /// there.
+    fn under_parent(&self, machine: Machine, thread: &ThreadSummary) -> bool {
+        thread.parent.is_some_and(|parent| self.threads.contains_key(&At::new(machine, parent)))
     }
 
-    /// The summary of the thread `id`, row or not, as the daemon last told it.
-    /// Every project, in the order the list shows them.
-    pub fn projects(&self) -> Vec<Project> {
-        projects_in_order(self.projects.values()).into_iter().cloned().collect()
-    }
-
-    pub fn summary(&self, id: ThreadId) -> Option<&ThreadSummary> {
+    /// The summary of the thread `id`, row or not, as its daemon last told it.
+    pub fn summary(&self, id: ThreadAt) -> Option<&ThreadSummary> {
         self.threads.get(&id)
     }
 
-    /// The project `id`, as the daemon last told it.
-    pub fn project(&self, id: ProjectId) -> Option<&Project> {
-        self.projects.get(&id)
+    /// What the list holds of `machine`'s, for what knows a thread or a project by its daemon's number alone.
+    pub fn on(&self, machine: Machine) -> OnMachine<'_> {
+        OnMachine { list: self, machine }
     }
 
-    /// The summary of each thread that shows in a row of its own and is not archived, as the daemon last told it, in
-    /// no order.
-    pub fn listed(&self) -> impl Iterator<Item = &ThreadSummary> {
-        self.threads.values().filter(|thread| !self.under_parent(thread) && thread.place.archived.is_none())
-    }
-
-    /// The project whose folder is `folder`, if one is.
-    pub fn project_in(&self, folder: &str) -> Option<&Project> {
-        self.projects.values().find(|project| project.folder == folder)
+    /// The project of `machine` whose folder is `folder`, if one is.
+    pub fn project_in(&self, machine: Machine, folder: &str) -> Option<&Project> {
+        let mut projects = self.projects.iter().filter(|(at, _)| at.machine == machine);
+        projects.find(|(_, project)| project.folder == folder).map(|(_, project)| project)
     }
 
     /// Chooses the row of the project `id`, whose new thread the screen shows.
-    pub fn choose_project(&mut self, id: ProjectId) {
+    pub fn choose_project(&mut self, id: ProjectAt) {
         self.cursor = Some(Spot::Project(id));
     }
 
-    /// The project first in the list but `besides`, in which T3 Code's home starts a new thread.
-    pub fn home(&self, besides: ProjectId) -> Option<&Project> {
-        projects_in_order(self.projects.values().filter(|project| project.id != besides)).first().copied()
+    /// The project first in the list but `besides`, of whichever machine, in which T3 Code's home starts a new thread.
+    pub fn home(&self, besides: ProjectAt) -> Option<(Machine, &Project)> {
+        let others = self.projects.iter().filter(|(at, _)| **at != besides);
+        let first = others.min_by(|(one_at, one), (other_at, other)| {
+            comes_before(one, other).then_with(|| one_at.machine.cmp(&other_at.machine))
+        });
+        first.map(|(at, project)| (at.machine, project))
     }
 
     /// The newest thread of the project `id` that shows in a row of its own and is not archived, as T3 Code finds a
     /// project's latest.
-    pub fn newest_in(&self, id: ProjectId) -> Option<ThreadId> {
-        let listed = |thread: &&ThreadSummary| thread.project == id && thread.place.archived.is_none();
-        let own = self.threads.values().filter(|thread| !self.under_parent(thread));
-        own.filter(listed).map(|thread| thread.id).max_by_key(|id| id.0)
+    pub fn newest_in(&self, id: ProjectAt) -> Option<ThreadAt> {
+        let listed = |(at, thread): &(&ThreadAt, &ThreadSummary)| {
+            at.machine == id.machine && thread.project == id.id && thread.place.archived.is_none()
+        };
+        let own = self.threads.iter().filter(|(at, thread)| !self.under_parent(at.machine, thread));
+        own.filter(listed).map(|(at, _)| *at).max_by_key(|at| at.id.0)
     }
 
-    /// The threads a task of `id` was delegated to.
-    fn children(&self, id: ThreadId) -> impl Iterator<Item = &ThreadSummary> {
-        self.threads.values().filter(move |thread| thread.parent == Some(id))
+    /// The threads a task of `id` was delegated to, each on the same machine.
+    fn children(&self, id: ThreadAt) -> impl Iterator<Item = ThreadAt> + '_ {
+        let of = move |(at, thread): (&ThreadAt, &ThreadSummary)| {
+            (at.machine == id.machine && thread.parent == Some(id.id)).then_some(*at)
+        };
+        self.threads.iter().filter_map(of)
     }
 
     /// Whether the thread `id`, unless it is `besides`, or one under it, a task of it or of one under it was
     /// delegated to, asks the user's permission, so that its row asks for them.
-    fn asks(&self, id: ThreadId, besides: Option<ThreadId>) -> bool {
+    fn asks(&self, id: ThreadAt, besides: Option<ThreadAt>) -> bool {
         let own =
             Some(id) != besides && self.threads.get(&id).is_some_and(|thread| thread.state == ThreadState::Asking);
-        own || self.children(id).any(|child| self.asks(child.id, besides))
+        own || self.children(id).any(|child| self.asks(child, besides))
     }
 
     /// The word for `thread`'s state, as its row shows it, and as the search shows it, and its color: deleting while
     /// its deletion awaits the daemon; asking while it or a thread under it asks; done once it has finished unseen; and
     /// failed only until its failure is seen, as T3 Code's rows show them.
-    pub fn row_word(&self, thread: &ThreadSummary) -> (&'static str, Color) {
-        let theme = &self.theme;
+    fn row_word(&self, machine: Machine, thread: &ThreadSummary) -> (&'static str, Color) {
+        let (theme, at) = (&self.theme, At::new(machine, thread.id));
         match thread.state {
-            _ if self.deleting.contains_key(&thread.id) => ("deleting", theme.muted),
-            _ if self.asks(thread.id, None) => state_word(ThreadState::Asking, theme),
+            _ if self.deleting.contains_key(&at) => ("deleting", theme.muted),
+            _ if self.asks(at, None) => state_word(ThreadState::Asking, theme),
             ThreadState::Idle if thread.unseen => ("done", theme.success),
             ThreadState::Failed if !thread.unseen => state_word(ThreadState::Idle, theme),
             state => state_word(state, theme),
@@ -558,15 +638,19 @@ impl List {
     }
 
     /// How many threads a task of `id` was delegated to still run.
-    fn running_children(&self, id: ThreadId) -> usize {
-        let runs = |child: &&ThreadSummary| matches!(child.state, ThreadState::Working | ThreadState::Asking);
+    fn running_children(&self, id: ThreadAt) -> usize {
+        let runs = |child: &ThreadAt| {
+            self.threads
+                .get(child)
+                .is_some_and(|child| matches!(child.state, ThreadState::Working | ThreadState::Asking))
+        };
         self.children(id).filter(runs).count()
     }
 
     /// The row the thread `id` shows in: its own, or, for one a task was delegated to, its parent's.
-    fn row_of(&self, id: ThreadId) -> ThreadId {
-        match self.threads.get(&id).and_then(|thread| thread.parent).filter(|parent| self.threads.contains_key(parent))
-        {
+    fn row_of(&self, id: ThreadAt) -> ThreadAt {
+        let parent = self.threads.get(&id).and_then(|thread| thread.parent).map(|parent| At::new(id.machine, parent));
+        match parent.filter(|parent| self.threads.contains_key(parent)) {
             Some(parent) => self.row_of(parent),
             None => id,
         }
@@ -575,11 +659,11 @@ impl List {
     /// Shows the list in place of whatever shows, a page `behind` it or none, choosing the first thread that asks,
     /// but `shown`, the thread the screen shows; else `shown`; else the row chosen before; and draws it as
     /// [`Self::draw`] does.
-    pub fn show(&mut self, app: &App, behind: bool, shown: Option<ThreadId>, down: Option<&str>) {
+    pub fn show(&mut self, app: &App, behind: bool, shown: Option<ThreadAt>) {
         self.behind = behind;
         self.choose_for(shown);
         self.view.visible(true);
-        self.draw(app, down);
+        self.draw(app);
     }
 
     /// Hides the list, which ends a confirmation it asks, and what it asks to be typed, and leaves the archived
@@ -594,7 +678,7 @@ impl List {
 
     /// Takes the daemon's word on what deleting `thread` could remove of its worktree, `removable`, for the
     /// confirmation that asked it, if it still asks.
-    pub fn offered(&mut self, thread: ThreadId, removable: Option<Removable>) {
+    pub fn offered(&mut self, thread: ThreadAt, removable: Option<Removable>) {
         if let Some(confirming) =
             self.confirming.as_mut().filter(|confirming| confirming.target == Target::Thread(thread))
             && matches!(confirming.offer, Offer::Asking)
@@ -605,7 +689,7 @@ impl List {
 
     /// Takes it that the deletion of `thread`, with its worktree if `remove_worktree`, has been sent to the daemon,
     /// which has yet to answer it.
-    pub fn deleting(&mut self, thread: ThreadId, remove_worktree: bool) {
+    pub fn deleting(&mut self, thread: ThreadAt, remove_worktree: bool) {
         let summary = self.threads.get(&thread);
         let title = summary.map(|thread| thread.title.clone()).unwrap_or_default();
         let started_by = summary.and_then(|thread| thread.started_by);
@@ -615,7 +699,7 @@ impl List {
     /// Takes it that the daemon has carried out the deletion of `thread`, which the list then says, taking the
     /// thread out if it has yet to, and, of a deletion with its worktree, whether the worktree went, which
     /// `not_removed` says why not; and gives the start that made the thread, which names its draft.
-    pub fn deleted(&mut self, app: &App, thread: ThreadId, not_removed: Option<&str>) -> Option<SendId> {
+    pub fn deleted(&mut self, app: &App, thread: ThreadAt, not_removed: Option<&str>) -> Option<SendId> {
         let Deletion { title, remove_worktree, started_by } = self.deleting.remove(&thread)?;
         self.remove(thread);
         let named = named(app, &title);
@@ -635,32 +719,32 @@ impl List {
     }
 
     /// Takes it that the deletion of `thread` was not carried out, and that whatever stopped it says why.
-    pub fn not_deleted(&mut self, thread: ThreadId) {
+    pub fn not_deleted(&mut self, thread: ThreadAt) {
         self.deleting.remove(&thread);
     }
 
     /// Takes it that the removal of the project `id` has been sent to the daemon, which has yet to answer it.
-    pub fn removing(&mut self, id: ProjectId) {
+    pub fn removing(&mut self, id: ProjectAt) {
         let title = self.projects.get(&id).map(|project| project.title.clone()).unwrap_or_default();
         self.removing.insert(id, title);
     }
 
     /// Takes it that the daemon has removed the project `id`, which the list then says, taking it out if it has yet
     /// to.
-    pub fn removed(&mut self, app: &App, id: ProjectId) {
+    pub fn removed(&mut self, app: &App, id: ProjectAt) {
         let Some(title) = self.removing.remove(&id) else { return };
         self.remove_project(id);
         self.said = Some(Said { text: format!("Removed “{}”.", one_line(app, &title)), refusing: false });
     }
 
     /// Takes it that the removal of the project `id` was not carried out, and that whatever stopped it says why.
-    pub fn not_removed(&mut self, id: ProjectId) {
+    pub fn not_removed(&mut self, id: ProjectAt) {
         self.removing.remove(&id);
     }
 
     /// Takes it that the daemon has made `change` to `thread`, which its summary shows, and says so where the thread
     /// leaves the rows shown for it, as one archived or unarchived does, as T3 Code's notice of it does.
-    pub fn organized(&mut self, app: &App, thread: ThreadId, change: &Organize) {
+    pub fn organized(&mut self, app: &App, thread: ThreadAt, change: &Organize) {
         if let (Organize::Archive | Organize::Unarchive, Some(summary)) = (change, self.threads.get(&thread)) {
             let (_, done) = organizing(change);
             let text = format!("{} {}.", capitalized(done), named(app, &summary.title));
@@ -685,8 +769,8 @@ impl List {
     }
 
     /// Asks again for the folder to add, with `folder` typed, as the daemon would not add it.
-    pub fn add_again(&mut self, folder: &str) {
-        self.ask(Asking::Folder, folder);
+    pub fn add_again(&mut self, machine: Machine, folder: &str) {
+        self.ask(Asking::Folder(machine), folder);
     }
 
     /// The rows of the list, in their order.
@@ -701,21 +785,19 @@ impl List {
 
     /// Chooses the first thread that asks, but `shown`, the thread the screen shows; else `shown`; else the row
     /// chosen before; else the first.
-    fn choose_for(&mut self, shown: Option<ThreadId>) {
+    fn choose_for(&mut self, shown: Option<ThreadAt>) {
         let shown = shown.filter(|shown| self.threads.contains_key(shown)).map(|shown| self.row_of(shown));
         // A settled thread shown is chosen among its project's settled threads, which show for it.
         let settled = shown
             .and_then(|shown| self.threads.get(&shown))
             .filter(|thread| thread.place.settled.is_some() && thread.place.archived.is_none());
-        if let Some(project) = settled.map(|thread| thread.project) {
-            self.open_settled.insert(project);
+        if let (Some(shown), Some(project)) = (shown, settled.map(|thread| thread.project)) {
+            self.open_settled.insert(At::new(shown.machine, project));
         }
         let shown = shown.map(Spot::Thread);
         let rows = self.rows();
-        let asking = rows.iter().find_map(|row| match row {
-            Row::Thread(thread) if Some(Spot::Thread(thread.id)) != shown && self.asks(thread.id, None) => {
-                Some(Spot::Thread(thread.id))
-            }
+        let asking = rows.iter().find_map(|row| match row.spot() {
+            Spot::Thread(at) if Some(Spot::Thread(at)) != shown && self.asks(at, None) => Some(Spot::Thread(at)),
             _ => None,
         });
         let before = self.cursor.filter(|cursor| rows.iter().any(|row| row.spot() == *cursor));
@@ -746,9 +828,10 @@ impl List {
 
     /// Each thread in a row of its own but those archived, as T3 Code tells nothing of an archived thread, with
     /// whether it, or one under it, asks the user.
-    pub fn row_threads(&self) -> impl Iterator<Item = (&ThreadSummary, bool)> {
-        let own = self.threads.values().filter(|thread| !self.under_parent(thread) && thread.place.archived.is_none());
-        own.map(|thread| (thread, self.asks(thread.id, None)))
+    pub fn row_threads(&self) -> impl Iterator<Item = (ThreadAt, &ThreadSummary, bool)> {
+        let own = self.threads.iter();
+        let own = own.filter(|(at, thread)| !self.under_parent(at.machine, thread) && thread.place.archived.is_none());
+        own.map(|(at, thread)| (*at, thread, self.asks(*at, None)))
     }
 
     /// Whether `key` goes on to what the user is asked to type, rather than to the list, which takes only enter and
@@ -795,7 +878,8 @@ impl List {
             return self.archived_key(app, key, chosen);
         }
         if key.matches("a") {
-            self.ask(Asking::Folder, ADD_FROM);
+            let machine = chosen.map_or(here.machine, |chosen| chosen.machine());
+            self.ask(Asking::Folder(machine), ADD_FROM);
             return None;
         }
         if key.matches("b") {
@@ -813,7 +897,8 @@ impl List {
         if key.matches("t") {
             return Some(Chosen::Schedules);
         }
-        let new = |agent: Option<&str>, folder: &str| Chosen::New {
+        let new = |machine: Machine, agent: Option<&str>, folder: &str| Chosen::New {
+            machine,
             agent: agent.map(str::to_owned),
             folder: folder.to_owned(),
         };
@@ -826,13 +911,14 @@ impl List {
             // As T3 Code carries into a new thread what the page shown runs on, not what the thread marked does.
             Some(Spot::Thread(id)) if key.matches("n") => {
                 let thread = self.threads.get(&id)?;
-                let folder = self.projects.get(&thread.project).map_or(&thread.folder, |project| &project.folder);
-                Some(new(here.agent, folder))
+                let project = self.projects.get(&At::new(id.machine, thread.project));
+                let folder = project.map_or(&thread.folder, |project| &project.folder);
+                Some(new(id.machine, here.agent, folder))
             }
             Some(Spot::Project(id)) if key.matches("enter") || key.matches("n") => {
-                Some(new(here.agent, &self.projects.get(&id)?.folder))
+                Some(new(id.machine, here.agent, &self.projects.get(&id)?.folder))
             }
-            None if key.matches("n") && !here.folder.is_empty() => Some(new(here.agent, here.folder)),
+            None if key.matches("n") && !here.folder.is_empty() => Some(new(here.machine, here.agent, here.folder)),
             Some(Spot::Project(id)) if key.matches("s") => Some(Chosen::Defaults(id)),
             Some(Spot::Project(id)) if key.matches("r") => {
                 let title = self.projects.get(&id)?.title.clone();
@@ -924,7 +1010,9 @@ impl List {
         let typed = self.input.value();
         let (typed, title) = (typed.trim(), typed.trim().to_owned());
         let chosen = match asking {
-            Asking::Folder => self.folder_from(typed, here).map(|folder| Some(Chosen::Add(folder))),
+            Asking::Folder(machine) => {
+                self.folder_from(machine, typed, here).map(|folder| Some(Chosen::Add { machine, folder }))
+            }
             Asking::Name(Spot::Thread(_)) if typed.is_empty() => Err("A thread's title cannot be empty.".to_owned()),
             Asking::Name(_) if typed.is_empty() => Err("A project's name cannot be empty.".to_owned()),
             // As T3 Code leaves a title as it was where it was not changed.
@@ -951,16 +1039,22 @@ impl List {
         }
     }
 
-    /// The folder `typed` names, for the daemon to add: a path from `.` made absolute from the folder of the
-    /// project shown, as T3 Code makes it; and any other as typed, for the daemon to read, as only it knows its home
-    /// directory. The error says why there is no folder for a path from `.` to start from.
-    fn folder_from(&self, typed: &str, here: &Here) -> Result<String, String> {
+    /// The folder `typed` names, for the daemon of `machine` to add: a path from `.` made absolute from the folder of
+    /// the project shown, if it is of that machine, as T3 Code makes it; and any other as typed, for the daemon to
+    /// read, as only it knows its home directory. The error says why there is no folder for a path from `.` to start
+    /// from.
+    fn folder_from(&self, machine: Machine, typed: &str, here: &Here) -> Result<String, String> {
         let typed = typed.trim();
         let relative = matches!(typed, "." | "..") || typed.starts_with("./") || typed.starts_with("../");
         if !relative {
             return Ok(typed.to_owned());
         }
-        let project = here.project.and_then(|id| self.projects.get(&id)).or_else(|| self.project_in(here.folder));
+        let project = match here.machine == machine {
+            true => {
+                here.project.and_then(|id| self.projects.get(&id)).or_else(|| self.project_in(machine, here.folder))
+            }
+            false => None,
+        };
         let from = project.ok_or("Relative paths require an open project.")?;
         Ok(format!("{}/{typed}", from.folder.trim_end_matches('/')))
     }
@@ -1057,7 +1151,7 @@ impl List {
 
     /// What the confirmation of deleting `thread` says: the thread, by its title, what is and is not removed, and the
     /// worktree it `offer`s to remove besides, with what removing that would lose.
-    fn deletion(&self, app: &App, thread: ThreadId, offer: &Offer) -> Option<Vec<String>> {
+    fn deletion(&self, app: &App, thread: ThreadAt, offer: &Offer) -> Option<Vec<String>> {
         let inside = inside(app.size().0);
         let naming = question(app, "Delete “", &self.threads.get(&thread)?.title, "”?", inside)
             .unwrap_or_else(|| Some("Delete this new thread?".to_owned()))?;
@@ -1091,12 +1185,12 @@ impl List {
 
     /// What the confirmation of removing the project `id` says, as T3 Code's does: the project, by its title, how
     /// many of its threads it deletes, its folder, and what is and is not removed.
-    fn removal(&self, app: &App, id: ProjectId) -> Option<Vec<String>> {
+    fn removal(&self, app: &App, id: ProjectAt) -> Option<Vec<String>> {
         let inside = inside(app.size().0);
         let project = self.projects.get(&id)?;
         // Every thread of it, settled and archived among them, as each goes with it.
-        let own = self.threads.values().filter(|thread| !self.under_parent(thread));
-        let count = own.filter(|thread| thread.project == id).count();
+        let own = self.threads.iter().filter(|(at, thread)| !self.under_parent(at.machine, thread));
+        let count = own.filter(|(at, thread)| at.machine == id.machine && thread.project == id.id).count();
         let after = match count {
             0 => "”?".to_owned(),
             1 => "” and delete its 1 thread?".to_owned(),
@@ -1124,38 +1218,42 @@ impl List {
         self.confirmation(app, confirming).filter(|lines| named && lines.len() + 2 <= usize::from(height))
     }
 
-    /// Draws the list as it stands, from the row that keeps the cursor in view, with the word for the link to the
-    /// daemon while it is `down`.
-    pub fn draw(&mut self, app: &App, down: Option<&str>) {
+    /// Draws the list as it stands, from the row that keeps the cursor in view, with the word for the link to each
+    /// machine's daemon that is down.
+    pub fn draw(&mut self, app: &App) {
         let order = self.order();
         if self.cursor.is_none_or(|cursor| !order.contains(&cursor)) {
             self.cursor = first(&self.rows());
         }
-        self.draw_notice(app, down.is_some());
+        let chosen_down = self.cursor.is_some_and(|cursor| self.down.contains_key(&cursor.machine()));
+        self.draw_notice(app, chosen_down);
         let (width, theme) = (app.size().0, &self.theme);
         let inside = inside(width);
         let asking = self.asking_besides(None);
-        let status = match (down, asking) {
-            (Some(down), _) => down.to_owned(),
-            (None, 0) => String::new(),
-            (None, asking) => format!("{asking} asking"),
-        };
-        let threads = if self.archive { "Archived threads" } else { "Threads" };
-        let title = match &self.machine {
-            Some(machine) => format!("{threads} on {}", one_line(app, machine)),
-            None => threads.to_owned(),
-        };
-        let title = cut_end(app, &title, inside);
+        // Another machine's word for its link after the machine's name, so that each says whose link is down.
+        let mut down: Vec<(Machine, &str)> = self.down.iter().map(|(machine, down)| (*machine, *down)).collect();
+        down.sort_unstable();
+        let down = down.into_iter().map(|(machine, down)| match self.machines.paired_name(machine) {
+            Some(name) => format!("{} {down}", one_line(app, name)),
+            None => down.to_owned(),
+        });
+        let asking = (asking > 0).then(|| format!("{asking} asking"));
+        let status = down.chain(asking).collect::<Vec<_>>().join(" · ");
+        let title = if self.archive { "Archived threads" } else { "Threads" };
+        let title = cut_end(app, title, inside);
         // The status shows whole, a column clear of the title, or not at all.
         let fits = columns(app, &title) + 1 + columns(app, &status) <= inside;
         self.status.set_text(if fits { status } else { String::new() });
         self.title.set_text(title);
         let prompt = match self.asking {
-            Some(Asking::Folder) => Some("Add project "),
-            Some(Asking::Name(_)) => Some("Rename to "),
+            Some(Asking::Folder(machine)) => Some(match self.machines.paired_name(machine) {
+                Some(name) => format!("Add project on {} ", one_line(app, name)),
+                None => "Add project ".to_owned(),
+            }),
+            Some(Asking::Name(_)) => Some("Rename to ".to_owned()),
             None => None,
         };
-        self.prompt.set_text(prompt.unwrap_or_default());
+        self.prompt.set_text(prompt.clone().unwrap_or_default());
         self.typing.visible(prompt.is_some());
         let room = self.room(app);
         self.rows.clear();
@@ -1176,7 +1274,7 @@ impl List {
         if let Some(at) = at {
             // A project directly above the thread chosen comes into view with it.
             let from = match (at.checked_sub(1).map(|above| &rows[above]), &rows[at]) {
-                (Some(Row::Project(_)), Row::Thread(_)) => at - 1,
+                (Some(Row::Project(..)), Row::Thread(..)) => at - 1,
                 _ => at,
             };
             self.top = self.top.min(from).max((at + 1).saturating_sub(room));
@@ -1192,11 +1290,18 @@ impl List {
             let mark = Text::new(app, if chosen { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None);
             view.add(&mark);
             match row {
-                Row::Project(project) => {
-                    let removing = if self.removing.contains_key(&project.id) { "  removing" } else { "" };
-                    let room = inside.saturating_sub(2 + columns(app, removing));
+                Row::Project(machine, project) => {
+                    let at = At::new(*machine, project.id);
+                    let removing = if self.removing.contains_key(&at) { "  removing" } else { "" };
+                    // As T3 Code's badge says of a project on another machine, whole beside the least of the title or
+                    // not at all.
+                    let on = self.machines.paired_name(*machine).map(|name| format!("  on {}", one_line(app, name)));
+                    let on = on.filter(|on| inside >= 2 + TITLE_LEAST + columns(app, removing) + columns(app, on));
+                    let on = on.unwrap_or_default();
+                    let room = inside.saturating_sub(2 + columns(app, removing) + columns(app, &on));
                     let title = cut_end(app, &one_line(app, &project.title), room);
                     view.add(&Text::new(app, title).bold().grow(1.0).wrap(WrapMode::None));
+                    view.add(&Text::new(app, on).fg(theme.muted).wrap(WrapMode::None));
                     view.add(&Text::new(app, removing).fg(theme.muted).wrap(WrapMode::None));
                 }
                 Row::Settled { count, open, .. } => {
@@ -1204,8 +1309,9 @@ impl List {
                     let shelf = cut_end(app, &shelf, inside.saturating_sub(2));
                     view.add(&Text::new(app, shelf).fg(theme.muted).grow(1.0).wrap(WrapMode::None));
                 }
-                Row::Thread(thread) => {
-                    let (word, color) = self.row_word(thread);
+                Row::Thread(machine, thread) => {
+                    let at = At::new(*machine, thread.id);
+                    let (word, color) = self.row_word(*machine, thread);
                     let mut room = inside.saturating_sub(2 + STATE_COLUMNS);
                     let (title, agent_name) = (one_line(app, &thread.title), one_line(app, &thread.agent));
                     // Each shows whole beside the least of the title, or not at all, and the agent only where the
@@ -1218,7 +1324,7 @@ impl List {
                         }
                         shows
                     };
-                    let running = match self.running_children(thread.id) {
+                    let running = match self.running_children(at) {
                         0 => String::new(),
                         count => format!("{count} running"),
                     };
@@ -1236,6 +1342,9 @@ impl List {
                     let branch = branch_shown(app, thread.head.as_ref(), thread.worktree);
                     let shows_branch = branch.is_empty() || shows(&branch);
                     let shows_agent = shows_branch && shows(&agent_name);
+                    // As T3 Code's row names the machine it is on, last, so that it gives way first.
+                    let machine_name = self.machines.paired_name(*machine).map(|name| one_line(app, name));
+                    let machine_name = machine_name.filter(|name| shows_agent && shows(name));
                     let title: Span<'static> = match title.as_str() {
                         "" => cut_end(app, "new thread", room).fg(theme.muted),
                         title => cut_end(app, title, room).into(),
@@ -1255,6 +1364,9 @@ impl List {
                         let name = format!("  {agent_name}");
                         view.add(&Text::new(app, name).fg(theme.muted).wrap(WrapMode::None));
                     }
+                    if let Some(name) = machine_name {
+                        view.add(&Text::new(app, format!("  {name}")).fg(theme.muted).wrap(WrapMode::None));
+                    }
                 }
             }
             self.rows.add(&view);
@@ -1266,7 +1378,7 @@ impl List {
     /// thread does not run, as T3 Code's menu of a thread does.
     fn keys_now(&self) -> Vec<&'static str> {
         let keys = match (&self.asking, self.cursor) {
-            (Some(Asking::Folder), _) => ADD_KEYS.to_vec(),
+            (Some(Asking::Folder(_)), _) => ADD_KEYS.to_vec(),
             (Some(Asking::Name(_)), _) => RENAME_KEYS.to_vec(),
             (None, Some(Spot::Thread(_))) if self.archive => ARCHIVED_KEYS.to_vec(),
             (None, _) if self.archive => ARCHIVE_KEYS.to_vec(),
@@ -1301,9 +1413,11 @@ impl List {
     /// on, or that no longer shows whole, ends saying why.
     fn draw_notice(&mut self, app: &App, down: bool) {
         let width = app.size().0;
+        let listed =
+            self.confirming.as_ref().is_some_and(|confirming| self.listed.contains(&confirming.target.machine()));
         let ended = match &self.confirming {
             Some(confirming) if down => Some(format!("{}, as the daemon could not be reached.", confirming.not_done())),
-            Some(confirming) if !self.listed => {
+            Some(confirming) if !listed => {
                 Some(format!("{}, as the daemon had yet to list its threads again.", confirming.not_done()))
             }
             Some(Confirmation { target: Target::Thread(thread), .. }) if !self.threads.contains_key(thread) => {
@@ -1344,6 +1458,16 @@ impl List {
         let armed = armed.is_some_and(|showing| showing.armed.get());
         // Until the key acts its row is kept, so that nothing moves as it comes.
         self.keys.set_text(if armed { keys } else { " ".to_owned() });
+    }
+}
+
+impl Target {
+    /// The machine whose thread or project it is.
+    fn machine(&self) -> Machine {
+        match self {
+            Target::Thread(at) => at.machine,
+            Target::Project(at) => at.machine,
+        }
     }
 }
 
@@ -1425,16 +1549,19 @@ fn inside(width: u16) -> usize {
 /// has never been by when it was added, and by title where that leaves two even.
 pub fn projects_in_order<'a>(projects: impl IntoIterator<Item = &'a Project>) -> Vec<&'a Project> {
     let mut projects: Vec<&Project> = projects.into_iter().collect();
-    projects.sort_by(|one, other| {
-        let by_activity = other.activity().cmp(&one.activity());
-        by_activity.then_with(|| one.title.cmp(&other.title)).then_with(|| one.id.cmp(&other.id))
-    });
+    projects.sort_by(|one, other| comes_before(one, other));
     projects
+}
+
+/// Which of `one` and `other` comes first in [`projects_in_order`].
+fn comes_before(one: &Project, other: &Project) -> Ordering {
+    let by_activity = other.activity().cmp(&one.activity());
+    by_activity.then_with(|| one.title.cmp(&other.title)).then_with(|| one.id.cmp(&other.id))
 }
 
 /// The row chosen where none was: the first thread's, or else the first project's.
 fn first(rows: &[Row]) -> Option<Spot> {
-    let thread = rows.iter().find(|row| matches!(row, Row::Thread(_)));
+    let thread = rows.iter().find(|row| matches!(row, Row::Thread(..)));
     thread.or(rows.first()).map(Row::spot)
 }
 
@@ -1467,41 +1594,51 @@ fn runs(state: ThreadState) -> bool {
 /// threads, if it has any, under which they show, the most recently settled first, while the project is among those
 /// `open`. With `archive`, the archived threads alone, under the projects that have any, the most recently archived
 /// first, as T3 Code's archive lists them.
+/// The projects of every machine show together, in that order, as T3 Code's sidebar shows every environment's, those
+/// of this machine first where two are even.
 fn rows<'a>(
-    projects: &'a HashMap<ProjectId, Project>,
-    threads: &'a HashMap<ThreadId, ThreadSummary>,
+    projects: &'a HashMap<ProjectAt, Project>,
+    threads: &'a HashMap<ThreadAt, ThreadSummary>,
     archive: bool,
-    open: &HashSet<ProjectId>,
+    open: &HashSet<ProjectAt>,
 ) -> Vec<Row<'a>> {
     // A child thread shows under its parent, not in a row of its own, while its parent is there.
-    let shown = |thread: &&ThreadSummary| !thread.parent.is_some_and(|parent| threads.contains_key(&parent));
-    let mut under: HashMap<ProjectId, Vec<&ThreadSummary>> = HashMap::new();
-    for thread in threads.values().filter(shown).filter(|thread| thread.place.archived.is_some() == archive) {
-        under.entry(thread.project).or_default().push(thread);
+    let shown = |(at, thread): &(&ThreadAt, &ThreadSummary)| {
+        !thread.parent.is_some_and(|parent| threads.contains_key(&At::new(at.machine, parent)))
+    };
+    let mut under: HashMap<ProjectAt, Vec<&ThreadSummary>> = HashMap::new();
+    for (at, thread) in threads.iter().filter(shown).filter(|(_, thread)| thread.place.archived.is_some() == archive) {
+        under.entry(At::new(at.machine, thread.project)).or_default().push(thread);
     }
+    let mut ordered: Vec<(&ProjectAt, &Project)> = projects.iter().collect();
+    ordered.sort_by(|(one_at, one), (other_at, other)| {
+        comes_before(one, other).then_with(|| one_at.machine.cmp(&other_at.machine))
+    });
     let mut rows = Vec::with_capacity(projects.len() + threads.len());
-    for project in projects_in_order(projects.values()) {
-        let mut threads = under.remove(&project.id).unwrap_or_default();
+    for (at, project) in ordered {
+        let machine = at.machine;
+        let thread_row = |thread| Row::Thread(machine, thread);
+        let mut threads = under.remove(at).unwrap_or_default();
         if archive {
             if !threads.is_empty() {
-                rows.push(Row::Project(project));
+                rows.push(Row::Project(machine, project));
                 threads.sort_unstable_by_key(|thread| std::cmp::Reverse((thread.place.archived, thread.id.0)));
-                rows.extend(threads.into_iter().map(Row::Thread));
+                rows.extend(threads.into_iter().map(thread_row));
             }
             continue;
         }
-        rows.push(Row::Project(project));
+        rows.push(Row::Project(machine, project));
         threads.sort_unstable_by_key(|thread| std::cmp::Reverse(thread.id.0));
         let (mut settled, listed): (Vec<_>, Vec<_>) =
             threads.into_iter().partition(|thread| thread.place.settled.is_some());
         let (pinned, active): (Vec<_>, Vec<_>) = listed.into_iter().partition(|thread| thread.place.pinned.is_some());
-        rows.extend(pinned.into_iter().chain(active).map(Row::Thread));
+        rows.extend(pinned.into_iter().chain(active).map(thread_row));
         if !settled.is_empty() {
-            let open = open.contains(&project.id);
-            rows.push(Row::Settled { project: project.id, count: settled.len(), open });
+            let open = open.contains(at);
+            rows.push(Row::Settled { project: *at, count: settled.len(), open });
             if open {
                 settled.sort_by_key(|thread| std::cmp::Reverse((thread.place.settled, thread.id.0)));
-                rows.extend(settled.into_iter().map(Row::Thread));
+                rows.extend(settled.into_iter().map(thread_row));
             }
         }
     }
@@ -1870,6 +2007,7 @@ mod tests {
                 remembered: Default::default(),
                 threads: Vec::new(),
                 choosing: Vec::new(),
+                accounts: Vec::new(),
             })
             .unwrap();
         app.press("escape");

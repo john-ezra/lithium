@@ -1,11 +1,13 @@
 use nullcode_protocol::{local_socket_path, log_panics_by_place_only};
 use nullcoded::{
-    Agents, Antigravity, Bridge, Claude, Codex, Git, LocalSocket, Store, TOOLS_MODE, Terminals, TestAgent, bridge,
-    claude_writer, codex_writer, serve, state_directory,
+    Agents, Antigravity, Bridge, Claude, Codex, Git, LocalSocket, Provided, Provider, Store, TOOLS_MODE, Terminals,
+    TestAgent, bridge, claude_writer, codex_writer, serve, state_directory,
 };
 use std::io::Write;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -162,31 +164,57 @@ async fn end_agents(
     }
 }
 
-/// `agents` with every agent a client can start threads on, by name, the first also for a client that names none.
-/// Each provider is registered here and nowhere else.
+/// `agents` with every agent a client can start threads on, by name, the first also for a client that names none:
+/// each of the user's accounts with each provider, the first named as its provider is, and the test agent. Each
+/// provider is registered here and nowhere else.
 fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Antigravity, git: &Git) -> Agents {
-    let listers = (claude.lister(), codex.lister(), antigravity.lister());
-    let writers = (claude_writer(git), codex_writer(git), antigravity.writer());
-    let commanders = (claude.commander(), codex.commander(), antigravity.commander());
-    let changed = antigravity.changed_commands();
     let (claude, codex, antigravity) = (claude.clone(), codex.clone(), antigravity.clone());
-    agents
-        .register_choosing("claude", move |folder, session| Box::new(claude.agent(folder, session)), listers.0)
-        .register_choosing("codex", move |folder, conversation| Box::new(codex.agent(folder, conversation)), listers.1)
-        .register_choosing(
-            "antigravity",
-            move |folder, session| Box::new(antigravity.agent(folder, session)),
-            listers.2,
-        )
-        .register_choosing("test", |_, _| Box::new(TestAgent::default()), TestAgent::lister())
-        .listing_commands("claude", commanders.0)
-        .listing_commands("codex", commanders.1)
-        .listing_commands("antigravity", commanders.2)
-        .telling_commands("antigravity", changed)
-        .listing_live("antigravity")
-        .writing("claude", writers.0)
-        .writing("codex", writers.1)
-        .writing("antigravity", writers.2)
+    let (claude_git, codex_git) = (git.clone(), git.clone());
+    let claude = Provider {
+        name: "Claude".to_owned(),
+        hears_limits: true,
+        takes_arguments: true,
+        takes_key: false,
+        agent: Arc::new(move |launching| {
+            let writer = Some(claude_writer(&claude_git, launching.clone()));
+            let claude = claude.on(launching);
+            let (lister, commander) = (claude.lister(), claude.commander());
+            let constructor = Arc::new(move |folder: &Path, session| Box::new(claude.agent(folder, session)) as _);
+            Provided { constructor, lister, commander, changed: None, live: false, writer }
+        }),
+    };
+    let codex = Provider {
+        name: "Codex".to_owned(),
+        hears_limits: true,
+        takes_arguments: true,
+        takes_key: false,
+        agent: Arc::new(move |launching| {
+            let writer = Some(codex_writer(&codex_git, launching.clone()));
+            let codex = codex.on(launching);
+            let (lister, commander) = (codex.lister(), codex.commander());
+            let constructor =
+                Arc::new(move |folder: &Path, conversation| Box::new(codex.agent(folder, conversation)) as _);
+            Provided { constructor, lister, commander, changed: None, live: false, writer }
+        }),
+    };
+    let antigravity = Provider {
+        name: "Antigravity".to_owned(),
+        hears_limits: false,
+        takes_arguments: false,
+        takes_key: true,
+        agent: Arc::new(move |launching| {
+            let antigravity = antigravity.on(launching);
+            let (lister, commander) = (antigravity.lister(), antigravity.commander());
+            let (changed, writer) = (Some(antigravity.changed_commands()), Some(antigravity.writer()));
+            let constructor = Arc::new(move |folder: &Path, session| Box::new(antigravity.agent(folder, session)) as _);
+            Provided { constructor, lister, commander, changed, live: true, writer }
+        }),
+    };
+    agents.provide("claude", claude).provide("codex", codex).provide("antigravity", antigravity).register_choosing(
+        "test",
+        |_, _| Box::new(TestAgent::default()),
+        TestAgent::lister(),
+    )
 }
 
 #[cfg(test)]
