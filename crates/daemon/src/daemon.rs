@@ -35,6 +35,8 @@ pub struct Agents {
     listers: BTreeMap<String, Lister>,
     /// How each agent whose provider lists commands and skills for a message lists them.
     commanders: BTreeMap<String, Commander>,
+    /// The folders in which each agent whose provider says when its commands change has had them change.
+    changing: BTreeMap<String, broadcast::Receiver<PathBuf>>,
     /// The first registered, which starts a thread whose start names no agent.
     first: Option<String>,
     tools: Tools,
@@ -80,6 +82,13 @@ impl Agents {
     /// Has the agent registered as `name` offer the commands and skills `commander` lists in a thread's folder.
     pub fn listing_commands(mut self, name: impl Into<String>, commander: Commander) -> Self {
         self.commanders.insert(name.into(), commander);
+        self
+    }
+
+    /// Has the daemon list again the commands of the agent registered as `name` in each folder `changed` names, and
+    /// tell every client that follows the list, as T3 Code tells its clients each time a provider's commands change.
+    pub fn telling_commands(mut self, name: impl Into<String>, changed: broadcast::Receiver<PathBuf>) -> Self {
+        self.changing.insert(name.into(), changed);
         self
     }
 
@@ -220,9 +229,14 @@ impl Daemon {
     /// as [`Store::load_threads`] says, and opening `terminals` in them. A thread file that cannot be read, or whose
     /// agent is not among them, is reported on stderr and left as it is. Must be called inside a Tokio runtime; the
     /// error is the failure to list the store's threads.
-    pub(crate) fn open(store: Store, agents: Agents, git: Git, terminals: Terminals) -> io::Result<Self> {
+    pub(crate) fn open(store: Store, mut agents: Agents, git: Git, terminals: Terminals) -> io::Result<Self> {
         let mut threads = HashMap::new();
         let (list, _) = broadcast::channel(LIST_BACKLOG);
+        for (agent, changed) in std::mem::take(&mut agents.changing) {
+            if let Some(commander) = agents.commanders.get(&agent) {
+                tokio::spawn(tell_commands(agent, commander.clone(), changed, list.downgrade()));
+            }
+        }
         let accounts = Accounts::default();
         let projects = Arc::new(Projects::open(store.projects().to_owned(), list.clone())?);
         let mut stored = Vec::new();
@@ -822,6 +836,27 @@ impl Daemon {
     fn starting(&self) -> MutexGuard<'_, HashMap<SendId, Arc<Starting>>> {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.starting.lock().expect("the starts under way are consistent")
+    }
+}
+
+/// Lists the commands `commander` lists in each folder `changed` names, and tells them to every client that follows
+/// `list`, as the commands of `agent`, until the daemon has gone. A folder whose path is not UTF-8 has no client to tell.
+async fn tell_commands(
+    agent: String,
+    commander: Commander,
+    mut changed: broadcast::Receiver<PathBuf>,
+    list: broadcast::WeakSender<ListChange>,
+) {
+    loop {
+        let folder = match changed.recv().await {
+            Ok(folder) => folder,
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => return,
+        };
+        let Some(named) = folder.to_str().map(str::to_owned) else { continue };
+        let commands = commander(&folder).await;
+        let Some(list) = list.upgrade() else { return };
+        let _ = list.send(ListChange::Commands(agent.clone(), named, commands));
     }
 }
 

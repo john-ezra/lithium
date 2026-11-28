@@ -140,6 +140,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             ItemKind::Wake,
             ItemKind::Question,
             ItemKind::Notice,
+            ItemKind::Compaction,
         ]
         .into_iter()
         .zip(0..)

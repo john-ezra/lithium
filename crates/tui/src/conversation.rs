@@ -446,8 +446,9 @@ impl Conversation {
                 column.add(&line);
                 Body::Question { line, rows }
             }
-            // Words of the turn's own, about why it began or how it ended, which the agent did not say.
-            ItemKind::Wake | ItemKind::Interruption => {
+            // Words of the turn's own, which the agent did not say: why it began, how it ended, or that the agent
+            // compacted its context, which T3 Code shows among the turn's work.
+            ItemKind::Wake | ItemKind::Interruption | ItemKind::Compaction => {
                 let words = Text::new(app, "").fg(theme.muted);
                 column.add(&quote(app, theme.muted, &words));
                 Body::Note(words)

@@ -6,9 +6,9 @@ use super::protocol::{
     RateLimitSnapshot, RateLimitWindow, RequestId, Sandbox, SandboxKind, SettingsNotification, ThreadItem,
     ThreadResponse, ToolStatus, Turn, TurnStatus,
 };
-use crate::agent::Given;
+use crate::agent::{Compacted, Given};
 use nullcode_protocol::{ItemKind, Limit, Setting, Settings, Used, Window};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 
 /// What the agent does to the turn.
@@ -102,6 +102,8 @@ pub struct Translator {
     /// What Codex last said of a failure it is not trying again, why the turn fails if Codex gives no reason of its
     /// own.
     error: Option<String>,
+    /// The compactions of the conversation's context started and not yet ended, by their ids.
+    compacting: HashSet<String>,
 }
 
 /// A message or reasoning summary as far as it has been shown. It becomes an item only once it holds more than
@@ -154,7 +156,7 @@ const PARTS: &str = "\n\n";
 impl Translator {
     /// The translation of the turn Codex named `turn`.
     pub fn new(turn: String) -> Self {
-        Self { turn, texts: HashMap::new(), calls: HashMap::new(), error: None }
+        Self { turn, texts: HashMap::new(), calls: HashMap::new(), error: None, compacting: HashSet::new() }
     }
 
     pub fn turn(&self) -> &str {
@@ -181,7 +183,17 @@ impl Translator {
             }
             Notification::Error(error) if !error.will_retry => self.error = Some(error.error.message),
             Notification::ServerRequestResolved(resolved) => steps.push(Step::Resolved(resolved.request_id)),
-            Notification::TurnCompleted(completed) => steps.push(Step::Ended(self.ended(completed.turn))),
+            Notification::TurnCompleted(completed) => {
+                // A compaction that fails can end the turn without Codex saying it ended, as T3 Code finds.
+                let ended = match completed.turn.status {
+                    TurnStatus::Interrupted => Compacted::Stopped,
+                    _ => Compacted::Failed(None),
+                };
+                for id in std::mem::take(&mut self.compacting) {
+                    compacted(id, &ended, &mut steps);
+                }
+                steps.push(Step::Ended(self.ended(completed.turn)));
+            }
             Notification::ThreadSettingsUpdated(SettingsNotification { thread_settings: said }) => {
                 let settings =
                     running(said.model.as_deref(), said.approval_policy.as_ref(), said.sandbox_policy.as_ref());
@@ -203,6 +215,9 @@ impl Translator {
             ThreadItem::Reasoning { id, summary, .. } => {
                 let text = self.texts.entry(id.clone()).or_insert_with(|| Text::new(ItemKind::Thinking));
                 text.show(&id, &summary.join(PARTS), steps);
+            }
+            ThreadItem::ContextCompaction { id } => {
+                self.compacting.insert(id);
             }
             item => {
                 if let Some((id, title)) = call(&item) {
@@ -226,6 +241,10 @@ impl Translator {
         let (id, whole) = match &item {
             ThreadItem::AgentMessage { id, text } | ThreadItem::Plan { id, text } => (id, text.clone()),
             ThreadItem::Reasoning { id, summary, .. } => (id, summary.join(PARTS)),
+            ThreadItem::ContextCompaction { id } => {
+                self.compacting.remove(id);
+                return compacted(id.clone(), &Compacted::Done(None), steps);
+            }
             item => {
                 let Some((id, title)) = call(item) else { return };
                 // A call Codex ends without having said it started is shown whole as it ends.
@@ -265,6 +284,12 @@ impl Translator {
                 .unwrap_or_else(|| "Codex ended this turn as failed, without saying why.".to_owned())),
         }
     }
+}
+
+/// The steps that show the compaction `key` ended as `ended`.
+fn compacted(key: String, ended: &Compacted, steps: &mut Vec<Step>) {
+    steps.push(Step::Start { key: key.clone(), kind: ItemKind::Compaction, text: ended.words() });
+    steps.push(if ended.failed() { Step::Fail { key } } else { Step::Complete { key } });
 }
 
 /// The id and title of `item`, if it is a tool call: what it runs, edits, or looks at, on one line.

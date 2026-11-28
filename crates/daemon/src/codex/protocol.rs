@@ -1202,6 +1202,10 @@ pub enum ThreadItem {
         id: String,
         path: String,
     },
+    /// Codex compacting the conversation's context.
+    ContextCompaction {
+        id: String,
+    },
     #[serde(other)]
     Other,
 }
@@ -1978,6 +1982,7 @@ mod tests {
             ThreadItem::Reasoning { id: "item".to_owned(), summary: vec!["Thinking".to_owned()] },
             ThreadItem::WebSearch { id: "item".to_owned(), query: "rust".to_owned() },
             ThreadItem::ImageView { id: "item".to_owned(), path: "/work/a.png".to_owned() },
+            ThreadItem::ContextCompaction { id: "item".to_owned() },
         ];
         let statuses = [ToolStatus::InProgress, ToolStatus::Completed, ToolStatus::Failed, ToolStatus::Declined];
         for status in statuses {

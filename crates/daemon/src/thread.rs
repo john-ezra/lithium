@@ -4,9 +4,9 @@ use crate::delegation;
 use crate::store::{Journal, Store, StoredThread, Unrecorded};
 use crate::watch::{self, WatchRead};
 use nullcode_protocol::{
-    Answer, Attachment, DelegatedFrom, Head, Input, Item, ItemId, ItemKind, ItemState, Limits, Organize, Project,
-    ProjectId, PullRequestLink, PullRequestSnapshot, PullRequestWatch, Question, Remembered, Reply, Selection, SendId,
-    Settings, Takes, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadState, ThreadSummary,
+    Answer, Attachment, CommandList, DelegatedFrom, Head, Input, Item, ItemId, ItemKind, ItemState, Limits, Organize,
+    Project, ProjectId, PullRequestLink, PullRequestSnapshot, PullRequestWatch, Question, Remembered, Reply, Selection,
+    SendId, Settings, Takes, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadState, ThreadSummary,
     WaitingMessage,
 };
 use std::io;
@@ -37,6 +37,8 @@ pub(crate) enum ListChange {
     ProjectGone(ProjectId),
     /// What is now remembered of the user's choices on the agent of this name.
     Remembered(String, Remembered),
+    /// The commands and skills the agent of this name now offers in this folder, as its provider has just said.
+    Commands(String, String, CommandList),
 }
 
 /// How long an interrupted agent has to stop before the daemon ends its turn without it.

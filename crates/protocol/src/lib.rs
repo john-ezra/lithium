@@ -521,7 +521,8 @@ pub enum DaemonMessage {
         agent: String,
         models: ModelList,
     },
-    /// The commands and skills the agent named `agent` offers in `folder`, as a [`ClientMessage::Commands`] asked.
+    /// The commands and skills the agent named `agent` offers in `folder`, as a [`ClientMessage::Commands`] asked, or,
+    /// to a client that follows the list, unasked, once the agent's provider has said they changed.
     Commands {
         agent: String,
         folder: String,
@@ -1672,6 +1673,9 @@ pub enum ItemKind {
     /// What the daemon tells the user of the turn, in its own words, such as that the agent runs in another mode than
     /// the one chosen. It joins the conversation complete.
     Notice,
+    /// That the agent compacted the conversation's context, as `/compact` asks, and how that ended, in words for the
+    /// user. It joins the conversation complete as the compaction ends, and fails where the compaction failed.
+    Compaction,
 }
 
 impl ItemKind {

@@ -1,7 +1,7 @@
 //! Turns the lines Claude's adapter writes, the Agent SDK's messages and the adapter's own failure, into the
 //! changes to a turn they stand for. It depends on nothing but the lines, so a recorded session replays exactly.
 
-use crate::agent::Given;
+use crate::agent::{Compacted, Given};
 use nullcode_protocol::{
     Choice, DecodeError, ItemKind, Limit, Models, Question, Reply, Setting, Settings, Used, Window, decode,
 };
@@ -383,6 +383,15 @@ struct EventKind {
     kind: String,
 }
 
+/// How many tokens the context held before and after a compaction, as Claude Code says.
+#[derive(Deserialize)]
+struct CompactMetadata {
+    #[serde(default, deserialize_with = "lenient")]
+    pre_tokens: Option<f64>,
+    #[serde(default, deserialize_with = "lenient")]
+    post_tokens: Option<f64>,
+}
+
 /// The parts of a line that say what it means between turns, and for a message Claude has yet to take up.
 #[derive(Deserialize)]
 struct Kind {
@@ -475,6 +484,8 @@ pub struct Translator {
     /// turn holds that call.
     requests: HashMap<u64, (Key, Option<String>)>,
     keys: Keys,
+    /// Whether Claude Code has said it is compacting the context, and has yet to say how that ended.
+    compacting: bool,
 }
 
 #[derive(Default)]
@@ -689,6 +700,7 @@ impl Translator {
                 return Ok(steps);
             }
         };
+        self.hear_compaction(&message, &mut steps);
         match message {
             Message::System { subtype, session_id, model, permission_mode, .. } if subtype == "init" => {
                 if let Some(session) = session_id {
@@ -820,6 +832,33 @@ impl Translator {
             _ => {}
         }
         Ok(steps)
+    }
+
+    /// Shows how a compaction of the context ended, as `message` says, as T3 Code shows it: done at the boundary
+    /// Claude Code marks, with how many tokens the context held before and after where it says both, or, where a
+    /// status after the compaction began says it failed, failed, or stopped if the user interrupted the turn.
+    fn hear_compaction(&mut self, message: &Message, steps: &mut Vec<Step>) {
+        let Message::System { subtype, status, compact_result, compact_error, compact_metadata, .. } = message else {
+            return;
+        };
+        let ended = match (subtype.as_str(), status.as_deref(), compact_result.as_deref()) {
+            ("status", Some("compacting"), _) => {
+                self.compacting = true;
+                return;
+            }
+            ("compact_boundary", ..) => {
+                let (before, after) =
+                    compact_metadata.as_ref().map_or((None, None), |said| (said.pre_tokens, said.post_tokens));
+                Compacted::Done(before.zip(after.filter(|after| after.is_finite() && *after > 0.0)))
+            }
+            ("status", _, Some("failed")) if self.compacting && self.interrupted => Compacted::Stopped,
+            ("status", _, Some("failed")) if self.compacting => Compacted::Failed(compact_error.clone()),
+            _ => return,
+        };
+        self.compacting = false;
+        let key = self.keys.next();
+        steps.push(Step::Start { key, kind: ItemKind::Compaction, text: ended.words() });
+        steps.push(if ended.failed() { Step::Fail { key } } else { Step::Complete { key } });
     }
 
     fn stream(&mut self, event: StreamEvent, steps: &mut Vec<Step>) {
@@ -964,6 +1003,17 @@ enum Message {
         permission_mode: Option<String>,
         #[serde(default, deserialize_with = "lenient")]
         tasks: Option<Vec<Task>>,
+        /// What `status` says Claude Code is doing, such as compacting the context.
+        #[serde(default, deserialize_with = "lenient")]
+        status: Option<String>,
+        /// How the compaction a `status` follows ended, `success` or `failed`, and why it failed.
+        #[serde(default, deserialize_with = "lenient")]
+        compact_result: Option<String>,
+        #[serde(default, deserialize_with = "lenient")]
+        compact_error: Option<String>,
+        /// What a `compact_boundary` says of the compaction it marks.
+        #[serde(default, deserialize_with = "lenient")]
+        compact_metadata: Option<CompactMetadata>,
     },
     /// Claude Code's word, which it sends as the limits on a claude.ai plan change, of one of their windows.
     RateLimitEvent {
