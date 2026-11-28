@@ -36,16 +36,18 @@ const ONLY_THE_INPUT: &str = "Use only the input below. Do not use tools, read o
 const ITS_OWN: [&str; 4] = [".agents", ".agents/skills", ".gemini", ".gemini/skills"];
 
 impl Antigravity {
-    /// How Antigravity writes, through an `agy` of its own for each text.
+    /// How Antigravity writes, through an `agy` of its own for each text, saying why it did not with the account's
+    /// values and key hidden.
     pub fn writer(&self) -> Write {
         let antigravity = self.clone();
         Arc::new(move |writing| {
             let antigravity = antigravity.clone();
             Box::pin(async move {
-                match tokio::time::timeout(WRITING_LIMIT, antigravity.write(writing)).await {
+                let written = match tokio::time::timeout(WRITING_LIMIT, antigravity.write(writing)).await {
                     Ok(written) => written,
                     Err(_) => Err("Antigravity text generation timed out.".to_owned()),
-                }
+                };
+                written.map_err(|why| antigravity.launching.now().hidden(&why))
             })
         })
     }

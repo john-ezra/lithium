@@ -18,12 +18,12 @@ const NO_SESSION_PERSISTENCE: &str = "--no-session-persistence";
 const NO_SESSION_PERSISTENCE_REJECTED: &str = "error: unknown option '--no-session-persistence'";
 
 /// How Claude writes, run as the user's own program by `git`, as `gh` is, under the variables of the account
-/// `launching` starts.
+/// `launching` starts, saying why it did not with the account's values hidden.
 pub fn claude(git: &Git, launching: Launching) -> Write {
     let git = git.clone();
     Arc::new(move |writing| {
-        let (git, variables) = (git.clone(), variables(&launching));
-        Box::pin(async move { write(&git, &variables, writing).await })
+        let (git, variables, setup) = (git.clone(), variables(&launching), launching.now());
+        Box::pin(async move { write(&git, &variables, writing).await.map_err(|why| setup.hidden(&why)) })
     })
 }
 

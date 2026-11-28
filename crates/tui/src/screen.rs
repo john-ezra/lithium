@@ -204,7 +204,7 @@ pub fn build(
         agents,
         actions,
         rewind,
-        rewinding: None,
+        rewinding: HashMap::new(),
         issues,
         search,
         searched_from: None,
@@ -213,6 +213,7 @@ pub fn build(
         schedules,
         schedules_on: Machine::HERE,
         accounts_on: Machine::HERE,
+        issues_on: Machine::HERE,
         schedules_of: HashMap::new(),
         writer,
         writer_on: Machine::HERE,
@@ -717,10 +718,13 @@ struct Screen {
     agents: Agents,
     actions: Actions,
     rewind: Rewind,
-    /// The rewind asked of the daemon and not yet answered: of which thread, to before which message, and that
-    /// message's prompt, which goes back to the thread's box once the thread is rewound.
-    rewinding: Option<(ThreadAt, ItemId, String)>,
+    /// Each rewind asked of a daemon and not yet answered, by its thread and the message it rewinds to before, with
+    /// that message's prompt, which goes back to the thread's box once the thread is rewound, as T3 Code tracks a
+    /// rewind by its thread.
+    rewinding: HashMap<(ThreadAt, ItemId), String>,
     issues: Issues,
+    /// The machine whose Linear connection and issues the issues view holds: the page's when it last showed.
+    issues_on: Machine,
     search: Search,
     /// The view the search shows in place of, which stays as it was, unseen, for escape to give back, and what had the
     /// keyboard in it.
@@ -1224,6 +1228,10 @@ impl Screen {
         }
         if key.matches("ctrl+l") {
             if self.reachable() {
+                // As the scheduled tasks view does, so that nothing of another machine's shows or is acted on here.
+                if std::mem::replace(&mut self.issues_on, self.on) != self.on {
+                    self.issues.forget();
+                }
                 let asked = self.issues.show();
                 self.cover(app, Over::Issues);
                 self.issues_asked(app, Some(asked));
@@ -2048,7 +2056,7 @@ impl Screen {
     /// stands, if a thread the daemon has shows and the daemon can be asked.
     fn show_actions(&mut self, app: &App) {
         if let Some(thread) = self.shown_id().filter(|_| self.reachable()) {
-            let request = self.actions.show(thread.id);
+            let request = self.actions.show(thread);
             if !(self.send)(thread.machine, ClientMessage::GitStatus { thread: thread.id, request }) {
                 self.actions.unanswered(DROPPED);
             }
@@ -2216,7 +2224,7 @@ impl Screen {
         match self.rewind.key(app, key) {
             Some(rewind::Chosen::Rewind { thread, message, files, prompt }) => {
                 if self.reachable() && (self.send)(self.on, ClientMessage::Rewind { thread, message, files }) {
-                    self.rewinding = Some((At::new(self.on, thread), message, prompt));
+                    self.rewinding.insert((At::new(self.on, thread), message), prompt);
                 }
                 self.reveal(app);
             }
@@ -2230,11 +2238,7 @@ impl Screen {
     /// prompt of a rewind asked here goes back to the thread's box below what it holds, as T3 Code puts it back, or
     /// the page says why not.
     fn rewound(&mut self, app: &App, id: ThreadAt, message: ItemId, refused: Option<&str>) {
-        let Some((thread, asked, prompt)) = self.rewinding.take() else { return };
-        if (thread, asked) != (id, message) {
-            self.rewinding = Some((thread, asked, prompt));
-            return;
-        }
+        let Some(prompt) = self.rewinding.remove(&(id, message)) else { return };
         match refused {
             Some(reason) => self.tell(id, &format!("Not rewound: {}", shown_reason(app, reason))),
             None => {
@@ -2320,7 +2324,7 @@ impl Screen {
             }
             Some(actions::Asked::Act { request, act }) => {
                 if let Some(thread) = self.actions.thread()
-                    && !(self.send)(self.on, ClientMessage::GitAct { thread, request, act })
+                    && !(self.send)(thread.machine, ClientMessage::GitAct { thread: thread.id, request, act })
                 {
                     self.actions.unanswered(DROPPED);
                 }
@@ -2355,15 +2359,16 @@ impl Screen {
         match asked {
             Some(issues::Asked::Back) => return self.reveal(app),
             Some(issues::Asked::Ask { request, ask }) => {
-                if !(self.send)(self.on, ClientMessage::Linear { request, ask }) {
+                if !(self.send)(self.issues_on, ClientMessage::Linear { request, ask }) {
                     self.issues.unanswered(DROPPED);
                 }
             }
             Some(issues::Asked::Start { project, text }) => {
-                if let Some(folder) = self.list.on(self.on).project(project).map(|project| project.folder.clone()) {
+                let on = self.issues_on;
+                if let Some(folder) = self.list.on(on).project(project).map(|project| project.folder.clone()) {
                     let (_, agent, _) = self.here();
-                    let new = self.new_from_here(self.on, agent, folder);
-                    self.show_page(app, self.on, Shown::New(new));
+                    let new = self.new_from_here(on, agent, folder);
+                    self.show_page(app, on, Shown::New(new));
                     self.message.set_text(&text);
                     return self.follow_box(app, false);
                 }
@@ -2404,7 +2409,7 @@ impl Screen {
             && let Some(thread) = self.actions.thread()
         {
             let request = self.actions.reading();
-            if !(self.send)(self.on, ClientMessage::GitStatus { thread, request }) {
+            if !(self.send)(thread.machine, ClientMessage::GitStatus { thread: thread.id, request }) {
                 self.actions.unanswered(DROPPED);
             }
         }
@@ -2791,7 +2796,7 @@ impl Screen {
             }
             None => Vec::new(),
         };
-        let (request, turn) = self.changes.reading(thread.id, turns);
+        let (request, turn) = self.changes.reading(thread, turns);
         if !(self.send)(thread.machine, ClientMessage::Diff { thread: thread.id, request, turn }) {
             self.changes.unanswered(app, DROPPED);
         }
@@ -3522,6 +3527,12 @@ impl Screen {
                     self.hide(Over::Search);
                     self.over = Some(over);
                     self.view_of(over).visible(true);
+                    match over {
+                        Over::Rewind => self.rewind.shown_again(),
+                        Over::List => self.list.shown_again(),
+                        Over::Schedules => self.schedules.shown_again(app),
+                        _ => {}
+                    }
                     if let Some(focused) = focused {
                         app.focus(&focused);
                     }
@@ -5878,5 +5889,67 @@ mod tests {
         assert!(rows(&far_page)[0].ends_with("on mini · idle"), "{far_page}");
         assert_eq!(rows(&one_down)[0], "Threads mini reconnecting · 1 asking", "{one_down}");
         assert_eq!(sent.borrow().last(), Some(&(Machine::HERE, ClientMessage::Open { thread: ThreadId(2) })));
+    }
+
+    /// Ctrl+L on a thread of another machine shows nothing of this machine's Linear connection and issues while that
+    /// machine's are read, and no key acts on them there: x disconnects nothing, and l links nothing.
+    #[test]
+    fn the_issues_of_one_machine_neither_show_nor_act_on_another_machines_thread_of_the_same_number() {
+        use nullcode_protocol::{Binding, IssueRow, LinearAnswer, LinearAsk, LinearStatus, TeamIssues};
+        let (app, machines, sent) = among(100, 24, Start::Thread(Box::new(earlier())), &["mini"], |_| Machine::HERE);
+        let mini = machines.named("mini").unwrap();
+        let list = |projects, threads| {
+            let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
+            DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
+        };
+        app.proxy().send(list(projects_of(&threads()), threads())).unwrap();
+        let far = vec![summary(1, "/Users/someone/app", "Port the app", ThreadState::Idle)];
+        app.proxy().send(On { machine: mini, said: list(projects_of(&far), far) }).unwrap();
+        let answer = |answer| {
+            let Some((_, ClientMessage::Linear { request, .. })) = sent.borrow().last().cloned() else { panic!() };
+            app.proxy().send(DaemonMessage::Linear { request, answer }).unwrap();
+            settled(&app)
+        };
+        app.press("ctrl+l");
+        settled(&app);
+        let project = project_of(PROJECT);
+        let teams = vec![nullcode_protocol::Team { key: "ENG".to_owned(), name: "Engineering".to_owned() }];
+        let bindings = vec![Binding { project, teams: vec!["ENG".to_owned()] }];
+        let account = Some("ada".to_owned());
+        let status = LinearStatus { connected: true, account, workspace: None, detail: None, teams, bindings };
+        answer(LinearAnswer::Status { status });
+        let issue = IssueRow {
+            key: "ENG-7".to_owned(),
+            title: "The flaky test".to_owned(),
+            url: "https://linear.app/stand-in/issue/ENG-7".to_owned(),
+            state: "Todo".to_owned(),
+            closed: false,
+            assignee: None,
+            updated_at: "2026-01-01T00:00:00.000Z".to_owned(),
+        };
+        let here = answer(LinearAnswer::Issues {
+            teams: vec![TeamIssues { team: "ENG".to_owned(), project, issues: vec![issue], error: None }],
+        });
+        app.press("escape");
+        app.press("ctrl+t");
+        choose(&app, "Port the app");
+        app.press("enter");
+        let far_thread =
+            Thread { folder: "/Users/someone/app".to_owned(), project: project_of("/Users/someone/app"), ..earlier() };
+        app.proxy().send(On { machine: mini, said: DaemonMessage::Opened { thread: far_thread } }).unwrap();
+        settled(&app);
+        app.press("ctrl+l");
+        let there = settled(&app);
+        let asked = sent.borrow().len();
+        app.press("x");
+        app.press("l");
+        settled(&app);
+
+        assert!(here.contains("ada") && here.contains("ENG-7"), "{here}");
+        assert!(!there.contains("ada") && !there.contains("ENG-7"), "{there}");
+        let status = matches!(&sent.borrow()[asked - 1], (on, ClientMessage::Linear { ask: LinearAsk::Status, .. }) if *on == mini);
+        assert!(status, "{:?}", sent.borrow().last());
+        let acted = |(_, message): &(Machine, ClientMessage)| matches!(message, ClientMessage::Linear { .. });
+        assert!(!sent.borrow()[asked..].iter().any(acted), "{:?}", &sent.borrow()[asked..]);
     }
 }

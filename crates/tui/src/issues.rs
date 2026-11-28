@@ -130,6 +130,13 @@ impl Issues {
         self.typed.clear();
     }
 
+    /// Forgets the connection and the issues it holds, and every ask yet to be answered, for another daemon's yet to
+    /// be told.
+    pub fn forget(&mut self) {
+        (self.said, self.listed, self.cursor) = (None, None, 0);
+        (self.asked, self.listing, self.linking, self.waiting) = (0, 0, 0, false);
+    }
+
     fn ask(&mut self, ask: LinearAsk) -> Asked {
         self.requests += 1;
         self.waiting = true;

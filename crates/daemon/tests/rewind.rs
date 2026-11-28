@@ -12,10 +12,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 /// An agent that writes, in each turn, a file of its folder named by the turn's message, and that can rewind, saying
-/// to `rewound` what it was rewound to before.
+/// to `rewound` what it was rewound to before, unless its provider `refuses`, as Codex does for a turn from before the
+/// daemon started.
 struct Writer {
     folder: PathBuf,
     rewound: Arc<Mutex<Vec<ItemId>>>,
+    refuses: bool,
 }
 
 impl Agent for Writer {
@@ -34,6 +36,9 @@ impl Agent for Writer {
     }
 
     fn rewind(&mut self, to: ItemId, _kept: usize) -> RewindFuture<'_> {
+        if self.refuses {
+            return Box::pin(std::future::ready(Err("Codex could not take the conversation back".to_owned())));
+        }
         self.rewound.lock().unwrap().push(to);
         Box::pin(std::future::ready(Ok(())))
     }
@@ -71,7 +76,7 @@ async fn a_thread_rewound_to_before_a_message_with_its_files_is_as_it_was_before
     let rewound = Arc::new(Mutex::new(Vec::new()));
     let told = rewound.clone();
     let agents = Agents::new().register("writer", move |folder, _| -> Box<dyn Agent> {
-        Box::new(Writer { folder: folder.to_owned(), rewound: told.clone() })
+        Box::new(Writer { folder: folder.to_owned(), rewound: told.clone(), refuses: false })
     });
     start_daemon(&path, agents);
     let project = repository(&path, "project");
@@ -105,13 +110,52 @@ async fn a_thread_rewound_to_before_a_message_with_its_files_is_as_it_was_before
     assert!(!folder.join("second.txt").exists(), "the file the rewound turn wrote is still there");
 }
 
+/// A rewind with files that the provider refuses leaves the folder as it is, the user's staged changes included, as
+/// T3 Code leaves it, asking the provider first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rewind_the_provider_refuses_leaves_the_files_and_what_the_user_staged() {
+    let path = SocketPath::new();
+    let agents = Agents::new().register("writer", |folder, _| -> Box<dyn Agent> {
+        Box::new(Writer { folder: folder.to_owned(), rewound: Arc::default(), refuses: true })
+    });
+    start_daemon(&path, agents);
+    let project = repository(&path, "project");
+    let mut client = Client::join(&path.0).await;
+    let start = ClientMessage::Start {
+        agent: Some("writer".to_owned()),
+        folder: text(&project).to_owned(),
+        worktree: Some(NewWorktree { branch: None }),
+        send_id: SendId::new().unwrap(),
+    };
+    client.send(start).await;
+    let mut thread = loop {
+        if let Some(DaemonMessage::Opened { thread }) = client.message().await {
+            break thread;
+        }
+    };
+    let folder = PathBuf::from(&thread.folder);
+    client.exchange(&mut thread, "first").await;
+    client.exchange(&mut thread, "second").await;
+    turn_paths(&mut client, &thread, thread.turns[1]).await;
+    std::fs::write(folder.join("first.txt"), "staged").unwrap();
+    git(&folder, &["add", "first.txt"]);
+    std::fs::write(folder.join("first.txt"), "unstaged").unwrap();
+
+    client.send(ClientMessage::Rewind { thread: thread.id, message: thread.turns[1], files: true }).await;
+    while !matches!(client.message().await.expect("the daemon answers"), DaemonMessage::NotRewound { .. }) {}
+
+    assert_eq!(std::fs::read_to_string(folder.join("first.txt")).unwrap(), "unstaged");
+    assert_eq!(git(&folder, &["show", ":first.txt"]), "staged", "what the user staged is gone");
+    assert!(folder.join("second.txt").exists(), "the file the turn not rewound wrote is gone");
+}
+
 /// Deleted, a thread takes its checkpoints out of its folder's repository, as T3 Code does, and leaves another
 /// thread's of the same folder there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thread_deleted_takes_its_checkpoints_and_leaves_another_threads() {
     let path = SocketPath::new();
     let agents = Agents::new().register("writer", |folder, _| -> Box<dyn Agent> {
-        Box::new(Writer { folder: folder.to_owned(), rewound: Arc::default() })
+        Box::new(Writer { folder: folder.to_owned(), rewound: Arc::default(), refuses: false })
     });
     start_daemon(&path, agents);
     let project = repository(&path, "project");

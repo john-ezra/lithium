@@ -7,7 +7,8 @@
 //!
 //! The values of an account's variables and its API key are kept in that file and nowhere else. They are handed to
 //! the account's provider's own program, in its environment, and are never written to the log, a thread, or anything
-//! a client is sent: a client is told only the variables' names, and whether a key is set.
+//! a client is sent: a client is told only the variables' names, and whether a key is set; and what a program says of
+//! why it failed is kept and told with each of them hidden, as [`Setup::hidden`] says.
 
 use crate::agent::{Commander, Constructor, Lister};
 use crate::daemon::Agents;
@@ -30,6 +31,12 @@ const LONGEST_ID: usize = 64;
 /// The variables whose value names a folder, whose leading `~` T3 Code reads as the home folder, since the program
 /// they are handed to reads no `~` itself.
 const FOLDERS: &[&str] = &["CODEX_HOME", "CLAUDE_CONFIG_DIR"];
+
+/// What stands in place of an account's value or key in what its program says.
+const HIDDEN: &str = "[hidden]";
+
+/// The fewest characters of a value or key that is hidden in what its program says.
+const HIDDEN_FROM: usize = 8;
 
 /// A provider whose program threads run on, under each of the user's accounts with it, as
 /// [`Agents::provide`](crate::Agents::provide) registers it.
@@ -106,6 +113,17 @@ impl Setup {
             environment.push((name.into(), value));
         }
         environment
+    }
+
+    /// `said`, what the account's program or its provider said of why it failed, with each of the account's values
+    /// and its key in it written as [`HIDDEN`], the longest first, but for one shorter than [`HIDDEN_FROM`] characters,
+    /// which ordinary words could not be told from: a program may echo its environment as it fails, and what it says
+    /// is kept in a thread and told to its clients.
+    pub(crate) fn hidden(&self, said: &str) -> String {
+        let values = self.variables.iter().map(|(_, value)| value.as_str()).chain(self.key.as_deref());
+        let mut secrets: Vec<&str> = values.filter(|value| value.chars().count() >= HIDDEN_FROM).collect();
+        secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+        secrets.into_iter().fold(said.to_owned(), |said, secret| said.replace(secret, HIDDEN))
     }
 
     /// The account's variables, each with its value as its program is given it, a leading `~` of a folder's read as

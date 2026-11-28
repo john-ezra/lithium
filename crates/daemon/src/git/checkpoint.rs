@@ -8,11 +8,13 @@
 //!   no hook, signs nothing, and writes its objects to the repository, where they are kept as long as the ref is.
 //! - A restore puts the folder back as a checkpoint holds it: each file Git tracks or does not ignore is as the
 //!   checkpoint has it, one the checkpoint lacks is removed, the index is put back at `HEAD` for the folder, and
-//!   nothing outside the folder, and no file Git ignores, is touched. `HEAD` and every branch stay where they are.
+//!   nothing outside the folder, and no file Git ignores as the restore begins, is touched, whatever ignore rules the
+//!   checkpoint brings back. `HEAD` and every branch stay where they are.
 
 use super::diff::Deadline;
 use super::{Git, PRINTED, Purpose, Ran, STATUS_PRINTED, actions::Scratch};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
@@ -138,6 +140,23 @@ impl Git {
             run(vec!["reset", "--quiet", "--", "."]).await?.succeeded("Git cannot put the index back")?;
             Ok::<(), String>(())
         };
+        // A file Git ignores now holds what no checkpoint does, as `.env` may, so the ignore rules the checkpoint
+        // brings back must not have it cleaned away.
+        let ignored = ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "--full-name", "-z"];
+        let purpose = Purpose::Checkpoint(Deadline::after(CHECKPOINT_LIMIT));
+        let ignored = self.output(folder, purpose, STATUS_PRINTED, ignored.into_iter().chain(["--", "."])).await?;
+        if ignored.cut || ignored.status.code() != Some(0) {
+            return Err(super::actions::ran(ignored).refused("Git cannot list the files it ignores"));
+        }
+        let cleaning = |how: &str| {
+            let kept = ignored.stdout.split(|byte| *byte == 0).filter(|path| !path.is_empty());
+            let kept = kept.flat_map(|path| [OsString::from("-e"), anchored(path)]);
+            ["clean", how].map(OsString::from).into_iter().chain(kept).chain(["--", "."].map(OsString::from))
+        };
+        let clean = async |how: &str| {
+            let purpose = Purpose::Checkpoint(Deadline::after(CHECKPOINT_LIMIT));
+            self.run(folder, purpose, STATUS_PRINTED, cleaning(how)).await
+        };
         let with_tree = format!("--with-tree={commit}");
         let listing = ["ls-files", "--cached", &with_tree, "-z", "--", "."];
         let purpose = Purpose::Checkpoint(Deadline::after(CHECKPOINT_LIMIT));
@@ -158,7 +177,7 @@ impl Git {
         let mut cleaned = None;
         for _ in 0..CLEANS {
             remade()?;
-            let ran = run(vec!["clean", "-fd", "--", "."]).await?;
+            let ran = clean("-fd").await?;
             let again = ran.code == Some(0) && removed(&ran.stdout, "Removing ");
             cleaned = Some(ran);
             if !again {
@@ -168,7 +187,7 @@ impl Git {
         let cleaned = cleaned.expect("the folder is cleaned at least once");
         if cleaned.code == Some(0) && removed(&cleaned.stdout, "Removing ") {
             remade()?;
-            let left = run(vec!["clean", "-dn", "--", "."]).await?;
+            let left = clean("-dn").await?;
             if removed(&left.stdout, "Would remove ") {
                 put_back_index().await?;
                 return Err("Could not clean the checkpoint workspace: untracked files remain.".to_owned());
@@ -221,6 +240,19 @@ impl Git {
             return;
         }
     }
+}
+
+/// The ignore rule that matches `path`, a path from the top of the repository as `git ls-files` prints it, and nothing
+/// else: anchored there, with every character a rule reads as a pattern taken as itself.
+fn anchored(path: &[u8]) -> OsString {
+    let mut rule = vec![b'/'];
+    for byte in path {
+        if matches!(byte, b'\\' | b'*' | b'?' | b'[') {
+            rule.push(b'\\');
+        }
+        rule.push(*byte);
+    }
+    OsString::from_vec(rule)
 }
 
 /// Whether `printed`, what a `git clean` printed, has a line that begins with `mark`.
@@ -303,6 +335,25 @@ mod tests {
         assert_eq!(git(&top, &["rev-parse", "HEAD"]), head);
         let status = git(&top, &["status", "--porcelain"]);
         assert_eq!(status, "MM outside.txt\n M work/kept.txt\n?? work/new.txt", "the index is not as it should be");
+    }
+
+    /// A file Git ignores as a restore begins is left, though the ignore rules the checkpoint brings back do not
+    /// ignore it: a `.env` kept out of Git is in no checkpoint, so nothing could bring it back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restore_leaves_what_git_ignored_as_it_began_whatever_rules_it_brings_back() {
+        let directory = TestDirectory::new();
+        let (_, work) = repository(&directory);
+        let git_runs = Git::with_settings("/dev/null");
+        std::fs::write(work.join(".gitignore"), "*.tmp\n").unwrap();
+        let reference = "refs/nullcode/checkpoints/test/0";
+        git_runs.capture(&work, reference, None).await.unwrap();
+        std::fs::write(work.join(".gitignore"), "*.tmp\n.env\n").unwrap();
+        std::fs::write(work.join(".env"), "KEY=kept\n").unwrap();
+
+        git_runs.restore(&work, reference).await.unwrap();
+
+        assert_eq!(read(&work.join(".gitignore")).as_deref(), Some("*.tmp\n"));
+        assert_eq!(read(&work.join(".env")).as_deref(), Some("KEY=kept\n"), "a file Git ignored was cleaned away");
     }
 
     /// A turn's changes are what its own checkpoint holds that the one before it does not, never what an earlier

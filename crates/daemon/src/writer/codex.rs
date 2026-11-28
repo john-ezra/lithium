@@ -25,13 +25,15 @@ const NO_PLUGINS: [&str; 6] =
 const EFFORT: &str = "low";
 
 /// How Codex writes, run as the user's own program by `git`, as `gh` is, as the account `launching` starts it: under
-/// its variables, and with those of its launch arguments that `codex exec` shares, as T3 Code runs an instance's.
+/// its variables, and with those of its launch arguments that `codex exec` shares, as T3 Code runs an instance's,
+/// saying why it did not with the account's values hidden.
 pub fn codex(git: &Git, launching: Launching) -> Write {
     let git = git.clone();
     Arc::new(move |writing| {
-        let account = Account { variables: variables(&launching), arguments: launching.now().arguments };
+        let setup = launching.now();
+        let account = Account { variables: variables(&launching), arguments: setup.arguments.clone() };
         let git = git.clone();
-        Box::pin(async move { write(&git, &account, writing).await })
+        Box::pin(async move { write(&git, &account, writing).await.map_err(|why| setup.hidden(&why)) })
     })
 }
 
