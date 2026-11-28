@@ -112,11 +112,6 @@ impl Unread {
         Self { about: About::read(params.as_deref(), place), params }
     }
 
-    /// How much of Codex's line it holds, in bytes.
-    pub fn size(&self) -> usize {
-        self.params.as_ref().map_or(0, |params| params.get().len())
-    }
-
     /// The parameters as `T`; absent, they read as `null` would.
     fn read<T: DeserializeOwned>(&self) -> Result<T, DecodeError> {
         decode(self.params.as_deref().map_or("null", RawValue::get))

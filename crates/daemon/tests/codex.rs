@@ -925,24 +925,6 @@ async fn a_request_of_no_turn_made_before_the_turn_is_named_is_refused_at_once()
     assert_eq!(given, [turn_start(3, "conversation", "Go"), refused]);
 }
 
-/// What Codex writes of a turn before naming it is held only so far, four mebibytes, over a thousand times what Codex
-/// wrote before answering `turn/start` in any recording; past that, the turn cannot be followed, and says so.
-#[tokio::test(flavor = "multi_thread")]
-async fn what_codex_writes_of_the_turn_before_naming_it_is_held_only_so_far() {
-    let long = "x".repeat(1 << 20);
-    let item = |n: usize| json!({"type": "agentMessage", "id": format!("long-{n}"), "text": long});
-    let mut written: Vec<Value> = (0..5).map(|n| told("item/completed", "turn", item(n))).collect();
-    written.push(turn_started(3, "turn"));
-    written.extend(reply("turn", "Done."));
-    let exchanges = vec![exchange(json!({"id": 3, "method": "turn/start"}), written)];
-
-    let (thread, _) = tokio::time::timeout(Duration::from_secs(20), answering(exchanges, &["Go"], None)).await.unwrap();
-
-    let why = "Codex wrote more of this turn before saying it took the message than Null Code holds, so this turn \
-               was stopped.";
-    assert_eq!(conversation(&thread), [(UserMessage, "Go", false), (Failure, why, false)]);
-}
-
 /// Whose a message is is judged from its ids alone, before the rest of it is read, so what Codex writes of the last
 /// turn is passed over whatever else it holds, even what Null Code could not read, and the turn goes on, before Codex
 /// names it and after.

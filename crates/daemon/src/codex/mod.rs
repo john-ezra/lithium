@@ -408,14 +408,6 @@ impl CodexAgent {
     }
 }
 
-/// The most of what Codex writes of a turn before naming it that is held, in bytes: over a thousand times the most
-/// Codex wrote between being sent `turn/start` and answering it in any recording, 2,974 bytes, none of which was of a
-/// kind that is held.
-const HELD_AT_MOST: usize = 4 << 20;
-
-const HELD_TOO_MUCH: &str =
-    "Codex wrote more of this turn before saying it took the message than Null Code holds, so this turn was stopped.";
-
 /// A turn being followed: its app-server, which is the turn's alone until Codex ends the turn, so that dropping the
 /// turn ends it, and what Codex has said of the turn so far.
 ///
@@ -423,9 +415,9 @@ const HELD_TOO_MUCH: &str =
 /// answer to `turn/start` names the turn, since it answers this call and so cannot be another turn's. What is of
 /// another conversation, or, once the turn is named, of another turn, is passed over whatever else it holds, and a
 /// request declined, so that nothing of Codex's waits on it. What is of this conversation before the turn is named
-/// may be of this turn or of another, so it is held, in order, up to [`HELD_AT_MOST`], and judged once the turn is
-/// named. Only kinds of message that are of a turn are held: any other is dealt with as it comes, and a request of
-/// a kind Null Code does not answer is refused at once.
+/// may be of this turn or of another, so it is held, in order, and judged once the turn is named. Only kinds of
+/// message that are of a turn are held: any other is dealt with as it comes, and a request of a kind Null Code does
+/// not answer is refused at once.
 ///
 /// Codex owes the answer to `turn/start` at once, and the turn cannot go on without it, so no answer by the time it
 /// is due ends the turn, and so does an interrupt before it comes, which has no turn to name to Codex. The app-server,
@@ -439,8 +431,6 @@ struct Following<'t> {
     owed: Option<Owed>,
     /// What Codex wrote of the conversation before it named the turn, in order, not yet judged.
     held: VecDeque<Incoming>,
-    /// How much of Codex's lines is held, in bytes.
-    held_size: usize,
     /// The translation of the turn, once Codex has named it.
     translator: Option<Translator>,
     items: HashMap<String, OpenItem>,
@@ -547,8 +537,8 @@ impl Following<'_> {
                     None
                 }
                 Whose::Unnamed => {
-                    let size = message.size();
-                    self.hold(Incoming::Request { id, kind, message }, size)
+                    self.held.push_back(Incoming::Request { id, kind, message });
+                    None
                 }
                 Whose::Another => {
                     eprintln!("nullcoded: denied a request of Codex's about another turn or conversation");
@@ -564,8 +554,8 @@ impl Following<'_> {
             Incoming::Notification { kind, message } => match self.whose(&message.about, kind.place()) {
                 Whose::Ours => self.tell(kind, &message).await,
                 Whose::Unnamed => {
-                    let size = message.size();
-                    self.hold(Incoming::Notification { kind, message }, size)
+                    self.held.push_back(Incoming::Notification { kind, message });
+                    None
                 }
                 Whose::Another => {
                     eprintln!("nullcoded: passed over what Codex wrote of another turn or conversation");
@@ -586,21 +576,6 @@ impl Following<'_> {
             (_, Some(turn)) if turn == translator.turn() => Whose::Ours,
             _ => Whose::Another,
         }
-    }
-
-    /// Holds `incoming`, `size` bytes of Codex's, until the turn is named, returning how the turn ended if holding it
-    /// would hold more than Null Code holds.
-    fn hold(&mut self, incoming: Incoming, size: usize) -> Option<Ending> {
-        self.held_size += size;
-        if self.held_size > HELD_AT_MOST {
-            eprintln!("nullcoded: Codex wrote more before naming its turn than Null Code holds");
-            return Some(Ending {
-                well: false,
-                outcome: Err(Unfinished::Failed(TurnFailed(HELD_TOO_MUCH.to_owned()))),
-            });
-        }
-        self.held.push_back(incoming);
-        None
     }
 
     /// Reads the whole of `message`, a notification of this turn of the kind `kind`, and takes what it tells,
@@ -834,7 +809,6 @@ impl Agent for CodexAgent {
                 started,
                 owed: Some(owed),
                 held: VecDeque::new(),
-                held_size: 0,
                 translator: None,
                 items: HashMap::new(),
                 asked: HashMap::new(),
