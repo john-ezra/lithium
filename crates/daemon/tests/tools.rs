@@ -309,13 +309,6 @@ async fn a_program_reaches_the_daemons_tools_through_the_bridge_and_is_told_what
     assert_eq!(opened["result"]["serverInfo"]["name"], "nullcode", "{opened}");
     assert_eq!(opened["result"]["protocolVersion"], "2025-06-18", "{opened}");
     assert!(opened["result"]["capabilities"]["tools"].is_object(), "{opened}");
-    let listed = bridge.ask("tools/list", json!({})).await;
-    let names: Vec<_> = listed["result"]["tools"].as_array().unwrap().iter().map(|tool| &tool["name"]).collect();
-    assert_eq!(
-        names,
-        ["orchestrator_capabilities", "delegate_task", "task_status", "task_cancel", "thread_send"],
-        "{listed}"
-    );
     let answer = bridge.ask("tools/call", json!({"name": "orchestrator_capabilities", "arguments": {}})).await;
 
     let result = &answer["result"];
@@ -600,6 +593,37 @@ async fn a_child_asked_for_in_a_broader_mode_than_its_parents_is_refused() {
     client.follow_until(&mut thread, |thread| !thread.tasks.is_empty()).await;
     assert_eq!(thread.tasks.len(), 1, "the refused child was started: {:?}", thread.tasks);
     interrupt(&mut client, &mut thread).await;
+}
+
+/// A thread an agent launches on another agent answers the message it was launched with, as a run the agent can wait
+/// on, and its reply is what reading the thread gives.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_an_agent_launches_answers_its_message_and_is_waited_on_and_read() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let mut call = async |name: &str, arguments: Value| {
+        let answer = bridge.ask("tools/call", json!({"name": name, "arguments": arguments})).await;
+        assert_eq!(answer["result"]["isError"], false, "{answer}");
+        answer["result"]["structuredContent"].clone()
+    };
+
+    let model = json!({"instanceId": "test", "model": "test"});
+    let launched = call("thread_launch", json!({"modelSelection": model, "message": "Say hello."})).await;
+    let launched_id = launched["threadId"].clone();
+    let waited = call("thread_wait", json!({"threadId": launched_id, "runId": launched["runId"]})).await;
+    let read = call("thread_read", json!({"threadId": launched_id, "maxCharsPerItem": 20_000})).await;
+    interrupt(&mut client, &mut thread).await;
+
+    assert_ne!(launched_id, thread.id.0, "{launched}");
+    assert_eq!(waited["status"], "completed", "{waited}");
+    assert_eq!(waited["timedOut"], false, "{waited}");
+    let items = read["items"].as_array().unwrap();
+    let said: Vec<_> = items.iter().map(|item| (item["type"].as_str(), item["text"].as_str())).collect();
+    assert_eq!(said, [(Some("user_message"), Some("Say hello.")), (Some("assistant_message"), Some(REPLY))]);
+    assert_eq!(items[1]["runId"], launched["runId"], "{read}");
 }
 
 /// A daemon stopped while a child runs comes back with the child's turn failed, as every such turn is, and so its

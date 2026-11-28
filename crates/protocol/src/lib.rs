@@ -126,6 +126,7 @@ mod hex;
 mod local;
 mod log;
 pub mod machines;
+pub mod runs;
 mod send_id;
 mod terminal;
 pub mod tools;
@@ -768,7 +769,8 @@ pub enum ThreadEvent {
     LimitsChanged {
         limits: Limits,
     },
-    /// The thread's agent was handed a message to run on `selection`, which the thread runs on from then.
+    /// The thread runs on `selection` from then: its agent was handed a message to run on it, or an agent launched
+    /// the thread, with no message, to run on it.
     Selected {
         selection: Selection,
     },

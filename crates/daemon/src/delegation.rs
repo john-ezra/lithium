@@ -233,7 +233,7 @@ fn deleted() -> (TaskStatus, String) {
 
 /// Whether the child `thread` has settled: it runs no turn, no message waits, and every task it delegated has ended
 /// and been told of, so nothing more of the task is to come.
-fn settled(thread: &Snapshot) -> bool {
+pub(crate) fn settled(thread: &Snapshot) -> bool {
     let told = |task: &Task| task.ended.is_some() && task.delivered.is_some();
     thread.running_turn.is_none() && thread.waiting.is_empty() && thread.tasks.iter().all(told)
 }

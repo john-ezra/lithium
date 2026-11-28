@@ -2,7 +2,8 @@
 //! and stops it.
 
 use super::Caller;
-use super::mcp::{Calling, Failure, NOT_ACTIVE, Tool};
+use super::arguments::{interaction_mode, invalid, object, one_of, runtime_mode, text, timeout};
+use super::mcp::{Access, Calling, Failure, NOT_ACTIVE, Tool};
 use crate::delegation::{self, Asked, mode_name, status_name};
 use nullcode_protocol::{ItemKind, ItemState, RuntimeMode, Task, ThreadState};
 use serde_json::{Map, Value, json};
@@ -32,7 +33,7 @@ pub(super) const DELEGATE: Tool = Tool {
                   checkout of its own. Returns its `taskId` at once, unless `mode` is 'wait'; once the child settles, this thread is told what it came to. Put no secrets in \
                   `task`.",
     input: delegate_input,
-    read_only: false,
+    access: Access::Acts,
     call: delegate,
 };
 
@@ -50,7 +51,7 @@ pub(super) const STATUS: Tool = Tool {
             "additionalProperties": false,
         })
     },
-    read_only: true,
+    access: Access::Reads,
     call: status,
 };
 
@@ -72,7 +73,7 @@ pub(super) const CANCEL: Tool = Tool {
             "additionalProperties": false,
         })
     },
-    read_only: false,
+    access: Access::Acts,
     call: cancel,
 };
 
@@ -120,54 +121,13 @@ fn delegate_input() -> Value {
     })
 }
 
-/// A call's argument `name` as a string, if given, no longer than `limit` characters.
-fn text(arguments: &Map<String, Value>, name: &str, limit: usize) -> Result<Option<String>, Failure> {
-    match arguments.get(name) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(text)) if text.chars().count() <= limit => Ok(Some(text.clone())),
-        Some(_) => Err(invalid(format!("`{name}` must be a string of at most {limit} characters."))),
-    }
-}
-
-/// A call's argument `name` as one of `allowed`, if given.
-fn one_of<'a>(arguments: &Map<String, Value>, name: &str, allowed: &[&'a str]) -> Result<Option<&'a str>, Failure> {
-    match arguments.get(name) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(given)) => match allowed.iter().find(|allowed| *allowed == given) {
-            Some(allowed) => Ok(Some(allowed)),
-            None => Err(invalid(format!("`{name}` must be one of {}.", allowed.join(", ")))),
-        },
-        Some(_) => Err(invalid(format!("`{name}` must be a string."))),
-    }
-}
-
-fn invalid(message: String) -> Failure {
-    Failure { code: "invalid_request", message }
-}
-
 fn delegate(caller: Caller, arguments: Map<String, Value>) -> Calling {
     Box::pin(async move {
         let task = text(&arguments, "task", TASK_LIMIT)?.filter(|task| !task.trim().is_empty());
         let task = task.ok_or_else(|| invalid("`task` must say what the child is to do.".to_owned()))?;
-        let target = match arguments.get("target") {
-            None | Some(Value::Null) => Map::new(),
-            Some(Value::Object(target)) => target.clone(),
-            // Some programs send an object argument as its JSON text.
-            Some(Value::String(text)) => {
-                serde_json::from_str(text).map_err(|_| invalid("`target` must be an object.".to_owned()))?
-            }
-            Some(_) => return Err(invalid("`target` must be an object.".to_owned())),
-        };
-        let modes: Vec<&str> = std::iter::once("inherit").chain(RuntimeMode::ALL.map(mode_name)).collect();
-        let mode = one_of(&arguments, "runtimeMode", &modes)?;
-        let mode = RuntimeMode::ALL.into_iter().find(|known| Some(mode_name(*known)) == mode);
-        let plan = one_of(&arguments, "interactionMode", &["inherit", "default", "plan"])?;
+        let target = object(&arguments, "target")?;
         let worktree = one_of(&arguments, "isolation", &["shared", "worktree"])? == Some("worktree");
         let waits = one_of(&arguments, "mode", &["async", "wait"])? == Some("wait");
-        let timeout = match arguments.get("timeoutMs").and_then(Value::as_f64) {
-            Some(millis) if millis.is_finite() => Duration::from_millis(millis.clamp(1.0, 45_000.0) as u64),
-            _ => WAIT,
-        };
         let asked = Asked {
             task,
             worktree,
@@ -175,19 +135,15 @@ fn delegate(caller: Caller, arguments: Map<String, Value>) -> Calling {
             role: one_of(&arguments, "role", &ROLES)?.map(str::to_owned),
             agent: text(&target, "agent", usize::MAX)?,
             model: text(&target, "model", usize::MAX)?,
-            mode,
-            plan: plan.and_then(|plan| match plan {
-                "plan" => Some(true),
-                "default" => Some(false),
-                _ => None,
-            }),
+            mode: runtime_mode(&arguments)?,
+            plan: interaction_mode(&arguments)?,
             request: text(&arguments, "clientRequestId", REQUEST_LIMIT)?,
         };
         let task = delegation::delegate(&caller.daemon, caller.thread, asked)
             .await
             .map_err(|refusal| Failure { code: refusal.code, message: refusal.message })?;
         let waited = match waits {
-            true => Some(wait(&caller, &task, timeout.min(LONGEST_WAIT)).await),
+            true => Some(wait(&caller, &task, timeout(&arguments, WAIT, LONGEST_WAIT)).await),
             false => None,
         };
         read(&caller, task.id, waited.is_some_and(|ended| !ended)).await

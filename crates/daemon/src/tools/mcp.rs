@@ -8,7 +8,7 @@
 //! alone, `{"code":...,"message":...}`. A call of a tool that acts is refused so, with [`NOT_ACTIVE`], unless its
 //! thread runs a turn as it starts; a tool that only reads may be called at any time.
 
-use super::{Caller, capabilities, delegate, send};
+use super::{Caller, capabilities, delegate, launch, send, threads};
 use crate::jsonrpc::{self, Message};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -37,9 +37,15 @@ pub(super) struct Tool {
     pub description: &'static str,
     /// The JSON Schema of its arguments.
     pub input: fn() -> Value,
-    /// Whether it changes nothing, so that a program may call it as freely as it reads, and at any time.
-    pub read_only: bool,
+    pub access: Access,
     pub call: fn(Caller, Map<String, Value>) -> Calling,
+}
+
+/// Whether a tool acts, and so is answered only within a turn of the calling thread.
+pub(super) enum Access {
+    /// It changes nothing, so that a program may call it as freely as it reads, and at any time.
+    Reads,
+    Acts,
 }
 
 /// What a call comes to: what the tool says, or how it failed.
@@ -53,7 +59,18 @@ pub(super) struct Failure {
 }
 
 /// Every tool the daemon serves, in the order they are listed.
-const TOOLS: &[Tool] = &[capabilities::TOOL, delegate::DELEGATE, delegate::STATUS, delegate::CANCEL, send::TOOL];
+const TOOLS: &[Tool] = &[
+    capabilities::TOOL,
+    delegate::DELEGATE,
+    delegate::STATUS,
+    delegate::CANCEL,
+    send::TOOL,
+    launch::TOOL,
+    threads::LIST,
+    threads::READ,
+    threads::WAIT_TOOL,
+    threads::INTERRUPT,
+];
 
 /// Whether the daemon serves a tool named `name`.
 pub(crate) fn serves(name: &str) -> bool {
@@ -144,14 +161,18 @@ fn listed(tool: &Tool) -> Value {
         "title": tool.title,
         "description": tool.description,
         "inputSchema": (tool.input)(),
-        "annotations": {"readOnlyHint": tool.read_only, "openWorldHint": false},
+        "annotations": {"readOnlyHint": matches!(tool.access, Access::Reads), "openWorldHint": false},
     })
 }
 
 /// The answer to the call `id` of `tool` from `caller` with `arguments`, once the tool has answered: refused if the
 /// tool acts and the caller's thread runs no turn as it starts.
 pub(super) async fn call(caller: Caller, id: Id, tool: &'static Tool, arguments: Map<String, Value>) -> Value {
-    let active = tool.read_only || caller.daemon.thread(caller.thread).is_some_and(|thread| thread.turn_running());
+    let acts = match tool.access {
+        Access::Reads => false,
+        Access::Acts => true,
+    };
+    let active = !acts || caller.daemon.thread(caller.thread).is_some_and(|thread| thread.turn_running());
     let outcome = match active {
         true => (tool.call)(caller, arguments).await,
         false => Err(Failure {

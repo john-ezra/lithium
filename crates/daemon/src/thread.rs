@@ -138,6 +138,13 @@ impl Thread {
         self.record.subscribe()
     }
 
+    /// What `read` makes of the thread as it stands, read in place, with no copy of it made; or `None` once it is
+    /// deleted.
+    pub(crate) fn read<T>(&self, read: impl FnOnce(&Snapshot) -> T) -> Option<T> {
+        let state = self.record.lock();
+        state.events.is_some().then(|| read(&state.thread))
+    }
+
     /// Every event that changes the thread from now on, or none once the thread is deleted.
     pub fn events(&self) -> Option<broadcast::Receiver<ThreadEvent>> {
         Some(self.record.lock().events.as_ref()?.subscribe())
@@ -162,6 +169,14 @@ impl Thread {
     /// What the user chose for the agent to run on, if the agent takes such a choice.
     pub(crate) fn selection(&self) -> Option<Selection> {
         self.record.selection()
+    }
+
+    /// Has the thread run on `selection` from now, if its agent takes such a choice, as an agent's launch of a thread
+    /// with no message has it: what the thread holds is what a message sent with no choice runs on.
+    pub(crate) fn select(&self, selection: Selection) {
+        if self.selection().is_some_and(|held| held != selection) {
+            self.record.publish(ThreadEvent::Selected { selection });
+        }
     }
 
     /// The task numbered `id` the thread's agent delegated, as it stands, if there is one.

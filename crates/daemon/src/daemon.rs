@@ -783,6 +783,24 @@ impl Daemon {
         (summaries, changes, projects)
     }
 
+    /// Every thread the daemon has, in increasing order of id, but those being deleted.
+    pub(crate) fn threads(&self) -> Vec<Arc<Thread>> {
+        let threads = self.lock();
+        let mut listed: Vec<Arc<Thread>> = threads
+            .values()
+            .filter(|served| served.thread.hold_summary().is_some())
+            .map(|served| served.thread.clone())
+            .collect();
+        drop(threads);
+        listed.sort_unstable_by_key(|thread| thread.id().0);
+        listed
+    }
+
+    /// The project `id`, if the daemon has it.
+    pub(crate) fn project(&self, id: ProjectId) -> Option<Project> {
+        self.projects.get(id)
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<ThreadId, Served>> {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.threads.lock().expect("the thread table is consistent")

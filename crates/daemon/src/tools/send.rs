@@ -3,8 +3,8 @@
 
 use super::Caller;
 use super::delegate::NEXT;
-use super::mcp::{Calling, Failure, NOT_ACTIVE, Tool};
-use crate::delegation::{self, mode_name};
+use super::mcp::{Access, Calling, Failure, Tool};
+use crate::delegation;
 use crate::thread::Sent;
 use nullcode_protocol::{SendId, ThreadId};
 use serde_json::{Map, Value, json};
@@ -31,7 +31,7 @@ pub(super) const TOOL: Tool = Tool {
             "additionalProperties": false,
         })
     },
-    read_only: false,
+    access: Access::Acts,
     call: send,
 };
 
@@ -46,31 +46,14 @@ fn send(caller: Caller, arguments: Map<String, Value>) -> Calling {
             }
             _ => return Err(invalid("`message` must be a string of at most 120000 characters, not empty.")),
         };
-        let daemon = &caller.daemon;
-        let gone = || Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() };
-        let held = daemon.thread(caller.thread).ok_or_else(gone)?.selection().unwrap_or_default();
-        let not_found = || Failure { code: "thread_not_found", message: format!("Null Code has no thread {}.", id.0) };
-        let thread = daemon.thread(id).ok_or_else(not_found)?;
-        if let Some(target) = thread.selection()
-            && let Err(refusal) = delegation::within(&held, target.mode, target.plan)
-        {
-            let message = format!(
-                "Thread {} runs in {}{}, broader than this thread's {}{}. The user can message it directly.",
-                id.0,
-                mode_name(target.mode),
-                if target.plan { " with plan" } else { "" },
-                mode_name(held.mode),
-                if held.plan { " with plan" } else { "" },
-            );
-            return Err(Failure { code: refusal.code, message });
-        }
+        let thread = caller.acting_on(id)?;
         let not_kept = |why: String| Failure {
             code: "internal_error",
             message: format!("Null Code could not keep the message: {why}"),
         };
         let send_id = SendId::new().map_err(|error| not_kept(error.to_string()))?;
         let sent = Sent { text: message, send_id, selection: None, steer: None, attachments: Vec::new() };
-        let task = delegation::send(daemon, &thread, sent, Some(caller.thread)).map_err(not_kept)?;
+        let task = delegation::send(&caller.daemon, &thread, sent, Some(caller.thread)).map_err(not_kept)?;
         let mut said = json!({"threadId": id.0, "taskId": task});
         if task.is_some() {
             said["next"] = json!(NEXT);
