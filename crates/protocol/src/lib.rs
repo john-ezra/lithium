@@ -25,7 +25,8 @@
 //! when the thread started, which the daemon reads from Git each time it is asked, and keeps nowhere, and answers with
 //! a [`DaemonMessage::Diff`], or a [`DaemonMessage::NoDiff`] that says why there is none, each naming the request it
 //! answers. One request at a time is read for a connection: a new one ends any it had not answered, which goes
-//! unanswered.
+//! unanswered. A [`ClientMessage::Content`] asks for the whole of a text the daemon keeps, as an attachment refers to
+//! it, which the daemon answers with a [`DaemonMessage::Content`] or a [`DaemonMessage::NoContent`].
 //!
 //! A thread also says what its agent runs on, its [`Settings`], as the agent's provider says, which the thread keeps,
 //! and the user's [`Limits`] on the provider's account, as the provider last said during a turn, which the daemon
@@ -116,7 +117,7 @@ pub use attachment::{Attachment, ContentHash};
 pub use choice::{ModelOption, OptionValue, Options, Remembered};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 pub use frame::{DecodeError, decode, encode};
-pub use local::{LONGEST_SOCKET_PATH, LocalUser, local_socket_path, temporary_path_for_sockets};
+pub use local::{LONGEST_SOCKET_PATH, LocalUser, local_socket_path, state_directory, temporary_path_for_sockets};
 pub use log::log_panics_by_place_only;
 pub use send_id::SendId;
 pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalSize};
@@ -128,7 +129,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 25;
+pub const PROTOCOL_VERSION: u32 = 26;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,8 +207,9 @@ pub enum ClientMessage {
     /// still wakes its parent.
     Stop { thread: ThreadId },
     /// Answers the agent's [`ItemKind::PermissionRequest`] `item`, if it is still open when the daemon receives the
-    /// answer: the answer reaches the agent and every client, as [`ThreadEvent::Answered`]. An answer to a request
-    /// that has ended, or whose turn the user has interrupted, changes nothing.
+    /// answer, and the answer [fits](Answer::fits) it: the answer reaches the agent and every client, as
+    /// [`ThreadEvent::Answered`]. An answer to a request that has ended, or whose turn the user has interrupted, or
+    /// that does not fit, changes nothing.
     Answer { thread: ThreadId, item: ItemId, answer: Answer },
     /// Deletes the thread: its turn, if one runs, ends where it is, its agent is stopped, and its record is removed
     /// from disk, with every stored content no other thread refers to, or, for any the daemon cannot remove then, at
@@ -249,6 +251,11 @@ pub enum ClientMessage {
     /// which the answer names. It ends any `Diff` the connection sent before that has not been answered, which then
     /// is not; a thread the daemon does not have is answered with a `NoDiff`.
     Diff { thread: ThreadId, request: u64 },
+    /// Asks for the whole of the content the daemon keeps by the SHA-256 `sha256`, as an [`Attachment::Stored`] of
+    /// text refers to it, to show the user all of it. The daemon reads it now, and answers once it has, with a
+    /// [`DaemonMessage::Content`] or a [`DaemonMessage::NoContent`], which may come after the answers to what was sent
+    /// after it.
+    Content { sha256: ContentHash },
     /// Opens the terminal of `thread` that runs, or one started at `size` if none runs, as the user asks for it,
     /// from a connection whose room for it is `size`, which the terminal takes, as typing into it does. The daemon
     /// answers with a [`TerminalEvent::Screen`], then each change to the terminal until the connection leaves it or
@@ -295,11 +302,39 @@ pub enum Head {
 }
 
 /// The user's answer to an agent's request for permission.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Answer {
+    /// Allows it this once.
     Allow,
+    /// Allows it, and what the agent's provider counts as the same, for the rest of the agent's session, so that the
+    /// agent does not ask it again.
+    AllowForSession,
     Deny,
+    /// Denies it, and tells the agent these words of the user's.
+    DenyWith(String),
+}
+
+impl Answer {
+    /// Whether this is an answer `request` takes: allowing it once or denying it always, and the others where it
+    /// [takes](Takes) them, words only if they are more than white space.
+    pub fn fits(&self, request: &Request) -> bool {
+        match self {
+            Answer::Allow | Answer::Deny => true,
+            Answer::AllowForSession => request.takes.session,
+            Answer::DenyWith(words) => request.takes.words && !words.trim().is_empty(),
+        }
+    }
+}
+
+/// Which answers a permission request takes besides allowing it once and denying it, as its agent's provider offers
+/// them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Takes {
+    /// [`Answer::AllowForSession`].
+    pub session: bool,
+    /// [`Answer::DenyWith`].
+    pub words: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -377,6 +412,18 @@ pub enum DaemonMessage {
         request: u64,
         reason: String,
     },
+    /// The whole of the content kept by the SHA-256 `sha256`, as a [`ClientMessage::Content`] asked, as text, each
+    /// run of bytes that is not UTF-8 read as U+FFFD.
+    Content {
+        sha256: ContentHash,
+        text: String,
+    },
+    /// Why the content kept by the SHA-256 `sha256` cannot be read for a [`ClientMessage::Content`], in words for the
+    /// user: it is no longer kept, as once every thread that had it is deleted, or the disk would not give it.
+    NoContent {
+        sha256: ContentHash,
+        reason: String,
+    },
     /// A change to the terminal of `thread` that the connection follows, by the following the client numbered
     /// `following` as it asked for it.
     Terminal {
@@ -445,6 +492,9 @@ pub struct Uncommitted {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadSummary {
     pub id: ThreadId,
+    /// As [`Thread::started_by`] gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<SendId>,
     pub agent: String,
     pub folder: String,
     /// What the thread is about, as [`Thread::title`] gives it.
@@ -525,7 +575,7 @@ pub enum ThreadEvent {
         item: ItemId,
     },
     /// The agent asks the user's permission to use a tool, as the [`ItemKind::PermissionRequest`] `item`, which
-    /// starts open. See [`Request`] for `call`. `input`, the input the tool would run with, is the
+    /// starts open. See [`Request`] for `call` and `takes`. `input`, the input the tool would run with, is the
     /// item's first attachment: it comes with the request, so that no one is ever asked without it.
     Asked {
         item: ItemId,
@@ -533,6 +583,8 @@ pub enum ThreadEvent {
         call: Option<ItemId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         input: Option<Attachment>,
+        #[serde(default)]
+        takes: Takes,
     },
     /// The user answered the permission request `item`, which completes with the answer. It is what the user
     /// answered, not what came of it: the agent may have withdrawn the request just as the answer reached it, and
@@ -1103,12 +1155,14 @@ impl Questions {
 }
 
 /// An agent's request for the user's permission to use a tool.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     /// The [`ItemKind::ToolCall`] the request is about, when the thread holds it.
     pub call: Option<ItemId>,
     /// The user's answer, once there is one.
     pub answer: Option<Answer>,
+    #[serde(default)]
+    pub takes: Takes,
 }
 
 /// Where an item stands. An item starts open, and ends once, complete or failed.
@@ -1262,14 +1316,14 @@ impl Thread {
                     send_id: None,
                 });
             }
-            ThreadEvent::Asked { item, text, call, input } => {
+            ThreadEvent::Asked { item, text, call, input, takes } => {
                 self.items.push(Item {
                     id: *item,
                     kind: ItemKind::PermissionRequest,
                     text: text.clone(),
                     attachments: input.iter().cloned().collect(),
                     state: ItemState::Open,
-                    request: Some(Request { call: *call, answer: None }),
+                    request: Some(Request { call: *call, answer: None, takes: *takes }),
                     questions: None,
                     send_id: None,
                 });
@@ -1298,7 +1352,7 @@ impl Thread {
                 if let Some(item) = self.item_mut(*item) {
                     item.state = ItemState::Complete;
                     if let Some(request) = &mut item.request {
-                        request.answer = Some(*answer);
+                        request.answer = Some(answer.clone());
                     }
                 }
             }
@@ -1389,6 +1443,7 @@ impl Thread {
     pub fn summary(&self) -> ThreadSummary {
         ThreadSummary {
             id: self.id,
+            started_by: self.started_by,
             agent: self.agent.clone(),
             folder: self.folder.clone(),
             title: self.title().into_owned(),
@@ -1425,7 +1480,13 @@ mod tests {
     }
 
     fn asks(item: u64) -> ThreadEvent {
-        ThreadEvent::Asked { item: ItemId(item), text: "Bash ls".to_owned(), call: None, input: None }
+        ThreadEvent::Asked {
+            item: ItemId(item),
+            text: "Bash ls".to_owned(),
+            call: None,
+            input: None,
+            takes: Takes::default(),
+        }
     }
 
     #[test]

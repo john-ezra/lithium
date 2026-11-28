@@ -14,7 +14,7 @@ use crate::agent::{
 use crate::child::group::Groups;
 use crate::child::{Adapter, Awaited};
 use crate::tools::{Bridge, Issued, Server};
-use nullcode_protocol::{Answer, CommandList, ItemId, ItemKind, ModelList, RuntimeMode, Selection, ThreadId};
+use nullcode_protocol::{Answer, CommandList, ItemId, ItemKind, ModelList, RuntimeMode, Selection, Takes, ThreadId};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -36,6 +36,11 @@ const UNASKABLE: &str = "The user cannot be asked while no turn is running.";
 /// What Claude is told of questions it asks when no turn is running to ask them in, or that are still open when it
 /// ends its turn, so that the user may still read them, in what Claude says next.
 const UNASKABLE_QUESTIONS: &str = "The user cannot be asked while no turn is running. Ask them in your reply instead.";
+
+/// What Claude is told when the user denies it permission with `words`, as T3 Code tells it.
+fn denied_with(words: &str) -> String {
+    format!("The user declined this tool call and said:\n{}", words.trim())
+}
 
 /// The answer to the adapter's permission request `id` that denies it, telling Claude `why`.
 fn denial(id: u64, why: &str) -> Value {
@@ -125,11 +130,20 @@ fn allowing(id: u64, input: Value) -> Value {
     json!({"type": "permission_result", "id": id, "result": {"behavior": "allow", "updatedInput": input}})
 }
 
-/// What Claude has asked the user and the user has yet to answer: the adapter's request, and the input Claude asked
-/// the tool to run with.
+/// The answer to the adapter's permission request `id` that allows the tool, to run with `input`, and makes the
+/// permission updates `updates` for the rest of the session.
+fn allowing_for_session(id: u64, input: Value, updates: Value) -> Value {
+    let mut allowing = allowing(id, input);
+    allowing["result"]["updatedPermissions"] = updates;
+    allowing
+}
+
+/// What Claude has asked the user and the user has yet to answer: the adapter's request, the input Claude asked
+/// the tool to run with, and the permission updates that allow it for the session, if Claude Code offers them.
 struct Asked {
     request: u64,
     input: Value,
+    for_session: Option<Value>,
     /// Whether it is questions, asked with Claude's question tool, rather than a request for permission.
     questions: bool,
 }
@@ -523,12 +537,14 @@ impl Kept {
                     let line = match action {
                         FromUser::Interrupt => json!({"type": "interrupt"}),
                         FromUser::Answer { request, answer } => {
-                            let Some(Asked { request: id, input, .. }) = asked.remove(&request) else {
+                            let Some(Asked { request: id, input, for_session, .. }) = asked.remove(&request) else {
                                 continue;
                             };
-                            match answer {
-                                Answer::Allow => allowing(id, input),
-                                Answer::Deny => denial(id, DENIED),
+                            match (answer, for_session) {
+                                (Answer::AllowForSession, Some(updates)) => allowing_for_session(id, input, updates),
+                                (Answer::Allow | Answer::AllowForSession, _) => allowing(id, input),
+                                (Answer::Deny, _) => denial(id, DENIED),
+                                (Answer::DenyWith(words), _) => denial(id, &denied_with(&words)),
                             }
                         }
                         FromUser::Reply { questions, replies } => {
@@ -827,16 +843,17 @@ impl ClaudeAgent {
                 Step::Ask { request, input, .. } if kept.on.mode == AUTO => {
                     kept.adapter.send(&allowing(request, input));
                 }
-                Step::Ask { key, request, text, detail, input, call, .. } => {
+                Step::Ask { key, request, text, detail, input, call, for_session, .. } => {
                     let call = call.and_then(|call| items.get(&call));
-                    let item = turn.ask(&text, call, detail.as_deref()).await;
-                    asked.insert(item.id(), Asked { request, input, questions: false });
+                    let takes = Takes { session: for_session.is_some(), words: true };
+                    let item = turn.ask(&text, call, detail.as_deref(), takes).await;
+                    asked.insert(item.id(), Asked { request, input, for_session, questions: false });
                     // Failed if Claude withdraws it, which changes nothing once it is answered.
                     items.insert(key, item);
                 }
                 Step::Questions { key, request, questions, input } => {
                     let item = turn.ask_questions(questions);
-                    asked.insert(item.id(), Asked { request, input, questions: true });
+                    asked.insert(item.id(), Asked { request, input, for_session: None, questions: true });
                     items.insert(key, item);
                 }
                 Step::Proposed { request, plan } => {

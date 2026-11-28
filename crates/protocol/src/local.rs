@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -47,6 +48,31 @@ pub fn local_socket_path() -> PathBuf {
     }
 }
 
+/// Where this user's Null Code keeps its state on this machine: `$NULLCODE_STATE_DIR` when it is set, else `nullcode`
+/// in `$XDG_STATE_HOME`, else `.local/state/nullcode` in the home directory, on macOS as on Linux. The daemon keeps its
+/// threads there, and the interface its drafts, so they must agree on it as on the socket.
+pub fn state_directory() -> io::Result<PathBuf> {
+    let variable = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    resolve_state_directory(variable("NULLCODE_STATE_DIR"), variable("XDG_STATE_HOME"), variable("HOME")).ok_or_else(
+        || io::Error::new(io::ErrorKind::NotFound, "neither NULLCODE_STATE_DIR, XDG_STATE_HOME, nor HOME is set"),
+    )
+}
+
+fn resolve_state_directory(
+    chosen: Option<OsString>,
+    state_home: Option<OsString>,
+    home: Option<OsString>,
+) -> Option<PathBuf> {
+    if let Some(chosen) = chosen {
+        return Some(chosen.into());
+    }
+    // The XDG base directory specification has a relative XDG_STATE_HOME ignored.
+    match state_home.map(PathBuf::from).filter(|path| path.is_absolute()) {
+        Some(state_home) => Some(state_home.join("nullcode")),
+        None => home.map(|home| PathBuf::from(home).join(".local/state/nullcode")),
+    }
+}
+
 /// An account on this machine, by its user id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalUser(pub u32);
@@ -75,6 +101,21 @@ impl LocalUser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_state_directory_is_the_one_chosen_else_under_the_xdg_state_home_else_under_home() {
+        let os = |text: &str| Some(OsString::from(text));
+        let resolve = resolve_state_directory;
+
+        assert_eq!(resolve(os("/chosen"), os("/state"), os("/home/me")), Some(PathBuf::from("/chosen")));
+        assert_eq!(resolve(None, os("/state"), os("/home/me")), Some(PathBuf::from("/state/nullcode")));
+        assert_eq!(
+            resolve(None, os("relative"), os("/home/me")),
+            Some(PathBuf::from("/home/me/.local/state/nullcode"))
+        );
+        assert_eq!(resolve(None, None, os("/home/me")), Some(PathBuf::from("/home/me/.local/state/nullcode")));
+        assert_eq!(resolve(None, None, None), None);
+    }
 
     /// A folder of the test's own, removed with what it holds when dropped.
     struct Own(PathBuf);

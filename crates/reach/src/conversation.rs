@@ -456,12 +456,12 @@ fn asks(thread: &Thread) -> bool {
     thread
         .items
         .iter()
-        .any(|item| item.state == ItemState::Open && item.request.is_some_and(|asked| asked.answer.is_none()))
+        .any(|item| item.state == ItemState::Open && item.request.as_ref().is_some_and(|asked| asked.answer.is_none()))
 }
 
 /// How many requests for permission in `thread` the user has answered.
 fn answered(thread: &Thread) -> usize {
-    thread.items.iter().filter(|item| item.request.is_some_and(|asked| asked.answer.is_some())).count()
+    thread.items.iter().filter(|item| item.request.as_ref().is_some_and(|asked| asked.answer.is_some())).count()
 }
 
 /// What the conversation types into the shell of its thread's terminal.
@@ -676,8 +676,8 @@ struct Expect {
 
 impl Expect {
     fn is(&self, item: &nullcode_protocol::Item) -> bool {
-        let answer = item.request.and_then(|request| request.answer);
-        (self.kind, self.state, self.answer) == (item.kind, item.state, answer)
+        let answer = item.request.as_ref().and_then(|request| request.answer.as_ref());
+        (self.kind, self.state, self.answer.as_ref()) == (item.kind, item.state, answer)
             && self.text.is_none_or(|text| text == item.text)
     }
 }
@@ -808,7 +808,7 @@ impl ThreadFile {
 
 /// Each item of `thread`, as the check reads it.
 fn held(thread: &Thread) -> Vec<(ItemKind, &str, ItemState, Option<Answer>)> {
-    let answer = |item: &nullcode_protocol::Item| item.request.and_then(|request| request.answer);
+    let answer = |item: &nullcode_protocol::Item| item.request.as_ref().and_then(|request| request.answer.clone());
     thread.items.iter().map(|item| (item.kind, item.text.as_str(), item.state, answer(item))).collect()
 }
 

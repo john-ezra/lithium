@@ -2,11 +2,12 @@
 //! ways to read their frames.
 
 use crate::conversation::ARM_AFTER;
+use crate::drafts::Drafts;
 use crate::link::Disconnected;
 use crate::screen::{Start, build};
 use nullcode_protocol::{
-    Attachment, Choice, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Question, SendId, Thread,
-    ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode,
+    Attachment, Choice, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Question, SendId, Takes,
+    Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode,
 };
 use nullcode_testing::TestFolder;
 use opentui::testing::TestApp;
@@ -105,9 +106,19 @@ pub(crate) fn showing(width: u16, height: u16, thread: Thread) -> (TestApp, Rc<R
 /// A screen `width` by `height` that shows `start` first, for a user whose home directory is `/home/someone`, and
 /// the messages it hands to the daemon.
 pub(crate) fn starting(width: u16, height: u16, start: Start) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+    starting_with(width, height, start, Drafts::none())
+}
+
+/// The screen of [`starting`], keeping its drafts in `drafts`.
+pub(crate) fn starting_with(
+    width: u16,
+    height: u16,
+    start: Start,
+    drafts: Drafts,
+) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     let app = TestApp::new(width, height);
     let sent = Rc::new(RefCell::new(Vec::new()));
-    build(&app, start, Some("/home/someone".to_owned()), None, || NOW.get(), {
+    build(&app, start, Some("/home/someone".to_owned()), None, drafts, || NOW.get(), {
         let sent = sent.clone();
         move |message| {
             let taken = LINK_TAKES.get();
@@ -207,7 +218,7 @@ pub(crate) fn asked_unarmed_with(call: Option<ItemId>) -> (TestApp, Rc<RefCell<V
 }
 
 pub(crate) fn asks(item: u64, text: &str, call: Option<ItemId>) -> DaemonMessage {
-    event(ThreadEvent::Asked { item: ItemId(item), text: text.to_owned(), call, input: None })
+    event(ThreadEvent::Asked { item: ItemId(item), text: text.to_owned(), call, input: None, takes: Takes::default() })
 }
 
 /// A screen whose running turn asks permission to write notes, as the item 4, about the call it shows as the
@@ -288,7 +299,7 @@ pub(crate) const PROJECT: &str = "/home/someone/project";
 
 pub(crate) fn summary(id: u64, folder: &str, title: &str, state: ThreadState) -> ThreadSummary {
     let (id, agent, folder, title) = (ThreadId(id), "test".to_owned(), folder.to_owned(), title.to_owned());
-    ThreadSummary { id, agent, folder, title, state, head: None, worktree: false, parent: None }
+    ThreadSummary { id, started_by: None, agent, folder, title, state, head: None, worktree: false, parent: None }
 }
 
 /// The daemon's threads: the one [`earlier`] is, and three more in two folders, one of which asks.
