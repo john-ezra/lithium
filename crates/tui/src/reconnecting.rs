@@ -10,7 +10,9 @@ use nullcode_protocol::{
     ClientMessage, DaemonMessage, Hello, ItemKind, PROTOCOL_VERSION, SendId, Thread, ThreadEvent, ThreadId, decode,
     encode,
 };
-use nullcoded::{Agent, Agents, FromUser, Git, LocalSocket, Store, Terminals, TestAgent, Turn, TurnFuture, serve};
+use nullcoded::{
+    Agent, Agents, FromUser, Git, LocalSocket, Store, Terminals, TestAgent, Turn, TurnFailed, TurnFuture, serve,
+};
 use opentui::testing::TestApp;
 use std::convert::Infallible;
 use std::io;
@@ -91,18 +93,32 @@ impl Agent for Stalls {
 /// What the agents of a test's daemons were given to answer, in order, across every daemon the test starts.
 type Given = Arc<Mutex<Vec<String>>>;
 
-/// The test agent, noting in `given` each message it is given to answer.
+/// The test agent, noting in `given` each message it is given to answer, at the moment a provider gives its program a
+/// message: once the daemon has recorded that it is handing the message over. A daemon that stops before then has
+/// given the agent nothing, and the one that comes back gives it the message; one that stops after never gives it again.
 struct Noting {
     agent: TestAgent,
     given: Given,
 }
 
-impl Agent for Noting {
-    fn run_turn<'a>(&'a mut self, start: nullcoded::Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+impl Noting {
+    /// Hands the message `start` names to the program the agent stands for, as a provider does, noting it once the
+    /// daemon has recorded the handing over.
+    fn hand_over(&self, start: nullcoded::Start<'_>, turn: &mut Turn) -> Result<(), TurnFailed> {
+        turn.handing_over()?;
         if let nullcoded::Start::Message(text) = start {
             self.given.lock().unwrap().push(text.to_owned());
         }
-        self.agent.run_turn(start, turn)
+        Ok(())
+    }
+}
+
+impl Agent for Noting {
+    fn run_turn<'a>(&'a mut self, start: nullcoded::Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        Box::pin(async move {
+            self.hand_over(start, turn)?;
+            self.agent.run_turn(start, turn).await
+        })
     }
 }
 
@@ -125,6 +141,16 @@ impl Daemon {
     fn noting(places: &Places, given: &Given) -> Self {
         let given = given.clone();
         Self::of(places, move || Box::new(Noting { agent: TestAgent::new(PIECE), given: given.clone() }))
+    }
+
+    /// A daemon whose test agent notes in `given` what it is given, and holds [`STOPPED_ON`] where `at` says, telling
+    /// `reached` once it does.
+    fn holding(places: &Places, given: &Given, at: StopsAt, reached: std::sync::mpsc::Sender<()>) -> Self {
+        let given = given.clone();
+        Self::of(places, move || {
+            let noting = Noting { agent: TestAgent::new(PIECE), given: given.clone() };
+            Box::new(Holding { noting, at, reached: reached.clone() })
+        })
     }
 
     /// A daemon whose test agent notes in `given` what it is given, on a store of its own rather than the places'
@@ -881,32 +907,77 @@ fn a_message_back_in_the_box_whose_first_sending_arrives_after_all_is_never_sent
     }
 }
 
-/// The daemon stopped and started between a message's first sending and the next: one it kept before it stopped is
-/// in the thread it comes back with, and is not sent again; one it never read is sent again to it, and taken once.
-/// Either way the agent is given it once, and the conversation shows it once.
+/// Where a message is on its way to the agent as a test stops the daemon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopsAt {
+    /// The daemon has yet to read it.
+    Unread,
+    /// The daemon has kept it and begun its turn, and the agent has yet to hand it to its program.
+    Kept,
+    /// The agent has handed it to its program, which has yet to take it up.
+    Handed,
+    /// The agent's program has taken it up, and is answering it.
+    TakenUp,
+}
+
+/// The message a test stops the daemon on.
+const STOPPED_ON: &str = "Sent as it stopped";
+
+/// [`Noting`], but for [`STOPPED_ON`], which it takes only as far as `at` says, then tells `reached` it has, and waits
+/// for its daemon to stop.
+struct Holding {
+    noting: Noting,
+    at: StopsAt,
+    reached: std::sync::mpsc::Sender<()>,
+}
+
+impl Agent for Holding {
+    fn run_turn<'a>(&'a mut self, start: nullcoded::Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        if start != nullcoded::Start::Message(STOPPED_ON) {
+            return self.noting.run_turn(start, turn);
+        }
+        Box::pin(async move {
+            if self.at != StopsAt::Kept {
+                self.noting.hand_over(start, turn)?;
+            }
+            if self.at == StopsAt::TakenUp {
+                turn.taken_up();
+            }
+            let _ = self.reached.send(());
+            std::future::pending().await
+        })
+    }
+}
+
+/// The daemon stopped and started between a message's first sending and the next, wherever the message was on its way
+/// to the agent. One it never read is sent again to it, and taken once. One it kept is in the thread it comes back
+/// with, and is not sent again: still waiting if the agent had yet to hand it to its program, and given to the agent
+/// then, or else ended with its turn, and never given again. Either way the agent is given it once, and the
+/// conversation shows it once.
 #[test]
 fn a_message_sent_as_the_daemon_stops_is_taken_once_by_the_daemon_that_comes_back() {
-    for kept in [true, false] {
+    for at in [StopsAt::Unread, StopsAt::Kept, StopsAt::Handed, StopsAt::TakenUp] {
         let (places, given) = (Places::new(), Given::default());
-        let daemon = Daemon::noting(&places, &given);
+        let (reached, reaches) = std::sync::mpsc::channel();
+        let daemon = Daemon::holding(&places, &given, at, reached);
         let mut relay = Relay::new(&places);
         let interface = Interface::after_one_exchange(&places, &relay);
-        relay.then(if kept { Next::Muffle } else { Next::Hold });
-        interface.send("Sent as it stopped");
-        if kept {
-            relay.kept();
-        } else {
+        relay.then(if at == StopsAt::Unread { Next::Hold } else { Next::Muffle });
+        interface.send(STOPPED_ON);
+        if at == StopsAt::Unread {
             drop(relay.held());
+        } else {
+            relay.kept();
+            reaches.recv_timeout(WAIT).expect("the agent never held the message");
         }
         daemon.stop();
         relay.cut();
         interface.stands("reconnecting", 1);
         let daemon = Daemon::noting(&places, &given);
         relay.mend();
+        let ended = if matches!(at, StopsAt::Unread | StopsAt::Kept) { "idle" } else { "failed" };
         let back = interface.once("the thread caught up", |frame| {
-            count(frame, "Sent as it stopped") == 1
-                && (says(frame, "idle") || says(frame, "failed"))
-                && !frame.contains("Catching up")
+            count(frame, STOPPED_ON) == 1 && says(frame, ended) && !frame.contains("Catching up")
         });
         interface.send("After it");
         let after = interface.once("the message after it answered", |frame| {
@@ -915,9 +986,11 @@ fn a_message_sent_as_the_daemon_stops_is_taken_once_by_the_daemon_that_comes_bac
         drop(interface);
         daemon.stop();
 
-        assert_eq!(*given.lock().unwrap(), ["First question", "Sent as it stopped", "After it"], "kept: {kept}");
-        assert_eq!(count(&back, "Sent as it stopped"), 1, "kept: {kept}\n{back}");
-        assert_eq!(count(&after, "Sent as it stopped"), 1, "kept: {kept}\n{after}");
+        let case = format!("stopped at: {at:?}");
+        assert_eq!(*given.lock().unwrap(), ["First question", STOPPED_ON, "After it"], "{case}");
+        assert_eq!(relay.sent(STOPPED_ON), if at == StopsAt::Unread { 2 } else { 1 }, "{case}");
+        assert_eq!(count(&back, STOPPED_ON), 1, "{case}\n{back}");
+        assert_eq!(count(&after, STOPPED_ON), 1, "{case}\n{after}");
     }
 }
 

@@ -4,3 +4,7 @@ description = "Support for the tests of Null Code's crates, only ever a dev-depe
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+
+[dependencies]
+# For where a test's folder goes, so that the sockets a test binds in it fit whatever the temporary directory is.
+nullcode-protocol.workspace = true

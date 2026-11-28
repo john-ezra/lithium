@@ -803,13 +803,13 @@ impl Git {
             });
         }
         let mut command = self.command_given(folder, purpose, settings, args);
-        let child = groups.start_session(NAMED, &mut command).map_err(cannot)?;
+        let git = groups.start_session(NAMED, &mut command).map_err(cannot)?;
         let ended = AtomicBool::new(false);
         let limit = async {
             tokio::time::sleep_until(deadline).await;
             ended.store(true, Ordering::Relaxed);
         };
-        let written = groups.clone().output_when(child, limit, Kept { stdout: printed, stderr: SAID }).await;
+        let written = git.output_when(limit, Kept { stdout: printed, stderr: SAID }).await;
         if ended.load(Ordering::Relaxed) {
             return Err(overran());
         }

@@ -2,14 +2,12 @@
 //! of what the crates build for anyone else: a folder of a test's own, which goes once the test is done, however it
 //! ends.
 
+use nullcode_protocol::temporary_path_for_sockets;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
-
-/// The longest a socket's path may be: macOS allows 104 bytes with the zero that ends it, and Linux 108.
-const LONGEST_SOCKET_PATH: usize = 104 - 1;
 
 /// How long a removal goes on trying while something the test started still writes in its folder, as a daemon's
 /// task may for a moment once a test has failed in the middle of what it asked: far longer than any one write takes,
@@ -31,7 +29,8 @@ impl TestFolder {
     pub fn new(name: &str, room: usize) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let own = format!("{name}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-        let path = with_room_for_sockets(&own, room);
+        let path = temporary_path_for_sockets(&own, room)
+            .unwrap_or_else(|error| panic!("the test's folder has no place: {error}"));
         std::fs::DirBuilder::new().mode(0o700).create(&path).expect("the test's folder is made");
         Self { path, room }
     }
@@ -57,17 +56,6 @@ impl TestFolder {
         }
         self.path.join(inside)
     }
-}
-
-/// The path `name` in the temporary directory or, where a socket's path up to `room` bytes longer would be too long
-/// for the system there, in `/tmp`, with every link resolved. Panics if neither place leaves the room.
-fn with_room_for_sockets(name: &str, room: usize) -> PathBuf {
-    let places = [std::env::temp_dir(), PathBuf::from("/tmp")];
-    let resolved = places.iter().map(|place| std::fs::canonicalize(place).expect("the temporary directory is there"));
-    let mut named = resolved.map(|place| place.join(name));
-    named.find(|path| path.as_os_str().len() + room <= LONGEST_SOCKET_PATH).unwrap_or_else(|| {
-        panic!("in no place does {name} leave room for a socket {room} bytes inside it, in {LONGEST_SOCKET_PATH} bytes")
-    })
 }
 
 /// The folder is removed, or the test is told why it could not be. Where it cannot be at once, every folder in it is
@@ -123,6 +111,7 @@ fn writable(folder: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nullcode_protocol::LONGEST_SOCKET_PATH;
 
     /// A test's folder holding a folder `locked` of `mode`, which holds a file, and where its path will be.
     fn locked(mode: u32) -> (TestFolder, PathBuf) {
