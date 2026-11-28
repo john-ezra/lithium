@@ -69,8 +69,12 @@ pub(super) const PENDING_REQUEST: Tool = Tool {
                 "action": {"type": "string", "enum": REQUEST_ACTIONS},
                 "threadId": {"type": "integer", "minimum": 0},
                 "requestId": {"type": "integer", "minimum": 0},
-                "answers": {"type": "object", "additionalProperties": {
-                    "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}},
+                "answers": {"type": "object", "additionalProperties": {"anyOf": [
+                    {"type": "string"},
+                    {"type": "array", "items": {"type": "string"}},
+                    {"type": "object", "properties": {"answers": {"type": "array", "items": {"type": "string"}}},
+                        "required": ["answers"]},
+                ]}},
             },
             "required": ["action"],
             "additionalProperties": false,
@@ -171,10 +175,18 @@ fn queue(caller: Caller, arguments: Map<String, Value>) -> Calling {
 /// What `answer` replies to `question`: the options it names by their labels, or else words of the agent's own.
 fn reply(question: &Question, answer: &Value) -> Result<Reply, Failure> {
     let place = |label: &str| question.choices.iter().position(|choice| choice.label == label).map(|at| at as u32);
+    let answer = match answer {
+        Value::Object(nested) => nested.get("answers").filter(|listed| listed.is_array()).unwrap_or(answer),
+        _ => answer,
+    };
     let labels: Vec<&str> = match answer {
         Value::String(text) => vec![text.as_str()],
         Value::Array(listed) => listed.iter().filter_map(Value::as_str).collect(),
-        _ => return Err(invalid("Each answer must be a string or a list of strings.".to_owned())),
+        _ => {
+            let why =
+                "Each answer must be a string, a list of strings, or an object whose `answers` is a list of strings.";
+            return Err(invalid(why.to_owned()));
+        }
     };
     let chosen: Option<Vec<u32>> = labels.iter().map(|label| place(label)).collect();
     let chose = chosen.map(|mut chosen| {
@@ -216,9 +228,17 @@ fn pending_request(caller: Caller, arguments: Map<String, Value>) -> Calling {
         let Some((first, _)) = asked.next() else {
             return Err(invalid("The user-input request was already answered.".to_owned()));
         };
-        for (at, question) in asked.asked.iter().enumerate().skip(first as usize) {
-            let Some(answer) = answers.get(&at.to_string()) else { break };
-            target.reply(request, at as u32, reply(question, answer)?);
+        // Every answer is read before any is written, so that a refusal leaves the request as it was.
+        let replies = asked
+            .asked
+            .iter()
+            .enumerate()
+            .skip(first as usize)
+            .map_while(|(at, question)| answers.get(&at.to_string()).map(|answer| (at as u32, question, answer)))
+            .map(|(at, question, answer)| Ok((at, reply(question, answer)?)))
+            .collect::<Result<Vec<_>, Failure>>()?;
+        for (at, reply) in replies {
+            target.reply(request, at, reply);
         }
         let left = target.read(found).ok_or_else(|| gone(&target))?;
         if left.is_some_and(|(open, asked)| open && asked.replies.len() == first as usize) {

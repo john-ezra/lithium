@@ -122,6 +122,8 @@ pub struct Chooser {
     /// The name of each agent's account, by the agent's name, which heads its models.
     names: BTreeMap<String, String>,
     cursor: Choice,
+    /// Whether the cursor has been put on the model in use, or moved by the user, since the chooser showed.
+    placed: bool,
     /// The first of the chooser's lines shown.
     top: usize,
     theme: Theme,
@@ -151,6 +153,7 @@ impl Chooser {
             remembered: BTreeMap::new(),
             names: BTreeMap::new(),
             cursor: Choice::Mode(RuntimeMode::default()),
+            placed: false,
             top: 0,
             theme,
         }
@@ -168,12 +171,13 @@ impl Chooser {
         (self.top, self.models, self.remembered, self.names) = (0, BTreeMap::new(), remembered, names);
         match choosing {
             Choosing::Thread { agents, agent, selection, reported } => {
-                self.cursor = Choice::Mode(selection.mode);
+                // Until the model in use is listed, as T3 Code's picker opens on it.
+                (self.cursor, self.placed) = (Choice::Mode(selection.mode), false);
                 (self.agents, self.agent, self.selection, self.reported) = (agents, Some(agent), selection, reported);
                 self.project = None;
             }
             Choosing::Defaults { title, agents, defaults, mode } => {
-                self.cursor = Choice::NoModel;
+                (self.cursor, self.placed) = (Choice::NoModel, true);
                 let (agent, selection) = match defaults.model {
                     Some(DefaultModel { agent, model, options }) => {
                         (Some(agent), Selection { model: Some(model), options, ..Selection::default() })
@@ -201,6 +205,12 @@ impl Chooser {
     pub fn listed(&mut self, app: &App, agent: &str, models: ModelList) {
         if self.agents.iter().any(|offered| offered == agent) {
             self.models.insert(agent.to_owned(), models);
+            if let Some((agent, model)) = self.current().filter(|_| !self.placed) {
+                let listed = self.listed_models(&agent).iter().find(|listed| listed.id == model.id).cloned();
+                if let Some(listed) = listed {
+                    (self.cursor, self.placed) = (Choice::Model(agent, listed), true);
+                }
+            }
             self.draw(app);
         }
     }
@@ -220,7 +230,7 @@ impl Chooser {
             }
             () => return None,
         };
-        self.cursor = choices[at.saturating_add_signed(by).min(choices.len() - 1)].clone();
+        (self.cursor, self.placed) = (choices[at.saturating_add_signed(by).min(choices.len() - 1)].clone(), true);
         self.draw(app);
         None
     }
@@ -394,50 +404,82 @@ impl Chooser {
         };
         self.title.set_text(cut_end(app, &title, inside));
         self.keys.set_text(fitted(app, KEYS, usize::from(width)));
-        let room = usize::from(height).saturating_sub(2);
-        let lines = self.lines(app, inside);
-        if let Some(at) = lines.iter().position(|line| matches!(line, Line::Choice(choice) if *choice == self.cursor)) {
-            // A heading directly above the choice comes into view with it.
-            let from = if at > 0 && matches!(lines[at - 1], Line::Heading(_)) { at - 1 } else { at };
-            self.top = self.top.min(from).max((at + 1).saturating_sub(room));
-        }
-        self.top = self.top.min(lines.len().saturating_sub(room));
-        // The names line up, as wide as the widest, so that their descriptions do too.
-        let widest = lines.iter().filter_map(|line| match line {
-            Line::Choice(choice) => Some(columns(app, &self.named(app, choice).0)),
-            _ => None,
-        });
-        let widest = widest.max().unwrap_or(0).min(inside.saturating_sub(MARKS));
-        self.rows.clear();
-        for line in lines.iter().skip(self.top).take(room) {
-            let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
-            match line {
-                Line::Heading(heading) => {
-                    view.add(&Text::new(app, heading.as_str()).bold().wrap(WrapMode::None));
-                }
-                Line::Said(said) => {
-                    view.add(&Text::new(app, said.as_str()).fg(self.theme.muted).wrap(WrapMode::None));
-                }
+        let lines: Vec<Drawn> = self
+            .lines(app, inside)
+            .into_iter()
+            .map(|line| match line {
+                Line::Heading(heading) => Drawn::Heading(heading),
+                Line::Said(said) => Drawn::Said(said),
                 Line::Choice(choice) => {
-                    let on_cursor = *choice == self.cursor;
-                    if on_cursor {
-                        view.bg(self.theme.surface);
-                    }
-                    let chosen = self.chosen(choice);
-                    let marks = format!("{}{}", if on_cursor { "› " } else { "  " }, if chosen { "● " } else { "  " });
-                    let (name, description) = self.named(app, choice);
-                    let beside = inside.saturating_sub(MARKS + widest + 2);
-                    let name = Text::new(app, cut_end(app, &name, widest)).width(widest as u16).wrap(WrapMode::None);
-                    view.add(&Text::new(app, marks).shrink(0.0).wrap(WrapMode::None)).add(&name);
-                    if !description.is_empty() && beside > 0 {
-                        let description = format!("  {}", cut_end(app, &description, beside));
-                        view.add(&Text::new(app, description).fg(self.theme.muted).wrap(WrapMode::None));
-                    }
+                    let (name, description) = self.named(app, &choice);
+                    Drawn::Choice { name, description, chosen: self.chosen(&choice), on_cursor: choice == self.cursor }
+                }
+            })
+            .collect();
+        let room = usize::from(height).saturating_sub(2);
+        self.top = draw_choices(app, &self.rows, &lines, self.top, room, inside, &self.theme);
+    }
+}
+
+/// A line of a list of choices, as [`draw_choices`] draws it.
+pub(crate) enum Drawn {
+    Heading(String),
+    Said(String),
+    Choice { name: String, description: String, chosen: bool, on_cursor: bool },
+}
+
+/// Draws `room` of `lines` into `rows`, within `inside` columns, from the first at `top`, or from where the line under
+/// the cursor is in view, and returns the first drawn.
+pub(crate) fn draw_choices(
+    app: &App,
+    rows: &View,
+    lines: &[Drawn],
+    top: usize,
+    room: usize,
+    inside: usize,
+    theme: &Theme,
+) -> usize {
+    let mut top = top;
+    if let Some(at) = lines.iter().position(|line| matches!(line, Drawn::Choice { on_cursor: true, .. })) {
+        // What is said directly above the choice, its section's headings among it, comes into view with it.
+        let said = lines[..at].iter().rev().take_while(|line| !matches!(line, Drawn::Choice { .. })).count();
+        let from = at - said;
+        top = top.min(from).max((at + 1).saturating_sub(room));
+    }
+    top = top.min(lines.len().saturating_sub(room));
+    // The names line up, as wide as the widest, so that their descriptions do too.
+    let widest = lines.iter().filter_map(|line| match line {
+        Drawn::Choice { name, .. } => Some(columns(app, name)),
+        _ => None,
+    });
+    let widest = widest.max().unwrap_or(0).min(inside.saturating_sub(MARKS));
+    rows.clear();
+    for line in lines.iter().skip(top).take(room) {
+        let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
+        match line {
+            Drawn::Heading(heading) => {
+                view.add(&Text::new(app, heading.as_str()).bold().wrap(WrapMode::None));
+            }
+            Drawn::Said(said) => {
+                view.add(&Text::new(app, said.as_str()).fg(theme.muted).wrap(WrapMode::None));
+            }
+            Drawn::Choice { name, description, chosen, on_cursor } => {
+                if *on_cursor {
+                    view.bg(theme.surface);
+                }
+                let marks = format!("{}{}", if *on_cursor { "› " } else { "  " }, if *chosen { "● " } else { "  " });
+                let beside = inside.saturating_sub(MARKS + widest + 2);
+                let name = Text::new(app, cut_end(app, name, widest)).width(widest as u16).wrap(WrapMode::None);
+                view.add(&Text::new(app, marks).shrink(0.0).wrap(WrapMode::None)).add(&name);
+                if !description.is_empty() && beside > 0 {
+                    let description = format!("  {}", cut_end(app, description, beside));
+                    view.add(&Text::new(app, description).fg(theme.muted).wrap(WrapMode::None));
                 }
             }
-            self.rows.add(&view);
         }
+        rows.add(&view);
     }
+    top
 }
 
 #[cfg(test)]
@@ -446,7 +488,7 @@ mod tests {
     use crate::screen::Start;
     use crate::testing::*;
     use nullcode_protocol::{
-        ClientMessage, DaemonMessage, ItemId, Options, Project, Setting, Settings, Thread, ThreadEvent,
+        Account, ClientMessage, DaemonMessage, ItemId, Limits, Options, Project, Setting, Settings, Thread, ThreadEvent,
     };
     use opentui::testing::TestApp;
 
@@ -483,28 +525,40 @@ mod tests {
         choose_shown(app, mode);
     }
 
-    /// Has the chooser shown choose the first line above the cursor that has `named`.
+    /// Has the chooser shown choose the first line that has `named` above the cursor, or else below it.
     fn choose_shown(app: &TestApp, named: &str) {
-        for _ in 0..16 {
-            let frame = settled(app);
-            if frame.lines().any(|line| line.contains("› ") && line.contains(named)) {
-                break;
+        let on = |app: &TestApp| settled(app).lines().any(|line| line.contains("› ") && line.contains(named));
+        for key in ["up", "down"] {
+            for _ in 0..32 {
+                if on(app) {
+                    app.press("enter");
+                    return;
+                }
+                app.press(key);
             }
-            app.press("up");
         }
-        app.press("enter");
+        panic!("no line has {named}");
     }
 
-    /// The list of a daemon whose agents are `agents`, all of which take the user's choice, with the project of
-    /// `folder` holding `defaults`.
+    /// The list of a daemon whose agents are `agents`, each the agent of an account of its name, all of which take the
+    /// user's choice, with the project of `folder` holding `defaults`.
     fn list(agents: &[&str], folder: &str, defaults: Defaults) -> DaemonMessage {
         let agents: Vec<String> = agents.iter().map(|agent| (*agent).to_owned()).collect();
+        let account = |agent: &String| Account {
+            id: agent.clone(),
+            provider: agent.clone(),
+            name: agent.clone(),
+            variables: Vec::new(),
+            arguments: None,
+            sign_in: None,
+            limits: Limits::NoSource,
+        };
         let projects = vec![Project { defaults, ..project(folder) }];
         let (remembered, threads) = (BTreeMap::new(), Vec::new());
         DaemonMessage::List {
             agents: agents.clone(),
-            choosing: agents,
-            accounts: Vec::new(),
+            choosing: agents.clone(),
+            accounts: agents.iter().map(account).collect(),
             remembered,
             projects,
             threads,

@@ -13,6 +13,7 @@
 use crate::agent::{Commander, Constructor, Lister};
 use crate::daemon::Agents;
 use crate::store::replace;
+use crate::writer::Write;
 use nullcode_protocol::{Account, AccountChange, Limits, SignIn};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -61,6 +62,8 @@ pub struct Provided {
     pub changed: Option<broadcast::Receiver<PathBuf>>,
     /// Whether its provider learns the models it offers as it goes, so that they are listed anew each time.
     pub live: bool,
+    /// How it writes the text Null Code has written for the user, if its provider writes.
+    pub writer: Option<Write>,
 }
 
 /// How an account's program is started, read as each program starts, so that a change applies to the programs started

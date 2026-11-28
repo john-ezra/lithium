@@ -1,7 +1,7 @@
 use nullcode_protocol::{local_socket_path, log_panics_by_place_only};
 use nullcoded::{
     Agents, Antigravity, Bridge, Claude, Codex, Git, LocalSocket, Provided, Provider, Store, TOOLS_MODE, Terminals,
-    TestAgent, bridge, serve, state_directory,
+    TestAgent, bridge, claude_writer, codex_writer, serve, state_directory,
 };
 use std::io::Write;
 use std::net::SocketAddr;
@@ -71,7 +71,7 @@ async fn daemon() -> ExitCode {
         }
     };
     let (git, terminals) = (Git::installed(), Terminals::login());
-    let agents = registered(agents, &claude, &codex, &antigravity);
+    let agents = registered(agents, &claude, &codex, &antigravity, &git);
     tokio::select! {
         result = serve(socket, store.clone(), agents, git.clone(), terminals.clone(), listen) => {
             let Err(error) = result;
@@ -167,18 +167,20 @@ async fn end_agents(
 /// `agents` with every agent a client can start threads on, by name, the first also for a client that names none:
 /// each of the user's accounts with each provider, the first named as its provider is, and the test agent. Each
 /// provider is registered here and nowhere else.
-fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Antigravity) -> Agents {
+fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Antigravity, git: &Git) -> Agents {
     let (claude, codex, antigravity) = (claude.clone(), codex.clone(), antigravity.clone());
+    let (claude_git, codex_git) = (git.clone(), git.clone());
     let claude = Provider {
         name: "Claude".to_owned(),
         hears_limits: true,
         takes_arguments: true,
         takes_key: false,
         agent: Arc::new(move |launching| {
+            let writer = Some(claude_writer(&claude_git, launching.clone()));
             let claude = claude.on(launching);
             let (lister, commander) = (claude.lister(), claude.commander());
             let constructor = Arc::new(move |folder: &Path, session| Box::new(claude.agent(folder, session)) as _);
-            Provided { constructor, lister, commander, changed: None, live: false }
+            Provided { constructor, lister, commander, changed: None, live: false, writer }
         }),
     };
     let codex = Provider {
@@ -187,11 +189,12 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
         takes_arguments: true,
         takes_key: false,
         agent: Arc::new(move |launching| {
+            let writer = Some(codex_writer(&codex_git, launching.clone()));
             let codex = codex.on(launching);
             let (lister, commander) = (codex.lister(), codex.commander());
             let constructor =
                 Arc::new(move |folder: &Path, conversation| Box::new(codex.agent(folder, conversation)) as _);
-            Provided { constructor, lister, commander, changed: None, live: false }
+            Provided { constructor, lister, commander, changed: None, live: false, writer }
         }),
     };
     let antigravity = Provider {
@@ -202,9 +205,9 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
         agent: Arc::new(move |launching| {
             let antigravity = antigravity.on(launching);
             let (lister, commander) = (antigravity.lister(), antigravity.commander());
-            let changed = Some(antigravity.changed_commands());
+            let (changed, writer) = (Some(antigravity.changed_commands()), Some(antigravity.writer()));
             let constructor = Arc::new(move |folder: &Path, session| Box::new(antigravity.agent(folder, session)) as _);
-            Provided { constructor, lister, commander, changed, live: true }
+            Provided { constructor, lister, commander, changed, live: true, writer }
         }),
     };
     agents.provide("claude", claude).provide("codex", codex).provide("antigravity", antigravity).register_choosing(

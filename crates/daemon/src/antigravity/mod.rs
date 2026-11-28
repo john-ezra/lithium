@@ -8,6 +8,7 @@
 mod attach;
 mod rpc;
 mod translate;
+mod write;
 
 use crate::accounts::{Launching, Setup};
 use crate::agent::{
@@ -35,10 +36,11 @@ use std::sync::{Arc, Mutex};
 use tokio::process::Command;
 use tokio::sync::broadcast;
 use translate::{Configurable, Key, Levels, Step, Translator};
+use write::Halted;
 
-/// Starts an `agy acp`, or a stand-in for one, for a thread whose folder is given, holding what it is handed for as
-/// long as it runs, started as the account's setup says.
-type Launch = dyn Fn(ThreadId, PathBuf, Option<Issued>, Setup) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
+/// Starts an `agy acp`, or a stand-in for one, for a thread, or for none, as to write or to ask which models it offers,
+/// in the folder given, holding what it is handed for as long as it runs, started as the account's setup says.
+type Launch = dyn Fn(Option<ThreadId>, PathBuf, Option<Issued>, Setup) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
     + Send
     + Sync;
 
@@ -49,8 +51,8 @@ pub struct Antigravity {
     launch: Arc<Launch>,
     groups: Groups,
     bridge: Option<Bridge>,
-    /// The models the last session opened offered, which are the user's choice of models: none is listed before a
-    /// session has opened, since `agy` is started only for a thread.
+    /// The models the last session opened offered, which are the user's choice of models: until one has, they are
+    /// asked of a session opened only to ask.
     models: Arc<Mutex<Vec<Model>>>,
     /// The thinking each model offered when a session ran on it.
     levels: Levels,
@@ -128,9 +130,12 @@ fn set_up(command: &mut Command, setup: &Setup) -> io::Result<()> {
     Ok(())
 }
 
-/// Why no models are listed for Antigravity before any session of it has opened.
-const NOT_YET_LISTED: &str = "Antigravity says which models it offers once a thread of it has opened a session. Send \
-                              a message on an Antigravity thread, then look again.";
+/// Why no models are listed for Antigravity, when it is not signed in.
+const NOT_SIGNED_IN: &str = "Antigravity is not signed in, so it did not say which models it offers. Run `agy` in a \
+                             terminal and sign in there, then look again.";
+
+/// Why no models are listed for Antigravity, when its session to ask did not say them.
+const UNSAID: &str = "Antigravity did not say which models it offers.";
 
 /// `error`, from starting `command` in `folder`, in the user's words when it is that the program is not on the
 /// daemon's `PATH`. Starting says only that something was not found, which may also be the folder.
@@ -176,7 +181,7 @@ impl Antigravity {
                 let set = set_up(&mut command, &setup);
                 Box::pin(async move {
                     set?;
-                    Adapter::spawn(&mut command, "Antigravity's agy", Some(thread), &groups, issued)
+                    Adapter::spawn(&mut command, "Antigravity's agy", thread, &groups, issued)
                         .await
                         .map_err(|error| unstarted(error, &command, &folder))
                 })
@@ -209,22 +214,49 @@ impl Antigravity {
         Self { launching, models, levels, offered, ..self.clone() }
     }
 
-    /// How Antigravity lists the models it offers: as the last session opened offered them, each with the thinking
-    /// it offered when a session ran on it, as T3 Code shows a model's levels once a session has said them.
+    /// How Antigravity lists the models it offers: as the last session opened offered them, or else as a session
+    /// opened only to ask offers them, each with the thinking it offered when a session ran on it, as T3 Code shows a
+    /// model's levels once a session has said them.
     pub fn lister(&self) -> Lister {
-        let (models, levels) = (Arc::clone(&self.models), Arc::clone(&self.levels));
+        let antigravity = self.clone();
         Arc::new(move || {
-            let models = models.lock().expect("the models are consistent").clone();
-            let levels = levels.lock().expect("the levels are consistent");
-            let options: BTreeMap<_, _> = (models.iter())
-                .filter_map(|model| Some((model.id.clone(), vec![levels.get(&model.id)?.clone()?])))
-                .collect();
-            let listed = match models.is_empty() {
-                true => ModelList::Unavailable { reason: NOT_YET_LISTED.to_owned() },
-                false => ModelList::Listed { models, options, default: None },
-            };
-            Box::pin(std::future::ready(listed))
+            let antigravity = antigravity.clone();
+            Box::pin(async move {
+                let known = antigravity.models.lock().expect("the models are consistent").clone();
+                let models = match known.is_empty() {
+                    true => match antigravity.ask_models().await {
+                        Ok(models) => models,
+                        Err(reason) => return ModelList::Unavailable { reason },
+                    },
+                    false => known,
+                };
+                let levels = antigravity.levels.lock().expect("the levels are consistent");
+                let options: BTreeMap<_, _> = (models.iter())
+                    .filter_map(|model| Some((model.id.clone(), vec![levels.get(&model.id)?.clone()?])))
+                    .collect();
+                ModelList::Listed { models, options, default: None }
+            })
         })
+    }
+
+    /// The models a session offers, as T3 Code refreshes Antigravity's: from an `agy` started only to ask, for no
+    /// thread, in the daemon's own folder, which opens a session offered no tools and is sent no prompt, and is let go
+    /// once it has said. They are kept as those of the last session opened. The error says, for the user, why there
+    /// are none.
+    async fn ask_models(&self) -> Result<Vec<Model>, String> {
+        let here = std::env::current_dir().map_err(|_| UNSAID.to_owned())?;
+        let (_helper, opened) = write::Helper::open(self, &here).await.map_err(|halted| match halted {
+            Halted::Unstarted(error) => format!("Antigravity would not start to say which models it offers: {error}"),
+            Halted::SignIn => NOT_SIGNED_IN.to_owned(),
+            Halted::Failed | Halted::Asked(_) => UNSAID.to_owned(),
+        })?;
+        let mut config = Configurable::observing(Arc::clone(&self.levels));
+        config.hear_answer(&opened);
+        if config.models.is_empty() {
+            return Err(UNSAID.to_owned());
+        }
+        self.models.lock().expect("the models are consistent").clone_from(&config.models);
+        Ok(config.models)
     }
 
     /// How Antigravity lists the commands it offers a message in a folder: as the last session of a thread in that
@@ -580,7 +612,7 @@ impl AntigravityAgent {
         let servers: Vec<McpServer> = tools.iter().map(mcp_server).collect();
         let setup = self.antigravity.launching.now();
         let keyed = setup.key.is_some();
-        let adapter = (self.antigravity.launch)(turn.thread(), self.folder.clone(), issued, setup)
+        let adapter = (self.antigravity.launch)(Some(turn.thread()), self.folder.clone(), issued, setup)
             .await
             .map_err(would_not_start)?;
         let mut connection = Connection {
@@ -990,6 +1022,34 @@ mod tests {
             }
         };
         tokio::time::timeout(Duration::from_secs(1), counted).await.expect("agy was not let go");
+    }
+
+    /// Antigravity can be chosen on a daemon that has just started, before any thread of it has run: it lists the
+    /// models a session opened only to ask offers, which is sent no prompt.
+    #[tokio::test(start_paused = true)]
+    async fn before_any_thread_has_run_it_lists_the_models_a_session_opened_to_ask_offers() {
+        let model = |id: &str| json!({"value": id, "name": id.to_uppercase()});
+        let options = [json!({
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "one",
+            "options": [model("one"), model("two")],
+        })];
+        let result = json!({"sessionId": "asked", "configOptions": options});
+        let opened = format!("{}\n", json!({"jsonrpc": "2.0", "id": 1, "result": result}));
+        let sent = Arc::default();
+        let script = Script { writes: vec![INITIALIZED.to_vec(), opened.into_bytes()], closing: false };
+        let launch = playing("Antigravity's agy", vec![script], Arc::clone(&sent), Arc::default());
+
+        let listed = Antigravity::new(move |_| launch()).lister()().await;
+
+        let ModelList::Listed { models, .. } = &listed else { panic!("{listed:?}") };
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["one", "two"]);
+        let sent = sent.lock().unwrap();
+        assert!(sent[0].iter().all(|line| !line.contains("session/prompt")), "{sent:?}");
     }
 
     /// An Antigravity whose `agy` answers its first calls with `writes` and then reads nothing more, as [`deaf_after`]

@@ -1,6 +1,6 @@
 use crate::account::Account;
 use crate::accounts::{Accounts, Launching, Provided, Provider};
-use crate::agent::{Agent, Commander, Constructor, Lister};
+use crate::agent::{Agent, Commander, Constructor, ListFuture, Lister};
 use crate::checkpoint::Checkpoints;
 use crate::files;
 use crate::git::{Git, Made};
@@ -8,14 +8,16 @@ use crate::git_actions::Acting;
 use crate::head::Heads;
 use crate::linear::{self, Linear};
 use crate::machines::Machines;
+use crate::naming::BranchNaming;
 use crate::projects::{Projects, home_of, no_such_project};
-use crate::remembered::{DefaultMode, Remembering};
+use crate::remembered::{DefaultMode, Remembering, Writing};
 use crate::schedules::Schedules;
 use crate::search::{Found, Searching};
 use crate::store::{Origin, Store, StoredThread, Worktree};
 use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Sent, Thread};
 use crate::tools::Tools;
+use crate::writer::{Write, Writer};
 use nullcode_protocol::{
     CommandList, ContentHash, DaemonMessage, Defaults, DelegatedFrom, Diff, FileEntry, GitStatus, ItemId, Model,
     ModelList, NewWorktree, Project, ProjectId, Remembered, Removable, RuntimeMode, Selection, SendId, Task,
@@ -57,6 +59,9 @@ struct Registry {
     live: BTreeSet<String>,
     /// How the program of each agent that is one of the user's accounts is started.
     launchings: BTreeMap<String, Launching>,
+    /// How each agent whose provider writes the text Null Code has written for the user writes it, with the
+    /// provider's name.
+    writers: BTreeMap<String, (String, Write)>,
     /// The first registered, which starts a thread whose start names no agent.
     first: Option<String>,
 }
@@ -123,7 +128,7 @@ impl Agents {
     /// Registers the account `id` of the provider named `kind`, whose program is started as `launching` says.
     pub(crate) fn add(&self, id: &str, kind: &str, launching: Launching) {
         let Some((_, provider, _)) = self.providers.iter().find(|(named, ..)| named == kind) else { return };
-        let Provided { constructor, lister, commander, changed, live } = (provider.agent)(launching.clone());
+        let Provided { constructor, lister, commander, changed, live, writer } = (provider.agent)(launching.clone());
         let mut registry = self.registry.write().expect("the agents are consistent");
         registry.launchings.insert(id.to_owned(), launching);
         registry.first.get_or_insert_with(|| id.to_owned());
@@ -136,6 +141,9 @@ impl Agents {
         if live {
             registry.live.insert(id.to_owned());
         }
+        if let Some(writer) = writer {
+            registry.writers.insert(id.to_owned(), (provider.name.clone(), writer));
+        }
     }
 
     /// Starts no more threads on the agent named `id`.
@@ -147,6 +155,7 @@ impl Agents {
         registry.changing.remove(id);
         registry.live.remove(id);
         registry.launchings.remove(id);
+        registry.writers.remove(id);
     }
 
     /// The agents whose provider says when their commands change, each with how they are listed and where it says
@@ -190,6 +199,16 @@ impl Agents {
         self.read().first.clone()
     }
 
+    /// How the agent named `name` writes, if its provider writes, with the provider's name.
+    fn write(&self, name: &str) -> Option<(String, Write)> {
+        self.read().writers.get(name).cloned()
+    }
+
+    /// The names of the agents whose providers write.
+    fn writers(&self) -> Vec<String> {
+        self.read().writers.keys().cloned().collect()
+    }
+
     /// Has the daemon list again the commands of the agent registered as `name` in each folder `changed` names, and
     /// tell every client that follows the list, as T3 Code tells its clients each time a provider's commands change.
     pub fn telling_commands(mut self, name: impl Into<String>, changed: broadcast::Receiver<PathBuf>) -> Self {
@@ -207,6 +226,14 @@ impl Agents {
     /// learns them as it goes.
     pub fn listing_live(mut self, name: impl Into<String>) -> Self {
         self.registry.get_mut().expect("the agents are consistent").live.insert(name.into());
+        self
+    }
+
+    /// Has the agent registered as `name` write, where the user chooses its provider to, the text Null Code has
+    /// written for the user, as `write` writes it.
+    pub fn writing(mut self, name: impl Into<String>, write: Write) -> Self {
+        let name = name.into();
+        self.registry.get_mut().expect("the agents are consistent").writers.insert(name.clone(), (name, write));
         self
     }
 
@@ -249,6 +276,7 @@ pub(crate) struct Daemon {
     /// beside each: one list for the agent, held while the daemon runs.
     models: Arc<Mutex<HashMap<String, ModelList>>>,
     remembering: Remembering,
+    writing: Writing,
     linear: Arc<Linear>,
     default_mode: DefaultMode,
     schedules: Schedules,
@@ -459,6 +487,7 @@ impl Daemon {
             agents,
             machines: Arc::new(Machines::new(store.machines().to_owned())),
             remembering: Remembering::open(store.remembered().to_owned()),
+            writing: Writing::open(store.writer().to_owned()),
             default_mode: DefaultMode::open(store.defaults().to_owned()),
             store,
             git,
@@ -562,12 +591,24 @@ impl Daemon {
             }
         };
         let id = stored.thread.id;
+        // A branch the daemon named for itself is named again from the thread's first message, as T3 Code names it.
+        let (writer, home) = (self.writer(), self.projects.get(project).map(|project| project.folder));
+        let renaming = match (&made, worktree, home) {
+            (Some(made), Some(NewWorktree { branch: None }), Some(home)) if writer.can_write() => {
+                Some((made.worktree.path.clone(), made.worktree.branch.clone(), home))
+            }
+            _ => None,
+        };
         let mut starting = self.starting();
         let mut threads = self.lock();
         let account = self.limits.of(&stored.thread.agent, agent.as_ref(), launching);
         let served = Served::taken_up(stored, agent, chooses, &self.store, &self.list, account, &self.git);
         served.head.read();
         let thread = served.thread.clone();
+        if let Some((worktree, branch, project)) = renaming {
+            let (git, store, heads) = (self.git.clone(), self.store.clone(), served.head.clone());
+            crate::naming::name_branch(&thread, BranchNaming { writer, git, store, project, worktree, branch, heads });
+        }
         threads.insert(id, served);
         forget(&mut starting, send_id, under_way);
         drop((threads, starting));
@@ -849,6 +890,25 @@ impl Daemon {
         &self.git
     }
 
+    /// Who writes the text Null Code has written for the user, as the user chose.
+    pub(crate) fn writing(&self) -> nullcode_protocol::Writer {
+        self.writing.get()
+    }
+
+    /// The names of the agents that can write it.
+    pub(crate) fn writers(&self) -> Vec<String> {
+        self.agents.writers()
+    }
+
+    /// Has `writer` write from now on, if its agent is among those that can, and tells the list if that changes who
+    /// does.
+    pub(crate) fn set_writer(&self, writer: nullcode_protocol::Writer) {
+        if self.agents.write(&writer.agent).is_some() && self.writing.set(writer.clone()) {
+            // Fails only where no one follows the list.
+            let _ = self.list.send(ListChange::Writer(writer));
+        }
+    }
+
     /// What a Git action of the thread `id` is carried out with, if there is such a thread.
     pub(crate) fn acting(&self, id: ThreadId) -> Option<Acting> {
         let threads = self.lock();
@@ -857,8 +917,20 @@ impl Daemon {
             git: self.git.clone(),
             thread: served.thread.clone(),
             heads: served.head.clone(),
-            models: Box::pin(self.models("codex".to_owned())),
+            writer: self.writer(),
         })
+    }
+
+    /// Who writes the text Null Code has written for the user, as the user chose.
+    pub(crate) fn writer(&self) -> Writer {
+        let chosen = self.writing.get();
+        let (provider, write) = self.agents.write(&chosen.agent).unzip();
+        let (lister, models) = (self.agents.lister(&chosen.agent), Arc::clone(&self.models));
+        let (agent, live) = (chosen.agent.clone(), self.agents.live(&chosen.agent));
+        let listing = Arc::new(move || -> ListFuture {
+            Box::pin(held_or_listed(agent.clone(), lister.clone(), live, Arc::clone(&models)))
+        });
+        Writer::new(chosen.clone(), provider.unwrap_or(chosen.agent), write, listing)
     }
 
     /// What reads the whole of the content kept by `hash`, as text. The error says, for the user, why it cannot be
@@ -880,19 +952,7 @@ impl Daemon {
     pub(crate) fn models(&self, agent: String) -> impl Future<Output = ModelList> + Send + 'static {
         let lister = self.agents.lister(&agent);
         let live = self.agents.live(&agent);
-        let held = self.models.lock().expect("the models are consistent").get(&agent).cloned().filter(|_| !live);
-        let models = Arc::clone(&self.models);
-        async move {
-            let Some(lister) = lister else { return ModelList::Unavailable { reason: NOT_CHOSEN.to_owned() } };
-            if let Some(held) = held {
-                return held;
-            }
-            let listed = lister().await;
-            if let ModelList::Listed { .. } = &listed {
-                models.lock().expect("the models are consistent").insert(agent, listed.clone());
-            }
-            listed
-        }
+        held_or_listed(agent, lister, live, Arc::clone(&self.models))
     }
 
     /// The commands and skills the agent named `agent` offers a message in `folder`, as its provider lists them now;
@@ -1055,6 +1115,14 @@ impl Daemon {
         self.agents.names()
     }
 
+    /// The agents an agent's tools tell a thread on `own` of: those of the user's accounts, in the order of
+    /// [`Self::agents`], as T3 Code tells of its provider instances, and `own`, so that the built-in test agent is
+    /// named only to a thread on it.
+    pub(crate) fn told_agents(&self, own: &str) -> Vec<String> {
+        let accounts: Vec<String> = self.accounts().into_iter().map(|account| account.id).collect();
+        self.agents().into_iter().filter(|agent| agent == own || accounts.contains(agent)).collect()
+    }
+
     /// Whether the agent named `agent` takes the user's choice of what it runs on.
     pub(crate) fn chooses(&self, agent: &str) -> bool {
         self.agents.chooses(agent)
@@ -1116,8 +1184,10 @@ impl Daemon {
         for (agent, commander, changed) in self.agents.take_changing() {
             tokio::spawn(tell_commands(agent, commander, changed, self.list.downgrade()));
         }
-        // Fails only where no one follows the list.
+        // Fails only where no one follows the list. The agents that write are told again, as an account added or
+        // removed is one more or one fewer.
         let _ = self.list.send(ListChange::Accounts);
+        let _ = self.list.send(ListChange::Writer(self.writing()));
         Ok(id)
     }
 
@@ -1170,6 +1240,27 @@ impl Daemon {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.starting.lock().expect("the starts under way are consistent")
     }
+}
+
+/// The models the agent named `agent` offers, among `models`, which holds those each provider listed before, or else
+/// those `lister` lists now, which are held from then on; those it lists now where its provider learns them as it goes,
+/// as `live` says; none for an agent with no lister.
+async fn held_or_listed(
+    agent: String,
+    lister: Option<Lister>,
+    live: bool,
+    models: Arc<Mutex<HashMap<String, ModelList>>>,
+) -> ModelList {
+    let Some(lister) = lister else { return ModelList::Unavailable { reason: NOT_CHOSEN.to_owned() } };
+    let held = models.lock().expect("the models are consistent").get(&agent).cloned().filter(|_| !live);
+    if let Some(held) = held {
+        return held;
+    }
+    let listed = lister().await;
+    if let ModelList::Listed { .. } = &listed {
+        models.lock().expect("the models are consistent").insert(agent, listed.clone());
+    }
+    listed
 }
 
 /// Lists the commands `commander` lists in each folder `changed` names, and tells them to every client that follows
@@ -1619,7 +1710,14 @@ mod tests {
                     Box::pin(std::future::ready(CommandList::Listed { commands: Vec::new(), skills: Vec::new() }))
                         as crate::agent::CommandsFuture
                 });
-                Provided { constructor, lister: TestAgent::lister(), commander, changed: None, live: false }
+                Provided {
+                    constructor,
+                    lister: TestAgent::lister(),
+                    commander,
+                    changed: None,
+                    live: false,
+                    writer: None,
+                }
             });
             let provider = Provider {
                 name: "Claude".to_owned(),
@@ -1689,7 +1787,7 @@ mod tests {
                 Box::pin(std::future::ready(CommandList::Listed { commands: Vec::new(), skills: Vec::new() }))
                     as crate::agent::CommandsFuture
             });
-            Provided { constructor, lister: TestAgent::lister(), commander, changed: None, live: false }
+            Provided { constructor, lister: TestAgent::lister(), commander, changed: None, live: false, writer: None }
         });
         let provider = Provider {
             name: "Antigravity".to_owned(),

@@ -69,8 +69,9 @@ impl Connected {
 
 impl Linear {
     pub(crate) fn new(file: PathBuf, endpoint: String) -> Self {
-        // A refusal is read for what Linear says in it, which a status taken for an error would hide.
-        let config = ureq::Agent::config_builder().http_status_as_error(false).build();
+        // A refusal is read for what Linear says in it, which a status taken for an error would hide. A redirect is
+        // not followed, since it could name another host, and so is answered as the status it is, a failed call.
+        let config = ureq::Agent::config_builder().http_status_as_error(false).max_redirects(0).build();
         Self { file, endpoint, agent: ureq::Agent::new_with_config(config), writing: Mutex::new(()) }
     }
 

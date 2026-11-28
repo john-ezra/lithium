@@ -214,6 +214,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ended: Some(ItemId(7)),
         seen: Some(ItemId(5)),
         renamed: Some(text.clone()),
+        titled: Some(text.clone()),
+        titling: true,
         place: Place { pinned: None, settled: Some(5), archived: Some(6) },
     };
 
@@ -531,6 +533,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::Seen { turn: Some(item) },
         ThreadEvent::Seen { turn: None },
         ThreadEvent::Renamed { title: text.clone() },
+        ThreadEvent::Titled { title: text.clone() },
+        ThreadEvent::Titling { running: true },
         ThreadEvent::Pinned { at: 1 },
         ThreadEvent::Unpinned,
         ThreadEvent::Settled { at: u64::MAX },

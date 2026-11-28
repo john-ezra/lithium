@@ -40,6 +40,7 @@ use crate::schedules::{self, Schedules};
 use crate::search::{self, Search};
 use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
+use crate::writer::{WriterPage, Wrote};
 use nullcode_protocol::{
     Account, Answer, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, ItemId, NewWorktree, Organize,
     Project, ProjectId, Remembered, Reply, RuntimeMode, ScheduleAct, ScheduledTask, Selection, SendId, Thread,
@@ -158,9 +159,10 @@ pub fn build(
     let search = Search::new(app);
     let issues = Issues::new(app);
     let schedules = Schedules::new(app);
+    let writer = WriterPage::new(app);
     app.root().add(&page).add(&list.view).add(&changes.view).add(&terminal.view).add(&chooser.view).add(&agents.view);
     app.root().add(&actions.view).add(&rewind.view).add(&search.view).add(&issues.view).add(&accounts.view);
-    app.root().add(&schedules.view);
+    app.root().add(&schedules.view).add(&writer.view);
     let mut following = HashSet::new();
     let nowhere = matches!(start, Start::Projects { .. });
     let shown = match start {
@@ -213,6 +215,8 @@ pub fn build(
         accounts_on: Machine::HERE,
         issues_on: Machine::HERE,
         schedules_of: HashMap::new(),
+        writer,
+        writer_on: Machine::HERE,
         home,
         machines,
         on,
@@ -439,13 +443,15 @@ enum Over {
     Accounts,
     /// The daemon's scheduled tasks.
     Schedules,
+    /// Who writes the text Null Code has written for the user.
+    Writer,
 }
 
 impl Over {
     /// Whether it is about the thread shown, and so goes when the thread does.
     fn is_about_the_thread(self) -> bool {
         match self {
-            Self::List | Self::Search | Self::Issues | Self::Accounts | Self::Schedules => false,
+            Self::List | Self::Search | Self::Issues | Self::Accounts | Self::Schedules | Self::Writer => false,
             Self::Changes | Self::Terminal | Self::Chooser | Self::Agents | Self::Actions | Self::Rewind => true,
         }
     }
@@ -616,12 +622,23 @@ struct Offered {
     default_mode: RuntimeMode,
     /// The user's accounts with the providers, each the agent of its id.
     accounts: Vec<Account>,
+    /// Who writes the text Null Code has written for the user, and the agents that can, once the daemon has said.
+    writer: Option<(nullcode_protocol::Writer, Vec<String>)>,
 }
 
 impl Offered {
     /// The name of the account a thread names as its agent `agent`, or `agent` itself for one that is no account.
     fn name_of<'a>(&'a self, agent: &'a str) -> &'a str {
         self.accounts.iter().find(|account| account.id == agent).map_or(agent, |account| account.name.as_str())
+    }
+
+    /// The agents ctrl+p offers the models of, for what is on `own`, if anything is: those of the user's accounts that
+    /// take the user's choice, as T3 Code's picker offers its provider instances, and `own`, so that the built-in test
+    /// agent is offered only where it was asked for.
+    fn offered_to_choose(&self, own: Option<&str>) -> Vec<String> {
+        let offered =
+            |agent: &&String| Some(agent.as_str()) == own || self.accounts.iter().any(|account| account.id == **agent);
+        self.choosing.iter().filter(offered).cloned().collect()
     }
 
     /// Each account's name by its id, which is the name of its agent.
@@ -659,6 +676,9 @@ const DROPPED: &str = "the link to the daemon dropped before it answered";
 
 /// Why the daemon no longer has a thread it deleted, as the page and what is kept of the thread say.
 const DELETED: &str = "this conversation was deleted";
+
+/// Where the thread shown stands, in the bar, while a rewind asked here has yet to be answered, in T3 Code's words.
+const REWINDING: &str = "rewinding conversation";
 
 /// What the page says once the link will not come back, of what it put back in the box that the daemon had yet to
 /// show it took: a message, or a new thread's start.
@@ -734,6 +754,9 @@ struct Screen {
     /// The machines whose scheduled tasks the screen follows, which it does once the view has first shown there, each
     /// with the tasks and the time zone its daemon last told, once it has.
     schedules_of: HashMap<Machine, Option<(Vec<ScheduledTask>, String)>>,
+    writer: WriterPage,
+    /// The machine whose writer the writer view shows.
+    writer_on: Machine,
     /// The home directory, which folders show from as `~`.
     home: Option<String>,
     machines: Machines,
@@ -1024,6 +1047,19 @@ impl Screen {
                 self.accounts_listed(app, machine, accounts);
                 self.refresh(app);
             }
+            DaemonMessage::Retitled { retitled, .. } => {
+                self.list.retitled(app, retitled);
+                self.list_changed(app);
+            }
+            DaemonMessage::Writer { writer, writers } => {
+                self.offered.entry(machine).or_default().writer = Some((writer.clone(), writers.clone()));
+                if machine == self.writer_on {
+                    self.writer.told(writer.clone(), writers.clone());
+                    if self.over == Some(Over::Writer) {
+                        self.writer.draw(app);
+                    }
+                }
+            }
             DaemonMessage::AccountChanged { .. } => {
                 if matches!(self.opening(machine).front(), Some(Opening::ChangeAccount)) {
                     self.opening(machine).pop_front();
@@ -1109,6 +1145,10 @@ impl Screen {
                 if machine == self.chooser_on() && self.over == Some(Over::Chooser) {
                     self.chooser.listed(app, agent, models.clone());
                 }
+                if machine == self.writer_on && self.over == Some(Over::Writer) {
+                    self.writer.listed(agent, models.clone());
+                    self.writer.draw(app);
+                }
             }
             DaemonMessage::Commands { agent, folder, commands } if machine == self.on => {
                 self.menu.listed(agent, folder, commands.clone());
@@ -1179,6 +1219,7 @@ impl Screen {
                 Over::Search => self.search_key(app, key) && !key.matches("ctrl+c"),
                 Over::Accounts => self.accounts_key(app, key) && !key.matches("ctrl+c"),
                 Over::Schedules => self.schedules_key(app, key) && !key.matches("ctrl+c"),
+                Over::Writer => self.writer_key(app, key) && !key.matches("ctrl+c"),
             };
         }
         let menu = (!self.find.is_open()).then(|| self.menu.key(key, &self.message.text(), self.menu_rows.get() > 0));
@@ -1463,7 +1504,7 @@ impl Screen {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
-                let state = state_word(thread.state(), &self.theme).0;
+                let state = if self.rewinding_shown() { REWINDING } else { state_word(thread.state(), &self.theme).0 };
                 let watched: Vec<String> = thread.watched().map(|link| format!("#{}", link.number)).collect();
                 let state = match watched.is_empty() {
                     true => state.to_owned(),
@@ -1533,6 +1574,8 @@ impl Screen {
         let views = reachable && self.shown_id().is_some();
         let Queue { turn, waits, editing, held } = queue;
         let queue = reachable && !editing;
+        // As T3 Code's composer takes no message while a rewind runs.
+        let sends = reachable && !naming && !self.rewinding_shown();
         // As T3 Code's send button turns to Resume thread while the queue is held and the composer has nothing to send.
         let resumes = held && self.message.text().trim().is_empty() && self.attached.is_empty();
         let hints = [
@@ -1541,7 +1584,7 @@ impl Screen {
             (reachable && editing).then_some("esc cancel"),
             Some("ctrl+t threads"),
             (!self.kept.is_empty()).then_some("ctrl+r kept"),
-            (reachable && !naming).then_some(match () {
+            sends.then_some(match () {
                 () if editing => "enter save",
                 () if resumes => "enter resume",
                 () => "enter send",
@@ -1949,7 +1992,38 @@ impl Screen {
                 self.schedules.show();
                 self.draw_over(app);
             }
+            Over::Writer => {
+                self.writer_on = self.on;
+                let offered = self.offered(self.on);
+                let told = offered.and_then(|offered| offered.writer.clone());
+                let accounts = offered.map(|offered| offered.accounts.clone()).unwrap_or_default();
+                if let Some((writer, _)) = &told
+                    && self.up(self.on)
+                {
+                    (self.send)(self.on, ClientMessage::Models { agent: writer.agent.clone() });
+                }
+                let machine = self.machines.several().then(|| one_line(app, self.machines.name(self.on)));
+                self.writer.show(app, told, accounts, machine);
+            }
         }
+    }
+
+    /// Acts on `key` while the writer is shown, and says whether it did, as it does every key: a choice goes to the
+    /// daemon at once, asking which models a provider newly chosen offers, and escape goes back to the list.
+    fn writer_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        let (agent, on) = (self.writer.agent(), self.writer_on);
+        match self.writer.key(app, key) {
+            Some(Wrote::Chose(writer)) if self.up(on) => {
+                if agent.as_ref() != Some(&writer.agent) {
+                    (self.send)(on, ClientMessage::Models { agent: writer.agent.clone() });
+                }
+                (self.send)(on, ClientMessage::SetWriter { writer });
+            }
+            Some(Wrote::Chose(_)) => {}
+            Some(Wrote::Back) => self.show_list(app),
+            None => {}
+        }
+        true
     }
 
     /// Shows the chooser in the page's place, if the agent of the thread shown takes the user's choice of what it runs
@@ -1964,7 +2038,10 @@ impl Screen {
                 let reported = conversation.borrow().thread().settings.model.as_deref().map(str::to_owned);
                 (vec![agent.clone()], reported)
             }
-            Shown::New(_) => (self.offered(self.on).map(|offered| offered.choosing.clone()).unwrap_or_default(), None),
+            Shown::New(_) => {
+                let offered = self.offered(self.on).map(|offered| offered.offered_to_choose(Some(&agent)));
+                (offered.unwrap_or_default(), None)
+            }
         };
         self.defaults_of = None;
         self.cover_with_chooser(app, Choosing::Thread { agents, agent, selection, reported });
@@ -1976,7 +2053,8 @@ impl Screen {
         let Some(project) = self.list.on(id.machine).project(id.id).filter(|_| self.up(id.machine)) else { return };
         let (title, defaults) = (project.title.clone(), project.defaults.clone());
         let offered = self.offered(id.machine);
-        let agents = offered.map(|offered| offered.choosing.clone()).unwrap_or_default();
+        let own = defaults.model.as_ref().map(|model| model.agent.as_str());
+        let agents = offered.map(|offered| offered.offered_to_choose(own)).unwrap_or_default();
         let mode = offered.map(|offered| offered.default_mode).unwrap_or_default();
         self.defaults_of = Some(id);
         self.cover_with_chooser(app, Choosing::Defaults { title, agents, defaults, mode });
@@ -2128,6 +2206,12 @@ impl Screen {
         if machine == self.accounts_on {
             self.accounts.listed(app, accounts.to_vec());
         }
+        if machine == self.writer_on {
+            self.writer.accounts(accounts.to_vec());
+            if self.over == Some(Over::Writer) {
+                self.writer.draw(app);
+            }
+        }
     }
 
     /// Acts on `key` while the accounts show, and says whether it did, as it does every key: a change chosen goes to
@@ -2158,7 +2242,13 @@ impl Screen {
         let conversation = conversation.borrow();
         let thread = conversation.thread();
         let idle = thread.running_turn.is_none() && thread.waiting.is_empty();
-        self.reachable() && idle && !Rewind::messages(thread).is_empty()
+        self.reachable() && idle && !Rewind::messages(thread).is_empty() && !self.rewinding_shown()
+    }
+
+    /// Whether a rewind asked here of the thread shown has yet to be answered, while which T3 Code's composer takes no
+    /// message and starts no other rewind.
+    fn rewinding_shown(&self) -> bool {
+        self.shown_id().is_some_and(|shown| self.rewinding.keys().any(|(thread, _)| *thread == shown))
     }
 
     /// Acts on `key` while the question to rewind the thread shown shows, and says whether it did, as it does every
@@ -2507,6 +2597,7 @@ impl Screen {
                 }
             }
             Over::Accounts => self.accounts.hide(),
+            Over::Writer => self.writer.hide(),
         }
     }
 
@@ -2528,6 +2619,7 @@ impl Screen {
             Some(Over::Chooser) => self.chooser.draw(app),
             Some(Over::Rewind) => self.rewind.draw(app),
             Some(Over::Accounts) => self.accounts.draw(app),
+            Some(Over::Writer) => self.writer.draw(app),
             Some(Over::Agents) => {
                 let (title, agents) = self.agents_of().unwrap_or_default();
                 self.agents.draw(app, &title, agents);
@@ -2672,6 +2764,12 @@ impl Screen {
                 } else {
                     let (_, done) = organizing(&change);
                     self.list.tell(format!("Not {done}, as the daemon could not be reached."));
+                }
+            }
+            Some(Chosen::Writer) => self.cover(app, Over::Writer),
+            Some(Chosen::Retitle(thread)) => {
+                if !(self.send)(thread.machine, ClientMessage::RegenerateTitle { thread: thread.id }) {
+                    self.list.tell("Not regenerated, as the daemon could not be reached.".to_owned());
                 }
             }
             Some(Chosen::Ask(id)) => {
@@ -3072,10 +3170,13 @@ impl Screen {
     fn send_typed(&mut self, app: &App, text: &str, steer: bool) {
         // A message that cannot reach the daemon stays in the box rather than vanish.
         let empty = text.trim().is_empty() && (self.attached.is_empty() || self.editing().is_some());
-        if empty && self.reachable() && self.editing().is_none() && self.holds_queue() {
+        if !self.reachable() || self.starting() || self.rewinding_shown() {
+            return;
+        }
+        if empty && self.editing().is_none() && self.holds_queue() {
             return self.resume(app);
         }
-        if empty || !self.reachable() || self.starting() {
+        if empty {
             return;
         }
         if self.editing().is_some() {
@@ -3382,6 +3483,7 @@ impl Screen {
         self.list.set_down(machine, Some(down_word(&disconnected)));
         self.disconnected.insert(machine, disconnected);
         self.following.retain(|thread| thread.machine != machine);
+        self.rewinding.retain(|(thread, _), _| thread.machine != machine);
         self.list.unlist(machine);
         for (_, submitted) in self.submitted.iter_mut().filter(|(thread, _)| thread.machine == machine) {
             submitted.iter_mut().for_each(|submitted| submitted.handed = false);
@@ -3470,6 +3572,7 @@ impl Screen {
             Over::Schedules => &self.schedules.view,
             Over::Search => &self.search.view,
             Over::Accounts => &self.accounts.view,
+            Over::Writer => &self.writer.view,
         }
     }
 

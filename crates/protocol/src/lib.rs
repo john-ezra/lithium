@@ -165,7 +165,7 @@ pub mod tools;
 
 pub use account::{Account, AccountChange, SignIn};
 pub use attachment::{Attachment, ContentHash, Upload};
-pub use choice::{ModelOption, OptionValue, Options, Remembered};
+pub use choice::{ModelOption, OptionValue, Options, Remembered, Writer};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 pub use frame::{DecodeError, decode, encode};
 pub use git::{ChangedFile, GitAct, GitAction, GitDone, GitStatus};
@@ -190,7 +190,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 47;
+pub const PROTOCOL_VERSION: u32 = 49;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -437,6 +437,16 @@ pub enum ClientMessage {
     /// daemon answers with [`DaemonMessage::AccountChanged`] once its file of accounts holds the change, or with
     /// [`DaemonMessage::Refused`], saying why not, when nothing changes.
     ChangeAccount { change: AccountChange },
+    /// Has `writer` write, from now on, the text Null Code has written for the user, as T3 Code's setting of its text
+    /// generation model chooses who writes it. The daemon keeps it on its machine and tells each connection that
+    /// follows the list with a [`DaemonMessage::Writer`]. One whose agent is not among those that write changes
+    /// nothing.
+    SetWriter { writer: Writer },
+    /// Has the user's provider title `thread` again from its conversation, as T3 Code's menu of a thread offers, in
+    /// place of whatever title it has, the user's own among them. The daemon answers with a
+    /// [`DaemonMessage::Retitled`] once the writing ends, unless the user titles the thread in the meantime or asks
+    /// for another.
+    RegenerateTitle { thread: ThreadId },
     /// Follows the daemon's scheduled tasks: the daemon answers with [`DaemonMessage::Schedules`], and sends it again
     /// at each change to them. A connection follows them once: asking again changes nothing.
     Schedules,
@@ -444,6 +454,18 @@ pub enum ClientMessage {
     /// [`DaemonMessage::ScheduleActed`] naming `request`, the client's number for it, which may come after the answers
     /// to what was sent after it.
     Schedule { request: u64, act: ScheduleAct },
+}
+
+/// What a [`ClientMessage::RegenerateTitle`] came to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Retitled {
+    /// The thread is titled `title` now.
+    Renamed { title: String },
+    /// The provider found no better title than the thread's, which it keeps.
+    Kept,
+    /// No title was written, for this reason, in words for the user.
+    Failed { reason: String },
 }
 
 /// A change to how a thread is kept, as T3 Code's menu of a thread offers it, which [`Thread::place`] and
@@ -555,6 +577,12 @@ pub enum DaemonMessage {
         remembered: BTreeMap<String, Remembered>,
         threads: Vec<ThreadSummary>,
     },
+    /// Who writes the text Null Code has written for the user, and the agents that can, by name, for a connection
+    /// that follows the list: after the [`DaemonMessage::List`] that answers it, and again whenever it changes.
+    Writer {
+        writer: Writer,
+        writers: Vec<String>,
+    },
     /// The accounts threads run on, each with its limits, and the names of the agents threads start on and of those
     /// that take the user's choice of what they run on, as [`DaemonMessage::List`] names them, which replace what the
     /// client was told of them before, for a connection that follows the list: sent whenever an account changes, or
@@ -609,6 +637,11 @@ pub enum DaemonMessage {
     /// tell.
     Organized {
         thread: ThreadId,
+    },
+    /// What a [`ClientMessage::RegenerateTitle`] of `thread` came to.
+    Retitled {
+        thread: ThreadId,
+        retitled: Retitled,
     },
     /// The models the user may choose for the agent named `agent`, as a [`ClientMessage::Models`] asked.
     Models {
@@ -880,6 +913,9 @@ pub struct ThreadSummary {
     /// As [`Thread::place`] gives it.
     #[serde(default, skip_serializing_if = "Place::is_active")]
     pub place: Place,
+    /// As [`Thread::titling`] gives it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub titling: bool,
 }
 
 /// Where a thread is kept among its project's, as the user organized it: pinned above the others, settled below them,
@@ -1124,6 +1160,17 @@ pub enum ThreadEvent {
     Renamed {
         title: String,
     },
+    /// The user's provider titled the thread `title`, as T3 Code has it title a new thread from its first message, or
+    /// title one again as the user asks, which [`Thread::title`] gives from then on, in place of any title the user
+    /// gave it before, until the user renames it.
+    Titled {
+        title: String,
+    },
+    /// The user's provider has begun to write the thread's title, if `running`, or has ended, whatever it came to.
+    /// Writing runs only while the daemon does, so this is not recorded in the thread's file.
+    Titling {
+        running: bool,
+    },
     /// The user pinned the thread at `at`, which also makes a settled one active again.
     Pinned {
         at: u64,
@@ -1312,6 +1359,13 @@ pub struct Thread {
     /// The title the user gave the thread, which [`Thread::title`] gives in place of the one its messages would.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renamed: Option<String>,
+    /// The title the user's provider wrote for the thread, which [`Thread::title`] gives unless the user renamed it
+    /// since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub titled: Option<String>,
+    /// Whether the user's provider is writing the thread's title now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub titling: bool,
     /// Where the user keeps the thread among its project's.
     #[serde(default, skip_serializing_if = "Place::is_active")]
     pub place: Place,
@@ -1959,6 +2013,8 @@ impl Thread {
             ended: None,
             seen: None,
             renamed: None,
+            titled: None,
+            titling: false,
             place: Place::default(),
             pull_requests: Vec::new(),
             watch_wakes: Vec::new(),
@@ -2004,6 +2060,8 @@ impl Thread {
             ThreadEvent::IssueUnlinked { team, key } => self.issues.retain(|held| !held.names(team, key)),
             ThreadEvent::WaitingMoved { item, before } => self.move_waiting(*item, *before),
             ThreadEvent::Renamed { title } => self.renamed = Some(title.clone()),
+            ThreadEvent::Titled { title } => (self.titled, self.renamed) = (Some(title.clone()), None),
+            ThreadEvent::Titling { running } => self.titling = *running,
             ThreadEvent::Pinned { at } => self.place = Place { pinned: Some(*at), settled: None, ..self.place },
             ThreadEvent::Unpinned => self.place.pinned = None,
             ThreadEvent::Settled { at } => self.place = Place { pinned: None, settled: Some(*at), ..self.place },
@@ -2291,11 +2349,11 @@ impl Thread {
         self.waiting.iter().any(|message| message.send_id == Some(send_id)) || self.items.iter().any(sent)
     }
 
-    /// What the thread is about: the title the user gave it, or a child thread's task's title, or else the first line
-    /// of its first message that holds more than spaces, without the spaces around it, and cut to [`TITLE_LIMIT`]
-    /// characters and an ellipsis if longer; empty before any message.
+    /// What the thread is about: the title the user gave it, or the one the user's provider wrote, or a child thread's
+    /// task's title, or else the first line of its first message that holds more than spaces, without the spaces
+    /// around it, and cut to [`TITLE_LIMIT`] characters and an ellipsis if longer; empty before any message.
     pub fn title(&self) -> Cow<'_, str> {
-        if let Some(renamed) = &self.renamed {
+        if let Some(renamed) = self.renamed.as_ref().or(self.titled.as_ref()) {
             return Cow::Borrowed(renamed);
         }
         if let Some(from) = &self.delegated_from {
@@ -2351,6 +2409,7 @@ impl Thread {
             parent: self.delegated_from.as_ref().map(|from| from.thread),
             unseen: self.unseen(),
             place: self.place,
+            titling: self.titling,
         }
     }
 }

@@ -332,7 +332,7 @@ async fn a_program_reaches_the_daemons_tools_through_the_bridge_and_is_told_what
     assert_eq!(said["caller"], caller, "{answer}");
     let agents = said["agents"].as_array().unwrap();
     let names: Vec<_> = agents.iter().map(|agent| &agent["agent"]).collect();
-    assert_eq!(names, ["claude", "test"], "{answer}");
+    assert_eq!(names, ["claude"], "{answer}");
     assert!(agents.iter().all(|agent| agent["note"].as_str().is_some_and(|note| !note.is_empty())), "{answer}");
     let text: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!((&result["content"][0]["type"], &text), (&json!("text"), said));

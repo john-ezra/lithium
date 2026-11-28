@@ -85,9 +85,9 @@ pub(crate) async fn delegate(daemon: &Arc<Daemon>, parent: ThreadId, asked: Aske
     let (parent_agent, _) = parent.runs_on();
     let held = parent.selection().unwrap_or_default();
     let agent = asked.agent.unwrap_or_else(|| parent_agent.clone());
-    let agents = daemon.agents();
-    if !agents.contains(&agent) {
-        let message = format!("Null Code has no agent named \"{agent}\"; it has {}.", agents.join(", "));
+    if !daemon.agents().contains(&agent) {
+        let told = daemon.told_agents(&parent_agent).join(", ");
+        let message = format!("Null Code has no agent named \"{agent}\"; it has {told}.");
         return Err(Refusal::new("invalid_request", message));
     }
     let mode = asked.mode.unwrap_or(held.mode);

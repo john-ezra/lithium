@@ -85,9 +85,9 @@ fn launch(caller: Caller, arguments: Map<String, Value>) -> Calling {
         };
         let (caller_agent, _) = parent.runs_on();
         let agent = text(&model, "instanceId", usize::MAX)?.unwrap_or_else(|| caller_agent.clone());
-        let agents = caller.daemon.agents();
-        if !agents.contains(&agent) {
-            return Err(invalid(format!("Null Code has no agent named \"{agent}\"; it has {}.", agents.join(", "))));
+        if !caller.daemon.agents().contains(&agent) {
+            let told = caller.daemon.told_agents(&caller_agent).join(", ");
+            return Err(invalid(format!("Null Code has no agent named \"{agent}\"; it has {told}.")));
         }
         let mode = runtime_mode(&arguments)?.unwrap_or(held.mode);
         let plan = interaction_mode(&arguments)?.unwrap_or(held.plan);

@@ -1053,6 +1053,7 @@ fn summary(thread: &Thread, title: &str, state: ThreadState) -> ThreadSummary {
         parent: None,
         unseen: false,
         place: Default::default(),
+        titling: false,
     }
 }
 

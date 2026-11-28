@@ -31,6 +31,7 @@ mod terminal;
 mod testing;
 mod thread_command;
 mod worktree;
+mod writer;
 
 use drafts::Drafts;
 use link::{Link, Outbox};
