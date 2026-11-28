@@ -276,6 +276,48 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         });
                         continue;
                     }
+                    ClientMessage::GitStatus { thread: id, request } => {
+                        let Some(status) = daemon.git_status(id) else {
+                            let reason = no_such_thread(id);
+                            writer.send(&DaemonMessage::NoGitStatus { thread: id, request, reason }).await?;
+                            continue;
+                        };
+                        let outbox = outbox.clone();
+                        reading.spawn(async move {
+                            let answer = match status.await {
+                                Ok(status) => DaemonMessage::GitStatus { thread: id, request, status },
+                                Err(reason) => DaemonMessage::NoGitStatus { thread: id, request, reason },
+                            };
+                            let _ = outbox.send(answer).await;
+                        });
+                        continue;
+                    }
+                    ClientMessage::GitAct { thread: id, request, act } => {
+                        let Some(acting) = daemon.acting(id) else {
+                            let (title, reason) = ("Action failed".to_owned(), no_such_thread(id));
+                            writer.send(&DaemonMessage::GitFailed { thread: id, request, title, reason }).await?;
+                            continue;
+                        };
+                        // An action runs to its end whether or not the client stays to hear of it, as a commit or a
+                        // push cut off part way would leave the repository as no one asked.
+                        let outbox = outbox.clone();
+                        tokio::spawn(async move {
+                            let telling = outbox.clone();
+                            let progress = move |step: &str| {
+                                let step = DaemonMessage::GitProgress { thread: id, request, step: step.to_owned() };
+                                let _ = telling.try_send(step);
+                            };
+                            let answer = match crate::git_actions::act(acting, act, progress).await {
+                                Ok(done) => DaemonMessage::GitActed { thread: id, request, done },
+                                Err(failed) => {
+                                    let title = failed.title.to_owned();
+                                    DaemonMessage::GitFailed { thread: id, request, title, reason: failed.reason }
+                                }
+                            };
+                            let _ = outbox.send(answer).await;
+                        });
+                        continue;
+                    }
                     ClientMessage::Content { sha256 } => {
                         let (content, outbox) = (daemon.content(sha256), outbox.clone());
                         reading.spawn(async move {

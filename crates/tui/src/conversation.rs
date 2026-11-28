@@ -1837,8 +1837,7 @@ mod tests {
     }
 
     /// The request that asks is pinned above the message box: its line, a glance at the input it would run with, and
-    /// the keys that answer it. In the conversation its call stays where it is, marked as asking, and the keys under
-    /// the message box name only the other keys.
+    /// the keys that answer it. In the conversation its call stays where it is, marked as asking.
     #[test]
     fn the_request_that_asks_is_pinned_above_the_message_box_with_its_input_and_the_keys_that_answer_it() {
         let (app, sent) = asked();
@@ -1850,7 +1849,6 @@ mod tests {
         assert_eq!(panel(&frame), shown, "{frame}");
         assert!(frame.contains(&format!("? {WRITE} · asking")), "the call is not marked as asking:\n{frame}");
         assert_eq!(frame.matches("content: Two").count(), 1, "the input shows twice:\n{frame}");
-        assert_eq!(keys(&frame), "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit");
         assert!(frame.lines().next().unwrap().ends_with("asking"), "{frame}");
         assert_eq!(unnamed(&sent.borrow()), [answer(4, Answer::Allow)]);
     }

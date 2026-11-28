@@ -28,6 +28,13 @@
 //! unanswered. A [`ClientMessage::Content`] asks for the whole of a text the daemon keeps, as an attachment refers to
 //! it, which the daemon answers with a [`DaemonMessage::Content`] or a [`DaemonMessage::NoContent`].
 //!
+//! A [`ClientMessage::GitStatus`] asks where a thread's folder stands for its Git actions, as a [`GitStatus`] read from
+//! what the repository holds, which no remote is asked for, answered with a [`DaemonMessage::GitStatus`] or a
+//! [`DaemonMessage::NoGitStatus`]. A [`ClientMessage::GitAct`] runs one of those actions, a commit, a push, a pull
+//! request, the three in turn, or a pull, which runs to its end whether or not the client stays: the daemon tells the
+//! client each step as it begins with a [`DaemonMessage::GitProgress`], and its end with a [`DaemonMessage::GitActed`]
+//! or a [`DaemonMessage::GitFailed`]. Each names the request it answers.
+//!
 //! A thread also says what its agent runs on, its [`Settings`], as the agent's provider says, which the thread keeps,
 //! and the user's [`Limits`] on the provider's account, as the provider last said during a turn, which the daemon
 //! keeps only while it runs, for every thread of that agent at once.
@@ -113,6 +120,7 @@ mod attachment;
 mod choice;
 mod diff;
 mod frame;
+mod git;
 mod hex;
 mod local;
 mod log;
@@ -125,6 +133,7 @@ pub use attachment::{Attachment, ContentHash};
 pub use choice::{ModelOption, OptionValue, Options, Remembered};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 pub use frame::{DecodeError, decode, encode};
+pub use git::{ChangedFile, GitAct, GitAction, GitDone, GitStatus};
 pub use local::{LONGEST_SOCKET_PATH, LocalUser, local_socket_path, state_directory, temporary_path_for_sockets};
 pub use log::log_panics_by_place_only;
 pub use send_id::SendId;
@@ -137,7 +146,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 26;
+pub const PROTOCOL_VERSION: u32 = 29;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,6 +268,14 @@ pub enum ClientMessage {
     /// which the answer names. It ends any `Diff` the connection sent before that has not been answered, which then
     /// is not; a thread the daemon does not have is answered with a `NoDiff`.
     Diff { thread: ThreadId, request: u64 },
+    /// Asks where the folder of `thread` stands in Git for its Git actions, which the daemon reads now, without asking
+    /// any remote, and answers with a [`DaemonMessage::GitStatus`] or a [`DaemonMessage::NoGitStatus`] naming
+    /// `request`, which may come after the answers to what was sent after it.
+    GitStatus { thread: ThreadId, request: u64 },
+    /// Carries out `act` in the folder of `thread`, as the user asked: the daemon says each step as it begins with a
+    /// [`DaemonMessage::GitProgress`], and what it came to with a [`DaemonMessage::GitActed`] or a
+    /// [`DaemonMessage::GitFailed`], each naming `request`. It goes on whether or not the connection does.
+    GitAct { thread: ThreadId, request: u64, act: GitAct },
     /// Asks for the whole of the content the daemon keeps by the SHA-256 `sha256`, as an [`Attachment::Stored`] of
     /// text refers to it, to show the user all of it. The daemon reads it now, and answers once it has, with a
     /// [`DaemonMessage::Content`] or a [`DaemonMessage::NoContent`], which may come after the answers to what was sent
@@ -450,6 +467,39 @@ pub enum DaemonMessage {
     NoDiff {
         thread: ThreadId,
         request: u64,
+        reason: String,
+    },
+    /// Where the folder of `thread` stands in Git, as the [`ClientMessage::GitStatus`] numbered `request` asked.
+    GitStatus {
+        thread: ThreadId,
+        request: u64,
+        status: GitStatus,
+    },
+    /// Why Git cannot say where the folder of `thread` stands, for the [`ClientMessage::GitStatus`] numbered
+    /// `request`, in words for the user: its folder is in no repository, say, or the daemon has no such thread.
+    NoGitStatus {
+        thread: ThreadId,
+        request: u64,
+        reason: String,
+    },
+    /// The step the [`ClientMessage::GitAct`] numbered `request` has begun, in words for the user.
+    GitProgress {
+        thread: ThreadId,
+        request: u64,
+        step: String,
+    },
+    /// What the [`ClientMessage::GitAct`] numbered `request` came to.
+    GitActed {
+        thread: ThreadId,
+        request: u64,
+        done: GitDone,
+    },
+    /// Why the [`ClientMessage::GitAct`] numbered `request` failed, in words for the user, under `title`. What it did
+    /// before it failed, as a commit made before a push that failed, stays done.
+    GitFailed {
+        thread: ThreadId,
+        request: u64,
+        title: String,
         reason: String,
     },
     /// The whole of the content kept by the SHA-256 `sha256`, as a [`ClientMessage::Content`] asked, as text, each
