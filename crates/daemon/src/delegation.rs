@@ -14,7 +14,9 @@
 //!
 //! The user's stop of a thread stops every task under it, down the tree, and none of them wakes the thread stopped;
 //! a child stopped by itself, from its own page, still wakes its parent with what it came to, as does an interrupt,
-//! which stops only the turn.
+//! which stops only the turn. A stopped task's child gives its agent none of the messages waiting in it, and a child
+//! whose place is still being made never starts. A child is made by the daemon, not by the call that asked for it,
+//! so that it starts, or its task ends, whether or not the call is still waiting.
 //!
 //! A daemon that stops while a child runs comes back with the child's turn failed, as every such turn is, which
 //! settles it and so ends its task; and with every ended task its parent's agent was not told of woken for.
@@ -23,6 +25,7 @@ mod followup;
 
 pub(crate) use followup::send;
 
+use crate::child;
 use crate::daemon::Daemon;
 use crate::store::Store;
 use crate::thread::{Begun, Thread};
@@ -76,7 +79,7 @@ impl Refusal {
 
 /// Delegates the task `asked` describes from the thread `parent`, starting its child, and returns the task as the
 /// parent's record holds it; or the task a call of the same key started, as it stands.
-pub(crate) async fn delegate(daemon: &Daemon, parent: ThreadId, asked: Asked) -> Result<Task, Refusal> {
+pub(crate) async fn delegate(daemon: &Arc<Daemon>, parent: ThreadId, asked: Asked) -> Result<Task, Refusal> {
     let gone = || Refusal::new("parent_not_active", "The thread this call comes from is gone.");
     let parent = daemon.thread(parent).ok_or_else(gone)?;
     let (parent_agent, _) = parent.runs_on();
@@ -121,9 +124,22 @@ pub(crate) async fn delegate(daemon: &Daemon, parent: ThreadId, asked: Asked) ->
         Some(role) => format!("Act as the {role} sub-agent for this task.\n\n{}", asked.task),
     };
     let worktree = asked.worktree.then(NewWorktree::default);
+    // The daemon's, so that the child starts, or its task ends, whether or not the call is still waiting for it.
+    let launching = tokio::spawn(launch(daemon.clone(), parent.clone(), task.clone(), worktree, prompt));
+    let _ = launching.await;
+    Ok(parent.task(task.id).unwrap_or(task))
+}
+
+/// Starts the child of `task`, which `parent` delegated, and follows it; or else ends the task, cancelled where it was
+/// stopped before its child could start, and failed where the child could not be started.
+async fn launch(daemon: Arc<Daemon>, parent: Arc<Thread>, task: Task, worktree: Option<NewWorktree>, prompt: String) {
     match daemon.start_child(&parent, &task, worktree.as_ref(), prompt).await {
-        Ok(child) => {
-            tokio::spawn(follow(daemon.store().clone(), parent.clone(), child, task.id));
+        Ok(Some(child)) => {
+            tokio::spawn(follow(daemon.store().clone(), parent, child, task.id));
+        }
+        Ok(None) => {
+            let why = "The task was stopped before its child thread started.".to_owned();
+            parent.end_task(task.id, TaskStatus::Cancelled, inline(why));
         }
         Err(why) => {
             eprintln!("nullcoded: the child thread of a delegated task of thread {} was not started", parent.id().0);
@@ -131,7 +147,6 @@ pub(crate) async fn delegate(daemon: &Daemon, parent: ThreadId, asked: Asked) ->
             parent.end_task(task.id, TaskStatus::Failed, inline(why));
         }
     }
-    Ok(parent.task(task.id).unwrap_or(task))
 }
 
 /// Stops `thread`, as the user's stop does: each task it delegated that has yet to end is stopped as [`cancel`] stops
@@ -143,13 +158,16 @@ pub(crate) fn stop(daemon: &Daemon, thread: &Thread) {
     thread.interrupt_running();
 }
 
-/// Cancels `task` of `parent`: its end wakes nothing, and its child, if it has yet to end, is stopped as [`stop`]
-/// says, so that its own children are too. A task that has ended keeps what it came to.
+/// Cancels `task` of `parent`: its end wakes nothing, and its child, if it has yet to end, never starts, if it is
+/// still being made, or else has what waits in it withdrawn and is stopped as [`stop`] says, so that its own children
+/// are too. A task that has ended keeps what it came to.
 pub(crate) fn cancel(daemon: &Daemon, parent: &Thread, task: &Task) {
     parent.dispose(task.id);
     if task.ended.is_none()
         && let Some(child) = daemon.thread(task.child)
     {
+        // Before its turn is interrupted, so that the next message is not given to its agent as the turn ends.
+        child.withdraw_waiting();
         stop(daemon, &child);
     }
 }
@@ -221,7 +239,8 @@ fn settled(thread: &Snapshot) -> bool {
 
 /// What the settled child `thread` came to, as its task's status and text for the parent's agent: its last reply,
 /// or, for a last turn that failed, why, with the reply that turn gave before it failed; led by a note where the
-/// provider says it runs on another model than `requested`.
+/// provider says it runs on another model than `requested`. A program's stderr is told only to the child's user, so a
+/// turn that failed with it is told as its program having stopped.
 fn result(thread: &Snapshot, requested: Option<&str>) -> (TaskStatus, String) {
     let replied = |items: &[Item]| {
         let reply = |item: &&Item| item.kind == ItemKind::AssistantText && !item.text.trim().is_empty();
@@ -230,13 +249,17 @@ fn result(thread: &Snapshot, requested: Option<&str>) -> (TaskStatus, String) {
     let opens = |item: &Item| matches!(item.kind, ItemKind::UserMessage | ItemKind::Wake);
     let last_turn = &thread.items[thread.items.iter().rposition(opens).unwrap_or(0)..];
     let (status, text) = match thread.items.last() {
-        Some(failure) if failure.kind == ItemKind::Failure => (
-            TaskStatus::Failed,
-            match replied(last_turn) {
-                Some(reply) => format!("{}\n\nLast assistant message before the run failed:\n\n{reply}", failure.text),
-                None => failure.text.clone(),
-            },
-        ),
+        Some(failure) if failure.kind == ItemKind::Failure => {
+            let why = match child::holds_stderr(&failure.text) {
+                true => "The child's provider program stopped before the turn finished.",
+                false => &failure.text,
+            };
+            let text = match replied(last_turn) {
+                Some(reply) => format!("{why}\n\nLast assistant message before the run failed:\n\n{reply}"),
+                None => why.to_owned(),
+            };
+            (TaskStatus::Failed, text)
+        }
         Some(last) if last.kind == ItemKind::Interruption => (
             TaskStatus::Interrupted,
             replied(&thread.items).unwrap_or_else(|| "Child task ended with status interrupted.".to_owned()),

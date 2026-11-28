@@ -181,6 +181,11 @@ impl Thread {
         self.record.dispose(task);
     }
 
+    /// Whether the task `task` was disposed of before it ended, as [`Self::dispose`] says.
+    pub(crate) fn disposed(&self, task: u32) -> bool {
+        self.record.lock().thread.task(task).is_some_and(|task| task.ended.is_none() && task.delivered.is_some())
+    }
+
     /// Whether a turn runs: one the agent began by itself, or one that answers a message, from when the message is
     /// to be handed to the agent, before the agent has taken it up, until the turn ends.
     pub(crate) fn turn_running(&self) -> bool {
@@ -244,6 +249,13 @@ impl Thread {
     /// Interrupts the turn that runs now, whichever it is, as [`Self::interrupt`] does that turn.
     pub fn interrupt_running(&self) {
         self.record.interrupt(None);
+    }
+
+    /// Takes the messages that wait now out of those the agent is given, as once the task the thread works on is
+    /// stopped, unless the agent has been handed one already: the turn of each ends interrupted as it opens, the
+    /// message shown in the conversation as not sent. A message sent after is answered as any is.
+    pub(crate) fn withdraw_waiting(&self) {
+        self.record.withdraw();
     }
 
     /// Answers the permission request `item`, if it is open now and its turn has not been interrupted.
@@ -315,7 +327,7 @@ async fn answer(
         // A turn the agent started is its own already, and runs whether or not the file can be written or its folder
         // is there.
         let ending = match (opening.start(), record.refusal(&folder)) {
-            (Start::Message(_), Some(why)) => Ending::Failed(why),
+            (Start::Message(_), Some(refused)) => refused,
             (start, _) => run(agent::run_turn(agent.as_mut(), start, &mut turn), interrupted).await,
         };
         listening = true;
@@ -417,6 +429,9 @@ struct State {
     handed: Option<ItemId>,
     /// How many of the thread's terminals have said they run and are yet to say they have ended.
     terminals: usize,
+    /// The latest of the messages withdrawn, which, with every message that waited before it, is not given to the
+    /// agent.
+    withdrawn: Option<ItemId>,
 }
 
 /// A running turn, as the record hands it what the user does. What the record takes in, it hands over under the same
@@ -455,6 +470,7 @@ impl Record {
                 turn: None,
                 handed: None,
                 terminals: 0,
+                withdrawn: None,
             }),
         }
     }
@@ -761,19 +777,35 @@ impl Record {
         }
     }
 
-    /// Why the running turn's message may not be given to the agent, in words for the user, unless the agent was
-    /// handed it already, as before a turn the agent woke for: the thread's `folder` not being there. An agent that
-    /// never hands a message to a program of its own says nothing first.
-    fn refusal(&self, folder: &str) -> Option<TurnFailed> {
-        if Self::handed(&self.lock()) {
+    /// How the running turn ends, with why in words for the user, if its message may not be given to the agent, unless
+    /// the agent was handed it already, as before a turn the agent woke for: interrupted, for a message withdrawn, or
+    /// failed, for the thread's `folder` not being there. An agent that never hands a message to a program of its own
+    /// says nothing first.
+    fn refusal(&self, folder: &str) -> Option<Ending> {
+        let state = self.lock();
+        if Self::handed(&state) {
             return None;
         }
+        let message = state.turn.as_ref().and_then(|turn| turn.pending);
+        if message.is_some_and(|message| state.withdrawn.is_some_and(|last| message.0 <= last.0)) {
+            let why = "The task this thread works on was stopped, so this message was not sent to the agent.";
+            return Some(Ending::Interrupted(why.to_owned()));
+        }
+        drop(state);
         (!Path::new(folder).is_dir()).then(|| {
-            TurnFailed(format!(
+            Ending::Failed(TurnFailed(format!(
                 "The folder this thread works in, {folder}, is not there, so the message was not sent to the agent. \
                  Messages are answered again once it is back."
-            ))
+            )))
         })
+    }
+
+    /// Withdraws the messages that wait now, as [`Thread::withdraw_waiting`] says.
+    fn withdraw(&self) {
+        let mut state = self.lock();
+        if let Some(last) = state.thread.waiting.last() {
+            state.withdrawn = Some(last.id);
+        }
     }
 
     /// Records `kept` for the thread's agent alone: no client is sent it, and the thread does not hold it.

@@ -497,10 +497,19 @@ impl Adapter {
             tokio::time::timeout_at(deadline.max(Instant::now() + Duration::from_millis(100)), &mut process.reading.0)
                 .await;
         match process.stderr.lock().expect("the tail is only ever appended to").text() {
-            Some(tail) => format!("{why} The end of what it wrote to stderr:\n{tail}"),
+            Some(tail) => format!("{why}{STDERR_FOLLOWS}{tail}"),
             None => why,
         }
     }
+}
+
+/// What [`Adapter::stopped`] puts between why an adapter stopped and the end of what it wrote to its stderr.
+const STDERR_FOLLOWS: &str = " The end of what it wrote to stderr:\n";
+
+/// Whether `failed`, why a turn failed, holds the end of what an adapter wrote to its stderr, as
+/// [`Adapter::stopped`] says it.
+pub(crate) fn holds_stderr(failed: &str) -> bool {
+    failed.contains(STDERR_FOLLOWS)
 }
 
 /// Reads `stderr`, the stderr of the adapter of `thread`, if it is a thread's, named in the log as `named`, to its

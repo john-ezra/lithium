@@ -26,15 +26,18 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 const BRIDGE: &str = env!("CARGO_BIN_EXE_nullcoded");
 
 /// What the stand-in for Claude's adapter is sent to hold its turn open until the user interrupts it, rather than
-/// end it at once, and to exit once it has ended its turn.
+/// end it at once, to exit once it has ended its turn, and to stop in the middle of it, having replied and then
+/// written [`STDERR`] to its stderr.
 const HOLD: &str = "Hold the turn.";
 const EXIT: &str = "Exit after the turn.";
+const STOP: &str = "Stop in the middle of the turn.";
+const STDERR: &str = "Only stderr holds this.";
 
 /// Stands in for Claude's adapter: records the options it was started with in the file `$1`, whole once there, and
 /// answers each message with the turn that takes it up, as the adapter passes on what Claude Code says, on the model
 /// and in the mode the turn's first line names. A turn of [`HOLD`] ends only once the daemon writes the adapter
 /// another line, as it does when the user interrupts, and the stand-in exits once a turn of [`EXIT`] ends, or when its
-/// input does.
+/// input does, and in the middle of a turn of [`STOP`].
 const STAND_IN: &str = r#"
 OPTIONS=$1
 read -r options || exit 0
@@ -46,6 +49,7 @@ while read -r message; do
     printf '{"type":"system","subtype":"init","claude_code_version":"2.1.332","session_id":"s","model":"stand-in-model","permissionMode":"default","user_message_uuids":["%s"]}\n' "$uuid"
     case "$message" in *"Hold the turn."*) read -r _ || exit 0 ;; esac
     printf '{"type":"assistant","message":{"id":"m","role":"assistant","content":[{"type":"text","text":"Done."}]},"parent_tool_use_id":null,"session_id":"s"}\n'
+    case "$message" in *"Stop in the middle of the turn."*) echo 'Only stderr holds this.' >&2; exit 3 ;; esac
     printf '{"type":"result","subtype":"success","is_error":false,"result":"Done.","session_id":"s","user_message_uuid":"%s"}\n' "$uuid"
     case "$message" in *"Exit after the turn."*) exit 0 ;; esac
 done
@@ -631,34 +635,94 @@ async fn holding_child(path: &SocketPath, bridge: &mut Bridged) -> (ThreadId, Br
     (child, bridge, client, thread)
 }
 
-/// The user's stop of a thread stops the tree it delegated to, three deep: every turn in it ends interrupted, each
-/// task ends with that, and nothing wakes the thread stopped, nor the child between.
+/// Gives `repository` a checkout that, once it has begun, as the file this returns first says, waits for the file it
+/// returns second to be made.
+fn slow_checkout(path: &SocketPath, repository: &Path) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let (began, release) = (path.0.with_file_name("checking-out"), path.0.with_file_name("release"));
+    // Ends too once the test's folder is gone, as when the test fails before it releases the checkout.
+    let beside = path.0.parent().unwrap();
+    let hook = repository.join(".git/hooks/post-checkout");
+    let waits = format!("while [ ! -e '{}' ] && [ -d '{}' ]; do sleep 0.05; done", release.display(), beside.display());
+    std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n{waits}\n", began.display())).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (began, release)
+}
+
+/// The user's stop of a thread stops the tree it delegated to, three deep: every turn in it ends interrupted, a
+/// message waiting in a child is never sent to its agent and shows as stopped, a child whose worktree is still being
+/// made never starts, each task ends with that, and nothing wakes the thread stopped, nor the child between.
 #[tokio::test(flavor = "multi_thread")]
 async fn stopping_a_thread_stops_the_tasks_it_delegated_down_the_tree_and_wakes_none() {
+    const FOLLOW_UP: &str = "And then this.";
     let path = SocketPath::new();
     let _claude = start_daemon(&path);
-    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    let folder = repository(&path, "project");
+    let (checking_out, release) = slow_checkout(&path, &folder);
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", text(&folder)).await;
+    send(&mut client, &thread, HOLD).await;
     let mut bridge = Bridged::start(&server(&path).await);
     bridge.initialize().await;
     let (_, mut child_bridge, mut child_client, mut child) = holding_child(&path, &mut bridge).await;
     let (_, _grandchild_bridge, mut grandchild_client, mut grandchild) = holding_child(&path, &mut child_bridge).await;
+    send(&mut child_client, &child, FOLLOW_UP).await;
+    child_client.follow_until(&mut child, |child| !child.waiting.is_empty()).await;
+    let asked = json!({"task": "Say hello.", "target": {"agent": "test"}, "isolation": "worktree"});
+    let call = json!({"name": "delegate_task", "arguments": asked});
+    bridge.write(&encode(&json!({"jsonrpc": "2.0", "id": 0, "method": "tools/call", "params": call}))).await;
+    until("began making the worktree", async || checking_out.exists().then_some(())).await;
 
     client.send(ClientMessage::Stop { thread: thread.id }).await;
+    client.follow_until(&mut thread, |thread| thread.task(2).is_some_and(|task| task.delivered.is_some())).await;
+    std::fs::write(&release, "").unwrap();
     let ended = |thread: &Thread| {
         let interrupted = thread.items.last().is_some_and(|item| item.kind == ItemKind::Interruption);
-        interrupted && thread.running_turn.is_none() && thread.tasks.iter().all(|task| task.ended.is_some())
+        let settled = thread.running_turn.is_none() && thread.waiting.is_empty();
+        interrupted && settled && thread.tasks.iter().all(|task| task.ended.is_some())
     };
     grandchild_client.follow_until(&mut grandchild, ended).await;
     child_client.follow_until(&mut child, ended).await;
     client.follow_until(&mut thread, ended).await;
+    let made: Value = serde_json::from_str(&bridge.line().await.expect("the bridge ended")).unwrap();
 
     assert!(grandchild.tasks.is_empty());
     for thread in [&thread, &child] {
         let task = thread.task(1).unwrap();
         assert_eq!(task.ended.as_ref().map(|ended| ended.status), Some(TaskStatus::Interrupted));
         assert_eq!(task.delivered, Some(Delivery::Read), "the stopped thread is to be woken: {task:?}");
-        assert!(thread.waiting.is_empty(), "{:?}", thread.waiting);
     }
+    let followed_up = child.items.iter().position(|item| item.text == FOLLOW_UP).expect("the follow-up is not shown");
+    assert_eq!(child.items[followed_up].kind, ItemKind::UserMessage);
+    let after = &child.items[followed_up + 1..];
+    assert!(after.iter().all(|item| item.kind != ItemKind::AssistantText), "the follow-up was answered: {after:?}");
+    let unmade = thread.task(2).unwrap();
+    assert_eq!(unmade.ended.as_ref().map(|ended| ended.status), Some(TaskStatus::Cancelled), "{unmade:?}");
+    assert_eq!(made["result"]["structuredContent"]["status"], "cancelled", "{made}");
+    let listed = Client::join(&path.0).await.list().await;
+    assert!(listed.iter().all(|summary| summary.id != unmade.child), "the child was started: {listed:?}");
+}
+
+/// A child whose provider's program stops in the middle of a turn gives its parent what it had replied in that turn
+/// and that the program stopped, and none of what the program wrote to its stderr, which the child's own thread shows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_whose_program_stops_tells_its_parent_nothing_the_program_wrote_to_its_stderr() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+
+    let (_, child) = started(&bridge.delegate(json!({"task": STOP, "target": {"agent": "claude"}})).await);
+    client.follow_until(&mut thread, |thread| thread.task(1).is_some_and(|task| task.ended.is_some())).await;
+
+    let child = Client::join(&path.0).await.open(child).await;
+    let failure = child.items.last().unwrap();
+    assert!(failure.kind == ItemKind::Failure && failure.text.contains(STDERR), "{failure:?}");
+    let ended = thread.task(1).unwrap().ended.clone().unwrap();
+    assert_eq!(ended.status, TaskStatus::Failed);
+    let Attachment::Inline { text, .. } = &ended.result else { panic!("the result was not kept whole: {ended:?}") };
+    assert!(!text.contains(STDERR) && text.ends_with("Done."), "{text}");
+    interrupt(&mut client, &mut thread).await;
 }
 
 /// A child deleted before its task ends ends the task as stopped, and the parent, idle, is woken with that.

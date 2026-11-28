@@ -335,14 +335,16 @@ impl Daemon {
 
     /// Starts the child thread of `task`, which `parent` delegated, on the task's agent, in the parent's folder, or
     /// with `worktree` in a new worktree of the repository it is in, waiting on `prompt`, its first message, as the
-    /// task's selection says. The error says, for the agent, why there is none, in Git's words where Git refused.
+    /// task's selection says; or none, once the place made for it is taken away, if the task was stopped as it was
+    /// made, as [`Thread::disposed`] says. The error says, for the agent, why there is none, in Git's words where Git
+    /// refused.
     pub(crate) async fn start_child(
         &self,
         parent: &Thread,
         task: &Task,
         worktree: Option<&NewWorktree>,
         prompt: String,
-    ) -> Result<Arc<Thread>, String> {
+    ) -> Result<Option<Arc<Thread>>, String> {
         let Some(constructor) = self.agents.constructors.get(&task.agent) else {
             return Err(format!("this daemon has no agent named \"{}\"", task.agent));
         };
@@ -350,6 +352,10 @@ impl Daemon {
         let ids = SendId::new().and_then(|start| Ok((start, SendId::new()?)));
         let (start, message) = ids.map_err(|error| format!("the daemon cannot name the child's start: {error}"))?;
         let (folder, origin, made) = self.place(parent.folder(), worktree).await?;
+        if parent.disposed(task.id) {
+            self.unplaced(made, String::new()).await;
+            return Ok(None);
+        }
         let agent = constructor(Path::new(&folder), None);
         let first = ThreadEvent::MessageWaiting {
             item: ItemId(0),
@@ -373,7 +379,7 @@ impl Daemon {
         served.head.read();
         let thread = served.thread.clone();
         threads.insert(id, served);
-        Ok(thread)
+        Ok(Some(thread))
     }
 
     /// Where a thread starting in `folder` works, or with `worktree`, in a new worktree of the repository `folder` is

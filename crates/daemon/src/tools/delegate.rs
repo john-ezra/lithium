@@ -57,8 +57,9 @@ pub(super) const STATUS: Tool = Tool {
 pub(super) const CANCEL: Tool = Tool {
     name: "task_cancel",
     title: "Cancel a delegated task",
-    description: "Stops a task this thread delegated: its child's turn, and every task the child delegated, down the \
-                  tree. This thread is then not woken for it. A task that has ended keeps its result.",
+    description: "Stops a task this thread delegated: its child's running and queued turns, and every task the child \
+                  delegated, down the tree. This thread is then not woken for it. A task that has ended keeps its \
+                  result.",
     input: || {
         json!({
             "type": "object",

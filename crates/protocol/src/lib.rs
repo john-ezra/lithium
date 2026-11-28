@@ -195,7 +195,9 @@ pub enum ClientMessage {
     Interrupt { thread: ThreadId, turn: ItemId },
     /// Stops `thread`, as the user's stop does: each task it delegated that has yet to end is stopped, its child
     /// stopped so in turn, down the tree, and none of them wakes the thread; and its turn, whichever runs, if one does,
-    /// is interrupted as by [`ClientMessage::Interrupt`]. An interrupt stops only the turn, and a child stopped so
+    /// is interrupted as by [`ClientMessage::Interrupt`]. A stopped task's child gives its agent none of the messages
+    /// waiting in it as it is stopped: the turn of each opens and ends at once with an [`ItemKind::Interruption`]
+    /// saying so. A child still being made is never started. An interrupt stops only the turn, and a child stopped so
     /// still wakes its parent.
     Stop { thread: ThreadId },
     /// Answers the agent's [`ItemKind::PermissionRequest`] `item`, if it is still open when the daemon receives the
