@@ -215,9 +215,11 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
 
 /// The thread of the project `project` that `nullcode <folder>` opens, as `t3 <path>` opens the first of the project's
 /// threads in T3 Code's index, which holds them least recently changed first: of the threads in `threads` that no
-/// thread delegated a task to, the oldest, as Null Code does not keep when a thread last changed.
+/// thread delegated a task to and that are not archived, the oldest, as Null Code does not keep when a thread last
+/// changed.
 fn first_thread(threads: &[ThreadSummary], project: ProjectId) -> Option<ThreadId> {
-    let listed = threads.iter().filter(|thread| thread.project == project && thread.parent.is_none());
+    let own = |thread: &&ThreadSummary| thread.project == project && thread.parent.is_none();
+    let listed = threads.iter().filter(own).filter(|thread| thread.place.archived.is_none());
     listed.map(|thread| thread.id).min_by_key(|id| id.0)
 }
 

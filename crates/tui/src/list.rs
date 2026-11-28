@@ -1,6 +1,9 @@
 //! The list of the daemon's projects, each with its threads under it: where each stands, what it is about, its
 //! branch, and its agent. A project is added from here by typing its folder's path, renamed, and removed, as T3 Code's
-//! sidebar of a folder for each project has them.
+//! sidebar of a folder for each project has them. A thread is renamed, pinned, settled, and archived from here, as
+//! T3 Code's menu of a thread has them: within each project the pinned threads come first, then the active, and then
+//! the settled, under a row that opens to show them, as T3 Code's sidebar has its sections; and the archived threads
+//! show apart, in a list of their own, from which they are unarchived or deleted.
 //!
 //! The list is drawn from the daemon's summaries alone, as it last told them, and only the rows that fit are given
 //! widgets, so a list of hundreds costs what a screenful does.
@@ -16,13 +19,16 @@ use crate::conversation::ARM_AFTER;
 use crate::fit::{
     columns, cut_end, cut_start, fitted, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
 };
-use nullcode_protocol::{Head, Project, ProjectId, Removable, ThreadId, ThreadState, ThreadSummary, Uncommitted};
+use crate::limits::duration;
+use nullcode_protocol::{
+    Head, Organize, Project, ProjectId, Removable, ThreadId, ThreadState, ThreadSummary, Uncommitted,
+};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
 /// What the user chose in the list.
@@ -53,6 +59,11 @@ pub enum Chosen {
     },
     /// The project to remove, with its threads, as the user has confirmed.
     Remove(ProjectId),
+    /// The thread to rename, pin, settle, or archive, or undo one of those for, as `change` says.
+    Organize {
+        thread: ThreadId,
+        change: Organize,
+    },
 }
 
 /// A row the cursor may be on: a project's, or a thread's.
@@ -60,14 +71,16 @@ pub enum Chosen {
 enum Spot {
     Project(ProjectId),
     Thread(ThreadId),
+    /// The row of a project's settled threads.
+    Settled(ProjectId),
 }
 
 /// What the list asks the user to type, in the row under its question.
 enum Asking {
     /// The path of a folder to add as a project.
     Folder,
-    /// A new name for the project.
-    Name(ProjectId),
+    /// A new name for the project or the thread.
+    Name(Spot),
 }
 
 pub struct List {
@@ -100,6 +113,12 @@ pub struct List {
     cursor: Option<Spot>,
     /// Whether a page shows behind the list, for escape to go back to.
     behind: bool,
+    /// Whether the list shows the archived threads, in place of the others.
+    archive: bool,
+    /// The projects whose settled threads show, as their row was opened to show them.
+    open_settled: HashSet<ProjectId>,
+    /// The time by the machine's clock, in seconds since the Unix epoch, for how long ago a thread was archived.
+    now: Box<dyn Fn() -> u64>,
     /// The first of the list's rows shown.
     top: usize,
     home: Option<String>,
@@ -126,10 +145,17 @@ struct Said {
 /// A deletion of `target`, a thread, or a project's removal, that the user is asked to confirm, from the key that asks until a key ends it, or the list
 /// hides, is listed again, or can no longer carry it out.
 struct Confirmation {
-    target: Spot,
+    target: Target,
     offer: Offer,
     /// The confirmation as it shows whole, while it does.
     showing: Option<Showing>,
+}
+
+/// What a confirmation deletes: a thread, or a project, with its threads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Target {
+    Thread(ThreadId),
+    Project(ProjectId),
 }
 
 /// What a confirmation offers to delete besides the thread.
@@ -181,10 +207,16 @@ const REMOVE_KEYS: &[&str] = &["ctrl+y remove", "any other key keeps it"];
 /// What the list asks of a folder to add, as T3 Code's palette begins it, in the home directory.
 const ADD_FROM: &str = "~/";
 
-/// A row of the list: a project, above its threads, or a thread.
+/// A row of the list: a project, above its threads, a thread, or the row of a project's settled threads.
 enum Row<'a> {
     Project(&'a Project),
     Thread(&'a ThreadSummary),
+    /// The project's settled threads, `count` of them, which show under it while it is `open`.
+    Settled {
+        project: ProjectId,
+        count: usize,
+        open: bool,
+    },
 }
 
 impl Row<'_> {
@@ -192,6 +224,7 @@ impl Row<'_> {
         match self {
             Row::Project(project) => Spot::Project(project.id),
             Row::Thread(thread) => Spot::Thread(thread.id),
+            Row::Settled { project, .. } => Spot::Settled(*project),
         }
     }
 }
@@ -202,14 +235,31 @@ const STATE_COLUMNS: usize = 9;
 /// The fewest columns a title is cut to before the branch or the agent's name gives way to it.
 const TITLE_LEAST: usize = 12;
 
-/// The keys that work in the list on a thread, the most important first; on a project; and with no project.
-const KEYS: &[&str] =
-    &["enter open", "n new thread", "esc back", "d delete", "a add project", "↑↓ choose", "ctrl+c quit"];
-const PROJECT_KEYS: &[&str] =
-    &["enter new thread", "esc back", "a add project", "r rename", "d remove", "↑↓ choose", "ctrl+c quit"];
+/// The keys that work in the list on a project, the most important first; with no project; on the row of a project's
+/// settled threads, shut and open; and in the archived threads, on a thread and elsewhere. Those on a thread in the
+/// list depend on the thread, as [`List::keys_now`] says.
+const PROJECT_KEYS: &[&str] = &[
+    "enter new thread",
+    "esc back",
+    "a add project",
+    "r rename",
+    "d remove",
+    "v archived",
+    "↑↓ choose",
+    "ctrl+c quit",
+];
 const NO_PROJECT_KEYS: &[&str] = &["a add project", "esc back", "ctrl+c quit"];
+const SHUT_KEYS: &[&str] =
+    &["enter show settled", "esc back", "a add project", "v archived", "↑↓ choose", "ctrl+c quit"];
+const OPEN_KEYS: &[&str] =
+    &["enter hide settled", "esc back", "a add project", "v archived", "↑↓ choose", "ctrl+c quit"];
+const ARCHIVED_KEYS: &[&str] = &["u unarchive", "d delete", "esc back", "↑↓ choose", "ctrl+c quit"];
+const ARCHIVE_KEYS: &[&str] = &["esc back", "↑↓ choose", "ctrl+c quit"];
 const ADD_KEYS: &[&str] = &["enter add", "esc cancel"];
 const RENAME_KEYS: &[&str] = &["enter rename", "esc cancel"];
+
+/// What the list of archived threads says while it has none, as T3 Code's archive does.
+const NO_ARCHIVED: [&str; 2] = ["No archived threads", "Archived threads will appear here."];
 
 /// Where the page the list shows over is: its folder, its agent, if it has one yet, and its project, once known, for a
 /// new thread and a relative path to start from.
@@ -247,7 +297,8 @@ pub fn branch_shown(app: &App, head: Option<&Head>, worktree: bool) -> String {
 impl List {
     /// An empty list, hidden, which shows folders in `home`, the home directory, from a `~`, and names the `machine` the
     /// daemon runs on, if it is another than this one.
-    pub fn new(app: &App, home: Option<String>, machine: Option<String>) -> Self {
+    /// `now` is the time by the machine's clock, in seconds since the Unix epoch.
+    pub fn new(app: &App, home: Option<String>, machine: Option<String>, now: impl Fn() -> u64 + 'static) -> Self {
         let theme = app.theme();
         // Each line of the list is one row, cut to fit rather than wrapped, so that it takes the one row counted for
         // it, and the row chosen is always one drawn.
@@ -289,6 +340,9 @@ impl List {
             listed: false,
             cursor: None,
             behind: false,
+            archive: false,
+            open_settled: HashSet::new(),
+            now: Box::new(now),
             top: 0,
             home,
             machine,
@@ -330,9 +384,19 @@ impl List {
         }
     }
 
-    /// Takes `thread`'s summary in place of any the list holds.
+    /// Takes `thread`'s summary in place of any the list holds. A thread chosen that this takes out of the rows, as
+    /// one archived or settled, leaves the row after it chosen, or else the one before.
     pub fn update(&mut self, thread: ThreadSummary) {
+        let before = self.order();
         self.threads.insert(thread.id, thread);
+        let Some(cursor) = self.cursor else { return };
+        let after = self.order();
+        if after.contains(&cursor) {
+            return;
+        }
+        let Some(at) = before.iter().position(|row| *row == cursor) else { return };
+        let mut near = before[at + 1..].iter().chain(before[..at].iter().rev());
+        self.cursor = near.find(|row| after.contains(row)).copied();
     }
 
     /// Takes `project` in place of any the list holds of the same id.
@@ -385,13 +449,12 @@ impl List {
         self.projects.values().find(|project| project.folder == folder)
     }
 
-    /// The newest thread of the project `id` that shows in a row of its own.
+    /// The newest thread of the project `id` that shows in a row of its own and is not archived, as T3 Code finds a
+    /// project's latest.
     pub fn newest_in(&self, id: ProjectId) -> Option<ThreadId> {
-        let rows = rows(&self.projects, &self.threads);
-        rows.iter().find_map(|row| match row {
-            Row::Thread(thread) if thread.project == id => Some(thread.id),
-            _ => None,
-        })
+        let listed = |thread: &&ThreadSummary| thread.project == id && thread.place.archived.is_none();
+        let own = self.threads.values().filter(|thread| !self.under_parent(thread));
+        own.filter(listed).map(|thread| thread.id).max_by_key(|id| id.0)
     }
 
     /// The threads a task of `id` was delegated to.
@@ -432,9 +495,11 @@ impl List {
         self.draw(app, down);
     }
 
-    /// Hides the list, which ends a confirmation it asks, and what it asks to be typed.
+    /// Hides the list, which ends a confirmation it asks, and what it asks to be typed, and leaves the archived
+    /// threads, if it shows them, for the others.
     pub fn hide(&mut self) {
         self.view.visible(false);
+        self.archive = false;
         self.confirming = None;
         self.asking = None;
         self.typing.visible(false);
@@ -444,7 +509,7 @@ impl List {
     /// confirmation that asked it, if it still asks.
     pub fn offered(&mut self, thread: ThreadId, removable: Option<Removable>) {
         if let Some(confirming) =
-            self.confirming.as_mut().filter(|confirming| confirming.target == Spot::Thread(thread))
+            self.confirming.as_mut().filter(|confirming| confirming.target == Target::Thread(thread))
             && matches!(confirming.offer, Offer::Asking)
         {
             confirming.offer = removable.map_or(Offer::Nothing, Offer::Worktree);
@@ -503,6 +568,16 @@ impl List {
         self.removing.remove(&id);
     }
 
+    /// Takes it that the daemon has made `change` to `thread`, which its summary shows, and says so where the thread
+    /// leaves the rows shown for it, as one archived or unarchived does, as T3 Code's notice of it does.
+    pub fn organized(&mut self, app: &App, thread: ThreadId, change: &Organize) {
+        if let (Organize::Archive | Organize::Unarchive, Some(summary)) = (change, self.threads.get(&thread)) {
+            let (_, done) = organizing(change);
+            let text = format!("{} {}.", capitalized(done), named(app, &summary.title));
+            self.said = Some(Said { text, refusing: false });
+        }
+    }
+
     /// Asks again for the folder to add, with `folder` typed, as the daemon would not add it.
     pub fn add_again(&mut self, folder: &str) {
         self.ask(Asking::Folder, folder);
@@ -510,15 +585,27 @@ impl List {
 
     /// The rows of the list, in their order.
     fn order(&self) -> Vec<Spot> {
-        rows(&self.projects, &self.threads).iter().map(Row::spot).collect()
+        self.rows().iter().map(Row::spot).collect()
+    }
+
+    /// The rows the list shows, as [`rows`] gives them.
+    fn rows(&self) -> Vec<Row<'_>> {
+        rows(&self.projects, &self.threads, self.archive, &self.open_settled)
     }
 
     /// Chooses the first thread that asks, but `shown`, the thread the screen shows; else `shown`; else the row
     /// chosen before; else the first.
     fn choose_for(&mut self, shown: Option<ThreadId>) {
-        let shown =
-            shown.filter(|shown| self.threads.contains_key(shown)).map(|shown| Spot::Thread(self.row_of(shown)));
-        let rows = rows(&self.projects, &self.threads);
+        let shown = shown.filter(|shown| self.threads.contains_key(shown)).map(|shown| self.row_of(shown));
+        // A settled thread shown is chosen among its project's settled threads, which show for it.
+        let settled = shown
+            .and_then(|shown| self.threads.get(&shown))
+            .filter(|thread| thread.place.settled.is_some() && thread.place.archived.is_none());
+        if let Some(project) = settled.map(|thread| thread.project) {
+            self.open_settled.insert(project);
+        }
+        let shown = shown.map(Spot::Thread);
+        let rows = self.rows();
         let asking = rows.iter().find_map(|row| match row {
             Row::Thread(thread) if Some(Spot::Thread(thread.id)) != shown && self.asks(thread.id, None) => {
                 Some(Spot::Thread(thread.id))
@@ -570,15 +657,29 @@ impl List {
             self.step(by);
             return None;
         }
+        if self.archive && (key.matches("escape") || key.matches("v")) {
+            self.archive = false;
+            self.choose_for(None);
+            return None;
+        }
         if key.matches("escape") || key.matches("ctrl+t") {
             return self.behind.then_some(Chosen::Back);
+        }
+        // Where no row fits none is drawn, so none is chosen.
+        let chosen = self.cursor.filter(|_| room > 0);
+        if self.archive {
+            return self.archived_key(app, key, chosen);
         }
         if key.matches("a") {
             self.ask(Asking::Folder, ADD_FROM);
             return None;
         }
-        // Where no row fits none is drawn, so none is chosen.
-        let chosen = self.cursor.filter(|_| room > 0);
+        if key.matches("v") {
+            self.archive = true;
+            self.cursor = None;
+            self.top = 0;
+            return None;
+        }
         let new = |agent: Option<&str>, folder: &str| Chosen::New {
             agent: agent.map(str::to_owned),
             folder: folder.to_owned(),
@@ -596,36 +697,78 @@ impl List {
             None if key.matches("n") && !here.folder.is_empty() => Some(new(here.agent, here.folder)),
             Some(Spot::Project(id)) if key.matches("r") => {
                 let title = self.projects.get(&id)?.title.clone();
-                self.ask(Asking::Name(id), &title);
+                self.ask(Asking::Name(Spot::Project(id)), &title);
                 None
             }
-            Some(target) if key.matches("d") => {
-                let offer = match target {
-                    Spot::Thread(id) if self.threads.get(&id)?.worktree => Offer::Asking,
-                    _ => Offer::Nothing,
-                };
-                let confirmation = Confirmation { target, offer, showing: None };
-                let pending = match target {
-                    Spot::Thread(id) => self.deleting.contains_key(&id),
-                    Spot::Project(id) => self.removing.contains_key(&id),
-                };
-                if pending {
-                    let being = if confirmation.is_removal() { "removed" } else { "deleted" };
-                    self.tell(format!("It is being {being} already: the daemon has yet to answer."));
-                } else if self.whole(app, &confirmation).is_none() {
-                    self.tell(too_small(&confirmation));
-                } else {
-                    let asks = match (target, &confirmation.offer) {
-                        (Spot::Thread(id), Offer::Asking) => Some(Chosen::Ask(id)),
-                        _ => None,
-                    };
-                    self.confirming = Some(confirmation);
-                    return asks;
+            Some(Spot::Thread(id)) if key.matches("r") => {
+                let title = self.threads.get(&id)?.title.clone();
+                self.ask(Asking::Name(Spot::Thread(id)), &title);
+                None
+            }
+            Some(Spot::Settled(project)) if key.matches("enter") => {
+                if !self.open_settled.remove(&project) {
+                    self.open_settled.insert(project);
                 }
                 None
             }
+            Some(Spot::Thread(thread)) if key.matches("p") => {
+                let change =
+                    if self.threads.get(&thread)?.place.pinned.is_some() { Organize::Unpin } else { Organize::Pin };
+                Some(Chosen::Organize { thread, change })
+            }
+            Some(Spot::Thread(thread)) if key.matches("s") => {
+                let settled = self.threads.get(&thread)?.place.settled.is_some();
+                let change = if settled { Organize::Unsettle } else { Organize::Settle };
+                Some(Chosen::Organize { thread, change })
+            }
+            // As T3 Code offers no archive of a thread that runs.
+            Some(Spot::Thread(thread)) if key.matches("e") && !runs(self.threads.get(&thread)?.state) => {
+                Some(Chosen::Organize { thread, change: Organize::Archive })
+            }
+            Some(Spot::Thread(id)) if key.matches("d") => self.ask_delete(app, Target::Thread(id)),
+            Some(Spot::Project(id)) if key.matches("d") => self.ask_delete(app, Target::Project(id)),
             _ => None,
         }
+    }
+
+    /// Acts on `key` in the archived threads, on the row `chosen`, if one is: U unarchives a thread, and D deletes it
+    /// as the list does.
+    fn archived_key(&mut self, app: &App, key: &KeyEvent, chosen: Option<Spot>) -> Option<Chosen> {
+        match chosen {
+            Some(Spot::Thread(thread)) if key.matches("u") => {
+                Some(Chosen::Organize { thread, change: Organize::Unarchive })
+            }
+            Some(Spot::Thread(id)) if key.matches("d") => self.ask_delete(app, Target::Thread(id)),
+            _ => None,
+        }
+    }
+
+    /// Asks the user to confirm the deletion of `target`, a thread, or the removal of a project, where it can be
+    /// asked, and says whether to ask the daemon first what deleting the thread could remove of its worktree.
+    fn ask_delete(&mut self, app: &App, target: Target) -> Option<Chosen> {
+        let offer = match target {
+            Target::Thread(id) if self.threads.get(&id)?.worktree => Offer::Asking,
+            _ => Offer::Nothing,
+        };
+        let confirmation = Confirmation { target, offer, showing: None };
+        let pending = match target {
+            Target::Thread(id) => self.deleting.contains_key(&id),
+            Target::Project(id) => self.removing.contains_key(&id),
+        };
+        if pending {
+            let being = if confirmation.is_removal() { "removed" } else { "deleted" };
+            self.tell(format!("It is being {being} already: the daemon has yet to answer."));
+        } else if self.whole(app, &confirmation).is_none() {
+            self.tell(too_small(&confirmation));
+        } else {
+            let asks = match (target, &confirmation.offer) {
+                (Target::Thread(id), Offer::Asking) => Some(Chosen::Ask(id)),
+                _ => None,
+            };
+            self.confirming = Some(confirmation);
+            return asks;
+        }
+        None
     }
 
     /// Acts on `key`, enter or escape, while the list asks for what `asking` is: escape stops asking, and enter
@@ -638,16 +781,26 @@ impl List {
             return None;
         }
         let typed = self.input.value();
+        let (typed, title) = (typed.trim(), typed.trim().to_owned());
         let chosen = match asking {
-            Asking::Folder => self.folder_from(&typed, here).map(Chosen::Add),
-            Asking::Name(_) if typed.trim().is_empty() => Err("A project's name cannot be empty.".to_owned()),
-            Asking::Name(project) => Ok(Chosen::Rename { project, title: typed.trim().to_owned() }),
+            Asking::Folder => self.folder_from(typed, here).map(|folder| Some(Chosen::Add(folder))),
+            Asking::Name(Spot::Thread(_)) if typed.is_empty() => Err("A thread's title cannot be empty.".to_owned()),
+            Asking::Name(_) if typed.is_empty() => Err("A project's name cannot be empty.".to_owned()),
+            // As T3 Code leaves a title as it was where it was not changed.
+            Asking::Name(Spot::Thread(thread)) => Ok(self
+                .threads
+                .get(&thread)
+                .filter(|listed| listed.title != typed)
+                .map(|_| Chosen::Organize { thread, change: Organize::Rename(title) })),
+            Asking::Name(Spot::Project(project) | Spot::Settled(project)) => {
+                Ok(Some(Chosen::Rename { project, title }))
+            }
         };
         match chosen {
             Ok(chosen) => {
                 self.typing.visible(false);
                 app.blur();
-                Some(chosen)
+                chosen
             }
             Err(why) => {
                 self.tell(why);
@@ -698,8 +851,8 @@ impl List {
         };
         if armed {
             return Some(match confirmation.target {
-                Spot::Thread(thread) => Chosen::Delete { thread, remove_worktree },
-                Spot::Project(project) => Chosen::Remove(project),
+                Target::Thread(thread) => Chosen::Delete { thread, remove_worktree },
+                Target::Project(project) => Chosen::Remove(project),
             });
         }
         let acts = if confirmation.is_removal() { "removes" } else { "deletes" };
@@ -756,8 +909,8 @@ impl List {
     /// by.
     fn confirmation(&self, app: &App, confirming: &Confirmation) -> Option<Vec<String>> {
         match confirming.target {
-            Spot::Thread(thread) => self.deletion(app, thread, &confirming.offer),
-            Spot::Project(project) => self.removal(app, project),
+            Target::Thread(thread) => self.deletion(app, thread, &confirming.offer),
+            Target::Project(project) => self.removal(app, project),
         }
     }
 
@@ -800,8 +953,9 @@ impl List {
     fn removal(&self, app: &App, id: ProjectId) -> Option<Vec<String>> {
         let inside = inside(app.size().0);
         let project = self.projects.get(&id)?;
-        let rows = rows(&self.projects, &self.threads);
-        let count = rows.iter().filter(|row| matches!(row, Row::Thread(thread) if thread.project == id)).count();
+        // Every thread of it, settled and archived among them, as each goes with it.
+        let own = self.threads.values().filter(|thread| !self.under_parent(thread));
+        let count = own.filter(|thread| thread.project == id).count();
         let after = match count {
             0 => "”?".to_owned(),
             1 => "” and delete its 1 thread?".to_owned(),
@@ -834,7 +988,7 @@ impl List {
     pub fn draw(&mut self, app: &App, down: Option<&str>) {
         let order = self.order();
         if self.cursor.is_none_or(|cursor| !order.contains(&cursor)) {
-            self.cursor = first(&rows(&self.projects, &self.threads));
+            self.cursor = first(&self.rows());
         }
         self.draw_notice(app, down.is_some());
         let (width, theme) = (app.size().0, &self.theme);
@@ -845,9 +999,10 @@ impl List {
             (None, 0) => String::new(),
             (None, asking) => format!("{asking} asking"),
         };
+        let threads = if self.archive { "Archived threads" } else { "Threads" };
         let title = match &self.machine {
-            Some(machine) => format!("Threads on {}", one_line(app, machine)),
-            None => "Threads".to_owned(),
+            Some(machine) => format!("{threads} on {}", one_line(app, machine)),
+            None => threads.to_owned(),
         };
         let title = cut_end(app, &title, inside);
         // The status shows whole, a column clear of the title, or not at all.
@@ -863,14 +1018,19 @@ impl List {
         self.typing.visible(prompt.is_some());
         let room = self.room(app);
         self.rows.clear();
-        if self.projects.is_empty() {
-            for (line, color) in NO_PROJECT.iter().zip([theme.foreground, theme.muted]).take(room) {
+        let rows = rows(&self.projects, &self.threads, self.archive, &self.open_settled);
+        let empty = match () {
+            () if self.archive && rows.is_empty() => Some(NO_ARCHIVED),
+            () if self.projects.is_empty() && !self.archive => Some(NO_PROJECT),
+            () => None,
+        };
+        if let Some(empty) = empty {
+            for (line, color) in empty.iter().zip([theme.foreground, theme.muted]).take(room) {
                 let line = Text::new(app, cut_end(app, line, inside)).fg(color).padding_x(1).wrap(WrapMode::None);
                 self.rows.add(&line);
             }
             return;
         }
-        let rows = rows(&self.projects, &self.threads);
         let at = rows.iter().position(|row| Some(row.spot()) == self.cursor);
         if let Some(at) = at {
             // A project directly above the thread chosen comes into view with it.
@@ -898,6 +1058,11 @@ impl List {
                     view.add(&Text::new(app, title).bold().grow(1.0).wrap(WrapMode::None));
                     view.add(&Text::new(app, removing).fg(theme.muted).wrap(WrapMode::None));
                 }
+                Row::Settled { count, open, .. } => {
+                    let shelf = format!("{} Settled {count}", if *open { "▾" } else { "▸" });
+                    let shelf = cut_end(app, &shelf, inside.saturating_sub(2));
+                    view.add(&Text::new(app, shelf).fg(theme.muted).grow(1.0).wrap(WrapMode::None));
+                }
                 Row::Thread(thread) => {
                     let (word, color) = match self.deleting.contains_key(&thread.id) {
                         true => ("deleting", theme.muted),
@@ -921,6 +1086,12 @@ impl List {
                         count => format!("{count} running"),
                     };
                     let shows_running = !running.is_empty() && shows(&running);
+                    let kept = match thread.place.archived {
+                        Some(at) => format!("archived {} ago", duration((self.now)().saturating_sub(at / 1000))),
+                        None if thread.place.pinned.is_some() => "pinned".to_owned(),
+                        None => String::new(),
+                    };
+                    let shows_kept = !kept.is_empty() && shows(&kept);
                     let branch = branch_shown(app, thread.head.as_ref(), thread.worktree);
                     let shows_branch = branch.is_empty() || shows(&branch);
                     let shows_agent = shows_branch && shows(&agent_name);
@@ -932,6 +1103,9 @@ impl List {
                     view.add(&Text::new(app, vec![title]).grow(1.0).wrap(WrapMode::None));
                     if shows_running {
                         view.add(&Text::new(app, format!("  {running}")).fg(theme.muted).wrap(WrapMode::None));
+                    }
+                    if shows_kept {
+                        view.add(&Text::new(app, format!("  {kept}")).fg(theme.muted).wrap(WrapMode::None));
                     }
                     if shows_branch && !branch.is_empty() {
                         view.add(&Text::new(app, format!("  {branch}")).fg(theme.muted).wrap(WrapMode::None));
@@ -946,16 +1120,34 @@ impl List {
         }
     }
 
-    /// The keys that work in the list as it stands, but for a confirmation's.
+    /// The keys that work in the list as it stands, but for a confirmation's, the most important first. On a thread
+    /// they name what each would do to it, pinning or unpinning, settling or un-settling, and archiving only where the
+    /// thread does not run, as T3 Code's menu of a thread does.
     fn keys_now(&self) -> Vec<&'static str> {
         let keys = match (&self.asking, self.cursor) {
-            (Some(Asking::Folder), _) => ADD_KEYS,
-            (Some(Asking::Name(_)), _) => RENAME_KEYS,
-            (None, _) if self.projects.is_empty() => NO_PROJECT_KEYS,
-            (None, Some(Spot::Project(_))) => PROJECT_KEYS,
-            (None, _) => KEYS,
+            (Some(Asking::Folder), _) => ADD_KEYS.to_vec(),
+            (Some(Asking::Name(_)), _) => RENAME_KEYS.to_vec(),
+            (None, Some(Spot::Thread(_))) if self.archive => ARCHIVED_KEYS.to_vec(),
+            (None, _) if self.archive => ARCHIVE_KEYS.to_vec(),
+            (None, _) if self.projects.is_empty() => NO_PROJECT_KEYS.to_vec(),
+            (None, Some(Spot::Project(_))) => PROJECT_KEYS.to_vec(),
+            (None, Some(Spot::Settled(project))) if self.open_settled.contains(&project) => OPEN_KEYS.to_vec(),
+            (None, Some(Spot::Settled(_))) => SHUT_KEYS.to_vec(),
+            (None, cursor) => {
+                let thread = cursor.and_then(|cursor| match cursor {
+                    Spot::Thread(id) => self.threads.get(&id),
+                    _ => None,
+                });
+                let place = thread.map(|thread| thread.place).unwrap_or_default();
+                let pin = if place.pinned.is_some() { "p unpin" } else { "p pin" };
+                let settle = if place.settled.is_some() { "s un-settle" } else { "s settle" };
+                let archive = thread.is_some_and(|thread| !runs(thread.state)).then_some("e archive");
+                let keys = ["enter open", "n new thread", "esc back", "d delete", "r rename", pin, settle];
+                let rest = ["a add project", "v archived", "↑↓ choose", "ctrl+c quit"];
+                keys.into_iter().chain(archive).chain(rest).collect()
+            }
         };
-        keys.iter().copied().filter(|key| self.behind || *key != "esc back").collect()
+        keys.into_iter().filter(|key| self.behind || *key != "esc back").collect()
     }
 
     /// Draws the notice, what the list says or the confirmation of a deletion, and the keys under it. A confirmation
@@ -969,10 +1161,10 @@ impl List {
             Some(confirming) if !self.listed => {
                 Some(format!("{}, as the daemon had yet to list its threads again.", confirming.not_done()))
             }
-            Some(Confirmation { target: Spot::Thread(thread), .. }) if !self.threads.contains_key(thread) => {
+            Some(Confirmation { target: Target::Thread(thread), .. }) if !self.threads.contains_key(thread) => {
                 Some("That thread has been deleted.".to_owned())
             }
-            Some(Confirmation { target: Spot::Project(project), .. }) if !self.projects.contains_key(project) => {
+            Some(Confirmation { target: Target::Project(project), .. }) if !self.projects.contains_key(project) => {
                 Some("That project has been removed.".to_owned())
             }
             Some(confirming) if self.whole(app, confirming).is_none() => Some(too_small(confirming)),
@@ -1013,7 +1205,7 @@ impl List {
 impl Confirmation {
     /// Whether it removes a project, rather than deleting a thread.
     fn is_removal(&self) -> bool {
-        matches!(self.target, Spot::Project(_))
+        matches!(self.target, Target::Project(_))
     }
 
     /// What the list says first of it, when it ends unconfirmed.
@@ -1024,9 +1216,9 @@ impl Confirmation {
     /// The keys that act while it is asked.
     fn keys(&self) -> &'static [&'static str] {
         match (&self.target, &self.offer) {
-            (Spot::Project(_), _) => REMOVE_KEYS,
-            (Spot::Thread(_), Offer::Worktree(_)) => WORKTREE_KEYS,
-            (Spot::Thread(_), Offer::Asking | Offer::Nothing) => CONFIRM_KEYS,
+            (Target::Project(_), _) => REMOVE_KEYS,
+            (Target::Thread(_), Offer::Worktree(_)) => WORKTREE_KEYS,
+            (Target::Thread(_), Offer::Asking | Offer::Nothing) => CONFIRM_KEYS,
         }
     }
 }
@@ -1101,21 +1293,72 @@ fn first(rows: &[Row]) -> Option<Spot> {
     thread.or(rows.first()).map(Row::spot)
 }
 
-/// The rows of a list of `projects` and their `threads`: each project, in [`projects_in_order`], above its threads, newest
-/// first.
-fn rows<'a>(projects: &'a HashMap<ProjectId, Project>, threads: &'a HashMap<ThreadId, ThreadSummary>) -> Vec<Row<'a>> {
+/// What `change` does, as a verb, and as done, as the list says it of a thread.
+pub fn organizing(change: &Organize) -> (&'static str, &'static str) {
+    match change {
+        Organize::Rename(_) => ("rename", "renamed"),
+        Organize::Pin => ("pin", "pinned"),
+        Organize::Unpin => ("unpin", "unpinned"),
+        Organize::Settle => ("settle", "settled"),
+        Organize::Unsettle => ("un-settle", "un-settled"),
+        Organize::Archive => ("archive", "archived"),
+        Organize::Unarchive => ("unarchive", "unarchived"),
+    }
+}
+
+/// `word` with its first letter a capital.
+fn capitalized(word: &str) -> String {
+    let mut letters = word.chars();
+    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
+}
+
+/// Whether a thread that stands so runs, a turn or a message waiting for one.
+fn runs(state: ThreadState) -> bool {
+    matches!(state, ThreadState::Working | ThreadState::Asking)
+}
+
+/// The rows of a list of `projects` and their `threads`: each project, in [`projects_in_order`], above its threads,
+/// in T3 Code's sections: those pinned and then the active, each newest first, and then the row of its settled
+/// threads, if it has any, under which they show, the most recently settled first, while the project is among those
+/// `open`. With `archive`, the archived threads alone, under the projects that have any, the most recently archived
+/// first, as T3 Code's archive lists them.
+fn rows<'a>(
+    projects: &'a HashMap<ProjectId, Project>,
+    threads: &'a HashMap<ThreadId, ThreadSummary>,
+    archive: bool,
+    open: &HashSet<ProjectId>,
+) -> Vec<Row<'a>> {
     // A child thread shows under its parent, not in a row of its own, while its parent is there.
     let shown = |thread: &&ThreadSummary| !thread.parent.is_some_and(|parent| threads.contains_key(&parent));
     let mut under: HashMap<ProjectId, Vec<&ThreadSummary>> = HashMap::new();
-    for thread in threads.values().filter(shown) {
+    for thread in threads.values().filter(shown).filter(|thread| thread.place.archived.is_some() == archive) {
         under.entry(thread.project).or_default().push(thread);
     }
     let mut rows = Vec::with_capacity(projects.len() + threads.len());
     for project in projects_in_order(projects.values()) {
-        rows.push(Row::Project(project));
         let mut threads = under.remove(&project.id).unwrap_or_default();
+        if archive {
+            if !threads.is_empty() {
+                rows.push(Row::Project(project));
+                threads.sort_unstable_by_key(|thread| std::cmp::Reverse((thread.place.archived, thread.id.0)));
+                rows.extend(threads.into_iter().map(Row::Thread));
+            }
+            continue;
+        }
+        rows.push(Row::Project(project));
         threads.sort_unstable_by_key(|thread| std::cmp::Reverse(thread.id.0));
-        rows.extend(threads.into_iter().map(Row::Thread));
+        let (mut settled, listed): (Vec<_>, Vec<_>) =
+            threads.into_iter().partition(|thread| thread.place.settled.is_some());
+        let (pinned, active): (Vec<_>, Vec<_>) = listed.into_iter().partition(|thread| thread.place.pinned.is_some());
+        rows.extend(pinned.into_iter().chain(active).map(Row::Thread));
+        if !settled.is_empty() {
+            let open = open.contains(&project.id);
+            rows.push(Row::Settled { project: project.id, count: settled.len(), open });
+            if open {
+                settled.sort_by_key(|thread| std::cmp::Reverse((thread.place.settled, thread.id.0)));
+                rows.extend(settled.into_iter().map(Row::Thread));
+            }
+        }
     }
     rows
 }
@@ -1125,7 +1368,7 @@ mod tests {
     use super::*;
     use crate::testing::rows;
     use crate::testing::*;
-    use nullcode_protocol::{ClientMessage, DaemonMessage, Removable, Uncommitted};
+    use nullcode_protocol::{ClientMessage, DaemonMessage, Place, Removable, Uncommitted};
     use opentui::testing::TestApp;
     use std::cell::RefCell;
     use std::time::Duration;
@@ -1165,6 +1408,37 @@ mod tests {
             "idle Earlier question test",
         ];
         assert_eq!(rows(&changed)[..8], expected, "{changed}");
+    }
+
+    /// Within each project the pinned threads come first, then the active, and then the settled, under a row of their
+    /// own that enter opens to show them, as T3 Code's sections have them; an archived thread shows only among the
+    /// archived threads, which v shows in place of the others.
+    #[test]
+    fn each_project_lists_its_pinned_then_active_then_settled_threads_and_its_archived_ones_apart() {
+        let mut threads = threads();
+        let kept = |id, title, place| ThreadSummary { place, ..summary(id, PROJECT, title, ThreadState::Idle) };
+        threads.push(kept(5, "Pinned work", Place { pinned: Some(1), ..Place::default() }));
+        threads.push(kept(6, "Settled work", Place { settled: Some(1), ..Place::default() }));
+        threads.push(kept(7, "Archived work", Place { archived: Some(1), settled: Some(1), pinned: None }));
+        let (app, _) = listing(100, 24, threads);
+        app.press("ctrl+t");
+        let listed = settled(&app);
+        for _ in 0..3 {
+            app.press("down");
+        }
+        app.press("enter");
+        let opened = settled(&app);
+        app.press("v");
+        let archived = settled(&app);
+        app.press("escape");
+        let back = settled(&app);
+
+        let sections = ["Pinned work", "Write the notes", "Fix the flaky test", "Earlier question", "Settled", "site"];
+        assert!(in_order(&listed, &sections), "{listed}");
+        assert!(!listed.contains("Settled work") && !listed.contains("Archived work"), "{listed}");
+        assert!(in_order(&opened, &["Earlier question", "Settled", "Settled work", "site"]), "{opened}");
+        assert!(archived.contains("Archived work") && !archived.contains("Write the notes"), "{archived}");
+        assert!(back.contains("Write the notes") && !back.contains("Archived work"), "{back}");
     }
 
     const CONFIRM: &str = "ctrl+y delete · any other key keeps it";

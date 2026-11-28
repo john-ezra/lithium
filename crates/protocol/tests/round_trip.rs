@@ -2,10 +2,10 @@ use nullcode_protocol::{
     Answer, Attachment, Bytes, Change, ChangedFile, Choice, ClientMessage, Command, CommandList, ContentHash, Contents,
     Cut, DaemonMessage, DelegatedFrom, Delivery, Diff, FileDiff, FileEntry, GitAct, GitAction, GitDone, GitStatus,
     Head, Heard, Hello, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, Model, ModelList, ModelOption, Models,
-    NewWorktree, OptionValue, Options, Project, ProjectId, Question, Questions, Remembered, Removable, Reply, Request,
-    RuntimeMode, Selection, SendId, Setting, Settings, Since, Skill, Takes, Task, TaskEnd, TaskStatus, TerminalEvent,
-    TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Uncommitted, Used,
-    WaitingMessage, Window, decode, encode,
+    NewWorktree, OptionValue, Options, Organize, Place, Project, ProjectId, Question, Questions, Remembered, Removable,
+    Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Since, Skill, Takes, Task, TaskEnd, TaskStatus,
+    TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Uncommitted,
+    Used, WaitingMessage, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -145,6 +145,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             Task { ended: ended.clone(), delivered: Some(Delivery::Wake(ItemId(6))), ..task.clone() },
         ],
         delegated_from: Some(DelegatedFrom { thread: ThreadId(3), task: 2, title: text.clone() }),
+        renamed: Some(text.clone()),
+        place: Place { pinned: None, settled: Some(5), archived: Some(6) },
     };
 
     round_trip(&Hello::current());
@@ -324,6 +326,13 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&DaemonMessage::ProjectListed { project: project.clone() });
     round_trip(&DaemonMessage::ProjectUnlisted { project: project.id });
     round_trip(&DaemonMessage::ProjectRemoved { project: project.id });
+    let organized = [Organize::Rename(text.clone()), Organize::Pin, Organize::Unpin, Organize::Settle];
+    for change in organized.into_iter().chain([Organize::Unsettle, Organize::Archive, Organize::Unarchive]) {
+        round_trip(&ClientMessage::Organize { thread, change });
+    }
+    round_trip(&DaemonMessage::Organized { thread });
+    let place = Place { pinned: Some(1), settled: None, archived: Some(u64::MAX) };
+    round_trip(&DaemonMessage::Listed { thread: ThreadSummary { place, ..summaries[0].clone() } });
     round_trip(&ClientMessage::Delete { thread, remove_worktree: false });
     round_trip(&ClientMessage::Delete { thread, remove_worktree: true });
     round_trip(&DaemonMessage::Deleted { thread, not_removed: None });
@@ -349,6 +358,13 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::Steered { message: item },
         ThreadEvent::WaitingEdited { item, text: text.clone() },
         ThreadEvent::WaitingRemoved { item },
+        ThreadEvent::Renamed { title: text.clone() },
+        ThreadEvent::Pinned { at: 1 },
+        ThreadEvent::Unpinned,
+        ThreadEvent::Settled { at: u64::MAX },
+        ThreadEvent::Unsettled,
+        ThreadEvent::Archived { at: 2 },
+        ThreadEvent::Unarchived,
         ThreadEvent::Woke { item, text: text.clone() },
         ThreadEvent::ItemStarted { item, kind: ItemKind::AssistantText, text: text.clone() },
         ThreadEvent::TextAppended { item, text: text.clone() },

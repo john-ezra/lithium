@@ -24,15 +24,15 @@ use crate::fit::{
 };
 use crate::limits::{self, Form, Said};
 use crate::link::{Disconnected, Reconnected};
-use crate::list::{Chosen, Here, List, branch_shown, state_word};
+use crate::list::{Chosen, Here, List, branch_shown, organizing, state_word};
 use crate::menu::{self, Keyed, Menu};
 use crate::page;
 use crate::recall::{self, Direction};
 use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
 use nullcode_protocol::{
-    Answer, ClientMessage, ContentHash, DaemonMessage, ItemId, NewWorktree, Project, ProjectId, Remembered, Reply,
-    RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadState,
+    Answer, ClientMessage, ContentHash, DaemonMessage, ItemId, NewWorktree, Organize, Project, ProjectId, Remembered,
+    Reply, RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadState,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::{EditorQuery, WrapMode};
@@ -116,7 +116,11 @@ pub fn build(
         .child(&choice.view)
         .child(&menu.view)
         .child(&message_box);
-    let list = List::new(app, home.clone(), machine.clone());
+    let now = Rc::new(now);
+    let list = List::new(app, home.clone(), machine.clone(), {
+        let now = now.clone();
+        move || now()
+    });
     let changes = Changes::new(app);
     let terminal = TerminalPage::new(app);
     let chooser = Chooser::new(app);
@@ -177,7 +181,7 @@ pub fn build(
         limits,
         session_said: RefCell::default(),
         session_room: Cell::new(false),
-        now: Box::new(now),
+        now: Box::new(move || now()),
         message_box,
         message: message.clone(),
         others,
@@ -264,6 +268,14 @@ pub fn build(
                         Some(Opening::RemoveProject(asked)) if asked == *project => screen.list.removed(app, asked),
                         Some(Opening::RemoveProject(asked)) => screen.list.not_removed(asked),
                         _ => {}
+                    }
+                    screen.list_changed(app);
+                }
+                DaemonMessage::Organized { thread } => {
+                    if let Some(Opening::Organize(asked, change)) = screen.opening.pop_front()
+                        && asked == *thread
+                    {
+                        screen.list.organized(app, asked, &change);
                     }
                     screen.list_changed(app);
                 }
@@ -560,6 +572,8 @@ enum Opening {
     RenameProject,
     /// A project the user removed, which the daemon answers by [`DaemonMessage::ProjectRemoved`].
     RemoveProject(ProjectId),
+    /// A thread the user organized, as `change` asked, which the daemon answers by [`DaemonMessage::Organized`].
+    Organize(ThreadId, Organize),
 }
 
 /// Why the daemon will not answer what it was asked on a connection that ended.
@@ -1758,6 +1772,14 @@ impl Screen {
                     self.list.tell("Not removed, as the daemon could not be reached.".to_owned());
                 }
             }
+            Some(Chosen::Organize { thread, change }) => {
+                if (self.send)(ClientMessage::Organize { thread, change: change.clone() }) {
+                    self.opening.push_back(Opening::Organize(thread, change));
+                } else {
+                    let (_, done) = organizing(&change);
+                    self.list.tell(format!("Not {done}, as the daemon could not be reached."));
+                }
+            }
             Some(Chosen::Ask(id)) => {
                 if !(self.send)(ClientMessage::Worktree { thread: id }) {
                     self.list.unasked();
@@ -2001,6 +2023,10 @@ impl Screen {
             Opening::RemoveProject(id) => {
                 self.list.not_removed(id);
                 self.list.tell(format!("Cannot remove it: {}", shown_reason(app, reason)));
+            }
+            Opening::Organize(_, change) => {
+                let (verb, _) = organizing(&change);
+                self.list.tell(format!("Cannot {verb} it: {}", shown_reason(app, reason)));
             }
         }
         self.list_changed(app);
