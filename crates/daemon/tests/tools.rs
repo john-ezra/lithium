@@ -4,6 +4,7 @@
 //! starts is a process whose group it ends.
 
 mod client;
+mod repository;
 
 use client::{Client, HUNG, Run, SocketPath, temp_folder};
 use nullcode_protocol::tools::ToolsToken;
@@ -12,6 +13,7 @@ use nullcode_protocol::{
     ThreadId, encode,
 };
 use nullcoded::{Agents, Antigravity, Bridge, Claude, Codex, REPLY, TestAgent};
+use repository::{folder_beside, git, repository, text};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -608,4 +610,54 @@ fn a_daemon_stopped_while_a_child_runs_comes_back_with_the_task_failed_and_the_p
     assert!(text.starts_with("The daemon stopped during this turn"), "{text}");
     let woken = told(&thread, 1).unwrap();
     assert!(woken.starts_with(&format!("Delegated task 1 (Say hello.) in child thread {} [failed]:", child.0)));
+}
+
+/// A child delegated with `isolation` 'worktree' works in a new worktree at the commit its parent's folder is at,
+/// holding none of the edits the parent's folder has not committed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_in_a_worktree_works_at_its_parents_commit_without_its_uncommitted_edits() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let folder = repository(&path, "project");
+    std::fs::write(folder.join("README.md"), "Edited\n").unwrap();
+    std::fs::write(folder.join("notes.txt"), "Not yet added\n").unwrap();
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", text(&folder)).await;
+    send(&mut client, &thread, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+
+    let asked = json!({"task": "Say hello.", "target": {"agent": "test"}, "isolation": "worktree"});
+    let (_, child) = started(&bridge.delegate(asked).await);
+    let child = Client::join(&path.0).await.open(child).await;
+
+    let worktree = Path::new(&child.folder);
+    assert!(child.worktree, "{child:?}");
+    assert_ne!(worktree, folder);
+    assert_eq!(git(worktree, &["rev-parse", "HEAD"]), git(&folder, &["rev-parse", "HEAD"]));
+    assert_eq!(git(worktree, &["status", "--porcelain"]), "");
+    assert_eq!(std::fs::read_to_string(worktree.join("README.md")).unwrap(), "A project\n");
+    interrupt(&mut client, &mut thread).await;
+}
+
+/// A child delegated with `isolation` 'worktree' from a folder Git cannot make a worktree of is never started, and
+/// its task fails, saying why in Git's words.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worktree_git_refuses_fails_the_task_with_gits_reason() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let folder = folder_beside(&path, "plain");
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", text(&folder)).await;
+    send(&mut client, &thread, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+
+    let asked = json!({"task": "Say hello.", "target": {"agent": "test"}, "isolation": "worktree"});
+    let answer = bridge.delegate(asked).await;
+
+    started(&answer);
+    let said = &answer["structuredContent"];
+    assert_eq!(said["status"], "failed", "{answer}");
+    assert!(said["summary"].as_str().unwrap().contains("not a git repository"), "{answer}");
+    assert_eq!(Client::join(&path.0).await.list().await.len(), 1);
+    interrupt(&mut client, &mut thread).await;
 }
