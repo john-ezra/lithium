@@ -1,8 +1,7 @@
 use super::{Change, HandedOver, Kept};
 use nullcode_protocol::{ItemId, ThreadEvent, encode};
-use std::fs::{File, Metadata, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
@@ -36,34 +35,11 @@ pub(super) trait Target: Send + Sync {
 /// The thread's file itself, opened for each of these and closed after it.
 pub(super) struct OnDisk;
 
-/// Which file a thread's file is: one put at its path in its place is another.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct FileId {
-    device: u64,
-    inode: u64,
-}
-
-impl FileId {
-    pub(super) fn of(metadata: &Metadata) -> Self {
-        Self { device: metadata.dev(), inode: metadata.ino() }
-    }
-}
-
-/// What removing a journal's file came to.
-#[derive(Debug, PartialEq)]
-pub(super) enum Removal {
-    /// The file is gone: it was removed at its path, which was its only name.
-    Gone,
-    /// The file was not at its path, or had another name besides, so it may still be read there.
-    Elsewhere,
-}
-
-/// A thread's file as the store read or made it: where it is, what writes to it, which file it is, its length, and
-/// how much of that is whole lines, any part of a line after them having been cut short by a crash.
+/// A thread's file as the store read or made it: where it is, what writes to it, its length, and how much of that is
+/// whole lines, any part of a line after them having been cut short by a crash.
 pub(super) struct ThreadFile {
     pub path: PathBuf,
     pub target: Arc<dyn Target>,
-    pub file_id: FileId,
     pub length: u64,
     pub whole: u64,
 }
@@ -123,7 +99,6 @@ const RETRY_AFTER: Duration = Duration::from_secs(1);
 
 struct Open {
     path: PathBuf,
-    file_id: FileId,
     target: Arc<dyn Target>,
     /// The file's length as the journal left it.
     length: u64,
@@ -155,10 +130,9 @@ struct Run {
 impl Journal {
     /// A journal for `file`.
     pub(super) fn new(file: ThreadFile) -> (Self, Shared) {
-        let ThreadFile { path, target, file_id, length, whole } = file;
+        let ThreadFile { path, target, length, whole } = file;
         let open = Open {
             path,
-            file_id,
             target,
             length,
             whole,
@@ -274,28 +248,19 @@ impl Journal {
     }
 
     /// Removes the journal's file, once a write it has under way has ended, and ends the journal: it records nothing
-    /// more, drops what it held back, and never opens the file again. A file put at its path by
-    /// something other than the daemon is never removed, and the journal goes on as it was. Says whether the file is
-    /// gone: removed at its path, its only name, or else not at its path, or known by another name besides, and so
-    /// perhaps still there to be read. Must be called only while the store is open.
-    pub(super) fn remove(&self) -> io::Result<Removal> {
+    /// more, drops what it held back, and never opens the file again. A file already gone is removed. Must be called
+    /// only while the store is open.
+    pub(super) fn remove(&self) -> io::Result<()> {
         let mut open = lock(&self.0);
-        let removal = match std::fs::symlink_metadata(&open.path) {
-            Ok(there) if FileId::of(&there) != open.file_id => {
-                return Err(io::Error::other("its file has been replaced by another, which is left as it is"));
-            }
-            Ok(there) => {
-                std::fs::remove_file(&open.path)?;
-                if there.nlink() == 1 { Removal::Gone } else { Removal::Elsewhere }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Removal::Elsewhere,
-            Err(error) => return Err(error),
-        };
+        match std::fs::remove_file(&open.path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
         open.closed = true;
         open.run = None;
         open.pending.clear();
         open.unsynced = false;
-        Ok(removal)
+        Ok(())
     }
 
     /// Why changes clients have seen are missing from the file, if they still are once the journal has tried to write
@@ -429,7 +394,7 @@ fn lock(open: &Mutex<Open>) -> MutexGuard<'_, Open> {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::{COMBINE_FOR, FileId, Journal, OnDisk, Target, ThreadFile, Unwritten};
+    use super::{COMBINE_FOR, Journal, OnDisk, Target, ThreadFile, Unwritten};
     use crate::store::tests::{TestDirectory, header};
     use crate::store::{LoadedThread, Origin, Store, StoredThread, VERSION};
     use nullcode_protocol::{ItemId, ItemKind, SendId, Thread, ThreadEvent, ThreadId};
@@ -510,12 +475,11 @@ pub(super) mod tests {
     ) -> (StoredThread, Arc<AtomicBool>) {
         let path = directory.thread_file(id);
         std::fs::write(&path, header(id, VERSION)).unwrap();
-        let metadata = std::fs::metadata(&path).unwrap();
-        let (file_id, whole) = (FileId::of(&metadata), metadata.len());
+        let whole = std::fs::metadata(&path).unwrap().len();
         let synced = Arc::new(AtomicBool::new(false));
         let target = Arc::new(Failing { faults, synced: synced.clone() });
         let (thread, kept) = (Thread::new(ThreadId(id), "test", "/"), None);
-        let file = ThreadFile { path, target, file_id, length: whole, whole };
+        let file = ThreadFile { path, target, length: whole, whole };
         (store.resume(LoadedThread { thread, next_item: 0, kept, started_at: None, handed: None, file }), synced)
     }
 

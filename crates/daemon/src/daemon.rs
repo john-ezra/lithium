@@ -646,40 +646,6 @@ mod tests {
         }
     }
 
-    /// What a thread's file refers to is taken from the very bytes the thread is loaded from, so that content the
-    /// thread it loads refers to is never swept, whatever was put at the file's name after the store opened.
-    #[test]
-    fn content_a_thread_file_put_in_place_after_the_store_opened_refers_to_is_kept_as_the_thread_loads() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
-        let directory = TestDirectory::new();
-        let (header, image) = {
-            let store = Store::open(&directory.0).unwrap();
-            let first = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
-            let second = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
-            let Attachment::Stored { sha256, .. } = store.keep(second.thread.id, "image/png", vec![7; 1000]).unwrap()
-            else {
-                panic!("the image was not stored")
-            };
-            store.close();
-            drop((first, second));
-            let header = std::fs::read_to_string(directory.thread_file(1)).unwrap();
-            std::fs::remove_file(directory.thread_file(2)).unwrap();
-            (header, directory.0.join("content").join(sha256.to_string()))
-        };
-        let store = Store::open(&directory.0).unwrap();
-        let replacement = directory.0.join("replacement");
-        let referring = format!("{{\"type\":\"agent_kept\",\"kept\":\"{}\"}}\n", image.file_name().unwrap().display());
-        std::fs::write(&replacement, header + &referring).unwrap();
-        std::fs::rename(&replacement, directory.thread_file(1)).unwrap();
-
-        let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
-        let daemon = Daemon::open(store, agents, isolated(), no_terminals()).unwrap();
-
-        assert!(daemon.thread(ThreadId(1)).is_some(), "the thread put in place was not loaded");
-        assert!(image.exists(), "content the loaded thread refers to was swept");
-    }
-
     /// A thread file that holds a message handed to the agent as the daemon stopped, before the agent took it up, is
     /// read once at start as any other: the thread loads, its message's turn saying it was handed over, and the
     /// content the file refers to is kept.

@@ -121,8 +121,7 @@ impl Content {
             let Some(referred) = references.threads.get_mut(&thread) else {
                 return Err(io::Error::new(io::ErrorKind::NotFound, "the conversation has been deleted"));
             };
-            // Kept already only as a file of its own: anything else at its name is renamed over.
-            if !std::fs::symlink_metadata(&path).is_ok_and(|there| there.is_file()) {
+            if !path.exists() {
                 self.write(next, &path, &bytes)?;
             }
             referred.insert(sha256);
@@ -196,7 +195,6 @@ impl Content {
             .create(true)
             .truncate(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
             .open(&incoming)
             .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
             .and_then(|()| std::fs::rename(&incoming, path));
