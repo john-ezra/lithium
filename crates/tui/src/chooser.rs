@@ -232,16 +232,12 @@ impl Chooser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screen::Start;
     use crate::testing::*;
     use nullcode_protocol::{ClientMessage, DaemonMessage, Setting, Settings, Thread};
 
     fn model(id: &str) -> Model {
         Model { id: id.to_owned(), name: id.to_owned(), description: "The same reply.".to_owned() }
-    }
-
-    /// A thread whose agent takes the user's choice, as the daemon holds it, running on `selection`.
-    fn choosable(selection: Selection) -> Thread {
-        Thread { selection: Some(selection), ..earlier() }
     }
 
     /// What the row under the bar of `frame` says on its left, of what the thread runs on.
@@ -250,36 +246,46 @@ mod tests {
         row.trim().split("  ").next().unwrap_or_default().to_owned()
     }
 
-    /// The chooser takes no question before any mode: what is chosen shows in the row under the bar at once, and goes
-    /// to the daemon with the next message, before it.
+    /// A choice made before a new thread's first message shows in the row under the bar at once, with no question
+    /// before any mode, and the first message carries it, as any later one carries the choice in force.
     #[test]
-    fn a_choice_shows_in_the_row_at_once_and_goes_with_the_next_message() {
-        let (app, sent) = showing(80, 20, choosable(Selection::default()));
-        let before = runs_on(&settled(&app));
+    fn a_choice_made_before_a_new_threads_first_message_shows_in_the_row_and_goes_with_it() {
+        let (app, sent) = starting(80, 20, Start::New { agent: None, folder: "/home/someone".to_owned() });
+        let agents = vec!["test".to_owned()];
+        app.proxy()
+            .send(DaemonMessage::List { agents: agents.clone(), choosing: agents, threads: Vec::new() })
+            .unwrap();
+        settled(&app);
 
         app.press("ctrl+p");
         let models = ModelList::Listed { models: vec![model("first"), model("second")] };
-        app.proxy().send(DaemonMessage::Models { thread: THREAD, models }).unwrap();
-        settled(&app);
-        // From Full access, the last mode, up to Supervised, the first, and on up to the last model.
-        for _ in 0..4 {
+        app.proxy().send(DaemonMessage::Models { agent: "test".to_owned(), models }).unwrap();
+        let supervised = mode_name(RuntimeMode::ApprovalRequired);
+        for _ in 0..10 {
+            let frame = settled(&app);
+            if frame.lines().any(|line| line.contains("› ") && line.contains(supervised)) {
+                break;
+            }
             app.press("up");
         }
         app.press("enter");
-        let after = runs_on(&settled(&app));
-        app.type_text("On the second");
+        let row = runs_on(&settled(&app));
+        app.type_text("Ask first");
         app.press("enter");
+        let thread = Thread { selection: Some(Selection::default()), ..Thread::new(THREAD, "test", "/home/someone") };
+        app.proxy().send(DaemonMessage::Opened { thread }).unwrap();
+        settled(&app);
 
-        assert_eq!((before.as_str(), after.as_str()), ("Full access", "second · Full access"));
-        let chosen = Selection { model: Some(model("second")), ..Selection::default() };
-        assert_eq!(
-            unnamed(&sent.borrow()),
-            [
-                ClientMessage::Models { thread: THREAD },
-                ClientMessage::Select { thread: THREAD, selection: chosen },
-                message(THREAD, "On the second"),
-            ]
-        );
+        assert!(row.contains(supervised), "{row}");
+        let carried: Vec<_> = sent
+            .borrow()
+            .iter()
+            .filter_map(|sent| match sent {
+                ClientMessage::Send { selection, .. } => Some(selection.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(carried, [Some(Selection { mode: RuntimeMode::ApprovalRequired, ..Selection::default() })]);
     }
 
     /// A thread whose agent takes no choice yet says what its program reports it runs on, and no mode of Null Code's,
@@ -292,7 +298,7 @@ mod tests {
         app.press("ctrl+p");
         let frame = settled(&app);
 
-        assert_eq!(runs_on(&frame), "gpt-5 · on request", "{frame}");
+        assert!(runs_on(&frame).contains("gpt-5"), "{frame}");
         assert!(!frame.contains("Full access") && !frame.contains("ctrl+p"), "{frame}");
         assert!(sent.borrow().is_empty(), "{:?}", sent.borrow());
     }

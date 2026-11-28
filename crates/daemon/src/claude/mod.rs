@@ -53,6 +53,14 @@ fn removal_denied(warning: &str) -> String {
     )
 }
 
+/// Why a turn fails whose model Claude Code would not change to, before its message is sent.
+const MODEL_REFUSED: &str = "Claude Code would not change to the model chosen, so this message was not sent. Send it \
+                             again to try once more, or choose another model.";
+
+/// Why a turn fails that would end what Claude runs in the background, by replacing its program to change its mode.
+const BACKGROUND_BLOCKS: &str = "Claude is still running background agents or commands, and this change of mode would \
+                                 end them. Wait for them to finish, then send the message again.";
+
 /// What a thread says, once, where Claude Code was asked to bypass permissions and answered with another mode.
 const NOT_BYPASSING: &str =
     "Null Code could not confirm Claude bypass permissions here, so Full access is running with approval checks.";
@@ -60,6 +68,7 @@ const NOT_BYPASSING: &str =
 /// The permission modes of Claude Code's that Null Code asks for by name.
 const BYPASS: &str = "bypassPermissions";
 const PLAN: &str = "plan";
+const AUTO: &str = "auto";
 
 /// The permission mode Claude Code runs in for what the user chose: plan while the user plans first, and otherwise
 /// Claude Code's mode for the runtime mode.
@@ -70,7 +79,7 @@ fn permission_mode(selection: &Selection) -> &'static str {
     match selection.mode {
         RuntimeMode::ApprovalRequired => "default",
         RuntimeMode::AutoAcceptEdits => "acceptEdits",
-        RuntimeMode::Auto => "auto",
+        RuntimeMode::Auto => AUTO,
         RuntimeMode::FullAccess => BYPASS,
     }
 }
@@ -122,9 +131,9 @@ const ADAPTER_ENVIRONMENT: &[&str] = &[
     "PATH",
 ];
 
-/// Starts an adapter for a thread, holding what it is handed for as long as the adapter's program runs.
+/// Starts an adapter for a thread, or for none, holding what it is handed for as long as the adapter's program runs.
 type Launch =
-    dyn Fn(ThreadId, Option<Issued>) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>> + Send + Sync;
+    dyn Fn(Option<ThreadId>, Option<Issued>) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>> + Send + Sync;
 
 /// How the daemon reaches Claude: how it starts an adapter for a thread, which `claude` program the SDK drives, the
 /// environment `claude` runs in, if the adapter is not to hand it its own, and the bridge to the daemon's tools, if
@@ -236,6 +245,33 @@ impl Claude {
         Self { program: Program::OnPath, ..Self::spawning(node, std::env::vars_os(), None) }
     }
 
+    /// How Claude lists the models it offers: as its own program says, from an adapter started only to ask, in the
+    /// daemon's own folder, for no thread, which is sent no prompt.
+    pub fn lister(&self) -> Lister {
+        let claude = self.clone();
+        Arc::new(move || {
+            let claude = claude.clone();
+            Box::pin(async move {
+                let unlisted = |reason: &str| ModelList::Unavailable { reason: reason.to_owned() };
+                let here = std::env::current_dir().ok().filter(|folder| folder.to_str().is_some());
+                let (Some(here), Ok(adapter)) = (here, (claude.launch)(None, None).await) else {
+                    return unlisted("Claude's adapter would not start to say which models Claude offers.");
+                };
+                let mut kept = Kept::new(adapter, On::default());
+                kept.adapter.send(&claude.agent(&here, None).options(&On { model: None, mode: "default" }, None));
+                let call = json!({"type": "supported_models", "fields": translate::MODEL_FIELDS});
+                match kept.call(call).await {
+                    Some(Answered::With(listed)) => match translate::models(listed) {
+                        Some(models) => ModelList::Listed { models },
+                        None => unlisted("Claude did not say which models it offers."),
+                    },
+                    Some(Answered::Refused) => unlisted("Claude did not say which models it offers."),
+                    None => unlisted("Claude's adapter stopped before saying which models Claude offers."),
+                }
+            })
+        })
+    }
+
     /// An agent for a thread whose folder is `folder`, an absolute path that is valid UTF-8, resuming `session`, the
     /// identifier of the thread's session, if it has one.
     pub fn agent(&self, folder: &Path, session: Option<String>) -> ClaudeAgent {
@@ -294,11 +330,13 @@ struct Kept {
     /// What Claude has said, since it last began a turn, of each task of its own that ended, in words for the user:
     /// why the next turn began, if Claude began it by itself.
     notified: Vec<String>,
+    /// Whether Claude runs work of its own in the background, as Claude Code last said.
+    background: bool,
 }
 
 impl Kept {
     fn new(adapter: Adapter, on: On) -> Self {
-        Self { adapter, on, said: None, calls: 0, held: VecDeque::new(), notified: Vec::new() }
+        Self { adapter, on, said: None, calls: 0, held: VecDeque::new(), notified: Vec::new(), background: false }
     }
 
     /// Whether it may run a turn on `on`: a permission mode is taken only as a query starts, so it must have started in
@@ -312,21 +350,21 @@ impl Kept {
         self.said.as_deref().unwrap_or(self.on.mode)
     }
 
-    /// Sets the model Claude runs on to `model`, unless it runs on it, and says whether the adapter answered; one that
-    /// did not is to be let go. A model Claude Code refuses is set again for the next turn.
-    async fn set_model(&mut self, model: &Option<String>) -> bool {
+    /// Sets the model Claude runs on to `model`, unless it runs on it, and says whether Claude runs on it now, or
+    /// `None` if the adapter did not answer, when it is to be let go.
+    async fn set_model(&mut self, model: &Option<String>) -> Option<bool> {
         if self.on.model == *model {
-            return true;
+            return Some(true);
         }
         match self.call(json!({"type": "set_model", "model": model, "fields": []})).await {
             Some(Answered::With(_)) => self.on.model.clone_from(model),
-            Some(Answered::Refused) => {}
+            Some(Answered::Refused) => return Some(false),
             None => {
                 eprintln!("nullcoded: let go of Claude's adapter, which did not answer a change of model");
-                return false;
+                return None;
             }
         }
-        true
+        Some(true)
     }
 
     /// How the adapter answers `call`, between turns, an answer it owes at once, as [`Adapter::ask`] says, or `None` if
@@ -363,6 +401,7 @@ impl Kept {
     fn hear(&mut self, between: Between) {
         match between {
             Between::Notified(why) => self.notified.push(why),
+            Between::Background(works) => self.background = works,
             Between::Asked(id) => {
                 eprintln!("nullcoded: denied a permission request Claude's adapter made while no turn ran");
                 self.adapter.send(&denial(id, UNASKABLE));
@@ -510,27 +549,39 @@ impl ClaudeAgent {
     /// An adapter that has taken `message`, the message `turn` answers, on what the user chose, and whether it was
     /// kept from the last turn: that one, unless it is known to have ended or reported its own failure since, or cannot
     /// run in the mode chosen, or else a new one, which resumes the session if there is one. The message is written
-    /// once, whichever it is.
+    /// once, whichever it is. The turn fails, and the adapter is kept, where Claude Code would not change to the model
+    /// chosen, or where a new adapter would end what Claude runs in the background.
     async fn deliver(&mut self, turn: &mut Turn, message: &Value) -> Result<(Kept, bool), TurnFailed> {
         let on = On::of(turn.selection());
         if let Some(mut kept) = self.kept.take()
             && kept.adapter.written().await.is_some_and(|mut lines| !lines.any(translate::reports_failure))
-            && kept.runs(&on)
-            && kept.set_model(&on.model).await
         {
-            if let Err(failed) = turn.handing_over() {
+            // Replacing the program would end what it runs in the background.
+            if !kept.runs(&on) && kept.background {
                 self.kept = Some(kept);
-                return Err(failed);
+                return Err(TurnFailed(BACKGROUND_BLOCKS.to_owned()));
             }
-            kept.adapter.send(message);
-            if kept.adapter.write_out().await.is_ok() {
-                return Ok((kept, true));
+            if kept.runs(&on)
+                && let Some(set) = kept.set_model(&on.model).await
+            {
+                let handing = match set {
+                    true => turn.handing_over(),
+                    false => Err(TurnFailed(MODEL_REFUSED.to_owned())),
+                };
+                if let Err(failed) = handing {
+                    self.kept = Some(kept);
+                    return Err(failed);
+                }
+                kept.adapter.send(message);
+                if kept.adapter.write_out().await.is_ok() {
+                    return Ok((kept, true));
+                }
             }
         }
         let would_not_start = |error: io::Error| TurnFailed(format!("Claude's adapter would not start: {error}"));
         let issued = self.claude.bridge.as_ref().map(|bridge| bridge.issue(turn.thread())).transpose();
         let (tools, issued) = issued.map_err(would_not_start)?.unzip();
-        let mut adapter = (self.claude.launch)(turn.thread(), issued).await.map_err(would_not_start)?;
+        let mut adapter = (self.claude.launch)(Some(turn.thread()), issued).await.map_err(would_not_start)?;
         adapter.send(&self.options(&on, tools.as_ref()));
         turn.handing_over()?;
         adapter.send(message);
@@ -667,6 +718,10 @@ impl ClaudeAgent {
                     eprintln!("nullcoded: denied a command Claude Code's check of removals flagged");
                     kept.adapter.send(&denial(request, &removal_denied(&warning)));
                 }
+                // In Auto the user chose not to be asked, so what Claude Code would ask is allowed, as T3 Code allows it.
+                Step::Ask { request, input, .. } if kept.on.mode == AUTO => {
+                    kept.adapter.send(&allowing(request, input));
+                }
                 Step::Ask { key, request, text, detail, input, call, deliberate, .. } => {
                     let call = call.and_then(|call| items.get(&call));
                     let item = turn.ask(&text, call, deliberate, detail.as_deref()).await;
@@ -710,6 +765,7 @@ impl ClaudeAgent {
                     }
                 }
                 Step::Limits(limits) => turn.limits(limits),
+                Step::Background(works) => kept.background = works,
                 Step::TurnEnded(outcome) => return Read::Ended(outcome),
                 Step::AdapterFailed(reason) => return Read::AdapterFailed(reason),
                 Step::Unfollowable(why) => return Read::Unfollowable(why),
@@ -808,32 +864,6 @@ impl Agent for ClaudeAgent {
         Box::pin(async move { groups.end_all_of(thread).await })
     }
 
-    /// The models Claude's own program says it offers, from an adapter started only to ask, which is sent no prompt.
-    fn lister(&self) -> Option<Lister> {
-        let options = self.claude.agent(&self.folder, None).options(&On { model: None, mode: "default" }, None);
-        let launch = self.claude.launch.clone();
-        Some(Arc::new(move |thread| {
-            let (launch, options) = (launch.clone(), options.clone());
-            Box::pin(async move {
-                let unlisted = |reason: &str| ModelList::Unavailable { reason: reason.to_owned() };
-                let Ok(adapter) = launch(thread, None).await else {
-                    return unlisted("Claude's adapter would not start to say which models Claude offers.");
-                };
-                let mut kept = Kept::new(adapter, On::default());
-                kept.adapter.send(&options);
-                let call = json!({"type": "supported_models", "fields": translate::MODEL_FIELDS});
-                match kept.call(call).await {
-                    Some(Answered::With(listed)) => match translate::models(listed) {
-                        Some(models) => ModelList::Listed { models },
-                        None => unlisted("Claude did not say which models it offers."),
-                    },
-                    Some(Answered::Refused) => unlisted("Claude did not say which models it offers."),
-                    None => unlisted("Claude's adapter stopped before saying which models Claude offers."),
-                }
-            })
-        }))
-    }
-
     fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             let Start::Message(prompt) = start else {
@@ -920,7 +950,7 @@ mod tests {
     async fn an_adapter_sees_only_its_own_variables_and_claude_is_given_them_all() {
         let claude = printing_its_environment();
 
-        let mut adapter = (claude.launch)(ThreadId(1), None).await.unwrap();
+        let mut adapter = (claude.launch)(Some(ThreadId(1)), None).await.unwrap();
         let mut names = Vec::new();
         while let Some(line) = adapter.line().await.unwrap() {
             names.push(line.split_once('=').map_or(line.clone(), |(name, _)| name.to_owned()));

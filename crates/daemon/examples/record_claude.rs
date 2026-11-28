@@ -141,8 +141,12 @@ async fn talk(socket: &Path, folder: &str, prompt: &str, mut interrupt: Option<D
         let message: DaemonMessage = decode(&line).map_err(|error| error.to_string())?;
         match message {
             DaemonMessage::Opened { thread: opened } => {
-                let send =
-                    ClientMessage::Send { thread: opened.id, text: prompt.to_owned(), send_id: SendId::new().unwrap() };
+                let send = ClientMessage::Send {
+                    thread: opened.id,
+                    text: prompt.to_owned(),
+                    send_id: SendId::new().unwrap(),
+                    selection: None,
+                };
                 writer.write_all(&encode(&send)).await.map_err(failed)?;
                 thread = Some(opened);
             }

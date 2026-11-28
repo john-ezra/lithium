@@ -82,6 +82,8 @@ pub enum Step {
     },
     /// What Claude Code says, unasked, of the user's usage limits on the account, a window at a time.
     Limits(Vec<Limit>),
+    /// Whether Claude runs work of its own in the background now, as Claude Code says each time that changes.
+    Background(bool),
     /// Claude ended the turn, successfully or with the reason it failed, in words for the user. The adapter is
     /// ready for the next message.
     TurnEnded(Result<(), String>),
@@ -144,6 +146,8 @@ pub enum Between {
     Asked(u64),
     /// The adapter asks the user Claude's questions, as its request with this id, which no turn is running to ask in.
     Questioned(u64),
+    /// Whether Claude runs work of its own in the background now, as Claude Code says each time that changes.
+    Background(bool),
     /// Nothing for the conversation.
     Nothing,
     /// A line passed over, as the daemon describes it, never by anything it held, not even its kind.
@@ -181,7 +185,6 @@ const NOTHING_OF_THE_SYSTEM: &[&str] = &[
     "task_started",
     "task_updated",
     "task_progress",
-    "background_tasks_changed",
     "commands_changed",
     "hook_started",
     "hook_progress",
@@ -211,7 +214,7 @@ const NOTHING_OF_THE_SYSTEM: &[&str] = &[
 /// What `line`, which the adapter wrote between turns, means. Claude Code begins each turn with the system's
 /// `init`, so that alone begins one; any other line of a turn's can only be of one that has ended.
 pub fn between(line: &str) -> Between {
-    let Ok(Kind { kind, subtype, summary, skip_transcript, parent_tool_use_id, id, tool_name, .. }) =
+    let Ok(Kind { kind, subtype, summary, skip_transcript, parent_tool_use_id, id, tool_name, tasks, .. }) =
         serde_json::from_str(line)
     else {
         return Between::Skipped("a line that is not a message");
@@ -225,6 +228,7 @@ pub fn between(line: &str) -> Between {
             Some(summary) if skip_transcript != Some(true) => Between::Notified(summary),
             _ => Between::Nothing,
         },
+        ("system", Some("background_tasks_changed")) => Between::Background(works(tasks)),
         ("system", Some(subtype)) if NOTHING_OF_THE_SYSTEM.contains(&subtype) => Between::Nothing,
         ("system", _) => Between::Skipped("a system message of a subtype the daemon does not know"),
         ("adapter_error", _) => Between::Failed,
@@ -386,6 +390,22 @@ struct Kind {
     /// The tool a permission request is for.
     #[serde(default, deserialize_with = "lenient")]
     tool_name: Option<String>,
+    /// The tasks of Claude's own that run in the background, as their list says each time it changes.
+    #[serde(default, deserialize_with = "lenient")]
+    tasks: Option<Vec<Task>>,
+}
+
+/// A task of Claude's own that runs in the background.
+#[derive(Deserialize)]
+struct Task {
+    /// Whether it is no work of Claude's, but one that watches, say, which Claude Code does not count as working.
+    #[serde(default, deserialize_with = "lenient")]
+    ambient: Option<bool>,
+}
+
+/// Whether any of `tasks`, those Claude Code lists as running in the background, is work of Claude's.
+fn works(tasks: Option<Vec<Task>>) -> bool {
+    tasks.into_iter().flatten().any(|task| task.ambient != Some(true))
 }
 
 /// The tool Claude asks the user questions with, which Claude Code routes through the permission callback, and which
@@ -598,7 +618,7 @@ impl Translator {
             }
         };
         match message {
-            Message::System { subtype, session_id, claude_code_version, model, permission_mode }
+            Message::System { subtype, session_id, claude_code_version, model, permission_mode, .. }
                 if subtype == "init" =>
             {
                 if let Some(session) = session_id {
@@ -621,6 +641,9 @@ impl Translator {
                 if let Some(words) = Setting::new(mode_words(mode.clone())) {
                     steps.push(Step::Settings { said: Settings { model: None, mode: Some(words) }, mode: Some(mode) });
                 }
+            }
+            Message::System { subtype, tasks, .. } if subtype == "background_tasks_changed" => {
+                steps.push(Step::Background(works(tasks)));
             }
             Message::StreamEvent { event, parent_tool_use_id: None } => self.stream(event, &mut steps),
             Message::Assistant { message, parent_tool_use_id: None } => self.whole(message, &mut steps),
@@ -852,6 +875,8 @@ enum Message {
         /// The permission mode the turn runs in, which `init` gives, and `status` once it changes.
         #[serde(default, rename = "permissionMode", deserialize_with = "lenient")]
         permission_mode: Option<String>,
+        #[serde(default, deserialize_with = "lenient")]
+        tasks: Option<Vec<Task>>,
     },
     /// Claude Code's word, which it sends as the limits on a claude.ai plan change, of one of their windows.
     RateLimitEvent {

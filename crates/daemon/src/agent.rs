@@ -46,12 +46,6 @@ pub trait Agent: Send + 'static {
         Box::pin(std::future::pending())
     }
 
-    /// How the agent lists the models the user may choose for it, for an agent that takes the user's choice of what it
-    /// runs on, which each turn reads from [`Turn::selection`] as it starts. By default an agent takes none.
-    fn lister(&self) -> Option<Lister> {
-        None
-    }
-
     /// Whether the agent's provider tells of the user's usage limits on its account during turns, which the agent
     /// passes on with [`Turn::limits`]. By default it does not, and its threads say there is no source for them.
     fn hears_limits(&self) -> bool {
@@ -74,8 +68,8 @@ pub type WakeFuture<'a> = Pin<Box<dyn Future<Output = String> + Send + 'a>>;
 
 pub type EndedFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
 
-/// Lists the models an agent offers, asking its provider for the thread it is called for.
-pub type Lister = Arc<dyn Fn(ThreadId) -> ListFuture + Send + Sync>;
+/// Lists the models an agent offers, asking its provider, for no thread.
+pub type Lister = Arc<dyn Fn() -> ListFuture + Send + Sync>;
 
 pub type ListFuture = Pin<Box<dyn Future<Output = ModelList> + Send>>;
 
@@ -154,6 +148,8 @@ pub struct Turn {
     from_user: mpsc::UnboundedReceiver<FromUser>,
     /// The item that opened the turn.
     opening: ItemId,
+    /// What the message the turn answers was sent to run on, if it says.
+    chose: Option<Selection>,
     /// Whether the turn was set aside, as [`Self::woke_first`] says.
     set_aside: bool,
 }
@@ -216,23 +212,28 @@ impl Turn {
         account: Account,
         opening: &Opening,
     ) -> Option<(Self, oneshot::Receiver<()>)> {
+        let chose = match opening {
+            Opening::Message(message) => message.selection.clone(),
+            Opening::Woke(_) => None,
+        };
         let (opening, from_user, interrupted) = record.begin_turn(opening)?;
-        Some((Self { record, store, account, from_user, opening, set_aside: false }, interrupted))
+        Some((Self { record, store, account, from_user, opening, chose, set_aside: false }, interrupted))
     }
 
     /// The turn a daemon that stopped left running in the thread, if there is one.
     pub(crate) fn left_running(record: Arc<Record>, store: Store, account: Account) -> Option<Self> {
         let opening = record.running_turn()?;
-        Some(Self { record, store, account, from_user: mpsc::unbounded_channel().1, opening, set_aside: false })
+        let from_user = mpsc::unbounded_channel().1;
+        Some(Self { record, store, account, from_user, opening, chose: None, set_aside: false })
     }
 
     /// Records that the agent is about to give the message the turn answers to a program of its own, which it may do
     /// only once this returns: a daemon that stops before the agent takes the message up then never gives it again,
     /// and says that it does not know whether the agent took it. The error says why the message must not be given,
     /// as when the thread's file cannot be written. For a turn that answers no message, or one already taken up, it
-    /// records nothing.
+    /// records nothing. From then on the thread runs on what the message was sent to run on.
     pub fn handing_over(&mut self) -> Result<(), TurnFailed> {
-        self.record.hand_over().map_err(|reason| unsaved(&reason))
+        self.record.hand_over(self.chose.as_ref()).map_err(|reason| unsaved(&reason))
     }
 
     /// The agent has taken up the message the turn answers, as its program says: the turn opens in the conversation,
@@ -301,12 +302,13 @@ impl Turn {
         OpenItem(self.record.ask_questions(questions))
     }
 
-    /// The thread the turn is in.
-    /// What the user chose for the agent to run on, for an agent that takes such a choice, as it is now.
+    /// What the user chose for the agent to run on, for an agent that takes such a choice: what the message the turn
+    /// answers was sent to run on, or else what the thread runs on.
     pub fn selection(&self) -> Selection {
-        self.record.selection().unwrap_or_default()
+        self.chose.clone().or_else(|| self.record.selection()).unwrap_or_default()
     }
 
+    /// The thread the turn is in.
     pub fn thread(&self) -> ThreadId {
         self.record.id()
     }
@@ -427,7 +429,7 @@ pub(crate) mod tests {
         let sent = Instant::now();
         for batch in batches {
             for message in *batch {
-                thread.send((*message).to_owned(), SendId::new().unwrap()).unwrap();
+                thread.send((*message).to_owned(), SendId::new().unwrap(), None).unwrap();
             }
             for _ in *batch {
                 tokio::time::timeout(within, ended(&mut events)).await.ok()?;

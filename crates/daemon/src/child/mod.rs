@@ -289,23 +289,26 @@ impl Adapter {
         thread: ThreadId,
         groups: &Groups,
     ) -> io::Result<Self> {
-        Self::spawn_holding(command, named, thread, groups, ()).await
+        Self::spawn_holding(command, named, Some(thread), groups, ()).await
     }
 
-    /// Starts `command` as [`Self::spawn`] does, holding `held` until the adapter's group has ended and the adapter
-    /// has been reaped, or the daemon's runtime has ended, whichever comes first, so that what `held` stands for
-    /// lives exactly as long as the program.
+    /// Starts `command` as [`Self::spawn`] does, or for no thread, beside any number of others, holding `held` until
+    /// the adapter's group has ended and the adapter has been reaped, or the daemon's runtime has ended, whichever
+    /// comes first, so that what `held` stands for lives exactly as long as the program.
     pub(crate) async fn spawn_holding(
         command: &mut Command,
         named: &'static str,
-        thread: ThreadId,
+        thread: Option<ThreadId>,
         groups: &Groups,
         held: impl Send + 'static,
     ) -> io::Result<Self> {
         // Made first, so that no exit goes unnoticed.
         let exits = signal(SignalKind::child())?;
         let command = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut started = groups.start(thread, named, command).await?;
+        let mut started = match thread {
+            Some(thread) => groups.start(thread, named, command).await?,
+            None => groups.start_alone(named, command)?,
+        };
         let leader = started.pid();
         let (Some(input), Some(output), Some(stderr)) = started.pipes() else {
             unreachable!("all three were asked to be piped");
@@ -509,14 +512,15 @@ impl Adapter {
     }
 }
 
-/// Reads `stderr`, the stderr of the adapter of `thread`, named in the log as `named`, to its end, keeping the end
-/// of it in `tail`.
-async fn keep_the_end(mut stderr: ChildStderr, named: &str, thread: ThreadId, tail: Arc<Mutex<Tail>>) {
+/// Reads `stderr`, the stderr of the adapter of `thread`, if it is a thread's, named in the log as `named`, to its
+/// end, keeping the end of it in `tail`.
+async fn keep_the_end(mut stderr: ChildStderr, named: &str, thread: Option<ThreadId>, tail: Arc<Mutex<Tail>>) {
     let mut chunk = vec![0; 4096];
     let mut noted = false;
+    let whose = thread.map(|thread| format!(" for thread {}", thread.0)).unwrap_or_default();
     while let Ok(read @ 1..) = stderr.read(&mut chunk).await {
         if !noted {
-            eprintln!("nullcoded: {named} for thread {} wrote to its stderr, which is left out of the log", thread.0);
+            eprintln!("nullcoded: {named}{whose} wrote to its stderr, which is left out of the log");
             noted = true;
         }
         tail.lock().expect("the tail is only ever appended to").push(&chunk[..read]);

@@ -1,5 +1,5 @@
 use crate::account::Account;
-use crate::agent::{Agent, Constructor};
+use crate::agent::{Agent, Constructor, Lister};
 use crate::git::Git;
 use crate::head::Heads;
 use crate::machines::Machines;
@@ -25,6 +25,8 @@ const LIST_BACKLOG: usize = 1024;
 #[derive(Default)]
 pub struct Agents {
     constructors: BTreeMap<String, Constructor>,
+    /// How each agent that takes the user's choice of what it runs on lists the models it offers.
+    listers: BTreeMap<String, Lister>,
     /// The first registered, which starts a thread whose start names no agent.
     first: Option<String>,
     tools: Tools,
@@ -52,6 +54,19 @@ impl Agents {
         self.first.get_or_insert_with(|| name.clone());
         self.constructors.insert(name, Box::new(constructor));
         self
+    }
+
+    /// Registers `name` as [`Self::register`] does, as an agent that takes the user's choice of what it runs on,
+    /// which each turn reads from [`Turn::selection`](crate::Turn::selection), offering the models `lister` lists.
+    pub fn register_choosing(
+        mut self,
+        name: impl Into<String>,
+        constructor: impl Fn(&Path, Option<String>) -> Box<dyn Agent> + Send + Sync + 'static,
+        lister: Lister,
+    ) -> Self {
+        let name = name.into();
+        self.listers.insert(name.clone(), lister);
+        self.register(name, constructor)
     }
 
     /// The agents' names: the first registered, then the others by name.
@@ -83,7 +98,7 @@ pub(crate) struct Daemon {
     models: Arc<Mutex<HashMap<String, Vec<Model>>>>,
 }
 
-/// Why no models are listed for a thread whose agent takes no choice of what it runs on.
+/// Why no models are listed for an agent that takes no choice of what it runs on.
 const NOT_CHOSEN: &str = "Null Code cannot change the model or the permission mode of this agent yet.";
 
 /// The account each agent's threads run under, by the agent's name.
@@ -164,11 +179,15 @@ impl Served {
     fn taken_up(
         mut stored: StoredThread,
         agent: Box<dyn Agent>,
+        chooses: bool,
         store: &Store,
         list: &Listing,
         accounts: &Accounts,
         git: &Git,
     ) -> Self {
+        // A thread whose file holds no choice runs on the defaults, if its agent takes one.
+        let held = stored.thread.selection.take();
+        stored.thread.selection = chooses.then(|| held.unwrap_or_default());
         let (account, origin) = (accounts.of(&stored.thread.agent, agent.as_ref()), std::mem::take(&mut stored.origin));
         let thread = Arc::new(Thread::start(stored, store.clone(), agent, list.clone(), account));
         Self { head: Heads::follow(&thread, git.clone()), thread, origin, terminal: None }
@@ -202,7 +221,8 @@ impl Daemon {
             };
             let mut stored = store.resume(loaded);
             let agent = constructor(Path::new(&stored.thread.folder), stored.kept.take());
-            threads.insert(id, Served::taken_up(stored, agent, &store, &list, &accounts, &git));
+            let chooses = agents.listers.contains_key(&stored.thread.agent);
+            threads.insert(id, Served::taken_up(stored, agent, chooses, &store, &list, &accounts, &git));
         })?;
         Ok(Self {
             agents,
@@ -288,6 +308,7 @@ impl Daemon {
             let known: Vec<&str> = self.agents.constructors.keys().map(String::as_str).collect();
             return Err(format!("this daemon has no agent named \"{agent}\"; it has {}", known.join(", ")));
         };
+        let chooses = self.agents.listers.contains_key(agent);
         let folder = resolve_folder(folder)?;
         let made = match worktree {
             Some(NewWorktree { branch }) => {
@@ -320,7 +341,7 @@ impl Daemon {
         let id = stored.thread.id;
         let mut starting = self.starting();
         let mut threads = self.lock();
-        let served = Served::taken_up(stored, agent, &self.store, &self.list, &self.accounts, &self.git);
+        let served = Served::taken_up(stored, agent, chooses, &self.store, &self.list, &self.accounts, &self.git);
         served.head.read();
         let thread = served.thread.clone();
         threads.insert(id, served);
@@ -350,23 +371,23 @@ impl Daemon {
         Some(async move { git.diff(Path::new(&folder), started_at.as_deref()).await })
     }
 
-    /// The models the agent of the thread `id` offers, if there is such a thread: those its provider listed before, or
-    /// else those it lists now, which are held from then on.
-    pub(crate) fn models(&self, id: ThreadId) -> Option<impl Future<Output = ModelList> + Send + 'static> {
-        let (agent, lister) = self.lock().get(&id)?.thread.lister();
+    /// The models the agent named `agent` offers: those its provider listed before, or else those it lists now, which
+    /// are held from then on.
+    pub(crate) fn models(&self, agent: String) -> impl Future<Output = ModelList> + Send + 'static {
+        let lister = self.agents.listers.get(&agent).cloned();
         let held = self.models.lock().expect("the models are consistent").get(&agent).cloned();
         let models = Arc::clone(&self.models);
-        Some(async move {
+        async move {
             let Some(lister) = lister else { return ModelList::Unavailable { reason: NOT_CHOSEN.to_owned() } };
             if let Some(models) = held {
                 return ModelList::Listed { models };
             }
-            let listed = lister(id).await;
+            let listed = lister().await;
             if let ModelList::Listed { models: listed } = &listed {
                 models.lock().expect("the models are consistent").insert(agent, listed.clone());
             }
             listed
-        })
+        }
     }
 
     /// Opens the terminal of the thread `id` for a client whose room for it is `size`: the one that runs, or else one
@@ -480,6 +501,11 @@ impl Daemon {
     /// The names of the agents threads start on, the first being the one a start that names none is on.
     pub(crate) fn agents(&self) -> Vec<String> {
         self.agents.names()
+    }
+
+    /// The names of the agents that take the user's choice of what they run on.
+    pub(crate) fn choosing(&self) -> Vec<String> {
+        self.agents.listers.keys().cloned().collect()
     }
 
     /// The tools the daemon serves its agents' programs.
@@ -635,7 +661,7 @@ mod tests {
                     })
                     .collect();
                 listing.wait();
-                thread.send(format!("message {turn}"), SendId::new().unwrap()).unwrap();
+                thread.send(format!("message {turn}"), SendId::new().unwrap(), None).unwrap();
                 let ended = Instant::now() + Duration::from_secs(10);
                 while thread.hold_summary().unwrap().summary().state != ThreadState::Idle {
                     assert!(Instant::now() < ended, "turn {turn} did not end within ten seconds");
@@ -688,7 +714,7 @@ mod tests {
                     })
                     .collect();
                 listing.wait();
-                thread.send(title.clone(), SendId::new().unwrap()).unwrap();
+                thread.send(title.clone(), SendId::new().unwrap(), None).unwrap();
                 let ended = Instant::now() + Duration::from_secs(10);
                 while thread.hold_summary().unwrap().summary().state != ThreadState::Idle {
                     assert!(Instant::now() < ended, "round {round}: the turn did not end within ten seconds");
@@ -734,7 +760,8 @@ mod tests {
             drop(thread);
             directory.0.join("content").join(sha256.to_string())
         };
-        let waiting = ThreadEvent::MessageWaiting { item: ItemId(0), text: "First".to_owned(), send_id: None };
+        let waiting =
+            ThreadEvent::MessageWaiting { item: ItemId(0), text: "First".to_owned(), send_id: None, selection: None };
         let lines = [
             String::from_utf8(nullcode_protocol::encode(&waiting)).unwrap(),
             "{\"type\":\"handed_over\",\"message\":0}\n".to_owned(),

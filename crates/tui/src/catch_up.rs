@@ -92,7 +92,7 @@ mod tests {
 
     fn reply_started() -> Vec<ThreadEvent> {
         vec![
-            ThreadEvent::MessageWaiting { item: ItemId(2), text: "Next".to_owned(), send_id: None },
+            ThreadEvent::MessageWaiting { item: ItemId(2), text: "Next".to_owned(), send_id: None, selection: None },
             ThreadEvent::TurnStarted { message: ItemId(2) },
             ThreadEvent::ItemStarted { item: ItemId(3), kind: ItemKind::AssistantText, text: "Hello from".to_owned() },
         ]
@@ -108,7 +108,12 @@ mod tests {
         let elsewhere = Thread { started_by: Some(SendId::new().unwrap()), ..empty.clone() };
         let sent_meanwhile = changed(
             empty.clone(),
-            &[ThreadEvent::MessageWaiting { item: ItemId(0), text: "From elsewhere".to_owned(), send_id: None }],
+            &[ThreadEvent::MessageWaiting {
+                item: ItemId(0),
+                text: "From elsewhere".to_owned(),
+                send_id: None,
+                selection: None,
+            }],
         );
         let kept_before = Thread { started_by: None, ..empty.clone() };
 
@@ -132,6 +137,7 @@ mod tests {
                     item: ItemId(2),
                     text: "Same words".to_owned(),
                     send_id: Some(send_id),
+                    selection: None,
                 }],
             )
         };
@@ -158,7 +164,12 @@ mod tests {
                         ThreadEvent::AttachmentAdded { item: ItemId(3), attachment: attached },
                         ThreadEvent::ItemCompleted { item: ItemId(3) },
                         ThreadEvent::TurnCompleted,
-                        ThreadEvent::MessageWaiting { item: ItemId(4), text: "Another".to_owned(), send_id: None },
+                        ThreadEvent::MessageWaiting {
+                            item: ItemId(4),
+                            text: "Another".to_owned(),
+                            send_id: None,
+                            selection: None,
+                        },
                     ],
                 ),
             ),
@@ -232,7 +243,7 @@ mod tests {
             changed(
                 empty.clone(),
                 &[
-                    ThreadEvent::MessageWaiting { item: ItemId(0), text: "Hello".to_owned(), send_id },
+                    ThreadEvent::MessageWaiting { item: ItemId(0), text: "Hello".to_owned(), send_id, selection: None },
                     ThreadEvent::TurnStarted { message: ItemId(0) },
                     ThreadEvent::ItemStarted { item: ItemId(1), kind: ItemKind::AssistantText, text: "Hi".into() },
                     ThreadEvent::ItemCompleted { item: ItemId(1) },
@@ -283,7 +294,12 @@ mod tests {
             let mut thread = changed(
                 earlier(),
                 &[
-                    ThreadEvent::MessageWaiting { item: ItemId(2), text: "Next".to_owned(), send_id: None },
+                    ThreadEvent::MessageWaiting {
+                        item: ItemId(2),
+                        text: "Next".to_owned(),
+                        send_id: None,
+                        selection: None,
+                    },
                     ThreadEvent::TurnStarted { message: ItemId(2) },
                     ThreadEvent::Questioned { item: ItemId(3), questions: vec![question("One?"), question("Two?")] },
                 ],

@@ -3,7 +3,8 @@
 #![allow(dead_code, reason = "each test file uses its own part")]
 
 use nullcode_protocol::{
-    ClientMessage, DaemonMessage, Hello, SendId, Thread, ThreadEvent, ThreadId, ThreadSummary, decode, encode,
+    ClientMessage, DaemonMessage, Hello, Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadSummary, decode,
+    encode,
 };
 use nullcode_testing::TestFolder;
 use nullcoded::{Agents, Git, LocalSocket, Store, Terminals, serve};
@@ -227,8 +228,13 @@ impl Client {
 
     /// Sends `text` to `thread` and applies the events of its turn to `thread`.
     pub async fn exchange(&mut self, thread: &mut Thread, text: &str) {
-        self.send(ClientMessage::Send { thread: thread.id, text: text.to_owned(), send_id: SendId::new().unwrap() })
-            .await;
+        self.exchange_on(thread, text, None).await;
+    }
+
+    /// As [`Self::exchange`], with the message sent to run on `selection`.
+    pub async fn exchange_on(&mut self, thread: &mut Thread, text: &str, selection: Option<Selection>) {
+        let (text, send_id) = (text.to_owned(), SendId::new().unwrap());
+        self.send(ClientMessage::Send { thread: thread.id, text, send_id, selection }).await;
         for event in self.events_until_turn_completes(thread.id).await {
             thread.apply(&event);
         }

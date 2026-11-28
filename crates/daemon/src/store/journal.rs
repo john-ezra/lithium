@@ -429,7 +429,7 @@ pub(super) mod tests {
     fn exchange(first: u64, prompt: &str, pieces: &[&str]) -> Vec<ThreadEvent> {
         let (message, reply) = (ItemId(first), ItemId(first + 1));
         let mut events = vec![
-            ThreadEvent::MessageWaiting { item: message, text: prompt.to_owned(), send_id: None },
+            ThreadEvent::MessageWaiting { item: message, text: prompt.to_owned(), send_id: None, selection: None },
             ThreadEvent::TurnStarted { message },
             ThreadEvent::ItemStarted { item: reply, kind: ItemKind::AssistantText, text: String::new() },
         ];
@@ -494,7 +494,12 @@ pub(super) mod tests {
                 let directory = TestDirectory::new();
                 let store = Store::open(&directory.0).unwrap();
                 let (journal, _) = failing_journal(&directory, &store, 1, vec![Fault::Succeeds, fault]);
-                let waiting = ThreadEvent::MessageWaiting { item: ItemId(0), text: "One".to_owned(), send_id: None };
+                let waiting = ThreadEvent::MessageWaiting {
+                    item: ItemId(0),
+                    text: "One".to_owned(),
+                    send_id: None,
+                    selection: None,
+                };
                 journal.record(&waiting);
 
                 let handed = journal.hand_over(ItemId(0)).is_ok();
@@ -503,6 +508,7 @@ pub(super) mod tests {
                         item: ItemId(1),
                         text: "Two".to_owned(),
                         send_id: None,
+                        selection: None,
                     });
                 }
                 store.close();

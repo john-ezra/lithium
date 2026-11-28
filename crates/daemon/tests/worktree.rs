@@ -1046,7 +1046,12 @@ async fn a_slow_start_holds_up_nothing_else_its_client_follows() {
 
     let mut other = Client::join(&path.0).await;
     other
-        .send(ClientMessage::Send { thread: followed.id, text: "Hi".to_owned(), send_id: SendId::new().unwrap() })
+        .send(ClientMessage::Send {
+            thread: followed.id,
+            text: "Hi".to_owned(),
+            send_id: SendId::new().unwrap(),
+            selection: None,
+        })
         .await;
     // Were they to wait for the start, they would wait for ever, as the start is released only after them.
     client.events_until_turn_completes(followed.id).await;

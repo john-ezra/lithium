@@ -33,10 +33,10 @@
 //! keeps only while it runs, for every thread of that agent at once.
 //!
 //! A thread whose agent takes the user's choice of what it runs on holds that choice, its [`Selection`]: a model, a
-//! [`RuntimeMode`], and whether it plans first. A client holds a choice the user makes until the user next sends a
-//! message, and sends it before that message as a [`ClientMessage::Select`], so that the message's turn, and each
-//! after it, runs on it. A [`ClientMessage::Models`] asks which models the thread's agent offers, which the daemon asks
-//! the agent's provider once and then holds, and answers with a [`DaemonMessage::Models`].
+//! [`RuntimeMode`], and whether it plans first. Each message the user sends carries the choice in force as it was
+//! sent, which the message's turn runs on, and which the thread holds from the moment that message is handed to the
+//! agent. A [`ClientMessage::Models`] asks which models an agent offers, which the daemon asks the agent's provider
+//! once and then holds, and answers with a [`DaemonMessage::Models`].
 //!
 //! A client names each message and each start it sends by a [`SendId`] of its own making, so that what it sends is
 //! safe to send again when it cannot tell whether the daemon took it, as when its connection drops just after it was
@@ -170,7 +170,14 @@ pub enum ClientMessage {
     /// nothing, whatever its text: the thread shows the one it holds, as it would have had this been the first. One
     /// the daemon cannot keep in the thread's file is not taken, and the daemon says so with
     /// [`DaemonMessage::NotKept`].
-    Send { thread: ThreadId, text: String, send_id: SendId },
+    /// It carries `selection`, what its turn runs on, if the thread's agent takes such a choice.
+    Send {
+        thread: ThreadId,
+        text: String,
+        send_id: SendId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection: Option<Selection>,
+    },
     /// Interrupts the turn that the item `turn` opened, the message it answers or the agent's [`ItemKind::Wake`], if
     /// that turn is running when the daemon receives the interrupt: its agent is asked to stop, the permission
     /// requests still open end unanswered at once, as does any it asks after, and the turn ends as interrupted,
@@ -205,12 +212,9 @@ pub enum ClientMessage {
     /// shows a thread it follows again. The daemon answers only with a [`ThreadEvent::HeadChanged`], once Git has
     /// said, if Git says otherwise than before.
     Look { thread: ThreadId },
-    /// Makes `selection` what the thread's agent runs on from its next turn, if the agent takes such a choice, as
-    /// [`ThreadEvent::Selected`] tells. A turn that runs goes on as it began.
-    Select { thread: ThreadId, selection: Selection },
-    /// Asks which models the user may choose for the agent of `thread`. The daemon answers with a
-    /// [`DaemonMessage::Models`], once its provider has said, or at once if it said before.
-    Models { thread: ThreadId },
+    /// Asks which models the user may choose for the agent the daemon knows by the name `agent`. The daemon answers
+    /// with a [`DaemonMessage::Models`], once its provider has said, or at once if it said before.
+    Models { agent: String },
     /// Asks what differs in the repository of the folder of `thread` from the commit the folder was at when the
     /// thread started, or, for a thread with no record of that, from the commit it is at now. The daemon reads it
     /// from Git now, with a Git that can start no program, so that nothing of the user's or the repository's runs for
@@ -293,19 +297,22 @@ pub enum DaemonMessage {
         event: ThreadEvent,
     },
     /// Every thread the daemon has, in increasing order of id, which replaces the client's list, and the names of the
-    /// agents it can start threads on, the first being the one a [`ClientMessage::Start`] that names none starts on.
-    /// It answers a [`ClientMessage::List`], and may come again at any time.
+    /// agents it can start threads on, the first being the one a [`ClientMessage::Start`] that names none starts on,
+    /// and of those that take the user's choice of what they run on. It answers a [`ClientMessage::List`], and may come
+    /// again at any time.
     List {
         agents: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        choosing: Vec<String>,
         threads: Vec<ThreadSummary>,
     },
     /// A thread that started, or whose summary changed, which replaces any summary of it the client's list holds.
     Listed {
         thread: ThreadSummary,
     },
-    /// The models the user may choose for the agent of `thread`, as a [`ClientMessage::Models`] asked.
+    /// The models the user may choose for the agent named `agent`, as a [`ClientMessage::Models`] asked.
     Models {
-        thread: ThreadId,
+        agent: String,
         models: ModelList,
     },
     /// What differs in the repository of the folder of `thread`, as the [`ClientMessage::Diff`] numbered `request`
@@ -431,6 +438,9 @@ pub enum ThreadEvent {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         send_id: Option<SendId>,
+        /// What its turn runs on, if the thread's agent takes such a choice.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection: Option<Selection>,
     },
     /// The turn that answers the waiting message `message` starts, as its agent takes the message up, and the message
     /// joins the conversation.
@@ -510,7 +520,7 @@ pub enum ThreadEvent {
     LimitsChanged {
         limits: Limits,
     },
-    /// The user chose `selection` for the thread's agent to run on, which its turns run on from the next.
+    /// The thread's agent was handed a message to run on `selection`, which the thread runs on from then.
     Selected {
         selection: Selection,
     },
@@ -798,6 +808,9 @@ pub struct WaitingMessage {
     /// What its client named it by, as [`ThreadEvent::MessageWaiting`] gives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_id: Option<SendId>,
+    /// What its turn runs on, as [`ThreadEvent::MessageWaiting`] gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<Selection>,
 }
 
 /// One entry in a thread's conversation.
@@ -983,13 +996,14 @@ impl Thread {
     /// that starts for a message that is not waiting, which still runs.
     pub fn apply(&mut self, event: &ThreadEvent) {
         match event {
-            ThreadEvent::MessageWaiting { item, text, send_id } => {
-                self.waiting.push(WaitingMessage { id: *item, text: text.clone(), send_id: *send_id });
+            ThreadEvent::MessageWaiting { item, text, send_id, selection } => {
+                let (text, selection) = (text.clone(), selection.clone());
+                self.waiting.push(WaitingMessage { id: *item, text, send_id: *send_id, selection });
             }
             ThreadEvent::TurnStarted { message } => {
                 self.running_turn = Some(*message);
                 if let Some(position) = self.waiting.iter().position(|waiting| waiting.id == *message) {
-                    let WaitingMessage { id, text, send_id } = self.waiting.remove(position);
+                    let WaitingMessage { id, text, send_id, .. } = self.waiting.remove(position);
                     self.items.push(Item {
                         id,
                         kind: ItemKind::UserMessage,
@@ -1164,7 +1178,7 @@ mod tests {
     }
 
     fn waits(item: u64, text: &str) -> ThreadEvent {
-        ThreadEvent::MessageWaiting { item: ItemId(item), text: text.to_owned(), send_id: None }
+        ThreadEvent::MessageWaiting { item: ItemId(item), text: text.to_owned(), send_id: None, selection: None }
     }
 
     fn turn(message: u64) -> ThreadEvent {

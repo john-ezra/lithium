@@ -3,8 +3,8 @@ use crate::terminal::{Feed, Following};
 use crate::thread::{ListChange, Thread};
 use nullcode_protocol::machines::{MachinesHello, Opening};
 use nullcode_protocol::{
-    ClientMessage, DaemonMessage, DecodeError, Hello, ModelList, NewWorktree, SendId, TerminalEvent, ThreadEvent,
-    ThreadId, decode, encode,
+    ClientMessage, DaemonMessage, DecodeError, Hello, NewWorktree, SendId, TerminalEvent, ThreadEvent, ThreadId,
+    decode, encode,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -117,14 +117,15 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                             let (threads, changes) = daemon.list();
                             followed.spawn(follow_list(daemon.clone(), changes, outbox.clone()));
                             daemon.read_heads();
-                            DaemonMessage::List { agents: daemon.agents(), threads }
+                            DaemonMessage::List { agents: daemon.agents(), choosing: daemon.choosing(), threads }
                         };
                         writer.send(&answer).await?;
                         continue;
                     }
                     // A client may name a thread another has just deleted, which it has yet to be told of.
-                    ClientMessage::Send { thread: id, text, send_id } => {
-                        let Some(Err(reason)) = daemon.thread(id).map(|thread| thread.send(text, send_id)) else {
+                    ClientMessage::Send { thread: id, text, send_id, selection } => {
+                        let sent = daemon.thread(id).map(|thread| thread.send(text, send_id, selection));
+                        let Some(Err(reason)) = sent else {
                             continue;
                         };
                         writer.send(&DaemonMessage::NotKept { thread: id, send_id, reason }).await?;
@@ -209,21 +210,10 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
                         }
                         continue;
                     }
-                    ClientMessage::Select { thread: id, selection } => {
-                        if let Some(thread) = daemon.thread(id) {
-                            thread.select(selection);
-                        }
-                        continue;
-                    }
-                    ClientMessage::Models { thread: id } => {
-                        let Some(models) = daemon.models(id) else {
-                            let models = ModelList::Unavailable { reason: no_such_thread(id) };
-                            writer.send(&DaemonMessage::Models { thread: id, models }).await?;
-                            continue;
-                        };
-                        let outbox = outbox.clone();
+                    ClientMessage::Models { agent } => {
+                        let (models, outbox) = (daemon.models(agent.clone()), outbox.clone());
                         reading.spawn(async move {
-                            let _ = outbox.send(DaemonMessage::Models { thread: id, models: models.await }).await;
+                            let _ = outbox.send(DaemonMessage::Models { agent, models: models.await }).await;
                         });
                         continue;
                     }
@@ -576,7 +566,7 @@ async fn follow_list(
             Err(RecvError::Lagged(_)) => {
                 let threads;
                 (threads, changes) = daemon.list();
-                DaemonMessage::List { agents: daemon.agents(), threads }
+                DaemonMessage::List { agents: daemon.agents(), choosing: daemon.choosing(), threads }
             }
             Err(RecvError::Closed) => return None,
         };

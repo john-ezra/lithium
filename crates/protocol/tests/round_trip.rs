@@ -101,8 +101,13 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         })
         .collect(),
         waiting: vec![
-            WaitingMessage { id: ItemId(5), text: text.clone(), send_id: Some(send_id) },
-            WaitingMessage { id: ItemId(6), text: text.clone(), send_id: None },
+            WaitingMessage {
+                id: ItemId(5),
+                text: text.clone(),
+                send_id: Some(send_id),
+                selection: selections.last().cloned(),
+            },
+            WaitingMessage { id: ItemId(6), text: text.clone(), send_id: None, selection: None },
         ],
         running_turn: Some(ItemId(0)),
         head: Some(Head::Branch("feat/two-words".to_owned())),
@@ -126,7 +131,10 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             send_id,
         });
     }
-    round_trip(&ClientMessage::Send { thread, text: text.clone(), send_id });
+    round_trip(&ClientMessage::Send { thread, text: text.clone(), send_id, selection: None });
+    for selection in &selections {
+        round_trip(&ClientMessage::Send { thread, text: text.clone(), send_id, selection: Some(selection.clone()) });
+    }
     round_trip(&ClientMessage::Open { thread });
     round_trip(&ClientMessage::Interrupt { thread, turn: item });
     round_trip(&ClientMessage::Answer { thread, item, answer: Answer::Allow });
@@ -134,13 +142,10 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::Reply { thread, item, question: 1, reply: replies[0].clone() });
     round_trip(&ClientMessage::Look { thread });
     round_trip(&ClientMessage::Diff { thread, request: u64::MAX });
-    for selection in &selections {
-        round_trip(&ClientMessage::Select { thread, selection: selection.clone() });
-    }
-    round_trip(&ClientMessage::Models { thread });
+    round_trip(&ClientMessage::Models { agent: text.clone() });
     let models = vec![model, Model { id: text.clone(), name: text.clone(), description: String::new() }];
-    round_trip(&DaemonMessage::Models { thread, models: ModelList::Listed { models } });
-    round_trip(&DaemonMessage::Models { thread, models: ModelList::Unavailable { reason: text.clone() } });
+    round_trip(&DaemonMessage::Models { agent: text.clone(), models: ModelList::Listed { models } });
+    round_trip(&DaemonMessage::Models { agent: text.clone(), models: ModelList::Unavailable { reason: text.clone() } });
     let changes = every(Change::Added, |change| match change {
         Change::Added => Some(Change::Deleted),
         Change::Deleted => Some(Change::Modified),
@@ -214,8 +219,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let summaries = [ThreadState::Idle, ThreadState::Working, ThreadState::Asking, ThreadState::Failed]
         .map(|state| ThreadSummary { state, title: text.clone(), ..snapshot.summary() });
     let agents = vec!["claude".to_owned(), "test".to_owned()];
-    round_trip(&DaemonMessage::List { agents, threads: summaries.to_vec() });
-    round_trip(&DaemonMessage::List { agents: Vec::new(), threads: Vec::new() });
+    let choosing = vec!["claude".to_owned()];
+    round_trip(&DaemonMessage::List { agents, choosing, threads: summaries.to_vec() });
+    round_trip(&DaemonMessage::List { agents: Vec::new(), choosing: Vec::new(), threads: Vec::new() });
     round_trip(&DaemonMessage::Listed { thread: summaries[2].clone() });
     round_trip(&ClientMessage::Delete { thread, remove_worktree: false });
     round_trip(&ClientMessage::Delete { thread, remove_worktree: true });
@@ -236,8 +242,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&DaemonMessage::Snapshot { thread: Thread { selection: None, ..snapshot.clone() } });
     round_trip(&DaemonMessage::Snapshot { thread: snapshot });
     for event in [
-        ThreadEvent::MessageWaiting { item, text: text.clone(), send_id: Some(send_id) },
-        ThreadEvent::MessageWaiting { item, text: text.clone(), send_id: None },
+        ThreadEvent::MessageWaiting { item, text: text.clone(), send_id: Some(send_id), selection: None },
+        ThreadEvent::MessageWaiting { item, text: text.clone(), send_id: None, selection: Some(selections[0].clone()) },
         ThreadEvent::TurnStarted { message: item },
         ThreadEvent::Woke { item, text: text.clone() },
         ThreadEvent::ItemStarted { item, kind: ItemKind::AssistantText, text: text.clone() },
@@ -341,6 +347,7 @@ fn a_waiting_message_joins_the_conversation_when_its_turn_starts_after_the_items
         item: ItemId(item),
         text: text.to_owned(),
         send_id: None,
+        selection: None,
     };
     for event in [
         waiting(0, "First"),
@@ -362,7 +369,10 @@ fn a_waiting_message_joins_the_conversation_when_its_turn_starts_after_the_items
     let conversation = |thread: &Thread| -> Vec<(u64, ItemKind, String, ItemState)> {
         thread.items.iter().map(|item| (item.id.0, item.kind, item.text.clone(), item.state)).collect()
     };
-    assert_eq!(while_first_runs.waiting, [WaitingMessage { id: ItemId(1), text: "Second".to_owned(), send_id: None }]);
+    assert_eq!(
+        while_first_runs.waiting,
+        [WaitingMessage { id: ItemId(1), text: "Second".to_owned(), send_id: None, selection: None }]
+    );
     assert_eq!(while_first_runs.running_turn, Some(ItemId(0)));
     assert_eq!(
         conversation(&thread),
@@ -383,7 +393,7 @@ fn a_turn_the_agent_starts_by_itself_opens_with_its_reason_which_names_it() {
     let woke = ThreadEvent::Woke { item: ItemId(0), text: "A background task finished.".to_owned() };
     for event in [
         woke,
-        ThreadEvent::MessageWaiting { item: ItemId(1), text: "Second".to_owned(), send_id: None },
+        ThreadEvent::MessageWaiting { item: ItemId(1), text: "Second".to_owned(), send_id: None, selection: None },
         ThreadEvent::ItemStarted { item: ItemId(2), kind: ItemKind::AssistantText, text: "It passed.".to_owned() },
     ] {
         thread.apply(&event);
@@ -397,7 +407,10 @@ fn a_turn_the_agent_starts_by_itself_opens_with_its_reason_which_names_it() {
         thread.items.iter().map(|item| (item.id.0, item.kind, item.text.clone(), item.state)).collect()
     };
     assert_eq!(while_woken.running_turn, Some(ItemId(0)));
-    assert_eq!(while_woken.waiting, [WaitingMessage { id: ItemId(1), text: "Second".to_owned(), send_id: None }]);
+    assert_eq!(
+        while_woken.waiting,
+        [WaitingMessage { id: ItemId(1), text: "Second".to_owned(), send_id: None, selection: None }]
+    );
     assert_eq!(
         conversation(&thread),
         [
@@ -456,9 +469,19 @@ fn a_thread_holds_a_message_by_its_send_id_waiting_and_in_the_conversation() {
     let (first, second, never) = (SendId::new().unwrap(), SendId::new().unwrap(), SendId::new().unwrap());
     let mut thread = Thread::new(ThreadId(1), "Test agent", "/");
     for event in [
-        ThreadEvent::MessageWaiting { item: ItemId(0), text: "Same".to_owned(), send_id: Some(first) },
-        ThreadEvent::MessageWaiting { item: ItemId(1), text: "Same".to_owned(), send_id: Some(second) },
-        ThreadEvent::MessageWaiting { item: ItemId(2), text: "Kept before identifiers".to_owned(), send_id: None },
+        ThreadEvent::MessageWaiting { item: ItemId(0), text: "Same".to_owned(), send_id: Some(first), selection: None },
+        ThreadEvent::MessageWaiting {
+            item: ItemId(1),
+            text: "Same".to_owned(),
+            send_id: Some(second),
+            selection: None,
+        },
+        ThreadEvent::MessageWaiting {
+            item: ItemId(2),
+            text: "Kept before identifiers".to_owned(),
+            send_id: None,
+            selection: None,
+        },
     ] {
         thread.apply(&event);
     }

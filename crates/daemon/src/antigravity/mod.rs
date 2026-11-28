@@ -664,7 +664,7 @@ mod tests {
         let agent = deaf(vec![INITIALIZED.to_vec(), OPENED.to_vec()], &let_go);
         let Started { _directory, thread, mut events, .. } = started(Box::new(agent));
 
-        thread.send(LONGER_THAN_THE_PIPE.to_owned(), SendId::new().unwrap()).unwrap();
+        thread.send(LONGER_THAN_THE_PIPE.to_owned(), SendId::new().unwrap(), None).unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;
         thread.interrupt(nullcode_protocol::ItemId(0));
         let in_time = tokio::time::timeout(Duration::from_secs(1), ended(&mut events)).await;

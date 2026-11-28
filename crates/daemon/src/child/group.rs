@@ -205,6 +205,15 @@ impl Groups {
         }
     }
 
+    /// Starts `command` as [`Self::start`] does, but for no thread, at once, beside any number of others.
+    pub(crate) fn start_alone(&self, named: &'static str, command: &mut Command) -> io::Result<Started> {
+        let mut state = self.lock();
+        if state.stopping {
+            return Err(io::Error::other("the daemon is stopping"));
+        }
+        self.spawned(&mut state, command.process_group(0), None, named, Ends::Group)
+    }
+
     /// Starts `command`, named in the log as `named`, as the leader of a session of its own, and so of a process
     /// group of its own and with no controlling terminal, for no thread, beside any number of others. It fails once
     /// this is stopping.
