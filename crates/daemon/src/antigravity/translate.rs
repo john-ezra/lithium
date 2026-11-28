@@ -6,11 +6,11 @@
 //! version Null Code was built with would fail to read whole. So they are read here with types of this module's own,
 //! which read only what Null Code uses and pass over the rest, a part at a time.
 
-use nullcode_protocol::{ItemKind, Model, RuntimeMode, Selection, Setting, Settings};
+use nullcode_protocol::{Command, ItemKind, Model, RuntimeMode, Selection, Setting, Settings};
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 /// Names an item of the turn being translated.
@@ -376,6 +376,8 @@ pub(crate) struct Configurable {
     pub model_option: Option<String>,
     pub models: Vec<Model>,
     pub model: Option<String>,
+    /// The commands the session offers, as Antigravity last said, until they are taken.
+    pub commands: Option<Vec<Command>>,
 }
 
 impl Configurable {
@@ -419,6 +421,9 @@ impl Configurable {
         match serde_json::from_str::<Configured>(params.update.get()) {
             Ok(Configured::CurrentModeUpdate { current_mode_id }) => self.mode = Some(current_mode_id),
             Ok(Configured::ConfigOptionUpdate { config_options }) => self.hear_options(config_options),
+            Ok(Configured::AvailableCommandsUpdate { available_commands }) => {
+                self.commands = Some(offered(available_commands));
+            }
             Ok(Configured::Other) | Err(_) => {}
         }
     }
@@ -609,7 +614,24 @@ struct Choice {
     description: Option<String>,
 }
 
-/// The updates that say what a session runs on.
+/// The commands `available` lists, as T3 Code takes them: each named once, the first time, and none without a name.
+fn offered(available: Each<Offered>) -> Vec<Command> {
+    let mut named = HashSet::new();
+    let text = |text: Option<String>| text.map(|text| text.trim().to_owned()).filter(|text| !text.is_empty());
+    available
+        .0
+        .into_iter()
+        .filter_map(expected)
+        .filter(|command| !command.name.trim().is_empty() && named.insert(command.name.clone()))
+        .map(|command| Command {
+            name: command.name,
+            description: text(command.description),
+            hint: text(command.input.and_then(|input| input.hint)),
+        })
+        .collect()
+}
+
+/// The updates that say what a session runs on or offers.
 #[derive(Deserialize)]
 #[serde(tag = "sessionUpdate", rename_all = "snake_case")]
 enum Configured {
@@ -617,8 +639,26 @@ enum Configured {
     CurrentModeUpdate { current_mode_id: String },
     #[serde(rename_all = "camelCase")]
     ConfigOptionUpdate { config_options: Each<ConfigOption> },
+    #[serde(rename_all = "camelCase")]
+    AvailableCommandsUpdate { available_commands: Each<Offered> },
     #[serde(other)]
     Other,
+}
+
+/// A command the session offers, which runs where a prompt starts with `/` and its name.
+#[derive(Deserialize)]
+struct Offered {
+    name: String,
+    #[serde(default, deserialize_with = "lenient")]
+    description: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    input: Option<Hinted>,
+}
+
+#[derive(Deserialize)]
+struct Hinted {
+    #[serde(default, deserialize_with = "lenient")]
+    hint: Option<String>,
 }
 
 #[derive(Deserialize)]

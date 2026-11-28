@@ -166,7 +166,7 @@ async fn end_agents(
 /// Each provider is registered here and nowhere else.
 fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Antigravity) -> Agents {
     let listers = (claude.lister(), codex.lister(), antigravity.lister());
-    let commander = claude.commander();
+    let commanders = (claude.commander(), codex.commander(), antigravity.commander());
     let (claude, codex, antigravity) = (claude.clone(), codex.clone(), antigravity.clone());
     agents
         .register_choosing("claude", move |folder, session| Box::new(claude.agent(folder, session)), listers.0)
@@ -177,7 +177,9 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
             listers.2,
         )
         .register_choosing("test", |_, _| Box::new(TestAgent::default()), TestAgent::lister())
-        .listing_commands("claude", commander)
+        .listing_commands("claude", commanders.0)
+        .listing_commands("codex", commanders.1)
+        .listing_commands("antigravity", commanders.2)
 }
 
 #[cfg(test)]

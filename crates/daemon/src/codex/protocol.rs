@@ -192,6 +192,16 @@ pub enum ClientRequest {
     TurnSteer(TurnSteerParams),
     #[serde(rename = "turn/interrupt")]
     TurnInterrupt(TurnInterruptParams),
+    #[serde(rename = "thread/compact/start")]
+    ThreadCompactStart(ThreadParams),
+    #[serde(rename = "thread/goal/get")]
+    ThreadGoalGet(ThreadParams),
+    #[serde(rename = "thread/goal/set")]
+    ThreadGoalSet(ThreadGoalSetParams),
+    #[serde(rename = "thread/goal/clear")]
+    ThreadGoalClear(ThreadParams),
+    #[serde(rename = "skills/list")]
+    SkillsList(SkillsListParams),
 }
 
 /// The line that sends `request` as the request `id`.
@@ -395,6 +405,35 @@ pub struct TurnInterruptParams {
     pub turn_id: String,
 }
 
+/// Definitions `v2/ThreadCompactStartParams`, `v2/ThreadGoalGetParams`, and `v2/ThreadGoalClearParams`, each of which
+/// names only the conversation.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadParams {
+    pub thread_id: String,
+}
+
+/// Definition `v2/ThreadGoalSetParams`: what of the conversation's goal to change, leaving the rest as it is.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadGoalSetParams {
+    pub thread_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub objective: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<GoalStatus>,
+}
+
+/// Definition `v2/SkillsListParams`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillsListParams {
+    /// The folders whose skills are asked for.
+    pub cwds: Vec<String>,
+    /// Whether Codex is to read the skills from disk again rather than give what it read before.
+    pub force_reload: bool,
+}
+
 /// Definition `InitializeResponse`.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
@@ -422,6 +461,84 @@ pub struct ModelListResponse {
     /// Where the next page begins, if there is one.
     #[serde(default)]
     pub next_cursor: Option<String>,
+}
+
+/// Definition `v2/SkillsListResponse`: the skills of each folder asked for.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct SkillsListResponse {
+    pub data: Vec<SkillsListEntry>,
+}
+
+/// Definition `v2/SkillsListEntry`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct SkillsListEntry {
+    pub cwd: String,
+    pub skills: Vec<SkillMetadata>,
+}
+
+/// Definition `v2/SkillMetadata`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct SkillMetadata {
+    pub name: String,
+    pub description: String,
+    /// Whether the user has it turned on, as only then may a message name it.
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<SkillInterface>,
+}
+
+/// Definition `v2/SkillInterface`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct SkillInterface {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_description: Option<String>,
+}
+
+/// Definitions `v2/ThreadGoalGetResponse` and `v2/ThreadGoalSetResponse`: the conversation's goal, if it has one.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct GoalResponse {
+    #[serde(default)]
+    pub goal: Option<Goal>,
+}
+
+/// Definition `v2/ThreadGoalClearResponse`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct GoalClearResponse {
+    /// Whether there was a goal to clear.
+    pub cleared: bool,
+}
+
+/// Definition `v2/ThreadGoal`, as far as saying what it is and where it stands.
+#[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct Goal {
+    pub objective: String,
+    pub status: GoalStatus,
+}
+
+/// Definition `v2/ThreadGoalStatus`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GoalStatus {
+    /// Codex goes on with it, starting a turn of its own as each ends.
+    Active,
+    Paused,
+    Blocked,
+    UsageLimited,
+    BudgetLimited,
+    Complete,
+    #[serde(other)]
+    Other,
 }
 
 /// Definition `v2/Model`.
@@ -882,6 +999,8 @@ pub enum Telling {
     ServerRequestResolved,
     RateLimitsUpdated,
     ThreadSettingsUpdated,
+    GoalUpdated,
+    GoalCleared,
 }
 
 impl Telling {
@@ -899,6 +1018,8 @@ impl Telling {
             "serverRequest/resolved" => Self::ServerRequestResolved,
             "account/rateLimits/updated" => Self::RateLimitsUpdated,
             "thread/settings/updated" => Self::ThreadSettingsUpdated,
+            "thread/goal/updated" => Self::GoalUpdated,
+            "thread/goal/cleared" => Self::GoalCleared,
             _ => return None,
         })
     }
@@ -907,7 +1028,9 @@ impl Telling {
     pub fn place(self) -> Place {
         match self {
             Self::TurnStarted | Self::TurnCompleted => Place::Turn,
-            Self::ServerRequestResolved | Self::ThreadSettingsUpdated => Place::Conversation,
+            Self::ServerRequestResolved | Self::ThreadSettingsUpdated | Self::GoalUpdated | Self::GoalCleared => {
+                Place::Conversation
+            }
             Self::RateLimitsUpdated => Place::Account,
             _ => Place::TurnId,
         }
@@ -927,6 +1050,8 @@ impl Telling {
             Self::ServerRequestResolved => Notification::ServerRequestResolved(message.read()?),
             Self::RateLimitsUpdated => Notification::RateLimitsUpdated(message.read()?),
             Self::ThreadSettingsUpdated => Notification::ThreadSettingsUpdated(message.read()?),
+            Self::GoalUpdated => Notification::GoalUpdated(message.read()?),
+            Self::GoalCleared => Notification::GoalCleared,
         })
     }
 }
@@ -962,6 +1087,18 @@ pub enum Notification {
     /// What the conversation runs on changed, as a turn started on another model or mode changes it.
     #[cfg_attr(test, serde(rename = "thread/settings/updated"))]
     ThreadSettingsUpdated(SettingsNotification),
+    /// The conversation's goal was set or changed, by Null Code or by Codex.
+    #[cfg_attr(test, serde(rename = "thread/goal/updated"))]
+    GoalUpdated(GoalUpdatedNotification),
+    #[cfg_attr(test, serde(rename = "thread/goal/cleared"))]
+    GoalCleared,
+}
+
+/// Definition `v2/ThreadGoalUpdatedNotification`, but for whose it is.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct GoalUpdatedNotification {
+    pub goal: Goal,
 }
 
 /// Definition `v2/TurnCompletedNotification`.
@@ -1451,6 +1588,20 @@ mod tests {
                 input: vec![UserInput::Text { text: "And this".to_owned() }],
             }),
             ClientRequest::TurnInterrupt(TurnInterruptParams { thread_id: thread(), turn_id: "turn".to_owned() }),
+            ClientRequest::ThreadCompactStart(ThreadParams { thread_id: thread() }),
+            ClientRequest::ThreadGoalGet(ThreadParams { thread_id: thread() }),
+            ClientRequest::ThreadGoalClear(ThreadParams { thread_id: thread() }),
+            ClientRequest::ThreadGoalSet(ThreadGoalSetParams {
+                thread_id: thread(),
+                objective: Some("Ship it".to_owned()),
+                status: Some(GoalStatus::Paused),
+            }),
+            ClientRequest::ThreadGoalSet(ThreadGoalSetParams {
+                thread_id: thread(),
+                objective: None,
+                status: Some(GoalStatus::Active),
+            }),
+            ClientRequest::SkillsList(SkillsListParams { cwds: vec!["/work".to_owned()], force_reload: true }),
         ];
         let granular = Granular {
             mcp_elicitations: true,
@@ -1663,6 +1814,41 @@ mod tests {
             next_cursor: Some("page".to_owned()),
         };
         read.push(("v2/ModelListResponse", value(models), typed::<ModelListResponse>));
+        let skill = |name: &str, short: Option<&str>, interface: Option<&str>| SkillMetadata {
+            name: name.to_owned(),
+            description: "Reviews.".to_owned(),
+            enabled: true,
+            short_description: short.map(str::to_owned),
+            interface: Some(SkillInterface { short_description: interface.map(str::to_owned) }),
+        };
+        let skills = SkillsListResponse {
+            data: vec![SkillsListEntry {
+                cwd: "/work".to_owned(),
+                skills: vec![skill("review", Some("Review"), Some("Reviews")), skill("pdf", None, None)],
+            }],
+        };
+        read.push(("v2/SkillsListResponse", value(skills), typed::<SkillsListResponse>));
+        let statuses = [
+            GoalStatus::Active,
+            GoalStatus::Paused,
+            GoalStatus::Blocked,
+            GoalStatus::UsageLimited,
+            GoalStatus::BudgetLimited,
+            GoalStatus::Complete,
+        ];
+        let goals: Vec<Goal> =
+            statuses.into_iter().map(|status| Goal { objective: "Ship it".to_owned(), status }).collect();
+        for goal in &goals {
+            let response = || value(GoalResponse { goal: Some(goal.clone()) });
+            read.push(("v2/ThreadGoalGetResponse", response(), typed::<GoalResponse>));
+            read.push(("v2/ThreadGoalSetResponse", response(), typed::<GoalResponse>));
+        }
+        read.push(("v2/ThreadGoalGetResponse", json!({"goal": null}), typed::<GoalResponse>));
+        read.push((
+            "v2/ThreadGoalClearResponse",
+            value(GoalClearResponse { cleared: true }),
+            typed::<GoalClearResponse>,
+        ));
         let chatgpt = Account::Chatgpt { _email: Some("user@example.com".to_owned()), _plan_type: "plus".to_owned() };
         for account in [Account::ApiKey, chatgpt, Account::AmazonBedrock, Account::Gcp] {
             let answer = AccountResponse { account: Some(account), requires_openai_auth: true };
@@ -1851,6 +2037,9 @@ mod tests {
             },
         })));
         notifications.extend(settings_updated);
+        notifications
+            .extend(goals.into_iter().map(|goal| value(Notification::GoalUpdated(GoalUpdatedNotification { goal }))));
+        notifications.push(value(Notification::GoalCleared));
         read.extend(
             notifications
                 .into_iter()

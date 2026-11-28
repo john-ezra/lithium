@@ -4,8 +4,8 @@ use crate::account::Account;
 use crate::store::Store;
 use crate::thread::Record;
 use nullcode_protocol::{
-    Answer, Attachment, CommandList, ItemId, ItemKind, Limit, ModelList, Question, Reply, Selection, Settings, Takes,
-    ThreadEvent, ThreadId, WaitingMessage,
+    Answer, Attachment, Command, CommandList, ItemId, ItemKind, Limit, ModelList, Question, Reply, Selection, Settings,
+    Takes, ThreadEvent, ThreadId, WaitingMessage,
 };
 use std::any::Any;
 use std::future::Future;
@@ -77,6 +77,12 @@ pub type ListFuture = Pin<Box<dyn Future<Output = ModelList> + Send>>;
 pub type Commander = Arc<dyn Fn(&Path) -> CommandsFuture + Send + Sync>;
 
 pub type CommandsFuture = Pin<Box<dyn Future<Output = CommandList> + Send>>;
+
+/// The provider's `/compact`, in T3 Code's own words for it, which it offers first for each provider that compacts.
+pub(crate) fn compact() -> Command {
+    let description = "Summarize the conversation and reduce context usage".to_owned();
+    Command { name: "compact".to_owned(), description: Some(description), hint: None }
+}
 
 /// What opened a turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
