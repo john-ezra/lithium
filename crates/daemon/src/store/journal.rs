@@ -592,7 +592,10 @@ pub(super) mod tests {
         let file = Arc::new(Failing { file, faults, synced: synced.clone() });
         let (thread, kept) = (Thread::new(ThreadId(id), "test", "/"), None);
         let file = ThreadFile { path, file, file_id, length: whole, whole };
-        (store.resume(LoadedThread { thread, next_item: 0, kept, started_at: None, handed: None, file }), synced)
+        (
+            store.resume(LoadedThread { thread, next_item: 0, kept, origin: Origin::default(), handed: None, file }),
+            synced,
+        )
     }
 
     /// The changes of one exchange whose items start at `first`, the reply streamed in `pieces`.

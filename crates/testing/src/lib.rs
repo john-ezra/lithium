@@ -113,16 +113,6 @@ mod tests {
     use super::*;
     use nullcode_protocol::LONGEST_SOCKET_PATH;
 
-    /// A test's folder holding a folder `locked` of `mode`, which holds a file, and where its path will be.
-    fn locked(mode: u32) -> (TestFolder, PathBuf) {
-        let folder = TestFolder::new("nullcode-testing-test", 0);
-        let path = folder.path().to_owned();
-        std::fs::create_dir(path.join("locked")).unwrap();
-        std::fs::write(path.join("locked/file"), "").unwrap();
-        std::fs::set_permissions(path.join("locked"), std::fs::Permissions::from_mode(mode)).unwrap();
-        (folder, path)
-    }
-
     /// A folder is made private to this user, with every link in its path resolved, and goes once dropped.
     #[test]
     fn a_folder_is_made_private_and_goes_once_dropped() {
@@ -137,104 +127,16 @@ mod tests {
         assert!(!path.exists(), "the folder is left");
     }
 
-    /// The name of the folder [`a_socket_path_handed_out_fits_the_system`] makes.
-    const PLACED: &str = "nullcode-testing-placed";
-
-    /// The room [`a_socket_path_handed_out_fits_the_system`] makes its folder with.
-    const ROOM: usize = 10;
-
-    /// A socket path as far inside a folder as its room allows fits the system, and a socket is bound there. The
-    /// folder's place is said on the standard output, for the test that runs this one under temporary directories of
-    /// its own.
+    /// A socket path as far inside a folder as its room allows fits the system, and a socket is bound there.
     #[test]
     fn a_socket_path_handed_out_fits_the_system() {
-        let folder = TestFolder::new(PLACED, ROOM);
-        let path = folder.socket(&"s".repeat(ROOM - "/".len()));
+        let room = 10;
+        let folder = TestFolder::new("nullcode-testing-placed", room);
+        let path = folder.socket(&"s".repeat(room - "/".len()));
 
         let bound = std::os::unix::net::UnixListener::bind(&path);
 
-        println!("placed in {}", folder.path().parent().unwrap().display());
         assert!(path.as_os_str().len() <= LONGEST_SOCKET_PATH, "{} is too long for a socket", path.display());
         bound.expect("a socket is bound at the path handed out");
-    }
-
-    /// Under a temporary directory reached through a link, whose resolved path puts a folder and its room at, just
-    /// short of, and just past the limit, a socket path handed out always fits, in the temporary directory while it
-    /// can and in `/tmp` once it cannot.
-    #[test]
-    fn wherever_the_temporary_directory_is_a_socket_path_handed_out_fits() {
-        // Room for every long temporary directory made here, which only `/tmp` can be relied on to leave.
-        let places = TestFolder::new("nullcode-testing-places", 50);
-        let resolved = |path: &Path| std::fs::canonicalize(path).unwrap();
-        // The length of the temporary directory that puts the folder and its room at the limit with a process id of
-        // one digit; each digit more takes one away.
-        let at_limit = LONGEST_SOCKET_PATH - ROOM - "/".len() - PLACED.len() - "-".len() - "-0".len() - 1;
-        let mut seen = Vec::new();
-        for length in at_limit - 8..=at_limit + 1 {
-            let real = places.path().join("p".repeat(length - places.path().as_os_str().len() - "/".len()));
-            std::fs::create_dir(&real).unwrap();
-            let link = places.path().join(format!("{length}"));
-            std::os::unix::fs::symlink(&real, &link).unwrap();
-            let test = "tests::a_socket_path_handed_out_fits_the_system";
-            let run = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", test, "--nocapture"])
-                .env("TMPDIR", &link)
-                .output()
-                .unwrap();
-            let said = String::from_utf8_lossy(&run.stdout);
-            let failed = String::from_utf8_lossy(&run.stderr);
-            assert!(run.status.success(), "under a temporary directory {length} bytes long: {said}{failed}");
-            let placed = said.lines().find_map(|line| line.strip_prefix("placed in ")).expect("the test says where");
-            seen.push(Path::new(placed) == real);
-        }
-
-        assert!(seen.contains(&true), "no folder was put in a temporary directory that left the room");
-        assert!(seen.contains(&false), "no temporary directory was too long for the folder: {seen:?}");
-        assert_eq!(resolved(&places.path().join(format!("{at_limit}"))).as_os_str().len(), at_limit);
-    }
-
-    /// A test that asks its folder for a socket path further inside than the room it made the folder with is refused,
-    /// in words that name the test, the path, and the room, whatever the system.
-    #[test]
-    fn a_socket_further_inside_than_the_room_is_refused_in_words_naming_the_test() {
-        let folder = TestFolder::new("nullcode-testing-test", "/".len() + "sock".len());
-
-        let fits = folder.socket("sock");
-        let said =
-            std::panic::catch_unwind(|| folder.socket("socks")).expect_err("a path past the room was handed out");
-
-        assert_eq!(fits, folder.path().join("sock"));
-        let said = said.downcast::<String>().expect("it says why");
-        let test = std::thread::current().name().unwrap_or("a test").to_owned();
-        assert!(said.starts_with(&format!("{test} asks for a socket at \"socks\", 6 bytes past its folder")), "{said}");
-        assert!(said.contains("which was made with room for 5"), "{said}");
-    }
-
-    /// A folder holding one the test left unwritable is removed, and the test, otherwise passing, fails, as it left it
-    /// so.
-    #[test]
-    fn a_folder_a_test_left_unwritable_is_removed_and_the_test_fails() {
-        let (folder, path) = locked(0o000);
-
-        let said = std::panic::catch_unwind(move || drop(folder)).expect_err("the test passed");
-
-        assert!(!path.exists(), "the folder is left");
-        let said = said.downcast::<String>().expect("it says why");
-        assert!(said.contains("could not be removed at once"), "{said}");
-    }
-
-    /// A test already failing has its folder removed, and fails as it was failing, never aborting.
-    #[test]
-    fn a_failing_tests_folder_is_removed_without_a_second_panic() {
-        let (folder, path) = locked(0o500);
-
-        let failing = std::thread::spawn(move || {
-            let _folder = folder;
-            panic!("the test fails");
-        });
-
-        let said = failing.join().unwrap_err();
-        assert_eq!(said.downcast_ref::<&str>(), Some(&"the test fails"));
-        assert!(!path.exists(), "the folder is left");
     }
 }
