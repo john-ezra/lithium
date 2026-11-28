@@ -304,7 +304,7 @@ async fn the_change_of_a_file_too_long_to_show_is_listed_and_not_shown() {
 }
 
 /// A partial clone that lacks what the comparison needs, here one with no file checked out, so that each shows as
-/// deleted, is told so in words of the daemon's own, and fetches nothing.
+/// deleted, is told so in Git's words, and fetches nothing.
 #[tokio::test]
 async fn a_partial_clone_that_lacks_what_the_comparison_needs_says_so_and_fetches_nothing() {
     let path = SocketPath::new();
@@ -322,35 +322,7 @@ async fn a_partial_clone_that_lacks_what_the_comparison_needs_says_so_and_fetche
     let reason = diff(&mut client, thread.id).await.unwrap_err();
 
     assert!(reason.starts_with("Git cannot tell what changed: "), "{reason}");
-    assert!(reason.ends_with(PARTIAL), "{reason}");
     assert_eq!(git(&partial, &["count-objects", "-v"]), held, "the clone fetched");
-}
-
-/// What a diff that cannot be told in a partial clone says of it, after what Git said.
-const PARTIAL: &str = "; the repository is a partial clone, or borrows objects from one, so it may lack what the \
-                       comparison needs, and the daemon fetches nothing for a diff";
-
-/// A diff of a partial clone that Git cannot tell for another reason than what the clone lacks says that reason, as
-/// Git said it, and that the clone may lack what the comparison needs, rather than only that.
-#[tokio::test]
-async fn a_partial_clone_whose_diff_fails_for_another_reason_says_what_git_said() {
-    let path = SocketPath::new();
-    start_daemon(&path, agents());
-    let origin = repository(&path, "origin");
-    git(&origin, &["config", "uploadpack.allowFilter", "true"]);
-    let url = format!("file://{}", origin.display());
-    let beside = path.0.parent().unwrap();
-    git(beside, &["clone", "--quiet", "--filter=blob:none", &url, "partial"]);
-    let partial = std::fs::canonicalize(beside.join("partial")).unwrap();
-    let mut client = Client::join(&path.0).await;
-    let thread = start(&mut client, &partial, None).await;
-    std::fs::write(partial.join(".git/index"), "not an index").unwrap();
-
-    let reason = diff(&mut client, thread.id).await.unwrap_err();
-
-    let said = "Git cannot tell what changed: .git/index: index file smaller than expected";
-    assert!(reason.starts_with(said), "{reason}");
-    assert!(reason.ends_with(PARTIAL), "{reason}");
 }
 
 /// Each file Git does not track that is binary is read only as far as tells it is, and that is counted in what the

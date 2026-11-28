@@ -53,11 +53,6 @@ const UNTRACKED_LISTED: usize = 256 * 1024;
 /// `git` six times and reads files besides.
 pub(super) const DIFF_LIMIT: Duration = Duration::from_secs(10);
 
-/// What is said, after what Git said, of a diff Git could not tell in a repository that may lack what a partial clone
-/// has yet to fetch, which may or may not be why.
-const MAY_LACK: &str = "; the repository is a partial clone, or borrows objects from one, so it may lack what the \
-                        comparison needs, and the daemon fetches nothing for a diff";
-
 /// How much of a file Git looks at, as the daemon does for one Git does not track, to tell whether it is binary: by
 /// whether it holds a zero byte.
 const SNIFFED: usize = 8000;
@@ -252,24 +247,9 @@ impl<'a> Reader<'a> {
     async fn tracked(&self, commit: &str) -> Result<Written, String> {
         let tracked = self.read(&diff_args(commit), LONGEST).await?;
         if tracked.status.code() != Some(0) && !tracked.cut {
-            let said = said(&tracked);
-            // Git's words alone do not tell a missing object a clone was promised from one that is lost.
-            let partial = self.is_partial().await;
-            return Err(cannot(&said, "tell what changed") + if partial { MAY_LACK } else { "" });
+            return Err(cannot(&said(&tracked), "tell what changed"));
         }
         Ok(tracked)
-    }
-
-    /// Whether the repository may lack what a partial clone has yet to fetch, as [`promised`] tells.
-    async fn is_partial(&self) -> bool {
-        let printed = |written: Written| {
-            let printed = String::from_utf8_lossy(&written.stdout);
-            let value = printed.strip_suffix('\n').unwrap_or(&printed).to_owned();
-            (written.status.code() == Some(0) && !written.cut).then_some(value)
-        };
-        let own = self.read(&OWN_OBJECTS, PRINTED).await.ok().and_then(printed);
-        let counted = self.read(&COUNTED_OBJECTS, PRINTED).await.ok().and_then(printed);
-        promised(own.as_deref(), counted.as_deref())
     }
 
     /// The first [`MOST_UNTRACKED`] files Git does not track and does not ignore, the last the reader runs Git for.
@@ -302,25 +282,6 @@ fn cannot(stderr: &str, doing: &str) -> String {
 /// What a `git` said of its failures, as text.
 fn said(written: &Written) -> Cow<'_, str> {
     String::from_utf8_lossy(&written.stderr)
-}
-
-/// What `git` is given to print where the repository keeps its objects.
-const OWN_OBJECTS: [&str; 4] = ["rev-parse", "--path-format=absolute", "--git-path", "objects"];
-
-/// What `git` is given to print, among other counts, where the stores of objects a repository borrows from are.
-const COUNTED_OBJECTS: [&str; 4] = ["-c", "core.quotePath=false", "count-objects", "-v"];
-
-/// Whether a repository may lack what a partial clone has yet to fetch: whether its own store of objects, at `own`,
-/// as [`OWN_OBJECTS`] prints it, or a store it borrows from, as [`COUNTED_OBJECTS`] prints them in `counted`, holds
-/// objects a remote promised the rest of, as Git marks a partial clone's. A store whose name Git quotes, for a quote,
-/// a backslash, or a control character in it, is passed over.
-fn promised(own: Option<&str>, counted: Option<&str>) -> bool {
-    let borrowed = counted.into_iter().flat_map(str::lines).filter_map(|line| line.strip_prefix("alternate: "));
-    let mut stores = own.into_iter().chain(borrowed.filter(|store| !store.starts_with('"')));
-    stores.any(|store| {
-        std::fs::read_dir(Path::new(store).join("pack"))
-            .is_ok_and(|packs| packs.flatten().any(|pack| pack.file_name().as_encoded_bytes().ends_with(b".promisor")))
-    })
 }
 
 /// What `git` is given to tell what differs from `commit`, in the order [`tracked_files`] reads: each file's kind
