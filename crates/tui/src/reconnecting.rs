@@ -234,7 +234,7 @@ impl Interface {
         let mut link = runtime.block_on(Link::connect(&socket)).unwrap();
         let start = start(&runtime, &mut link);
         let app = TestApp::new(100, 60);
-        crate::show(&app, link, socket, start, None);
+        crate::show(&app, link, socket, start, None, None);
         drop(entered);
         Self { app, _runtime: runtime }
     }

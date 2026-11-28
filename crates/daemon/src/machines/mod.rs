@@ -1,29 +1,36 @@
-//! Pairing this machine with others, as the protocol crate's `machines` documentation describes: the codes this
-//! daemon makes, kept in memory alone, the listeners at which other machines pair with them, the pairing this daemon
-//! makes with another's code, and the two lists, kept in `machines` in the state directory, as [`files`] says.
+//! Pairing this machine with others, and linking to them, as the protocol crate's `machines` documentation
+//! describes: the codes this daemon makes, kept in memory alone, the listeners at which other machines pair with them
+//! and link to this one, the pairing this daemon makes with another's code, the two lists, kept in `machines` in the
+//! state directory, as [`files`] says, and the links, as [`link`] says.
 
 mod files;
+mod link;
 mod noise;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use link::{Channel, carry};
+
 use files::{Access, Allowed, Reach};
 use noise::{PrivateKey, PublicKey, pre_shared_key, read_frame, read_handshake, remote, write_handshake};
 use nullcode_protocol::machines::{
-    GRANTED, HANDSHAKE_FRAME, MachinesAnswer, MachinesRequest, PAIRING, PairingCode, REFUSED, Reached, Side, name_fault,
+    GRANTED, HANDSHAKE_FRAME, LINK, MachinesAnswer, MachinesRequest, PAIRING, PairingCode, REFUSED, Reached, Side,
+    name_fault,
 };
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 
 /// How long a code is good for once it is made.
 const CODE_LIFETIME: Duration = Duration::from_secs(5 * 60);
 
-/// How long a connection another machine opens has to finish its handshake.
+/// How long a connection another machine opens has to finish its handshake, whether it pairs or links.
 const HANDSHAKE_WITHIN: Duration = Duration::from_secs(5);
 
 /// How long this daemon gives a pairing it makes, from dialing to the answer.
@@ -44,6 +51,14 @@ pub(crate) struct Machines {
     writing: Mutex<()>,
     /// The addresses the daemon listens at now.
     listening: Mutex<Vec<SocketAddr>>,
+    /// The links the machines allowed hold to this one, by the key of the machine that holds each.
+    links: Mutex<Vec<(PublicKey, AbortHandle)>>,
+}
+
+/// What came of a client's request: an answer, or, for a link, the link made.
+pub(crate) enum Answered {
+    Said(MachinesAnswer),
+    Linked(Channel),
 }
 
 struct Code {
@@ -61,18 +76,22 @@ impl Machines {
             codes: Mutex::default(),
             writing: Mutex::default(),
             listening: Mutex::default(),
+            links: Mutex::default(),
         }
     }
 
     /// Carries out `request` from a local client.
-    pub(crate) async fn answer(&self, request: MachinesRequest) -> MachinesAnswer {
+    pub(crate) async fn answer(&self, request: MachinesRequest) -> Answered {
         let answer = match request {
             MachinesRequest::Allow { name } => self.allow(name),
             MachinesRequest::Pair { name, address, code } => self.pair(name, address, &code).await,
             MachinesRequest::List => self.list(),
             MachinesRequest::Forget { name, side } => self.forget(&name, side),
+            MachinesRequest::Link { name } => {
+                return self.link(&name).await.map_or_else(Answered::Said, Answered::Linked);
+            }
         };
-        answer.unwrap_or_else(|reason| MachinesAnswer::Refused { reason })
+        Answered::Said(answer.unwrap_or_else(|reason| MachinesAnswer::Refused { reason }))
     }
 
     fn allow(&self, name: String) -> Result<MachinesAnswer, String> {
@@ -140,9 +159,9 @@ impl Machines {
             }
             Side::Allowed => {
                 let mut allowed = files::read_allowed(&self.directory).map_err(said)?;
-                let before = allowed.len();
+                let forgotten = allowed.iter().find(|allowed| allowed.name == name).map(|allowed| allowed.key);
                 allowed.retain(|allowed| allowed.name != name);
-                (allowed.len() < before).then(|| files::write_allowed(&self.directory, allowed))
+                forgotten.map(|key| files::write_allowed(&self.directory, allowed).map(|()| self.end_links(key)))
             }
         };
         match forgot {
@@ -163,8 +182,9 @@ impl Machines {
     }
 
     /// Listens for other machines at `address` for as long as the future runs, trying again while the address cannot
-    /// be listened at, and answers each connection.
-    pub(crate) async fn listen(self: Arc<Self>, address: SocketAddr) {
+    /// be listened at, and answers each connection, handing `serve` the connection each link carries, to serve as a
+    /// client's.
+    pub(crate) async fn listen(self: Arc<Self>, address: SocketAddr, serve: mpsc::UnboundedSender<DuplexStream>) {
         let mut said = false;
         let listener = loop {
             match TcpListener::bind(address).await {
@@ -185,9 +205,15 @@ impl Machines {
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
-                    let machines = self.clone();
-                    // A connection that has not finished its handshake in time is dropped, which closes it.
-                    tokio::spawn(async move { tokio::time::timeout(HANDSHAKE_WITHIN, machines.hear(stream)).await });
+                    let (machines, serve) = (self.clone(), serve.clone());
+                    tokio::spawn(async move {
+                        // A connection that has not finished its handshake in time is dropped, which closes it.
+                        if let Ok(Ok(Some((channel, caller)))) =
+                            tokio::time::timeout(HANDSHAKE_WITHIN, machines.hear(stream)).await
+                        {
+                            machines.serve_link(channel, caller, &serve);
+                        }
+                    });
                 }
                 Err(error) => {
                     eprintln!("nullcoded: accepting another machine's connection failed: {error}");
@@ -198,12 +224,19 @@ impl Machines {
         }
     }
 
+    /// Hears a machine that pairs or links with this one: the link, and the key of the machine that holds it, once
+    /// its handshake ends.
+    async fn hear(&self, mut stream: TcpStream) -> io::Result<Option<(Channel, PublicKey)>> {
+        match stream.read_u8().await? {
+            PAIRING => self.paired(stream).await.map(|()| None),
+            LINK => self.linked(stream).await,
+            _ => Ok(None),
+        }
+    }
+
     /// Hears a machine that pairs with one of the codes made here, and grants it if it proves one. One that proves
     /// none is sent nothing.
-    async fn hear(&self, mut stream: TcpStream) -> io::Result<()> {
-        if stream.read_u8().await? != PAIRING {
-            return Ok(());
-        }
+    async fn paired(&self, mut stream: TcpStream) -> io::Result<()> {
         let first = read_frame(&mut stream, HANDSHAKE_FRAME).await?;
         let Some((psk, mut handshake)) = self.opened(&first)? else { return Ok(()) };
         write_handshake(&mut stream, &mut handshake).await?;

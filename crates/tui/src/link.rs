@@ -1,4 +1,5 @@
-//! The interface's link to its daemon: a connection, and once the app runs, a new connection each time one drops.
+//! The interface's link to its daemon: a connection, and once the app runs, a new connection each time one drops. A
+//! link may be to another machine's daemon, which the interface's own daemon links it to, over the same connection.
 
 use nullcode_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest};
 use nullcode_protocol::{
@@ -30,6 +31,8 @@ pub struct Link {
     /// How many lines the daemon has sent, its hello included.
     received: u64,
     writer: OwnedWriteHalf,
+    /// The machine whose daemon the connection is linked to, by the name this one knows it by, if it is linked.
+    on: Option<String>,
 }
 
 /// The link to the daemon is down, for `reason`, in words for the user: its connection ended, or the latest try to
@@ -92,19 +95,65 @@ impl Link {
         Ok(Self::connect_as(path, LocalUser::current(), HELLO_WITHIN).await?)
     }
 
+    /// Connects through the daemon listening at `path`, if this user's own account runs it, to the daemon of the
+    /// machine it knows as `on`. The error says, for the user, why there is no connection.
+    pub async fn connect_on(path: &Path, on: &str) -> io::Result<Self> {
+        Ok(Self::reach(path, Some(on), LocalUser::current(), HELLO_WITHIN).await?)
+    }
+
     /// Connects to the daemon at `path` as [`Self::connect`] does, to speak the machines protocol in its place.
     pub async fn connect_for_machines(path: &Path) -> io::Result<Self> {
+        Ok(Self::for_machines(path, LocalUser::current(), HELLO_WITHIN).await?)
+    }
+
+    async fn for_machines(path: &Path, user: LocalUser, hello_within: Duration) -> Result<Self, Failed> {
         let opening = encode(&MachinesHello::current());
-        let mut link = Self::meet(path, LocalUser::current(), HELLO_WITHIN, &opening).await?;
-        let line = next_line(&mut link.lines).await?;
+        let mut link = Self::meet(path, user, hello_within, &opening).await?;
+        let line = next_line(&mut link.lines).await.map_err(Failed::Unanswered)?;
         link.received += 1;
-        let hello: MachinesHello = decode(&line).map_err(|error| unreadable(link.received, error))?;
+        let hello: MachinesHello = decode(&line).map_err(|error| Failed::Refused(unreadable(link.received, error)))?;
         if !hello.is_compatible() {
-            return Err(io::Error::other(format!(
+            return Err(Failed::Refused(io::Error::other(format!(
                 "the daemon speaks machines protocol {}, and this nullcode speaks {MACHINES_VERSION}",
                 hello.machines
-            )));
+            ))));
         }
+        Ok(link)
+    }
+
+    /// Connects to the daemon at `path`, run by `user`, or through it to the daemon of the machine it knows as `on`,
+    /// and exchanges hellos, each daemon given `hello_within` to say its own.
+    async fn reach(path: &Path, on: Option<&str>, user: LocalUser, hello_within: Duration) -> Result<Self, Failed> {
+        let Some(on) = on else { return Self::connect_as(path, user, hello_within).await };
+        let mut link = Self::for_machines(path, user, hello_within).await?;
+        match link.ask(&MachinesRequest::Link { name: on.to_owned() }).await.map_err(Failed::Unanswered)? {
+            MachinesAnswer::Done => {}
+            MachinesAnswer::Unreachable { reason } => return Err(Failed::Unanswered(io::Error::other(reason))),
+            MachinesAnswer::Refused { reason } => return Err(Failed::Refused(io::Error::other(reason))),
+            _ => return Err(Failed::Refused(io::Error::other("the daemon answered with what was not asked"))),
+        }
+        let exchange = async {
+            link.writer.write_all(&encode(&Hello::current())).await?;
+            next_line(&mut link.lines).await
+        };
+        let line = tokio::time::timeout(hello_within, exchange)
+            .await
+            .map_err(|_| {
+                Failed::Unanswered(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("the daemon on {on} did not say hello within {} seconds", hello_within.as_secs_f32()),
+                ))
+            })?
+            .map_err(Failed::Unanswered)?;
+        link.received += 1;
+        let hello: Hello = decode(&line).map_err(|error| Failed::Refused(unreadable(link.received, error)))?;
+        if !hello.is_compatible() {
+            return Err(Failed::Refused(io::Error::other(format!(
+                "the daemon on {on} speaks protocol {}, and this nullcode speaks {PROTOCOL_VERSION}",
+                hello.protocol
+            ))));
+        }
+        link.on = Some(on.to_owned());
         Ok(link)
     }
 
@@ -190,7 +239,7 @@ impl Link {
                 hello.protocol
             ))));
         }
-        Ok(Self { lines: reader.lines(), received: 1, writer })
+        Ok(Self { lines: reader.lines(), received: 1, writer, on: None })
     }
 
     /// Follows the daemon's thread `thread`, and returns it as it stands. The error says, for the user, why there is
@@ -209,9 +258,9 @@ impl Link {
     /// Starts carrying messages on the current Tokio runtime, until the app ends: each later message from the daemon
     /// reaches `proxy` as a [`DaemonMessage`], and each message handed to the returned outbox goes to the daemon, in
     /// order. When the connection ends the app is told it is [`Disconnected`], and the link tries at once to bring
-    /// it back from the daemon at `path`, and then again after each wait, the waits growing to [`LONGEST_WAIT`],
+    /// it back from the daemon at `path`, or through it from the same machine's, and then again after each wait, the waits growing to [`LONGEST_WAIT`],
     /// telling the app why each try failed, until one is [`Reconnected`]. A daemon that answers as no daemon this
-    /// interface may use is not tried again. A connection that stayed up as long as the longest wait starts the waits
+    /// interface may use, or a machine that does not allow this one, is not tried again. A connection that stayed up as long as the longest wait starts the waits
     /// over, so that a daemon that keeps dropping it is tried no more often than the longest wait allows. No timer
     /// runs while the link is up.
     pub fn carry(self, path: PathBuf, proxy: AppProxy) -> Outbox {
@@ -228,7 +277,7 @@ impl Link {
         mut queue: mpsc::UnboundedReceiver<ClientMessage>,
         proxy: &AppProxy,
     ) -> Option<(String, Vec<ClientMessage>)> {
-        let Self { mut lines, received, mut writer } = self;
+        let Self { mut lines, received, mut writer, .. } = self;
         // Outside what the select below drops, so that the message being written when the connection ends is known.
         let mut writing: Option<ClientMessage> = None;
         let transmit = async {
@@ -294,6 +343,7 @@ async fn keep(
     proxy: AppProxy,
 ) {
     let mut waits = Waits::new();
+    let on = link.on.clone();
     loop {
         let up = Instant::now();
         let Some((mut reason, mut unsent)) = link.serve(queue, &proxy).await else { return };
@@ -303,7 +353,7 @@ async fn keep(
                 return;
             }
             tokio::time::sleep(waits.take()).await;
-            match Link::connect_as(&path, LocalUser::current(), HELLO_WITHIN).await {
+            match Link::reach(&path, on.as_deref(), LocalUser::current(), HELLO_WITHIN).await {
                 Ok(link) => break link,
                 Err(Failed::Unanswered(error)) => reason = error.to_string(),
                 Err(Failed::Refused(error)) => {

@@ -39,8 +39,8 @@ pub enum Start {
     New { agent: Option<String>, folder: String },
 }
 
-/// Fills `app` with the screen, showing `start`, and folders in `home`, the home directory, from a `~`, telling how old
-/// what it shows is by `now`, which says the time in seconds since the Unix epoch. The screen then follows the
+/// Fills `app` with the screen, showing `start`, and folders in `home`, the home directory, from a `~`, naming in its
+/// bars the `machine` the daemon runs on, if it is another than this one, telling how old what it shows is by `now`, which says the time in seconds since the Unix epoch. The screen then follows the
 /// [`DaemonMessage`]s, the [`Disconnected`], and the [`Reconnected`] the app receives, and hands to `send` each message
 /// the user submits, each interrupt, each answer to a request, and each thread the user opens, starts, or deletes. It
 /// follows the threads that come to it by [`DaemonMessage::Opened`], and the list that comes by
@@ -50,6 +50,7 @@ pub fn build(
     app: &App,
     start: Start,
     home: Option<String>,
+    machine: Option<String>,
     now: impl Fn() -> u64 + 'static,
     send: impl FnMut(ClientMessage) -> bool + 'static,
 ) {
@@ -95,7 +96,7 @@ pub fn build(
         .child(&others)
         .child(&choice.view)
         .child(&message_box);
-    let list = List::new(app, home.clone());
+    let list = List::new(app, home.clone(), machine.clone());
     let changes = Changes::new(app);
     let terminal = TerminalPage::new(app);
     app.root().add(&page).add(&list.view).add(&changes.view).add(&terminal.view);
@@ -126,6 +127,7 @@ pub fn build(
         changes,
         terminal,
         home,
+        machine,
         disconnected: None,
         theme,
         bar,
@@ -574,6 +576,8 @@ struct Screen {
     terminal: TerminalPage,
     /// The home directory, which folders show from as `~`.
     home: Option<String>,
+    /// The other machine the daemon runs on, by the name this one knows it by, if it runs on one.
+    machine: Option<String>,
     /// Why the link to the daemon is down, while it is.
     disconnected: Option<Disconnected>,
     theme: Theme,
@@ -813,6 +817,10 @@ impl Screen {
             Some(disconnected) => down_word(disconnected).to_owned(),
             None if terminal => format!("{state} · terminal open"),
             None => state.to_owned(),
+        };
+        let status = match &self.machine {
+            Some(machine) => format!("on {} · {status}", one_line(app, machine)),
+            None => status,
         };
         // The bar's margins.
         let status = cut_end(app, &status, width.saturating_sub(2));

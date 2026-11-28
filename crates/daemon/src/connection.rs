@@ -1,7 +1,8 @@
 use crate::daemon::{Daemon, Opened, no_such_thread};
+use crate::machines::{Answered, carry};
 use crate::terminal::{Feed, Following};
 use crate::thread::{ListChange, Thread};
-use nullcode_protocol::machines::{MachinesHello, Opening};
+use nullcode_protocol::machines::{MachinesAnswer, MachinesHello, Opening};
 use nullcode_protocol::{
     ClientMessage, DaemonMessage, DecodeError, Hello, NewWorktree, SendId, TerminalEvent, ThreadEvent, ThreadId,
     decode, encode,
@@ -21,16 +22,27 @@ use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 const MESSAGES_IN_FLIGHT: usize = 16;
 
 /// Serves one client over `stream`, whatever carries it, until the client leaves, abruptly or not: as `daemon`'s threads, or
-/// as its tools if its first line opens the tools protocol. A client whose hello names another version gets the daemon's hello and nothing more.
+/// as its tools if its first line opens the tools protocol, or as its machines if its first line opens that. A client
+/// whose hello names another version gets the daemon's hello and nothing more.
 pub async fn serve(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> io::Result<()> {
-    match exchange(stream, daemon).await {
+    served(stream, daemon, false).await
+}
+
+/// Serves a client that came over a link from another machine as [`serve`] does, but for the machines protocol, which
+/// it is not served.
+pub async fn serve_linked(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> io::Result<()> {
+    served(stream, daemon, true).await
+}
+
+async fn served(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, linked: bool) -> io::Result<()> {
+    match exchange(stream, daemon, linked).await {
         Err(error) if matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) => Ok(()),
         result => result,
     }
 }
 
 /// Serves a client as [`serve`] does.
-async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> io::Result<()> {
+async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, linked: bool) -> io::Result<()> {
     let (reader, writer) = tokio::io::split(stream);
     let mut lines = Lines::new(reader);
     let mut writer = Writer { half: writer };
@@ -42,6 +54,8 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
     match decode::<Opening>(&line).map_err(|error| unreadable(1, error))? {
         Opening::Threads(hello) if hello.is_compatible() => {}
         Opening::Threads(_) => return Ok(()),
+        // A link is made only for a client of this machine's own.
+        Opening::Machines(_) if linked => return Ok(()),
         Opening::Machines(hello) => return machines(lines, writer, hello, daemon).await,
         Opening::Tools(hello) => return crate::tools::serve(hello, lines, writer, daemon).await,
     }
@@ -408,7 +422,13 @@ async fn machines(
     }
     while let Some(line) = lines.next_line().await? {
         let request = decode(&line).map_err(|error| unreadable(lines.number, error))?;
-        writer.send(&daemon.machines.answer(request).await).await?;
+        match daemon.machines.answer(request).await {
+            Answered::Said(answer) => writer.send(&answer).await?,
+            Answered::Linked(channel) => {
+                writer.send(&MachinesAnswer::Done).await?;
+                return carry(channel, lines.reader, writer.half).await;
+            }
+        }
     }
     Ok(())
 }

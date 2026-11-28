@@ -1,0 +1,171 @@
+//! Links, as the protocol crate's `machines` documentation describes them: the link this daemon makes for a client of
+//! its own to a machine it reaches, the links the machines it allows make to it, and the carrying of a connection's
+//! bytes over either. Nothing that passes over a link is kept or logged.
+
+use super::noise::{self, PublicKey, read_frame, read_handshake, remote, write_handshake};
+use super::{Machines, files, lock, said};
+use nullcode_protocol::machines::{HANDSHAKE_FRAME, LINK, LINK_PAYLOAD, MachinesAnswer, QUIET_FOR, SILENT_FOR};
+use std::io;
+use std::sync::Mutex;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+
+/// How long this daemon gives each address of a machine it links to, from dialing to the end of the handshake.
+const LINKED_WITHIN: Duration = Duration::from_secs(10);
+
+/// How many bytes of a link's connection may wait between the link and the daemon serving it.
+const BETWEEN: usize = 64 * 1024;
+
+/// A link whose handshake has ended.
+pub(crate) struct Channel {
+    stream: TcpStream,
+    transport: snow::TransportState,
+}
+
+/// Why an address gave no link: it did not answer, so the next may, or it refused this machine.
+enum Failed {
+    Unanswered(String),
+    Refused(String),
+}
+
+impl Machines {
+    /// A link to the machine `name`, which this one reaches, at the first of its addresses that answers, or the answer
+    /// that says why there is none.
+    pub(super) async fn link(&self, name: &str) -> Result<Channel, MachinesAnswer> {
+        let refused = |reason| MachinesAnswer::Refused { reason };
+        let reaches = files::read_reaches(&self.directory).map_err(|error| refused(said(error)))?;
+        let Some(reach) = reaches.into_iter().find(|reach| reach.name == name) else {
+            return Err(refused(format!(
+                "this machine reaches no machine named {name}: pair with it first, with nullcode pair"
+            )));
+        };
+        let own = self.key().map_err(refused)?;
+        let mut unanswered = Vec::new();
+        for address in reach.addresses {
+            let dialed = async {
+                let mut stream = TcpStream::connect(address)
+                    .await
+                    .map_err(|error| Failed::Unanswered(format!("{name} cannot be reached at {address}: {error}")))?;
+                let failed = |error: io::Error| Failed::Unanswered(format!("linking with {name} failed: {error}"));
+                let mut handshake = noise::link_handshake(&own, Some(&reach.key)).map_err(failed)?;
+                stream.write_all(&[LINK]).await.map_err(failed)?;
+                write_handshake(&mut stream, &mut handshake).await.map_err(failed)?;
+                let second = read_frame(&mut stream, HANDSHAKE_FRAME).await.map_err(|error| match error.kind() {
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => Failed::Refused(format!(
+                        "{name} does not allow this machine, or another machine answers at {address}: pair again, \
+                         with nullcode pair"
+                    )),
+                    _ => failed(error),
+                })?;
+                read_handshake(&mut handshake, &second).map_err(failed)?;
+                let transport = handshake.into_transport_mode().map_err(|error| failed(noise::failed(error)))?;
+                Ok(Channel { stream, transport })
+            };
+            match tokio::time::timeout(LINKED_WITHIN, dialed).await {
+                Ok(Ok(channel)) => return Ok(channel),
+                Ok(Err(Failed::Refused(reason))) => return Err(refused(reason)),
+                Ok(Err(Failed::Unanswered(reason))) => unanswered.push(reason),
+                Err(_) => unanswered.push(format!("{name} did not answer at {address} within ten seconds")),
+            }
+        }
+        Err(MachinesAnswer::Unreachable { reason: unanswered.join("; ") })
+    }
+
+    /// Answers the link another machine opens with `stream`, whose first byte has been read: the link once its
+    /// handshake proves a key this machine allows, with that key, or none, having sent nothing.
+    pub(super) async fn linked(&self, mut stream: TcpStream) -> io::Result<Option<(Channel, PublicKey)>> {
+        let Some(own) = files::read_key(&self.directory)? else { return Ok(None) };
+        let mut handshake = noise::link_handshake(&own, None)?;
+        let first = read_frame(&mut stream, HANDSHAKE_FRAME).await?;
+        if read_handshake(&mut handshake, &first).is_err() {
+            return Ok(None);
+        }
+        let caller = remote(&handshake)?;
+        if !files::read_allowed(&self.directory)?.iter().any(|allowed| allowed.key == caller) {
+            return Ok(None);
+        }
+        write_handshake(&mut stream, &mut handshake).await?;
+        let transport = handshake.into_transport_mode().map_err(noise::failed)?;
+        Ok(Some((Channel { stream, transport }, caller)))
+    }
+
+    /// Hands `serve` the connection the link `channel` from the machine whose key is `caller` carries, and carries it
+    /// until either end closes or that machine is forgotten.
+    pub(super) fn serve_link(&self, channel: Channel, caller: PublicKey, serve: &mpsc::UnboundedSender<DuplexStream>) {
+        let (here, served) = tokio::io::duplex(BETWEEN);
+        if serve.send(served).is_err() {
+            return;
+        }
+        let (reader, writer) = tokio::io::split(here);
+        let carrying = tokio::spawn(async move {
+            match carry(channel, reader, writer).await {
+                Err(error) if !matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) => {
+                    eprintln!("nullcoded: a link from another machine failed: {error}");
+                }
+                _ => {}
+            }
+        });
+        let mut links = lock(&self.links);
+        links.retain(|(_, link)| !link.is_finished());
+        links.push((caller, carrying.abort_handle()));
+    }
+
+    /// Ends every link the machine whose key is `key` holds to this one.
+    pub(super) fn end_links(&self, key: PublicKey) {
+        lock(&self.links).retain(|(caller, link)| {
+            let kept = *caller != key;
+            if !kept {
+                link.abort();
+            }
+            kept
+        });
+    }
+}
+
+/// Carries a connection over `channel`: what `reader` gives, sealed, to the other machine, and what the other machine
+/// sends, opened, to `writer`, until both ways have ended, or either fails or the other machine falls silent.
+pub(crate) async fn carry(
+    channel: Channel,
+    mut reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
+) -> io::Result<()> {
+    let Channel { stream, transport } = channel;
+    // Each way takes it only to seal or open a message, never across a wait.
+    let transport = Mutex::new(transport);
+    let (mut from, mut to) = stream.into_split();
+    let sending = async {
+        let mut plain = vec![0; LINK_PAYLOAD];
+        loop {
+            let length = match tokio::time::timeout(QUIET_FOR, reader.read(&mut plain)).await {
+                Ok(Ok(0)) => {
+                    // The other end may be gone already, and the link with it.
+                    let _ = to.shutdown().await;
+                    return Ok(());
+                }
+                Ok(read) => read?,
+                // A message of no bytes says the link is still there.
+                Err(_) => 0,
+            };
+            let sealed = noise::seal(&mut lock(&transport), &plain[..length])?;
+            noise::write_frame(&mut to, &sealed).await?;
+        }
+    };
+    let receiving = async {
+        loop {
+            let frame = match tokio::time::timeout(SILENT_FOR, read_frame(&mut from, usize::from(u16::MAX))).await {
+                Ok(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                    let _ = writer.shutdown().await;
+                    return Ok::<_, io::Error>(());
+                }
+                Ok(frame) => frame?,
+                Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "the other machine fell silent")),
+            };
+            let plain = noise::open(&mut lock(&transport), &frame)?;
+            writer.write_all(&plain).await?;
+            writer.flush().await?;
+        }
+    };
+    tokio::try_join!(sending, receiving).map(|_| ())
+}

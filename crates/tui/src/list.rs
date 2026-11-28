@@ -68,6 +68,8 @@ pub struct List {
     /// The first of the list's rows shown.
     top: usize,
     home: Option<String>,
+    /// The other machine the daemon runs on, if it runs on one.
+    machine: Option<String>,
     theme: Theme,
 }
 
@@ -170,8 +172,9 @@ pub fn branch_shown(app: &App, head: Option<&Head>, worktree: bool) -> String {
 }
 
 impl List {
-    /// An empty list, hidden, which shows folders in `home`, the home directory, from a `~`.
-    pub fn new(app: &App, home: Option<String>) -> Self {
+    /// An empty list, hidden, which shows folders in `home`, the home directory, from a `~`, and names the `machine` the
+    /// daemon runs on, if it is another than this one.
+    pub fn new(app: &App, home: Option<String>, machine: Option<String>) -> Self {
         let theme = app.theme();
         // Each line of the list is one row, cut to fit rather than wrapped, so that it takes the one row counted for
         // it, and the thread chosen is always one drawn.
@@ -206,6 +209,7 @@ impl List {
             cursor: None,
             top: 0,
             home,
+            machine,
             theme,
         }
     }
@@ -555,7 +559,11 @@ impl List {
             (None, 0) => String::new(),
             (None, asking) => format!("{asking} asking"),
         };
-        let title = cut_end(app, "Threads", inside);
+        let title = match &self.machine {
+            Some(machine) => format!("Threads on {}", one_line(app, machine)),
+            None => "Threads".to_owned(),
+        };
+        let title = cut_end(app, &title, inside);
         // The status shows whole, a column clear of the title, or not at all.
         let fits = columns(app, &title) + 1 + columns(app, &status) <= inside;
         self.status.set_text(if fits { status } else { String::new() });

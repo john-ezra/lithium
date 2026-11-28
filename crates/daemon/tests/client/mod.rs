@@ -2,6 +2,7 @@
 
 #![allow(dead_code, reason = "each test file uses its own part")]
 
+use nullcode_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest};
 use nullcode_protocol::{
     ClientMessage, DaemonMessage, Hello, SendId, Thread, ThreadEvent, ThreadId, ThreadSummary, decode, encode,
 };
@@ -171,6 +172,28 @@ impl Client {
     /// Connects and exchanges hellos.
     pub async fn join(path: &Path) -> Self {
         let mut client = Self::connect(path).await;
+        client.write(&encode(&Hello::current())).await;
+        assert_eq!(decode::<Hello>(&client.line().await.unwrap()).unwrap(), Hello::current());
+        client
+    }
+
+    /// Connects to the daemon at `path` and asks it to link the connection to the daemon of the machine it knows as
+    /// `machine`, returning its answer.
+    pub async fn link(path: &Path, machine: &str) -> (Self, MachinesAnswer) {
+        let mut client = Self::connect(path).await;
+        let link = MachinesRequest::Link { name: machine.to_owned() };
+        client.write(&[encode(&MachinesHello::current()), encode(&link)].concat()).await;
+        decode::<Hello>(&client.line().await.unwrap()).unwrap();
+        assert_eq!(decode::<MachinesHello>(&client.line().await.unwrap()).unwrap(), MachinesHello::current());
+        let answer = decode(&client.line().await.unwrap()).unwrap();
+        (client, answer)
+    }
+
+    /// Links to the daemon of `machine` through the daemon at `path`, as [`Self::link`] does, and exchanges hellos
+    /// with that daemon.
+    pub async fn join_on(path: &Path, machine: &str) -> Self {
+        let (mut client, answer) = Self::link(path, machine).await;
+        assert_eq!(answer, MachinesAnswer::Done);
         client.write(&encode(&Hello::current())).await;
         assert_eq!(decode::<Hello>(&client.line().await.unwrap()).unwrap(), Hello::current());
         client

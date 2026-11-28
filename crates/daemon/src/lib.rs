@@ -47,13 +47,14 @@ use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Serves every thread in `store` whose agent is among `agents`, and every thread clients start on them, to each
 /// client that connects to `socket`, until the future is dropped, which closes the socket. It learns where each
 /// thread's folder stands, and makes worktrees, with `git`, and opens a thread's terminal with `terminals`. Other
-/// machines pair with it at each address in `listen`, at which it listens for as long, a port of 0 being one the
-/// system picks. The error is the failure to list the stored threads. Must be polled inside a multi-threaded Tokio
-/// runtime.
+/// machines pair with it, and link to it, at each address in `listen`, at which it listens for as long, a port of 0
+/// being one the system picks, and each link a machine it allows makes is served as a client is. The error is the
+/// failure to list the stored threads. Must be polled inside a multi-threaded Tokio runtime.
 pub async fn serve(
     socket: LocalSocket,
     store: Store,
@@ -65,24 +66,37 @@ pub async fn serve(
     let daemon = Arc::new(Daemon::open(store, agents, git, terminals)?);
     // Dropped with the future, which stops the listening.
     let mut listening = tokio::task::JoinSet::new();
+    // Held here, so that waiting for a link never ends for want of a listener.
+    let (linked, mut links) = tokio::sync::mpsc::unbounded_channel();
     for address in listen {
-        listening.spawn(daemon.machines.clone().listen(address));
+        listening.spawn(daemon.machines.clone().listen(address, linked.clone()));
     }
     loop {
-        match socket.accept().await {
-            Ok(stream) => {
-                let daemon = daemon.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = connection::serve(stream, &daemon).await {
-                        eprintln!("nullcoded: a client connection failed: {error}");
-                    }
-                });
-            }
-            Err(error) => {
-                eprintln!("nullcoded: accepting a client failed: {error}");
-                // Such failures, like running out of file descriptors, last a while; do not spin on them.
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
+        tokio::select! {
+            accepted = socket.accept() => match accepted {
+                Ok(stream) => client(stream, &daemon, false),
+                Err(error) => {
+                    eprintln!("nullcoded: accepting a client failed: {error}");
+                    // Such failures, like running out of file descriptors, last a while; do not spin on them.
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            },
+            Some(stream) = links.recv() => client(stream, &daemon, true),
         }
     }
+}
+
+/// Serves the client at the other end of `stream`, which came over a link if `linked`, on a task of its own.
+fn client(stream: impl AsyncRead + AsyncWrite + Send + 'static, daemon: &Arc<Daemon>, linked: bool) {
+    let daemon = daemon.clone();
+    tokio::spawn(async move {
+        let served = if linked {
+            connection::serve_linked(stream, &daemon).await
+        } else {
+            connection::serve(stream, &daemon).await
+        };
+        if let Err(error) = served {
+            eprintln!("nullcoded: a client connection failed: {error}");
+        }
+    });
 }
