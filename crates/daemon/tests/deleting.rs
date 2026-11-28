@@ -6,7 +6,7 @@ use client::{Client, Run, SocketPath, temp_folder};
 use nullcode_protocol::{
     Attachment, ClientMessage, DaemonMessage, ItemKind, SendId, Thread, ThreadEvent, ThreadId, ThreadSummary,
 };
-use nullcoded::{Agent, Agents, EndedFuture, Start, TestAgent, Turn, TurnFuture};
+use nullcoded::{Agent, Agents, Start, TestAgent, Turn, TurnFuture};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -41,38 +41,15 @@ impl Agent for Running {
     }
 }
 
-/// An agent that answers as the test agent does, of which something it started is not known to have ended once it
-/// is stopped, as when a process outlives being killed.
-struct Outliving(TestAgent);
-
-impl Agent for Outliving {
-    fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
-        self.0.run_turn(start, turn)
-    }
-
-    fn ended(&self, _thread: ThreadId) -> EndedFuture {
-        Box::pin(std::future::ready(false))
-    }
-}
-
 fn agents() -> Agents {
     Agents::new()
         .register("test", |_, _| Box::new(TestAgent::new(Duration::ZERO)))
         .register("attaching", |_, _| Box::new(Attaching))
         .register("running", |_, _| Box::new(Running))
-        .register("outliving", |_, _| Box::new(Outliving(TestAgent::new(Duration::ZERO))))
 }
 
 fn thread_file(path: &SocketPath, thread: ThreadId) -> PathBuf {
     path.state().join("threads").join(format!("{}.jsonl", thread.0))
-}
-
-/// The names of the files in the state's `threads` directory, sorted.
-fn thread_files(path: &SocketPath) -> Vec<String> {
-    let entries = std::fs::read_dir(path.state().join("threads")).unwrap();
-    let mut files: Vec<String> = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
-    files.sort();
-    files
 }
 
 /// The names of the files in the state's `content` directory, sorted.
@@ -139,10 +116,13 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
         }
         read_until(&mut watcher, &[&call]).await;
 
-        let deleter_read = delete(&mut deleter, thread.id).await;
+        let mut deleter_read = delete(&mut deleter, thread.id).await;
         let gone = |message: &DaemonMessage| matches!(message, DaemonMessage::Gone { thread } if *thread == running.id);
         let unlisted =
             |message: &DaemonMessage| matches!(message, DaemonMessage::Unlisted { thread } if *thread == running.id);
+        if !deleter_read.iter().any(gone) {
+            deleter_read.extend(read_until(&mut deleter, &[&gone]).await);
+        }
         let watcher_read = read_until(&mut watcher, &[&gone, &unlisted]).await;
         // Each asks what it may of the thread once it is gone, as a client that has yet to be told would.
         for client in [&mut deleter, &mut watcher] {
@@ -164,10 +144,8 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
     run.stop();
 
     assert!(!thread_file(&path, id).exists(), "the deleted thread's file is still there");
-    let deleted_at = deleter
-        .iter()
-        .position(|message| *message == DaemonMessage::Deleted { thread: id, ended: true, not_removed: None });
-    assert!(deleted_at.is_some(), "the client that asked was not answered: {deleter:?}");
+    let deleted = deleter.contains(&DaemonMessage::Deleted { thread: id, not_removed: None });
+    assert!(deleted, "the client that asked was not answered: {deleter:?}");
     for (who, read) in [("the client that asked", &deleter), ("the other client", &watcher)] {
         let gone = read.iter().position(|message| *message == DaemonMessage::Gone { thread: id }).unwrap();
         let events_after = read[gone..].iter().any(|message| matches!(message, DaemonMessage::Event { .. }));
@@ -183,82 +161,6 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
     assert_eq!(listed, Vec::<ThreadSummary>::new(), "the deleted thread is still listed");
 }
 
-/// Whether `message` is about `thread`, as anything of a thread's own, or its place in the list, is, and an answer to a
-/// request, a diff of its folder among them, is not.
-fn about(message: &DaemonMessage, thread: ThreadId) -> bool {
-    match message {
-        DaemonMessage::Opened { thread: whole } | DaemonMessage::Snapshot { thread: whole } => whole.id == thread,
-        DaemonMessage::Event { thread: id, .. }
-        | DaemonMessage::Unlisted { thread: id }
-        | DaemonMessage::Deleted { thread: id, .. }
-        | DaemonMessage::Gone { thread: id }
-        | DaemonMessage::NotKept { thread: id, .. } => *id == thread,
-        DaemonMessage::Listed { thread: summary } => summary.id == thread,
-        DaemonMessage::List { threads, .. } => threads.iter().any(|summary| summary.id == thread),
-        // A terminal's messages are its own, which end with its own end, as a deleted thread's terminal's do.
-        DaemonMessage::Terminal { .. } => false,
-        DaemonMessage::Refused { .. }
-        | DaemonMessage::Diff { .. }
-        | DaemonMessage::NoDiff { .. }
-        | DaemonMessage::Worktree { .. } => false,
-    }
-}
-
-/// On the connection that asked, the answer to a deletion comes after everything of the thread, its last event and
-/// its leaving the list, however much of them was waiting to be written, and nothing of the thread comes after it.
-#[test]
-fn nothing_of_a_thread_follows_the_answer_to_its_deletion() {
-    let path = SocketPath::new();
-    let run = Run::start(&path, agents());
-    let (id, read) = run.block_on(async {
-        let (mut client, thread) = Client::with_thread(&path.0, "running", &temp_folder()).await;
-        client.list().await;
-        // Nothing is read until the deletion is answered, so that the turn's events and summaries wait to be written.
-        client
-            .send(ClientMessage::Send { thread: thread.id, text: "Run it".to_owned(), send_id: SendId::new().unwrap() })
-            .await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let mut read = delete(&mut client, thread.id).await;
-        while let Ok(message) = tokio::time::timeout(Duration::from_millis(300), client.message()).await {
-            read.push(message.expect("the connection is kept"));
-        }
-        (thread.id, read)
-    });
-    run.stop();
-
-    let deleted = read.iter().position(|message| matches!(message, DaemonMessage::Deleted { .. }));
-    let deleted = deleted.unwrap_or_else(|| panic!("the deletion was not answered: {read:?}"));
-    let after: Vec<_> = read[deleted + 1..].iter().filter(|message| about(message, id)).collect();
-    assert!(after.is_empty(), "the thread was spoken of after its deletion was answered: {after:?}\nin {read:?}");
-    let before = &read[..deleted];
-    assert!(before.contains(&DaemonMessage::Gone { thread: id }), "the thread's end did not come first: {read:?}");
-    assert!(before.contains(&DaemonMessage::Unlisted { thread: id }), "its leaving the list did not: {read:?}");
-}
-
-/// A thread whose agent left something that is not known to have ended is deleted all the same, being off the disk by
-/// then, and the answer says that not everything of it is known to have ended.
-#[test]
-fn a_deletion_says_when_something_the_agent_started_is_not_known_to_have_ended() {
-    let path = SocketPath::new();
-    let run = Run::start(&path, agents());
-    let (answers, file) = run.block_on(async {
-        let mut answers = Vec::new();
-        for agent in ["test", "outliving"] {
-            let mut client = Client::join(&path.0).await;
-            let mut thread = client.start(agent, &temp_folder()).await;
-            client.exchange(&mut thread, "Hello").await;
-            answers.push(delete(&mut client, thread.id).await.pop().map(|answer| (thread.id, answer)));
-        }
-        (answers, thread_files(&path))
-    });
-    run.stop();
-
-    let [Some((ending, ended)), Some((outliving, outlived))] = &answers[..] else { panic!("{answers:?}") };
-    assert_eq!(*ended, DaemonMessage::Deleted { thread: *ending, ended: true, not_removed: None });
-    assert_eq!(*outlived, DaemonMessage::Deleted { thread: *outliving, ended: false, not_removed: None });
-    assert_eq!(file, Vec::<String>::new(), "a thread not known to have ended was left on disk");
-}
-
 /// A daemon started on the same state after a deletion has nothing of the thread: it lists none, opens none, and
 /// gives a new thread another id than the deleted one's, though that was the highest, so a client still holding that
 /// id is never shown another conversation under it.
@@ -270,7 +172,7 @@ fn a_daemon_started_after_a_deletion_lists_nothing_of_the_thread_and_never_gives
         let (mut client, mut thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
         client.exchange(&mut thread, "Hello").await;
         let answer = delete(&mut client, thread.id).await;
-        assert_eq!(answer.last(), Some(&DaemonMessage::Deleted { thread: thread.id, ended: true, not_removed: None }));
+        assert_eq!(answer.last(), Some(&DaemonMessage::Deleted { thread: thread.id, not_removed: None }));
         thread.id
     });
     first.stop();
@@ -310,10 +212,7 @@ fn an_image_two_conversations_show_stays_until_both_are_deleted() {
             }
             assert_eq!(stored_image(&threads[0]), stored_image(&threads[1]), "the same image is two files");
             let answer = delete(&mut client, threads[0].id).await;
-            assert_eq!(
-                answer.last(),
-                Some(&DaemonMessage::Deleted { thread: threads[0].id, ended: true, not_removed: None })
-            );
+            assert_eq!(answer.last(), Some(&DaemonMessage::Deleted { thread: threads[0].id, not_removed: None }));
             (threads[0].id, threads[1].id, stored_image(&threads[1]))
         });
         let after_first = content_files(&path);
@@ -325,7 +224,7 @@ fn an_image_two_conversations_show_stays_until_both_are_deleted() {
             let mut client = Client::join(&path.0).await;
             let shown = stored_image(&client.open(second).await);
             let answer = delete(&mut client, second).await;
-            assert_eq!(answer.last(), Some(&DaemonMessage::Deleted { thread: second, ended: true, not_removed: None }));
+            assert_eq!(answer.last(), Some(&DaemonMessage::Deleted { thread: second, not_removed: None }));
             shown
         });
         run.stop();

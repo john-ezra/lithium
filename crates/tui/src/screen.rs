@@ -208,10 +208,10 @@ pub fn build(
                     screen.list.remove(*thread);
                     screen.list_changed(app);
                 }
-                DaemonMessage::Deleted { thread, ended, not_removed } => {
+                DaemonMessage::Deleted { thread, not_removed } => {
                     match screen.opening.pop_front() {
                         Some(Opening::Delete(asked)) if asked == *thread => {
-                            screen.list.deleted(app, asked, *ended, not_removed.as_deref());
+                            screen.list.deleted(app, asked, not_removed.as_deref());
                         }
                         Some(Opening::Delete(asked)) => screen.list.not_deleted(asked),
                         _ => {}
@@ -4343,7 +4343,7 @@ mod tests {
         app.press("down");
         app.press("enter");
         app.proxy().send(DaemonMessage::Unlisted { thread: ThreadId(4) }).unwrap();
-        app.proxy().send(DaemonMessage::Deleted { thread: ThreadId(4), ended: true, not_removed: None }).unwrap();
+        app.proxy().send(DaemonMessage::Deleted { thread: ThreadId(4), not_removed: None }).unwrap();
         app.proxy().send(DaemonMessage::Refused { reason: "this daemon has no thread 2".to_owned() }).unwrap();
         let refused = settled(&app);
 

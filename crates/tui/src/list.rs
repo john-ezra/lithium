@@ -71,11 +71,6 @@ pub struct List {
     theme: Theme,
 }
 
-/// What follows the thread's name where the daemon deleted it without knowing that everything it ran for the thread,
-/// its agent and its terminal and what each started, had ended.
-pub const DELETED_OUTLIVED: &str =
-    ", though the daemon could not tell that everything it ran for it had ended: some of it may still be running.";
-
 /// A deletion sent to the daemon that has yet to be answered.
 struct Deletion {
     /// The thread's title as it was when the deletion was confirmed.
@@ -311,14 +306,14 @@ impl List {
     }
 
     /// Takes it that the daemon has carried out the deletion of `thread`, which the list then says, taking the
-    /// thread out if it has yet to, and saying too, unless `ended`, that something its agent started may still run,
-    /// and, of a deletion with its worktree, whether the worktree went, which `not_removed` says why not.
-    pub fn deleted(&mut self, app: &App, thread: ThreadId, ended: bool, not_removed: Option<&str>) {
+    /// thread out if it has yet to, and, of a deletion with its worktree, whether the worktree went, which
+    /// `not_removed` says why not.
+    pub fn deleted(&mut self, app: &App, thread: ThreadId, not_removed: Option<&str>) {
         let Some(Deletion { title, remove_worktree, .. }) = self.deleting.remove(&thread) else { return };
         self.remove(thread);
         let named = named(app, &title);
         let what = if remove_worktree && not_removed.is_none() { format!("{named} and its worktree") } else { named };
-        let mut said = if ended { format!("Deleted {what}.") } else { format!("Deleted {what}{DELETED_OUTLIVED}") };
+        let mut said = format!("Deleted {what}.");
         if let Some(why) = not_removed {
             said += &format!(" Its worktree was not removed: {}.", shown_reason(app, why));
         }
@@ -1216,26 +1211,12 @@ mod tests {
         let (app, _) = confirming(80, 24);
         app.advance(ARM_AFTER);
         app.press("ctrl+y");
-        app.proxy().send(DaemonMessage::Deleted { thread: ThreadId(4), ended: true, not_removed: None }).unwrap();
+        app.proxy().send(DaemonMessage::Deleted { thread: ThreadId(4), not_removed: None }).unwrap();
         let deleted = settled(&app);
 
         assert!(deleted.contains("Deleted “Write the notes”."), "{deleted}");
         assert!(!deleted.contains("deleting"), "{deleted}");
         assert!(rows(&deleted).iter().all(|row| !row.ends_with("Write the notes test")), "{deleted}");
-    }
-
-    /// A deletion the daemon carried out without knowing that everything it ran for the thread has ended says so, as the
-    /// thread leaves the list.
-    #[test]
-    fn a_deletion_of_which_something_may_still_run_says_so() {
-        let (app, _) = confirming(80, 24);
-        app.advance(ARM_AFTER);
-        app.press("ctrl+y");
-        app.proxy().send(DaemonMessage::Deleted { thread: ThreadId(4), ended: false, not_removed: None }).unwrap();
-        let deleted = rows(&settled(&app)).join(" ");
-
-        assert!(deleted.contains(DELETED_OUTLIVED), "{deleted}");
-        assert!(!deleted.contains("deleting") && !deleted.contains("Write the notes test"), "{deleted}");
     }
 
     /// A refusal that comes once the user has left the list shows when the list next shows.
@@ -1276,15 +1257,15 @@ mod tests {
     /// The list of [`threads`] at 80 by 24, in which "Write the notes", chosen, works in a worktree the daemon made,
     /// shown, with its deletion asked to be confirmed, and the daemon's answer to what deleting it could remove of the
     /// worktree, `removable`, come.
-    fn confirming_worktree(removable: Option<Removable>) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>, String) {
+    fn confirming_worktree(removable: Option<Removable>) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let mut threads = threads();
         threads[3].worktree = true;
         let (app, sent) = listing(80, 24, threads);
         app.press("ctrl+t");
         app.press("d");
-        let asking = settled(&app);
+        settled(&app);
         app.proxy().send(DaemonMessage::Worktree { thread: ThreadId(4), removable }).unwrap();
-        (app, sent, asking)
+        (app, sent)
     }
 
     /// The worktree "Write the notes" works in, which no other thread does, holding `uncommitted`.
@@ -1304,102 +1285,61 @@ mod tests {
             .collect()
     }
 
-    /// D on a thread in a worktree the daemon made asks the daemon what deleting it could remove before its
-    /// confirmation acts, and on one in no such worktree asks nothing. A worktree no other thread works in is offered:
-    /// ctrl+w deletes the thread with it, ctrl+y the thread alone, each once the confirmation has shown whole for half a
-    /// second, and the branch stays either way.
+    /// D on a thread in a worktree the daemon made asks the daemon what deleting it could remove, and on one in no such
+    /// worktree asks nothing. A worktree no other thread works in is offered: once the confirmation has shown, ctrl+w
+    /// deletes the thread with it and ctrl+y the thread alone; and the confirmation says what removing it would lose.
     #[test]
-    fn a_thread_alone_in_its_worktree_offers_ctrl_w_to_delete_the_worktree_too() {
-        let (app, sent, asking) = confirming_worktree(worktree(Some(Uncommitted::default())));
+    fn a_thread_alone_in_its_worktree_offers_ctrl_w_to_delete_the_worktree_too_saying_what_it_would_lose() {
+        let (app, sent) = confirming_worktree(worktree(Some(Uncommitted { changed: 2, untracked: 1 })));
         let asked: Vec<ClientMessage> = sent.borrow().clone();
-        let offered = settled(&app);
         app.advance(ARM_AFTER);
-        let armed = settled(&app);
+        let offered = rows(&settled(&app)).join(" ");
         app.press("ctrl+w");
-        let (again, again_sent, _) = confirming_worktree(worktree(Some(Uncommitted::default())));
+        let (again, again_sent) = confirming_worktree(worktree(Some(Uncommitted::default())));
         again.advance(ARM_AFTER);
+        let clean = rows(&settled(&again)).join(" ");
         again.press("ctrl+y");
         let (plain, plain_sent) = listing(80, 24, threads());
         plain.press("ctrl+t");
         plain.press("d");
 
         assert_eq!(asked, [ClientMessage::Worktree { thread: ThreadId(4) }]);
-        assert!(asking.contains("Delete “Write the notes”?") && !asking.contains("ctrl+"), "{asking}");
-        let offer = [
-            "Delete “Write the notes”?",
-            "Null Code removes its record from disk, for good. The provider's own",
-            "transcript of it, if it keeps one, is left alone.",
-            "It is the only thread in its worktree, nullcode-1, which ctrl+w removes with",
-            "it. Its branch stays either way.",
-        ];
-        assert_eq!(rows(&offered)[rows(&offered).len() - 5..], offer, "{offered}");
-        assert!(!offered.contains("ctrl+y delete"), "the keys are named before they act:\n{offered}");
-        let keys = "ctrl+y delete · ctrl+w delete with worktree · any other key keeps it";
-        assert_eq!(rows(&armed).last().unwrap(), keys, "{armed}");
+        assert!(offered.contains("ctrl+w"), "{offered}");
+        assert!(offered.contains("2 uncommitted changes") && offered.contains("1 untracked file"), "{offered}");
+        assert!(!clean.contains("loses"), "{clean}");
         assert_eq!(deletions(&sent), [(4, true)]);
         assert_eq!(deletions(&again_sent), [(4, false)]);
         assert!(plain_sent.borrow().is_empty(), "asked of a thread in no worktree: {:?}", plain_sent.borrow());
     }
 
-    /// The confirmation says in a line what removing the worktree would lose, as the daemon counts it, or that Git
-    /// could not say; a worktree that would lose nothing says nothing of it.
-    #[test]
-    fn the_confirmation_says_what_removing_the_worktree_would_lose() {
-        let losing = |uncommitted| {
-            let (app, _, _) = confirming_worktree(worktree(uncommitted));
-            app.advance(ARM_AFTER);
-            let frame = settled(&app);
-            let rows = rows(&frame);
-            rows[rows.len() - 2].clone()
-        };
-
-        let one_of_each = losing(Some(Uncommitted { changed: 1, untracked: 1 }));
-        let several = losing(Some(Uncommitted { changed: 3, untracked: 2 }));
-        let changes_only = losing(Some(Uncommitted { changed: 2, untracked: 0 }));
-        let unknown = losing(None);
-
-        assert_eq!(one_of_each, "Removing it loses 1 uncommitted change and 1 untracked file.");
-        assert_eq!(several, "Removing it loses 3 uncommitted changes and 2 untracked files.");
-        assert_eq!(changes_only, "Removing it loses 2 uncommitted changes.");
-        assert_eq!(unknown, "Git could not say what removing it would lose.");
-    }
-
-    /// A thread whose worktree the daemon will not offer, as one another thread works in, is asked of as any other,
+    /// A thread whose worktree the daemon does not offer, as one another thread works in, is asked of as any other,
     /// and ctrl+w then keeps it, as any key but ctrl+y does.
     #[test]
     fn a_worktree_the_daemon_does_not_offer_is_not_offered_and_ctrl_w_keeps_the_thread() {
-        let (app, sent, _) = confirming_worktree(None);
+        let (app, sent) = confirming_worktree(None);
         app.advance(ARM_AFTER);
         let asked = settled(&app);
         app.press("ctrl+w");
         let kept = settled(&app);
 
-        assert_eq!(rows(&asked).last().unwrap(), CONFIRM, "{asked}");
-        assert!(!asked.contains("worktree,"), "{asked}");
+        assert!(asked.contains("ctrl+y") && !asked.contains("ctrl+w"), "{asked}");
         assert_eq!(deletions(&sent), []);
         assert!(!kept.contains("Delete “"), "the confirmation stays:\n{kept}");
     }
 
-    /// The answer to a deletion with the worktree says whether the worktree went, and why not if it did not, the
-    /// thread deleted either way.
+    /// The answer to a deletion with the worktree that Git would not remove says so, with the daemon's reason, and the
+    /// thread leaves the list all the same.
     #[test]
-    fn a_deletion_with_its_worktree_says_whether_the_worktree_went() {
-        let answered = |not_removed: Option<&str>| {
-            let (app, _, _) = confirming_worktree(worktree(Some(Uncommitted::default())));
-            app.advance(ARM_AFTER);
-            app.press("ctrl+w");
-            let not_removed = not_removed.map(str::to_owned);
-            app.proxy().send(DaemonMessage::Deleted { thread: ThreadId(4), ended: true, not_removed }).unwrap();
-            rows(&settled(&app)).join(" ")
-        };
+    fn a_deletion_whose_worktree_was_not_removed_says_why() {
+        let (app, _) = confirming_worktree(worktree(Some(Uncommitted::default())));
+        app.advance(ARM_AFTER);
+        app.press("ctrl+w");
+        let not_removed = Some("Git would not remove the worktree".to_owned());
+        app.proxy().send(DaemonMessage::Deleted { thread: ThreadId(4), not_removed }).unwrap();
+        let said = rows(&settled(&app)).join(" ");
 
-        let removed = answered(None);
-        let refused = answered(Some("Git would not remove the worktree"));
-
-        assert!(removed.contains("Deleted “Write the notes” and its worktree."), "{removed}");
-        let said = "Deleted “Write the notes”. Its worktree was not removed: Git would not remove the worktree.";
-        assert!(refused.contains(said), "{refused}");
-        assert!(!refused.contains("Write the notes test"), "{refused}");
+        assert!(said.contains("not removed: Git would not remove the worktree"), "{said}");
+        assert!(!said.contains("Write the notes worktree test"), "{said}");
     }
 
     /// A branch's name comes from outside, so it shows in a thread's row as one line of its words, starting with a

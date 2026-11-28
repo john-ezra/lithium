@@ -1,9 +1,9 @@
 use nullcode_protocol::{
     Answer, Attachment, Bytes, Change, Choice, ClientMessage, ContentHash, Contents, Cut, DaemonMessage, Diff,
     FileDiff, Head, Heard, Hello, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, Models, NewWorktree,
-    Question, Questions, Removable, Reply, Request, SendId, Setting, Settings, Since, TerminalEvent, TerminalId, TerminalSession,
-    TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Uncommitted, Used, WaitingMessage, Window, decode,
-    encode,
+    Question, Questions, Removable, Reply, Request, SendId, Setting, Settings, Since, TerminalEvent, TerminalId,
+    TerminalSession, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Uncommitted, Used,
+    WaitingMessage, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -204,12 +204,15 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&DaemonMessage::Listed { thread: summaries[2].clone() });
     round_trip(&ClientMessage::Delete { thread, remove_worktree: false });
     round_trip(&ClientMessage::Delete { thread, remove_worktree: true });
-    round_trip(&DaemonMessage::Deleted { thread, ended: false, not_removed: None });
-    round_trip(&DaemonMessage::Deleted { thread, ended: true, not_removed: Some(text.clone()) });
+    round_trip(&DaemonMessage::Deleted { thread, not_removed: None });
+    round_trip(&DaemonMessage::Deleted { thread, not_removed: Some(text.clone()) });
     round_trip(&ClientMessage::Worktree { thread });
     round_trip(&DaemonMessage::Worktree { thread, removable: None });
     for uncommitted in [None, Some(Uncommitted::default()), Some(Uncommitted { changed: 2, untracked: 1 })] {
-        round_trip(&DaemonMessage::Worktree { thread, removable: Some(Removable { folder: text.clone(), uncommitted }) });
+        round_trip(&DaemonMessage::Worktree {
+            thread,
+            removable: Some(Removable { folder: text.clone(), uncommitted }),
+        });
     }
     round_trip(&DaemonMessage::Unlisted { thread });
     round_trip(&DaemonMessage::Gone { thread });

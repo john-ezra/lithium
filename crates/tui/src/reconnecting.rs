@@ -1214,7 +1214,7 @@ fn a_terminal_shown_goes_with_its_thread_when_another_interface_deletes_it() {
     drop(interface);
     daemon.stop();
 
-    assert_eq!(deleted, DaemonMessage::Deleted { thread: ThreadId(1), ended: true, not_removed: None });
+    assert_eq!(deleted, DaemonMessage::Deleted { thread: ThreadId(1), not_removed: None });
     assert!(!rows(&gone)[0].starts_with("terminal"), "the terminal stayed:\n{gone}");
     assert!(!rows(&gone)[0].contains("reconnecting"), "the interface lost its link:\n{gone}");
     assert!(matches!(listed, DaemonMessage::List { threads, .. } if threads.is_empty()), "the thread is still listed");

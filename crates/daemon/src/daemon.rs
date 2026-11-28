@@ -86,15 +86,6 @@ pub(crate) fn no_such_thread(id: ThreadId) -> String {
     format!("this daemon has no thread {}", id.0)
 }
 
-/// A thread deleted, as [`DaemonMessage::Deleted`](nullcode_protocol::DaemonMessage::Deleted) tells it.
-#[derive(Clone, Debug)]
-pub(crate) struct Deleted {
-    /// Whether everything its agent started, and everything in its terminal, is known to have ended.
-    pub ended: bool,
-    /// Why the worktree the deletion was asked to remove was not, in words for the user.
-    pub not_removed: Option<String>,
-}
-
 /// A thread's terminal, as a client that asked for it is given it.
 pub(crate) enum Opened {
     /// The terminal that runs, or was started, to follow.
@@ -429,24 +420,28 @@ impl Daemon {
         (!shared).then_some(worktree)
     }
 
-    /// Deletes the thread `id`, as [`Thread::delete`] says, and once it is gone from disk takes it out of the table,
-    /// and returns once nothing its agent started still runs, nor anything in its terminal, with whether that is
-    /// known, as [`Thread::stop`] and [`Terminals::end_all_of`] say; and then, if `remove_worktree`, once the
-    /// worktree the daemon made for it is removed, if it made one, with why not if it could not be. The error says,
-    /// for the user, why the thread was not deleted.
-    pub(crate) async fn delete(&self, id: ThreadId, remove_worktree: bool) -> Result<Deleted, String> {
+    /// Deletes the thread `id`, as [`Thread::delete`] says, takes it out of the table once it is gone from disk, and
+    /// ends its agent and its terminal, as [`Thread::stop`] and [`Terminals::end_all_of`] say. It returns once the
+    /// thread is gone from disk; or, if `remove_worktree`, once the worktree the daemon made for it is removed, if it
+    /// made one, which Git does only once nothing of the thread runs, with why not if it was not. The error says, for
+    /// the user, why the thread was not deleted.
+    pub(crate) async fn delete(&self, id: ThreadId, remove_worktree: bool) -> Result<Option<String>, String> {
         let thread = self.thread(id).ok_or_else(|| no_such_thread(id))?;
         thread.delete(self.store.clone()).await.map_err(|error| error.to_string())?;
         let served = self.lock().remove(&id);
         let worktree = served.as_ref().and_then(|served| served.origin.worktree.clone()).filter(|_| remove_worktree);
         // Its terminal, if one runs, begins to end as it is dropped, as every follower of it is told.
         drop(served);
-        let (agent, terminal) = tokio::join!(thread.stop(), self.terminals.end_all_of(id));
-        let not_removed = match worktree {
-            Some(worktree) => self.git.remove_worktree(&worktree).await.err(),
-            None => None,
+        let terminals = self.terminals.clone();
+        let ending = async move {
+            tokio::join!(thread.stop(), terminals.end_all_of(id));
         };
-        Ok(Deleted { ended: agent && terminal, not_removed })
+        let Some(worktree) = worktree else {
+            tokio::spawn(ending);
+            return Ok(None);
+        };
+        ending.await;
+        Ok(self.git.remove_worktree(&worktree).await.err())
     }
 
     /// The names of the agents threads start on, the first being the one a start that names none is on.

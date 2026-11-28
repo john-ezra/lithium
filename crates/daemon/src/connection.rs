@@ -1,4 +1,4 @@
-use crate::daemon::{Daemon, Deleted, Opened, no_such_thread};
+use crate::daemon::{Daemon, Opened, no_such_thread};
 use crate::terminal::{Feed, Following};
 use crate::thread::{ListChange, Thread};
 use nullcode_protocol::{
@@ -80,16 +80,15 @@ async fn exchange(
     let (back, mut returned) = mpsc::unbounded_channel();
     // The terminals the connection follows, by their threads, each with the task that hands on its changes.
     let mut terminals: HashMap<ThreadId, (Following, AbortHandle)> = HashMap::new();
-    // Hands answers to the follower of the list, once the connection follows it, to be passed on after every change
-    // to the list made before them.
-    let mut listing: Option<mpsc::UnboundedSender<DaemonMessage>> = None;
+    // Whether the connection follows the list.
+    let mut listing = false;
     // A start under way, which runs on its own, so that a client that leaves cuts nothing short. While one is, the
     // client's next lines wait, so that every answer still comes in the order asked, and what it follows still
     // reaches it.
     let mut starting: Option<Starting> = None;
     // A deletion, which runs on its own as a start does, and holds the client's next lines as one does, until its
     // answer is written.
-    let mut deleting: Option<Deleting> = None;
+    let mut deleting: Option<JoinHandle<DaemonMessage>> = None;
     // A start whose answer is to come later, from the follower of its thread among the thread's events, or from the
     // start carried out afresh, which holds the client's next lines as a start under way does, until its answer is
     // written or it comes back unanswered.
@@ -110,21 +109,12 @@ async fn exchange(
                 answering = None;
                 starting = Some(Starting::carried_out(daemon, start));
             }
-            deleted = async { deleting.as_mut().and_then(Deleting::under_way).expect("polled while one is").await },
-                if deleting.as_mut().and_then(Deleting::under_way).is_some() =>
+            deleted = async { deleting.as_mut().expect("polled only while a deletion is under way").await },
+                if deleting.is_some() =>
             {
-                match deleted.unwrap_or_else(|_| Err("the daemon failed in deleting the thread".to_owned())) {
-                    Ok(deleted) => {
-                        if let Some(asked) = deleting.as_mut() {
-                            asked.stage = Stage::Carried(deleted);
-                        }
-                        hand_on(&mut deleting, &following, listing.as_ref(), &mut followed, &outbox);
-                    }
-                    Err(reason) => {
-                        deleting = None;
-                        writer.send(&DaemonMessage::Refused { reason }).await?;
-                    }
-                }
+                deleting = None;
+                let failed = || DaemonMessage::Refused { reason: "the daemon failed in deleting the thread".to_owned() };
+                writer.send(&deleted.unwrap_or_else(|_| failed())).await?;
             }
             line = lines.next_line(), if starting.is_none() && deleting.is_none() && answering.is_none() => {
                 let Some(line) = line? else {
@@ -139,13 +129,12 @@ async fn exchange(
                         daemon.open_thread(id).ok_or_else(|| no_such_thread(id))
                     }
                     ClientMessage::List => {
-                        let answer = if listing.is_some() {
+                        let answer = if listing {
                             DaemonMessage::Refused { reason: "this connection already follows the list".to_owned() }
                         } else {
-                            let (passing, passed) = mpsc::unbounded_channel();
-                            listing = Some(passing);
+                            listing = true;
                             let (threads, changes) = daemon.list();
-                            followed.spawn(follow_list(daemon.clone(), changes, passed, outbox.clone()));
+                            followed.spawn(follow_list(daemon.clone(), changes, outbox.clone()));
                             daemon.read_heads();
                             DaemonMessage::List { agents: daemon.agents(), threads }
                         };
@@ -181,8 +170,12 @@ async fn exchange(
                     }
                     ClientMessage::Delete { thread, remove_worktree } => {
                         let daemon = daemon.clone();
-                        let deletion = tokio::spawn(async move { daemon.delete(thread, remove_worktree).await });
-                        deleting = Some(Deleting { thread, stage: Stage::UnderWay(deletion) });
+                        deleting = Some(tokio::spawn(async move {
+                            match daemon.delete(thread, remove_worktree).await {
+                                Ok(not_removed) => DaemonMessage::Deleted { thread, not_removed },
+                                Err(reason) => DaemonMessage::Refused { reason },
+                            }
+                        }));
                         continue;
                     }
                     ClientMessage::Look { thread: id } => {
@@ -261,9 +254,6 @@ async fn exchange(
             }
             Some(message) = queue.recv() => {
                 writer.send(&message).await?;
-                if deleting.as_ref().is_some_and(|deleting| deleting.answered_by(&message)) {
-                    deleting = None;
-                }
                 if answering.is_some_and(|thread| answers_again(&message, thread)) {
                     answering = None;
                 }
@@ -271,7 +261,6 @@ async fn exchange(
             Some(done) = followed.join_next(), if !followed.is_empty() => {
                 if let Ok(Some(gone)) = done {
                     following.remove(&gone);
-                    hand_on(&mut deleting, &following, listing.as_ref(), &mut followed, &outbox);
                 }
             }
             Some(_) = reading.join_next(), if !reading.is_empty() => {}
@@ -302,68 +291,6 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
             }
         }
         Ok(())
-    }
-}
-
-/// A deletion the client asked for, until its answer is written.
-struct Deleting {
-    thread: ThreadId,
-    stage: Stage,
-}
-
-enum Stage {
-    UnderWay(JoinHandle<Result<Deleted, String>>),
-    /// Carried out, as it says, and waiting for the thread's end to be in the outbox, if the connection follows the
-    /// thread.
-    Carried(Deleted),
-    /// Its answer handed on, and yet to be written.
-    HandedOn,
-}
-
-impl Deleting {
-    fn under_way(&mut self) -> Option<&mut JoinHandle<Result<Deleted, String>>> {
-        match &mut self.stage {
-            Stage::UnderWay(deletion) => Some(deletion),
-            _ => None,
-        }
-    }
-
-    /// Whether `message`, just written, is the answer to this deletion.
-    fn answered_by(&self, message: &DaemonMessage) -> bool {
-        matches!(
-            (&self.stage, message),
-            (Stage::HandedOn, DaemonMessage::Deleted { thread, .. }) if *thread == self.thread
-        )
-    }
-}
-
-/// Hands on the answer to a deletion carried out once the thread's end is in the outbox, if the connection follows
-/// the thread, so that nothing of the thread is written after the answer: to the follower of the list, if the
-/// connection follows it, which passes it on after the thread's leaving the list, or else to the outbox.
-fn hand_on(
-    deleting: &mut Option<Deleting>,
-    following: &HashMap<ThreadId, mpsc::UnboundedSender<Unanswered>>,
-    listing: Option<&mpsc::UnboundedSender<DaemonMessage>>,
-    followed: &mut JoinSet<Option<ThreadId>>,
-    outbox: &mpsc::Sender<DaemonMessage>,
-) {
-    let Some(Deleting { thread, stage }) = deleting else { return };
-    let (Stage::Carried(Deleted { ended, not_removed }), false) = (&*stage, following.contains_key(thread)) else {
-        return;
-    };
-    let answer = DaemonMessage::Deleted { thread: *thread, ended: *ended, not_removed: not_removed.clone() };
-    *stage = Stage::HandedOn;
-    // The follower of the list ends only with the daemon's list, after which no change to it can come.
-    let unpassed = match listing {
-        Some(passing) => passing.send(answer).err().map(|unpassed| unpassed.0),
-        None => Some(answer),
-    };
-    if let Some(answer) = unpassed {
-        let outbox = outbox.clone();
-        followed.spawn(async move {
-            let _ = outbox.send(answer).await;
-            None
-        });
     }
 }
 
@@ -632,28 +559,22 @@ async fn follow_terminal(
 }
 
 /// Hands each change to the daemon's list to the connection's `outbox`, and the whole list instead of the changes the
-/// connection fell too far behind to receive, and each answer `passed` to it, after every change made before it was.
+/// connection fell too far behind to receive.
 async fn follow_list(
     daemon: Arc<Daemon>,
     mut changes: broadcast::Receiver<ListChange>,
-    mut passed: mpsc::UnboundedReceiver<DaemonMessage>,
     outbox: mpsc::Sender<DaemonMessage>,
 ) -> Option<ThreadId> {
     loop {
-        let message = tokio::select! {
-            // A change made before an answer was passed is ready to be received by then, and so goes first.
-            biased;
-            change = changes.recv() => match change {
-                Ok(ListChange::Listed(thread)) => DaemonMessage::Listed { thread },
-                Ok(ListChange::Unlisted(thread)) => DaemonMessage::Unlisted { thread },
-                Err(RecvError::Lagged(_)) => {
-                    let threads;
-                    (threads, changes) = daemon.list();
-                    DaemonMessage::List { agents: daemon.agents(), threads }
-                }
-                Err(RecvError::Closed) => return None,
-            },
-            Some(answer) = passed.recv() => answer,
+        let message = match changes.recv().await {
+            Ok(ListChange::Listed(thread)) => DaemonMessage::Listed { thread },
+            Ok(ListChange::Unlisted(thread)) => DaemonMessage::Unlisted { thread },
+            Err(RecvError::Lagged(_)) => {
+                let threads;
+                (threads, changes) = daemon.list();
+                DaemonMessage::List { agents: daemon.agents(), threads }
+            }
+            Err(RecvError::Closed) => return None,
         };
         if outbox.send(message).await.is_err() {
             return None;
