@@ -12,15 +12,19 @@ use std::io::Read;
 use std::path::Path;
 
 pub const SYNOPSIS: &str = "       \
-nullcode thread send <id> <message> [--wait] [--json]
-       nullcode thread show <id> [--messages <n>] [--json]";
+nullcode thread send [--on <machine>] <id> <message> [--wait] [--json]
+       nullcode thread show [--on <machine>] <id> [--messages <n>] [--json]";
 
 pub const ABOUT: &str = "\
 nullcode thread send sends <message>, or with - what stdin holds, to the thread <id>, which takes it as its next turn,
 interrupting nothing, and prints Sent., or Queued. where a turn runs before it. With --wait it prints the agent's reply
 once the turn ends, following what the turn delegated where the thread was idle, and exits 1 if the turn does not
 complete and 2 if the thread waits for an answer. nullcode thread show prints the thread's title, where it stands, and
-its latest <n> messages, 10 unless told. --json prints JSON instead.";
+its latest <n> messages, 10 unless told. --json prints JSON instead. With --on, <id> is a thread of <machine>, a
+machine this one pairs with, reached through this machine's daemon.";
+
+/// Where a command reaches its thread: the daemon at the path, or through it the daemon of the machine named.
+type Daemon<'a> = (&'a Path, Option<&'a str>);
 
 /// What `nullcode thread` is asked to do.
 #[derive(Debug, PartialEq, Eq)]
@@ -47,18 +51,19 @@ impl Outcome {
     }
 }
 
-/// Reads the arguments after `thread`.
-pub fn command(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
+/// Reads the arguments after `thread`: the machine whose thread it is, if it is another's, and the command.
+pub fn command(args: impl IntoIterator<Item = OsString>) -> Result<(Option<String>, Command), String> {
     let args = args
         .into_iter()
         .map(|arg| arg.into_string().map_err(|_| "an argument is not UTF-8".to_owned()))
         .collect::<Result<Vec<_>, _>>()?;
     let mut args = args.into_iter();
     let action = args.next();
-    let (mut given, mut json, mut wait, mut messages) = (Vec::new(), false, false, None);
+    let (mut given, mut json, mut wait, mut messages, mut on) = (Vec::new(), false, false, None, None);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--json" => json = true,
+            "--on" => on = Some(args.next().ok_or("--on needs the name of a machine this one pairs with")?),
             "--wait" if action.as_deref() == Some("send") => wait = true,
             "--messages" if action.as_deref() == Some("show") => {
                 let count = args.next().ok_or("--messages needs a number")?;
@@ -69,27 +74,30 @@ pub fn command(args: impl IntoIterator<Item = OsString>) -> Result<Command, Stri
         }
     }
     let thread = |id: &str| id.trim().parse().map(ThreadId).map_err(|_| format!("'{id}' is not a thread id."));
-    match (action.as_deref(), &given[..]) {
-        (Some("send"), [id, message]) => {
-            Ok(Command::Send { thread: thread(id)?, message: message.clone(), wait, json })
+    let command = match (action.as_deref(), &given[..]) {
+        (Some("send"), [id, message]) => Command::Send { thread: thread(id)?, message: message.clone(), wait, json },
+        (Some("show"), [id]) => Command::Show { thread: thread(id)?, messages: messages.unwrap_or(10), json },
+        _ => {
+            return Err(
+                "nullcode thread takes send with a thread's id and a message, or show with a thread's id".to_owned()
+            );
         }
-        (Some("show"), [id]) => Ok(Command::Show { thread: thread(id)?, messages: messages.unwrap_or(10), json }),
-        _ => Err("nullcode thread takes send with a thread's id and a message, or show with a thread's id".to_owned()),
-    }
+    };
+    Ok((on, command))
 }
 
-/// Carries out `command` with the daemon at `path`.
-pub async fn run(command: Command, path: &Path) -> Outcome {
+/// Carries out `command` with the daemon at `path`, or through it with the daemon of the machine `on`, if it names one.
+pub async fn run(command: Command, path: &Path, on: Option<&str>) -> Outcome {
     match command {
         Command::Send { thread, message, wait, json } => {
             let message = match read_message(message) {
                 Ok(message) => message,
                 Err(why) => return Outcome::failed(why),
             };
-            send(path, thread, message, wait, json).await.unwrap_or_else(Outcome::failed)
+            send((path, on), thread, message, wait, json).await.unwrap_or_else(Outcome::failed)
         }
         Command::Show { thread, messages, json } => {
-            show(path, thread, messages, json).await.unwrap_or_else(Outcome::failed)
+            show((path, on), thread, messages, json).await.unwrap_or_else(Outcome::failed)
         }
     }
 }
@@ -110,9 +118,13 @@ fn read_message(given: String) -> Result<String, String> {
     Ok(message)
 }
 
-/// The thread `id`, followed on a link to the daemon at `path`.
-async fn opened(path: &Path, id: ThreadId) -> Result<(Link, Thread), String> {
-    let mut link = Link::connect(path).await.map_err(|error| error.to_string())?;
+/// The thread `id`, followed on a link to the daemon at `path`, or through it to that of the machine `on`.
+async fn opened((path, on): Daemon<'_>, id: ThreadId) -> Result<(Link, Thread), String> {
+    let link = match on {
+        Some(on) => Link::connect_on(path, on).await,
+        None => Link::connect(path).await,
+    };
+    let mut link = link.map_err(|error| error.to_string())?;
     let thread = link.open(id).await.map_err(|error| error.to_string())?;
     Ok((link, thread))
 }
@@ -128,8 +140,8 @@ async fn follow(link: &mut Link, thread: &mut Thread) -> Result<(), String> {
     Ok(())
 }
 
-async fn send(path: &Path, id: ThreadId, text: String, wait: bool, json: bool) -> Result<Outcome, String> {
-    let (mut link, mut thread) = opened(path, id).await?;
+async fn send(daemon: Daemon<'_>, id: ThreadId, text: String, wait: bool, json: bool) -> Result<Outcome, String> {
+    let (mut link, mut thread) = opened(daemon, id).await?;
     // Work already under way when the message is sent is not its to wait for.
     let follows_wakes = wait && thread.settled();
     let queued = thread.running_turn.is_some() || !thread.waiting.is_empty();
@@ -259,8 +271,8 @@ fn last_of(thread: &Thread, run: ItemId, kind: ItemKind) -> Option<String> {
     thread.items[run.items].iter().rev().find(|item| item.kind == kind).map(|item| item.text.clone())
 }
 
-async fn show(path: &Path, id: ThreadId, count: usize, json: bool) -> Result<Outcome, String> {
-    let (_link, thread) = opened(path, id).await?;
+async fn show(daemon: Daemon<'_>, id: ThreadId, count: usize, json: bool) -> Result<Outcome, String> {
+    let (_link, thread) = opened(daemon, id).await?;
     let runs = thread.runs();
     let run_of = |at: usize| runs.iter().find(|run| run.items.contains(&at)).map(|run| run.id.0);
     let positions: Vec<usize> = (0..thread.items.len()).filter(|&at| is_message(thread.items[at].kind)).collect();
@@ -365,8 +377,8 @@ mod tests {
         });
         let send = |message: &str| Command::Send { thread, message: message.to_owned(), wait: true, json: false };
 
-        let replied = runtime.block_on(run(send("Say hello."), &socket));
-        let asked = runtime.block_on(run(send("Ask."), &socket));
+        let replied = runtime.block_on(run(send("Say hello."), &socket, None));
+        let asked = runtime.block_on(run(send("Ask."), &socket, None));
 
         assert_eq!((replied.printed.as_deref(), replied.failed), (Some(REPLY), None));
         assert_eq!(asked.printed, None);

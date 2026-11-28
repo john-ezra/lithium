@@ -10,7 +10,6 @@ use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
-use std::collections::BTreeMap;
 
 /// What the user chose in the view.
 #[derive(Debug, PartialEq, Eq)]
@@ -85,6 +84,8 @@ pub struct Accounts {
     notice: Text,
     keys: Text,
     accounts: Vec<Account>,
+    /// The name of the machine whose accounts show, where the interface links to more than one.
+    machine: Option<String>,
     cursor: Row,
     /// What the user is asked to type, if anything, and what they have typed.
     asking: Option<(Asking, String)>,
@@ -106,11 +107,12 @@ impl Accounts {
             View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&notice).child(&prompt).child(&keys);
         view.visible(false);
         let (accounts, cursor, asking) = (Vec::new(), Row::Account(0), None);
-        Self { view, title, rows, prompt, notice, keys, accounts, cursor, asking, now, theme }
+        Self { view, title, rows, prompt, notice, keys, accounts, machine: None, cursor, asking, now, theme }
     }
 
-    pub fn show(&mut self, app: &App) {
-        (self.cursor, self.asking) = (Row::Account(0), None);
+    /// Shows `accounts`, those of the machine named `machine` where the interface links to more than one.
+    pub fn show(&mut self, app: &App, accounts: Vec<Account>, machine: Option<String>) {
+        (self.accounts, self.machine, self.cursor, self.asking) = (accounts, machine, Row::Account(0), None);
         self.notice.visible(false);
         self.view.visible(true);
         self.draw(app);
@@ -137,16 +139,6 @@ impl Accounts {
             self.cursor = Row::Account(self.cursor.account().min(self.accounts.len().saturating_sub(1)));
         }
         self.draw(app);
-    }
-
-    /// The name of the account a thread names as its agent `agent`, or `agent` itself for one that is no account.
-    pub fn name_of<'a>(&'a self, agent: &'a str) -> &'a str {
-        self.accounts.iter().find(|account| account.id == agent).map_or(agent, |account| account.name.as_str())
-    }
-
-    /// Each account's name by its id, which is the name of its agent.
-    pub fn names(&self) -> BTreeMap<String, String> {
-        self.accounts.iter().map(|account| (account.id.clone(), account.name.clone())).collect()
     }
 
     /// Says, under the rows, why the daemon did not make a change.
@@ -315,7 +307,8 @@ impl Accounts {
     pub fn draw(&mut self, app: &App) {
         let (width, height) = app.size();
         let inside = usize::from(width).saturating_sub(2);
-        self.title.set_text("Accounts");
+        self.title
+            .set_text(self.machine.as_ref().map_or_else(|| "Accounts".to_owned(), |on| format!("Accounts on {on}")));
         let asked = self.asked(app);
         self.prompt.visible(asked.is_some()).set_text(cut_end(app, asked.as_deref().unwrap_or_default(), inside));
         self.keys.set_text(fitted(app, &self.keys_now(), usize::from(width)));

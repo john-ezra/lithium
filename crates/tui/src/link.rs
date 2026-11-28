@@ -1,6 +1,9 @@
 //! The interface's link to its daemon: a connection, and once the app runs, a new connection each time one drops. A
 //! link may be to another machine's daemon, which the interface's own daemon links it to, over the same connection.
+//! The interface holds a link to each machine, and the app is told what comes over each, and what becomes of it, as
+//! the bare message for this machine's and inside [`On`] for another's.
 
+use crate::machine::Machine;
 use nullcode_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest};
 use nullcode_protocol::{
     ClientMessage, DaemonMessage, DecodeError, Hello, LocalUser, PROTOCOL_VERSION, Project, Thread, ThreadId,
@@ -54,6 +57,14 @@ pub struct Disconnected {
 /// after this comes over it, and what the app hands the outbox after this goes over it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reconnected;
+
+/// What the daemon of the paired machine `machine` said, or what became of the link to it, `said`, which for this
+/// machine's daemon the app is told bare.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct On<M> {
+    pub machine: Machine,
+    pub said: M,
+}
 
 /// Where the app hands the daemon its messages: always to the connection it was last told of, by the link's start or a
 /// [`Reconnected`]. A message is never carried over to the next connection, since the app could not yet know it was
@@ -324,27 +335,43 @@ impl Link {
     }
 
     /// Starts carrying messages on the current Tokio runtime, until the app ends: each later message from the daemon
-    /// reaches `proxy` as a [`DaemonMessage`], and each message handed to the returned outbox goes to the daemon, in
-    /// order. When the connection ends the app is told it is [`Disconnected`], and the link tries at once to bring
+    /// reaches `proxy` as a [`DaemonMessage`], inside [`On`] if the link is to the daemon of `machine`, another than
+    /// this one, as everything the app is told of it is, and each message handed to the returned outbox goes to the
+    /// daemon, in order. When the connection ends the app is told it is [`Disconnected`], and the link tries at once to bring
     /// it back from the daemon at `path`, or through it from the same machine's, and then again after each wait, the waits growing to [`LONGEST_WAIT`],
     /// telling the app why each try failed, until one is [`Reconnected`]. A daemon that answers as no daemon this
     /// interface may use, or a machine that does not allow this one, is not tried again. A connection that stayed up as long as the longest wait starts the waits
     /// over, so that a daemon that keeps dropping it is tried no more often than the longest wait allows. No timer
     /// runs while the link is up.
-    pub fn carry(mut self, path: PathBuf, proxy: AppProxy) -> Outbox {
+    pub fn carry(mut self, machine: Machine, path: PathBuf, proxy: AppProxy) -> Outbox {
+        let told = Told { machine, proxy };
         for held in std::mem::take(&mut self.held) {
             // Only an app that has ended refuses it, and then nothing is to be told.
-            let _ = proxy.send(held);
+            let _ = told.send(held);
         }
         let (connection, queue) = mpsc::unbounded_channel();
         let outbox = Outbox(Arc::new(Mutex::new(connection)));
-        tokio::spawn(keep(self, queue, path, outbox.clone(), proxy));
+        let on = self.on.clone();
+        tokio::spawn(keep(Some((self, queue)), path, on, outbox.clone(), told));
+        outbox
+    }
+
+    /// Carries messages as [`Self::carry`] does, over a link to the daemon of the machine this one knows as `on`, which
+    /// is not yet up, without holding anything up for it: the app is told at once that it is [`Disconnected`], as it is
+    /// when a link drops, and the link is then brought up as a dropped one is brought back.
+    pub fn later(machine: Machine, on: String, path: PathBuf, proxy: AppProxy) -> Outbox {
+        let told = Told { machine, proxy };
+        let (connection, _) = mpsc::unbounded_channel();
+        let outbox = Outbox(Arc::new(Mutex::new(connection)));
+        let reason = format!("nullcode has yet to reach {on}");
+        let _ = told.send(Disconnected { reason, retrying: true });
+        tokio::spawn(keep(None, path, Some(on), outbox.clone(), told));
         outbox
     }
 
     /// Carries messages over the connection until it ends, and says why it ended, or nothing if the app has ended.
     /// Once it has ended, `queue` takes nothing more.
-    async fn serve(self, mut queue: mpsc::UnboundedReceiver<ClientMessage>, proxy: &AppProxy) -> Option<String> {
+    async fn serve(self, mut queue: mpsc::UnboundedReceiver<ClientMessage>, told: &Told) -> Option<String> {
         let Self { mut lines, received, mut writer, .. } = self;
         let transmit = async {
             while let Some(message) = queue.recv().await {
@@ -356,7 +383,7 @@ impl Link {
             std::future::pending().await
         };
         tokio::select! {
-            reason = receive(&mut lines, received, proxy) => reason,
+            reason = receive(&mut lines, received, told) => reason,
             reason = transmit => Some(reason),
         }
     }
@@ -390,52 +417,74 @@ impl Waits {
     }
 }
 
-/// Carries messages over `link`, and over a new connection to the daemon at `path` each time one ends, switching
-/// `outbox` to each, until the app ends or a daemon is refused.
+/// Carries messages over `link`, if it is up, and over a new connection to the daemon at `path`, or through it to the
+/// daemon of the machine it knows as `on`, each time one ends, switching `outbox` to each, until the app ends or a
+/// daemon is refused.
 async fn keep(
-    mut link: Link,
-    mut queue: mpsc::UnboundedReceiver<ClientMessage>,
+    mut link: Option<(Link, mpsc::UnboundedReceiver<ClientMessage>)>,
     path: PathBuf,
+    on: Option<String>,
     outbox: Outbox,
-    proxy: AppProxy,
+    told: Told,
 ) {
     let mut waits = Waits::new();
-    let on = link.on.clone();
     loop {
-        let up = Instant::now();
-        let Some(mut reason) = link.serve(queue, &proxy).await else { return };
-        waits.dropped_after(up.elapsed());
-        link = loop {
-            if !tell(&proxy, Disconnected { reason, retrying: true }).await {
+        if let Some((up, queue)) = link.take() {
+            let since = Instant::now();
+            let Some(reason) = up.serve(queue, &told).await else { return };
+            waits.dropped_after(since.elapsed());
+            if !told.tell(Disconnected { reason, retrying: true }).await {
                 return;
             }
-            tokio::time::sleep(waits.take()).await;
-            match Link::reach(&path, on.as_deref(), LocalUser::current(), HELLO_WITHIN).await {
-                Ok(link) => break link,
-                Err(Failed::Unanswered(error)) => reason = error.to_string(),
-                Err(Failed::Refused(error)) => {
-                    tell(&proxy, Disconnected { reason: error.to_string(), retrying: false }).await;
+        }
+        tokio::time::sleep(waits.take()).await;
+        let up = match Link::reach(&path, on.as_deref(), LocalUser::current(), HELLO_WITHIN).await {
+            Ok(up) => up,
+            Err(Failed::Unanswered(error)) => {
+                if !told.tell(Disconnected { reason: error.to_string(), retrying: true }).await {
                     return;
                 }
+                continue;
+            }
+            Err(Failed::Refused(error)) => {
+                told.tell(Disconnected { reason: error.to_string(), retrying: false }).await;
+                return;
             }
         };
-        let connection;
-        (connection, queue) = mpsc::unbounded_channel();
+        let (connection, queue) = mpsc::unbounded_channel();
         // On the app's thread, in order with what the app is told, so that what it hands the outbox before it learns
         // of the new connection never goes over it.
         let switched = deliver(|| {
             let (outbox, connection) = (outbox.clone(), connection.clone());
-            proxy.post(move |_| outbox.switch_to(connection))
+            told.proxy.post(move |_| outbox.switch_to(connection))
         });
-        if !switched.await || !tell(&proxy, Reconnected).await {
+        if !switched.await || !told.tell(Reconnected).await {
             return;
         }
+        link = Some((up, queue));
     }
 }
 
-/// Hands `message` to the app, waiting while its queue is full, and says whether the app is still there to take it.
-async fn tell<M: Clone + Send + 'static>(proxy: &AppProxy, message: M) -> bool {
-    deliver(|| proxy.send(message.clone())).await
+/// The app, as a link to the daemon of `machine` tells it what comes over the link and what becomes of it.
+struct Told {
+    machine: Machine,
+    proxy: AppProxy,
+}
+
+impl Told {
+    /// Hands `message` to the app, bare for this machine's daemon and inside [`On`] for another's.
+    fn send<M: Send + 'static>(&self, message: M) -> Result<(), ProxyError> {
+        match self.machine {
+            Machine::HERE => self.proxy.send(message),
+            machine => self.proxy.send(On { machine, said: message }),
+        }
+    }
+
+    /// Hands `message` to the app as [`Self::send`] does, waiting while its queue is full, and says whether the app is
+    /// still there to take it.
+    async fn tell<M: Clone + Send + 'static>(&self, message: M) -> bool {
+        deliver(|| self.send(message.clone())).await
+    }
 }
 
 /// Pushes what `push` does to the app, again while the app's queue is full, and says whether the app is still there.
@@ -464,7 +513,7 @@ fn unreadable(number: u64, error: DecodeError) -> io::Error {
 
 /// Hands each message from the daemon to the app until the connection ends, and says why it ended, or nothing if the
 /// app has ended.
-async fn receive(lines: &mut Lines<BufReader<OwnedReadHalf>>, mut received: u64, proxy: &AppProxy) -> Option<String> {
+async fn receive(lines: &mut Lines<BufReader<OwnedReadHalf>>, mut received: u64, told: &Told) -> Option<String> {
     loop {
         let message = match lines.next_line().await {
             Ok(Some(line)) => {
@@ -477,7 +526,7 @@ async fn receive(lines: &mut Lines<BufReader<OwnedReadHalf>>, mut received: u64,
             Ok(None) => return Some("the daemon closed the connection".to_owned()),
             Err(error) => return Some(format!("the connection to the daemon failed: {error}")),
         };
-        match proxy.send(message) {
+        match told.send(message) {
             Ok(()) => {}
             Err(ProxyError::Closed) => return None,
             // Dropping one message would leave the conversation silently wrong; a new connection catches up instead.
@@ -627,9 +676,10 @@ mod tests {
         let (connection, queue) = mpsc::unbounded_channel();
         let outbox = Outbox(Arc::new(Mutex::new(connection)));
         let app = opentui::testing::TestApp::new(20, 5);
+        let told = Told { machine: Machine::HERE, proxy: app.proxy() };
 
         let kept = runtime.block_on(async {
-            tokio::time::timeout(LONGEST_WAIT * 2, keep(link, queue, path.clone(), outbox, app.proxy())).await
+            tokio::time::timeout(LONGEST_WAIT * 2, keep(Some((link, queue)), path.clone(), None, outbox, told)).await
         });
 
         assert!(kept.is_ok(), "the link went on trying after the daemon was refused");
