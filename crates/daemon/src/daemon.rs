@@ -166,7 +166,7 @@ impl Daemon {
         let mut threads = HashMap::new();
         let (list, _) = broadcast::channel(LIST_BACKLOG);
         let accounts = Accounts::default();
-        let unknown = store.load_threads(|loaded| {
+        store.load_threads(|loaded| {
             let loaded = match loaded {
                 Ok(loaded) => loaded,
                 Err(error) => {
@@ -186,12 +186,6 @@ impl Daemon {
             let agent = constructor(Path::new(&stored.thread.folder), stored.kept.take());
             threads.insert(id, Served::taken_up(stored, agent, &store, &list, &accounts, &git));
         })?;
-        if let Some(why) = unknown {
-            eprintln!(
-                "nullcoded: cannot read every thread file to see what stored content it refers to, so no stored \
-                 content is removed until the daemon starts again: {why}"
-            );
-        }
         Ok(Self {
             agents,
             store,

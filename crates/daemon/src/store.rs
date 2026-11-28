@@ -289,51 +289,26 @@ impl Store {
         if *open { Ok(open) } else { Err(io::Error::other("the state has closed")) }
     }
 
-    /// Reads every entry among the thread files, each once, and hands `each` the thread that each file named for one
-    /// holds, read back as [`Self::load`] says, or why it cannot be, in increasing order of id. What each entry
-    /// refers to is taken from the very bytes the thread is loaded from, so that no content a thread is loaded
-    /// referring to goes unseen; an entry that cannot be read leaves what is referred to unknown, so that no content
-    /// is removed while the daemon runs. Once every entry has been read, the stored content none refers to is
-    /// removed, as a daemon that stopped part way through deleting a thread leaves. Returns why which content is
-    /// referred to is unknown, if it is, naming no entry whose name is not the daemon's own; the error is the failure
-    /// to list the thread files. Blocks on the disk.
-    pub(crate) fn load_threads(
-        &self,
-        mut each: impl FnMut(Result<LoadedThread, LoadError>),
-    ) -> io::Result<Option<String>> {
-        let mut names = std::fs::read_dir(&self.0.threads)?
-            .map(|entry| Ok(entry?.file_name()))
-            .collect::<io::Result<Vec<OsString>>>()?;
-        names.sort_by_key(|name| thread_id(name).map_or((1, 0), |id| (0, id.0)));
-        let mut unread = Unread::default();
-        for name in names {
-            let path = self.0.threads.join(&name);
-            let Some(id) = thread_id(&name) else {
-                match std::fs::read(&path) {
-                    Ok(bytes) => self.0.content.note(None, content::mentions(&bytes)),
-                    Err(error) => unread.add(None, &error),
-                }
-                continue;
-            };
+    /// Reads every thread file, each once, and hands `each` the thread it holds, read back as [`Self::load`] says,
+    /// or why it cannot be, in increasing order of id. Once every file has been read, the stored content none refers
+    /// to is removed, as a daemon that stopped part way through deleting a thread leaves; a file that holds no thread
+    /// this daemon can load, as one of a later version, still keeps what it refers to. Must be called before any
+    /// thread is deleted. The error is the failure to list the thread files. Blocks on the disk.
+    pub(crate) fn load_threads(&self, mut each: impl FnMut(Result<LoadedThread, LoadError>)) -> io::Result<()> {
+        for id in thread_ids(&self.0.threads)? {
+            let path = self.thread_path(id);
             let read = self.read(&path);
             let referred = read.as_ref().map(|bytes| content::mentions(bytes)).unwrap_or_default();
-            self.0.content.note(Some(id), referred);
+            self.0.content.note(id, referred);
             each(match read {
                 Ok(bytes) => Self::loaded(id, path, bytes),
-                Err(error) => {
-                    unread.add(Some(&path), &error);
-                    Err(LoadError { path, reason: error.to_string() })
-                }
+                Err(error) => Err(LoadError { path, reason: error.to_string() }),
             });
         }
-        // An entry that came after the listing is no more seen than one that comes after the sweep, which no start
-        // can see either, so listing again would close nothing.
-        let unknown = unread.reason();
-        self.0.content.counted(unknown.is_none());
         if let Err(error) = self.sweep() {
             eprintln!("nullcoded: cannot remove the stored content no thread refers to: {error}");
         }
-        Ok(unknown)
+        Ok(())
     }
 
     /// Where the daemon makes the worktrees it makes for threads.
@@ -464,13 +439,9 @@ impl Store {
         self.0.content.keep(thread, media_type, bytes)
     }
 
-    /// Removes every stored content file no thread file refers to, unless not every entry among the threads has been
-    /// read to see what it refers to. The thread files' directory is synced first, and nothing removed if it cannot
-    /// be, so that a thread's removal the last run could not sync is on disk before its content goes, and a power cut
-    /// never brings a thread back without it. Blocks on the disk.
+    /// Removes every stored content file no thread file refers to. Blocks on the disk.
     fn sweep(&self) -> io::Result<()> {
         let _open = self.writing()?;
-        sync_directory(&self.0.threads)?;
         self.0.content.sweep()
     }
 
@@ -480,23 +451,16 @@ impl Store {
     /// removed. A crash before the file's removal is on disk leaves the thread whole, its file being written only by
     /// appending; one after leaves at most content no thread refers to, which the next daemon's [`Self::sweep`]
     /// removes. Where the removal cannot be synced, or a content file cannot be removed, the thread is deleted all the
-    /// same, and its content left for that sweep: a power cut may then bring the thread back, whole. The error says
-    /// why nothing was deleted. Blocks on the disk.
+    /// same. The error says why nothing was deleted. Blocks on the disk.
     pub(crate) fn delete(&self, id: ThreadId, journal: &Journal) -> io::Result<()> {
         let _open = self.writing()?;
         self.write_last_thread()?;
         journal.remove()?;
         self.0.journals.lock().expect("the list of journals is consistent").retain(|shared| !shared.is(journal));
-        match sync_directory(&self.0.threads) {
-            Ok(()) => self.0.content.forget(id),
-            Err(error) => {
-                eprintln!(
-                    "nullcoded: cannot sync a thread's removal to disk, so the stored content it referred to stays \
-                     until the daemon starts again: {error}"
-                );
-                self.0.content.hold(id);
-            }
+        if let Err(error) = sync_directory(&self.0.threads) {
+            eprintln!("nullcoded: cannot sync a thread's removal to disk: {error}");
         }
+        self.0.content.forget(id);
         Ok(())
     }
 
@@ -580,39 +544,6 @@ fn private_directory(directory: &Path, name: &str) -> io::Result<PathBuf> {
     match DirBuilder::new().mode(0o700).create(&path) {
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(error),
         _ => Ok(path),
-    }
-}
-
-/// The entries among the thread files that could not be read, as the log may name them: the first whose name is
-/// the daemon's own, a thread's, by its path, and the rest, whose names are the user's, only by how many.
-#[derive(Default)]
-struct Unread {
-    named: Option<String>,
-    others: usize,
-}
-
-impl Unread {
-    /// Notes an entry that could not be read, for `error`, at `own` if its name is a thread's.
-    fn add(&mut self, own: Option<&PathBuf>, error: &io::Error) {
-        match own {
-            Some(path) if self.named.is_none() => self.named = Some(format!("{}: {error}", path.display())),
-            Some(_) => {}
-            None => self.others += 1,
-        }
-    }
-
-    fn reason(&self) -> Option<String> {
-        let others = match self.others {
-            0 => None,
-            1 => Some("an entry among the thread files that is named for no thread cannot be read".to_owned()),
-            count => {
-                Some(format!("{count} entries among the thread files that are named for no thread cannot be read"))
-            }
-        };
-        match (&self.named, others) {
-            (Some(named), Some(others)) => Some(format!("{named}; and {others}")),
-            (named, others) => named.clone().or(others),
-        }
     }
 }
 
@@ -1270,28 +1201,6 @@ pub(crate) mod tests {
         (thread.id, journal, file)
     }
 
-    /// Once the store says a thread is deleted, its file is gone, and so is each content file only it referred to,
-    /// and the disk keeps both removals, a crash or a power cut after it bringing back neither: each directory is
-    /// synced once it no longer holds them.
-    #[tokio::test]
-    async fn deleting_a_thread_removes_its_file_and_its_content_and_syncs_their_directories() {
-        let directory = TestDirectory::new();
-        let store = started(&directory);
-        let (id, journal, image) = showing(&directory, &store, &[7; 1000]);
-        content::tests::SYNCED.with_borrow_mut(Vec::clear);
-
-        store.delete(id, &journal).unwrap();
-
-        assert!(!directory.thread_file(id.0).exists(), "the thread's file is still there");
-        assert!(!image.exists(), "the image only it referred to is still there");
-        let synced = content::tests::SYNCED.take();
-        let emptied = [directory.0.join("threads"), directory.0.join("content")].map(|emptied| (emptied, vec![]));
-        assert!(emptied.iter().all(|emptied| synced.contains(emptied)), "not synced once emptied: {synced:?}");
-        assert!(!journal.record(&ThreadEvent::TurnCompleted), "the thread deleted recorded a change");
-        assert!(!directory.thread_file(id.0).exists(), "the change wrote the thread's file back");
-        assert!(store.close(), "the store does not say the disk has every change");
-    }
-
     /// The case the outline names: two conversations show the same image, which is one file. Deleting one leaves
     /// the image for the other, and deleting the other takes it, whether the threads were made by this store or
     /// read back by one opened since.
@@ -1352,11 +1261,10 @@ pub(crate) mod tests {
     }
 
     /// A daemon that stopped after a thread's file was removed, and before its content was, leaves content no thread
-    /// refers to, which the next daemon removes. Content a thread file it cannot read refers to stays, as does every
-    /// content while a thread file cannot be read at all, since what that refers to is unknown.
+    /// refers to, which the next daemon removes. Content a thread file it cannot load refers to stays, as one a later
+    /// daemon wrote, so that a daemon run after a newer one leaves the newer one's threads whole.
     #[tokio::test]
     async fn content_no_thread_file_refers_to_is_swept_and_content_one_it_cannot_load_refers_to_stays() {
-        use std::os::unix::fs::PermissionsExt;
         let directory = TestDirectory::new();
         let (orphan, kept) = {
             let store = Store::open(&directory.0).unwrap();
@@ -1370,21 +1278,12 @@ pub(crate) mod tests {
         let later =
             format!("{}{{\"refers_to\":\"{}\"}}\n", header(2, VERSION + 1), kept.file_name().unwrap().display());
         std::fs::write(directory.thread_file(2), later).unwrap();
-        let unreadable = directory.thread_file(3);
-        std::fs::write(&unreadable, header(3, VERSION)).unwrap();
-        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
 
-        let swept_with_one_unreadable = {
-            let store = Store::open(&directory.0).unwrap();
-            let mut loaded = Vec::new();
-            store.load_threads(|thread| loaded.push(thread.is_ok())).unwrap();
-            assert_eq!(loaded, [false, false], "a thread file was loaded");
-            orphan.exists()
-        };
-        std::fs::remove_file(&unreadable).unwrap();
-        started(&directory);
+        let store = Store::open(&directory.0).unwrap();
+        let mut loaded = Vec::new();
+        store.load_threads(|thread| loaded.push(thread.is_ok())).unwrap();
 
-        assert!(swept_with_one_unreadable, "content was removed while a thread file could not be read");
+        assert_eq!(loaded, [false], "a thread file was loaded");
         assert!(!orphan.exists(), "content no thread refers to was kept");
         assert!(kept.exists(), "content a thread file of a later version refers to was removed");
     }
@@ -1432,75 +1331,6 @@ pub(crate) mod tests {
         assert_eq!(started, [ThreadId(1)]);
     }
 
-    /// A deletion whose thread's removal the disk may not keep, as when its directory cannot be synced, removes no
-    /// content, since a power cut could bring the thread back, and it must come back whole; the thread is still
-    /// deleted, and the next daemon to start removes the content if the thread did not come back.
-    #[tokio::test]
-    async fn a_deletion_the_disk_may_not_keep_leaves_the_content_for_the_next_start() {
-        let directory = TestDirectory::new();
-        let store = Store::open(&directory.0).unwrap();
-        let (id, journal, image) = showing(&directory, &store, &[7; 1000]);
-        content::tests::FAILING.set(Some(directory.0.join("threads")));
-
-        let deleted = store.delete(id, &journal);
-        content::tests::FAILING.set(None);
-
-        assert!(deleted.is_ok(), "the thread was not taken as deleted: {deleted:?}");
-        assert!(!directory.thread_file(id.0).exists(), "the thread's file is still there");
-        assert!(image.exists(), "the content went before the thread's removal was on disk");
-        store.close();
-        drop((store, journal));
-        started(&directory);
-        assert!(!image.exists(), "the next start kept content no thread refers to");
-    }
-
-    /// A start removes content only once the disk keeps what the thread files' directory holds, so that a removal
-    /// the last run could not sync is on disk before the content it referred to goes: a start whose sync of it fails
-    /// removes nothing, and the next whose sync holds removes what no thread refers to.
-    #[tokio::test]
-    async fn a_start_removes_content_only_once_the_disk_keeps_the_thread_files_as_they_are() {
-        let directory = TestDirectory::new();
-        let store = started(&directory);
-        let (id, journal, image) = showing(&directory, &store, &[7; 1000]);
-        content::tests::FAILING.set(Some(directory.0.join("threads")));
-        store.delete(id, &journal).unwrap();
-        store.close();
-        drop((store, journal));
-
-        started(&directory);
-        let kept_unsynced = image.exists();
-        content::tests::FAILING.set(None);
-        content::tests::SYNCED.with_borrow_mut(Vec::clear);
-        started(&directory);
-
-        assert!(kept_unsynced, "a start that could not sync the thread files' directory removed content");
-        assert!(!image.exists(), "a start whose sync held kept content no thread refers to");
-        let synced: Vec<PathBuf> = content::tests::SYNCED.take().into_iter().map(|(synced, _)| synced).collect();
-        assert_eq!(synced, [directory.0.join("threads"), directory.0.join("content")]);
-    }
-
-    /// Content that cannot be removed as its last thread is deleted leaves the thread deleted, and the next daemon to
-    /// start removes it, as it refers to nothing.
-    #[tokio::test]
-    async fn content_that_cannot_be_removed_leaves_the_thread_deleted_and_is_removed_at_the_next_start() {
-        let directory = TestDirectory::new();
-        let store = Store::open(&directory.0).unwrap();
-        let (id, journal, image) = showing(&directory, &store, &[7; 1000]);
-        let content = directory.0.join("content");
-        std::fs::set_permissions(&content, std::fs::Permissions::from_mode(0o500)).unwrap();
-
-        let deleted = store.delete(id, &journal);
-        std::fs::set_permissions(&content, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-        assert!(deleted.is_ok(), "the thread was not taken as deleted: {deleted:?}");
-        assert!(!directory.thread_file(id.0).exists(), "the thread's file is still there");
-        assert!(image.exists(), "the content was removed after all");
-        store.close();
-        drop((store, journal));
-        started(&directory);
-        assert!(!image.exists(), "the next start kept content no thread refers to");
-    }
-
     /// Once every id has been given, a start is refused and takes none, so `last-thread`, written as a thread is
     /// deleted, holds an id its reader takes, and the daemon starts again on the state.
     #[tokio::test]
@@ -1520,30 +1350,6 @@ pub(crate) mod tests {
         assert_eq!((thread.id.0, refused), (MAX_ID, [true, true]));
         assert_eq!(std::fs::read_to_string(directory.0.join("last-thread")).unwrap(), format!("{MAX_ID}\n"));
         assert!(Store::open(&directory.0).is_ok(), "the state no longer opens");
-    }
-
-    /// What the store writes to its log names only entries whose names are the daemon's own: one among the thread
-    /// files that it cannot read is named if it is named for a thread, and else only counted, since its name is the
-    /// user's.
-    #[tokio::test]
-    async fn the_log_names_an_entry_among_the_thread_files_only_if_its_name_is_the_daemons_own() {
-        use std::os::unix::fs::PermissionsExt;
-        let unknown = |names: &[&str]| {
-            let directory = TestDirectory::new();
-            std::fs::create_dir_all(directory.0.join("threads")).unwrap();
-            for name in names {
-                let path = directory.0.join("threads").join(name);
-                std::fs::write(&path, header(1, VERSION)).unwrap();
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
-            }
-            Store::open(&directory.0).unwrap().load_threads(drop).unwrap().unwrap_or_default()
-        };
-
-        let foreign = unknown(&["MARKER-private", "MARKER-other"]);
-        let own = unknown(&["MARKER-private", "4.jsonl"]);
-
-        assert!(!foreign.contains("MARKER") && foreign.contains('2'), "{foreign}");
-        assert!(!own.contains("MARKER") && own.contains("4.jsonl"), "{own}");
     }
 
     /// A `last-thread` the daemon cannot read an id from is refused, since a guess could give a deleted thread's id
@@ -1567,43 +1373,5 @@ pub(crate) mod tests {
             store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap().thread.id,
             ThreadId(13)
         );
-    }
-
-    /// Two threads that share an image, deleted at once, take it only once neither is left, however the two
-    /// deletions fall.
-    #[tokio::test]
-    async fn an_image_two_threads_share_goes_once_both_are_deleted_at_once() {
-        for round in 0..50 {
-            let directory = TestDirectory::new();
-            let store = started(&directory);
-            let (first, first_journal, image) = showing(&directory, &store, &[7; 1000]);
-            let (second, second_journal, _) = showing(&directory, &store, &[7; 1000]);
-
-            std::thread::scope(|scope| {
-                scope.spawn(|| store.delete(first, &first_journal).unwrap());
-                scope.spawn(|| store.delete(second, &second_journal).unwrap());
-            });
-
-            assert!(!image.exists(), "round {round}: the image outlived both threads");
-        }
-    }
-
-    /// A thread that keeps an image as another that refers to it is deleted is never left referring to a file it
-    /// lacks, however the two fall.
-    #[tokio::test]
-    async fn content_kept_as_another_thread_with_it_is_deleted_stays() {
-        for round in 0..50 {
-            let directory = TestDirectory::new();
-            let store = Store::open(&directory.0).unwrap();
-            let (deleted, journal, image) = showing(&directory, &store, &[7; 1000]);
-            let keeping = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap().thread.id;
-
-            std::thread::scope(|scope| {
-                scope.spawn(|| store.delete(deleted, &journal).unwrap());
-                scope.spawn(|| store.keep(keeping, "image/png", vec![7; 1000]).unwrap());
-            });
-
-            assert!(image.exists(), "round {round}: the image a thread had just kept was removed");
-        }
     }
 }

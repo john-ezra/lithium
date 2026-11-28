@@ -369,28 +369,3 @@ fn deleting_a_thread_the_daemon_does_not_have_is_refused_and_the_connection_kept
     assert!(matches!(&answer[..], [DaemonMessage::Refused { .. }]), "{answer:?}");
     assert_eq!(listed, Vec::<ThreadSummary>::new());
 }
-
-/// What the daemon loads, the sweep at its start keeps: a thread whose line names its image with a JSON escape, as
-/// another writer of JSON may, still shows the image, and the image stays.
-#[test]
-fn an_image_a_thread_names_with_a_json_escape_is_kept_as_the_thread_still_shows_it() {
-    let path = SocketPath::new();
-    let first = Run::start(&path, agents());
-    let id = first.block_on(async {
-        let (mut client, mut thread) = Client::with_thread(&path.0, "attaching", &temp_folder()).await;
-        client.exchange(&mut thread, "Show me").await;
-        thread.id
-    });
-    first.stop();
-    let [image] = &content_files(&path)[..] else { panic!("not one image: {:?}", content_files(&path)) };
-    let file = std::fs::read_to_string(thread_file(&path, id)).unwrap();
-    let escaped = format!("\\u{:04x}{}", u32::from(image.as_bytes()[0]), &image[1..]);
-    std::fs::write(thread_file(&path, id), file.replace(image.as_str(), &escaped)).unwrap();
-
-    let second = Run::start(&path, agents());
-    let shown = second.block_on(async { stored_image(&Client::join(&path.0).await.open(id).await) });
-    second.stop();
-
-    assert_eq!(&shown, image, "the thread no longer shows the image");
-    assert_eq!(content_files(&path), std::slice::from_ref(image), "the image the thread shows was removed");
-}

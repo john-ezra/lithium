@@ -30,44 +30,20 @@ pub(super) struct Content {
 struct State {
     /// The number of the next incoming file.
     next: u64,
-    references: References,
-}
-
-/// What the thread files refer to, as read when the daemon started, and since kept for each thread.
-#[derive(Default)]
-struct References {
-    /// The content each thread file named for a thread may refer to, by the thread. A thread that is not here, such as
-    /// one deleted, keeps nothing.
+    /// The content each thread file may refer to, by the thread, as read when the daemon started, and since kept. A
+    /// thread that is not here, such as one deleted, keeps nothing.
     threads: HashMap<ThreadId, HashSet<ContentHash>>,
-    /// The content anything else may refer to: a file among the threads that is named for none, or a thread deleted
-    /// whose removal is not known to be the end of its file, which could still be, or come back. It stays while the
-    /// daemon runs.
-    held: HashSet<ContentHash>,
-    /// Whether every entry among the thread files has been read to see what it refers to, and why not all could be,
-    /// if not: until all have been, no content can be known to be referred to by none, and none is removed.
-    counted: Counted,
 }
 
-#[derive(Default)]
-enum Counted {
-    /// The entries have yet to be read.
-    #[default]
-    NotYet,
-    Whole,
-    /// Some entry could not be read.
-    Unknown,
-}
-
-impl References {
+impl State {
     fn refer_to(&self, hash: &ContentHash) -> bool {
-        self.held.contains(hash) || self.threads.values().any(|referred| referred.contains(hash))
+        self.threads.values().any(|referred| referred.contains(hash))
     }
 }
 
 impl Content {
     /// Opens the content in `directory`, the store's own, removing what a daemon that died left half written. Only the
-    /// store's holder may call it, so no other daemon is writing there. No content is removed until every entry among
-    /// the thread files has been noted, as [`Self::counted`] says.
+    /// store's holder may call it, so no other daemon is writing there.
     pub(super) fn open(directory: PathBuf) -> io::Result<Self> {
         for entry in std::fs::read_dir(&directory)? {
             let entry = entry?;
@@ -75,22 +51,12 @@ impl Content {
                 std::fs::remove_file(entry.path())?;
             }
         }
-        Ok(Self { directory, state: Mutex::new(State { next: 0, references: References::default() }) })
+        Ok(Self { directory, state: Mutex::new(State { next: 0, threads: HashMap::new() }) })
     }
 
-    /// Notes that an entry among the thread files, named for `thread` if it is, refers to `referred`.
-    pub(super) fn note(&self, thread: Option<ThreadId>, referred: HashSet<ContentHash>) {
-        let mut state = self.lock();
-        match thread {
-            Some(thread) => state.references.threads.entry(thread).or_default().extend(referred),
-            None => state.references.held.extend(referred),
-        }
-    }
-
-    /// Takes it that every entry among the thread files has been noted, whole if every one could be read, and else
-    /// not, in which case no content is removed while the daemon runs.
-    pub(super) fn counted(&self, whole: bool) {
-        self.lock().references.counted = if whole { Counted::Whole } else { Counted::Unknown };
+    /// Notes that the thread file of `thread` refers to `referred`.
+    pub(super) fn note(&self, thread: ThreadId, referred: HashSet<ContentHash>) {
+        self.lock().threads.entry(thread).or_default().extend(referred);
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -100,7 +66,7 @@ impl Content {
 
     /// Notes `thread`, just made, which refers to nothing yet, as one that may keep content.
     pub(super) fn begin(&self, thread: ThreadId) {
-        self.lock().references.threads.entry(thread).or_default();
+        self.lock().threads.entry(thread).or_default();
     }
 
     /// Keeps `bytes`, whose media type is `media_type`, for `thread`, and returns how a conversation refers to them.
@@ -117,8 +83,8 @@ impl Content {
         let path = self.directory.join(sha256.to_string());
         {
             let mut state = self.lock();
-            let State { next, references } = &mut *state;
-            let Some(referred) = references.threads.get_mut(&thread) else {
+            let State { next, threads } = &mut *state;
+            let Some(referred) = threads.get_mut(&thread) else {
                 return Err(io::Error::new(io::ErrorKind::NotFound, "the conversation has been deleted"));
             };
             if !path.exists() {
@@ -134,18 +100,9 @@ impl Content {
     /// does. Blocks on the disk.
     pub(super) fn forget(&self, thread: ThreadId) {
         let mut state = self.lock();
-        let referred = state.references.threads.remove(&thread).unwrap_or_default();
-        let unreferred: Vec<ContentHash> =
-            referred.into_iter().filter(|hash| !state.references.refer_to(hash)).collect();
-        self.remove(&state, unreferred);
-    }
-
-    /// Forgets `thread`, which keeps nothing more, and holds what it referred to while the daemon runs, removing
-    /// none of it, for a thread whose removal the disk may not have kept.
-    pub(super) fn hold(&self, thread: ThreadId) {
-        let mut state = self.lock();
-        let referred = state.references.threads.remove(&thread).unwrap_or_default();
-        state.references.held.extend(referred);
+        let referred = state.threads.remove(&thread).unwrap_or_default();
+        let unreferred: Vec<ContentHash> = referred.into_iter().filter(|hash| !state.refer_to(hash)).collect();
+        self.remove(unreferred);
     }
 
     /// Removes every content file no thread file refers to, as a daemon that stopped between removing a thread's
@@ -156,20 +113,16 @@ impl Content {
         for entry in std::fs::read_dir(&self.directory)? {
             let name = entry?.file_name();
             let Some(hash) = name.to_str().and_then(|name| name.parse::<ContentHash>().ok()) else { continue };
-            if !state.references.refer_to(&hash) {
+            if !state.refer_to(&hash) {
                 unreferred.push(hash);
             }
         }
-        self.remove(&state, unreferred);
+        self.remove(unreferred);
         Ok(())
     }
 
-    /// Removes the files of `contents`, none of which a thread refers to, unless which content is referred to is
-    /// not known whole, and has the disk keep their removal.
-    fn remove(&self, state: &State, contents: Vec<ContentHash>) {
-        if !matches!(state.references.counted, Counted::Whole) || contents.is_empty() {
-            return;
-        }
+    /// Removes the files of `contents`, none of which a thread refers to. Called with the content store held.
+    fn remove(&self, contents: Vec<ContentHash>) {
         for hash in contents {
             let path = self.directory.join(hash.to_string());
             match std::fs::remove_file(&path) {
@@ -178,9 +131,6 @@ impl Content {
                 }
                 _ => {}
             }
-        }
-        if let Err(error) = sync_directory(&self.directory) {
-            eprintln!("nullcoded: cannot sync {} to disk: {error}", self.directory.display());
         }
     }
 
@@ -202,12 +152,7 @@ impl Content {
             let _ = std::fs::remove_file(&incoming);
             return Err(error);
         }
-        let synced = sync_directory(&self.directory);
-        if synced.is_err() {
-            // A power cut could undo the rename, and a later keep trusts whatever is under the name.
-            let _ = std::fs::remove_file(path);
-        }
-        synced
+        sync_directory(&self.directory)
     }
 }
 
@@ -217,51 +162,17 @@ pub(super) fn sync_directory(directory: &Path) -> io::Result<()> {
     if tests::failing(directory) {
         return Err(io::Error::other("the test has this directory's sync fail"));
     }
-    File::open(directory)?.sync_all()?;
-    #[cfg(test)]
-    tests::SYNCED.with_borrow_mut(|synced| synced.push(tests::listed(directory)));
-    Ok(())
+    File::open(directory)?.sync_all()
 }
 
-/// Every SHA-256 written in `bytes`: each run of exactly 64 lowercase hexadecimal digits, each written as itself or
-/// as a JSON escape, as any JSON string may hold it. Every line is read so, whether or not it is JSON this daemon
-/// reads, so that what a thread file refers to is found whatever version wrote it and whatever reads it.
+/// Every SHA-256 written in `bytes`: each run of exactly 64 lowercase hexadecimal digits, read so whether or not the
+/// line holding it is JSON this daemon reads, so that what a thread file refers to is found whatever version wrote it.
 pub(super) fn mentions(bytes: &[u8]) -> HashSet<ContentHash> {
-    let mut found = HashSet::new();
-    let mut run = Vec::with_capacity(64);
-    let mut end_run = |run: &mut Vec<u8>| {
-        if run.len() == 64
-            && let Some(hash) = std::str::from_utf8(run).ok().and_then(|run| run.parse().ok())
-        {
-            found.insert(hash);
-        }
-        run.clear();
-    };
-    let mut at = 0;
-    while at < bytes.len() {
-        // Taken left to right, an escape is read as JSON reads it: a backslash and the character it escapes, or
-        // `\u` and four hexadecimal digits.
-        let (character, taken) = match &bytes[at..] {
-            [b'\\', b'u', code @ ..] if let Some(code) = code.get(..4).and_then(escaped) => (code, 6),
-            [b'\\', _, ..] => (None, 2),
-            [byte, ..] => (Some(*byte), 1),
-            [] => unreachable!("there is a byte at every place before the end"),
-        };
-        match character.filter(|character| matches!(character, b'0'..=b'9' | b'a'..=b'f')) {
-            Some(digit) => run.push(digit),
-            None => end_run(&mut run),
-        }
-        at += taken;
-    }
-    end_run(&mut run);
-    found
-}
-
-/// The character the four hexadecimal digits of a JSON `\u` escape, `code`, name, if it is one byte of ASCII, and
-/// `Some(None)` for any other.
-fn escaped(code: &[u8]) -> Option<Option<u8>> {
-    let code = u16::from_str_radix(std::str::from_utf8(code).ok()?, 16).ok()?;
-    Some(u8::try_from(code).ok().filter(u8::is_ascii))
+    bytes
+        .split(|byte| !matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        .filter(|run| run.len() == 64)
+        .filter_map(|run| std::str::from_utf8(run).ok()?.parse().ok())
+        .collect()
 }
 
 /// The longest run of whole UTF-8 characters, at most [`PREVIEW_LIMIT`] bytes, that `bytes` open with.
@@ -282,8 +193,6 @@ pub(super) mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     thread_local! {
-        /// Each directory this thread has synced, as it was listed once synced.
-        pub(in crate::store) static SYNCED: std::cell::RefCell<Vec<(PathBuf, Vec<String>)>> = Default::default();
         /// The directory whose syncs on this thread fail, if one does.
         pub(in crate::store) static FAILING: std::cell::RefCell<Option<PathBuf>> =
             const { std::cell::RefCell::new(None) };
@@ -298,14 +207,6 @@ pub(super) mod tests {
             std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o500)).unwrap();
         }
         failing
-    }
-
-    /// `directory`, and the names of what it holds, in order.
-    pub(in crate::store) fn listed(directory: &Path) -> (PathBuf, Vec<String>) {
-        let entries = std::fs::read_dir(directory).into_iter().flatten().flatten();
-        let mut names: Vec<String> = entries.map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
-        names.sort();
-        (directory.to_owned(), names)
     }
 
     /// The store in `directory`, opened, and a thread it has made, to keep content for.
@@ -390,27 +291,6 @@ pub(super) mod tests {
         );
     }
 
-    /// A content file under its name is taken to be on disk, so one whose rename might not be cannot stay there for
-    /// a later keep to trust.
-    #[test]
-    fn content_whose_directory_cannot_be_synced_is_not_left_under_its_name() {
-        let directory = TestDirectory::new();
-        let (store, thread) = keeping(&directory);
-        let content = directory.0.join("content");
-        let mode = |mode| std::fs::set_permissions(&content, std::fs::Permissions::from_mode(mode)).unwrap();
-
-        // Writable and searchable but not readable: the file is written and renamed, and the directory cannot be
-        // opened to sync it.
-        mode(0o300);
-        let failed = store.keep(thread, "image/png", b"abc".to_vec());
-        mode(0o700);
-
-        assert!(failed.is_err(), "the directory was synced after all: {failed:?}");
-        assert_eq!(stored_files(&directory), Vec::<PathBuf>::new(), "the content was left under its name");
-        store.keep(thread, "image/png", b"abc".to_vec()).unwrap();
-        assert_eq!(stored_files(&directory).len(), 1);
-    }
-
     #[test]
     fn opening_removes_content_a_dead_daemon_left_half_written_and_keeps_the_rest() {
         let directory = TestDirectory::new();
@@ -426,30 +306,5 @@ pub(super) mod tests {
         let Attachment::Stored { sha256, .. } = kept else { panic!("not stored") };
         assert_eq!(stored_files(&directory), [directory.0.join("content").join(sha256.to_string())]);
         assert_eq!(store.keep(thread, "image/png", b"kept".to_vec()).unwrap(), kept);
-    }
-
-    /// The hashes a thread file names are read as JSON reads its strings, escapes and all, so that what the daemon
-    /// would load, the sweep keeps, and nothing an escape only seems to hold is taken for a hash.
-    #[test]
-    fn a_hash_is_found_as_json_reads_it_whether_its_digits_are_written_as_themselves_or_escaped() {
-        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        let found = |line: &str| mentions(line.as_bytes()).into_iter().map(|hash| hash.to_string()).collect::<Vec<_>>();
-        let escaped_first = format!(r#"{{"sha256":"\u0062{}"}}"#, &hash[1..]);
-        let escaped_last = format!(r#"{{"sha256":"{}\u0064"}}"#, &hash[..63]);
-        let escaped_capital = format!(r#"{{"sha256":"{}\u0044"}}"#, &hash[..63]);
-        let after_backslash = format!(r#"{{"text":"\\{hash}"}}"#);
-        let escape_written_out = format!(r#"{{"text":"\\u0062{}"}}"#, &hash[1..]);
-
-        assert_eq!(found(&format!(r#"{{"sha256":"{hash}"}}"#)), [hash]);
-        assert_eq!(found(&escaped_first), [hash]);
-        assert_eq!(found(&escaped_last), [hash]);
-        assert_eq!(
-            found(&escaped_capital),
-            Vec::<String>::new(),
-            "an escape of a capital letter was taken for a digit"
-        );
-        assert_eq!(found(&after_backslash), [hash]);
-        assert_eq!(found(&escape_written_out), Vec::<String>::new(), "a backslash written out began an escape");
-        assert_eq!(found(&format!("{hash}0")), Vec::<String>::new(), "65 digits were taken for a hash");
     }
 }
