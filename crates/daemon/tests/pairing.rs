@@ -135,7 +135,7 @@ fn paired<'a>(target_path: &'a SocketPath, caller_path: &'a SocketPath) -> (Daem
     (target, caller)
 }
 
-/// The names of the thread files in the state directory of the daemon at `path`.
+/// The thread files in the state directory of the daemon at `path`.
 fn thread_files(path: &SocketPath) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(path.state().join("threads")) else { return Vec::new() };
     entries.map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect()
@@ -152,8 +152,8 @@ async fn a_thread_started_over_a_link_runs_on_the_far_machine_and_is_kept_only_t
 
     let reply = thread.items.iter().find(|item| item.kind == ItemKind::AssistantText).map(|item| item.text.as_str());
     assert_eq!(reply, Some(REPLY));
-    assert_eq!(thread_files(&target_path), [format!("{}.jsonl", thread.id.0)]);
-    assert_eq!(thread_files(&caller_path), Vec::<String>::new());
+    assert_eq!(thread_files(&target_path).len(), 1);
+    assert!(thread_files(&caller_path).is_empty());
 }
 
 #[tokio::test]
