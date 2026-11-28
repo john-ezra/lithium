@@ -694,25 +694,17 @@ impl Following<'_> {
     }
 
     /// Reads the whole of Codex's request `id`, `message`, a request of this turn of the kind `kind`, and puts it to
-    /// the user, or turns it away: one Null Code cannot read, refused, and one it cannot show, or any once the user has
-    /// interrupted the turn, declined.
+    /// the user, or turns it away: one Null Code cannot read, refused, and any once the user has interrupted the turn,
+    /// declined.
     async fn ask(&mut self, id: RequestId, kind: Asking, message: &Unread) {
         let request = match kind.read(message) {
             Ok(request) => request,
             Err(error) => return refuse_unreadable(&mut self.server.adapter, &id, &error),
         };
-        let Some(translator) = &self.translator else {
+        let Some(translator) = self.translator.as_ref().filter(|_| !self.interrupted) else {
             return turn_away(&mut self.server.adapter, &id, Some(kind));
         };
-        let question = match ask::question(translator, &request) {
-            Ok(question) if !self.interrupted => question,
-            Ok(_) => return turn_away(&mut self.server.adapter, &id, Some(kind)),
-            Err(why) => {
-                eprintln!("nullcoded: declined a request of Codex's that Null Code cannot show, as {why}");
-                return turn_away(&mut self.server.adapter, &id, Some(kind));
-            }
-        };
-        let Question { call, text, detail, deliberate, asked } = question;
+        let Question { call, text, detail, deliberate, asked } = ask::question(translator, &request);
         let detail = detail.join("\n");
         let call = self.items.get(&call);
         let item = self.turn.ask(&text, call, deliberate, (!detail.is_empty()).then_some(detail.as_str())).await;
