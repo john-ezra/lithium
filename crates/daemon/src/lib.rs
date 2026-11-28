@@ -21,6 +21,7 @@ mod delegation;
 mod files;
 mod git;
 mod git_actions;
+mod github;
 mod head;
 mod jsonrpc;
 mod machines;

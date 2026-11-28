@@ -458,6 +458,11 @@ impl Daemon {
         Some(async move { git.action_status(Path::new(&folder)).await })
     }
 
+    /// The `git` the daemon runs, which runs the user's own programs for a thread too, as `gh`.
+    pub(crate) fn git(&self) -> &Git {
+        &self.git
+    }
+
     /// What a Git action of the thread `id` is carried out with, if there is such a thread.
     pub(crate) fn acting(&self, id: ThreadId) -> Option<Acting> {
         let threads = self.lock();

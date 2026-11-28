@@ -1,11 +1,11 @@
 use nullcode_protocol::{
     Answer, Attachment, Bytes, Change, ChangedFile, Choice, ClientMessage, Command, CommandList, ContentHash, Contents,
     Cut, DaemonMessage, DelegatedFrom, Delivery, Diff, FileDiff, FileEntry, GitAct, GitAction, GitDone, GitStatus,
-    Head, Heard, Hello, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, Model, ModelList, ModelOption, Models,
-    NewWorktree, OptionValue, Options, Question, Questions, Remembered, Removable, Reply, Request, RuntimeMode,
-    Selection, SendId, Setting, Settings, Since, Skill, Takes, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId,
-    TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Uncommitted, Used, WaitingMessage, Window,
-    decode, encode,
+    Head, Heard, Hello, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, LinkSource, Model, ModelList,
+    ModelOption, Models, NewWorktree, OptionValue, Options, PullRequestLink, Question, Questions, Remembered,
+    Removable, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Since, Skill, Takes, Task, TaskEnd,
+    TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary,
+    Uncommitted, Used, WaitingMessage, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -88,7 +88,15 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         delivered: None,
     };
     let ended = Some(TaskEnd { status: TaskStatus::Interrupted, result: attachments[0].clone() });
+    let link = PullRequestLink {
+        host: "github.com".to_owned(),
+        repository: "owner/name".to_owned(),
+        number: 7,
+        url: "https://github.com/Owner/Name/pull/7".to_owned(),
+        source: LinkSource::Created,
+    };
     let snapshot = Thread {
+        pull_requests: vec![link.clone(), PullRequestLink { source: LinkSource::Agent, ..link.clone() }],
         id: thread,
         started_by: Some(SendId::new().unwrap()),
         agent: "Test agent".to_owned(),
@@ -372,6 +380,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Failed, result: attachments[0].clone() },
         ThreadEvent::TaskDelivered { task: 1 },
         ThreadEvent::WakeWaiting { item, text: text.clone(), tasks: vec![1, 2] },
+        ThreadEvent::PullRequestLinked { link: link.clone() },
+        ThreadEvent::PullRequestUnlinked { host: link.host.clone(), repository: link.repository.clone(), number: 7 },
     ] {
         round_trip(&DaemonMessage::Event { thread, event });
     }
