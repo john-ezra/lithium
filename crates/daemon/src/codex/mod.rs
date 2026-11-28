@@ -87,9 +87,9 @@ impl Codex {
             move |thread, folder: PathBuf, issued| -> Pin<Box<dyn Future<Output = _> + Send>> {
                 let (mut command, groups) = (command(), groups.clone());
                 command.env_clear().envs(environment.iter().cloned()).current_dir(folder);
-                Box::pin(
-                    async move { Adapter::spawn(&mut command, "Codex's app-server", thread, &groups, issued).await },
-                )
+                Box::pin(async move {
+                    Adapter::spawn(&mut command, "Codex's app-server", Some(thread), &groups, issued).await
+                })
             }
         };
         Self { launch: Arc::new(launch), groups, bridge: None }

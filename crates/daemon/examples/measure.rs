@@ -202,7 +202,12 @@ async fn converse(socket: &Path, agent: &str, folder: &Path, turns: usize) -> st
     for _ in 0..turns {
         let text = words.prose(40, 240);
         writer
-            .write_all(&encode(&ClientMessage::Send { thread: thread.id, text, send_id: SendId::new().unwrap() }))
+            .write_all(&encode(&ClientMessage::Send {
+                thread: thread.id,
+                text,
+                send_id: SendId::new().unwrap(),
+                selection: None,
+            }))
             .await?;
         loop {
             match decode(&next().await?)? {

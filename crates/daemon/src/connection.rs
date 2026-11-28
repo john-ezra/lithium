@@ -63,10 +63,10 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
     let (outbox, mut queue) = mpsc::channel(MESSAGES_IN_FLIGHT);
     // Dropped with the connection, which stops following its threads.
     let mut followed = JoinSet::new();
-    // The diff the client asked for last, while it is being read, and each question of a thread's worktree, while Git
-    // counts what it holds. Each is answered once it is read, after whatever came between, which is why its answer
-    // names what it answers. A diff ends the diff before it, and the connection's end ends them all, each ending every
-    // `git` still reading for it.
+    // The diff the client asked for last, while it is being read, each question of a thread's worktree, while Git
+    // counts what it holds, and the models it asked for. Each is answered once it is read, after whatever came
+    // between, which is why its answer names what it answers. A diff ends the diff before it, and the connection's end
+    // ends them all, each ending every `git` still reading for it.
     let mut reading = JoinSet::new();
     let mut asked: Option<AbortHandle> = None;
     // Each thread the connection follows, by what hands its follower a start of it sent again.
@@ -131,14 +131,15 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                             let (threads, changes) = daemon.list();
                             followed.spawn(follow_list(daemon.clone(), changes, outbox.clone()));
                             daemon.read_heads();
-                            DaemonMessage::List { agents: daemon.agents(), threads }
+                            DaemonMessage::List { agents: daemon.agents(), choosing: daemon.choosing(), threads }
                         };
                         writer.send(&answer).await?;
                         continue;
                     }
                     // A client may name a thread another has just deleted, which it has yet to be told of.
-                    ClientMessage::Send { thread: id, text, send_id } => {
-                        let Some(Err(reason)) = daemon.thread(id).map(|thread| thread.send(text, send_id)) else {
+                    ClientMessage::Send { thread: id, text, send_id, selection } => {
+                        let sent = daemon.thread(id).map(|thread| thread.send(text, send_id, selection));
+                        let Some(Err(reason)) = sent else {
                             continue;
                         };
                         writer.send(&DaemonMessage::NotKept { thread: id, send_id, reason }).await?;
@@ -221,6 +222,13 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         if let Some((terminal, _)) = terminals.get(&id) {
                             terminal.resize(size);
                         }
+                        continue;
+                    }
+                    ClientMessage::Models { agent } => {
+                        let (models, outbox) = (daemon.models(agent.clone()), outbox.clone());
+                        reading.spawn(async move {
+                            let _ = outbox.send(DaemonMessage::Models { agent, models: models.await }).await;
+                        });
                         continue;
                     }
                     ClientMessage::Diff { thread: id, request } => {
@@ -578,7 +586,7 @@ async fn follow_list(
             Err(RecvError::Lagged(_)) => {
                 let threads;
                 (threads, changes) = daemon.list();
-                DaemonMessage::List { agents: daemon.agents(), threads }
+                DaemonMessage::List { agents: daemon.agents(), choosing: daemon.choosing(), threads }
             }
             Err(RecvError::Closed) => return None,
         };

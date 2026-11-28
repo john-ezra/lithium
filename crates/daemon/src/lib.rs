@@ -28,7 +28,10 @@ mod test_agent;
 mod thread;
 mod tools;
 
-pub use agent::{Agent, Constructor, EndedFuture, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
+pub use agent::{
+    Agent, Constructor, EndedFuture, FromUser, ListFuture, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture,
+    WakeFuture,
+};
 pub use antigravity::{Antigravity, AntigravityAgent};
 pub use child::Adapter;
 pub use claude::{ADAPTER as CLAUDE_ADAPTER, Claude, ClaudeAgent, takes_up as claude_takes_up};

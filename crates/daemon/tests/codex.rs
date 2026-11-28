@@ -421,7 +421,14 @@ async fn a_recorded_turn_the_user_interrupts_ends_as_interrupted() {
     start_daemon(&path, scripted(recording.processes, given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
-    client.send(ClientMessage::Send { thread: thread.id, text: prompt.clone(), send_id: SendId::new().unwrap() }).await;
+    client
+        .send(ClientMessage::Send {
+            thread: thread.id,
+            text: prompt.clone(),
+            send_id: SendId::new().unwrap(),
+            selection: None,
+        })
+        .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == UserMessage)).await;
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
@@ -446,7 +453,14 @@ async fn a_recorded_turn_interrupted_while_its_command_runs_ends_the_command_wit
     start_daemon(&path, scripted(recording.processes, given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
-    client.send(ClientMessage::Send { thread: thread.id, text: prompt.clone(), send_id: SendId::new().unwrap() }).await;
+    client
+        .send(ClientMessage::Send {
+            thread: thread.id,
+            text: prompt.clone(),
+            send_id: SendId::new().unwrap(),
+            selection: None,
+        })
+        .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == ToolCall)).await;
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
@@ -544,6 +558,7 @@ async fn answering(exchanges: Vec<Exchange>, prompts: &[&str], answer: Option<An
                 thread: thread.id,
                 text: (*prompt).to_owned(),
                 send_id: SendId::new().unwrap(),
+                selection: None,
             })
             .await;
         let asked = |thread: &Thread| thread.items.iter().any(|item| item.kind == PermissionRequest);
@@ -667,7 +682,12 @@ async fn a_request_open_when_the_user_interrupts_is_declined_after_the_interrupt
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
     client
-        .send(ClientMessage::Send { thread: thread.id, text: "Tidy up".to_owned(), send_id: SendId::new().unwrap() })
+        .send(ClientMessage::Send {
+            thread: thread.id,
+            text: "Tidy up".to_owned(),
+            send_id: SendId::new().unwrap(),
+            selection: None,
+        })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
@@ -1059,7 +1079,12 @@ fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_th
     let before = running.block_on(async {
         let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
         client
-            .send(ClientMessage::Send { thread: thread.id, text: prompts[0].clone(), send_id: SendId::new().unwrap() })
+            .send(ClientMessage::Send {
+                thread: thread.id,
+                text: prompts[0].clone(),
+                send_id: SendId::new().unwrap(),
+                selection: None,
+            })
             .await;
         client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
         let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().id;
@@ -1263,7 +1288,9 @@ async fn answering_recorded(recording: Recording, answer: Answer) -> (Thread, Ve
     start_daemon(&path, scripted(recording.processes, given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
-    client.send(ClientMessage::Send { thread: thread.id, text: prompt, send_id: SendId::new().unwrap() }).await;
+    client
+        .send(ClientMessage::Send { thread: thread.id, text: prompt, send_id: SendId::new().unwrap(), selection: None })
+        .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
     let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().id;
     client.send(ClientMessage::Answer { thread: thread.id, item: asked, answer }).await;
@@ -1449,7 +1476,12 @@ async fn an_interrupt_while_codex_is_being_started_ends_the_turn_at_once_and_not
         let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
         client
-            .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+            .send(ClientMessage::Send {
+                thread: thread.id,
+                text: "First".to_owned(),
+                send_id: SendId::new().unwrap(),
+                selection: None,
+            })
             .await;
         client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
         until("Codex was asked who is signed in to it", || sent_to(&launches, 1).len() == 3).await;
@@ -1524,7 +1556,12 @@ async fn a_turn_codex_ends_once_interrupted_keeps_its_app_server_for_the_next_me
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
     client
-        .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+        .send(ClientMessage::Send {
+            thread: thread.id,
+            text: "First".to_owned(),
+            send_id: SendId::new().unwrap(),
+            selection: None,
+        })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
@@ -1557,7 +1594,12 @@ async fn an_interrupt_before_codex_names_the_turn_ends_it_at_once_and_stops_the_
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
     client
-        .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+        .send(ClientMessage::Send {
+            thread: thread.id,
+            text: "First".to_owned(),
+            send_id: SendId::new().unwrap(),
+            selection: None,
+        })
         .await;
     client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
     until("Codex was sent the message", || sent_to(&launches, 1).len() == 5).await;
@@ -1629,7 +1671,12 @@ async fn an_app_server_that_does_not_stop_when_interrupted_is_ended_with_what_it
     start_daemon(&path, stand_in(&launches, "ignores"));
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
     client
-        .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+        .send(ClientMessage::Send {
+            thread: thread.id,
+            text: "First".to_owned(),
+            send_id: SendId::new().unwrap(),
+            selection: None,
+        })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     let started = started_by(&launches);
@@ -1661,7 +1708,12 @@ fn a_daemon_that_stops_ends_its_app_servers_and_the_processes_they_started() {
     running.block_on(async {
         let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
         client
-            .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+            .send(ClientMessage::Send {
+                thread: thread.id,
+                text: "First".to_owned(),
+                send_id: SendId::new().unwrap(),
+                selection: None,
+            })
             .await;
         client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     });

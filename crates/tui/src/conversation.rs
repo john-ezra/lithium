@@ -339,6 +339,12 @@ impl Conversation {
                 column.add(&quote(app, theme.muted, &words));
                 Body::Note(words)
             }
+            // Words of Null Code's own, warning of the turn.
+            ItemKind::Notice => {
+                let words = Text::new(app, "").fg(theme.warning);
+                column.add(&quote(app, theme.warning, &words));
+                Body::Note(words)
+            }
             ItemKind::Failure => {
                 let failure = Text::new(app, "").fg(theme.error);
                 column.add(&quote(app, theme.error, &failure));
@@ -1161,7 +1167,8 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::HeadChanged { .. }
         | ThreadEvent::Terminal { .. }
         | ThreadEvent::SettingsChanged { .. }
-        | ThreadEvent::LimitsChanged { .. } => None,
+        | ThreadEvent::LimitsChanged { .. }
+        | ThreadEvent::Selected { .. } => None,
     }
 }
 
@@ -1257,9 +1264,9 @@ mod tests {
         let (app, _) = screen();
         let mut thread = Thread::new(THREAD, "test", "/home/someone/project");
         for event in [
-            ThreadEvent::MessageWaiting { item: ItemId(0), text: "Running".to_owned(), send_id: None },
+            ThreadEvent::MessageWaiting { item: ItemId(0), text: "Running".to_owned(), send_id: None, selection: None },
             ThreadEvent::TurnStarted { message: ItemId(0) },
-            ThreadEvent::MessageWaiting { item: ItemId(1), text: "Next".to_owned(), send_id: None },
+            ThreadEvent::MessageWaiting { item: ItemId(1), text: "Next".to_owned(), send_id: None, selection: None },
         ] {
             thread.apply(&event);
         }
@@ -1562,6 +1569,7 @@ mod tests {
                 item: ItemId(id),
                 text: format!("Message {id:02}"),
                 send_id: None,
+                selection: None,
             });
             thread.apply(&ThreadEvent::TurnStarted { message: ItemId(id) });
             thread.apply(&ThreadEvent::TurnCompleted);
@@ -2228,9 +2236,9 @@ mod tests {
         };
         let input = |id, text: &str| ThreadEvent::AttachmentAdded { item: ItemId(id), attachment: inline(text) };
         let events = [
-            ThreadEvent::MessageWaiting { item: item(2), text: text("Take notes"), send_id: None },
+            ThreadEvent::MessageWaiting { item: item(2), text: text("Take notes"), send_id: None, selection: None },
             ThreadEvent::TurnStarted { message: item(2) },
-            ThreadEvent::MessageWaiting { item: item(3), text: text("And then?"), send_id: None },
+            ThreadEvent::MessageWaiting { item: item(3), text: text("And then?"), send_id: None, selection: None },
             ThreadEvent::ItemStarted { item: item(4), kind: ItemKind::Thinking, text: text("Planning") },
             ThreadEvent::TextAppended { item: item(4), text: text(" the notes.") },
             ThreadEvent::ItemCompleted { item: item(4) },
@@ -2425,7 +2433,12 @@ mod tests {
     fn a_reply_that_failed_before_any_text_takes_no_rows_and_leaves_one_gap() {
         for (text, width) in ["", "\n \n"].into_iter().flat_map(|text| [100, 60, 30].map(|width| (text, width))) {
             let events = [
-                ThreadEvent::MessageWaiting { item: ItemId(2), text: "Ping".to_owned(), send_id: None },
+                ThreadEvent::MessageWaiting {
+                    item: ItemId(2),
+                    text: "Ping".to_owned(),
+                    send_id: None,
+                    selection: None,
+                },
                 ThreadEvent::TurnStarted { message: ItemId(2) },
                 ThreadEvent::ItemStarted { item: ItemId(3), kind: ItemKind::AssistantText, text: text.to_owned() },
                 ThreadEvent::ItemFailed { item: ItemId(3) },
@@ -2537,7 +2550,7 @@ mod tests {
     fn a_change_of_width_redraws_only_what_was_cut_to_it_and_only_once() {
         let mut thread = earlier();
         for event in [
-            ThreadEvent::MessageWaiting { item: ItemId(2), text: "Run it".to_owned(), send_id: None },
+            ThreadEvent::MessageWaiting { item: ItemId(2), text: "Run it".to_owned(), send_id: None, selection: None },
             ThreadEvent::TurnStarted { message: ItemId(2) },
             ThreadEvent::ItemStarted { item: ItemId(3), kind: ItemKind::ToolCall, text: "Bash ls".to_owned() },
             ThreadEvent::AttachmentAdded { item: ItemId(3), attachment: inline("notes.txt") },

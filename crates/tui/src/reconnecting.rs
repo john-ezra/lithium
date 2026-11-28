@@ -225,7 +225,7 @@ impl Interface {
 
     /// The interface showing the daemon's thread `thread`, opened as the program opens one it is asked for.
     fn thread(socket: PathBuf, thread: ThreadId) -> Self {
-        Self::showing(socket, |runtime, link| Start::Thread(runtime.block_on(link.open(thread)).unwrap()))
+        Self::showing(socket, |runtime, link| Start::Thread(Box::new(runtime.block_on(link.open(thread)).unwrap())))
     }
 
     fn showing(socket: PathBuf, start: impl FnOnce(&Runtime, &mut Link) -> Start) -> Self {
@@ -514,7 +514,7 @@ async fn carry(
             line = near_lines.next_line() => {
                 let Ok(Some(line)) = line else { return };
                 let sends = match decode::<ClientMessage>(&line) {
-                    Ok(ClientMessage::Send { text, thread, send_id }) => {
+                    Ok(ClientMessage::Send { text, thread, send_id, .. }) => {
                         sent.lock().unwrap().push(text);
                         Some((thread, send_id))
                     }
@@ -608,7 +608,13 @@ impl Client {
 
     /// Sends `text` to `thread`, which this connection follows, idle, and waits for the turn that answers it to end.
     async fn exchange(&mut self, thread: ThreadId, text: &str) {
-        self.send(ClientMessage::Send { thread, text: text.to_owned(), send_id: SendId::new().unwrap() }).await;
+        self.send(ClientMessage::Send {
+            thread,
+            text: text.to_owned(),
+            send_id: SendId::new().unwrap(),
+            selection: None,
+        })
+        .await;
         loop {
             if let DaemonMessage::Event { thread: changed, event: ThreadEvent::TurnCompleted } = self.message().await
                 && changed == thread

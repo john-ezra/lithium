@@ -281,21 +281,25 @@ async fn discard(output: &mut Output) {
 impl Adapter {
     /// Starts `command` as the adapter of `thread`, named as `named`, such as "Claude's adapter", with its input and
     /// output piped to the daemon, in a process group of its own, which `groups` holds, once any adapter `thread` had
-    /// before has ended. Its stderr may quote the conversation, so it never reaches the daemon's: the daemon keeps
-    /// the end of it, to say why the adapter failed, and logs only that the adapter wrote there. It holds `held`
-    /// until the adapter's group has ended and the adapter has been reaped, or the daemon's runtime has ended,
-    /// whichever comes first, so that what `held` stands for lives exactly as long as the program.
+    /// before has ended, or for no thread, beside any number of others. Its stderr may quote the conversation, so it
+    /// never reaches the daemon's: the daemon keeps the end of it, to say why the adapter failed, and logs only that
+    /// the adapter wrote there. It holds `held` until the adapter's group has ended and the adapter has been reaped,
+    /// or the daemon's runtime has ended, whichever comes first, so that what `held` stands for lives exactly as long
+    /// as the program.
     pub(crate) async fn spawn(
         command: &mut Command,
         named: &'static str,
-        thread: ThreadId,
+        thread: Option<ThreadId>,
         groups: &Groups,
         held: impl Send + 'static,
     ) -> io::Result<Self> {
         // Made first, so that no exit goes unnoticed.
         let exits = signal(SignalKind::child())?;
         let command = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut started = groups.start(thread, named, command).await?;
+        let mut started = match thread {
+            Some(thread) => groups.start(thread, named, command).await?,
+            None => groups.start_alone(named, command)?,
+        };
         let leader = started.pid();
         let (Some(input), Some(output), Some(stderr)) = started.pipes() else {
             unreachable!("all three were asked to be piped");
@@ -499,14 +503,15 @@ impl Adapter {
     }
 }
 
-/// Reads `stderr`, the stderr of the adapter of `thread`, named in the log as `named`, to its end, keeping the end
-/// of it in `tail`.
-async fn keep_the_end(mut stderr: ChildStderr, named: &str, thread: ThreadId, tail: Arc<Mutex<Tail>>) {
+/// Reads `stderr`, the stderr of the adapter of `thread`, if it is a thread's, named in the log as `named`, to its
+/// end, keeping the end of it in `tail`.
+async fn keep_the_end(mut stderr: ChildStderr, named: &str, thread: Option<ThreadId>, tail: Arc<Mutex<Tail>>) {
     let mut chunk = vec![0; 4096];
     let mut noted = false;
+    let whose = thread.map(|thread| format!(" for thread {}", thread.0)).unwrap_or_default();
     while let Ok(read @ 1..) = stderr.read(&mut chunk).await {
         if !noted {
-            eprintln!("nullcoded: {named} for thread {} wrote to its stderr, which is left out of the log", thread.0);
+            eprintln!("nullcoded: {named}{whose} wrote to its stderr, which is left out of the log");
             noted = true;
         }
         tail.lock().expect("the tail is only ever appended to").push(&chunk[..read]);
@@ -769,7 +774,7 @@ pub(crate) mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", "exit 3"]);
         let mut adapter =
-            Adapter::spawn(&mut command, "Some program", ThreadId(1), &Groups::default(), ()).await.unwrap();
+            Adapter::spawn(&mut command, "Some program", Some(ThreadId(1)), &Groups::default(), ()).await.unwrap();
 
         let ended = tokio::time::timeout(Duration::from_secs(5), adapter.line()).await;
         let why = adapter.stopped(None).await;

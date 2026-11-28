@@ -605,7 +605,12 @@ mod tests {
         // Each far longer than a socket holds, so that the daemon going away cuts it part way.
         let send_id = || SendId::new().unwrap();
         let cut = [
-            ClientMessage::Send { thread: ThreadId(1), text: "Cut ".repeat(4 << 20), send_id: send_id() },
+            ClientMessage::Send {
+                thread: ThreadId(1),
+                text: "Cut ".repeat(4 << 20),
+                send_id: send_id(),
+                selection: None,
+            },
             ClientMessage::Start {
                 agent: None,
                 folder: "/cut".repeat(4 << 20),
@@ -634,8 +639,12 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             let link = runtime.block_on(Link::connect_as(&path, LocalUser::current(), HELLO_WITHIN)).ok().unwrap();
             let (connection, queue) = mpsc::unbounded_channel();
-            let sent =
-                |text: &str| ClientMessage::Send { thread: ThreadId(1), text: text.to_owned(), send_id: send_id() };
+            let sent = |text: &str| ClientMessage::Send {
+                thread: ThreadId(1),
+                text: text.to_owned(),
+                send_id: send_id(),
+                selection: None,
+            };
             let handed = [sent("Whole"), cut, sent("Never begun")];
             for message in &handed {
                 connection.send(message.clone()).unwrap();

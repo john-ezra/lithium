@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { test } from "node:test";
-import { ASKING, INPUT, TOOL } from "./stand-in-sdk.js";
+import { ASKING, INPUT, MODELS, TOOL } from "./stand-in-sdk.js";
 
 const adapter = new URL("../main.js", import.meta.url).pathname;
 const standIn = new URL("./use-stand-in.js", import.meta.url).pathname;
@@ -248,4 +248,29 @@ test("an adapter whose query ends exits once every line it wrote is out, though 
       { type: "stand_in_echo", message: first },
     ],
   );
+});
+
+// The adapter passes each call on and its answer back, by the id the daemon gave it, with only the fields the daemon
+// asked for, and of a refusal only that it failed: what the SDK holds beside them, or says of why, may name the
+// account, and never reaches the daemon.
+test("the models are listed with only the fields asked for, and a model is set or refused, by the call's id", async () => {
+  const running = start();
+  running.send({ ...options, refuses: ["opus"] });
+  await running.next();
+
+  running.send({ type: "supported_models", id: 1, fields: ["value", "displayName", "description", "resolvedModel"] });
+  const listed = await running.next();
+  running.send({ type: "set_model", id: 2, model: "sonnet", fields: [] });
+  const set = await running.next();
+  running.send({ type: "set_model", id: 3, model: "opus", fields: [] });
+  const refused = await running.next();
+  running.send(message("end"));
+  const { lines, stderr } = await running.rest();
+
+  const fields = ({ value, displayName, description, resolvedModel }) => ({ value, displayName, description, resolvedModel });
+  const expected = MODELS.map(fields).map((model) => JSON.parse(JSON.stringify(model)));
+  assert.deepEqual(listed, { type: "call_result", id: 1, result: expected });
+  assert.deepEqual(set, { type: "call_result", id: 2, result: null });
+  assert.deepEqual(refused, { type: "call_error", id: 3 });
+  assert.doesNotMatch(JSON.stringify([listed, set, refused, ...lines]) + stderr, /MARK/);
 });

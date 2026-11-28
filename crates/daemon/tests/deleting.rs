@@ -100,7 +100,12 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
         assert_eq!(watcher.list().await.len(), 1);
         watcher.open(thread.id).await;
         deleter
-            .send(ClientMessage::Send { thread: thread.id, text: "Run it".to_owned(), send_id: SendId::new().unwrap() })
+            .send(ClientMessage::Send {
+                thread: thread.id,
+                text: "Run it".to_owned(),
+                send_id: SendId::new().unwrap(),
+                selection: None,
+            })
             .await;
         let call = |message: &DaemonMessage| {
             matches!(
@@ -131,6 +136,7 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
                     thread: running.id,
                     text: "After".to_owned(),
                     send_id: SendId::new().unwrap(),
+                    selection: None,
                 })
                 .await;
             client.send(ClientMessage::Interrupt { thread: running.id, turn: running.running_turn.unwrap() }).await;

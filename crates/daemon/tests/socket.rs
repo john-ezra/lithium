@@ -116,7 +116,12 @@ async fn a_permission_request_is_seen_by_every_client_and_the_answer_reaches_the
     start_daemon(&path, agents(Duration::ZERO));
     let (mut first, mut thread) = Client::with_thread(&path.0, "asks", &temp_folder()).await;
     first
-        .send(ClientMessage::Send { thread: thread.id, text: "Take notes".to_owned(), send_id: SendId::new().unwrap() })
+        .send(ClientMessage::Send {
+            thread: thread.id,
+            text: "Take notes".to_owned(),
+            send_id: SendId::new().unwrap(),
+            selection: None,
+        })
         .await;
     first.follow_until(&mut thread, |thread| pending(thread).is_some()).await;
 
@@ -149,7 +154,12 @@ async fn a_request_pending_when_its_turn_is_interrupted_ends_unanswered_and_a_la
     start_daemon(&path, agents(Duration::ZERO));
     let (mut client, mut thread) = Client::with_thread(&path.0, "asks", &temp_folder()).await;
     client
-        .send(ClientMessage::Send { thread: thread.id, text: "Take notes".to_owned(), send_id: SendId::new().unwrap() })
+        .send(ClientMessage::Send {
+            thread: thread.id,
+            text: "Take notes".to_owned(),
+            send_id: SendId::new().unwrap(),
+            selection: None,
+        })
         .await;
     client.follow_until(&mut thread, |thread| pending(thread).is_some()).await;
     let first = pending(&thread).unwrap();
@@ -158,7 +168,12 @@ async fn a_request_pending_when_its_turn_is_interrupted_ends_unanswered_and_a_la
     client.settle(&mut thread).await;
     client.send(ClientMessage::Answer { thread: thread.id, item: first, answer: Answer::Allow }).await;
     client
-        .send(ClientMessage::Send { thread: thread.id, text: "Again".to_owned(), send_id: SendId::new().unwrap() })
+        .send(ClientMessage::Send {
+            thread: thread.id,
+            text: "Again".to_owned(),
+            send_id: SendId::new().unwrap(),
+            selection: None,
+        })
         .await;
     client.follow_until(&mut thread, |thread| pending(thread).is_some_and(|request| request != first)).await;
     let second = pending(&thread).unwrap();
@@ -204,6 +219,7 @@ fn a_request_pending_when_the_daemon_stops_comes_back_unanswered() {
                 thread: thread.id,
                 text: "Take notes".to_owned(),
                 send_id: SendId::new().unwrap(),
+                selection: None,
             })
             .await;
         client.follow_until(&mut thread, |thread| pending(thread).is_some()).await;
@@ -263,7 +279,7 @@ async fn a_message_gets_a_turn_whose_reply_streams_as_appended_pieces() {
     assert_eq!(thread, fresh(thread.id, thread.started_by, "test", temp_folder()));
     let send_id = SendId::new().unwrap();
 
-    client.send(ClientMessage::Send { thread: thread.id, text: "Hi there".to_owned(), send_id }).await;
+    client.send(ClientMessage::Send { thread: thread.id, text: "Hi there".to_owned(), send_id, selection: None }).await;
     let events = client.events_until_turn_completes(thread.id).await;
 
     let [waiting, first, reply_started, pieces @ .., reply_completed, last] = &events[..] else {
@@ -272,7 +288,12 @@ async fn a_message_gets_a_turn_whose_reply_streams_as_appended_pieces() {
     assert_eq!(
         [waiting, first, reply_started, reply_completed, last],
         [
-            &ThreadEvent::MessageWaiting { item: ItemId(0), text: "Hi there".to_owned(), send_id: Some(send_id) },
+            &ThreadEvent::MessageWaiting {
+                item: ItemId(0),
+                text: "Hi there".to_owned(),
+                send_id: Some(send_id),
+                selection: None
+            },
             &ThreadEvent::TurnStarted { message: ItemId(0) },
             &ThreadEvent::ItemStarted { item: ItemId(1), kind: ItemKind::AssistantText, text: String::new() },
             &ThreadEvent::ItemCompleted { item: ItemId(1) },
@@ -299,7 +320,12 @@ async fn a_message_sent_while_a_turn_runs_waits_in_view_of_every_client_and_then
     start_daemon(&path, agents(Duration::from_millis(10)));
     let (mut client, mut thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
     client
-        .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+        .send(ClientMessage::Send {
+            thread: thread.id,
+            text: "First".to_owned(),
+            send_id: SendId::new().unwrap(),
+            selection: None,
+        })
         .await;
     client
         .follow_until(&mut thread, |thread| {
@@ -308,7 +334,12 @@ async fn a_message_sent_while_a_turn_runs_waits_in_view_of_every_client_and_then
         .await;
 
     client
-        .send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned(), send_id: SendId::new().unwrap() })
+        .send(ClientMessage::Send {
+            thread: thread.id,
+            text: "Second".to_owned(),
+            send_id: SendId::new().unwrap(),
+            selection: None,
+        })
         .await;
     client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
     let late = Client::join(&path.0).await.open(thread.id).await;
@@ -343,7 +374,12 @@ async fn an_interrupted_turn_keeps_what_it_did_says_so_and_the_message_waiting_b
     let (mut client, mut thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
     for text in ["First", "Second"] {
         client
-            .send(ClientMessage::Send { thread: thread.id, text: text.to_owned(), send_id: SendId::new().unwrap() })
+            .send(ClientMessage::Send {
+                thread: thread.id,
+                text: text.to_owned(),
+                send_id: SendId::new().unwrap(),
+                selection: None,
+            })
             .await;
     }
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text.len() > 10)).await;
@@ -370,7 +406,12 @@ async fn an_interrupt_of_a_turn_that_is_not_running_changes_nothing() {
     let (mut client, mut thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
     for text in ["First", "Second"] {
         client
-            .send(ClientMessage::Send { thread: thread.id, text: text.to_owned(), send_id: SendId::new().unwrap() })
+            .send(ClientMessage::Send {
+                thread: thread.id,
+                text: text.to_owned(),
+                send_id: SendId::new().unwrap(),
+                selection: None,
+            })
             .await;
     }
     let second =
@@ -402,10 +443,20 @@ fn a_message_still_waiting_when_the_daemon_stops_is_answered_once_it_comes_back(
     let id = first.block_on(async {
         let (mut client, mut thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
         client
-            .send(ClientMessage::Send { thread: thread.id, text: "First".to_owned(), send_id: SendId::new().unwrap() })
+            .send(ClientMessage::Send {
+                thread: thread.id,
+                text: "First".to_owned(),
+                send_id: SendId::new().unwrap(),
+                selection: None,
+            })
             .await;
         client
-            .send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned(), send_id: SendId::new().unwrap() })
+            .send(ClientMessage::Send {
+                thread: thread.id,
+                text: "Second".to_owned(),
+                send_id: SendId::new().unwrap(),
+                selection: None,
+            })
             .await;
         client.follow_until(&mut thread, |thread| thread.waiting.len() == 1 && thread.items.len() == 2).await;
         thread.id
@@ -441,7 +492,7 @@ async fn a_client_that_opens_a_thread_mid_reply_ends_with_the_whole_conversation
     start_daemon(&path, agents(Duration::from_millis(10)));
     let (mut first, thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
     let send_id = SendId::new().unwrap();
-    first.send(ClientMessage::Send { thread: thread.id, text: "Hi there".to_owned(), send_id }).await;
+    first.send(ClientMessage::Send { thread: thread.id, text: "Hi there".to_owned(), send_id, selection: None }).await;
     // Wait for the first piece of the reply.
     loop {
         if let Some(DaemonMessage::Event { event: ThreadEvent::TextAppended { .. }, .. }) = first.message().await {
@@ -753,7 +804,12 @@ fn a_daemon_killed_mid_reply_comes_back_with_the_turn_failed_and_what_it_wrote_k
     let id = first.block_on(async {
         let (mut client, thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
         client
-            .send(ClientMessage::Send { thread: thread.id, text: "Hi".to_owned(), send_id: SendId::new().unwrap() })
+            .send(ClientMessage::Send {
+                thread: thread.id,
+                text: "Hi".to_owned(),
+                send_id: SendId::new().unwrap(),
+                selection: None,
+            })
             .await;
         // Well past the first second of the reply, which the daemon writes while the rest streams.
         let mut pieces = 0;
@@ -933,7 +989,12 @@ async fn the_list_names_each_threads_title_folder_agent_and_state_and_follows_ev
     client.exchange(&mut failed, "Break").await;
     let mut asking = client.start("asks", &elsewhere).await;
     client
-        .send(ClientMessage::Send { thread: asking.id, text: "Take notes".to_owned(), send_id: SendId::new().unwrap() })
+        .send(ClientMessage::Send {
+            thread: asking.id,
+            text: "Take notes".to_owned(),
+            send_id: SendId::new().unwrap(),
+            selection: None,
+        })
         .await;
     client.follow_until(&mut asking, |thread| pending(thread).is_some()).await;
 
@@ -1027,7 +1088,12 @@ async fn a_turn_the_agent_starts_by_itself_runs_as_any_turn_and_a_message_sent_m
     bell.notify_one();
     let woken = asking(&mut client, &mut thread).await;
     client
-        .send(ClientMessage::Send { thread: thread.id, text: "Second".to_owned(), send_id: SendId::new().unwrap() })
+        .send(ClientMessage::Send {
+            thread: thread.id,
+            text: "Second".to_owned(),
+            send_id: SendId::new().unwrap(),
+            selection: None,
+        })
         .await;
     client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
     let id = thread.id;
@@ -1102,6 +1168,7 @@ async fn the_list_follows_each_turn_the_agent_starts_by_itself_and_keeps_the_fir
             thread: thread.id,
             text: "\n  Ring the bell  \nand more".to_owned(),
             send_id: SendId::new().unwrap(),
+            selection: None,
         })
         .await;
     allow_and_settle(&mut client, &mut thread).await;
@@ -1136,6 +1203,7 @@ async fn the_list_follows_each_turn_the_agent_starts_by_itself_and_keeps_the_fir
             thread: thread.id,
             text: "After the wake".to_owned(),
             send_id: SendId::new().unwrap(),
+            selection: None,
         })
         .await;
     allow_and_settle(&mut client, &mut thread).await;
@@ -1230,6 +1298,7 @@ fn questions_and_their_replies_come_back_after_a_restart_and_those_asking_as_it_
                 thread: thread.id,
                 text: "Pick one".to_owned(),
                 send_id: SendId::new().unwrap(),
+                selection: None,
             })
             .await;
         let asking = |thread: &Thread| {
@@ -1304,7 +1373,12 @@ async fn two_threads_run_turns_at_once_each_making_progress_while_the_other_is_m
 
     for thread in [&first, &second] {
         client
-            .send(ClientMessage::Send { thread: thread.id, text: "Relay".to_owned(), send_id: SendId::new().unwrap() })
+            .send(ClientMessage::Send {
+                thread: thread.id,
+                text: "Relay".to_owned(),
+                send_id: SendId::new().unwrap(),
+                selection: None,
+            })
             .await;
     }
     let mut switching = Client::join(&path.0).await;
@@ -1348,6 +1422,7 @@ fn after_a_restart_the_list_is_as_it_was_and_a_thread_opened_from_it_carries_on(
                 thread: asking.id,
                 text: "Take notes".to_owned(),
                 send_id: SendId::new().unwrap(),
+                selection: None,
             })
             .await;
         client.follow_until(&mut asking, |thread| pending(thread).is_some()).await;
@@ -1357,6 +1432,7 @@ fn after_a_restart_the_list_is_as_it_was_and_a_thread_opened_from_it_carries_on(
                 thread: working.id,
                 text: "Stream".to_owned(),
                 send_id: SendId::new().unwrap(),
+                selection: None,
             })
             .await;
         client.follow_until(&mut working, |thread| thread.items.len() == 2).await;

@@ -165,7 +165,12 @@ async fn sent_to(path: &Path, agent: &str, text: &str) -> (Client, Thread) {
 
 async fn send(client: &mut Client, thread: &Thread, text: &str) {
     client
-        .send(ClientMessage::Send { thread: thread.id, text: text.to_owned(), send_id: SendId::new().unwrap() })
+        .send(ClientMessage::Send {
+            thread: thread.id,
+            text: text.to_owned(),
+            send_id: SendId::new().unwrap(),
+            selection: None,
+        })
         .await;
 }
 

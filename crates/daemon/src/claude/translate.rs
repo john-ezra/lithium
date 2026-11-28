@@ -2,7 +2,7 @@
 //! changes to a turn they stand for. It depends on nothing but the lines, so a recorded session replays exactly.
 
 use nullcode_protocol::{
-    Choice, DecodeError, ItemKind, Limit, Models, Question, Reply, Setting, Settings, Used, Window, decode,
+    Choice, DecodeError, ItemKind, Limit, Model, Models, Question, Reply, Setting, Settings, Used, Window, decode,
 };
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
@@ -36,7 +36,8 @@ pub enum Step {
     /// `key`, which `text` sums up and `detail` gives whole, if the input has any fields, and `input` is the tool's
     /// input as Claude gave it. It is
     /// about the tool call `call`, when the turn holds that call, and allowing it must be `deliberate` when Claude
-    /// says so.
+    /// says so. Where it is a command Claude Code's check of removals flags as dangerous, by no rule of the user's,
+    /// `removal` is Claude Code's warning.
     Ask {
         key: Key,
         request: u64,
@@ -45,6 +46,12 @@ pub enum Step {
         input: serde_json::Value,
         call: Option<Key>,
         deliberate: bool,
+        removal: Option<String>,
+    },
+    /// Claude asks to leave plan mode with the plan it proposes, if it gives one, as the adapter's request `request`.
+    Proposed {
+        request: u64,
+        plan: Option<String>,
     },
     /// Claude asks the user `questions` with its question tool, as the adapter's request `request`: the questions are
     /// the item `key`, and `input` is the tool's input as Claude gave it, to which the replies are added.
@@ -67,10 +74,16 @@ pub enum Step {
     },
     /// The session's identifier, by which a later adapter resumes it.
     Session(String),
-    /// What Claude Code says the turn runs on, as far as it says it.
-    Settings(Settings),
+    /// What Claude Code says the turn runs on, as far as it says it, and the permission mode as Claude Code names it,
+    /// if it says it.
+    Settings {
+        said: Settings,
+        mode: Option<String>,
+    },
     /// What Claude Code says, unasked, of the user's usage limits on the account, a window at a time.
     Limits(Vec<Limit>),
+    /// Whether Claude runs work of its own in the background now, as Claude Code says each time that changes.
+    Background(bool),
     /// Claude ended the turn, successfully or with the reason it failed, in words for the user. The adapter is
     /// ready for the next message.
     TurnEnded(Result<(), String>),
@@ -133,6 +146,8 @@ pub enum Between {
     Asked(u64),
     /// The adapter asks the user Claude's questions, as its request with this id, which no turn is running to ask in.
     Questioned(u64),
+    /// Whether Claude runs work of its own in the background now, as Claude Code says each time that changes.
+    Background(bool),
     /// Nothing for the conversation.
     Nothing,
     /// A line passed over, as the daemon describes it, never by anything it held, not even its kind.
@@ -156,6 +171,9 @@ const NOTHING: &[&str] = &[
     "command_lifecycle",
     "active_goal",
     "autocompact_state",
+    // The adapter's answers to the daemon's calls, which the call reads, and which are otherwise late.
+    "call_result",
+    "call_error",
 ];
 
 /// The subtypes of the SDK's system messages that change nothing in the conversation. A task's start, progress,
@@ -167,7 +185,6 @@ const NOTHING_OF_THE_SYSTEM: &[&str] = &[
     "task_started",
     "task_updated",
     "task_progress",
-    "background_tasks_changed",
     "commands_changed",
     "hook_started",
     "hook_progress",
@@ -197,7 +214,7 @@ const NOTHING_OF_THE_SYSTEM: &[&str] = &[
 /// What `line`, which the adapter wrote between turns, means. Claude Code begins each turn with the system's
 /// `init`, so that alone begins one; any other line of a turn's can only be of one that has ended.
 pub fn between(line: &str) -> Between {
-    let Ok(Kind { kind, subtype, summary, skip_transcript, parent_tool_use_id, id, tool_name, .. }) =
+    let Ok(Kind { kind, subtype, summary, skip_transcript, parent_tool_use_id, id, tool_name, tasks, .. }) =
         serde_json::from_str(line)
     else {
         return Between::Skipped("a line that is not a message");
@@ -211,6 +228,7 @@ pub fn between(line: &str) -> Between {
             Some(summary) if skip_transcript != Some(true) => Between::Notified(summary),
             _ => Between::Nothing,
         },
+        ("system", Some("background_tasks_changed")) => Between::Background(works(tasks)),
         ("system", Some(subtype)) if NOTHING_OF_THE_SYSTEM.contains(&subtype) => Between::Nothing,
         ("system", _) => Between::Skipped("a system message of a subtype the daemon does not know"),
         ("adapter_error", _) => Between::Failed,
@@ -372,11 +390,30 @@ struct Kind {
     /// The tool a permission request is for.
     #[serde(default, deserialize_with = "lenient")]
     tool_name: Option<String>,
+    /// The tasks of Claude's own that run in the background, as their list says each time it changes.
+    #[serde(default, deserialize_with = "lenient")]
+    tasks: Option<Vec<Task>>,
+}
+
+/// A task of Claude's own that runs in the background.
+#[derive(Deserialize)]
+struct Task {
+    /// Whether it is no work of Claude's, but one that watches, say, which Claude Code does not count as working.
+    #[serde(default, deserialize_with = "lenient")]
+    ambient: Option<bool>,
+}
+
+/// Whether any of `tasks`, those Claude Code lists as running in the background, is work of Claude's.
+fn works(tasks: Option<Vec<Task>>) -> bool {
+    tasks.into_iter().flatten().any(|task| task.ambient != Some(true))
 }
 
 /// The tool Claude asks the user questions with, which Claude Code routes through the permission callback, and which
 /// takes the user's replies in its input.
 const QUESTION_TOOL: &str = "AskUserQuestion";
+
+/// The tool Claude asks to leave plan mode with, proposing its plan.
+const PLAN_EXIT_TOOL: &str = "ExitPlanMode";
 
 /// The translation of one turn: feed it each line the adapter writes, in order.
 #[derive(Default)]
@@ -474,6 +511,58 @@ impl Shown {
     }
 }
 
+/// How the adapter answered a call of the daemon's.
+#[derive(Debug, PartialEq)]
+pub enum Answered {
+    /// With what the call came to, as much of it as the daemon asked for.
+    With(serde_json::Value),
+    /// That the SDK refused it.
+    Refused,
+}
+
+/// The adapter's answer to the daemon's call `id`, if `line` is one.
+pub fn answer(line: &str, id: u64) -> Option<Answered> {
+    #[derive(Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum Answer {
+        CallResult { id: u64, result: serde_json::Value },
+        CallError { id: u64 },
+    }
+    match serde_json::from_str(line).ok()? {
+        Answer::CallResult { id: answered, result } if answered == id => Some(Answered::With(result)),
+        Answer::CallError { id: answered } if answered == id => Some(Answered::Refused),
+        _ => None,
+    }
+}
+
+/// The fields of each model the SDK lists that the daemon reads, which are all the adapter passes on: what the SDK
+/// lists beside them may be the account's.
+pub const MODEL_FIELDS: [&str; 3] = ["value", "displayName", "description"];
+
+/// The models the SDK listed, as `listed`, the adapter's answer, holds them, under their names, each to be chosen by
+/// the name the SDK sets it by, or `None` if it holds no list. One with no such name is passed over, and so is
+/// Claude Code's `default`, which names no model but whichever Claude Code runs on unless told otherwise.
+pub fn models(listed: serde_json::Value) -> Option<Vec<Model>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Listed {
+        #[serde(default, deserialize_with = "lenient")]
+        value: Option<String>,
+        #[serde(default, deserialize_with = "lenient")]
+        display_name: Option<String>,
+        #[serde(default, deserialize_with = "lenient")]
+        description: Option<String>,
+    }
+    let listed: Vec<Listed> = serde_json::from_value(listed).ok()?;
+    let model = |model: Listed| {
+        let id = model.value.filter(|value| !value.trim().is_empty() && value != "default")?;
+        let name = model.display_name.filter(|name| !name.trim().is_empty());
+        let description = model.description.unwrap_or_default();
+        Some(Model { name: name.unwrap_or_else(|| id.clone()), description, id })
+    };
+    Some(listed.into_iter().filter_map(model).collect())
+}
+
 /// Whether `line` is the adapter's report of its own failure, whatever turn it falls in.
 pub fn reports_failure(line: &str) -> bool {
     matches!(decode(line), Ok(Message::AdapterError { .. }))
@@ -529,18 +618,19 @@ impl Translator {
             }
         };
         match message {
-            Message::System { subtype, session_id, claude_code_version, model, permission_mode }
+            Message::System { subtype, session_id, claude_code_version, model, permission_mode, .. }
                 if subtype == "init" =>
             {
                 if let Some(session) = session_id {
                     steps.push(Step::Session(session));
                 }
-                let settings = Settings {
+                let said = Settings {
                     model: model.and_then(Setting::new),
-                    mode: permission_mode.map(mode_words).and_then(Setting::new),
+                    mode: permission_mode.clone().map(mode_words).and_then(Setting::new),
                 };
-                if settings != Settings::default() {
-                    steps.push(Step::Settings(settings));
+                if said != Settings::default() {
+                    let mode = said.mode.as_ref().and(permission_mode);
+                    steps.push(Step::Settings { said, mode });
                 }
                 if let Err(why) = followed(claude_code_version.as_deref()) {
                     steps.push(Step::Unfollowable(why));
@@ -548,9 +638,12 @@ impl Translator {
             }
             // As when Claude leaves plan mode in the middle of a turn.
             Message::System { subtype, permission_mode: Some(mode), .. } if subtype == "status" => {
-                if let Some(mode) = Setting::new(mode_words(mode)) {
-                    steps.push(Step::Settings(Settings { model: None, mode: Some(mode) }));
+                if let Some(words) = Setting::new(mode_words(mode.clone())) {
+                    steps.push(Step::Settings { said: Settings { model: None, mode: Some(words) }, mode: Some(mode) });
                 }
+            }
+            Message::System { subtype, tasks, .. } if subtype == "background_tasks_changed" => {
+                steps.push(Step::Background(works(tasks)));
             }
             Message::StreamEvent { event, parent_tool_use_id: None } => self.stream(event, &mut steps),
             Message::Assistant { message, parent_tool_use_id: None } => self.whole(message, &mut steps),
@@ -604,16 +697,22 @@ impl Translator {
                     steps.push(Step::Questions { key, request: id, questions, input });
                 }
             }
+            Message::PermissionRequest { id, tool_name, input, .. } if tool_name == PLAN_EXIT_TOOL => {
+                let input = input.into_value();
+                let plan = input["plan"].as_str().map(str::trim).filter(|plan| !plan.is_empty());
+                steps.push(Step::Proposed { request: id, plan: plan.map(str::to_owned) });
+            }
             Message::PermissionRequest { id, tool_name, input, options } => {
                 let key = self.keys.next();
                 let options = options.unwrap_or_default();
+                let removal = options.removal(&tool_name);
                 let call_id = options.tool_use_id.filter(|call| self.tools.contains_key(call));
                 let call = call_id.as_ref().map(|call| self.tools[call]);
                 self.requests.insert(id, (key, call_id));
                 let title = options.title.filter(|title| !title.trim().is_empty());
                 let (text, detail) = (title.unwrap_or_else(|| input.summary(tool_name)), input.detail());
                 let (input, deliberate) = (input.into_value(), options.default_to_no.unwrap_or(false));
-                steps.push(Step::Ask { key, request: id, text, detail, input, call, deliberate });
+                steps.push(Step::Ask { key, request: id, text, detail, input, call, deliberate, removal });
             }
             Message::PermissionWithdrawn { id } => {
                 if let Some((key, call)) = self.requests.remove(&id) {
@@ -690,6 +789,8 @@ impl Translator {
                     self.unshown.insert(id, input.summary(name));
                     continue;
                 }
+                // Its plan shows as Claude proposes it, and the call, which is always denied, is no failure.
+                ContentBlock::ToolUse { name, .. } if name == PLAN_EXIT_TOOL => continue,
                 ContentBlock::ToolUse { id, name, input } => {
                     let key = self.keys.next();
                     self.tools.insert(id, key);
@@ -776,6 +877,8 @@ enum Message {
         /// The permission mode the turn runs in, which `init` gives, and `status` once it changes.
         #[serde(default, rename = "permissionMode", deserialize_with = "lenient")]
         permission_mode: Option<String>,
+        #[serde(default, deserialize_with = "lenient")]
+        tasks: Option<Vec<Task>>,
     },
     /// Claude Code's word, which it sends as the limits on a claude.ai plan change, of one of their windows.
     RateLimitEvent {
@@ -998,6 +1101,49 @@ struct RequestOptions {
     title: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     default_to_no: Option<bool>,
+    /// Why Claude Code asks, as a check of its own may say.
+    #[serde(default, deserialize_with = "lenient")]
+    decision_reason: Option<String>,
+    /// The user's rule that made Claude Code ask, if one did.
+    #[serde(default, deserialize_with = "lenient")]
+    matched_ask_rule: Option<serde_json::Value>,
+}
+
+impl RequestOptions {
+    /// Claude Code's warning, where it asks of the tool `tool` because its check of removals flags a command as
+    /// dangerous, and no rule of the user's made it ask. The SDK does not say which check asked, so the warning is
+    /// known by its words, as T3 Code knows it.
+    fn removal(&self, tool: &str) -> Option<String> {
+        let reason = self.decision_reason.as_deref().map(strip_controls)?;
+        let reason = reason.trim();
+        let lowered = reason.to_lowercase();
+        let in_word = |char: char| char.is_alphanumeric() || char == '_';
+        let rm = lowered.strip_prefix("dangerous rm").map(|rest| rest.strip_prefix("dir").unwrap_or(rest));
+        let removal = lowered
+            .match_indices("dangerous removal")
+            .any(|(at, words)| !lowered[..at].ends_with(in_word) && !lowered[at + words.len()..].starts_with(in_word));
+        let flagged = rm.is_some_and(|rest| !rest.starts_with(in_word))
+            || removal
+            || reason == "This shell -c script runs rm and could not be checked"
+            || reason == "A permission rule denies a command in this shell -c script";
+        (tool == "Bash" && self.matched_ask_rule.is_none() && flagged).then(|| reason.to_owned())
+    }
+}
+
+/// `text` without the terminal's control sequences, as Claude Code's warnings may colour their words.
+fn strip_controls(text: &str) -> String {
+    let mut stripped = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(char) = chars.next() {
+        if char != '\u{1b}' {
+            stripped.push(char);
+            continue;
+        }
+        if chars.next_if_eq(&'[').is_some() {
+            while chars.next().is_some_and(|char| !('@'..='~').contains(&char)) {}
+        }
+    }
+    stripped
 }
 
 /// What Claude Code says of one window of the limits on a claude.ai plan, as far as Null Code reads it: the window,
@@ -1417,9 +1563,17 @@ mod tests {
             json!({"type": "system", "subtype": "status", "status": "requesting", "permissionMode": ""}),
         ]);
 
-        let said = |model: Option<&str>, mode: Option<&str>| {
-            Step::Settings(Settings { model: model.and_then(Setting::new), mode: mode.and_then(Setting::new) })
+        let said = |model: Option<&str>, mode: Option<&str>| Settings {
+            model: model.and_then(Setting::new),
+            mode: mode.and_then(Setting::new),
         };
+        let steps: Vec<_> = steps
+            .into_iter()
+            .map(|step| match step {
+                Step::Settings { said, .. } => said,
+                step => panic!("{step:?}"),
+            })
+            .collect();
         assert_eq!(
             steps,
             [
@@ -1709,7 +1863,8 @@ mod tests {
         let asked = translator.read(&request).unwrap();
         let withdrawn = translator.read(r#"{"type":"permission_withdrawn","id":7}"#).unwrap();
 
-        let [Step::Ask { key, request: 7, text, detail, input: given, call: None, deliberate: false }] = &asked[..]
+        let [Step::Ask { key, request: 7, text, detail, input: given, call: None, deliberate: false, removal: None }] =
+            &asked[..]
         else {
             panic!("not asked: {asked:?}");
         };

@@ -728,6 +728,7 @@ pub(crate) mod tests {
             started_by: None,
             agent: "test".to_owned(),
             folder: "/".to_owned(),
+            selection: None,
             items: vec![
                 Item {
                     id: ItemId(0),

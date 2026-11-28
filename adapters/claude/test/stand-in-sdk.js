@@ -4,7 +4,9 @@
 // event handler might, with the message's text in the error. On "ask" it asks the permission callback, as Claude Code
 // asks before a tool runs, and yields {"type":"stand_in_permission","result":...} with what the callback returned;
 // on "ask and withdraw" it asks and then aborts the request, as when the turn is interrupted. As the SDK does, it
-// reads the prompt apart from the query, so a query that ends leaves the prompt being read.
+// reads the prompt apart from the query, so a query that ends leaves the prompt being read. It lists MODELS, which
+// hold more than the daemon asks for, as the SDK's do, and takes a model as the SDK does, but for one in the option
+// `refuses`, which it refuses as the SDK rejects what claude refuses, in words that name the account.
 export function query({ prompt, options }) {
   const messages = prompt[Symbol.asyncIterator]();
   let interrupt;
@@ -49,8 +51,22 @@ export function query({ prompt, options }) {
     if (options.refusesInterrupts) throw new Error("the stand-in SDK has no query to interrupt");
     interrupt();
   };
+  conversation.supportedModels = async () => MODELS;
+  conversation.setModel = async (model) => {
+    if (options.refuses?.includes(model)) {
+      throw new Error(`${model} is not available to ${ACCOUNT.organization} (${ACCOUNT.email})`);
+    }
+  };
   return conversation;
 }
+
+// What the stand-in says of the account, which the daemon never asks for, so that it is seen never to be passed on.
+export const ACCOUNT = { email: "MARK-ACCOUNT@example.com", organization: "MARK-ORGANIZATION" };
+
+export const MODELS = [
+  { value: "default", resolvedModel: "claude-opus-5", displayName: "Default", description: "Opus 5", account: ACCOUNT },
+  { value: "sonnet", displayName: "Sonnet", description: "Fast", supportsEffort: true },
+];
 
 // What the stand-in asks permission for: a tool, its input, and the options the callback is given besides its signal.
 export const TOOL = "Write";

@@ -1,5 +1,6 @@
-use crate::agent::{Agent, FromUser, Start, Turn, TurnFuture};
-use nullcode_protocol::ItemKind;
+use crate::agent::{Agent, FromUser, Lister, Start, Turn, TurnFuture};
+use nullcode_protocol::{ItemKind, Model, ModelList};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// What the test agent answers to every message.
@@ -9,7 +10,8 @@ streamed in pieces, so Null Code runs and can be tested without a provider.\n\n\
 - The interface appends each piece as it arrives.\n";
 
 /// The built-in agent: it answers every message with [`REPLY`], one word at a time, and stops where it is when
-/// interrupted.
+/// interrupted. Registered with [`Self::lister`], it offers two models and takes the user's choice of what it runs on,
+/// all of which give the same reply, so that choosing can be tried without a provider.
 pub struct TestAgent {
     piece_delay: Duration,
 }
@@ -18,6 +20,16 @@ impl TestAgent {
     /// An agent that waits `piece_delay` before each piece of its reply, so the stream can be watched.
     pub fn new(piece_delay: Duration) -> Self {
         Self { piece_delay }
+    }
+
+    /// How the test agent lists its models, for it to take the user's choice of what it runs on.
+    pub fn lister() -> Lister {
+        let model =
+            |id: &str| Model { id: id.to_owned(), name: id.to_owned(), description: "The same reply.".to_owned() };
+        Arc::new(move || {
+            let models = vec![model("first"), model("second")];
+            Box::pin(std::future::ready(ModelList::Listed { models }))
+        })
     }
 }
 
@@ -30,6 +42,7 @@ impl Default for TestAgent {
 impl Agent for TestAgent {
     fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
+            turn.handing_over()?;
             let reply = turn.start_item(ItemKind::AssistantText, "");
             for piece in REPLY.split_inclusive(' ') {
                 tokio::select! {
