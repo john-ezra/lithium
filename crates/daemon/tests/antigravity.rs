@@ -288,7 +288,13 @@ async fn a_recorded_interrupt_cancels_the_turn_in_antigravity_and_the_next_messa
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
     client
-        .send(ClientMessage::Send { thread: thread.id, text: prompt, send_id: SendId::new().unwrap(), selection: None })
+        .send(ClientMessage::Send {
+            steer: None,
+            thread: thread.id,
+            text: prompt,
+            send_id: SendId::new().unwrap(),
+            selection: None,
+        })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "one\n")).await;
     client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
@@ -325,6 +331,7 @@ async fn replay_answering(answers: [Answer; 2]) -> Thread {
     for (turn, (prompt, answer)) in prompts.into_iter().zip(answers).enumerate() {
         client
             .send(ClientMessage::Send {
+                steer: None,
                 thread: thread.id,
                 text: prompt,
                 send_id: SendId::new().unwrap(),
@@ -746,6 +753,7 @@ async fn a_request_open_as_the_user_interrupts_is_answered_as_cancelled() {
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
@@ -893,6 +901,7 @@ async fn a_request_with_no_option_for_the_users_answer_is_answered_as_cancelled(
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
@@ -931,6 +940,79 @@ async fn received(given: &Given, launch: usize, count: usize) -> Vec<Value> {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     given.lock().unwrap()[launch].sent.clone()
+}
+
+/// A message sent into the running turn reaches an `agy` that steers as a prompt of its own, whose answer, and not
+/// the first prompt's, ends the turn, and what Antigravity streams next answers it, after it in the conversation. An
+/// `agy` older than 1.5.0, which refuses a prompt while one runs, is sent none, and the message waits for its turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_sent_into_the_turn_goes_to_an_agy_that_steers_as_the_prompt_that_ends_it() {
+    for version in ["1.5.19", "1.4.2"] {
+        let steers = version == "1.5.19";
+        let capabilities = json!({"loadSession": true, "sessionCapabilities": {"resume": {}}});
+        let initialized = answer(
+            0,
+            json!({"protocolVersion": 1, "agentCapabilities": capabilities, "agentInfo": {"name": "agy", "version": version}}),
+        );
+        let opened = answer(1, json!({"sessionId": SESSION}));
+        let go_on = Arc::new(Notify::new());
+        let mut process = vec![Step::Take, Step::Write(initialized), Step::Take, Step::Write(opened)];
+        process.extend([Step::Take, Step::Write(chunk(SESSION, "On it"))]);
+        process.extend(match steers {
+            true => vec![
+                Step::Take,
+                Step::Write(ended(2, "end_turn")),
+                Step::Write(chunk(SESSION, "Both")),
+                Step::Write(ended(3, "end_turn")),
+            ],
+            false => [vec![Step::Until(go_on.clone()), Step::Write(ended(2, "end_turn"))], turn(3, "Second answered")]
+                .concat(),
+        });
+        let (antigravity, given) = scripted(vec![process]);
+        let path = SocketPath::new();
+        client::start_daemon(&path, agents(&antigravity));
+        let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
+        let id = thread.id;
+        let send = |text: &str, steer| ClientMessage::Send {
+            thread: id,
+            text: text.to_owned(),
+            send_id: SendId::new().unwrap(),
+            selection: supervised(),
+            steer,
+        };
+
+        client.send(send("First", None)).await;
+        client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == AssistantText)).await;
+        client.send(send("Second", thread.running_turn)).await;
+        if !steers {
+            // Offered to the agent as it was told it waits, while the turn runs still.
+            client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
+            go_on.notify_one();
+        }
+        client.follow_until(&mut thread, |thread| thread.items.len() == 4 && thread.running_turn.is_none()).await;
+
+        let prompt = |id: i64, text: &str| {
+            json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt",
+                "params": {"sessionId": SESSION, "prompt": [{"type": "text", "text": text}]}})
+        };
+        let sent = given.lock().unwrap()[0].sent.clone();
+        assert_eq!(sent[2..], [prompt(2, "First"), prompt(3, "Second")], "agy {version}");
+        let expected: &[_] = match steers {
+            true => &[
+                (UserMessage, "First", false),
+                (AssistantText, "On it", false),
+                (UserMessage, "Second", false),
+                (AssistantText, "Both", false),
+            ],
+            false => &[
+                (UserMessage, "First", false),
+                (AssistantText, "On it", false),
+                (UserMessage, "Second", false),
+                (AssistantText, "Second answered", false),
+            ],
+        };
+        assert_eq!(conversation(&thread), expected, "agy {version}");
+    }
 }
 
 /// A request still open as Antigravity ends its turn is answered as cancelled then, with no further message sent.
@@ -1036,6 +1118,7 @@ async fn a_request_shows_the_input_its_calls_updates_gave_or_else_says_none_was_
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
@@ -1241,6 +1324,7 @@ fn agy_runs_in_the_threads_folder_and_a_daemon_that_stops_ends_it_and_what_it_st
         let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
         client
             .send(ClientMessage::Send {
+                steer: None,
                 thread: thread.id,
                 text: "First".to_owned(),
                 send_id: SendId::new().unwrap(),
@@ -1271,6 +1355,7 @@ async fn an_agy_that_does_not_stop_when_interrupted_is_ended_with_what_it_starte
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
@@ -1309,6 +1394,7 @@ async fn a_message_is_answered_while_agy_writes_without_pause_between_turns() {
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: "Second".to_owned(),
             send_id: SendId::new().unwrap(),

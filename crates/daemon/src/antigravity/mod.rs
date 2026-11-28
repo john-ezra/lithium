@@ -165,6 +165,8 @@ struct Connection {
     session: String,
     /// What the session can be set to run on, and runs on.
     config: Configurable,
+    /// Whether this `agy` takes a prompt sent while a turn runs into that turn.
+    steers: bool,
 }
 
 /// How a turn fails when Antigravity is not signed in, which it says by refusing a call as the protocol says.
@@ -228,7 +230,7 @@ impl Connection {
                 awaited = self.adapter.awaiting(Some(&owed)) => awaited,
                 action = turn.from_user() => match action {
                     FromUser::Interrupt => return Err(Unanswered::Interrupted),
-                    FromUser::Answer { .. } | FromUser::Reply { .. } => continue,
+                    FromUser::Answer { .. } | FromUser::Reply { .. } | FromUser::Steer(_) => continue,
                 },
             };
             let line = match awaited {
@@ -313,8 +315,9 @@ impl Connection {
                 written = self.adapter.write_out() => written,
                 action = turn.from_user() => match action {
                     FromUser::Interrupt => return Err(TurnFailed(INTERRUPTED.to_owned())),
-                    // The turn has asked nothing yet, so no answer or reply comes; were one to, the wait goes on.
-                    FromUser::Answer { .. } | FromUser::Reply { .. } => continue,
+                    // The turn has asked nothing yet, so no answer or reply comes; were one to, the wait goes on. Nor
+                    // has it taken up the message, so no message is sent into it.
+                    FromUser::Answer { .. } | FromUser::Reply { .. } | FromUser::Steer(_) => continue,
                 },
             };
             return Ok(written.ok().map(|()| id));
@@ -408,8 +411,13 @@ impl AntigravityAgent {
         let servers: Vec<McpServer> = tools.iter().map(mcp_server).collect();
         let adapter =
             (self.antigravity.launch)(turn.thread(), self.folder.clone(), issued).await.map_err(would_not_start)?;
-        let mut connection =
-            Connection { adapter, calls: Calls::default(), session: String::new(), config: Configurable::default() };
+        let mut connection = Connection {
+            adapter,
+            calls: Calls::default(),
+            session: String::new(),
+            config: Configurable::default(),
+            steers: false,
+        };
         let initialized = match connection.call("initialize", InitializeRequest::new(ProtocolVersion::V1), turn).await {
             Ok(result) => result,
             Err(unanswered) => return Err(Self::unanswered(&mut connection, unanswered, "would not start").await),
@@ -425,6 +433,7 @@ impl AntigravityAgent {
             }
             None => return Err(TurnFailed(UNFOLLOWABLE.to_owned())),
         };
+        connection.steers = agreed.steers;
         let Some(session) = self.session.clone() else {
             let params = NewSessionRequest::new(self.folder.clone()).mcp_servers(servers);
             let opened = match connection.call("session/new", params, turn).await {
@@ -505,12 +514,15 @@ impl AntigravityAgent {
     }
 
     /// Reports the turn that answers the prompt `prompt` until Antigravity answers it, which keeps `agy` for the
-    /// next turn, or `agy` stops, passing on the user's interrupt and answers. Until then `agy` is this future's
-    /// alone, so that dropping the future ends it.
-    async fn follow(&mut self, mut connection: Connection, prompt: i64, turn: &mut Turn) -> Result<(), TurnFailed> {
+    /// next turn, or `agy` stops, passing on the user's interrupt and answers, and the messages they send into the
+    /// turn, each as a prompt of its own, as T3 Code sends one, whose answer then ends the turn in place of the last's.
+    /// Until then `agy` is this future's alone, so that dropping the future ends it.
+    async fn follow(&mut self, mut connection: Connection, mut prompt: i64, turn: &mut Turn) -> Result<(), TurnFailed> {
         let mut translator = Translator::new(&connection.session);
         let mut items = HashMap::new();
         let mut asked: HashMap<ItemId, Open> = HashMap::new();
+        // The prompts a message sent into the turn took the place of, whose answers end nothing.
+        let mut superseded = Vec::new();
         // Whether Antigravity has begun to answer, and so has taken the message.
         let mut taken = false;
         let mut interrupted = false;
@@ -543,6 +555,18 @@ impl AntigravityAgent {
                         }
                         // Antigravity asks the user no questions, so none is replied to.
                         FromUser::Reply { .. } => {}
+                        FromUser::Steer(message) if connection.steers && !interrupted => {
+                            if let Some(message) = turn.steer(message) {
+                                apply(translator.steered(), turn, &mut items, &mut taken).await;
+                                let text = vec![ContentBlock::Text(TextContent::new(message.text))];
+                                let (id, line) =
+                                    connection.calls.call("session/prompt", PromptRequest::new(connection.session.clone(), text));
+                                connection.adapter.send(&line);
+                                superseded.push(std::mem::replace(&mut prompt, id));
+                            }
+                        }
+                        // One this `agy` would not take into the turn waits for a turn of its own.
+                        FromUser::Steer(_) => {}
                     }
                     continue;
                 }
@@ -627,6 +651,7 @@ impl AntigravityAgent {
                     eprintln!("nullcoded: refused a request of Antigravity's for a method Null Code does not serve");
                     connection.adapter.send(&rpc::refuse(id));
                 }
+                Ok(Incoming::Answer { id, .. }) if superseded.contains(&id) => {}
                 Ok(Incoming::Answer { .. } | Incoming::Stray) => {
                     eprintln!("nullcoded: skipped an answer from Antigravity to no call Null Code awaits");
                 }
@@ -801,7 +826,7 @@ mod tests {
         let agent = deaf(vec![INITIALIZED.to_vec(), OPENED.to_vec()], &let_go);
         let Started { _directory, thread, mut events, .. } = started(Box::new(agent));
 
-        thread.send(LONGER_THAN_THE_PIPE.to_owned(), SendId::new().unwrap(), None).unwrap();
+        thread.send(LONGER_THAN_THE_PIPE.to_owned(), SendId::new().unwrap(), None, None).unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;
         thread.interrupt(nullcode_protocol::ItemId(0));
         let in_time = tokio::time::timeout(Duration::from_secs(1), ended(&mut events)).await;

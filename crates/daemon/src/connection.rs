@@ -143,9 +143,10 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         continue;
                     }
                     // A client may name a thread another has just deleted, which it has yet to be told of.
-                    ClientMessage::Send { thread: id, text, send_id, selection } => {
+                    ClientMessage::Send { thread: id, text, send_id, selection, steer } => {
                         let sent = daemon.thread(id).map(|thread| {
-                            let sent = crate::delegation::send(daemon, &thread, text, send_id, selection.clone(), None);
+                            let sent =
+                                crate::delegation::send(daemon, &thread, text, send_id, selection.clone(), steer, None);
                             // One sent again carries what it carried before, and changes nothing remembered.
                             if let (Ok(_), Some(selection)) = (&sent, &selection) {
                                 daemon.remember(&thread.runs_on().0, selection);
@@ -160,6 +161,24 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                             continue;
                         };
                         writer.send(&DaemonMessage::NotKept { thread: id, send_id, reason }).await?;
+                        continue;
+                    }
+                    ClientMessage::SendNow { thread: id, item, turn } => {
+                        if let Some(thread) = daemon.thread(id) {
+                            thread.send_now(item, turn);
+                        }
+                        continue;
+                    }
+                    ClientMessage::EditWaiting { thread: id, item, text } => {
+                        if let Some(thread) = daemon.thread(id) {
+                            thread.edit_waiting(item, text);
+                        }
+                        continue;
+                    }
+                    ClientMessage::RemoveWaiting { thread: id, item } => {
+                        if let Some(thread) = daemon.thread(id) {
+                            thread.remove_waiting(item);
+                        }
                         continue;
                     }
                     ClientMessage::Interrupt { thread: id, turn } => {

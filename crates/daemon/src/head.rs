@@ -120,7 +120,7 @@ mod tests {
         }
 
         for text in ["One", "Two", "Three"] {
-            thread.send(text.to_owned(), SendId::new().unwrap(), None).unwrap();
+            thread.send(text.to_owned(), SendId::new().unwrap(), None, None).unwrap();
             while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
             heads.read();
         }

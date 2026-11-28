@@ -203,6 +203,7 @@ async fn converse(socket: &Path, agent: &str, folder: &Path, turns: usize) -> st
         let text = words.prose(40, 240);
         writer
             .write_all(&encode(&ClientMessage::Send {
+                steer: None,
                 thread: thread.id,
                 text,
                 send_id: SendId::new().unwrap(),

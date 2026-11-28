@@ -73,8 +73,10 @@ pub struct Conversation {
     contents: HashMap<ContentHash, Fetched>,
     /// Under the conversation, shown only while a message waits.
     waiting: View,
-    /// The messages that wait, oldest first, by their ids, each with the widget that shows it.
-    waiting_messages: Vec<(ItemId, View)>,
+    /// How the messages that wait show, oldest first.
+    waiting_messages: Vec<WaitingRow>,
+    /// The user's waiting message the message box edits, if it edits one.
+    editing: Option<Editing>,
     scroll: ScrollBox,
     panel: Panel,
     /// The conversation, scrolled, above the panel.
@@ -121,6 +123,7 @@ impl Conversation {
                 contents: HashMap::new(),
                 waiting,
                 waiting_messages: Vec::new(),
+                editing: None,
                 scroll: scroll.clone(),
                 panel,
                 view,
@@ -293,27 +296,37 @@ impl Conversation {
         self.follow_asking(app);
     }
 
-    /// Shows each item and each waiting message of the thread not yet shown, and stops showing each message that no
-    /// longer waits.
+    /// Shows each item and each waiting message of the thread not yet shown, each waiting message as it now reads,
+    /// marking the one edited, and stops showing each message that no longer waits.
     fn add_new(&mut self, app: &App) {
         let waiting = &self.thread.waiting;
-        self.waiting_messages.retain(|(id, view)| {
-            let waits = waiting.iter().any(|message| message.id == *id);
+        self.waiting_messages.retain(|row| {
+            let waits = waiting.iter().any(|message| message.id == row.id);
             if !waits {
-                view.detach();
+                row.view.detach();
             }
             waits
         });
         let muted = self.theme.muted;
         for message in &waiting[self.waiting_messages.len()..] {
-            let text = wake_line(app, &self.thread, message.id).unwrap_or_else(|| message.text.clone());
-            let column = View::new(app)
-                .column()
-                .child(&Text::new(app, text).fg(muted))
-                .child(&Text::new(app, "waiting").fg(muted).italic());
+            let text = Text::new(app, "").fg(muted);
+            let label = Text::new(app, "").fg(muted).italic();
+            let column = View::new(app).column().child(&text).child(&label);
             let view = quote(app, muted, &column);
             self.waiting.add(&view);
-            self.waiting_messages.push((message.id, view));
+            self.waiting_messages.push(WaitingRow { id: message.id, view, text, label, shown: None });
+        }
+        let editing = self.editing.as_ref().map(|editing| editing.message);
+        for (row, message) in self.waiting_messages.iter_mut().zip(waiting) {
+            let text = wake_line(app, &self.thread, message.id).unwrap_or_else(|| message.text.clone());
+            let edited = editing == Some(row.id);
+            if row.shown.as_ref() != Some(&(text.clone(), edited)) {
+                let color = if edited { self.theme.accent } else { muted };
+                row.text.set_text(text.clone());
+                row.label.set_text(if edited { "editing" } else { "waiting" });
+                row.view.border_color(color);
+                row.shown = Some((text, edited));
+            }
         }
         self.waiting.visible(!self.waiting_messages.is_empty());
         while let Some(item) = self.thread.items.get(self.drawn) {
@@ -901,6 +914,60 @@ impl Conversation {
     /// Whether the conversation is longer than the rows it has, so that the keys that scroll it move it.
     pub fn scrolls(&self) -> bool {
         self.given.conversation > 0 && self.scroll.content_view().rect().height > self.scroll.rect().height
+    }
+
+    /// Edits in the message box, which holds `typed`, the user's message that waited last, or, while one is edited,
+    /// the one that waited before it, and returns the text for the box; or, past the first, ends the edit, returning
+    /// what the box held before it. `None` says no message of the user's waits.
+    pub fn edit_next(&mut self, app: &App, typed: String) -> Option<String> {
+        let users = self.users_waiting();
+        let at = match &self.editing {
+            Some(editing) => users.iter().position(|id| *id == editing.message).and_then(|at| at.checked_sub(1)),
+            None => Some(users.len().checked_sub(1)?),
+        };
+        match at {
+            Some(at) => Some(self.edit(app, users[at], typed)),
+            None => self.end_edit(app).map(|editing| editing.draft),
+        }
+    }
+
+    /// Edits the waiting message `message` in the box, which held `draft` before any edit, and returns its text.
+    fn edit(&mut self, app: &App, message: ItemId, draft: String) -> String {
+        let original =
+            self.thread.waiting.iter().find(|waiting| waiting.id == message).map(|waiting| waiting.text.clone());
+        let original = original.unwrap_or_default();
+        let draft = self.editing.take().map_or(draft, |editing| editing.draft);
+        self.editing = Some(Editing { message, original: original.clone(), draft });
+        self.add_new(app);
+        original
+    }
+
+    /// Ends the edit, if one runs, and returns it.
+    pub fn end_edit(&mut self, app: &App) -> Option<Editing> {
+        let editing = self.editing.take();
+        self.add_new(app);
+        editing
+    }
+
+    /// The edit, if one runs.
+    pub fn editing(&self) -> Option<&Editing> {
+        self.editing.as_ref()
+    }
+
+    /// Ends the edit if the message edited no longer waits, as when its turn starts, or it is removed or sent into a
+    /// turn elsewhere, and returns it.
+    pub fn edit_gone(&mut self, app: &App) -> Option<Editing> {
+        let message = self.editing.as_ref()?.message;
+        if self.thread.users_waiting(message) {
+            return None;
+        }
+        self.end_edit(app)
+    }
+
+    /// The user's messages that wait, oldest first, which the user may edit, remove, or send into the turn.
+    pub fn users_waiting(&self) -> Vec<ItemId> {
+        let waiting = self.thread.waiting.iter().map(|message| message.id);
+        waiting.filter(|id| self.thread.users_waiting(*id)).collect()
     }
 
     /// What the user can interrupt the turn that runs by, if the daemon can be reached: the item that opened it, or,
@@ -1587,6 +1654,9 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::Replied { item, .. } => Some(*item),
         ThreadEvent::MessageWaiting { .. }
         | ThreadEvent::TurnStarted { .. }
+        | ThreadEvent::Steered { .. }
+        | ThreadEvent::WaitingEdited { .. }
+        | ThreadEvent::WaitingRemoved { .. }
         | ThreadEvent::Woke { .. }
         | ThreadEvent::TurnCompleted
         | ThreadEvent::ItemStarted { .. }
@@ -1602,6 +1672,25 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::TaskDelivered { .. }
         | ThreadEvent::WakeWaiting { .. } => None,
     }
+}
+
+/// A message that waits, as it shows under the conversation.
+struct WaitingRow {
+    id: ItemId,
+    view: View,
+    text: Text,
+    label: Text,
+    /// What it shows, and whether as edited, once it shows anything.
+    shown: Option<(String, bool)>,
+}
+
+/// The user's waiting message that the message box edits.
+pub struct Editing {
+    pub message: ItemId,
+    /// Its text as the edit began.
+    pub original: String,
+    /// What the box held before the edit, which it holds again once the edit ends.
+    pub draft: String,
 }
 
 /// The columns [`quote`] takes beside its child: the line, and a space on each side of the child.
@@ -1658,6 +1747,59 @@ mod tests {
         for text in typed {
             assert!(frame.contains(text), "{text:?} is not shown as typed:\n{frame}");
         }
+    }
+
+    /// While a turn runs, enter sends a message into it and ctrl+enter leaves it to wait. Ctrl+q edits in the box
+    /// the message that waited last, and again the one before it; enter saves the edit, and ctrl+x removes the
+    /// message, each giving the box back what it held before; ctrl+shift+enter sends the one that waited first into
+    /// the turn; and a message whose turn starts as it is edited ends the edit.
+    #[test]
+    fn a_message_goes_into_the_running_turn_or_waits_and_one_waiting_is_edited_removed_or_sent_now() {
+        let (app, sent) = showing(100, 24, earlier());
+        for message in [waiting(2, "Ping"), event(ThreadEvent::TurnStarted { message: ItemId(2) })] {
+            app.proxy().send(message).unwrap();
+        }
+        app.proxy().send(started(3, ItemKind::AssistantText, "Pong")).unwrap();
+        app.type_text("Also this");
+        app.press("enter");
+        app.type_text("Then that");
+        app.press("ctrl+enter");
+        for message in [waiting(4, "Queued one"), waiting(5, "Queued two")] {
+            app.proxy().send(message).unwrap();
+        }
+        app.type_text("draft");
+        app.press("ctrl+q");
+        app.press("ctrl+q");
+        app.type_text(", changed");
+        let editing = settled(&app);
+        app.press("enter");
+        let saved = settled(&app);
+        app.press("ctrl+q");
+        app.press("ctrl+x");
+        app.press("ctrl+shift+enter");
+        app.press("ctrl+q");
+        app.type_text(" again");
+        app.proxy().send(event(ThreadEvent::Steered { message: ItemId(5) })).unwrap();
+        let gone = settled(&app);
+
+        let edited =
+            ClientMessage::EditWaiting { thread: THREAD, item: ItemId(4), text: "Queued one, changed".to_owned() };
+        assert_eq!(
+            unnamed(&sent.borrow()),
+            [
+                message_into(THREAD, "Also this", ItemId(2)),
+                message(THREAD, "Then that"),
+                edited,
+                ClientMessage::RemoveWaiting { thread: THREAD, item: ItemId(5) },
+                ClientMessage::SendNow { thread: THREAD, item: ItemId(4), turn: ItemId(2) },
+            ]
+        );
+        assert!(
+            in_order(&editing, &["Queued one", "editing", "Queued two", "waiting", "│ Queued one, changed"]),
+            "{editing}"
+        );
+        assert!(saved.contains("│ draft") && !saved.contains("editing"), "{saved}");
+        assert!(gone.contains("│ draft") && !gone.contains("editing"), "the edit outlived its message:\n{gone}");
     }
 
     /// A message sent while a turn runs is part of the thread at once, and below everything that turn still adds,
@@ -1801,8 +1943,9 @@ mod tests {
         ClientMessage::Answer { thread: THREAD, item: ItemId(item), answer }
     }
 
+    /// The message `text`, sent into the turn that asks.
     fn send(text: &str) -> ClientMessage {
-        message(THREAD, text)
+        message_into(THREAD, text, ItemId(2))
     }
 
     /// A request changes nothing about typing and sending, wherever the user clicked: it is answered by keys that are

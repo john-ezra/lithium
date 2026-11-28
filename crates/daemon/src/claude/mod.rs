@@ -553,6 +553,9 @@ impl Kept {
                             };
                             allowing(id, translate::replied(input, &replies))
                         }
+                        // Not yet sent into Claude's turn, which T3 Code does by a priority in Claude Code's queue
+                        // that this daemon does not yet follow, so the message waits for a turn of its own.
+                        FromUser::Steer(_) => continue,
                     };
                     self.adapter.send(&line);
                     continue;

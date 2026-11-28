@@ -959,7 +959,7 @@ mod tests {
                     })
                     .collect();
                 listing.wait();
-                thread.send(format!("message {turn}"), SendId::new().unwrap(), None).unwrap();
+                thread.send(format!("message {turn}"), SendId::new().unwrap(), None, None).unwrap();
                 let ended = Instant::now() + Duration::from_secs(10);
                 while thread.hold_summary().unwrap().summary().state != ThreadState::Idle {
                     assert!(Instant::now() < ended, "turn {turn} did not end within ten seconds");
@@ -1012,7 +1012,7 @@ mod tests {
                     })
                     .collect();
                 listing.wait();
-                thread.send(title.clone(), SendId::new().unwrap(), None).unwrap();
+                thread.send(title.clone(), SendId::new().unwrap(), None, None).unwrap();
                 let ended = Instant::now() + Duration::from_secs(10);
                 while thread.hold_summary().unwrap().summary().state != ThreadState::Idle {
                     assert!(Instant::now() < ended, "round {round}: the turn did not end within ten seconds");

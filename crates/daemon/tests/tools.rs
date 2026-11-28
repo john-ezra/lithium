@@ -183,7 +183,9 @@ async fn send(client: &mut Client, thread: &Thread, text: &str) {
 
 async fn send_on(client: &mut Client, thread: &Thread, text: &str, selection: Option<Selection>) {
     let send_id = SendId::new().unwrap();
-    client.send(ClientMessage::Send { thread: thread.id, text: text.to_owned(), send_id, selection }).await;
+    client
+        .send(ClientMessage::Send { steer: None, thread: thread.id, text: text.to_owned(), send_id, selection })
+        .await;
 }
 
 /// Interrupts the turn that runs, or is to, once it opens, and waits for the turn to end.
@@ -535,7 +537,7 @@ async fn a_message_to_a_finished_child_from_the_user_or_its_parent_is_a_new_task
 
     let mut user = Client::join(&path.0).await;
     let (text, send_id) = ("Say it again.".to_owned(), SendId::new().unwrap());
-    user.send(ClientMessage::Send { thread: child, text, send_id, selection: None }).await;
+    user.send(ClientMessage::Send { steer: None, thread: child, text, send_id, selection: None }).await;
     client.follow_until(&mut thread, |thread| told(thread, 2).is_some()).await;
     send(&mut client, &thread, HOLD).await;
     client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;

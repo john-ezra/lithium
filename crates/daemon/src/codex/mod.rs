@@ -17,14 +17,14 @@ use crate::child::{ANSWER_WITHIN, Adapter, Awaited, Owed, Ungiven};
 use crate::tools::{self, Bridge, Issued};
 use ask::{Allowed, Asked, Question};
 use nullcode_protocol::DecodeError;
-use nullcode_protocol::{Answer, Model, ModelList, RuntimeMode, Selection, Settings, ThreadId};
+use nullcode_protocol::{Answer, ItemKind, Model, ModelList, RuntimeMode, Selection, Settings, ThreadId};
 use options::{EFFORT, SERVICE_TIER, model_options};
 use protocol::{
     About, AccountReadParams, AccountResponse, ApprovalsReviewer, AskForApproval, Asking, ClientInfo, ClientRequest,
     CollaborationMode, CollaborationSettings, Granular, INVALID_PARAMS, Incoming, InitializeCapabilities,
     InitializeParams, InitializeResponse, METHOD_NOT_FOUND, ModeKind, ModelListParams, ModelListResponse, Notification,
     PROTOCOL_ERRORS, Place, RequestId, RpcError, SCHEMA_OF, SandboxPolicy, Telling, ThreadResponse, ThreadResumeParams,
-    ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnStartResponse, Unread, UserInput,
+    ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnStartResponse, TurnSteerParams, Unread, UserInput,
 };
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -274,6 +274,18 @@ impl Server {
         let id = self.next_id();
         let owed = self.adapter.ask(&protocol::request(id, ClientRequest::TurnStart(params)));
         Ok((RequestId::Number(id), owed))
+    }
+
+    /// Sends `text` into the running turn, which Codex named `turn`, and returns the request's id.
+    fn steer(&mut self, turn: &str, text: String) -> RequestId {
+        let params = TurnSteerParams {
+            thread_id: self.conversation.clone(),
+            expected_turn_id: turn.to_owned(),
+            input: vec![UserInput::Text { text }],
+        };
+        let id = self.next_id();
+        self.adapter.send(&protocol::request(id, ClientRequest::TurnSteer(params)));
+        RequestId::Number(id)
     }
 
     fn interrupt(&mut self, turn: &str) -> RequestId {
@@ -560,6 +572,11 @@ struct Following<'t> {
     interrupted: bool,
     /// The id of the request that interrupted the turn, once sent.
     interrupt: Option<RequestId>,
+    /// The ids of the requests that sent messages into the turn, until Codex answers them.
+    steering: Vec<RequestId>,
+    /// How the turn ended, once Codex has ended it, while Codex still owes an answer in `steering`, which may say it
+    /// did not take a message, as it does not one sent as the turn ended.
+    ended: Option<Ending>,
 }
 
 /// How following a turn ends.
@@ -590,6 +607,9 @@ impl Following<'_> {
                 },
             };
             if let Some(ending) = self.judge(incoming, conversation).await {
+                self.ended = Some(ending);
+            }
+            if let Some(ending) = self.ended.take_if(|ending| !ending.well || self.steering.is_empty()) {
                 return self.end(ending);
             }
         }
@@ -637,6 +657,19 @@ impl Following<'_> {
     async fn judge(&mut self, incoming: Incoming, conversation: &mut Option<String>) -> Option<Ending> {
         match incoming {
             Incoming::Response { id, outcome } if id == self.started => self.answered(outcome, conversation),
+            Incoming::Response { id, outcome } if self.steering.contains(&id) => {
+                self.steering.retain(|steer| *steer != id);
+                if let Err(error) = outcome {
+                    let why = format!(
+                        "Codex did not take the message sent into this turn, so it has not read it. Send it again to \
+                         have it answered. Codex said: {}",
+                        error.message
+                    );
+                    let notice = self.turn.start_item(ItemKind::Notice, &why);
+                    self.turn.complete(notice);
+                }
+                None
+            }
             Incoming::Response { id, outcome: Err(_) } if Some(&id) == self.interrupt.as_ref() => {
                 eprintln!("nullcoded: Codex refused to interrupt a turn");
                 None
@@ -770,10 +803,12 @@ impl Following<'_> {
     }
 
     /// Passes on what the user did, returning how the turn ends if it ends now: an interrupt before Codex has named the
-    /// turn has no turn to name to Codex, and ends it at once. Once the user has interrupted, the requests still open
-    /// can no longer be answered, and are denied.
+    /// turn has no turn to name to Codex, and ends it at once, as does one after Codex has ended it. Once the user has
+    /// interrupted, the requests still open can no longer be answered, and are denied. A message sent into the turn
+    /// goes to Codex once Codex has named the turn, and until the turn ends or is interrupted, as T3 Code sends one.
     fn act(&mut self, action: FromUser) -> Option<Ending> {
         match action {
+            FromUser::Interrupt if self.ended.is_some() => return self.ended.take(),
             FromUser::Interrupt => {
                 let Some(turn) = self.translator.as_ref().map(|translator| translator.turn().to_owned()) else {
                     return Some(Ending { well: false, outcome: Ok(()) });
@@ -795,6 +830,15 @@ impl Following<'_> {
             }
             // Codex asks the user no questions, so none is replied to.
             FromUser::Reply { .. } => {}
+            FromUser::Steer(message) => {
+                let turn = self.translator.as_ref()?.turn().to_owned();
+                if !self.interrupted
+                    && self.ended.is_none()
+                    && let Some(message) = self.turn.steer(message)
+                {
+                    self.steering.push(self.server.steer(&turn, message.text));
+                }
+            }
         }
         None
     }
@@ -931,6 +975,8 @@ impl Agent for CodexAgent {
                 allowed: &mut self.allowed,
                 interrupted: false,
                 interrupt: None,
+                steering: Vec::new(),
+                ended: None,
             };
             let Followed { server, outcome } = following.run(&mut self.conversation).await;
             self.server = server;

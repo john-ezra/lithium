@@ -188,6 +188,8 @@ pub enum ClientRequest {
     ThreadResume(ThreadResumeParams),
     #[serde(rename = "turn/start")]
     TurnStart(TurnStartParams),
+    #[serde(rename = "turn/steer")]
+    TurnSteer(TurnSteerParams),
     #[serde(rename = "turn/interrupt")]
     TurnInterrupt(TurnInterruptParams),
 }
@@ -373,6 +375,16 @@ pub struct TurnStartParams {
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum UserInput {
     Text { text: String },
+}
+
+/// Definition `v2/TurnSteerParams`: input for the turn that runs, which Codex refuses if `expected_turn_id` is not
+/// that turn.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnSteerParams {
+    pub thread_id: String,
+    pub expected_turn_id: String,
+    pub input: Vec<UserInput>,
 }
 
 /// Definition `v2/TurnInterruptParams`.
@@ -1432,6 +1444,11 @@ mod tests {
                 thread_id: thread(),
                 exclude_turns: true,
                 config: Some(config()),
+            }),
+            ClientRequest::TurnSteer(TurnSteerParams {
+                thread_id: thread(),
+                expected_turn_id: "turn".to_owned(),
+                input: vec![UserInput::Text { text: "And this".to_owned() }],
             }),
             ClientRequest::TurnInterrupt(TurnInterruptParams { thread_id: thread(), turn_id: "turn".to_owned() }),
         ];
