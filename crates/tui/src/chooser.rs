@@ -39,7 +39,7 @@ fn mode_description(mode: RuntimeMode) -> &'static str {
 
 /// What Plan is called, and what it does.
 pub const PLAN: &str = "Plan";
-const PLAN_DESCRIPTION: &str = "Propose a plan before changing anything, whatever the mode.";
+const PLAN_DESCRIPTION: &str = "Propose a plan before changing anything.";
 
 /// One of the chooser's choices.
 #[derive(Clone, Debug, PartialEq, Eq)]

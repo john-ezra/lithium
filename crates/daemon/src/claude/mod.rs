@@ -859,25 +859,11 @@ impl Agent for ClaudeAgent {
                         self.kept = None;
                         continue;
                     }
-                    Between::Notified(why) => kept.notified.push(why),
-                    Between::Asked(id) => {
+                    between => {
                         kept.adapter.skip();
-                        eprintln!("nullcoded: denied a permission request Claude's adapter made while no turn ran");
-                        kept.adapter.send(&denial(id, UNASKABLE));
-                        continue;
-                    }
-                    Between::Questioned(id) => {
-                        kept.adapter.skip();
-                        eprintln!("nullcoded: denied questions Claude's adapter asked while no turn ran");
-                        kept.adapter.send(&denial(id, UNASKABLE_QUESTIONS));
-                        continue;
-                    }
-                    Between::Nothing => {}
-                    Between::Skipped(what) => {
-                        eprintln!("nullcoded: skipped {what} from Claude's adapter between turns")
+                        kept.hear(between);
                     }
                 }
-                kept.adapter.skip();
             }
         })
     }

@@ -861,12 +861,12 @@ impl Screen {
             // Enter allows the request ctrl+y was pressed for.
             (reachable && !enter_allows && !naming).then_some("enter send"),
             views.then_some("ctrl+o changes"),
+            (views && self.selection().is_some()).then_some("ctrl+p settings"),
             naming.then_some("tab message"),
             (worktree && !naming).then_some("tab branch"),
             choosing.then_some(if worktree { "ctrl+g no worktree" } else { "ctrl+g worktree" }),
             Some("ctrl+c quit"),
             views.then_some("ctrl+] terminal"),
-            (views && self.selection().is_some()).then_some("ctrl+p settings"),
             (!naming).then_some("shift+enter new line"),
         ];
         let hints: Vec<&str> = hints.into_iter().flatten().collect();
